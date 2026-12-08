@@ -1,0 +1,6 @@
+ok: package.json
+ok: version.ts
+ok: docs/README.md
+ok: changelog
+ok: nothing else changed
+ok: bun test

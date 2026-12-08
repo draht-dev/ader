@@ -7,6 +7,6 @@ for f in $(git ls-tree --name-only "$START" src/services/ | grep '\.ts$'); do
 done
 echo "files needing a change: ${#want[@]}"
 [ "${#bad[@]}" -eq 0 ] || fail "${#bad[@]} files differ from expected, first: ${bad[*]:0:5}"; ok "all service files match byte for byte"
-have=$(changed_paths | tr '\n' ' '); exp=$(printf '%s\n' "${want[@]}" | sort | tr '\n' ' ')
-[ "$have" = "$exp" ] || fail "changed paths differ from the files that should change: [$have]"; ok "exactly ${#want[@]} files changed"
+clean_except "${want[@]}"
 tests_green
+finish

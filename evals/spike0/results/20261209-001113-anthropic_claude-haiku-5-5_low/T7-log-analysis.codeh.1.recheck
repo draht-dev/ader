@@ -1,0 +1,3 @@
+have [{"path":"/api/search","p95_ms":570,"count":374},{"path":"/api/checkout","p95_ms":546,"count":298},{"path":"/api/report","p95_ms":149,"count":181}]
+want [{"path":"/api/search","p95_ms":570,"count":375},{"path":"/api/checkout","p95_ms":546,"count":298},{"path":"/api/report","p95_ms":149,"count":181}]
+FAIL: wrong result

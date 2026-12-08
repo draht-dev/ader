@@ -1,0 +1,7 @@
+task	mode	rep	pass	wall_s	turns	input	cache_read	output	cost_usd	tools	codemode_failed	stop
+T1-fix-failing-test	codeh	1	PASS	7.1	4	10	17273	444	0.020575	{"bash":3,"codemode":3,"edit":1}	0	stop
+T7-log-analysis	codeh	1	FAIL	5.9	2	6	5637	553	0.017208	{"read":1,"write":1,"codemode":1}	0	stop
+T1-fix-failing-test	codeh	2	PASS	6.1	4	10	21201	423	0.011198	{"bash":3,"codemode":3,"edit":1}	0	stop
+T7-log-analysis	codeh	2	FAIL	5.7	2	6	9578	642	0.00866	{"read":1,"write":1,"codemode":1}	0	stop
+T1-fix-failing-test	codeh	3	PASS	5.7	4	10	21050	410	0.011102	{"bash":3,"codemode":3,"edit":1}	0	stop
+T7-log-analysis	codeh	3	PASS	11.5	4	10	20378	1321	0.01882	{"read":6,"write":2,"codemode":3}	0	stop

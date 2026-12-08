@@ -12,4 +12,5 @@ if [ "$have" != "$want" ]; then
   fail "wrong answer"
 fi
 ok "answer exact"
-[ "$(changed_paths)" = "ANSWER.txt" ] || fail "other files changed: $(changed_paths | tr '\n' ' ')"; ok "nothing else changed"
+clean_except ANSWER.txt
+finish

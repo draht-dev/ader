@@ -1,0 +1,6 @@
+ok: legacy.ts deleted
+ok: no references
+ok: logger.info in 8 files
+ok: unchanged: test
+ok: bun build
+ok: bun test

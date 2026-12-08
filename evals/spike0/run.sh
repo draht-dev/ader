@@ -11,6 +11,7 @@ set -uo pipefail
 KIT="$(cd "$(dirname "$0")" && pwd)"; export KIT
 DRAHT="${DRAHT:-$KIT/tools/node_modules/.bin/draht}"
 MODEL="${1:?model, e.g. anthropic/claude-haiku-5-5:low}"; MODES="${2:-std code}"; TASKS="${3:-all}"; BUDGET="${4:-3.00}"; REPEATS="${5:-1}"
+[ -f "$KIT/lib/codemode-hint.txt" ] || { echo "missing lib/codemode-hint.txt" >&2; exit 1; }
 [ "$TASKS" = all ] && TASKS="$(ls "$KIT/tasks")"
 WORK="${SPIKE_WORK:-${TMPDIR:-/tmp}/ader-spike0}"
 OUT="$KIT/results/$(date +%Y%m%d-%H%M%S)-${MODEL//[\/:]/_}"; mkdir -p "$OUT"; TOTAL=0
@@ -30,9 +31,9 @@ for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
   # every tool call inside a script still passes the same gate as in std mode.
   case $m in code*) printf "rules:\n  - tool: codemode\n    action: allow\n" > "$W/.draht/permissions.yml";; esac
   ID="$t.$m.$rep"; EV="$OUT/$ID.jsonl"; S=$(date +%s.%N)
-  (cd "$W" && timeout 900 "$DRAHT" --no-session --no-mcp --mode json -a --model "$MODEL" --tools "$TOOLS" "${EXTRA[@]}" -p "$(cat "$KIT/tasks/$t/prompt.txt")" > "$EV" 2> "$OUT/$ID.err" < /dev/null)
+  (cd "$W" && timeout 900 "$DRAHT" --no-session --no-mcp --mode json -a --model "$MODEL" --tools "$TOOLS" ${EXTRA[@]+"${EXTRA[@]}"} -p "$(cat "$KIT/tasks/$t/prompt.txt")" > "$EV" 2> "$OUT/$ID.err" < /dev/null)
   WALL=$(node -e "console.log((($(date +%s.%N))-($S)).toFixed(1))")
-  if (cd "$W" && bash "$KIT/tasks/$t/check.sh" > "$OUT/$ID.check" 2>&1); then P=PASS; else P=FAIL; fi
+  (cd "$W" && bash "$KIT/tasks/$t/check.sh" > "$OUT/$ID.check" 2>&1); case $? in 0) P=PASS;; 3) P=SCRATCH;; *) P=FAIL;; esac
   (cd "$W" && git add -A >/dev/null 2>&1; git diff --cached --stat start > "$OUT/$ID.diffstat" 2>&1; git diff --cached start > "$OUT/$ID.diff" 2>&1)
   M=$(node "$KIT/lib/metrics.mjs" "$EV")
   ROW=$(echo "$M" | node -e 'const r=JSON.parse(require("fs").readFileSync(0));console.log([r.turns,r.input,r.cacheRead,r.output,r.costUsd,JSON.stringify(r.toolCalls),r.codemodeFailed,r.stopReason].join("\t"))')
