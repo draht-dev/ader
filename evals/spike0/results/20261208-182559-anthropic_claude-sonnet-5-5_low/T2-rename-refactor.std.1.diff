@@ -1,0 +1,74 @@
+diff --git a/src/cart.ts b/src/cart.ts
+index a4cba96..cd5987d 100644
+--- a/src/cart.ts
++++ b/src/cart.ts
+@@ -1,4 +1,4 @@
+-import { addCents, formatCents } from "./money";
++import { addCents, formatEuro } from "./money";
+ import { reserve } from "./stock";
+ import { oldLog } from "./legacy";
+ 
+@@ -19,5 +19,5 @@ export function addToCart(lines: CartLine[], line: CartLine): CartLine[] {
+ }
+ 
+ export function describeCart(lines: CartLine[]): string {
+-  return `${lines.length} items, ${formatCents(subtotal(lines))}`;
++  return `${lines.length} items, ${formatEuro(subtotal(lines))}`;
+ }
+diff --git a/src/checkout.ts b/src/checkout.ts
+index 21ba108..aed5b54 100644
+--- a/src/checkout.ts
++++ b/src/checkout.ts
+@@ -1,4 +1,4 @@
+-import { addCents, formatCents } from "./money";
++import { addCents, formatEuro } from "./money";
+ import { type CartLine, subtotal } from "./cart";
+ import { commit } from "./stock";
+ import { shippingCents } from "./shipping";
+@@ -14,5 +14,5 @@ export function checkout(lines: CartLine[], country: string): Receipt {
+   const total = addCents(sub, shippingCents(sub, country));
+   for (const l of lines) commit(l.sku, l.quantity);
+   oldLog("checkout.done", total);
+-  return { totalCents: total, text: `Total: ${formatCents(total)}` };
++  return { totalCents: total, text: `Total: ${formatEuro(total)}` };
+ }
+diff --git a/src/money.ts b/src/money.ts
+index 5c67d07..c7ad4f5 100644
+--- a/src/money.ts
++++ b/src/money.ts
+@@ -23,7 +23,7 @@ export function percentOf(cents: number, pct: number): number {
+ }
+ 
+ /** 123456 -> "1.234,56 €" */
+-export function formatCents(cents: number): string {
++export function formatEuro(cents: number): string {
+   assertCents(cents);
+   const sign = cents < 0 ? "-" : "";
+   const abs = Math.abs(cents);
+diff --git a/test/money.test.ts b/test/money.test.ts
+index fc343b0..2ec375e 100644
+--- a/test/money.test.ts
++++ b/test/money.test.ts
+@@ -1,5 +1,5 @@
+ import { describe, expect, test } from "bun:test";
+-import { addCents, formatCents, percentOf, subtractCents } from "../src/money";
++import { addCents, formatEuro, percentOf, subtractCents } from "../src/money";
+ 
+ describe("money", () => {
+   test("adds and subtracts cents", () => {
+@@ -18,10 +18,10 @@ describe("money", () => {
+     expect(percentOf(333, 50)).toBe(167);
+   });
+ 
+-  test("formatCents uses German format", () => {
+-    expect(formatCents(0)).toBe("0,00 €");
+-    expect(formatCents(5)).toBe("0,05 €");
+-    expect(formatCents(123456)).toBe("1.234,56 €");
+-    expect(formatCents(-1999)).toBe("-19,99 €");
++  test("formatEuro uses German format", () => {
++    expect(formatEuro(0)).toBe("0,00 €");
++    expect(formatEuro(5)).toBe("0,05 €");
++    expect(formatEuro(123456)).toBe("1.234,56 €");
++    expect(formatEuro(-1999)).toBe("-19,99 €");
+   });
+ });

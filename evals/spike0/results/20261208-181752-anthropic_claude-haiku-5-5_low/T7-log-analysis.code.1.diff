@@ -1,0 +1,53 @@
+diff --git a/out/_p95.py b/out/_p95.py
+new file mode 100644
+index 0000000..4d93c9a
+--- /dev/null
++++ b/out/_p95.py
+@@ -0,0 +1,24 @@
++import json, math, os
++from collections import defaultdict
++by = defaultdict(list); bad = 0
++with open("data/access.log", encoding="utf-8") as fh:
++    for line in fh:
++        f = line.split()
++        if not f: continue
++        if len(f) != 6: bad += 1; continue
++        ts, ip, m, path, status, dur = f
++        if status != "200": continue
++        try: d = float(dur)
++        except ValueError: bad += 1; continue
++        by[path].append(d)
++rows = []
++for path, arr in by.items():
++    if len(arr) < 20: continue
++    arr.sort(); n = len(arr)
++    p = arr[math.ceil(0.95*n)-1]
++    rows.append({"path": path, "p95_ms": int(p) if p == int(p) else p, "count": n})
++rows.sort(key=lambda r: (-r["p95_ms"], r["path"]))
++top = rows[:3]
++with open("out/slow.json", "w") as fh: json.dump(top, fh, indent=2); fh.write("\n")
++print("bad", bad, "eligible", len(rows))
++print(json.dumps(rows, indent=1))
+diff --git a/out/slow.json b/out/slow.json
+new file mode 100644
+index 0000000..1399ece
+--- /dev/null
++++ b/out/slow.json
+@@ -0,0 +1,17 @@
++[
++  {
++    "path": "/api/search",
++    "p95_ms": 570,
++    "count": 375
++  },
++  {
++    "path": "/api/checkout",
++    "p95_ms": 546,
++    "count": 298
++  },
++  {
++    "path": "/api/report",
++    "p95_ms": 149,
++    "count": 181
++  }
++]

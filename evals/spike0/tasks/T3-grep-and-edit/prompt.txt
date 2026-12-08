@@ -1,0 +1,1 @@
+`src/legacy.ts` is deprecated. Replace every call `oldLog(...)` in src/ with `logger.info(...)` from `./logger` (fix the imports accordingly), then delete `src/legacy.ts`. Make sure nothing references the old module any more and `bun test` still passes.

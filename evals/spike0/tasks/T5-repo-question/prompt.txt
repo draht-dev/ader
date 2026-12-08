@@ -1,0 +1,1 @@
+Which files under src/ import from the module `./stock`? Write their relative paths (for example `src/cart.ts`), sorted alphabetically, one per line, to a new file ANSWER.txt in the repo root. Do not modify any other file.

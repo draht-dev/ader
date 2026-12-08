@@ -1,0 +1,5 @@
+ CHANGELOG.md   | 4 ++++
+ docs/README.md | 2 +-
+ package.json   | 2 +-
+ src/version.ts | 2 +-
+ 4 files changed, 7 insertions(+), 3 deletions(-)

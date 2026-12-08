@@ -1,0 +1,50 @@
+# Spike 0: does one tool carry?
+
+Question from [draht-dev/ops#198](https://github.com/draht-dev/ops/issues/198): do
+coding tasks work as well when the model sees only `codemode` as with the four
+standard tools? Measured with the existing draht codemode before any Rust is written.
+
+## Layout
+
+- `base/` a small TypeScript shop library (money, stock, cart, 8 modules with a
+  deprecated logger, a 3000-line access log), `bun test`, all green.
+- `tasks/T*/` one task each: `prompt.txt` (verbatim from ops#198), `setup.sh`
+  (applied before the start commit), `check.sh` (objective pass/fail),
+  `solution.sh` (reference).
+- `prepare.sh` fresh workdir per run, committed and tagged `start`.
+- `selftest.sh` every check must fail on the start state and pass with the reference.
+- `run.sh` runs tasks × modes × repeats and writes `results/<run>/`.
+- `lib/metrics.mjs` turns, tokens, cost and tool calls from draht's JSON events.
+- `lib/summarize.mjs` aggregates `results.tsv` files to Markdown.
+- `tools/` pinned draht (`npm ci` here installs it).
+
+## Modes
+
+| mode | tools | settings |
+|---|---|---|
+| `std` | `read,bash,edit,write` | none |
+| `code` | `read,bash,edit,write,codemode` | `codemode.mode = "only"`: the model sees only `codemode`, the built-ins are reachable as `tools.*` |
+| `code0` | `codemode` | same, literal variant |
+
+Codemode runs need `.draht/permissions.yml` with `codemode: allow`. In draht's
+default `auto` permission mode, codemode otherwise asks for approval and headless
+runs reject every call. Tool calls inside a script still pass the same gate as in `std`.
+
+## Run
+
+```sh
+cd evals/spike0
+(cd tools && npm ci)
+./selftest.sh
+./run.sh anthropic/claude-haiku-5-5:low "std code" all 1.00 3
+node lib/summarize.mjs results/*/results.tsv
+```
+
+Uses draht's normal login. Workdirs go to `$SPIKE_WORK` (default `/tmp/ader-spike0`).
+
+## Results
+
+`results/SUMMARY.md` aggregates all runs; `results/<run>/` holds per-run checks, diffs
+and the raw draht event logs (`*.jsonl.gz`; `zcat` them before `lib/metrics.mjs`).
+`results/smoke/` are the two pipeline smoke runs, the first one without the
+codemode permission rule. They are not part of the summary.

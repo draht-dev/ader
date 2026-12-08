@@ -1,0 +1,1 @@
+Release prep: bump the project version from 1.4.2 to 1.5.0 everywhere it is the current version (package.json, src/version.ts, docs/README.md) and add a new top entry `## 1.5.0` with one bullet to CHANGELOG.md above the 1.4.2 entry. Keep the old 1.4.2 changelog entry. Do not touch anything else.

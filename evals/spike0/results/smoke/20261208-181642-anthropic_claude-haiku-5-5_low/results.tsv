@@ -1,0 +1,2 @@
+task	mode	rep	pass	wall_s	turns	input	cache_read	output	cost_usd	tools	codemode_failed	stop
+T5-repo-question	code	1	FAIL	5.9	3	8	9100	684	0.001042	{"codemode":2}	2	stop

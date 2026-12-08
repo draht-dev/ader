@@ -1,0 +1,1 @@
+Rename the function `formatCents` to `formatEuro` everywhere in this repo (definition, all imports and call sites, and the tests). Behavior must not change. Run `bun test` at the end.

@@ -1,0 +1,2 @@
+data/access.log has one request per line: `<iso-timestamp> <ip> <METHOD> <path> <status> <duration_ms>`.
+Considering only requests with status 200, and only paths with at least 20 such requests, compute the p95 duration per path (nearest-rank: sort ascending, take the value at index ceil(0.95 * n) - 1). Write the 3 paths with the highest p95 to out/slow.json as a JSON array of objects {"path": string, "p95_ms": number, "count": number}, sorted by p95_ms descending (ties: path ascending). Create the out/ directory if needed. Do not modify other files.

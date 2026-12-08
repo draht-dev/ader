@@ -1,0 +1,13 @@
+diff --git a/src/money.ts b/src/money.ts
+index 7a4ebe9..1988599 100644
+--- a/src/money.ts
++++ b/src/money.ts
+@@ -19,7 +19,7 @@ export function subtractCents(a: number, b: number): number {
+ /** `pct` percent of `cents`, rounded half up to whole cents. */
+ export function percentOf(cents: number, pct: number): number {
+   assertCents(cents);
+-  return Math.floor((cents * pct) / 100);
++  return Math.floor((cents * pct) / 100 + 0.5);
+ }
+ 
+ /** 123456 -> "1.234,56 €" */

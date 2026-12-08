@@ -1,0 +1,10 @@
+ src/audit.ts            | 4 ++--
+ src/cart.ts             | 4 ++--
+ src/checkout.ts         | 4 ++--
+ src/inventory-report.ts | 4 ++--
+ src/legacy.ts           | 6 ------
+ src/notifications.ts    | 4 ++--
+ src/pricing.ts          | 4 ++--
+ src/restock.ts          | 4 ++--
+ src/shipping.ts         | 4 ++--
+ 9 files changed, 16 insertions(+), 22 deletions(-)

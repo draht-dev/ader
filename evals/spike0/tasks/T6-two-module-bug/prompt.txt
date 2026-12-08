@@ -1,0 +1,1 @@
+`bun test` fails in several places. Find all root causes in src/ (there is more than one, and they are in different files) and fix them. Do not change any test file. Run `bun test` at the end and summarize each root cause in one line.

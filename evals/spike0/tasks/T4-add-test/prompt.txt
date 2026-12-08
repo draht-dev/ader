@@ -1,0 +1,1 @@
+`release()` in src/stock.ts has no tests. Add a new test file under test/ with at least 3 meaningful tests for it (normal case, unknown SKU, invalid quantity). Do not change src/. Run `bun test` at the end.

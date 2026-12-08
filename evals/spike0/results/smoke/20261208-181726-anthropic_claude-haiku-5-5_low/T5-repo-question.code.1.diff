@@ -1,0 +1,10 @@
+diff --git a/ANSWER.txt b/ANSWER.txt
+new file mode 100644
+index 0000000..cd41e96
+--- /dev/null
++++ b/ANSWER.txt
+@@ -0,0 +1,4 @@
++src/cart.ts
++src/checkout.ts
++src/inventory-report.ts
++src/restock.ts

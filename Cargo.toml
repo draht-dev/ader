@@ -4,7 +4,7 @@ version = "0.0.1"
 edition = "2021"
 description = "Minimal, fast coding-agent harness with exactly one tool: codemode"
 repository = "https://github.com/draht-dev/ader"
-license = "UNLICENSED"
+license = "MIT"
 publish = false
 
 [dependencies]

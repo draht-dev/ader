@@ -1,0 +1,26 @@
+diff --git a/src/cart.ts b/src/cart.ts
+index 52ee260..a4cba96 100644
+--- a/src/cart.ts
++++ b/src/cart.ts
+@@ -9,7 +9,7 @@ export interface CartLine {
+ }
+ 
+ export function subtotal(lines: CartLine[]): number {
+-  return lines.reduce((sum, l) => addCents(sum, l.unitCents), 0);
++  return lines.reduce((sum, l) => addCents(sum, l.unitCents * l.quantity), 0);
+ }
+ 
+ export function addToCart(lines: CartLine[], line: CartLine): CartLine[] {
+diff --git a/src/money.ts b/src/money.ts
+index 17c5f64..5c67d07 100644
+--- a/src/money.ts
++++ b/src/money.ts
+@@ -7,7 +7,7 @@ export function assertCents(value: number): void {
+ export function addCents(a: number, b: number): number {
+   assertCents(a);
+   assertCents(b);
+-  return Math.abs(a) + Math.abs(b);
++  return a + b;
+ }
+ 
+ export function subtractCents(a: number, b: number): number {

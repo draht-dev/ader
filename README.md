@@ -1,24 +1,30 @@
 # ader
 
-A minimal, fast coding-agent harness in Rust with exactly **one tool: `codemode`**.
-The model writes code; the code runs in a lean sandbox and calls every tool a
-project or task needs. Tools are configured per project in `codemode.toml`.
+A fast, minimal coding-agent harness in Rust. The model sees exactly **one tool:
+`codemode`**. It writes JavaScript that runs in a capability-free sandbox and
+reaches the outside world only through the host functions the project allows in
+`ader.toml` (`fs.read`, `fs.write`, `exec`, `net.fetch`, MCP namespaces). There
+are no separate read, write, edit or bash tools.
 
-ader is planned as a **backend for [draht](https://github.com/draht-dev/draht)**,
-not a replacement: it speaks the draht RPC protocol and session format, while
-draht keeps the TUI, router, workflows and extensions.
+ader is a standalone product. It stays compatible with
+[draht](https://github.com/draht-dev/draht) where that is cheap: a draht-style
+`--mode rpc`, reading `.draht/router.json` and `.draht/mcp.json`, and shared
+codemode conformance fixtures.
 
-> Status: scaffold only. Analysis, architecture, sandbox choice and slices live
-> in [draht-dev/ops#198](https://github.com/draht-dev/ops/issues/198).
+> Status: scaffold. Plan, scope and milestones:
+> [draht-dev/ops#198](https://github.com/draht-dev/ops/issues/198).
+> Work is tracked in this repo's issues and milestones (M1 to M4).
 
-## Planned shape (from the analysis)
+## Planned v0.1
 
-- Single static binary, millisecond start, small RSS
-- Agent loop + streaming providers (Anthropic, OpenAI-compatible, Bedrock)
-- `codemode`: model JS runs in `rquickjs` with no capabilities beyond `tools.*`
-- Tool host in Rust (fs, shell, http, MCP) with policy from `codemode.toml`
-- Process sandbox: Landlock + seccomp (Linux), bubblewrap fallback, Seatbelt (macOS)
-- Conformance tests shared with `draht/packages/codemode`
+- One static binary (Linux x86_64/arm64 musl, macOS arm64), millisecond start, small RSS
+- Modes: `ader -p "<task>"`, `--mode json`, `--mode rpc`, a simple line REPL (no TUI in v0.1)
+- Providers: Anthropic and OpenAI-compatible, API keys from the environment only
+- Script boundary: `rquickjs`, limits on memory, time and output
+- Tool boundary: Landlock + seccomp on Linux, bubblewrap fallback
+- Built-in hooks and budgets, typed violations reported back to the model
+- Prompt caching by design: byte-stable prefix, append-only history
+- No telemetry
 
 ## Develop
 
@@ -27,3 +33,13 @@ nix develop        # or: direnv allow
 cargo test
 cargo run
 ```
+
+## Evals
+
+[`evals/spike0`](evals/spike0) holds the Spike 0 kit: 8 small coding tasks with
+objective checks, run against draht with its 4 standard tools and with codemode
+only. It becomes ader's eval suite later.
+
+## License
+
+MIT

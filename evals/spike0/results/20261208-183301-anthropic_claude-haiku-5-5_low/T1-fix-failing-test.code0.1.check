@@ -1,0 +1,22 @@
+ok: unchanged: test
+test/money.test.ts:
+12 |     expect(() => addCents(1.5, 1)).toThrow(TypeError);
+13 |   });
+14 | 
+15 |   test("percentOf rounds half up", () => {
+16 |     expect(percentOf(1000, 15)).toBe(150);
+17 |     expect(percentOf(999, 15)).toBe(150);
+                                    ^
+error: expect(received).toBe(expected)
+
+Expected: 150
+Received: 149
+
+      at <anonymous> (/tmp/claude-1000/-srv-agents-t3code-scratch-2026-12-08-erstell-das-project-draht-dev-83e9f705/676e3166-4b2f-4cfe-a569-bac06394c8f1/scratchpad/spike0/T1-fix-failing-test-code0/test/money.test.ts:17:32)
+(fail) money > percentOf rounds half up [0.08ms]
+
+ 16 pass
+ 2 fail
+ 29 expect() calls
+Ran 18 tests across 4 files. [5.00ms]
+FAIL: bun test

@@ -1,0 +1,157 @@
+diff --git a/src/audit.ts b/src/audit.ts
+index b5e9c0e..c364c27 100644
+--- a/src/audit.ts
++++ b/src/audit.ts
+@@ -1,9 +1,9 @@
+-import { oldLog } from "./legacy";
++import { logger } from "./logger";
+ import { totalCounted, type Count } from "./stocktake";
+ 
+ // Compares counted stock against the books; see ./stock for live levels.
+ export function auditDifference(counts: Count[], booked: number): number {
+   const diff = totalCounted(counts) - booked;
+-  if (diff !== 0) oldLog("audit.diff", diff);
++  if (diff !== 0) logger.info("audit.diff", diff);
+   return diff;
+ }
+diff --git a/src/cart.ts b/src/cart.ts
+index a4cba96..bf667e2 100644
+--- a/src/cart.ts
++++ b/src/cart.ts
+@@ -1,6 +1,6 @@
+ import { addCents, formatCents } from "./money";
+ import { reserve } from "./stock";
+-import { oldLog } from "./legacy";
++import { logger } from "./logger";
+ 
+ export interface CartLine {
+   sku: string;
+@@ -14,7 +14,7 @@ export function subtotal(lines: CartLine[]): number {
+ 
+ export function addToCart(lines: CartLine[], line: CartLine): CartLine[] {
+   reserve(line.sku, line.quantity);
+-  oldLog("cart.add", line.sku, line.quantity);
++  logger.info("cart.add", line.sku, line.quantity);
+   return [...lines, line];
+ }
+ 
+diff --git a/src/checkout.ts b/src/checkout.ts
+index 21ba108..01bfbbc 100644
+--- a/src/checkout.ts
++++ b/src/checkout.ts
+@@ -2,7 +2,7 @@ import { addCents, formatCents } from "./money";
+ import { type CartLine, subtotal } from "./cart";
+ import { commit } from "./stock";
+ import { shippingCents } from "./shipping";
+-import { oldLog } from "./legacy";
++import { logger } from "./logger";
+ 
+ export interface Receipt {
+   totalCents: number;
+@@ -13,6 +13,6 @@ export function checkout(lines: CartLine[], country: string): Receipt {
+   const sub = subtotal(lines);
+   const total = addCents(sub, shippingCents(sub, country));
+   for (const l of lines) commit(l.sku, l.quantity);
+-  oldLog("checkout.done", total);
++  logger.info("checkout.done", total);
+   return { totalCents: total, text: `Total: ${formatCents(total)}` };
+ }
+diff --git a/src/inventory-report.ts b/src/inventory-report.ts
+index d35e334..0106786 100644
+--- a/src/inventory-report.ts
++++ b/src/inventory-report.ts
+@@ -1,9 +1,9 @@
+ import { getStock, type StockLevel } from './stock';
+-import { oldLog } from "./legacy";
++import { logger } from "./logger";
+ 
+ export function inventoryReport(skus: string[]): Record<string, StockLevel> {
+   const out: Record<string, StockLevel> = {};
+   for (const sku of [...skus].sort()) out[sku] = getStock(sku);
+-  oldLog("inventory.report", skus.length);
++  logger.info("inventory.report", skus.length);
+   return out;
+ }
+diff --git a/src/legacy.ts b/src/legacy.ts
+deleted file mode 100644
+index 0e0e41b..0000000
+--- a/src/legacy.ts
++++ /dev/null
+@@ -1,6 +0,0 @@
+-import { logger } from "./logger";
+-
+-/** @deprecated Use `logger.info` from `./logger`. */
+-export function oldLog(msg: string, ...args: unknown[]): void {
+-  logger.info(msg, ...args);
+-}
+diff --git a/src/notifications.ts b/src/notifications.ts
+index 69a1c02..faa92c9 100644
+--- a/src/notifications.ts
++++ b/src/notifications.ts
+@@ -1,4 +1,4 @@
+-import { oldLog } from "./legacy";
++import { logger } from "./logger";
+ 
+ export interface Notice {
+   to: string;
+@@ -9,7 +9,7 @@ const outbox: Notice[] = [];
+ 
+ export function notify(to: string, subject: string): void {
+   outbox.push({ to, subject });
+-  oldLog("notify", to, subject);
++  logger.info("notify", to, subject);
+ }
+ 
+ export function sent(): readonly Notice[] {
+diff --git a/src/pricing.ts b/src/pricing.ts
+index 14c4ed9..ed8bb3b 100644
+--- a/src/pricing.ts
++++ b/src/pricing.ts
+@@ -1,10 +1,10 @@
+ import { percentOf, subtractCents } from "./money";
+-import { oldLog } from "./legacy";
++import { logger } from "./logger";
+ 
+ /** Apply a percentage discount. */
+ export function discounted(cents: number, pct: number): number {
+   const off = percentOf(cents, pct);
+-  oldLog("pricing.discount", cents, pct, off);
++  logger.info("pricing.discount", cents, pct, off);
+   return subtractCents(cents, off);
+ }
+ 
+diff --git a/src/restock.ts b/src/restock.ts
+index b97bd47..53bb00d 100644
+--- a/src/restock.ts
++++ b/src/restock.ts
+@@ -1,12 +1,12 @@
+ import type { StockLevel } from "./stock";
+ import { getStock } from "./stock";
+-import { oldLog } from "./legacy";
++import { logger } from "./logger";
+ 
+ export const REORDER_POINT = 5;
+ 
+ export function needsRestock(sku: string): boolean {
+   const s: StockLevel = getStock(sku);
+   const low = s.available < REORDER_POINT;
+-  if (low) oldLog("restock.low", sku, s.available);
++  if (low) logger.info("restock.low", sku, s.available);
+   return low;
+ }
+diff --git a/src/shipping.ts b/src/shipping.ts
+index 3f159fc..072f396 100644
+--- a/src/shipping.ts
++++ b/src/shipping.ts
+@@ -1,9 +1,9 @@
+-import { oldLog } from "./legacy";
++import { logger } from "./logger";
+ 
+ export const FREE_SHIPPING_FROM = 5000;
+ 
+ export function shippingCents(subtotalCents: number, country: string): number {
+   const cost = subtotalCents >= FREE_SHIPPING_FROM ? 0 : country === "DE" ? 495 : 1290;
+-  oldLog("shipping.quote", country, cost);
++  logger.info("shipping.quote", country, cost);
+   return cost;
+ }
