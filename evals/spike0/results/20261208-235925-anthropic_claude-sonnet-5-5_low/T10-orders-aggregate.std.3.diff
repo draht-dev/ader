@@ -1,0 +1,34 @@
+diff --git a/out/top-customers.json b/out/top-customers.json
+new file mode 100644
+index 0000000..bec0e06
+--- /dev/null
++++ b/out/top-customers.json
+@@ -0,0 +1,27 @@
++[
++  {
++    "customer": "c-0462",
++    "revenue_cents": 492944,
++    "orders": 18
++  },
++  {
++    "customer": "c-0020",
++    "revenue_cents": 472452,
++    "orders": 21
++  },
++  {
++    "customer": "c-0111",
++    "revenue_cents": 404875,
++    "orders": 25
++  },
++  {
++    "customer": "c-0202",
++    "revenue_cents": 394398,
++    "orders": 21
++  },
++  {
++    "customer": "c-0215",
++    "revenue_cents": 387884,
++    "orders": 19
++  }
++]
+\ No newline at end of file

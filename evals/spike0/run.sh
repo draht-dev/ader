@@ -4,6 +4,7 @@
 #   std   = --tools read,bash,edit,write                                   (4 standard tools)
 #   code  = --tools read,bash,edit,write,codemode + codemode.mode "only"   (model sees only codemode; built-ins via tools.*)
 #   code0 = --tools codemode                                               (literal variant)
+#   codeh = code + --append-system-prompt lib/codemode-hint.txt            ("compute in the script, no Node")
 # Codemode itself is allowed via <workdir>/.draht/permissions.yml (see below).
 # Uses draht's normal login (agent dir untouched). Mode settings go to <workdir>/.draht/settings.json, trusted with -a.
 set -uo pipefail
@@ -18,16 +19,18 @@ printf 'task\tmode\trep\tpass\twall_s\tturns\tinput\tcache_read\toutput\tcost_us
 for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
   W="$WORK/$t-$m"; "$KIT/prepare.sh" "$t" "$W" >/dev/null
   mkdir -p "$W/.draht"
+  EXTRA=()
   case $m in
     std)   TOOLS=read,bash,edit,write; echo '{}' > "$W/.draht/settings.json";;
     code)  TOOLS=read,bash,edit,write,codemode; echo '{"codemode":{"mode":"only"}}' > "$W/.draht/settings.json";;
     code0) TOOLS=codemode; echo '{"codemode":{"mode":"only"}}' > "$W/.draht/settings.json";;
+    codeh) TOOLS=read,bash,edit,write,codemode; echo '{"codemode":{"mode":"only"}}' > "$W/.draht/settings.json"; EXTRA=(--append-system-prompt "$KIT/lib/codemode-hint.txt");;
   esac
   # Headless runs cannot answer approvals. draht asks for codemode itself by default, so allow it;
   # every tool call inside a script still passes the same gate as in std mode.
   case $m in code*) printf "rules:\n  - tool: codemode\n    action: allow\n" > "$W/.draht/permissions.yml";; esac
   ID="$t.$m.$rep"; EV="$OUT/$ID.jsonl"; S=$(date +%s.%N)
-  (cd "$W" && timeout 900 "$DRAHT" --no-session --no-mcp --mode json -a --model "$MODEL" --tools "$TOOLS" -p "$(cat "$KIT/tasks/$t/prompt.txt")" > "$EV" 2> "$OUT/$ID.err" < /dev/null)
+  (cd "$W" && timeout 900 "$DRAHT" --no-session --no-mcp --mode json -a --model "$MODEL" --tools "$TOOLS" "${EXTRA[@]}" -p "$(cat "$KIT/tasks/$t/prompt.txt")" > "$EV" 2> "$OUT/$ID.err" < /dev/null)
   WALL=$(node -e "console.log((($(date +%s.%N))-($S)).toFixed(1))")
   if (cd "$W" && bash "$KIT/tasks/$t/check.sh" > "$OUT/$ID.check" 2>&1); then P=PASS; else P=FAIL; fi
   (cd "$W" && git add -A >/dev/null 2>&1; git diff --cached --stat start > "$OUT/$ID.diffstat" 2>&1; git diff --cached start > "$OUT/$ID.diff" 2>&1)

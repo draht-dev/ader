@@ -1,0 +1,4 @@
+files needing a change: 15
+ok: all service files match byte for byte
+ok: exactly 15 files changed
+ok: bun test

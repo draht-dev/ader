@@ -1,0 +1,176 @@
+diff --git a/src/services/auth.ts b/src/services/auth.ts
+index 5cf1772..d74bc62 100644
+--- a/src/services/auth.ts
++++ b/src/services/auth.ts
+@@ -2,7 +2,7 @@
+ export const config = {
+   region: "us-east-1",
+   retries: 1,
+-  timeoutMs: 500,
++  timeoutMs: 1500,
+   name: "auth",
+ };
+ 
+diff --git a/src/services/billing.ts b/src/services/billing.ts
+index 60b338a..1649451 100644
+--- a/src/services/billing.ts
++++ b/src/services/billing.ts
+@@ -3,7 +3,7 @@ export const config = {
+   backoffMs: 750,
+   retries: 2,
+   region: "us-east-1",
+-  timeoutMs: 2_000,
++  timeoutMs: 3750,
+   name: "billing",
+ };
+ 
+diff --git a/src/services/coupons.ts b/src/services/coupons.ts
+index 48c9807..8bd399f 100644
+--- a/src/services/coupons.ts
++++ b/src/services/coupons.ts
+@@ -1,6 +1,6 @@
+ // coupons service client settings.
+ /* Previously: timeoutMs: 4000, retries: 1 */
+-export const config = { name: "coupons", timeoutMs: 4500, retries: 4, backoffMs: 750 };
++export const config = { name: "coupons", timeoutMs: 6750, retries: 4, backoffMs: 750 };
+ 
+ const probe = { timeoutMs: 500 };
+ 
+diff --git a/src/services/currency-rates.ts b/src/services/currency-rates.ts
+index d45b407..4344f04 100644
+--- a/src/services/currency-rates.ts
++++ b/src/services/currency-rates.ts
+@@ -1,6 +1,6 @@
+ // currency-rates service client settings.
+ export const config = {
+-  timeoutMs: 3250,
++  timeoutMs: 4500,
+   name: "currency-rates",
+   retries: 3,
+ };
+diff --git a/src/services/image-resize.ts b/src/services/image-resize.ts
+index 249528f..9f1f92f 100644
+--- a/src/services/image-resize.ts
++++ b/src/services/image-resize.ts
+@@ -2,7 +2,7 @@
+ /* Previously: timeoutMs: 5000, retries: 1 */
+ export const config = {
+   name: "image-resize",
+-  timeoutMs: 5_000,
++  timeoutMs: 7500,
+   retries: 5,
+ };
+ 
+diff --git a/src/services/ledger.ts b/src/services/ledger.ts
+index 9e69bdf..f5aa710 100644
+--- a/src/services/ledger.ts
++++ b/src/services/ledger.ts
+@@ -1,7 +1,7 @@
+ // ledger service client settings.
+ /* Previously: timeoutMs: 8000, retries: 1 */
+ export const config = {
+-  timeoutMs: 8_000,
++  timeoutMs: 9000,
+   legacyTimeoutMs: 4_000,
+   retries: 6,
+   name: "ledger",
+diff --git a/src/services/loyalty.ts b/src/services/loyalty.ts
+index 82f4d93..f1bf7af 100644
+--- a/src/services/loyalty.ts
++++ b/src/services/loyalty.ts
+@@ -1,5 +1,5 @@
+ // Calls to loyalty give up after timeoutMs: 30000 at the gateway level.
+-export const config = { retries: 3, timeoutMs: 3000, name: "loyalty" };
++export const config = { retries: 3, timeoutMs: 4500, name: "loyalty" };
+ 
+ export function loyaltyBudgetms(): number {
+   return config.timeoutMs * (config.retries + 1);
+diff --git a/src/services/media-upload.ts b/src/services/media-upload.ts
+index fe47927..17dd147 100644
+--- a/src/services/media-upload.ts
++++ b/src/services/media-upload.ts
+@@ -1,7 +1,7 @@
+ // Calls to media-upload give up after timeoutMs: 30000 at the gateway level.
+ export const config = {
+   name: "media-upload",
+-  timeoutMs: 3000,
++  timeoutMs: 4500,
+   retries: 3,
+   legacyTimeoutMs: 4_000,
+ };
+diff --git a/src/services/reviews.ts b/src/services/reviews.ts
+index fc88db1..1479f01 100644
+--- a/src/services/reviews.ts
++++ b/src/services/reviews.ts
+@@ -1,5 +1,5 @@
+ // reviews service client settings.
+-export const config = { legacyTimeoutMs: 8_000, backoffMs: 2000, retries: 4, timeoutMs: 6000, name: "reviews" };
++export const config = { legacyTimeoutMs: 8_000, backoffMs: 2000, retries: 4, timeoutMs: 8000, name: "reviews" };
+ 
+ export function reviewsBudgetms(): number {
+   return config.timeoutMs * (config.retries + 1);
+diff --git a/src/services/search-index.ts b/src/services/search-index.ts
+index f544116..ef60bb5 100644
+--- a/src/services/search-index.ts
++++ b/src/services/search-index.ts
+@@ -2,7 +2,7 @@
+ /* Previously: timeoutMs: 4000, retries: 1 */
+ export const config = {
+   name: "search-index",
+-  timeoutMs: 1_000,
++  timeoutMs: 3000,
+   retries: 2,
+   legacyTimeoutMs: 9_000,
+ };
+diff --git a/src/services/session-store.ts b/src/services/session-store.ts
+index 7afe844..822ce01 100644
+--- a/src/services/session-store.ts
++++ b/src/services/session-store.ts
+@@ -1,7 +1,7 @@
+ // session-store service client settings.
+ export const config = {
+   retries: 2,
+-  timeoutMs: 500,
++  timeoutMs: 3000,
+   name: "session-store",
+ };
+ 
+diff --git a/src/services/sms-gateway.ts b/src/services/sms-gateway.ts
+index 83fd09e..5688e82 100644
+--- a/src/services/sms-gateway.ts
++++ b/src/services/sms-gateway.ts
+@@ -1,7 +1,7 @@
+ // sms-gateway service client settings.
+ export const config = {
+   retries: 4,
+-  timeoutMs: 4500,
++  timeoutMs: 6000,
+   name: "sms-gateway",
+ };
+ 
+diff --git a/src/services/user-profile.ts b/src/services/user-profile.ts
+index 19334e4..db1ffd3 100644
+--- a/src/services/user-profile.ts
++++ b/src/services/user-profile.ts
+@@ -2,7 +2,7 @@
+ /* Previously: timeoutMs: 2000, retries: 1 */
+ export const config = {
+   name: "user-profile",
+-  timeoutMs: 7750,
++  timeoutMs: 9000,
+   retries: 6,
+   legacyTimeoutMs: 6_000,
+ };
+diff --git a/src/services/webhook-relay.ts b/src/services/webhook-relay.ts
+index 1783e62..b3c5daa 100644
+--- a/src/services/webhook-relay.ts
++++ b/src/services/webhook-relay.ts
+@@ -2,7 +2,7 @@
+ /* Previously: timeoutMs: 4000, retries: 1 */
+ export const config = {
+   name: "webhook-relay",
+-  timeoutMs: 3000,
++  timeoutMs: 3750,
+   retries: 2,
+   backoffMs: 750,
+ };

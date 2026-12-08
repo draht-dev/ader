@@ -1,0 +1,5 @@
+model=anthropic/claude-haiku-5-5:low modes=codeh repeats=3 budget=0.30
+draht=2026.12.8-1
+host=Linux 7.2.4 x86_64
+2026-12-09T00:11:13+01:00
+total cost $0.038923

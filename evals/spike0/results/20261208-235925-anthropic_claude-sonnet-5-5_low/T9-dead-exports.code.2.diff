@@ -1,0 +1,42 @@
+diff --git a/ANSWER.txt b/ANSWER.txt
+new file mode 100644
+index 0000000..287042e
+--- /dev/null
++++ b/ANSWER.txt
+@@ -0,0 +1,36 @@
++src/gen/m112.ts:bucketEntry7
++src/gen/m112.ts:countBy
++src/gen/m112.ts:decodeId
++src/gen/m112.ts:lookup
++src/gen/m113.ts:clampValue
++src/gen/m113.ts:reduceEntry9
++src/gen/m113.ts:scoreEntry
++src/gen/m114.ts:bucketBatch
++src/gen/m114.ts:joinParts
++src/gen/m114.ts:merge
++src/gen/m114.ts:mixGroup9
++src/gen/m114.ts:probeToken
++src/gen/m114.ts:slugify
++src/gen/m114.ts:splitParts
++src/gen/m115.ts:encodeId
++src/gen/m115.ts:fromKey
++src/gen/m115.ts:padSlot
++src/gen/m116.ts:limitSlot5
++src/gen/m116.ts:parseRow
++src/gen/m116.ts:probeSlot
++src/gen/m116.ts:withDefaults
++src/gen/m117.ts:bucketSlot3
++src/gen/m117.ts:shiftBatch6
++src/gen/m117.ts:trimBatch2
++src/gen/m118.ts:bucketBatch
++src/gen/m118.ts:dedupe
++src/gen/m118.ts:reduceSlot
++src/gen/m118.ts:reduceToken9
++src/gen/m118.ts:scoreFrame
++src/gen/m119.ts:dedupe
++src/gen/m119.ts:hashOf
++src/gen/m119.ts:joinParts
++src/gen/m119.ts:mixFrame8
++src/gen/m119.ts:normalize
++src/gen/m119.ts:padBatch
++src/gen/m119.ts:saveSlot7

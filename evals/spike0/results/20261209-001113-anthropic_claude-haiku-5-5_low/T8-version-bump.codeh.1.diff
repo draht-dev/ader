@@ -1,0 +1,46 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index b4ddc66..8f86c36 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,5 +1,9 @@
+ # Changelog
+ 
++## 1.5.0
++
++- Bump version to 1.5.0 for release.
++
+ ## 1.4.2
+ 
+ - Fix rounding in `vatIncluded` for amounts below one euro.
+diff --git a/docs/README.md b/docs/README.md
+index 2dbecdb..b11da90 100644
+--- a/docs/README.md
++++ b/docs/README.md
+@@ -2,7 +2,7 @@
+ 
+ Small shop helpers: money in integer cents, stock reservations, cart and checkout.
+ 
+-Current version: 1.4.2
++Current version: 1.5.0
+ 
+ ## Modules
+ 
+diff --git a/package.json b/package.json
+index 1bbacb8..624bfc6 100644
+--- a/package.json
++++ b/package.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "shopkit",
+-  "version": "1.4.2",
++  "version": "1.5.0",
+   "private": true,
+   "type": "module",
+   "scripts": {
+diff --git a/src/version.ts b/src/version.ts
+index 1e4e9be..5661c59 100644
+--- a/src/version.ts
++++ b/src/version.ts
+@@ -1 +1 @@
+-export const VERSION = "1.4.2";
++export const VERSION = "1.5.0";

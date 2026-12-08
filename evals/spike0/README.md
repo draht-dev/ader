@@ -8,7 +8,7 @@ standard tools? Measured with the existing draht codemode before any Rust is wri
 
 - `base/` a small TypeScript shop library (money, stock, cart, 8 modules with a
   deprecated logger, a 3000-line access log), `bun test`, all green.
-- `tasks/T*/` one task each: `prompt.txt` (verbatim from ops#198), `setup.sh`
+- `tasks/T*/` one task each (T1–T8 from ops#198; T9–T11 are the harder follow-up: dead exports across 120 modules with colliding names, an aggregation over 60 order files, a computed edit in 40 service files; their fixtures are generated deterministically by `lib/t*-gen.mjs` in `setup.sh`): `prompt.txt` (verbatim from ops#198), `setup.sh`
   (applied before the start commit), `check.sh` (objective pass/fail),
   `solution.sh` (reference).
 - `prepare.sh` fresh workdir per run, committed and tagged `start`.
@@ -25,6 +25,7 @@ standard tools? Measured with the existing draht codemode before any Rust is wri
 | `std` | `read,bash,edit,write` | none |
 | `code` | `read,bash,edit,write,codemode` | `codemode.mode = "only"`: the model sees only `codemode`, the built-ins are reachable as `tools.*` |
 | `code0` | `codemode` | same, literal variant |
+| `codeh` | as `code` | plus `--append-system-prompt lib/codemode-hint.txt`: compute in the script, no Node, shell only for programs |
 
 Codemode runs need `.draht/permissions.yml` with `codemode: allow`. In draht's
 default `auto` permission mode, codemode otherwise asks for approval and headless

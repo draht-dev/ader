@@ -1,0 +1,3 @@
+files needing a change: 15
+ok: all service files match byte for byte
+FAIL: changed paths differ from the files that should change: [fix-timeouts.tmp.ts src/services/auth.ts src/services/billing.ts src/services/coupons.ts src/services/currency-rates.ts src/services/image-resize.ts src/services/ledger.ts src/services/loyalty.ts src/services/media-upload.ts src/services/report-export.ts src/services/reviews.ts src/services/search-index.ts src/services/session-store.ts src/services/sms-gateway.ts src/services/user-profile.ts src/services/webhook-relay.ts ]

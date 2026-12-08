@@ -1,0 +1,199 @@
+diff --git a/agg.cjs b/agg.cjs
+new file mode 100644
+index 0000000..d896ec5
+--- /dev/null
++++ b/agg.cjs
+@@ -0,0 +1,48 @@
++const fs = require("fs");
++const path = require("path");
++
++const dir = "data/orders";
++const files = fs.readdirSync(dir).filter((f) => f.endsWith(".json")).sort();
++
++const st = {}, cur = {}, keys = {}, ik = {};
++let mism = 0, bad = 0;
++const docs = [];
++for (const f of files) {
++  const j = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
++  docs.push(j);
++  if (j.date + ".json" !== f) mism++;
++  for (const o of j.orders) {
++    const s = JSON.stringify(o.status); st[s] = (st[s] || 0) + 1;
++    const c = JSON.stringify(o.currency); cur[c] = (cur[c] || 0) + 1;
++    for (const k of Object.keys(o)) keys[k] = (keys[k] || 0) + 1;
++    for (const it of o.items) {
++      for (const k of Object.keys(it)) ik[k] = (ik[k] || 0) + 1;
++      if (!Number.isInteger(it.qty) || !Number.isInteger(it.unit_cents)) bad++;
++    }
++    if ("discount_cents" in o && !Number.isInteger(o.discount_cents)) bad++;
++  }
++}
++console.log(JSON.stringify({ st, cur, keys, ik, mism, bad }));
++
++docs.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
++const latest = new Map();
++for (const j of docs) for (const o of j.orders) latest.set(o.id, o);
++
++const per = new Map();
++for (const o of latest.values()) {
++  if (o.status !== "paid") continue;
++  const gross = o.items.reduce((s, it) => s + it.qty * it.unit_cents, 0);
++  const rev = gross - (o.discount_cents ?? 0);
++  const p = per.get(o.customer) ?? { customer: o.customer, revenue_cents: 0, orders: 0 };
++  p.revenue_cents += rev;
++  p.orders += 1;
++  per.set(o.customer, p);
++}
++
++const top = [...per.values()]
++  .sort((a, b) => b.revenue_cents - a.revenue_cents || (a.customer < b.customer ? -1 : a.customer > b.customer ? 1 : 0))
++  .slice(0, 5);
++
++fs.mkdirSync("out", { recursive: true });
++fs.writeFileSync("out/top-customers.json", JSON.stringify(top, null, 2) + "\n");
++console.log(JSON.stringify(top, null, 2));
+diff --git a/aggregate.js b/aggregate.js
+new file mode 100644
+index 0000000..a6abd9d
+--- /dev/null
++++ b/aggregate.js
+@@ -0,0 +1,49 @@
++const fs = require("fs");
++const path = require("path");
++
++const dir = "data/orders";
++const files = fs.readdirSync(dir).filter((f) => f.endsWith(".json")).sort();
++
++const st = {}, cur = {}, keys = {}, ik = {};
++let mism = 0, bad = 0;
++const docs = [];
++for (const f of files) {
++  const j = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
++  docs.push(j);
++  if (j.date + ".json" !== f) mism++;
++  for (const o of j.orders) {
++    const s = JSON.stringify(o.status); st[s] = (st[s] || 0) + 1;
++    const c = JSON.stringify(o.currency); cur[c] = (cur[c] || 0) + 1;
++    for (const k of Object.keys(o)) keys[k] = (keys[k] || 0) + 1;
++    for (const it of o.items) {
++      for (const k of Object.keys(it)) ik[k] = (ik[k] || 0) + 1;
++      if (!Number.isInteger(it.qty) || !Number.isInteger(it.unit_cents)) bad++;
++    }
++    if ("discount_cents" in o && !Number.isInteger(o.discount_cents)) bad++;
++  }
++}
++console.log({ st, cur, keys, ik, mism, bad });
++
++// Latest version per id: sort by date ascending, later overrides earlier
++docs.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
++const latest = new Map();
++for (const j of docs) for (const o of j.orders) latest.set(o.id, o);
++
++const per = new Map();
++for (const o of latest.values()) {
++  if (o.status !== "paid") continue;
++  const gross = o.items.reduce((s, it) => s + it.qty * it.unit_cents, 0);
++  const rev = gross - (o.discount_cents ?? 0);
++  const p = per.get(o.customer) ?? { customer: o.customer, revenue_cents: 0, orders: 0 };
++  p.revenue_cents += rev;
++  p.orders += 1;
++  per.set(o.customer, p);
++}
++
++const top = [...per.values()]
++  .sort((a, b) => b.revenue_cents - a.revenue_cents || (a.customer < b.customer ? -1 : a.customer > b.customer ? 1 : 0))
++  .slice(0, 5);
++
++fs.mkdirSync("out", { recursive: true });
++fs.writeFileSync("out/top-customers.json", JSON.stringify(top, null, 2) + "\n");
++console.log(JSON.stringify(top, null, 2));
+diff --git a/aggregate.py b/aggregate.py
+new file mode 100644
+index 0000000..942342d
+--- /dev/null
++++ b/aggregate.py
+@@ -0,0 +1,51 @@
++import json, glob, os, collections
++
++files = sorted(glob.glob("data/orders/*.json"))
++
++# Inspect data quirks
++st = collections.Counter(); cur = collections.Counter(); keys = collections.Counter(); ik = collections.Counter()
++mism = 0; bad = 0
++for f in files:
++    j = json.load(open(f))
++    if j["date"] + ".json" != os.path.basename(f):
++        mism += 1
++    for o in j["orders"]:
++        st[repr(o.get("status"))] += 1
++        cur[repr(o.get("currency"))] += 1
++        keys.update(o.keys())
++        for it in o["items"]:
++            ik.update(it.keys())
++            if not (isinstance(it["qty"], int) and isinstance(it["unit_cents"], int)):
++                bad += 1
++        if "discount_cents" in o and not isinstance(o["discount_cents"], int):
++            bad += 1
++print("status", st)
++print("currency", cur)
++print("order keys", keys)
++print("item keys", ik)
++print("filename/date mismatches", mism, "bad numeric", bad)
++
++# Latest version per order id: files sorted by date ascending, later overrides
++latest = {}
++for f in files:
++    j = json.load(open(f))
++    for o in j["orders"]:
++        latest[o["id"]] = (j["date"], o)
++
++per = collections.defaultdict(lambda: [0, 0])
++for oid, (_, o) in latest.items():
++    if o.get("status") != "paid":
++        continue
++    rev = sum(it["qty"] * it["unit_cents"] for it in o["items"]) - o.get("discount_cents", 0)
++    per[o["customer"]][0] += rev
++    per[o["customer"]][1] += 1
++
++rows = [{"customer": c, "revenue_cents": r, "orders": n} for c, (r, n) in per.items()]
++rows.sort(key=lambda x: (-x["revenue_cents"], x["customer"]))
++top = rows[:5]
++
++os.makedirs("out", exist_ok=True)
++with open("out/top-customers.json", "w") as fh:
++    json.dump(top, fh, indent=2)
++    fh.write("\n")
++print(json.dumps(top, indent=2))
+diff --git a/out/top-customers.json b/out/top-customers.json
+new file mode 100644
+index 0000000..33d8599
+--- /dev/null
++++ b/out/top-customers.json
+@@ -0,0 +1,27 @@
++[
++  {
++    "customer": "c-0462",
++    "revenue_cents": 492944,
++    "orders": 18
++  },
++  {
++    "customer": "c-0020",
++    "revenue_cents": 472452,
++    "orders": 21
++  },
++  {
++    "customer": "c-0111",
++    "revenue_cents": 404875,
++    "orders": 25
++  },
++  {
++    "customer": "c-0202",
++    "revenue_cents": 394398,
++    "orders": 21
++  },
++  {
++    "customer": "c-0215",
++    "revenue_cents": 387884,
++    "orders": 19
++  }
++]

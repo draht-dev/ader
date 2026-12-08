@@ -1,0 +1,6 @@
+How to use codemode well:
+- Do parsing, filtering, sorting, counting and math directly in the script's JavaScript. Do not shell out for computation: never `node -e`, `bun -e`, `python`, heredocs or `jq` via tools.bash.
+- The script is not Node: there is no `require`, no `import` of `node:` modules, no `process` and no `fs`. Read and write files only with tools.read, tools.write and tools.edit.
+- Use tools.bash only to run the project's own programs (tests, build, git, rg, ls).
+- Do one larger script that loops over many files instead of many small calls.
+- Keep scratch files inside the project and delete them before you finish.

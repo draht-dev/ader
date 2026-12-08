@@ -1,0 +1,23 @@
+diff --git a/out/slow.json b/out/slow.json
+new file mode 100644
+index 0000000..56dfc98
+--- /dev/null
++++ b/out/slow.json
+@@ -0,0 +1,17 @@
++[
++  {
++    "path": "/api/search",
++    "p95_ms": 706,
++    "count": 109
++  },
++  {
++    "path": "/api/checkout",
++    "p95_ms": 639,
++    "count": 89
++  },
++  {
++    "path": "/api/login",
++    "p95_ms": 543,
++    "count": 37
++  }
++]

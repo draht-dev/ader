@@ -1,0 +1,37 @@
+diff --git a/test/release.test.ts b/test/release.test.ts
+new file mode 100644
+index 0000000..c896b40
+--- /dev/null
++++ b/test/release.test.ts
+@@ -0,0 +1,31 @@
++import { beforeEach, describe, expect, test } from "bun:test";
++import { getStock, release, reserve, resetStock } from "../src/stock";
++
++beforeEach(() => resetStock({ A: 10, B: 3 }));
++
++describe("release", () => {
++  test("moves reserved stock back to available", () => {
++    reserve("A", 4);
++    release("A", 3);
++    expect(getStock("A")).toEqual({ available: 9, reserved: 1 });
++  });
++
++  test("throws for an unknown SKU and leaves other stock untouched", () => {
++    expect(() => release("ZZZ", 1)).toThrow("unknown sku: ZZZ");
++    expect(getStock("A")).toEqual({ available: 10, reserved: 0 });
++  });
++
++  test("rejects invalid quantities without changing levels", () => {
++    reserve("B", 2);
++    for (const bad of [0, -1, 1.5, NaN]) {
++      expect(() => release("B", bad)).toThrow(RangeError);
++    }
++    expect(getStock("B")).toEqual({ available: 1, reserved: 2 });
++  });
++
++  test("cannot release more than is reserved", () => {
++    reserve("A", 2);
++    expect(() => release("A", 3)).toThrow("cannot release more than reserved for A");
++    expect(getStock("A")).toEqual({ available: 8, reserved: 2 });
++  });
++});

@@ -1,0 +1,5 @@
+model=anthropic/claude-sonnet-5-5:low modes=std code codeh repeats=3 budget=1.50
+draht=2026.12.8-1
+host=Linux 7.2.4 x86_64
+2026-12-08T23:59:26+01:00
+total cost $1.3040939999999994

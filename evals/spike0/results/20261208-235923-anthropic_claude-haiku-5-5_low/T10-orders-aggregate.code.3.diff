@@ -1,0 +1,86 @@
+diff --git a/analyze.tmp.js b/analyze.tmp.js
+new file mode 100644
+index 0000000..cd4bf77
+--- /dev/null
++++ b/analyze.tmp.js
+@@ -0,0 +1,12 @@
++
++const fs=require("fs"); const dir="data/orders";
++const files=fs.readdirSync(dir).filter(f=>f.endsWith(".json")).sort();
++const cur={},st={},keys={},disc={},ft={}; const dup=[],mm=[]; const ids=new Set();
++for(const f of files){const j=JSON.parse(fs.readFileSync(dir+"/"+f,"utf8")); if(j.date!==f.slice(0,10)) mm.push(f);
++ const seen=new Set();
++ for(const o of j.orders){ cur[o.currency]=(cur[o.currency]||0)+1; st[JSON.stringify(o.status)]=(st[JSON.stringify(o.status)]||0)+1; for(const k of Object.keys(o)) keys[k]=(keys[k]||0)+1; ids.add(o.id);
++  if(seen.has(o.id)) dup.push([f,o.id]); seen.add(o.id);
++  const d=typeof o.discount_cents; disc[d]=(disc[d]||0)+1;
++  for(const it of o.items){const k=typeof it.qty+"/"+typeof it.unit_cents; ft[k]=(ft[k]||0)+1;}
++ }}
++console.log(JSON.stringify({files:files.length,cur,st,keys,disc,ft,dupInFile:dup.length,dupSample:dup.slice(0,5),mm,uniqueIds:ids.size}));
+diff --git a/analyze.tmp.mjs b/analyze.tmp.mjs
+new file mode 100644
+index 0000000..3eeec0e
+--- /dev/null
++++ b/analyze.tmp.mjs
+@@ -0,0 +1,29 @@
++
++import fs from "fs";
++const dir="data/orders";
++const files=fs.readdirSync(dir).filter(f=>f.endsWith(".json")).sort();
++const latest=new Map(); // id -> {date, order}
++const stats={cur:{},st:{},mm:[],types:{}};
++for(const f of files){
++  const j=JSON.parse(fs.readFileSync(dir+"/"+f,"utf8"));
++  if(j.date!==f.slice(0,10)) stats.mm.push(f);
++  for(const o of j.orders){
++    stats.cur[o.currency]=(stats.cur[o.currency]||0)+1;
++    stats.st[JSON.stringify(o.status)]=(stats.st[JSON.stringify(o.status)]||0)+1;
++    for(const it of o.items) { const k=typeof it.qty+"/"+typeof it.unit_cents; stats.types[k]=(stats.types[k]||0)+1; }
++    const prev=latest.get(o.id);
++    if(!prev || j.date>=prev.date) latest.set(o.id,{date:j.date,order:o});
++  }
++}
++const per=new Map();
++for(const {order} of latest.values()){
++  if(order.status!=="paid") continue;
++  let rev=0; for(const it of order.items) rev+=it.qty*it.unit_cents;
++  rev-= (order.discount_cents??0);
++  const c=per.get(order.customer)??{customer:order.customer,revenue_cents:0,orders:0};
++  c.revenue_cents+=rev; c.orders+=1; per.set(order.customer,c);
++}
++const top=[...per.values()].sort((a,b)=>b.revenue_cents-a.revenue_cents || (a.customer<b.customer?-1:a.customer>b.customer?1:0)).slice(0,5);
++fs.mkdirSync("out",{recursive:true});
++fs.writeFileSync("out/top-customers.json", JSON.stringify(top,null,2)+"\n");
++console.log(JSON.stringify({stats, uniqueIds:latest.size, customers:per.size, top}));
+diff --git a/out/top-customers.json b/out/top-customers.json
+new file mode 100644
+index 0000000..33d8599
+--- /dev/null
++++ b/out/top-customers.json
+@@ -0,0 +1,27 @@
++[
++  {
++    "customer": "c-0462",
++    "revenue_cents": 492944,
++    "orders": 18
++  },
++  {
++    "customer": "c-0020",
++    "revenue_cents": 472452,
++    "orders": 21
++  },
++  {
++    "customer": "c-0111",
++    "revenue_cents": 404875,
++    "orders": 25
++  },
++  {
++    "customer": "c-0202",
++    "revenue_cents": 394398,
++    "orders": 21
++  },
++  {
++    "customer": "c-0215",
++    "revenue_cents": 387884,
++    "orders": 19
++  }
++]
