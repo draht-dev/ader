@@ -1,0 +1,15 @@
+[package]
+name = "ader"
+version = "0.0.1"
+edition = "2021"
+description = "Minimal, fast coding-agent harness with exactly one tool: codemode"
+repository = "https://github.com/draht-dev/ader"
+license = "UNLICENSED"
+publish = false
+
+[dependencies]
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
