@@ -13,10 +13,10 @@ Expected: 150
 Received: 149
 
       at <anonymous> (/tmp/claude-1000/-srv-work-draht-ader/61f6fb84-bcd6-4b98-a665-c05d2c2467f4/scratchpad/main/rescore/test/money.test.ts:17:32)
-(fail) money > percentOf rounds half up [0.20ms]
+(fail) money > percentOf rounds half up [0.28ms]
 
  16 pass
  2 fail
  29 expect() calls
-Ran 18 tests across 4 files. [9.00ms]
+Ran 18 tests across 4 files. [13.00ms]
 FAIL: bun test

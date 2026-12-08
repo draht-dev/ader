@@ -2,6 +2,7 @@
 START=start
 fail() { echo "FAIL: $*"; exit 1; }
 ok() { echo "ok: $*"; }
+git rev-parse -q --verify "$START^{commit}" >/dev/null || fail "tag $START missing"
 tests_green() { bun test >/tmp/.spike-test.$$ 2>&1 || { tail -20 /tmp/.spike-test.$$; rm -f /tmp/.spike-test.$$; fail "bun test"; }; rm -f /tmp/.spike-test.$$; ok "bun test"; }
 build_ok() { bun build ./src/index.ts --target=bun --outdir="$(mktemp -d)" >/dev/null 2>&1 || fail "bun build"; ok "bun build"; }
 unchanged() { git diff --quiet "$START" -- "$@" || fail "changed: $(git diff --name-only "$START" -- "$@" | tr '\n' ' ')"; ok "unchanged: $*"; }
@@ -12,11 +13,14 @@ changed_paths() { { git diff --name-only "$START"; git ls-files --others --exclu
 # scratch: noted in SCRATCH, and finish() then exits 3 (answer correct, tree not clean).
 SCRATCH=""
 clean_except() {
-  local extra p modified=""
-  extra=$(changed_paths | grep -vxF -f <(printf '%s\n' "$@") || true)
-  [ -z "$extra" ] && { ok "nothing else changed"; return 0; }
-  for p in $extra; do git cat-file -e "$START:$p" 2>/dev/null && modified="$modified $p"; done
+  local p e skip modified="" scratch=""
+  while IFS= read -r -d '' p; do
+    skip=; for e in "$@"; do [ "$p" = "$e" ] && skip=1; done; [ -n "$skip" ] || modified="$modified $p"
+  done < <(git diff --name-only -z "$START")
   [ -z "$modified" ] || fail "other files changed:$modified"
-  SCRATCH=$(echo $extra); echo "scratch files left: $SCRATCH"
+  while IFS= read -r -d '' p; do
+    skip=; for e in "$@"; do [ "$p" = "$e" ] && skip=1; done; [ -n "$skip" ] || scratch="$scratch $p"
+  done < <(git ls-files --others --exclude-standard -z)
+  if [ -z "$scratch" ]; then ok "nothing else changed"; else SCRATCH="${scratch# }"; echo "scratch files left: $SCRATCH"; fi
 }
 finish() { [ -z "$SCRATCH" ] || { echo "SCRATCH: answer correct, tree not clean"; exit 3; }; exit 0; }

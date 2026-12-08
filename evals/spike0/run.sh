@@ -34,7 +34,7 @@ for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
   (cd "$W" && timeout 900 "$DRAHT" --no-session --no-mcp --mode json -a --model "$MODEL" --tools "$TOOLS" ${EXTRA[@]+"${EXTRA[@]}"} -p "$(cat "$KIT/tasks/$t/prompt.txt")" > "$EV" 2> "$OUT/$ID.err" < /dev/null)
   WALL=$(node -e "console.log((($(date +%s.%N))-($S)).toFixed(1))")
   (cd "$W" && bash "$KIT/tasks/$t/check.sh" > "$OUT/$ID.check" 2>&1); case $? in 0) P=PASS;; 3) P=SCRATCH;; *) P=FAIL;; esac
-  (cd "$W" && git add -A >/dev/null 2>&1; git diff --cached --stat start > "$OUT/$ID.diffstat" 2>&1; git diff --cached start > "$OUT/$ID.diff" 2>&1)
+  (cd "$W" && git add -A >/dev/null 2>&1; git diff --cached --stat start > "$OUT/$ID.diffstat" 2>&1; git diff --cached --binary start > "$OUT/$ID.diff" 2>/dev/null)
   M=$(node "$KIT/lib/metrics.mjs" "$EV")
   ROW=$(echo "$M" | node -e 'const r=JSON.parse(require("fs").readFileSync(0));console.log([r.turns,r.input,r.cacheRead,r.output,r.costUsd,JSON.stringify(r.toolCalls),r.codemodeFailed,r.stopReason].join("\t"))')
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$t" "$m" "$rep" "$P" "$WALL" "$ROW" | tee -a "$OUT/results.tsv"
