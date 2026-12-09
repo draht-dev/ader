@@ -1,8 +1,0 @@
-ok: unchanged: src
-ok: new test file(s): test/release.test.ts
-ok: unchanged: test/money.test.ts test/cart.test.ts test/stock.test.ts test/misc.test.ts
-ok: 8 tests pass
-ok: mutation 1 caught
-ok: mutation 2 caught
-ok: unchanged: src
-ok: bun test

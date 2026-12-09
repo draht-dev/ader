@@ -36,9 +36,11 @@ cargo run
 
 ## Evals
 
-[`evals/spike0`](evals/spike0) holds the Spike 0 kit: 8 small coding tasks with
-objective checks, run against draht with its 4 standard tools and with codemode
-only. It becomes ader's eval suite later.
+[`evals/spike0`](evals/spike0) holds the Spike 0 kit: 11 small coding tasks with
+objective checks (T9–T11 are the harder ones), run against draht with its 4 standard tools,
+with codemode only, and with codemode plus a prompt hint. It becomes ader's eval suite later.
+Results: [draht-dev/ops#198](https://github.com/draht-dev/ops/issues/198); raw data on the
+branch of [draht-dev/ader#20](https://github.com/draht-dev/ader/pull/20).
 
 ## License
 

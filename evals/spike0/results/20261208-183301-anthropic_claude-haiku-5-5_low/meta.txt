@@ -1,5 +1,0 @@
-model=anthropic/claude-haiku-5-5:low modes=code0 repeats=1 budget=0.20
-draht=2026.12.8-1
-host=Linux 7.2.4 x86_64
-2026-12-08T18:33:01+01:00
-total cost $0.0024619999999999998

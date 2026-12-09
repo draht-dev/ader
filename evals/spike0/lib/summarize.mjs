@@ -1,9 +1,12 @@
 // Aggregate results.tsv files: node summarize.mjs results/<run>/results.tsv [...]
-import { readFileSync } from "node:fs";
+// Uses results.tsv.rescored (from rescore.sh) when present. "pass" is strict; "answer ok" also counts SCRATCH
+// (correct answer, but new scratch files left in the tree).
+import { existsSync, readFileSync } from "node:fs";
 const rows = [];
 for (const f of process.argv.slice(2)) {
   const model = (readFileSync(f.replace(/results\.tsv$/, "meta.txt"), "utf8").match(/model=(\S+)/) ?? [])[1] ?? "?";
-  const [head, ...lines] = readFileSync(f, "utf8").trim().split("\n");
+  const src = existsSync(f + ".rescored") ? f + ".rescored" : f;
+  const [head, ...lines] = readFileSync(src, "utf8").trim().split("\n");
   const cols = head.split("\t");
   for (const l of lines) {
     const v = l.split("\t"); if (v.length < cols.length) continue;
@@ -16,9 +19,10 @@ const group = (keyf) => { const m = new Map(); for (const r of rows) { const k =
 const line = (k, rs) => {
   const pass = rs.filter((r) => r.pass === "PASS").length;
   const tok = rs.map((r) => num(r.input) + num(r.cache_read) + num(r.output));
-  return `| ${k} | ${pass}/${rs.length} | ${med(rs.map((r) => num(r.wall_s))).toFixed(1)} | ${med(rs.map((r) => num(r.turns)))} | ${Math.round(med(tok))} | ${Math.round(med(rs.map((r) => num(r.output))))} | ${rs.reduce((a, r) => a + num(r.cost_usd), 0).toFixed(4)} | ${rs.reduce((a, r) => a + num(r.codemode_failed), 0)} |`;
+  const ans = rs.filter((r) => r.pass === "PASS" || r.pass === "SCRATCH").length;
+  return `| ${k} | ${pass}/${rs.length} | ${ans}/${rs.length} | ${med(rs.map((r) => num(r.wall_s))).toFixed(1)} | ${med(rs.map((r) => num(r.turns)))} | ${Math.round(med(tok))} | ${Math.round(med(rs.map((r) => num(r.output))))} | ${rs.reduce((a, r) => a + num(r.cost_usd), 0).toFixed(4)} | ${rs.reduce((a, r) => a + num(r.codemode_failed), 0)} |`;
 };
-const H = "| | pass | wall s (median) | turns (median) | tokens in+cache+out (median) | output tokens (median) | cost USD (sum) | failed scripts |\n|---|---|---|---|---|---|---|---|";
+const H = "| | pass | answer ok | wall s (median) | turns (median) | tokens in+cache+out (median) | output tokens (median) | cost USD (sum) | failed scripts |\n|---|---|---|---|---|---|---|---|---|";
 console.log("### Per model and mode\n\n" + H);
 for (const [k, rs] of group((r) => `${r.model} ${r.mode}`)) console.log(line(k, rs));
 console.log("\n### Per task\n\n" + H);

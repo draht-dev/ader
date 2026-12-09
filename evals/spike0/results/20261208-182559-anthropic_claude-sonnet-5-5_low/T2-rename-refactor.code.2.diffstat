@@ -1,5 +1,0 @@
- src/cart.ts        |  4 ++--
- src/checkout.ts    |  4 ++--
- src/money.ts       |  2 +-
- test/money.test.ts | 12 ++++++------
- 4 files changed, 11 insertions(+), 11 deletions(-)

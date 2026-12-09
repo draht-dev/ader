@@ -1,3 +1,0 @@
-task	mode	rep	pass	wall_s	turns	input	cache_read	output	cost_usd	tools	codemode_failed	stop
-T1-fix-failing-test	code0	1	FAIL	12.2	7	16	14262	1559	0.001354	{"codemode":6}	1	stop
-T3-grep-and-edit	code0	1	FAIL	13.3	8	18	17020	1313	0.001108	{"codemode":7}	2	stop

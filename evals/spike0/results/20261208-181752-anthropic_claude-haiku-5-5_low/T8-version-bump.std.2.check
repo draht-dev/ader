@@ -1,6 +1,0 @@
-ok: exactly 4 files changed
-ok: package.json
-ok: version.ts
-ok: docs/README.md
-ok: changelog
-ok: bun test
