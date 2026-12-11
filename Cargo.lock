@@ -86,6 +86,7 @@ dependencies = [
  "ader-engine",
  "ader-hooks",
  "ignore",
+ "percent-encoding",
  "rustix",
  "serde",
  "serde_json",

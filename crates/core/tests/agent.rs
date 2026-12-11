@@ -365,6 +365,36 @@ fn system_prompt_has_system_text_declarations_and_config_section() {
 }
 
 #[test]
+fn discover_omitted_signatures_without_changing_the_prefix_or_exposing_another_tool() {
+    let mut h = Harness::new();
+    let default = Prefix::new(&h.config);
+    h.config.budget.declaration_tokens = 0;
+    let compact = Prefix::new(&h.config);
+    assert_ne!(compact.hash, default.hash);
+    assert!(!compact.system[0].text.contains("read(args:"));
+    assert!(compact.system[0].text.contains("fs.read"));
+    let code = "return [api(), typeof tools.api, await api(['fs.read', 'exec']), await api('fs')]";
+    let run = h.run(vec![ok(script("t1", code)), ok(done("ok"))]);
+    assert_eq!(run.report.scripts_failed, 0);
+    for request in &run.requests {
+        assert_eq!(request.tool, compact.tool);
+        assert_eq!(request.system, compact.system);
+    }
+    let output = last_tool_results(&run.requests[1])[0].1;
+    let (_, json) = output.split_once('\n').unwrap();
+    let result: Value = serde_json::from_str(json).unwrap();
+    assert_eq!(result[0].as_array().unwrap().len(), 6);
+    assert_eq!(result[1], "undefined");
+    let requested = result[2].as_str().unwrap();
+    assert_eq!(requested.matches("tools.fs.read(args:").count(), 2);
+    assert!(requested.contains("tools.exec(args:"));
+    assert!(!requested.contains("tools.fs.write("));
+    let namespace = result[3].as_str().unwrap();
+    assert!(namespace.contains("tools.fs.write("));
+    assert!(!namespace.contains("tools.exec("));
+}
+
+#[test]
 fn endless_script_fails_naming_the_budget_and_the_loop_continues() {
     let mut h = Harness::new();
     h.config.budget.script_s = 1;

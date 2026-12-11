@@ -6,10 +6,12 @@
 //! can do anything the user can.
 
 mod args;
+mod discovery;
 mod exec;
 mod fs;
 mod gitconfig;
 mod paths;
+mod schema;
 
 use std::ffi::OsStr;
 use std::io;
@@ -25,9 +27,8 @@ use crate::exec::{ExecEnv, Program, SpillBudget, DEFAULT_SPILL_BUDGET};
 use crate::fs::FileLimit;
 use crate::paths::Sandbox;
 
-/// TypeScript declarations of the host functions, for the system prompt. Hand-written; the
-/// test below only checks that every function is named.
-pub const DECLARATIONS: &str = include_str!("declarations.d.ts");
+pub use discovery::declarations;
+pub use schema::schema_to_type;
 
 const FUNCTIONS: [&str; 6] = ["fs.read", "fs.write", "fs.remove", "fs.rename", "fs.list", "exec"];
 
@@ -99,6 +100,13 @@ impl Host for ToolHost {
         let limit = self.limit;
         let call = |spec: &Spec, truncate| Call { function, log_args: args::log_args(spec, &args), truncate };
         match function {
+            // A discovery global, not another callable under `tools` or a provider tool.
+            "api" => self.pipeline.run(
+                &Call { function, log_args: Value::Null, truncate: &[] },
+                || Ok(()),
+                |_| Ok(()),
+                |()| discovery::discover(&args),
+            ),
             "fs.read" => self.pipeline.run(
                 &call(&fs::READ, &[]),
                 || fs::read_policy(sb, &args),
@@ -159,11 +167,12 @@ mod tests {
     fn declarations_name_every_host_function() {
         let dir = tempfile::tempdir().unwrap();
         let host = ToolHost::new(dir.path().to_path_buf(), &Config::default(), Redactor::default()).unwrap();
+        let text = declarations(Config::default().budget.declaration_tokens);
         for name in host.functions() {
             let method = name.rsplit('.').next().unwrap_or(&name);
-            assert!(DECLARATIONS.contains(&format!("{method}(args")), "{name} is not declared");
+            assert!(text.contains(&format!("{method}(args")), "{name} is not declared");
             if let Some((object, _)) = name.split_once('.') {
-                assert!(DECLARATIONS.contains(&format!("{object}: {{")), "{object} is not declared");
+                assert!(text.contains(&format!("{object}: {{")), "{object} is not declared");
             }
         }
     }

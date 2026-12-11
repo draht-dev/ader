@@ -4,7 +4,7 @@
 
 use ader_config::Config;
 use ader_llm::{SystemBlock, Tool};
-use ader_tools::DECLARATIONS;
+use ader_tools::declarations;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -27,7 +27,7 @@ pub fn tool_description(hint: bool) -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Prefix {
     pub tool: Tool,
-    /// Block 1: static per version and hint setting. Block 2: static per project config.
+    /// Block 1: static per version and declaration budget. Block 2: static per project config.
     /// Both carry a cache breakpoint.
     pub system: Vec<SystemBlock>,
     /// SHA-256 (hex) over the serialized tool and system blocks.
@@ -51,8 +51,9 @@ impl Prefix {
                 "additionalProperties": false
             }),
         };
+        let types = declarations(config.budget.declaration_tokens);
         let system = vec![
-            SystemBlock { text: format!("{SYSTEM}\n{DECLARATIONS}"), cache: true },
+            SystemBlock { text: format!("{SYSTEM}\n{types}"), cache: true },
             SystemBlock { text: config.prompt_section(), cache: true },
         ];
         let hash = hash(&tool, &system);
