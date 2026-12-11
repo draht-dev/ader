@@ -34,6 +34,8 @@ check "solve: row"        "$(col 1,2,4,6,7,8,9,10 | tr '\t' ' ')" "$TASK ader PA
 check "solve: tools"      "$(col 11)" '{"codemode":1}'
 check "solve: failed"     "$(col 12)" 0
 check "solve: stop"       "$(col 13)" end_turn
+cp "$R/results.tsv" "$T/results.tsv"
+check "gate without cache.tsv: budget tokens unknown" "$(node "$KIT/lib/gate-table.mjs" "$T/results.tsv" | grep -F " $TASK |" | cut -d'|' -f7,8)" " 3250 | - "
 for f in jsonl out err check diff; do [ -s "$R/$TASK.ader.1.$f" ] || { echo "BAD  solve: $f copy missing or empty"; bad=1; }; done
 check "solve: session type" "$(sed -n 1p "$R/$TASK.ader.1.jsonl" | node -pe 'JSON.parse(require("fs").readFileSync(0)).type')" session
 check "solve: stdout"     "$(cat "$R/$TASK.ader.1.out")" "Done."
@@ -113,8 +115,8 @@ check "gate no key: exit" "$rc" 1
 check "gate no key: announces 51 runs" "$(echo "$NOKEY" | grep -c '42 runs for the main tasks.*9 runs for the B tasks.* = 51 runs')" 1
 mkdir -p "$T/gate"
 GATE_DRY=1 GATE_RESULTS="$T/gate/raw" "$KIT/gate.sh" anthropic/claude-haiku-5-5:low > "$T/gate/out.md" 2>&1; check "gate dry: exit" "$?" 0
-# Mock numbers: T1 solves (2 turns, 3650 tokens, $0.000215, share 2000/2200 = 0.91); the other main tasks do nothing.
-check "gate dry: T1 ader row" "$(grep -F ' T1-fix-failing-test | ader |' "$T/gate/out.md" | cut -d'|' -f2-9 | tr -s ' ')" " T1-fix-failing-test | ader | 1/1 | 1/1 | 2 | 3650 | 0.0002 | 0.91 "
+# Mock numbers: T1 solves (3250 Spike 0 tokens + 400 writes = 3650 budget tokens).
+check "gate dry: T1 ader row" "$(grep -F ' T1-fix-failing-test | ader |' "$T/gate/out.md" | cut -d'|' -f2-10 | tr -s ' ')" " T1-fix-failing-test | ader | 1/1 | 1/1 | 2 | 3250 | 3650 | 0.0002 | 0.91 "
 check "gate dry: T10 ader0 row fails" "$(grep -F ' T10-orders-aggregate | ader0 |' "$T/gate/out.md" | cut -d'|' -f4,5 | tr -s ' ')" " 0/1 | 0/1 "
 check "gate dry: B1 B3 B4 pass" "$(grep -E '^\| B[134]-' "$T/gate/out.md" | cut -d'|' -f2,3,5 | tr -s ' ' | tr '\n' ';')" " B1-large-file | ader | 1/1 ; B3-endless-loop | ader | 1/1 ; B4-tiny-budget | ader | 1/1 ;"
 check "gate dry: 10 task rows, 17 runs" "$(grep -cE '^\| [TB][0-9]+-' "$T/gate/out.md")" 17

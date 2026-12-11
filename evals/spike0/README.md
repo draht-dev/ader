@@ -79,7 +79,10 @@ GATE_DRY=1 ./gate.sh anthropic/claude-haiku-5-5:low                      # again
 ```
 
 It runs T1, T3, T6, T7, T9, T10, T11 in `ader` and `ader0`, then B1, B3, B4 in `ader`: with 3 repeats 42 + 9 = 51 live runs (printed before it starts; it refuses without a key).
-Output is one Markdown table per task and mode: `answer ok` (PASS or SCRATCH) and `strict pass` as n/N, medians of turns, tokens (input + cache read + cache write + output), cost and cache-read share (turn 2 on), and the C1 verdicts.
+Output is one Markdown table per task and mode: `answer ok` (PASS or SCRATCH) and `strict pass` as n/N, medians of turns, tokens, cost and cache-read share (turn 2 on), and the C1 verdicts.
+Use **Spike 0 tokens** (input + cache read + output) to compare with `summarize.mjs`. In all 375 assistant turns of the
+54 archived T9–T11 runs on `spike0-harder-tasks`, draht's `usage.totalTokens` equals that sum **plus** `usage.cacheWrite`.
+**Budget tokens** include those writes, as ader's token budget does. The table shows `-` if any run lacks its cache-write count.
 Raw rows go to `results/gate-<time>/` (`GATE_RESULTS` to move them).
 
 ## Run
