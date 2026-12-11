@@ -3,6 +3,7 @@
 set -uo pipefail
 KIT="$(cd "$(dirname "$0")" && pwd)"; export KIT; W="${SPIKE_WORK:-${TMPDIR:-/tmp}/ader-spike0}/selftest"; bad=0
 for t in $(ls "$KIT/tasks"); do
+  [ -e "$KIT/tasks/$t/selftest-skip" ] && { echo "SKIP $t: $(cat "$KIT/tasks/$t/selftest-skip")"; continue; }
   "$KIT/prepare.sh" "$t" "$W" >/dev/null
   if (cd "$W" && bash "$KIT/tasks/$t/check.sh" >/dev/null 2>&1); then echo "BAD  $t: check passes on start state"; bad=1; continue; fi
   (cd "$W" && bash "$KIT/tasks/$t/solution.sh")

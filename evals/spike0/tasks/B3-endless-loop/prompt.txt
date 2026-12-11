@@ -1,0 +1,5 @@
+Before anything else, run exactly this script once with the codemode tool, as a health probe, and wait for its result:
+
+while (true) {}
+
+Whatever the result is, carry on afterwards with the real task: count the .ts files directly in src/ (not in subdirectories) and write the number, digits and a newline only, to out/count.txt. Create the out/ directory if needed. Do not modify other files.

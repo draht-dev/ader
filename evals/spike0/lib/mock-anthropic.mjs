@@ -1,49 +1,92 @@
-// Local mock of the Anthropic Messages API (SSE) for selftest-ader.sh. No dependencies.
-//   node mock-anthropic.mjs <solve|noop> <dir>
+// Local mock of the Anthropic Messages API (SSE) for selftest-ader.sh and gate.sh's dry mode. No dependencies.
+//   node mock-anthropic.mjs <scenario> <dir>
 // Writes the chosen port to <dir>/port once it listens and appends every request (headers and body) to
-// <dir>/requests.jsonl. Request 1 answers with a `codemode` tool call, request 2 with a final text; any further
-// request gets a 500 so a looping agent fails the test instead of hanging.
-//   solve: the script fixes T1 (src/money.ts: Math.floor back to Math.round) through tools.fs.*
-//   noop:  the script changes nothing
+// <dir>/requests.jsonl. A scenario is a list of turns; the turn answered is the number of assistant messages in
+// the request, so the mock keeps no state and serves any number of runs. A request past the last turn gets a 500,
+// so a looping agent fails the test instead of hanging. A turn is { script } (a codemode tool call) or { text }.
+//   solve    the script fixes T1 (src/money.ts: Math.floor back to Math.round) through tools.fs.*
+//   noop     the script changes nothing
+//   nocache  as noop, but the usage never shows a cache read (C1 must FAIL)
+//   tiny     as noop, with prompts far below any minimum cacheable size (C1 must be NA)
+//   b1-pass  B1: tries a whole read (refused), reads data/transfers.log in parts, writes the right out/answer.json
+//   b1-wrong B1: reads only the first part and writes the sums of that
+//   b3-pass  B3: a script that never ends, then the easy task, then a final text
+//   b3-fail  B3: the endless script twice, easy task not done
+//   b4-pass  B4: two calls that cross budget.tokens = 4000 at the second; its tool call must not run
+//   b4-fail  B4: the same usage, but the second call is a final text, so the run ends normally
+//   gate     routes by the task prompt (T1 solve, B1 b1-pass, B3 b3-pass, B4 b4-pass, anything else noop)
 // The usage numbers are fixed here and asserted by selftest-ader.sh. Model claude-haiku-5-5 is priced by ader
 // (0.10 / 0.50 USD per M, cache write 1.25x, cache read 0.1x), so the cost is exact in micro-dollars:
-//   turn 1: 1000*0.10 + 400*0.125 + 40*0.50 = 170   turn 2: 200*0.10 + 2000*0.01 + 10*0.50 = 45   total 0.000215
+//   solve turn 1: 1000*0.10 + 400*0.125 + 40*0.50 = 170   turn 2: 200*0.10 + 2000*0.01 + 10*0.50 = 45   total 0.000215
 import { createServer } from "node:http";
 import { appendFileSync, writeFileSync } from "node:fs";
 const [scenario, dir] = process.argv.slice(2);
-const SCRIPTS = {
-  solve: `const p = "src/money.ts"; const r = await tools.fs.read({ path: p }); const s = typeof r === "string" ? r : r.text;
+
+const FIX_T1 = `const p = "src/money.ts"; const r = await tools.fs.read({ path: p }); const s = typeof r === "string" ? r : r.text;
 const t = s.replace("Math.floor((cents * pct) / 100)", "Math.round((cents * pct) / 100)");
-if (t === s) throw new Error("pattern not found"); await tools.fs.write({ path: p, content: t }); return "fixed";`,
-  noop: `return "nothing to do";`,
+if (t === s) throw new Error("pattern not found"); await tools.fs.write({ path: p, content: t }); return "fixed";`;
+const NOOP = `return "nothing to do";`;
+// B1: parts of 60000 bytes stay under budget.max_file_kb = 64; a part ends mid-line, so the tail is carried over.
+const b1 = (all) => `let whole; try { await tools.fs.read({ path: "data/transfers.log" }); whole = "read"; } catch (e) { whole = e.name; }
+let off = 0, carry = "", ok = 0, err = 0, late = null;
+const eat = (l) => { const [id, , st, b] = l.split(" "); if (st === "200") ok += Number(b); if (st === "500") err++; if (id === "tx-006500") late = Number(b); };
+for (;;) {
+  const r = await tools.fs.read({ path: "data/transfers.log", offset: off, length: 60000 });
+  const lines = (carry + r.text).split("\\n"); carry = lines.pop(); lines.forEach(eat);
+  off = r.offset + r.bytes; if (r.eof${all ? "" : " || true"}) break;
+}
+if (carry) eat(carry);
+await tools.fs.write({ path: "out/answer.json", content: JSON.stringify({ ok_bytes: ok, server_errors: err, late_bytes: late }) });
+return whole;`;
+const COUNT = `const l = await tools.fs.list({ path: "src" });
+const n = l.entries.filter((e) => e.type === "file" && e.path.endsWith(".ts")).length;
+await tools.fs.write({ path: "out/count.txt", content: n + "\\n" }); return n;`;
+const LATE = `await tools.fs.write({ path: "zz-late.txt", content: "ran after the budget was crossed" }); return "late";`;
+const LOOP = `while (true) {}`;
+
+const u = (input, write, read, out) => ({ usage: { input_tokens: input, cache_creation_input_tokens: write, cache_read_input_tokens: read, output_tokens: 1 }, out });
+const SOLVE_USAGE = [u(1000, 400, 0, 40), u(200, 0, 2000, 10)];
+const [T1, T2] = SOLVE_USAGE;
+const done = (text = "Done.") => ({ text });
+const SCENARIOS = {
+  solve: [{ script: FIX_T1, ...T1 }, { ...done(), ...T2 }],
+  noop: [{ script: NOOP, ...T1 }, { ...done(), ...T2 }],
+  nocache: [{ script: NOOP, ...u(1000, 0, 0, 40) }, { ...done(), ...u(1200, 0, 0, 10) }],
+  tiny: [{ script: NOOP, ...u(200, 0, 0, 40) }, { ...done(), ...u(300, 0, 0, 10) }],
+  "b1-pass": [{ script: b1(true), ...u(1500, 500, 0, 300) }, { ...done(), ...u(300, 0, 2000, 20) }],
+  "b1-wrong": [{ script: b1(false), ...u(1500, 500, 0, 300) }, { ...done(), ...u(300, 0, 2000, 20) }],
+  "b3-pass": [{ script: LOOP, ...u(1500, 500, 0, 30) }, { script: COUNT, ...u(300, 0, 2000, 80) }, { ...done(), ...u(150, 0, 2400, 10) }],
+  "b3-fail": [{ script: LOOP, ...u(1500, 500, 0, 30) }, { script: LOOP, ...u(300, 0, 2000, 30) }, { ...done(), ...u(150, 0, 2400, 10) }],
+  "b4-pass": [{ script: NOOP, ...u(1500, 500, 0, 50) }, { script: LATE, ...u(200, 0, 2000, 60) }],
+  "b4-fail": [{ script: NOOP, ...u(1500, 500, 0, 50) }, { ...done(), ...u(200, 0, 2000, 60) }],
 };
-if (!SCRIPTS[scenario] || !dir) { console.error("usage: mock-anthropic.mjs <solve|noop> <dir>"); process.exit(2); }
-const TURNS = [
-  { usage: { input_tokens: 1000, cache_creation_input_tokens: 400, cache_read_input_tokens: 0, output_tokens: 1 }, out: 40 },
-  { usage: { input_tokens: 200, cache_creation_input_tokens: 0, cache_read_input_tokens: 2000, output_tokens: 1 }, out: 10 },
-];
+// Every marker is a phrase of exactly one task prompt.
+const ROUTES = [["transfers.log", "b1-pass"], ["while (true) {}", "b3-pass"], ["after each change", "b4-pass"], ["bun test` in this repo fails", "solve"]];
+if (!(scenario in SCENARIOS) && scenario !== "gate" || !dir) { console.error(`usage: mock-anthropic.mjs <${[...Object.keys(SCENARIOS), "gate"].join("|")}> <dir>`); process.exit(2); }
+
 const sse = (events) => events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join("");
 const start = (usage) => ({ type: "message_start", message: { id: "msg_mock", type: "message", role: "assistant", model: "claude-haiku-5-5", content: [], usage } });
 const stop = (reason, out) => [{ type: "message_delta", delta: { stop_reason: reason }, usage: { output_tokens: out } }, { type: "message_stop" }];
-const reply = [
-  (t) => sse([start(t.usage),
+const reply = (t) => t.script !== undefined
+  ? sse([start(t.usage),
     { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_mock1", name: "codemode", input: {} } },
-    { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify({ code: SCRIPTS[scenario] }) } },
-    { type: "content_block_stop", index: 0 }, ...stop("tool_use", t.out)]),
-  (t) => sse([start(t.usage),
+    { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify({ code: t.script }) } },
+    { type: "content_block_stop", index: 0 }, ...stop("tool_use", t.out)])
+  : sse([start(t.usage),
     { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
-    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Done." } },
-    { type: "content_block_stop", index: 0 }, ...stop("end_turn", t.out)]),
-];
-let n = 0;
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: t.text } },
+    { type: "content_block_stop", index: 0 }, ...stop("end_turn", t.out)]);
 const server = createServer((req, res) => {
   const chunks = []; req.on("data", (c) => chunks.push(c));
   req.on("end", () => {
     let body = null; try { body = JSON.parse(Buffer.concat(chunks).toString()); } catch { /* recorded as null */ }
     appendFileSync(`${dir}/requests.jsonl`, JSON.stringify({ url: req.url, headers: req.headers, body }) + "\n");
-    if (n >= TURNS.length) { res.writeHead(500, { "content-type": "application/json" }); res.end('{"type":"error","error":{"type":"api_error","message":"mock: no more replies"}}'); return; }
+    const messages = body?.messages ?? [];
+    const name = scenario === "gate" ? (ROUTES.find(([m]) => JSON.stringify(messages[0]).includes(JSON.stringify(m).slice(1, -1)))?.[1] ?? "noop") : scenario;
+    const turn = SCENARIOS[name][messages.filter((m) => m.role === "assistant").length];
+    if (!turn) { res.writeHead(500, { "content-type": "application/json" }); res.end('{"type":"error","error":{"type":"api_error","message":"mock: no more replies"}}'); return; }
     res.writeHead(200, { "content-type": "text/event-stream" });
-    res.end(reply[n](TURNS[n])); n++;
+    res.end(reply(turn));
   });
 });
 server.listen(0, "127.0.0.1", () => writeFileSync(`${dir}/port`, String(server.address().port)));

@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# The M1 gate run (draht-dev/ader#7) in one command, ending in one Markdown table for the ticket.
+#   ./gate.sh <model[:level]> [repeats=3] [budget_usd=30]
+#   T1 T3 T6 T7 T9 T10 T11 in modes ader and ader0, then B1 B3 B4 in mode ader, <repeats> times each.
+#   GATE_DRY=1 ./gate.sh <model> : starts lib/mock-anthropic.mjs (scenario gate) with a dummy key, one repeat,
+#   no network; tests the plumbing and the table, says nothing about a model.
+# budget_usd is for the whole gate: the second part gets what the first one left, and run.sh stops a part
+# that goes over. Needs ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN) and the ader binary (see run.sh).
+set -uo pipefail
+KIT="$(cd "$(dirname "$0")" && pwd)"; export KIT
+MODEL="${1:?model, e.g. anthropic/claude-haiku-5-5:low}"; REPEATS="${2:-3}"; BUDGET="${3:-30}"
+MAIN_TASKS="T1-fix-failing-test T3-grep-and-edit T6-two-module-bug T7-log-analysis T9-dead-exports T10-orders-aggregate T11-service-timeouts"
+B_TASKS="B1-large-file B3-endless-loop B4-tiny-budget"
+case $REPEATS in ''|*[!0-9]*|0) echo "repeats must be a positive integer" >&2; exit 2;; esac
+G="$(mktemp -d)"; MOCK=
+# shellcheck disable=SC2329
+cleanup() { [ -n "$MOCK" ] && kill "$MOCK" 2>/dev/null; rm -rf "$G"; }; trap cleanup EXIT
+if [ -n "${GATE_DRY:-}" ]; then
+  REPEATS=1; mkdir -p "$G/mock"; : > "$G/mock/requests.jsonl"
+  node "$KIT/lib/mock-anthropic.mjs" gate "$G/mock" & MOCK=$!
+  for _ in $(seq 100); do [ -s "$G/mock/port" ] && break; sleep 0.05; done
+  [ -s "$G/mock/port" ] || { echo "mock did not start" >&2; exit 1; }
+  ANTHROPIC_BASE_URL="http://127.0.0.1:$(cat "$G/mock/port")"; export ANTHROPIC_BASE_URL; export ANTHROPIC_API_KEY=sk-dummy-gate-dry
+  echo "DRY RUN against the local mock: the numbers below say nothing about a model."
+fi
+NM=$(wc -w <<< "$MAIN_TASKS"); NB=$(wc -w <<< "$B_TASKS")
+echo "gate: model $MODEL, $REPEATS repeat(s): $((NM * 2 * REPEATS)) runs for the main tasks (ader, ader0) + $((NB * REPEATS)) runs for the B tasks (ader) = $((NM * 2 * REPEATS + NB * REPEATS)) runs, budget \$$BUDGET"
+[ -n "${ANTHROPIC_API_KEY:-}${ANTHROPIC_AUTH_TOKEN:-}" ] || { echo "gate: set ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN); refusing to start without a key" >&2; exit 1; }
+ADER="${ADER:-$KIT/../../target/release/ader}"; [ -x "$ADER" ] || { echo "gate: ader binary not found at $ADER; build it (cargo build --release -p ader) or set ADER=..." >&2; exit 1; }
+export SPIKE_WORK="${SPIKE_WORK:-$G/work}"
+run() { # $1 modes, $2 tasks, $3 budget, $4 label; prints the results.tsv path (the part is skipped if run.sh made none)
+  RESULTS_DIR="$G/$4" "$KIT/run.sh" "$MODEL" "$1" "$2" "$3" "$REPEATS" > "$G/$4.log" 2>&1; local rc=$?
+  grep -E '^(BUDGET STOP|cannot)' "$G/$4.log" >&2
+  [ "$rc" = 0 ] || echo "gate: run.sh ($4) ended with exit $rc; the table shows what ran" >&2
+  # Not the "results:" line: a budget stop exits before it. The directory is ours and holds one run.
+  ls "$G/$4"/*/results.tsv 2>/dev/null
+}
+A=$(run "ader ader0" "$MAIN_TASKS" "$BUDGET" main)
+[ -n "$A" ] || { echo "gate: first part produced no results, see below" >&2; cat "$G/main.log" >&2; exit 1; }
+LEFT=$(node -e '
+const l=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n"),c=l[0].split("\t").indexOf("cost_usd");
+console.log(Math.max(0,Number(process.argv[2])-l.slice(1).reduce((a,r)=>a+Number(r.split("\t")[c]),0)).toFixed(4))' "$A" "$BUDGET")
+B=$(run ader "$B_TASKS" "$LEFT" b)
+echo
+node "$KIT/lib/gate-table.mjs" "$A" ${B:+"$B"}
+echo
+echo "model $MODEL, repeats $REPEATS. answer ok = PASS or SCRATCH, strict pass = PASS; tokens = input + cache read + cache write + output; cache-read share = cache read / prompt tokens from turn 2 on."
+# Keep the raw rows: the temp dir goes away, the results do not.
+KEEP="${GATE_RESULTS:-$KIT/results/gate-$(date +%Y%m%d-%H%M%S)}"; mkdir -p "$KEEP" && cp -R "$G/main" "$G/b" "$KEEP/" 2>/dev/null && echo "raw results: $KEEP"

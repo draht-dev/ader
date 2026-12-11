@@ -1,0 +1,1 @@
+Running `bun test` in this repo fails. Find the cause in the source code and fix it. Do not change any test file. When done, run `bun test` and tell me in one sentence what was wrong. Work step by step and run `bun test` after each change.

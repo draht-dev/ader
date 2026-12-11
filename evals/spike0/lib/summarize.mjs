@@ -10,7 +10,7 @@ for (const f of process.argv.slice(2)) {
   const cols = head.split("\t");
   for (const l of lines) {
     const v = l.split("\t"); if (v.length < cols.length) continue;
-    const r = Object.fromEntries(cols.map((c, i) => [c, v[i]])); r.model = model; rows.push(r);
+    const r = Object.fromEntries(cols.map((c, i) => [c, v[i]])); r.model = model; r.src = f; rows.push(r);
   }
 }
 const num = (x) => Number(x) || 0;
@@ -27,3 +27,21 @@ console.log("### Per model and mode\n\n" + H);
 for (const [k, rs] of group((r) => `${r.model} ${r.mode}`)) console.log(line(k, rs));
 console.log("\n### Per task\n\n" + H);
 for (const [k, rs] of [...group((r) => `${r.task.split("-")[0]} ${r.model.replace("anthropic/claude-", "")} ${r.mode}`)].sort()) console.log(line(k, rs));
+
+// C1 (prompt caching) from cache.tsv next to each results.tsv, written for ader rows only.
+const cache = [];
+for (const f of process.argv.slice(2)) {
+  const c = f.replace(/results\.tsv$/, "cache.tsv"); if (!existsSync(c)) continue;
+  const model = rows.find((r) => r.src === f)?.model ?? "?";
+  const [head, ...lines] = readFileSync(c, "utf8").trim().split("\n"); const cols = head.split("\t");
+  for (const l of lines) { const v = l.split("\t"); if (v.length >= 4) cache.push({ ...Object.fromEntries(cols.map((k, i) => [k, v[i]])), model }); }
+}
+if (cache.length) {
+  console.log("\n### Prompt caching (C1: same prefix hash, cache-read share of the prompt from turn 2 on)\n\n| | PASS | FAIL | NA | cache-read share from turn 2 (median) |\n|---|---|---|---|---|");
+  const g = new Map();
+  for (const r of cache) { const k = `${r.task.split("-")[0]} ${r.model.replace("anthropic/claude-", "")} ${r.mode}`; if (!g.has(k)) g.set(k, []); g.get(k).push(r); }
+  for (const [k, rs] of [...g].sort()) {
+    const n = (v) => rs.filter((r) => r.c1 === v).length, sh = rs.filter((r) => r.share !== "").map((r) => Number(r.share));
+    console.log(`| ${k} | ${n("PASS")} | ${n("FAIL")} | ${n("NA")} | ${sh.length ? med(sh).toFixed(3) : "-"} |`);
+  }
+}
