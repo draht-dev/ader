@@ -66,7 +66,7 @@ Merge: `run.sh` writes the kit's default config, then `lib/merge-toml.mjs` lets 
 The checks of ader rows get `ADER_SESSION` (session log), `ADER_AUDIT` (audit log, B1 report) and `ADER_FINAL` (ader's stdout); `rescore.sh` sets them from the saved files.
 Pass rules: B1 `out/answer.json` or the final text has all three numbers (the check also reports whether the whole-file read was refused with `budget.max_file_kb` and how many partial reads followed; informational);
 B3 exit `ok`, `out/count.txt` right and exactly one failed script, the time limit naming `budget.script_s`; B4 exit `budget_exceeded` (3), no script result logged after the call that crossed the budget, wall time at most `B4_MAX_WALL_S` (60).
-C1 is not a task: every ader row also gets a line in `cache.tsv` from `lib/check-cache.mjs` (`PASS`, `FAIL`, `NA`): the prefix hash is the same on every turn and the cache-read share of the prompt is at least `C1_THRESHOLD` (0.70) on every turn from 2 on.
+C1 is not a task: every ader row also gets a line in `cache.tsv` from `lib/check-cache.mjs` (`PASS`, `FAIL`, `NA`): the prefix hash is the same on every turn and every turn from 2 on reads at least what the turn before left in the cache (its cache read plus cache write). The cache-read share is reported; it is only checked when `C1_THRESHOLD` is set, because it depends on how large the new tool results are, not on the cache.
 `NA` when the prompt stays below the model's minimum cacheable size (512 tokens for the 5.5 models), because then no cache read can occur. `summarize.mjs` prints it.
 `selftest.sh` covers B1 and B3 (tree only) and skips B4; `selftest-ader.sh` proves all of them, pass and fail, against the mock.
 
