@@ -1,0 +1,100 @@
+{
+  "fs.read": [
+    {
+      "description": "Whole regular file as UTF-8 text. Above budget.max_file_kb this throws a Violation: read in parts instead. If a known secret is replaced by \"[redacted]\", the result is { text, redacted: true } rather than a string.",
+      "inputSchema": { "properties": { "path": { "type": "string" } }, "required": ["path"] },
+      "outputSchema": {
+        "anyOf": [
+          { "type": "string" },
+          { "properties": { "text": { "type": "string" }, "redacted": { "const": true } }, "required": ["text", "redacted"] }
+        ]
+      }
+    },
+    {
+      "description": "Pass offset or length for a partial read. Byte ranges end on character boundaries. Advance offset by bytes until eof. Positions and total_bytes describe the file even if redaction changed the length of text.",
+      "inputSchema": {
+        "properties": {
+          "path": { "type": "string" },
+          "offset": { "type": "integer", "minimum": 0 },
+          "length": { "type": "integer", "minimum": 4 }
+        },
+        "required": ["path"]
+      },
+      "outputSchema": {
+        "properties": {
+          "text": { "type": "string" },
+          "offset": { "type": "number" },
+          "bytes": { "type": "number" },
+          "total_bytes": { "type": "number" },
+          "eof": { "type": "boolean" },
+          "redacted": { "const": true }
+        },
+        "required": ["text", "offset", "bytes", "total_bytes", "eof"]
+      }
+    }
+  ],
+  "fs.write": [{
+    "description": "Create or replace a regular file, creating missing directories. Throws Violation (allow.write, protected, budget.max_file_kb). Protected paths include git metadata, hooks, included configs, HEAD and directories containing HEAD, .ader and ader.toml.",
+    "inputSchema": {
+      "properties": { "path": { "type": "string" }, "content": { "type": "string" } },
+      "required": ["path", "content"]
+    },
+    "outputSchema": { "properties": { "bytes": { "type": "number" } }, "required": ["bytes"] }
+  }],
+  "fs.remove": [{
+    "description": "Remove a file, symlink or empty directory. Throws Violation (allow.write, protected).",
+    "inputSchema": { "properties": { "path": { "type": "string" } }, "required": ["path"] },
+    "outputSchema": { "properties": { "removed": { "type": "boolean" } }, "required": ["removed"] }
+  }],
+  "fs.rename": [{
+    "description": "Move a regular file, symlink or directory. Throws Violation (allow.write, protected) for either path.",
+    "inputSchema": { "properties": { "from": { "type": "string" }, "to": { "type": "string" } }, "required": ["from", "to"] },
+    "outputSchema": { "properties": { "renamed": { "type": "boolean" } }, "required": ["renamed"] }
+  }],
+  "fs.list": [{
+    "description": "List a directory (default \".\"), sorted by path. Recursive listing skips .git and honours .gitignore; directories with non-regular ignore files are not entered. At most 5000 entries; total is set when more exist. Throws Violation (allow.read).",
+    "inputSchema": { "properties": { "path": { "type": "string" }, "recursive": { "type": "boolean" } } },
+    "outputSchema": {
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": {
+            "properties": { "path": { "type": "string" }, "type": { "enum": ["file", "dir"] }, "size": { "type": "number" } },
+            "required": ["path", "type", "size"]
+          }
+        },
+        "truncated": { "type": "boolean" },
+        "total": { "type": "number" }
+      },
+      "required": ["entries", "truncated"]
+    }
+  }],
+  "exec": [{
+    "description": "Run an allowed program without a shell. cmd is a bare name from allow.exec, resolved on PATH excluding project-local entries. Throws Violation (allow.exec, cwd). The earlier of timeout_s and the script deadline applies; code is null when killed. If truncated, omitted_bytes and full_output (stderr_omitted_bytes and stderr_full_output) give the cut size and project-relative path to read with tools.fs.read({ path, offset, length }). Beyond 64 MiB per stream or 256 MiB spilled per task, the program is killed and output_cap_hit is true; output may be missing.",
+    "inputSchema": {
+      "properties": {
+        "cmd": { "type": "string" },
+        "args": { "type": "array", "items": { "type": "string" } },
+        "cwd": { "type": "string" },
+        "stdin": { "type": "string" },
+        "timeout_s": { "type": "integer", "minimum": 1, "maximum": 600, "default": 120 }
+      },
+      "required": ["cmd"]
+    },
+    "outputSchema": {
+      "properties": {
+        "code": { "type": ["number", "null"] },
+        "stdout": { "type": "string" },
+        "stderr": { "type": "string" },
+        "timed_out": { "type": "boolean" },
+        "truncated": { "type": "boolean" },
+        "omitted_bytes": { "type": "number" },
+        "full_output": { "type": "string" },
+        "stderr_omitted_bytes": { "type": "number" },
+        "stderr_full_output": { "type": "string" },
+        "output_cap_hit": { "type": "boolean" }
+      },
+      "required": ["code", "stdout", "stderr", "timed_out", "truncated"]
+    }
+  }]
+}

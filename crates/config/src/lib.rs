@@ -19,7 +19,7 @@ const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const SECTIONS: &[&str] = &["model", "allow", "budget", "hooks"];
 const MODEL_KEYS: &[&str] = &["use", "effort", "max_tokens"];
 const ALLOW_KEYS: &[&str] = &["read", "write", "exec"];
-const BUDGET_KEYS: &[&str] = &["max_file_kb", "script_s", "tokens"];
+const BUDGET_KEYS: &[&str] = &["max_file_kb", "script_s", "tokens", "declaration_tokens"];
 const HOOKS_KEYS: &[&str] = &["log", "truncate_kb", "hint"];
 /// Valid values of `model.effort`.
 pub const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -104,6 +104,8 @@ pub struct Budget {
     pub script_s: u64,
     /// Input plus output tokens per task.
     pub tokens: u64,
+    /// Estimated tokens for tool signatures in the prefix. Zero leaves just the index.
+    pub declaration_tokens: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -122,7 +124,7 @@ impl Default for Config {
         Self {
             model: Model { use_: "anthropic/claude-haiku-5-5".into(), effort: None, max_tokens: 32_000 },
             allow: Allow { read: vec![".".into()], write: vec![".".into()], exec: Vec::new() },
-            budget: Budget { max_file_kb: 1024, script_s: 60, tokens: 200_000 },
+            budget: Budget { max_file_kb: 1024, script_s: 60, tokens: 200_000, declaration_tokens: 1200 },
             hooks: Hooks { log: true, truncate_kb: 256, hint: true },
         }
     }
@@ -353,6 +355,16 @@ impl Source<'_> {
         }
         if let Some(item) = table.get("tokens") {
             out.tokens = self.positive(item, "budget.tokens")?;
+        }
+        if let Some(item) = table.get("declaration_tokens") {
+            out.declaration_tokens =
+                item.as_integer().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| {
+                    self.error(
+                        item.span(),
+                        Some("budget.declaration_tokens"),
+                        "expected a non-negative integer",
+                    )
+                })?;
         }
         Ok(())
     }
