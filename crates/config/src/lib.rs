@@ -15,7 +15,12 @@ const MODEL_KEYS: &[&str] = &["use", "effort", "max_tokens"];
 const ALLOW_KEYS: &[&str] = &["read", "write", "exec"];
 const BUDGET_KEYS: &[&str] = &["max_file_kb", "script_s", "tokens"];
 const HOOKS_KEYS: &[&str] = &["log", "truncate_kb", "hint"];
-const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+/// Valid values of `model.effort`.
+pub const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+const MAX_FILE_KB_LIMIT: u64 = 1_048_576;
+const SCRIPT_S_LIMIT: u64 = 3600;
+const TRUNCATE_KB_LIMIT: u64 = 65_536;
 
 /// Keys that are on the roadmap. Rejected with a dedicated message so that a user who copies
 /// them from the plan is not told they are misspelled.
@@ -99,7 +104,7 @@ pub struct Budget {
 pub struct Hooks {
     /// Write `.ader/audit.jsonl`.
     pub log: bool,
-    /// Cap for a single host-function result before it is truncated to a temp file.
+    /// Cap for a single host-function result before it is truncated; the rest goes to a file in `.ader/tmp/`.
     pub truncate_kb: u64,
     /// Add the "how to use codemode well" points to the tool description (draht-dev/ader#3).
     /// Off for the with/without comparison in the M1 gate (draht-dev/ader#7).
@@ -136,7 +141,10 @@ impl Config {
     /// Parses `text`; `path` is only used to label errors. Absent keys keep their defaults.
     pub fn parse(text: &str, path: &Path) -> Result<Config, ConfigError> {
         let src = Source { text, path };
-        let doc = Document::parse(text).map_err(|e| src.error(e.span(), None, e.message()))?;
+        let doc = Document::parse(text).map_err(|e| {
+            let field = e.span().and_then(|span| src.field_at(span.start));
+            src.error(e.span(), field.as_deref(), e.message())
+        })?;
         let mut config = Config::default();
 
         for (name, item) in doc.as_table().iter() {
@@ -269,11 +277,11 @@ impl Source<'_> {
         }
         if let Some(item) = table.get("effort") {
             let value = self.string(item, "model.effort")?;
-            if !EFFORTS.contains(&value.as_str()) {
+            if !EFFORT_LEVELS.contains(&value.as_str()) {
                 return Err(self.error(
                     item.span(),
                     Some("model.effort"),
-                    format!("expected one of {}, got {}", EFFORTS.join(", "), describe(item)),
+                    format!("expected one of {}, got {}", EFFORT_LEVELS.join(", "), describe(item)),
                 ));
             }
             out.effort = Some(value);
@@ -294,17 +302,17 @@ impl Source<'_> {
             out.write = self.paths(item, "allow.write")?;
         }
         if let Some(item) = table.get("exec") {
-            out.exec = self.strings(item, "allow.exec")?;
+            out.exec = self.programs(item, "allow.exec")?;
         }
         Ok(())
     }
 
     fn budget(&self, table: &dyn TableLike, out: &mut Budget) -> Result<(), ConfigError> {
         if let Some(item) = table.get("max_file_kb") {
-            out.max_file_kb = self.positive(item, "budget.max_file_kb")?;
+            out.max_file_kb = self.bounded(item, "budget.max_file_kb", MAX_FILE_KB_LIMIT)?;
         }
         if let Some(item) = table.get("script_s") {
-            out.script_s = self.positive(item, "budget.script_s")?;
+            out.script_s = self.bounded(item, "budget.script_s", SCRIPT_S_LIMIT)?;
         }
         if let Some(item) = table.get("tokens") {
             out.tokens = self.positive(item, "budget.tokens")?;
@@ -317,7 +325,7 @@ impl Source<'_> {
             out.log = self.boolean(item, "hooks.log")?;
         }
         if let Some(item) = table.get("truncate_kb") {
-            out.truncate_kb = self.positive(item, "hooks.truncate_kb")?;
+            out.truncate_kb = self.bounded(item, "hooks.truncate_kb", TRUNCATE_KB_LIMIT)?;
         }
         if let Some(item) = table.get("hint") {
             out.hint = self.boolean(item, "hooks.hint")?;
@@ -334,6 +342,40 @@ impl Source<'_> {
             .and_then(|n| u64::try_from(n).ok())
             .filter(|n| *n > 0)
             .ok_or_else(|| self.positive_error(item, field))
+    }
+
+    /// A positive integer of at most `max`.
+    fn bounded(&self, item: &Item, field: &str, max: u64) -> Result<u64, ConfigError> {
+        let value = self.positive(item, field)?;
+        if value > max {
+            return Err(self.error(
+                item.span(),
+                Some(field),
+                format!("expected an integer from 1 to {max}, got {}", describe(item)),
+            ));
+        }
+        Ok(value)
+    }
+
+    /// Dotted key of the entry the parser complained about at byte `at`, read off the text:
+    /// the last `[table]` header above it plus the key on its line. `toml_edit` reports
+    /// duplicate keys and integer overflow by span only.
+    fn field_at(&self, at: usize) -> Option<String> {
+        let before = self.text.get(..at)?;
+        let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+        let line = self.text[line_start..].lines().next()?;
+        let key = line.split('=').next()?.trim();
+        let simple =
+            |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c));
+        if !simple(key) {
+            return None;
+        }
+        let table = before[..line_start].lines().rev().map(str::trim).find(|l| l.starts_with('['));
+        match table.map(|t| t.trim_start_matches('[').split(']').next().unwrap_or("").trim()) {
+            Some(t) if simple(t) => Some(format!("{t}.{key}")),
+            Some(_) => None,
+            None => Some(key.to_string()),
+        }
     }
 
     fn boolean(&self, item: &Item, field: &str) -> Result<bool, ConfigError> {
@@ -373,6 +415,26 @@ impl Source<'_> {
             .collect()
     }
 
+    /// Bare program names: no path separators, `..` or blanks, so a name cannot point at a file.
+    fn programs(&self, item: &Item, field: &str) -> Result<Vec<String>, ConfigError> {
+        let array = item.as_array();
+        let names = self.strings(item, field)?;
+        for (i, name) in names.iter().enumerate() {
+            let reason = if name.trim().is_empty() {
+                Some("must not be blank")
+            } else if name.contains(['/', '\\', '\0']) || name.contains("..") {
+                Some("must be a bare program name without \"/\", \"\\\", NUL or \"..\"")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                let span = array.and_then(|a| a.get(i)).and_then(|v| v.span());
+                return Err(self.error(span, Some(field), format!("program {name:?} {reason}")));
+            }
+        }
+        Ok(names)
+    }
+
     /// Project-relative paths without `..`, normalized so `./src/` and `src` are the same entry.
     fn paths(&self, item: &Item, field: &str) -> Result<Vec<String>, ConfigError> {
         let array = item.as_array();
@@ -380,6 +442,13 @@ impl Source<'_> {
         let mut out = Vec::with_capacity(raw.len());
         for (i, entry) in raw.iter().enumerate() {
             let span = array.and_then(|a| a.get(i)).and_then(|v| v.span());
+            if entry.trim().is_empty() || entry.contains(['\\', '\0']) {
+                return Err(self.error(
+                    span,
+                    Some(field),
+                    format!("path {entry:?} must not be blank or contain \"\\\" or NUL"),
+                ));
+            }
             let mut parts = Vec::new();
             for component in Path::new(entry).components() {
                 match component {
