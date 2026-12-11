@@ -1,18 +1,16 @@
 //! The fixed order around every host call.
 
-use std::fs::OpenOptions;
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use ader_config::Hooks;
 use ader_engine::HostError;
 use serde_json::{json, Value};
 
-use crate::audit::{now_rfc3339, AuditEntry, AuditLog, Outcome};
+use crate::audit::{now_rfc3339, sanitize_args, AuditEntry, AuditLog, Outcome};
 use crate::redact::Redactor;
+use crate::state::create_spill_file;
 
 /// A string field of a result that `truncate` may cut.
 #[derive(Debug, Clone, Copy)]
@@ -37,21 +35,32 @@ pub struct Call<'a> {
 /// The order is fixed and not configurable.
 #[derive(Debug)]
 pub struct Pipeline {
+    project_root: PathBuf,
     redactor: Redactor,
     log: Option<AuditLog>,
     truncate_bytes: usize,
 }
 
 impl Pipeline {
-    pub fn new(redactor: Redactor, log: Option<AuditLog>, truncate_kb: u64) -> Self {
+    /// `project_root` is where cut output is saved (`.ader/tmp/`).
+    pub fn new(project_root: &Path, redactor: Redactor, log: Option<AuditLog>, truncate_kb: u64) -> Self {
         let truncate_bytes = usize::try_from(truncate_kb.saturating_mul(1024)).unwrap_or(usize::MAX);
-        Self { redactor, log, truncate_bytes }
+        Self { project_root: project_root.to_path_buf(), redactor, log, truncate_bytes }
     }
 
     /// Builds the pipeline from `[hooks]`; `hooks.log = false` disables the audit log.
-    pub fn from_config(project_root: &std::path::Path, hooks: &Hooks, redactor: Redactor) -> Self {
+    pub fn from_config(project_root: &Path, hooks: &Hooks, redactor: Redactor) -> Self {
         let log = hooks.log.then(|| AuditLog::new(project_root));
-        Self::new(redactor, log, hooks.truncate_kb)
+        Self::new(project_root, redactor, log, hooks.truncate_kb)
+    }
+
+    pub fn redactor(&self) -> &Redactor {
+        &self.redactor
+    }
+
+    /// The `hooks.truncate_kb` cap in bytes.
+    pub fn truncate_bytes(&self) -> usize {
+        self.truncate_bytes
     }
 
     /// `policy` checks the hard limits and parses the arguments into `P`; `budget` checks the
@@ -88,9 +97,9 @@ impl Pipeline {
 
     fn truncate(&self, value: &mut Value, fields: &[TruncateField<'_>]) -> Result<(), HostError> {
         for f in fields {
-            truncate_field(value, f.field, f.prefix, self.truncate_bytes).map_err(|e| {
-                HostError::new(format!("could not save the full output of `{}`: {e}", f.field))
-            })?;
+            truncate_field(value, f.field, f.prefix, self.truncate_bytes, &self.project_root).map_err(
+                |e| HostError::new(format!("could not save the full output of `{}`: {e}", f.field)),
+            )?;
         }
         Ok(())
     }
@@ -104,8 +113,7 @@ impl Pipeline {
             }
             Err(_) => (Outcome::Error, None, 0),
         };
-        let mut args = call.log_args.clone();
-        self.redactor.redact_value(&mut args);
+        let args = sanitize_args(&call.log_args, &self.redactor);
         log.record(&AuditEntry {
             time: now_rfc3339(),
             function: call.function.to_owned(),
@@ -119,15 +127,23 @@ impl Pipeline {
 }
 
 /// Cuts `result[field]` to `max_bytes` (at a UTF-8 boundary) when it is longer. The complete
-/// value goes to a temp file and the result gets `truncated: true`, `<prefix>omitted_bytes`
-/// and `<prefix>full_output`. No note is added to the text itself.
-pub fn truncate_field(result: &mut Value, field: &str, prefix: &str, max_bytes: usize) -> io::Result<()> {
+/// value goes to a file in `<project_root>/.ader/tmp/` and the result gets `truncated: true`,
+/// `<prefix>omitted_bytes` and `<prefix>full_output` (the file's path relative to the project
+/// root, readable with `fs.read`). No note is added to the text itself.
+pub fn truncate_field(
+    result: &mut Value,
+    field: &str,
+    prefix: &str,
+    max_bytes: usize,
+    project_root: &Path,
+) -> io::Result<()> {
     let Some(map) = result.as_object_mut() else { return Ok(()) };
     let Some(Value::String(text)) = map.get_mut(field) else { return Ok(()) };
     if text.len() <= max_bytes {
         return Ok(());
     }
-    let path = write_temp(text.as_bytes())?;
+    let (mut file, path) = create_spill_file(project_root)?;
+    file.write_all(text.as_bytes())?;
     let mut cut = max_bytes;
     while !text.is_char_boundary(cut) {
         cut -= 1;
@@ -136,17 +152,6 @@ pub fn truncate_field(result: &mut Value, field: &str, prefix: &str, max_bytes: 
     text.truncate(cut);
     map.insert("truncated".into(), json!(true));
     map.insert(format!("{prefix}omitted_bytes"), json!(omitted));
-    map.insert(format!("{prefix}full_output"), json!(path.to_string_lossy()));
+    map.insert(format!("{prefix}full_output"), json!(path));
     Ok(())
-}
-
-fn write_temp(bytes: &[u8]) -> io::Result<PathBuf> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let name =
-        format!("ader-output-{}-{nanos}-{}.txt", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed));
-    let path = std::env::temp_dir().join(name);
-    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
-    file.write_all(bytes)?;
-    Ok(path)
 }

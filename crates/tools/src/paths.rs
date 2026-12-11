@@ -1,11 +1,12 @@
 //! Path policy: resolve symlinks first, then check against the allow lists.
 
-use std::io;
+use std::fs;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 use ader_config::Allow;
 use ader_engine::HostError;
-use ader_hooks::{Violation, ViolationKind};
+use ader_hooks::{spill_dir, Violation, ViolationKind};
 
 pub struct Sandbox {
     root: PathBuf,
@@ -68,7 +69,9 @@ impl Sandbox {
 
     pub fn check_read(&self, raw: &str) -> Result<PathBuf, HostError> {
         let path = self.resolve(raw, true)?;
-        if self.read.iter().any(|root| path.starts_with(root)) {
+        // Output that `exec` spilled stays readable whatever `allow.read` says: the model is
+        // told to read the rest of it with `fs.read`.
+        if self.read.iter().any(|root| path.starts_with(root)) || path.starts_with(spill_dir(&self.root)) {
             return Ok(path);
         }
         Err(outside("allow.read", "read", raw, &self.read_names))
@@ -83,8 +86,8 @@ impl Sandbox {
                 limit: None,
                 used: None,
                 message: format!("`{raw}` is protected and cannot be written, removed or renamed"),
-                hint: "`.git/`, `.ader/`, `ader.toml` and the project root itself are never writable \
-                       from a script; change them by hand."
+                hint: "`.git/`, `.ader/` and `ader.toml` (at any depth), the git hooks directory and the project root itself \
+                       are never writable from a script; change them by hand."
                     .into(),
             }
             .into());
@@ -96,11 +99,78 @@ impl Sandbox {
     }
 
     fn is_protected(&self, path: &Path) -> bool {
-        if path == self.root || path.components().any(|c| c.as_os_str() == ".git") {
+        // ASCII case-insensitive: on a case-insensitive file system `.GIT` is `.git`.
+        let is =
+            |c: Component, name: &str| c.as_os_str().to_str().is_some_and(|s| s.eq_ignore_ascii_case(name));
+        if path == self.root || path.components().any(|c| is(c, ".git")) {
             return true;
         }
-        path.strip_prefix(&self.root)
-            .is_ok_and(|rel| rel == Path::new("ader.toml") || rel.starts_with(".ader"))
+        // At any depth: `ader -C sub` would load `sub/ader.toml` and use `sub/.ader/`.
+        if let Ok(rel) = path.strip_prefix(&self.root) {
+            if rel.components().any(|c| is(c, ".ader") || is(c, "ader.toml")) {
+                return true;
+            }
+        }
+        self.hooks_dir().is_some_and(|hooks| path.starts_with(hooks))
+    }
+
+    /// `core.hooksPath` from `.git/config` when it points inside the project. Read on every
+    /// check, so a change by the user takes effect at once.
+    fn hooks_dir(&self) -> Option<PathBuf> {
+        let mut text = String::new();
+        fs::File::open(self.root.join(".git/config")).ok()?.take(1 << 20).read_to_string(&mut text).ok()?;
+        let dir = self.resolve(&hooks_path_setting(&text)?, true).ok()?;
+        dir.starts_with(&self.root).then_some(dir)
+    }
+
+    /// Refuses a write or rename that would leave a directory looking like a git directory
+    /// (`HEAD` file, `objects/` and `refs/` directories): git runs commands named in its
+    /// `config`, so such a directory is code execution for whoever runs `git` there.
+    /// `kind` is what ends up at `target`; `vacated` is a rename's source, which disappears.
+    pub fn check_not_git_dir(
+        &self,
+        raw: &str,
+        target: &Path,
+        kind: Planted,
+        vacated: Option<&Path>,
+    ) -> Result<(), HostError> {
+        let looks_like_git = |dir: &Path| {
+            let entry = |name: &str, want_dir: bool| {
+                let p = dir.join(name);
+                let is_target = target.parent() == Some(dir)
+                    && target
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(name));
+                if is_target {
+                    return want_dir == (kind == Planted::Dir);
+                }
+                // Missing directories on the way to the target are created by the write.
+                if target.starts_with(&p) {
+                    return want_dir;
+                }
+                vacated != Some(p.as_path()) && is_kind(&p, want_dir)
+            };
+            entry("HEAD", false) && entry("objects", true) && entry("refs", true)
+        };
+        let moved_dir_is_git = kind == Planted::Dir && vacated.is_some_and(has_git_layout);
+        let in_git_dir =
+            target.ancestors().skip(1).take_while(|a| a.starts_with(&self.root)).any(looks_like_git);
+        if moved_dir_is_git || in_git_dir {
+            return Err(Violation {
+                kind: ViolationKind::Policy,
+                rule: "protected".into(),
+                limit: None,
+                used: None,
+                message: format!("`{raw}` would make a directory look like a git directory"),
+                hint: "A directory with HEAD, objects/ and refs/ is a git directory, and git runs programs \
+                       named in its config. Scripts may not create one; use `git init` or `git clone` \
+                       through exec if they are allowed."
+                    .into(),
+            }
+            .into());
+        }
+        Ok(())
     }
 
     /// Path relative to the project root with `/` separators; `.` for the root itself.
@@ -160,5 +230,60 @@ fn canonical(path: &Path, follow_last: bool) -> io::Result<PathBuf> {
             }
             Err(e) => return Err(e),
         }
+    }
+}
+
+/// What a write or rename leaves at its target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Planted {
+    File,
+    Dir,
+}
+
+fn is_kind(path: &Path, want_dir: bool) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_dir() == want_dir && (want_dir || m.is_file()))
+}
+
+fn has_git_layout(dir: &Path) -> bool {
+    is_kind(&dir.join("HEAD"), false)
+        && is_kind(&dir.join("objects"), true)
+        && is_kind(&dir.join("refs"), true)
+}
+
+/// Value of `core.hooksPath` in git config text; the last assignment wins. Parsed textually:
+/// section and key names are case-insensitive, `#` and `;` start comments, quotes are dropped.
+fn hooks_path_setting(config: &str) -> Option<String> {
+    let mut in_core = false;
+    let mut found = None;
+    for line in config.lines() {
+        let mut rest = line.trim();
+        if let Some(header) = rest.strip_prefix('[') {
+            let (name, after) = header.split_once(']').unwrap_or((header, ""));
+            in_core = name.trim().eq_ignore_ascii_case("core");
+            rest = after.trim();
+        }
+        let Some((key, value)) = rest.split_once('=') else { continue };
+        if in_core && key.trim().eq_ignore_ascii_case("hookspath") {
+            let value = value.trim();
+            let value = match value.strip_prefix('"') {
+                Some(quoted) => quoted.split('"').next().unwrap_or(""),
+                None => value.split(['#', ';']).next().unwrap_or("").trim(),
+            };
+            found = (!value.is_empty()).then(|| value.to_owned());
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hooks_path_setting;
+
+    #[test]
+    fn hooks_path_is_found_case_insensitively_and_the_last_wins() {
+        let text = "[core]\n\tbare = false\n\tHooksPath = \"tools/hooks\" # mine\n[remote \"origin\"]\n\thookspath = no\n";
+        assert_eq!(hooks_path_setting(text).as_deref(), Some("tools/hooks"));
+        assert_eq!(hooks_path_setting("[CORE] hookspath=a\n[core]\nhookspath = b;c\n").as_deref(), Some("b"));
+        assert_eq!(hooks_path_setting("[core]\nbare = true\n"), None);
     }
 }

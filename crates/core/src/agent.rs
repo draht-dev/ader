@@ -3,6 +3,7 @@
 //! The history is append-only. Dynamic information (violations, budget notes) only ever
 //! enters at its end, inside tool results, so the cached prefix stays valid.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -10,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use ader_config::Config;
 use ader_engine::{render, Engine, ErrorKind, Limits, Outcome, Store};
-use ader_hooks::{env_secrets, now_rfc3339, BudgetState, Redactor, TokenBudget};
+use ader_hooks::{env_secrets, now_rfc3339, spill_dir, state_dir, BudgetState, Redactor, TokenBudget};
 use ader_llm::{
     cost_usd, LlmError, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage,
 };
@@ -22,6 +23,13 @@ use crate::session::Session;
 
 const SCRIPT_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 const SCRIPT_OUTPUT_BYTES: usize = 40 * 1024;
+/// Consecutive `pause_turn` responses that are sent back before the task is given up.
+const MAX_PAUSE_RESENDS: u32 = 5;
+/// Names under the project root that `ader_hooks::spill_dir` is made of; spill paths shown to the
+/// model are `.ader/tmp/<file>`.
+const STATE_DIR: &str = ".ader";
+const SPILL_SUBDIR: &str = "tmp";
+const EXPECTED_INPUT: &str = "call it with {\"code\": \"<JavaScript>\"}.";
 
 pub struct Task<'a> {
     pub prompt: &'a str,
@@ -154,13 +162,25 @@ impl Agent {
         let prefix = Prefix::new(task.config);
         let model = model_id(&task.config.model.use_).to_owned();
 
-        let mut session = if task.session {
-            Session::create(task.project_root, self.redactor.clone()).unwrap_or_else(|e| {
-                on_event(Event::SessionError(format!("cannot create the session log: {e}")));
-                Session::disabled(self.redactor.clone())
-            })
-        } else {
-            Session::disabled(self.redactor.clone())
+        // Everything ader keeps in the project goes through `state_dir`, which refuses a
+        // symlinked `.ader` and adds the `.gitignore`. Without it nothing is written there.
+        let state = state_dir(task.project_root);
+        let mut session = Session::disabled(self.redactor.clone());
+        match &state {
+            Ok(dir) if task.session => match Session::create(dir, self.redactor.clone()) {
+                Ok(created) => session = created,
+                Err(e) => on_event(Event::SessionError(format!("cannot create the session log: {e}"))),
+            },
+            Ok(_) => {}
+            Err(e) if task.session => on_event(Event::SessionError(format!(
+                "cannot use the state directory, so no session log is written: {e}"
+            ))),
+            Err(_) => {}
+        }
+        let spill = match &state {
+            Ok(_) => spill_dir(task.project_root),
+            // A path no directory can be created at, so a truncated output is reported as not kept.
+            Err(_) => PathBuf::from("/dev/null/ader-tmp"),
         };
         log(
             &mut session,
@@ -184,7 +204,10 @@ impl Agent {
         );
 
         let mut stats = Stats::default();
-        let finish = self.drive(task, &prefix, &model, cancel, on_event, &mut session, &mut stats);
+        let finish = self.drive(task, &prefix, &model, &spill, cancel, on_event, &mut session, &mut stats);
+        if state.is_ok() {
+            remove_spill_dir(task.project_root);
+        }
 
         let cost = cost_usd(&model, &stats.usage);
         let hit_rate = cache_hit_rate(&stats.usage);
@@ -225,6 +248,7 @@ impl Agent {
         task: &Task,
         prefix: &Prefix,
         model: &str,
+        spill: &Path,
         cancel: &AtomicBool,
         on_event: &mut dyn FnMut(Event),
         session: &mut Session,
@@ -244,9 +268,11 @@ impl Agent {
             memory_bytes: SCRIPT_MEMORY_BYTES,
             time: Duration::from_secs(config.budget.script_s),
             output_bytes: SCRIPT_OUTPUT_BYTES,
+            spill_dir: spill.to_path_buf(),
         };
         let budget = TokenBudget::new(config.budget.tokens);
         let mut store = Store::new();
+        let mut pauses = 0u32;
 
         let mut history = vec![Message::User { text: task.prompt.to_owned(), cache: false }];
         log(session, on_event, json!({"type": "user", "time": now_rfc3339(), "text": task.prompt}));
@@ -273,18 +299,34 @@ impl Agent {
             });
             let response = match sent {
                 Ok(response) => response,
-                Err(LlmError::Cancelled) => return Finish::cancelled(),
-                Err(LlmError::ToolInput(detail)) => {
-                    return Finish::error(
-                        String::new(),
-                        format!(
-                            "the model's script was cut off at model.max_tokens ({}); raise \
-                             model.max_tokens in ader.toml or ask for smaller scripts ({detail})",
-                            config.model.max_tokens
+                Err(e) => {
+                    // The API bills what it streamed before failing.
+                    if let Some(billed) = e.usage() {
+                        add(&mut stats.usage, billed);
+                        if budget.add(tokens(billed)) == BudgetState::Exceeded {
+                            on_event(Event::BudgetExceeded { used: budget.used(), limit: budget.limit() });
+                        }
+                    }
+                    return match e.kind() {
+                        LlmError::Cancelled => Finish::cancelled(),
+                        LlmError::ToolInput(detail) => Finish::error(
+                            String::new(),
+                            format!(
+                                "the model's script was cut off at model.max_tokens ({}); raise \
+                                 model.max_tokens in ader.toml or ask for smaller scripts ({detail})",
+                                config.model.max_tokens
+                            ),
                         ),
-                    )
+                        LlmError::SpendLimitReached(detail) => Finish::error(
+                            String::new(),
+                            format!(
+                                "the provider's spend limit was reached ({detail}); requests fail \
+                                 until the limit is raised or access resumes"
+                            ),
+                        ),
+                        _ => Finish::error(String::new(), e.to_string()),
+                    };
                 }
-                Err(e) => return Finish::error(String::new(), e.to_string()),
             };
 
             stats.turns += 1;
@@ -313,8 +355,9 @@ impl Agent {
                 }),
             );
 
-            let u = &response.usage;
-            if budget.add(u.input + u.cache_read + u.cache_write + u.output) == BudgetState::Exceeded {
+            // A final answer needs no further call, so crossing the budget with it is no failure.
+            let final_answer = response.stop_reason == StopReason::EndTurn && response.tool_uses.is_empty();
+            if budget.add(tokens(&response.usage)) == BudgetState::Exceeded && !final_answer {
                 on_event(Event::BudgetExceeded { used: budget.used(), limit: budget.limit() });
                 return Finish {
                     exit: Exit::BudgetExceeded,
@@ -324,12 +367,13 @@ impl Agent {
             }
 
             if response.stop_reason != StopReason::Refusal && !response.tool_uses.is_empty() {
+                pauses = 0;
                 for tool_use in &response.tool_uses {
                     if cancel.load(Ordering::Relaxed) {
                         return Finish::cancelled();
                     }
-                    let (content, is_error, duration) = self
-                        .run_tool_use(tool_use, &host, &limits, &mut store, config, stats, cancel, on_event);
+                    let result = self
+                        .run_tool_use(tool_use, task, &host, &limits, &mut store, stats, cancel, on_event);
                     log(
                         session,
                         on_event,
@@ -337,15 +381,18 @@ impl Agent {
                             "type": "tool_result",
                             "time": now_rfc3339(),
                             "tool_use_id": tool_use.id,
-                            "content": content,
-                            "is_error": is_error,
-                            "duration_s": duration.map(|d| d.as_secs_f64()),
+                            "content": result.content,
+                            "is_error": result.is_error,
+                            "duration_s": result.duration.map(|d| d.as_secs_f64()),
                         }),
                     );
+                    if result.cancelled {
+                        return Finish::cancelled();
+                    }
                     history.push(Message::ToolResult {
                         tool_use_id: tool_use.id.clone(),
-                        content,
-                        is_error,
+                        content: result.content,
+                        is_error: result.is_error,
                         cache: false,
                     });
                 }
@@ -354,7 +401,18 @@ impl Agent {
 
             match &response.stop_reason {
                 StopReason::EndTurn => return Finish::ok(response.text),
-                StopReason::PauseTurn => {}
+                StopReason::PauseTurn => {
+                    pauses += 1;
+                    if pauses > MAX_PAUSE_RESENDS {
+                        return Finish::error(
+                            response.text,
+                            format!(
+                                "the model paused its turn {pauses} times in a row without finishing \
+                                 (stop reason: pause_turn); stopped after {MAX_PAUSE_RESENDS} resends"
+                            ),
+                        );
+                    }
+                }
                 StopReason::MaxTokens => {
                     return Finish::error(
                         response.text,
@@ -384,53 +442,101 @@ impl Agent {
         }
     }
 
-    /// Returns the tool result content, whether it is an error, and the script's duration.
+    /// Runs one tool use. A malformed one (invalid input, wrong tool, no `code`) is answered
+    /// with an error result and counts as a failed script, so the stats show the wasted turn.
     #[allow(clippy::too_many_arguments)]
     fn run_tool_use(
         &self,
         tool_use: &ToolUse,
+        task: &Task,
         host: &Arc<ToolHost>,
         limits: &Limits,
         store: &mut Store,
-        config: &Config,
         stats: &mut Stats,
         cancel: &AtomicBool,
         on_event: &mut dyn FnMut(Event),
-    ) -> (String, bool, Option<Duration>) {
-        if tool_use.name != TOOL_NAME {
-            return (
-                format!(
-                    "Unknown tool `{}`. The only tool is `{TOOL_NAME}`; call it with {{\"code\": \"<JavaScript>\"}}.",
-                    tool_use.name
-                ),
-                true,
-                None,
-            );
-        }
-        let Some(code) = tool_use.input.get("code").and_then(Value::as_str) else {
-            return (
-                format!("Invalid input for `{TOOL_NAME}`: expected an object with a string field `code`, as in {{\"code\": \"<JavaScript>\"}}."),
-                true,
-                None,
-            );
-        };
-
+    ) -> ToolRun {
         stats.scripts += 1;
         let index = stats.scripts;
         on_event(Event::ScriptStarted { index });
+
+        let code = tool_use.input.get("code").and_then(Value::as_str);
+        let rejection = if let Some(reason) = &tool_use.invalid {
+            Some(format!("{reason}\n{EXPECTED_INPUT}"))
+        } else if tool_use.name != TOOL_NAME {
+            Some(format!(
+                "Unknown tool `{}`. The only tool is `{TOOL_NAME}`; {EXPECTED_INPUT}",
+                tool_use.name
+            ))
+        } else if code.is_none() {
+            Some(format!("Invalid input for `{TOOL_NAME}`: expected a string field `code`. {EXPECTED_INPUT}"))
+        } else {
+            None
+        };
+        let (Some(code), None) = (code, &rejection) else {
+            let content = self.redactor.redact_str(&rejection.unwrap_or_default()).into_owned();
+            stats.scripts_failed += 1;
+            on_event(Event::ScriptFinished {
+                index,
+                ok: false,
+                duration: Duration::ZERO,
+                error: Some(content.lines().next().unwrap_or_default().to_owned()),
+            });
+            return ToolRun { content, is_error: true, duration: None, cancelled: false };
+        };
+
         let mut outcome = self.engine.run(code, host.clone(), limits, store, cancel);
-        name_time_limit(&mut outcome, config.budget.script_s);
+        name_time_limit(&mut outcome, task.config.budget.script_s);
+        project_relative_spill_path(&mut outcome);
         if !outcome.ok {
             stats.scripts_failed += 1;
         }
+        // The script's own output is not redacted by the host calls; the model, the session log
+        // and the front end must not get a secret a script printed.
+        let error_line = self.redactor.redact_str(&first_error_line(&outcome)).into_owned();
         on_event(Event::ScriptFinished {
             index,
             ok: outcome.ok,
             duration: outcome.duration,
-            error: (!outcome.ok).then(|| first_error_line(&outcome)),
+            error: (!outcome.ok).then_some(error_line),
         });
-        (render(&outcome), !outcome.ok, Some(outcome.duration))
+        ToolRun {
+            content: self.redactor.redact_str(&render(&outcome)).into_owned(),
+            is_error: !outcome.ok,
+            duration: Some(outcome.duration),
+            cancelled: outcome.error.as_ref().is_some_and(|e| e.kind == ErrorKind::Cancelled),
+        }
     }
+}
+
+struct ToolRun {
+    content: String,
+    is_error: bool,
+    duration: Option<Duration>,
+    /// The script was stopped by the cancel flag.
+    cancelled: bool,
+}
+
+/// The model reads a spilled output with `tools.fs.read`, which takes project-relative paths.
+fn project_relative_spill_path(outcome: &mut Outcome) {
+    let Some(cut) = outcome.truncated.as_mut() else { return };
+    cut.full_output = cut
+        .full_output
+        .take()
+        .and_then(|path| path.file_name().map(|name| Path::new(STATE_DIR).join(SPILL_SUBDIR).join(name)));
+}
+
+/// Deletes the task's spill files. Not through a `.ader` that has become a symlink since the
+/// task started.
+fn remove_spill_dir(project_root: &Path) {
+    let real_dir = fs::symlink_metadata(project_root.join(STATE_DIR)).is_ok_and(|m| m.file_type().is_dir());
+    if real_dir {
+        let _ = fs::remove_dir_all(spill_dir(project_root));
+    }
+}
+
+fn tokens(usage: &Usage) -> u64 {
+    usage.input + usage.cache_read + usage.cache_write + usage.output
 }
 
 /// The engine reports a timeout as a plain error; the model should see it as the violation

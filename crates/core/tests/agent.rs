@@ -68,7 +68,7 @@ fn response(text: &str, tool_uses: Vec<ToolUse>, stop: StopReason, usage: Usage)
 }
 
 fn tool_use(id: &str, name: &str, input: Value) -> ToolUse {
-    ToolUse { id: id.into(), name: name.into(), input }
+    ToolUse { id: id.into(), name: name.into(), input, invalid: None }
 }
 
 fn script(id: &str, code: &str) -> Response {
@@ -407,7 +407,12 @@ fn unknown_tools_and_bad_inputs_get_error_results_and_results_return_together() 
     assert!(results[0].2 && results[0].1.contains("only tool is `codemode`"));
     assert!(results[1].2 && results[1].1.contains("string field `code`"));
     assert!(!results[2].2 && results[2].1.ends_with("ran"));
-    assert_eq!(run.report.scripts, 1);
+    // A refused tool use counts as a failed script.
+    assert_eq!((run.report.scripts, run.report.scripts_failed), (3, 2));
+    assert_eq!(
+        events_of_scripts(&run),
+        [(1, None), (1, Some(false)), (2, None), (2, Some(false)), (3, None), (3, Some(true))]
+    );
 }
 
 #[test]
@@ -599,4 +604,261 @@ fn report_sums_usage_cost_and_cache_hit_rate() {
         .collect();
     assert_eq!(rates[0], Some(0.0));
     assert!((rates[1].unwrap() - 90.0 / 110.0).abs() < 1e-9);
+}
+
+// ---- review fixes ----
+
+const BIG_OUTPUT: &str = "text('x'.repeat(100000))";
+
+fn events_of_scripts(run: &Run) -> Vec<(u32, Option<bool>)> {
+    run.events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ScriptStarted { index } => Some((*index, None)),
+            Event::ScriptFinished { index, ok, .. } => Some((*index, Some(*ok))),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn truncated_output_names_a_project_relative_file_that_a_script_can_read() {
+    let h = Harness::new();
+    let read_back = "const l = await tools.fs.list({ path: '.ader/tmp' }); \
+                     return (await tools.fs.read({ path: l.entries[0].path, offset: 0, length: 8 })).text";
+    let run = h.run(vec![ok(script("t1", BIG_OUTPUT)), ok(script("t2", read_back)), ok(done("ok"))]);
+    let first = last_tool_results(&run.requests[1])[0].1.to_owned();
+    assert!(first.contains("Full output: .ader/tmp/"), "{first}");
+    assert!(!first.contains(h.path().to_str().unwrap()), "absolute path leaked: {first}");
+    let second = last_tool_results(&run.requests[2]);
+    assert!(!second[0].2 && second[0].1.ends_with("\nxxxxxxxx"), "{}", second[0].1);
+}
+
+#[test]
+fn the_spill_directory_is_deleted_on_every_exit_path() {
+    let spill_dirs = |h: &Harness| h.path().join(".ader/tmp").exists();
+
+    let h = Harness::new();
+    let run = h.run(vec![ok(script("t1", BIG_OUTPUT)), ok(done("ok"))]);
+    assert_eq!(run.report.exit, Exit::Ok);
+    assert!(!spill_dirs(&h), "after done");
+
+    let h = Harness::new();
+    let run = h.run(vec![ok(script("t1", BIG_OUTPUT)), Err(LlmError::Overloaded)]);
+    assert_eq!(run.report.exit, Exit::Error);
+    assert!(!spill_dirs(&h), "after an error");
+
+    let mut h = Harness::new();
+    h.config.budget.tokens = 150;
+    let run = h.run(vec![ok(script("t1", BIG_OUTPUT)), ok(script("t2", "return 1"))]);
+    assert_eq!(run.report.exit, Exit::BudgetExceeded);
+    assert!(!spill_dirs(&h), "after the budget");
+
+    let h = Harness::new();
+    let run = h.run(vec![ok(script("t1", BIG_OUTPUT)), Err(LlmError::Cancelled)]);
+    assert_eq!(run.report.exit, Exit::Cancelled);
+    assert!(!spill_dirs(&h), "after a cancel");
+}
+
+#[test]
+fn the_state_directory_is_made_by_state_dir_and_a_symlink_is_refused() {
+    let h = Harness::new();
+    let run = h.run(task_of(1));
+    assert!(run.report.session_path.is_some());
+    assert_eq!(fs::read_to_string(h.path().join(".ader/.gitignore")).unwrap(), "*\n");
+
+    let h = Harness::new();
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), h.path().join(".ader")).unwrap();
+    let run = h.run(vec![ok(script("t1", BIG_OUTPUT)), ok(done("ok"))]);
+    assert_eq!(run.report.exit, Exit::Ok);
+    assert!(run.report.session_path.is_none());
+    let errors = run.events.iter().filter(|e| matches!(e, Event::SessionError(_))).count();
+    assert_eq!(errors, 1);
+    assert!(last_tool_results(&run.requests[1])[0].1.contains("could not be kept"));
+    assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0, "written through the symlink");
+
+    let run = h.run_with(vec![ok(script("t1", BIG_OUTPUT)), ok(done("ok"))], &AtomicBool::new(false), false);
+    assert_eq!(run.report.exit, Exit::Ok);
+    assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0, "written through the symlink");
+}
+
+#[test]
+fn usage_of_a_failed_call_counts_for_the_budget_and_the_report() {
+    let mut h = Harness::new();
+    h.config.budget.tokens = 150;
+    let failed =
+        LlmError::WithUsage { error: Box::new(LlmError::Stream("cut".into())), usage: usage(100, 10) };
+    let run = h.run(vec![ok(script("t1", "return 1")), Err(failed)]);
+    // 110 tokens answered, 110 more billed for the call that failed: over the limit of 150.
+    assert_eq!(run.report.exit, Exit::Error);
+    assert!(run.events.contains(&Event::BudgetExceeded { used: 220, limit: 150 }));
+    assert_eq!(run.report.usage, Usage { input: 200, output: 20, cache_read: 0, cache_write: 0 });
+
+    let h = Harness::new();
+    let failed =
+        LlmError::WithUsage { error: Box::new(LlmError::Stream("cut".into())), usage: usage(100, 10) };
+    let run = h.run(vec![Err(failed)]);
+    assert_eq!(run.report.exit, Exit::Error);
+    assert_eq!(run.report.usage, usage(100, 10));
+    assert!(run.report.error.unwrap().contains("stream error: cut"));
+}
+
+#[test]
+fn an_invalid_tool_input_is_an_error_result_and_counts_as_a_failed_script() {
+    let h = Harness::new();
+    let mut bad = tool_use("a", "codemode", json!({}));
+    bad.invalid = Some("the tool input is not valid JSON: {\"code\": \"ret".into());
+    let run = h.run(vec![ok(response("", vec![bad], StopReason::ToolUse, usage(10, 1))), ok(done("ok"))]);
+    let result = last_tool_results(&run.requests[1]);
+    assert!(result[0].2);
+    assert!(result[0].1.starts_with("the tool input is not valid JSON: {\"code\": \"ret"), "{}", result[0].1);
+    assert!(result[0].1.contains("{\"code\": \"<JavaScript>\"}"), "{}", result[0].1);
+    assert_eq!((run.report.scripts, run.report.scripts_failed), (1, 1));
+    assert_eq!(events_of_scripts(&run), [(1, None), (1, Some(false))]);
+}
+
+#[test]
+fn cancelling_during_a_script_ends_the_task_without_another_model_call() {
+    let h = Harness::new();
+    let cancel = AtomicBool::new(false);
+    let started = std::time::Instant::now();
+    let run = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            cancel.store(true, Ordering::Relaxed);
+        });
+        h.run_with(vec![ok(script("t1", "while (true) {}")), ok(done("never"))], &cancel, true)
+    });
+    assert_eq!(run.report.exit, Exit::Cancelled);
+    assert_eq!(run.requests.len(), 1, "no model call after a cancelled script");
+    assert!(started.elapsed() < Duration::from_secs(20));
+}
+
+#[test]
+fn script_results_and_error_lines_are_redacted_before_the_model_sees_them() {
+    const SECRET: &str = "sk-planted-secret-9f8e7d";
+    let mut h = Harness::new();
+    h.redactor = Some(Redactor::new([SECRET.to_string()]));
+    let run = h.run(vec![
+        ok(script("t1", &format!("text('key={SECRET}')"))),
+        ok(script("t2", &format!("throw new Error('{SECRET}')"))),
+        ok(done("done")),
+    ]);
+    for (i, req) in run.requests.iter().enumerate().skip(1) {
+        let result = last_tool_results(req);
+        assert!(!result[0].1.contains(SECRET), "request {i}: {}", result[0].1);
+        assert!(result[0].1.contains("[redacted]"), "request {i}: {}", result[0].1);
+    }
+    for event in &run.events {
+        if let Event::ScriptFinished { error: Some(line), .. } = event {
+            assert!(!line.contains(SECRET), "{line}");
+        }
+    }
+}
+
+#[test]
+fn pause_turn_is_resent_at_most_five_times_in_a_row() {
+    let pause = || ok(response("", vec![], StopReason::PauseTurn, usage(10, 1)));
+    let h = Harness::new();
+    let mut replies: Vec<_> = (0..5).map(|_| pause()).collect();
+    replies.push(ok(done("fine")));
+    let run = h.run(replies);
+    assert_eq!((run.report.exit, run.requests.len()), (Exit::Ok, 6));
+
+    let run = h.run((0..8).map(|_| pause()).collect());
+    assert_eq!(run.report.exit, Exit::Error);
+    assert_eq!(run.requests.len(), 6, "the original request and five resends");
+    assert!(run.report.error.unwrap().contains("paused"));
+
+    // A script in between resets the count.
+    let mut replies: Vec<_> = (0..4).map(|_| pause()).collect();
+    replies.push(ok(script("t1", "return 1")));
+    replies.extend((0..4).map(|_| pause()));
+    replies.push(ok(done("fine")));
+    assert_eq!(h.run(replies).report.exit, Exit::Ok);
+}
+
+#[test]
+fn a_final_answer_that_crosses_the_budget_is_still_a_success() {
+    let mut h = Harness::new();
+    h.config.budget.tokens = 150;
+    let run = h.run(vec![ok(script("t1", "return 1")), ok(done("the answer"))]);
+    assert_eq!(run.report.exit, Exit::Ok);
+    assert_eq!(run.report.final_text, "the answer");
+    assert_eq!(run.report.error, None);
+    assert!(!run.events.iter().any(|e| matches!(e, Event::BudgetExceeded { .. })));
+}
+
+#[test]
+fn a_spend_limit_is_named_as_such() {
+    let h = Harness::new();
+    for error in [
+        LlmError::SpendLimitReached("monthly cap".into()),
+        LlmError::WithUsage {
+            error: Box::new(LlmError::SpendLimitReached("monthly cap".into())),
+            usage: usage(1, 1),
+        },
+    ] {
+        let run = h.run(vec![Err(error)]);
+        assert_eq!(run.report.exit, Exit::Error);
+        let message = run.report.error.unwrap();
+        assert!(message.contains("the provider's spend limit was reached"), "{message}");
+        assert!(message.contains("monthly cap") && !message.contains("rate limit"), "{message}");
+    }
+}
+
+#[test]
+fn the_tool_description_names_the_spill_files() {
+    for needle in [".ader/tmp/", "tools.fs.read({ path, offset, length })"] {
+        assert!(CODEMODE.contains(needle), "{needle}");
+    }
+}
+
+/// Reports every script as cancelled without the cancel flag being set, as an engine whose
+/// own deadline logic fired would.
+struct CancelledEngine;
+
+impl ader_engine::Engine for CancelledEngine {
+    fn name(&self) -> &'static str {
+        "cancelled"
+    }
+
+    fn run(
+        &self,
+        _source: &str,
+        _host: Arc<dyn ader_engine::Host>,
+        _limits: &ader_engine::Limits,
+        _store: &mut ader_engine::Store,
+        _cancel: &AtomicBool,
+    ) -> ader_engine::Outcome {
+        ader_engine::Outcome {
+            ok: false,
+            duration: Duration::ZERO,
+            output: String::new(),
+            truncated: None,
+            error: Some(ader_engine::ScriptError {
+                kind: ader_engine::ErrorKind::Cancelled,
+                name: "Cancelled".into(),
+                message: "cancelled".into(),
+                line: None,
+                fields: Default::default(),
+            }),
+        }
+    }
+}
+
+#[test]
+fn a_cancelled_outcome_ends_the_task_with_exit_cancelled() {
+    let h = Harness::new();
+    let seen: Seen = Arc::default();
+    let provider = Fake {
+        replies: Mutex::new(vec![ok(script("t1", "return 1")), ok(done("never"))].into()),
+        seen: seen.clone(),
+    };
+    let agent = Agent::new(Box::new(provider), Box::new(CancelledEngine));
+    let task = Task { prompt: "p", project_root: h.path(), config: &h.config, session: false };
+    let report = agent.run(&task, &AtomicBool::new(false), &mut |_| {});
+    assert_eq!(report.exit, Exit::Cancelled);
+    assert_eq!(seen.lock().unwrap().len(), 1);
 }

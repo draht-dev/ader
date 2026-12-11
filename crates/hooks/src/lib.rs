@@ -6,6 +6,7 @@
 mod audit;
 mod pipeline;
 mod redact;
+mod state;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -16,6 +17,7 @@ use serde_json::{json, Map, Value};
 pub use audit::{now_rfc3339, AuditEntry, AuditLog, Outcome};
 pub use pipeline::{truncate_field, Call, Pipeline, TruncateField};
 pub use redact::{env_secrets, is_secret_name, Redactor, MARKER};
+pub use state::{create_spill_file, spill_dir, state_dir};
 
 /// Why a host call was refused. Reaches the script as a thrown error with exactly these fields.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -135,7 +137,12 @@ mod tests {
     }
 
     fn pipeline(dir: &std::path::Path, truncate_kb: u64) -> Pipeline {
-        Pipeline::new(Redactor::new(["topsecret-value".to_string()]), Some(AuditLog::new(dir)), truncate_kb)
+        Pipeline::new(
+            dir,
+            Redactor::new(["topsecret-value".to_string()]),
+            Some(AuditLog::new(dir)),
+            truncate_kb,
+        )
     }
 
     fn log_lines(dir: &std::path::Path) -> Vec<Value> {
@@ -222,12 +229,13 @@ mod tests {
         // The secret straddles the 1 KiB cut; redacting first means no fragment of it survives.
         let kept = result["out"].as_str().unwrap();
         assert!(!kept.contains("topsecret"));
-        let full = fs::read_to_string(result["full_output"].as_str().unwrap()).unwrap();
+        let full_path = dir.path().join(result["full_output"].as_str().unwrap());
+        assert!(result["full_output"].as_str().unwrap().starts_with(".ader/tmp/"));
+        let full = fs::read_to_string(&full_path).unwrap();
         assert!(!full.contains("topsecret-value"));
         assert!(full.contains("[redacted]"));
         assert_eq!(result["omitted_bytes"].as_u64().unwrap() as usize, full.len() - kept.len());
         assert_eq!(log_lines(dir.path())[0]["outcome"], "ok");
-        fs::remove_file(result["full_output"].as_str().unwrap()).unwrap();
     }
 
     #[test]
@@ -244,13 +252,13 @@ mod tests {
 
     #[test]
     fn truncation_cuts_at_char_boundary() {
+        let dir = tempfile::tempdir().unwrap();
         let mut v = json!({"s": "ééé"});
-        truncate_field(&mut v, "s", "", 3).unwrap();
+        truncate_field(&mut v, "s", "", 3, dir.path()).unwrap();
         assert_eq!(v["s"], "é");
         assert_eq!(v["omitted_bytes"], 4);
-        fs::remove_file(v["full_output"].as_str().unwrap()).unwrap();
         let mut small = json!({"s": "abc"});
-        truncate_field(&mut small, "s", "", 3).unwrap();
+        truncate_field(&mut small, "s", "", 3, dir.path()).unwrap();
         assert_eq!(small, json!({"s": "abc"}));
     }
 

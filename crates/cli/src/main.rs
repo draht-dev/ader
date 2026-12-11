@@ -35,7 +35,19 @@ fn main() -> ExitCode {
         Ok(Command::Run(options)) => options,
         Err(message) => return usage_error(&message),
     };
+    make_non_dumpable();
     run(options)
+}
+
+/// A process that is not dumpable cannot be read through `/proc/<pid>/` by its own children
+/// (the kernel then owns those files as root). Without this, any allowed program can read
+/// ader's `environ` and so the API key. Best effort; other systems have no such file.
+fn make_non_dumpable() {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::process::{set_dumpable_behavior, DumpableBehavior};
+        let _ = set_dumpable_behavior(DumpableBehavior::NotDumpable);
+    }
 }
 
 fn usage_error(message: &str) -> ExitCode {

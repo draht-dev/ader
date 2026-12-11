@@ -3,6 +3,7 @@
 use std::fmt;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -18,7 +19,12 @@ const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const API_VERSION: &str = "2026-10-21";
 const MAX_RETRIES: u32 = 2;
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
-const ERROR_BODY_LIMIT: u64 = 64 * 1024;
+const ERROR_BODY_LIMIT: usize = 64 * 1024;
+/// Upper bound kept for a `retry-after` header (one day); far below `Duration`'s range.
+const MAX_RETRY_AFTER_SECS: f64 = 86_400.0;
+const MAX_CACHE_BREAKPOINTS: usize = 4;
+/// How often a blocked wait looks at the cancel flag.
+const CANCEL_POLL: Duration = Duration::from_millis(25);
 
 /// Credential and the header it travels in. Never printed.
 #[derive(Clone)]
@@ -116,18 +122,90 @@ impl Anthropic {
         req.send(body).map_err(|e| LlmError::Network(e.to_string()))
     }
 
-    fn attempt(&self, body: &[u8], cancel: &AtomicBool, sink: &mut Sink<'_>) -> Result<Response, LlmError> {
+    fn attempt(&self, body: &[u8], cancel: &AtomicBool, sink: &mut Sink<'_>) -> Result<Response, Failure> {
         let resp = self.post(body)?;
         let status = resp.status().as_u16();
+        let retry_after =
+            resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(parse_retry_after);
+        let chunks = Chunks::spawn(resp.into_body().into_reader())?;
         if status >= 300 {
-            let retry_after =
-                resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(parse_retry_after);
             let mut raw = Vec::new();
-            // A failed read leaves an empty body; the status alone still classifies the error.
-            let _ = resp.into_body().into_reader().take(ERROR_BODY_LIMIT).read_to_end(&mut raw);
-            return Err(http_error(status, &raw, retry_after));
+            // A failed or cancelled read leaves a short body; the status alone still classifies the error.
+            while raw.len() < ERROR_BODY_LIMIT {
+                match chunks.next(cancel) {
+                    Ok(Some(c)) => raw.extend_from_slice(&c),
+                    _ => break,
+                }
+            }
+            raw.truncate(ERROR_BODY_LIMIT);
+            return Err(Failure { error: http_error(status, &raw, retry_after), retry_after });
         }
-        read_stream(resp.into_body().into_reader(), cancel, sink)
+        read_stream(&chunks, cancel, sink).map_err(Failure::from)
+    }
+}
+
+/// A failed attempt plus the server's `retry-after` hint, which applies to 429, 529 and 5xx.
+struct Failure {
+    error: LlmError,
+    retry_after: Option<Duration>,
+}
+
+impl From<LlmError> for Failure {
+    fn from(error: LlmError) -> Self {
+        Self { error, retry_after: None }
+    }
+}
+
+/// Reads the body on a worker thread so the caller can poll `cancel` while a read blocks.
+/// Dropping this drops the receiver, which ends the worker at its next chunk. A worker
+/// parked in a stalled read lives at most until the 60 s read timeout, then drops the
+/// response (closing the connection) and exits: at most one such thread per cancelled request.
+struct Chunks {
+    rx: Receiver<std::io::Result<Vec<u8>>>,
+}
+
+impl Chunks {
+    fn spawn(mut reader: impl Read + Send + 'static) -> Result<Self, LlmError> {
+        // Small bound: a slow consumer pushes back on the socket instead of buffering.
+        let (tx, rx) = mpsc::sync_channel(4);
+        thread::Builder::new()
+            .name("ader-llm-read".into())
+            .spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    let msg = match reader.read(&mut buf) {
+                        // An empty chunk marks the end of the body.
+                        Ok(0) => Ok(Vec::new()),
+                        Ok(n) => Ok(buf[..n].to_vec()),
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => Err(e),
+                    };
+                    let last = !matches!(&msg, Ok(c) if !c.is_empty());
+                    if tx.send(msg).is_err() || last {
+                        return;
+                    }
+                }
+            })
+            .map_err(|e| LlmError::Network(format!("cannot start reader thread: {e}")))?;
+        Ok(Self { rx })
+    }
+
+    /// Next chunk, `None` at the end of the body.
+    fn next(&self, cancel: &AtomicBool) -> Result<Option<Vec<u8>>, LlmError> {
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(LlmError::Cancelled);
+            }
+            match self.rx.recv_timeout(CANCEL_POLL) {
+                Ok(Ok(c)) if c.is_empty() => return Ok(None),
+                Ok(Ok(c)) => return Ok(Some(c)),
+                Ok(Err(e)) => return Err(LlmError::Stream(format!("read failed: {e}"))),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(LlmError::Stream("reader thread stopped".into()));
+                }
+            }
+        }
     }
 }
 
@@ -138,6 +216,7 @@ impl Provider for Anthropic {
         cancel: &AtomicBool,
         on_event: &mut dyn FnMut(StreamEvent<'_>),
     ) -> Result<Response, LlmError> {
+        validate(req)?;
         let body = serde_json::to_vec(&build_body(req, self.eager))
             .map_err(|e| LlmError::InvalidRequest(e.to_string()))?;
         let mut sink = Sink { f: on_event, count: 0 };
@@ -147,29 +226,52 @@ impl Provider for Anthropic {
                 return Err(LlmError::Cancelled);
             }
             match self.attempt(&body, cancel, &mut sink) {
+                Ok(r) => return Ok(r),
                 // Once the caller has seen output, a retry would duplicate it.
-                Err(e) if sink.count == 0 && e.is_retryable() && attempt < MAX_RETRIES => {
-                    let wait = match &e {
-                        LlmError::RateLimited { retry_after: Some(d) } => (*d).min(MAX_RETRY_WAIT),
-                        _ => self.backoff * 2u32.pow(attempt),
+                Err(f) if sink.count == 0 && f.error.is_retryable() && attempt < MAX_RETRIES => {
+                    let wait = match f.retry_after {
+                        Some(d) => d.min(MAX_RETRY_WAIT),
+                        None => self.backoff.saturating_mul(1 << attempt),
                     };
                     attempt += 1;
                     sleep(wait, cancel)?;
                 }
-                other => return other,
+                Err(f) => return Err(f.error),
             }
         }
     }
 }
 
+/// Rejects what the API would answer with a 400, before spending a round trip on it.
+fn validate(req: &Request) -> Result<(), LlmError> {
+    let mut breakpoints = req.system.iter().filter(|s| s.cache).count();
+    for (i, m) in req.messages.iter().enumerate() {
+        match m {
+            Message::User { text, cache } => {
+                if text.trim().is_empty() {
+                    return Err(LlmError::InvalidRequest(format!("messages[{i}]: user text is empty")));
+                }
+                breakpoints += usize::from(*cache);
+            }
+            Message::ToolResult { cache, .. } => breakpoints += usize::from(*cache),
+            Message::Assistant { .. } => {}
+        }
+    }
+    if breakpoints > MAX_CACHE_BREAKPOINTS {
+        return Err(LlmError::InvalidRequest(format!(
+            "{breakpoints} cache breakpoints in the request; the API allows at most {MAX_CACHE_BREAKPOINTS}"
+        )));
+    }
+    Ok(())
+}
+
 fn sleep(total: Duration, cancel: &AtomicBool) -> Result<(), LlmError> {
-    const SLICE: Duration = Duration::from_millis(50);
     let mut left = total;
     while !left.is_zero() {
         if cancel.load(Ordering::Relaxed) {
             return Err(LlmError::Cancelled);
         }
-        let step = left.min(SLICE);
+        let step = left.min(CANCEL_POLL);
         thread::sleep(step);
         left -= step;
     }
@@ -179,7 +281,8 @@ fn sleep(total: Duration, cancel: &AtomicBool) -> Result<(), LlmError> {
 fn parse_retry_after(v: &str) -> Option<Duration> {
     // Only the delta-seconds form; an HTTP-date falls back to our own backoff.
     let secs: f64 = v.trim().parse().ok()?;
-    (secs.is_finite() && secs >= 0.0).then(|| Duration::from_secs_f64(secs))
+    // Clamp before converting: `from_secs_f64` panics beyond Duration's range.
+    (secs.is_finite() && secs >= 0.0).then(|| Duration::from_secs_f64(secs.min(MAX_RETRY_AFTER_SECS)))
 }
 
 fn http_error(status: u16, raw: &[u8], retry_after: Option<Duration>) -> LlmError {
@@ -187,12 +290,13 @@ fn http_error(status: u16, raw: &[u8], retry_after: Option<Duration>) -> LlmErro
     let err = parsed.as_ref().and_then(|v| v.get("error"));
     let field = |name: &str| err.and_then(|e| e.get(name)).and_then(Value::as_str);
     let kind = field("type").unwrap_or("unknown");
+    let code = err.and_then(|e| e.pointer("/details/error_code")).and_then(Value::as_str);
     let message = match field("message") {
         Some(m) => m.to_owned(),
         None if raw.is_empty() => format!("HTTP {status}"),
         None => String::from_utf8_lossy(raw).chars().take(500).collect(),
     };
-    LlmError::from_api(status, kind, message, retry_after)
+    LlmError::from_api(status, kind, code, message, retry_after)
 }
 
 /// Counts events handed to the caller so retries know whether output was already seen.
@@ -208,31 +312,31 @@ impl Sink<'_> {
     }
 }
 
-fn read_stream(
-    mut reader: impl Read,
-    cancel: &AtomicBool,
-    sink: &mut Sink<'_>,
-) -> Result<Response, LlmError> {
+fn read_stream(chunks: &Chunks, cancel: &AtomicBool, sink: &mut Sink<'_>) -> Result<Response, LlmError> {
     let mut parser = SseParser::default();
     let mut acc = Accumulator::default();
-    let mut buf = [0u8; 8192];
     loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(LlmError::Cancelled);
-        }
-        let n = match reader.read(&mut buf) {
-            Ok(0) => return Err(LlmError::Stream("connection closed before message_stop".into())),
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(LlmError::Stream(format!("read failed: {e}"))),
-        };
-        parser.push(&buf[..n]);
-        while let Some(data) = parser.next_event() {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(LlmError::Cancelled);
+        let chunk = match chunks.next(cancel) {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                return Err(acc.fail(LlmError::Stream("connection closed before message_stop".into())))
             }
-            if acc.handle(&data, sink)? {
-                return acc.finish();
+            Err(e) => return Err(acc.fail(e)),
+        };
+        parser.push(&chunk).map_err(|m| acc.fail(LlmError::Stream(m)))?;
+        loop {
+            let data = match parser.next_event() {
+                Ok(Some(d)) => d,
+                Ok(None) => break,
+                Err(m) => return Err(acc.fail(LlmError::Stream(m))),
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return Err(acc.fail(LlmError::Cancelled));
+            }
+            match acc.handle(&data, sink) {
+                Ok(true) => return acc.finish(),
+                Ok(false) => {}
+                Err(e) => return Err(acc.fail(e)),
             }
         }
     }
@@ -244,20 +348,35 @@ struct Accumulator {
     id: String,
     model: String,
     blocks: Vec<Value>,
-    /// Open tool_use block: (block index, partial JSON so far). Blocks never interleave.
+    /// Open tool_use block: (block index, partial JSON so far). The API sends blocks one
+    /// after another; anything else is reported as a stream error rather than guessed at.
     open_tool: Option<(usize, String)>,
+    /// Completed tool_use blocks whose input was unusable: (block index, reason and raw text).
+    invalid: Vec<(usize, String)>,
     stop_reason: Option<String>,
     usage: Usage,
+    /// `message_start` seen: from here on errors carry the usage.
+    started: bool,
 }
 
 impl Accumulator {
+    /// Attach the usage seen so far to an error, once the message has started.
+    fn fail(&self, e: LlmError) -> LlmError {
+        if self.started {
+            e.with_usage(self.usage)
+        } else {
+            e
+        }
+    }
+
     /// Returns `true` at `message_stop`.
     fn handle(&mut self, data: &str, sink: &mut Sink<'_>) -> Result<bool, LlmError> {
         let ev: Value =
             serde_json::from_str(data).map_err(|e| LlmError::Stream(format!("invalid event JSON: {e}")))?;
-        let index = ev.get("index").and_then(Value::as_u64).map(|i| i as usize);
+        let index = ev.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok());
         match ev.get("type").and_then(Value::as_str) {
             Some("message_start") => {
+                self.started = true;
                 let msg = ev.get("message");
                 let s = |k: &str| {
                     msg.and_then(|m| m.get(k)).and_then(Value::as_str).unwrap_or_default().to_owned()
@@ -273,6 +392,11 @@ impl Accumulator {
                     .get("content_block")
                     .cloned()
                     .ok_or_else(|| LlmError::Stream("content_block_start without block".into()))?;
+                if self.open_tool.is_some() {
+                    return Err(LlmError::Stream(
+                        "content block start while a tool_use block is open".into(),
+                    ));
+                }
                 if index != Some(self.blocks.len()) {
                     return Err(LlmError::Stream("unexpected content block index".into()));
                 }
@@ -320,12 +444,14 @@ impl Accumulator {
                 }
             }
             Some("input_json_delta") => {
-                if let (Some(p), Some((open, partial))) = (str_field("partial_json"), self.open_tool.as_mut())
-                {
-                    if Some(*open) == index {
-                        partial.push_str(p);
-                        sink.emit(StreamEvent::ToolInputDelta(p));
-                    }
+                let Some((_, partial)) = self.open_tool.as_mut().filter(|(open, _)| Some(*open) == index)
+                else {
+                    let msg = "input_json_delta for a block that is not the open tool_use";
+                    return Err(LlmError::Stream(msg.into()));
+                };
+                if let Some(p) = str_field("partial_json") {
+                    partial.push_str(p);
+                    sink.emit(StreamEvent::ToolInputDelta(p));
                 }
             }
             Some("thinking_delta") => {
@@ -344,24 +470,29 @@ impl Accumulator {
     }
 
     fn close_block(&mut self, index: Option<usize>) -> Result<(), LlmError> {
-        let Some((open, _)) = &self.open_tool else {
-            return Ok(());
-        };
-        if Some(*open) != index {
+        if index.is_none_or(|i| i >= self.blocks.len()) {
+            return Err(LlmError::Stream("content_block_stop for an unknown content block".into()));
+        }
+        if self.open_tool.as_ref().map(|(open, _)| *open) != index {
             return Ok(());
         }
         let Some((open, partial)) = self.open_tool.take() else {
             return Ok(());
         };
-        let input: Value = if partial.trim().is_empty() {
-            Value::Object(Map::new())
+        let parsed: Result<Value, String> = if partial.trim().is_empty() {
+            Ok(Value::Object(Map::new()))
         } else {
-            serde_json::from_str(&partial)
-                .map_err(|e| LlmError::ToolInput(format!("tool input is not valid JSON: {e}")))?
+            match serde_json::from_str::<Value>(&partial) {
+                Ok(v) if v.is_object() => Ok(v),
+                Ok(_) => Err("tool input is not a JSON object".into()),
+                Err(e) => Err(format!("tool input is not valid JSON: {e}")),
+            }
         };
-        if !input.is_object() {
-            return Err(LlmError::ToolInput("tool input is not a JSON object".into()));
-        }
+        let input = parsed.unwrap_or_else(|reason| {
+            self.invalid.push((open, format!("{reason}; raw input: {partial}")));
+            // The block is replayed in the next request, so it needs a syntactically valid input.
+            Value::Object(Map::new())
+        });
         if let Some(obj) = self.blocks.get_mut(open).and_then(Value::as_object_mut) {
             obj.insert("input".into(), input);
         }
@@ -375,19 +506,25 @@ impl Accumulator {
         let kind = field("type").unwrap_or("unknown");
         let message = field("message").unwrap_or("no message").to_owned();
         if sink.count == 0 {
-            LlmError::from_api(0, kind, message, None)
+            LlmError::from_api(0, kind, field("details/error_code"), message, None)
         } else {
             LlmError::Stream(format!("{kind}: {message}"))
         }
     }
 
     fn finish(mut self) -> Result<Response, LlmError> {
+        self.build().map_err(|e| self.fail(e))
+    }
+
+    fn build(&mut self) -> Result<Response, LlmError> {
         let refused = self.stop_reason.as_deref() == Some("refusal");
-        match self.open_tool.take() {
-            // A refusal can cut a tool call off mid-input; drop the unfinished block.
-            Some((open, _)) if refused => self.blocks.truncate(open),
-            Some(_) => return Err(LlmError::Stream("message ended inside a tool input".into())),
-            None => {}
+        if self.open_tool.take().is_some() && !refused {
+            return Err(LlmError::Stream("message ended inside a tool input".into()));
+        }
+        if refused {
+            // A refusal can cut a tool call off mid-input, and the partial output is to be
+            // discarded; an unpaired tool_use could not be answered anyway.
+            self.blocks.retain(|b| b.get("type").and_then(Value::as_str) != Some("tool_use"));
         }
         let stop_reason = match self.stop_reason.as_deref() {
             None => return Err(LlmError::Stream("message ended without stop_reason".into())),
@@ -400,7 +537,7 @@ impl Accumulator {
         };
         let mut text = String::new();
         let mut tool_uses = Vec::new();
-        for b in &self.blocks {
+        for (i, b) in self.blocks.iter().enumerate() {
             let s = |k: &str| b.get(k).and_then(Value::as_str).map(str::to_owned);
             match b.get("type").and_then(Value::as_str) {
                 Some("text") => text.push_str(b.get("text").and_then(Value::as_str).unwrap_or("")),
@@ -408,6 +545,7 @@ impl Accumulator {
                     id: s("id").unwrap_or_default(),
                     name: s("name").unwrap_or_default(),
                     input: b.get("input").cloned().unwrap_or(Value::Null),
+                    invalid: self.invalid.iter().find(|(at, _)| *at == i).map(|(_, why)| why.clone()),
                 }),
                 _ => {}
             }
@@ -418,13 +556,10 @@ impl Accumulator {
                 "max_tokens reached in a turn with a tool call; its input may be truncated".into(),
             ));
         }
-        if stop_reason == StopReason::Refusal {
-            tool_uses.clear();
-        }
         Ok(Response {
-            id: self.id,
-            model: self.model,
-            blocks: self.blocks,
+            id: std::mem::take(&mut self.id),
+            model: std::mem::take(&mut self.model),
+            blocks: std::mem::take(&mut self.blocks),
             text,
             tool_uses,
             stop_reason,
@@ -531,6 +666,18 @@ mod tests {
 
     fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         move |k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_owned())
+    }
+
+    #[test]
+    fn retry_after_never_panics() {
+        for v in ["1e20", "1e300", "1.7e308"] {
+            let d = parse_retry_after(v).unwrap();
+            assert_eq!(d, Duration::from_secs_f64(MAX_RETRY_AFTER_SECS), "{v}");
+        }
+        for v in ["inf", "nan", "-1", "abc", "", "Wed, 21 Oct 2026 07:28:00 GMT"] {
+            assert_eq!(parse_retry_after(v), None, "{v}");
+        }
+        assert_eq!(parse_retry_after(" 1.5 "), Some(Duration::from_millis(1500)));
     }
 
     #[test]

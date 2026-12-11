@@ -61,8 +61,11 @@ pub struct Limits {
     pub memory_bytes: usize,
     /// Wall-clock deadline for the whole script, host calls included.
     pub time: Duration,
-    /// Bytes of output returned to the model; the rest goes to a temp file.
+    /// Bytes of output returned to the model; the rest goes to a file in `spill_dir`.
     pub output_bytes: usize,
+    /// Where the complete output of a truncated run is written (created if missing, files are
+    /// private to the user). The caller owns cleanup.
+    pub spill_dir: PathBuf,
 }
 
 /// JSON values kept between scripts (`store` / `load` in the script).
@@ -72,7 +75,8 @@ pub type Store = BTreeMap<String, Value>;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Truncation {
     pub omitted_bytes: u64,
-    pub full_output: PathBuf,
+    /// The file with the complete output; `None` when it could not be kept.
+    pub full_output: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +89,8 @@ pub enum ErrorKind {
     Thrown,
     Timeout,
     Memory,
+    /// The caller set the cancel flag.
+    Cancelled,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -144,11 +150,17 @@ pub fn render(outcome: &Outcome) -> String {
         }
     }
     if let Some(cut) = &outcome.truncated {
-        text.push_str(&format!(
-            "\nOutput truncated: {} bytes omitted. Full output: {}",
-            cut.omitted_bytes,
-            cut.full_output.display()
-        ));
+        match &cut.full_output {
+            Some(path) => text.push_str(&format!(
+                "\nOutput truncated: {} bytes omitted. Full output: {}",
+                cut.omitted_bytes,
+                path.display()
+            )),
+            None => text.push_str(&format!(
+                "\nOutput truncated: {} bytes omitted. The full output could not be kept.",
+                cut.omitted_bytes
+            )),
+        }
     }
     text
 }

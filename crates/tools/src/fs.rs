@@ -1,19 +1,24 @@
 //! `fs.*` host functions. Each is split into policy, budget and body for the pipeline.
 
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 
 use ader_engine::HostError;
-use ader_hooks::{Violation, ViolationKind};
+use ader_hooks::{Redactor, Violation, ViolationKind};
 use ignore::WalkBuilder;
+use rustix::fs::OFlags;
 use serde_json::{json, Value};
 
 use crate::args::{Args, Spec};
-use crate::paths::Sandbox;
+use crate::paths::{Planted, Sandbox};
 
 /// At most this many entries come back from `fs.list`.
 const MAX_LIST_ENTRIES: usize = 5000;
+
+/// The longest UTF-8 character: a smaller `length` could not make progress.
+const MIN_PART_BYTES: u64 = 4;
 
 pub const READ: Spec = Spec {
     function: "fs.read",
@@ -72,6 +77,10 @@ pub fn read_policy(sb: &Sandbox, args: &Value) -> Result<ReadReq, HostError> {
     let a = Args::parse(&READ, args)?;
     let raw = a.string("path")?;
     let (offset, length) = (a.opt_u64("offset")?, a.opt_u64("length")?);
+    if length.is_some_and(|l| l < MIN_PART_BYTES) {
+        // A part is cut at character boundaries; a shorter one could be empty without being the end.
+        return Err(a.error(format!("argument `length` must be at least {MIN_PART_BYTES} bytes")));
+    }
     let path = sb.check_read(&raw)?;
     let part = (offset.is_some() || length.is_some()).then(|| (offset.unwrap_or(0), length));
     Ok(ReadReq { shown: sb.display(&path), path, part })
@@ -114,12 +123,13 @@ pub fn read_budget(limit: FileLimit, req: &ReadReq) -> Result<(), HostError> {
     Ok(())
 }
 
-pub fn read_body(limit: FileLimit, req: ReadReq) -> Result<Value, HostError> {
+pub fn read_body(limit: FileLimit, redactor: &Redactor, req: ReadReq) -> Result<Value, HostError> {
     let fail = |what: &str, e| io_error("fs.read", &format!("{what} `{}`", req.shown), e);
-    let mut file = File::open(&req.path).map_err(|e| fail("cannot open", e))?;
+    let mut file =
+        open_nonblocking(OpenOptions::new().read(true), &req.path).map_err(|e| fail("cannot open", e))?;
     let meta = file.metadata().map_err(|e| fail("cannot stat", e))?;
     if !meta.is_file() {
-        return Err(HostError::new(format!("fs.read: `{}` is not a regular file", req.shown)));
+        return Err(not_regular("fs.read", &req.shown));
     }
     let not_utf8 = |detail: String| {
         HostError::new(format!(
@@ -129,7 +139,7 @@ pub fn read_body(limit: FileLimit, req: ReadReq) -> Result<Value, HostError> {
     };
     let Some((offset, length)) = req.part else {
         let mut bytes = Vec::new();
-        file.by_ref().take(limit.bytes() + 1).read_to_end(&mut bytes).map_err(|e| fail("cannot read", e))?;
+        (&mut file).take(limit.bytes() + 1).read_to_end(&mut bytes).map_err(|e| fail("cannot read", e))?;
         if bytes.len() as u64 > limit.bytes() {
             // The file grew after the budget check.
             return Err(limit.violation(
@@ -138,43 +148,72 @@ pub fn read_body(limit: FileLimit, req: ReadReq) -> Result<Value, HostError> {
                 read_hint(limit),
             ));
         }
-        return String::from_utf8(bytes)
-            .map(Value::String)
-            .map_err(|e| not_utf8(format!("invalid byte at offset {}", e.utf8_error().valid_up_to())));
+        let text = String::from_utf8(bytes)
+            .map_err(|e| not_utf8(format!("invalid byte at offset {}", e.utf8_error().valid_up_to())))?;
+        // A redacted whole read is `{ text, redacted: true }`; an unredacted one stays a string.
+        return Ok(match redactor.redact_part(text.as_bytes(), 0..text.len()) {
+            None => Value::String(text),
+            Some(out) => json!({ "text": String::from_utf8_lossy(&out), "redacted": true }),
+        });
     };
 
     let total = meta.len();
     let offset = offset.min(total);
     let target_end = offset.saturating_add(length.unwrap_or(limit.bytes())).min(total);
-    // One byte past the end is read to see whether the cut lands inside a character.
-    let window_len = (target_end + 1).min(total) - offset;
-    file.seek(SeekFrom::Start(offset)).map_err(|e| fail("cannot seek in", e))?;
+    // The window is widened by one byte past the end, to see whether the cut lands inside a
+    // character, and by `pad` on both sides, so a secret that straddles an edge of the part is
+    // still found whole and every fragment of it can be replaced.
+    let pad = redactor.max_secret_len().saturating_sub(1) as u64;
+    let window_start = offset.saturating_sub(pad);
+    let window_end = target_end.saturating_add(1).saturating_add(pad).min(total);
+    file.seek(SeekFrom::Start(window_start)).map_err(|e| fail("cannot seek in", e))?;
     let mut window = Vec::new();
-    file.take(window_len).read_to_end(&mut window).map_err(|e| fail("cannot read", e))?;
+    file.take(window_end - window_start).read_to_end(&mut window).map_err(|e| fail("cannot read", e))?;
 
+    let lead = (offset - window_start) as usize;
     let is_continuation = |b: u8| b & 0xC0 == 0x80;
-    let mut start = 0;
-    while start < window.len().min(3) && is_continuation(window[start]) {
+    let mut start = lead;
+    while start < window.len().min(lead + 3) && is_continuation(window[start]) {
         start += 1;
     }
-    let mut end = (target_end - offset) as usize;
+    let mut end = lead + (target_end - offset) as usize;
     let mut back = 0;
     while end > start && end < window.len() && is_continuation(window[end]) && back < 3 {
         end -= 1;
         back += 1;
     }
     let end = end.max(start);
-    let text = std::str::from_utf8(&window[start..end]).map_err(|e| {
-        not_utf8(format!("invalid byte at offset {}", offset + (start + e.valid_up_to()) as u64))
+    let raw = std::str::from_utf8(&window[start..end]).map_err(|e| {
+        not_utf8(format!("invalid byte at offset {}", window_start + (start + e.valid_up_to()) as u64))
     })?;
-    let real_offset = offset + start as u64;
-    Ok(json!({
+    let real_offset = window_start + start as u64;
+    let (text, redacted) = match redactor.redact_part(&window, start..end) {
+        None => (raw.to_owned(), false),
+        Some(out) => (String::from_utf8_lossy(&out).into_owned(), true),
+    };
+    let mut result = json!({
         "text": text,
         "offset": real_offset,
         "bytes": end - start,
         "total_bytes": total,
         "eof": real_offset + (end - start) as u64 >= total,
-    }))
+    });
+    if redacted {
+        result["redacted"] = json!(true);
+    }
+    Ok(result)
+}
+
+/// Opens without blocking and without following a final symlink. A FIFO would otherwise
+/// block `open` until a peer shows up; the caller checks the type on the descriptor.
+fn open_nonblocking(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
+    options.custom_flags((OFlags::NONBLOCK | OFlags::NOFOLLOW).bits() as i32).open(path)
+}
+
+fn not_regular(function: &str, shown: &str) -> HostError {
+    HostError::new(format!(
+        "{function}: `{shown}` is not a regular file (FIFO, socket or device); scripts may only use regular files and directories"
+    ))
 }
 
 // fs.write
@@ -189,6 +228,7 @@ pub fn write_policy(sb: &Sandbox, args: &Value) -> Result<WriteReq, HostError> {
     let a = Args::parse(&WRITE, args)?;
     let (raw, content) = (a.string("path")?, a.string("content")?);
     let path = sb.check_write(&raw, true)?;
+    sb.check_not_git_dir(&raw, &path, Planted::File, None)?;
     Ok(WriteReq { shown: sb.display(&path), path, content })
 }
 
@@ -215,7 +255,18 @@ pub fn write_body(req: WriteReq) -> Result<Value, HostError> {
     if let Some(parent) = req.path.parent() {
         fs::create_dir_all(parent).map_err(fail)?;
     }
-    fs::write(&req.path, req.content.as_bytes()).map_err(fail)?;
+    // For a clear message: a FIFO without a reader would only fail to open with ENXIO.
+    if fs::symlink_metadata(&req.path).is_ok_and(|meta| is_special(&meta)) {
+        return Err(not_regular("fs.write", &req.shown));
+    }
+    // Not truncated on open: opening a FIFO for writing must not block, and the type is
+    // checked on the descriptor before anything is cut (this also covers a swap after the check).
+    let mut file = open_nonblocking(OpenOptions::new().write(true).create(true), &req.path).map_err(fail)?;
+    if !file.metadata().map_err(fail)?.is_file() {
+        return Err(not_regular("fs.write", &req.shown));
+    }
+    file.set_len(0).map_err(fail)?;
+    file.write_all(req.content.as_bytes()).map_err(fail)?;
     Ok(json!({ "bytes": req.content.len() }))
 }
 
@@ -235,12 +286,21 @@ pub fn remove_policy(sb: &Sandbox, args: &Value) -> Result<RemoveReq, HostError>
 pub fn remove_body(req: RemoveReq) -> Result<Value, HostError> {
     let meta = fs::symlink_metadata(&req.path)
         .map_err(|e| io_error("fs.remove", &format!("cannot remove `{}`", req.shown), e))?;
+    if is_special(&meta) {
+        return Err(not_regular("fs.remove", &req.shown));
+    }
     let result = if meta.is_dir() { fs::remove_dir(&req.path) } else { fs::remove_file(&req.path) };
     result.map_err(|e| {
         let note = if meta.is_dir() { " (only empty directories can be removed)" } else { "" };
         io_error("fs.remove", &format!("cannot remove `{}`{note}", req.shown), e)
     })?;
     Ok(json!({ "removed": true }))
+}
+
+/// A FIFO, socket or device. Symlinks are not special: remove and rename act on the link.
+fn is_special(meta: &fs::Metadata) -> bool {
+    let kind = meta.file_type();
+    !(kind.is_file() || kind.is_dir() || kind.is_symlink())
 }
 
 // fs.rename
@@ -253,18 +313,25 @@ pub struct RenameReq {
 
 pub fn rename_policy(sb: &Sandbox, args: &Value) -> Result<RenameReq, HostError> {
     let a = Args::parse(&RENAME, args)?;
-    let (from, to) = (a.string("from")?, a.string("to")?);
-    let (from, to) = (sb.check_write(&from, false)?, sb.check_write(&to, false)?);
+    let (raw_from, raw_to) = (a.string("from")?, a.string("to")?);
+    let (from, to) = (sb.check_write(&raw_from, false)?, sb.check_write(&raw_to, false)?);
+    let kind = match fs::symlink_metadata(&from) {
+        Ok(meta) if meta.is_dir() => Planted::Dir,
+        _ => Planted::File,
+    };
+    sb.check_not_git_dir(&raw_to, &to, kind, Some(&from))?;
     Ok(RenameReq { shown: format!("{} -> {}", sb.display(&from), sb.display(&to)), from, to })
 }
 
 pub fn rename_body(req: RenameReq) -> Result<Value, HostError> {
-    if let Some(parent) = req.to.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| io_error("fs.rename", &format!("cannot rename {}", req.shown), e))?;
+    let fail = |e| io_error("fs.rename", &format!("cannot rename {}", req.shown), e);
+    if fs::symlink_metadata(&req.from).is_ok_and(|meta| is_special(&meta)) {
+        return Err(not_regular("fs.rename", &req.shown));
     }
-    fs::rename(&req.from, &req.to)
-        .map_err(|e| io_error("fs.rename", &format!("cannot rename {}", req.shown), e))?;
+    if let Some(parent) = req.to.parent() {
+        fs::create_dir_all(parent).map_err(fail)?;
+    }
+    fs::rename(&req.from, &req.to).map_err(fail)?;
     Ok(json!({ "renamed": true }))
 }
 
