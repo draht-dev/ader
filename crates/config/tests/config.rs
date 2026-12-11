@@ -268,3 +268,43 @@ fn prompt_section_changes_when_a_value_changes() {
         assert_ne!(parse(&FULL.replace(from, to)).expect(to).prompt_section(), base, "{to}");
     }
 }
+
+#[test]
+fn exec_entries_must_be_bare_program_names() {
+    for bad in ["bin/git", "/usr/bin/git", "..", "a..b", "git\\x", "   ", "a\\u0000b"] {
+        assert_at(&format!("[allow]\nexec = [\"ok\", \"{bad}\"]\n"), Some(2), Some("allow.exec"));
+    }
+    assert_eq!(parse("[allow]\nexec = [\"git\", \"cargo-fmt\", \"g++\"]\n").unwrap().allow.exec.len(), 3);
+}
+
+#[test]
+fn allow_paths_reject_backslash_nul_and_blank() {
+    for field in ["read", "write"] {
+        for bad in ["a\\\\b", "a\\u0000b", "  "] {
+            assert_at(&format!("[allow]\n{field} = [\"{bad}\"]\n"), Some(2), Some(&format!("allow.{field}")));
+        }
+    }
+}
+
+#[test]
+fn budgets_have_upper_bounds() {
+    assert_at("[budget]\nscript_s = 3601\n", Some(2), Some("budget.script_s"));
+    assert_at("[budget]\nmax_file_kb = 1048577\n", Some(2), Some("budget.max_file_kb"));
+    assert_at("[hooks]\ntruncate_kb = 65537\n", Some(2), Some("hooks.truncate_kb"));
+    let ok =
+        parse("[budget]\nscript_s = 3600\nmax_file_kb = 1048576\n[hooks]\ntruncate_kb = 65536\n").unwrap();
+    assert_eq!((ok.budget.script_s, ok.budget.max_file_kb, ok.hooks.truncate_kb), (3600, 1_048_576, 65_536));
+}
+
+#[test]
+fn duplicate_keys_and_integer_overflow_name_the_field() {
+    assert_at("[budget]\nscript_s = 1\nscript_s = 2\n", Some(3), Some("budget.script_s"));
+    assert_at("[budget]\ntokens = 99999999999999999999\n", Some(2), Some("budget.tokens"));
+    // Without a field the error still carries the line.
+    assert_at("a = 1\na = 2\n", Some(2), Some("a"));
+}
+
+#[test]
+fn effort_levels_are_exported() {
+    assert_eq!(ader_config::EFFORT_LEVELS, ["low", "medium", "high", "xhigh", "max"]);
+}
