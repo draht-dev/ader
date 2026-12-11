@@ -4,7 +4,18 @@
 //! against a [`Host`] and reports an outcome. The script language is an implementation detail
 //! of the backend, so a second backend (for example Python via Monty) fits behind [`Engine`].
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
 use serde_json::{Map, Value};
+
+mod output;
+mod quickjs;
+mod source;
+
+pub use quickjs::QuickJs;
 
 /// What scripts can reach. Implemented by the tool host (`ader-tools`).
 pub trait Host: Send + Sync {
@@ -30,4 +41,95 @@ impl HostError {
     pub fn new(message: impl Into<String>) -> Self {
         Self { name: "Error".into(), message: message.into(), fields: Map::new() }
     }
+}
+
+/// Resource limits for one script run.
+#[derive(Debug, Clone)]
+pub struct Limits {
+    /// Memory the script runtime may use.
+    pub memory_bytes: usize,
+    /// Wall-clock deadline for the whole script, host calls included.
+    pub time: Duration,
+    /// Bytes of output returned to the model; the rest goes to a temp file.
+    pub output_bytes: usize,
+}
+
+/// JSON values kept between scripts (`store` / `load` in the script).
+pub type Store = BTreeMap<String, Value>;
+
+/// Output beyond the cap: what was cut and where the complete output is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Truncation {
+    pub omitted_bytes: u64,
+    pub full_output: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorKind {
+    /// The source text or its options line is invalid.
+    Source,
+    /// The script does not parse.
+    Syntax,
+    /// The script threw, or the backend failed.
+    Thrown,
+    Timeout,
+    Memory,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptError {
+    pub kind: ErrorKind,
+    pub name: String,
+    pub message: String,
+    /// Line in the script as written, when known.
+    pub line: Option<u32>,
+    /// Extra data carried by the error, e.g. from a [`HostError`].
+    pub fields: Map<String, Value>,
+}
+
+/// The result of one script run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outcome {
+    pub ok: bool,
+    pub duration: Duration,
+    /// Output cut to the cap at a UTF-8 boundary.
+    pub output: String,
+    pub truncated: Option<Truncation>,
+    pub error: Option<ScriptError>,
+}
+
+/// A script backend. A run reports every failure in the [`Outcome`] and does not panic.
+pub trait Engine: Send + Sync {
+    fn name(&self) -> &'static str;
+
+    /// Runs `source` against `host`. `store` is replaced only when the script completes.
+    fn run(&self, source: &str, host: Arc<dyn Host>, limits: &Limits, store: &mut Store) -> Outcome;
+}
+
+/// The text the model gets back for `outcome`.
+pub fn render(outcome: &Outcome) -> String {
+    let verdict = if outcome.ok { "completed" } else { "failed" };
+    let mut text = format!("Script {verdict} in {:.1}s", outcome.duration.as_secs_f64());
+    if !outcome.output.is_empty() {
+        text.push('\n');
+        text.push_str(&outcome.output);
+    }
+    if let Some(error) = &outcome.error {
+        text.push_str(&format!("\n{}: {}", error.name, error.message));
+        if let Some(line) = error.line {
+            text.push_str(&format!(" (line {line})"));
+        }
+        if !error.fields.is_empty() {
+            text.push('\n');
+            text.push_str(&Value::Object(error.fields.clone()).to_string());
+        }
+    }
+    if let Some(cut) = &outcome.truncated {
+        text.push_str(&format!(
+            "\nOutput truncated: {} bytes omitted. Full output: {}",
+            cut.omitted_bytes,
+            cut.full_output.display()
+        ));
+    }
+    text
 }

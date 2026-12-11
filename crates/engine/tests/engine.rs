@@ -1,0 +1,501 @@
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ader_engine::{render, Engine, ErrorKind, Host, HostError, Limits, Outcome, QuickJs, Store};
+use serde_json::{json, Map, Value};
+
+/// Host fake that records every call.
+#[derive(Default)]
+struct Fake {
+    calls: Mutex<Vec<(String, Value)>>,
+}
+
+impl Fake {
+    fn calls(&self) -> Vec<(String, Value)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl Host for Fake {
+    fn functions(&self) -> Vec<String> {
+        ["fs.read", "fs.write", "exec", "fail", "sleep", "boom"].map(String::from).to_vec()
+    }
+
+    fn call(&self, function: &str, args: Value) -> Result<Value, HostError> {
+        self.calls.lock().unwrap().push((function.into(), args.clone()));
+        match function {
+            "fs.read" => {
+                Ok(json!({ "text": format!("contents of {}", args["path"].as_str().unwrap_or("?")) }))
+            }
+            "fs.write" | "exec" => Ok(Value::Null),
+            "sleep" => {
+                std::thread::sleep(Duration::from_millis(args["ms"].as_u64().unwrap_or(0)));
+                Ok(Value::Null)
+            }
+            "fail" => {
+                let mut fields = Map::new();
+                fields.insert("rule".into(), json!("no-secrets"));
+                fields.insert("path".into(), args["path"].clone());
+                Err(HostError { name: "Violation".into(), message: "blocked by policy".into(), fields })
+            }
+            "boom" => panic!("host exploded"),
+            other => Err(HostError::new(format!("unknown function {other}"))),
+        }
+    }
+}
+
+fn limits() -> Limits {
+    Limits { memory_bytes: 64 << 20, time: Duration::from_secs(10), output_bytes: 64 << 10 }
+}
+
+fn run_with(source: &str, limits: &Limits, store: &mut Store) -> (Outcome, Arc<Fake>) {
+    let host = Arc::new(Fake::default());
+    (QuickJs.run(source, host.clone(), limits, store), host)
+}
+
+fn run(source: &str) -> Outcome {
+    run_with(source, &limits(), &mut Store::new()).0
+}
+
+fn failure(source: &str) -> ader_engine::ScriptError {
+    let outcome = run(source);
+    assert!(!outcome.ok, "expected failure: {outcome:?}");
+    outcome.error.expect("failed outcome carries an error")
+}
+
+#[test]
+fn engine_is_named_quickjs() {
+    assert_eq!(QuickJs.name(), "quickjs");
+}
+
+#[test]
+fn output_return_value_and_console() {
+    let outcome = run("text('a'); text({ b: 1 }); console.log('x', 2, 'y'); console.error('e'); return [1];");
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.output, "a\n{\n  \"b\": 1\n}\nx 2 y\ne\n[\n  1\n]");
+    assert!(outcome.truncated.is_none());
+    assert_eq!(run("return undefined").output, "");
+    assert_eq!(run("text(undefined); text(null)").output, "undefined\nnull");
+}
+
+#[test]
+fn render_completed_and_failed() {
+    let ok = render(&run("text('hi')"));
+    assert!(ok.starts_with("Script completed in "), "{ok}");
+    assert!(ok.ends_with("s\nhi"), "{ok}");
+    let failed = render(&run("text('before');\nthrow new TypeError('bad');"));
+    let lines: Vec<&str> = failed.lines().collect();
+    assert!(lines[0].starts_with("Script failed in "), "{failed}");
+    assert_eq!(&lines[1..], ["before", "TypeError: bad (line 2)"]);
+}
+
+#[test]
+fn tools_are_nested_and_return_promises() {
+    let (outcome, host) = run_with(
+        "const r = await tools.fs.read({ path: 'a.txt' });
+         await tools.exec({ cmd: 'ls' });
+         const p = tools.fs.write({ path: 'b', content: 'x' });
+         text([typeof p.then, typeof tools.fs.read, typeof tools.exec].join(' '));
+         await p;
+         return r.text;",
+        &limits(),
+        &mut Store::new(),
+    );
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.output, "function function function\ncontents of a.txt");
+    assert_eq!(
+        host.calls(),
+        vec![
+            ("fs.read".to_string(), json!({ "path": "a.txt" })),
+            ("exec".to_string(), json!({ "cmd": "ls" })),
+            ("fs.write".to_string(), json!({ "path": "b", "content": "x" })),
+        ]
+    );
+}
+
+#[test]
+fn promise_all_runs_calls_one_after_another() {
+    let (outcome, host) = run_with(
+        "const rs = await Promise.all([tools.fs.read({path:'1'}), tools.fs.read({path:'2'})]);
+         return rs.map(r => r.text);",
+        &limits(),
+        &mut Store::new(),
+    );
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.output, "[\n  \"contents of 1\",\n  \"contents of 2\"\n]");
+    assert_eq!(host.calls().len(), 2);
+}
+
+#[test]
+fn api_lists_function_names() {
+    let outcome = run("return api()");
+    assert!(outcome.output.contains("\"fs.read\"") && outcome.output.contains("\"exec\""), "{outcome:?}");
+}
+
+#[test]
+fn host_error_fields_are_visible_in_catch() {
+    let outcome = run("try { await tools.fail({ path: '.env' }); } catch (e) {
+           text([e.name, e.message, e.rule, e.path, e instanceof Error].join(' '));
+         }");
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.output, "Violation blocked by policy no-secrets .env true");
+}
+
+#[test]
+fn uncaught_host_error_reports_name_message_fields_and_call_line() {
+    let outcome = run("text('start');\nawait tools.fail({ path: 'k' });");
+    let error = outcome.error.as_ref().unwrap();
+    assert_eq!((error.kind, error.name.as_str(), error.line), (ErrorKind::Thrown, "Violation", Some(2)));
+    assert_eq!(error.fields["rule"], json!("no-secrets"));
+    let text = render(&outcome);
+    assert!(
+        text.ends_with(
+            "start\nViolation: blocked by policy (line 2)\n{\"path\":\"k\",\"rule\":\"no-secrets\"}"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn host_panic_becomes_a_script_error() {
+    let outcome = run("try { await tools.boom({}); } catch (e) { text(e.message); }");
+    assert!(outcome.ok, "{outcome:?}");
+    assert!(outcome.output.contains("panicked: host exploded"), "{}", outcome.output);
+}
+
+#[test]
+fn store_persists_only_on_success() {
+    let mut store = Store::new();
+    let (first, _) = run_with(
+        "store('n', { a: [1, 2] }); store('gone', 1); text(load('n').a.length);",
+        &limits(),
+        &mut store,
+    );
+    assert!(first.ok, "{first:?}");
+    assert_eq!(first.output, "2");
+    assert_eq!(store["n"], json!({ "a": [1, 2] }));
+
+    let (second, _) = run_with(
+        "store('n', 'changed'); store('gone', undefined); store('new', 1); throw new Error('x');",
+        &limits(),
+        &mut store,
+    );
+    assert!(!second.ok);
+    assert_eq!(store["n"], json!({ "a": [1, 2] }));
+    assert!(store.contains_key("gone") && !store.contains_key("new"));
+
+    let (third, _) = run_with(
+        "text([load('n').a[1], load('missing')].join(' ')); store('gone', undefined);",
+        &limits(),
+        &mut store,
+    );
+    assert_eq!(third.output, "2 ");
+    assert!(!store.contains_key("gone"));
+}
+
+#[test]
+fn runs_do_not_share_globals() {
+    let first = run("globalThis.leak = 1; Array.prototype.mine = 2; text('set');");
+    assert!(first.ok);
+    assert_eq!(run("text([typeof leak, typeof [].mine].join(' '))").output, "undefined undefined");
+}
+
+#[test]
+fn node_habits_fail_with_a_helpful_message() {
+    let hint = "this script is not Node. Use the host functions: tools.fs.read, tools.fs.write, tools.exec, tools.fail, tools.sleep, tools.boom";
+    let cases = [
+        ("require", "const fs = require('fs');"),
+        ("process", "text(process.env.HOME);"),
+        ("fs", "text(fs.readFileSync('a'));"),
+        ("Buffer", "text(Buffer.from('a'));"),
+        ("fetch", "await fetch('http://example.com');"),
+        ("setTimeout", "await new Promise(r => setTimeout(r, 10));"),
+        ("setInterval", "setInterval(() => {}, 10);"),
+    ];
+    for (name, source) in cases {
+        let error = failure(source);
+        assert_eq!(error.message, format!("`{name}` is not available: {hint}"), "{source}");
+        assert_eq!(error.line, Some(1), "{source}");
+    }
+}
+
+#[test]
+fn import_fails_with_a_helpful_message() {
+    let hint = "`import` is not available: this script is not Node. Use the host functions: tools.fs.read";
+    let dynamic = failure("const m = await import('fs');");
+    assert!(dynamic.message.contains(hint), "{dynamic:?}");
+    let caught = run("try { await import('x'); } catch (e) { text(e.message.slice(0, 20)); }");
+    assert_eq!(caught.output, "`import` is not avai");
+
+    for source in
+        ["import fs from 'fs';\ntext(1)", "text(0);\nimport { a } from \"b\";", "import 'side-effect';"]
+    {
+        let error = failure(source);
+        assert_eq!(error.kind, ErrorKind::Syntax, "{source}");
+        assert!(error.message.contains(hint), "{source}: {error:?}");
+    }
+}
+
+#[test]
+fn no_host_globals_leak() {
+    let outcome = run(
+        "text(['std', 'os', 'print', 'scriptArgs', 'loadScript', '__call', 'native', 'call', 'out'].filter(n => n in globalThis).join(','));
+         text([typeof JSON, typeof Math, typeof Date, typeof RegExp, typeof Promise, typeof Map, typeof Set, typeof Symbol].join(' '));",
+    );
+    assert_eq!(outcome.output, "\nobject object function function function function function function");
+}
+
+#[test]
+fn syntax_errors_carry_the_line() {
+    let error = failure("text(1);\nlet = = 2;");
+    assert_eq!(error.kind, ErrorKind::Syntax);
+    assert_eq!(error.name, "SyntaxError");
+    assert_eq!(error.line, Some(2), "{error:?}");
+}
+
+#[test]
+fn line_numbers_are_the_models_own() {
+    let plain = failure("text(1);\n\nthrow new Error('three');");
+    assert_eq!((plain.name.as_str(), plain.line), ("Error", Some(3)));
+    let with_options = failure("// @options: {\"timeout_ms\": 5000}\ntext(1);\n\nthrow new Error('four');");
+    assert_eq!(with_options.line, Some(4));
+    let first_line = failure("throw new Error('one')");
+    assert_eq!(first_line.line, Some(1));
+    let inside_function = failure("function f() {\n  null.x;\n}\nf();");
+    assert_eq!(inside_function.line, Some(2));
+}
+
+#[test]
+fn source_errors_are_reported_before_running() {
+    for (source, message) in [
+        (
+            "// @options: {\"yield\": 1}\ntext(1)",
+            "@options only supports `max_output_tokens` and `timeout_ms`; got `yield`",
+        ),
+        (
+            "text(1)\n// @options: {}",
+            "The // @options: line must be the first line of the input; found one on line 2",
+        ),
+        (
+            "// @options: {\"timeout_ms\": 0}\ntext(1)",
+            "@options field `timeout_ms` must be a positive integer up to 2147483647",
+        ),
+        ("  ", "Expected JavaScript source text (non-empty)."),
+    ] {
+        let (outcome, host) = run_with(source, &limits(), &mut Store::new());
+        let error = outcome.error.expect(source);
+        assert_eq!(error.kind, ErrorKind::Source, "{source}");
+        assert!(error.message.starts_with(message), "{source}: {}", error.message);
+        assert!(host.calls().is_empty());
+    }
+}
+
+#[test]
+fn non_error_throws_and_rejections_are_reported() {
+    let thrown = failure("throw 'boom';");
+    assert_eq!(
+        (thrown.kind, thrown.message.as_str()),
+        (ErrorKind::Thrown, "threw non-Error value: \"boom\"")
+    );
+    assert_eq!(failure("throw { code: 7 };").message, "threw non-Error value: {\"code\":7}");
+    assert_eq!(failure("await Promise.reject(new RangeError('r'));").name, "RangeError");
+    assert_eq!(failure("await Promise.reject(3);").message, "threw non-Error value: 3");
+    let with_fields = failure("const e = new Error('m'); e.code = 'E1'; throw e;");
+    assert_eq!(with_fields.fields["code"], json!("E1"));
+}
+
+#[test]
+fn a_script_that_never_settles_fails_instead_of_hanging() {
+    let started = Instant::now();
+    let error = failure("await new Promise(() => {});");
+    assert!(error.message.contains("never finished"), "{error:?}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn endless_loop_hits_the_time_limit() {
+    let limits = Limits { time: Duration::from_millis(200), ..limits() };
+    let started = Instant::now();
+    let (outcome, _) = run_with("text('begin'); while (true) {}", &limits, &mut Store::new());
+    assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Timeout), "{outcome:?}");
+    assert_eq!(outcome.output, "begin");
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(render(&outcome).contains("Timeout: the script exceeded the time limit of 200ms"));
+}
+
+#[test]
+fn endless_async_loops_hit_the_time_limit() {
+    let limits = Limits { time: Duration::from_millis(200), ..limits() };
+    for source in [
+        "while (true) { await null; }",
+        "const f = () => Promise.resolve().then(f); f(); await new Promise(() => {});",
+        "while (true) { await tools.exec({}); }",
+    ] {
+        let started = Instant::now();
+        let (outcome, _) = run_with(source, &limits, &mut Store::new());
+        assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Timeout), "{source}: {outcome:?}");
+        assert!(started.elapsed() < Duration::from_secs(3), "{source}");
+    }
+}
+
+#[test]
+fn a_loop_cannot_catch_its_way_out_of_the_timeout() {
+    let limits = Limits { time: Duration::from_millis(200), ..limits() };
+    let (outcome, _) =
+        run_with("while (true) { try { while (true) {} } catch (e) {} }", &limits, &mut Store::new());
+    assert_eq!(outcome.error.map(|e| e.kind), Some(ErrorKind::Timeout));
+}
+
+#[test]
+fn time_in_host_calls_counts_and_is_checked_after_each_call() {
+    let limits = Limits { time: Duration::from_millis(150), ..limits() };
+    let (outcome, host) = run_with(
+        "await tools.sleep({ ms: 300 }); text('after'); await tools.exec({ n: 2 });",
+        &limits,
+        &mut Store::new(),
+    );
+    assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Timeout), "{outcome:?}");
+    assert_eq!(outcome.output, "");
+    assert_eq!(host.calls().len(), 1);
+}
+
+#[test]
+fn options_can_only_lower_the_time_limit() {
+    let lowered = Limits { time: Duration::from_secs(30), ..limits() };
+    let (outcome, _) =
+        run_with("// @options: {\"timeout_ms\": 150}\nwhile (true) {}", &lowered, &mut Store::new());
+    assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Timeout));
+    assert!(outcome.duration < Duration::from_secs(5));
+
+    let raised = Limits { time: Duration::from_millis(150), ..limits() };
+    let (outcome, _) =
+        run_with("// @options: {\"timeout_ms\": 60000}\nwhile (true) {}", &raised, &mut Store::new());
+    assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Timeout));
+    assert!(outcome.duration < Duration::from_secs(5));
+}
+
+#[test]
+fn memory_limit_gives_a_memory_error() {
+    let limits = Limits { memory_bytes: 8 << 20, ..limits() };
+    for source in [
+        "const keep = []; while (true) keep.push(new Array(100000).fill(1));",
+        "const keep = []; try { while (true) keep.push(new Array(100000).fill(1)); } catch (e) { text('caught'); }",
+    ] {
+        let (outcome, _) = run_with(source, &limits, &mut Store::new());
+        let error = outcome.error.as_ref().unwrap_or_else(|| panic!("{source}: {outcome:?}"));
+        assert_eq!(error.kind, ErrorKind::Memory, "{source}: {error:?}");
+    }
+    // The process is still fine and a later run works.
+    assert!(run("text(1)").ok);
+}
+
+#[test]
+fn deep_recursion_is_a_normal_error() {
+    let error = failure("function f(n) { return f(n + 1) + 1; } f(0);");
+    assert_eq!(error.kind, ErrorKind::Thrown);
+    assert!(error.message.contains("stack"), "{error:?}");
+    assert_eq!(failure("const f = async () => { await f(); }; await f();").kind, ErrorKind::Thrown);
+}
+
+#[test]
+fn long_output_is_cut_and_the_full_text_is_kept() {
+    let limits = Limits { output_bytes: 100, ..limits() };
+    let (outcome, _) = run_with(
+        "for (let i = 0; i < 50; i++) text('line ' + i + ' é'); return 'done';",
+        &limits,
+        &mut Store::new(),
+    );
+    assert!(outcome.ok, "{outcome:?}");
+    assert!(outcome.output.len() <= 100);
+    assert!(outcome.output.starts_with("line 0 é\nline 1 é\n"));
+    let cut = outcome.truncated.as_ref().expect("truncated");
+    let full = std::fs::read_to_string(&cut.full_output).unwrap();
+    assert!(full.starts_with(&outcome.output) && full.ends_with("line 49 é\ndone"), "{full}");
+    assert_eq!(cut.omitted_bytes as usize, full.len() - outcome.output.len());
+    let text = render(&outcome);
+    assert!(
+        text.ends_with(&format!(
+            "Output truncated: {} bytes omitted. Full output: {}",
+            cut.omitted_bytes,
+            cut.full_output.display()
+        )),
+        "{text}"
+    );
+    std::fs::remove_file(&cut.full_output).unwrap();
+}
+
+#[test]
+fn cut_never_splits_a_multibyte_character() {
+    for cap in 0..12 {
+        let limits = Limits { output_bytes: cap, ..limits() };
+        let (outcome, _) = run_with("text('€€€€')", &limits, &mut Store::new());
+        assert!(outcome.ok);
+        assert_eq!(outcome.output.len(), cap / 3 * 3, "cap {cap}");
+        if let Some(cut) = outcome.truncated {
+            std::fs::remove_file(cut.full_output).unwrap();
+        }
+    }
+}
+
+#[test]
+fn max_output_tokens_lowers_the_cap_only() {
+    let (outcome, _) = run_with(
+        "// @options: {\"max_output_tokens\": 5}\ntext('a'.repeat(100))",
+        &limits(),
+        &mut Store::new(),
+    );
+    assert_eq!(outcome.output.len(), 20);
+    let cut = outcome.truncated.unwrap();
+    assert_eq!(cut.omitted_bytes, 80);
+    std::fs::remove_file(cut.full_output).unwrap();
+
+    let small = Limits { output_bytes: 10, ..limits() };
+    let (outcome, _) = run_with(
+        "// @options: {\"max_output_tokens\": 1000}\ntext('a'.repeat(100))",
+        &small,
+        &mut Store::new(),
+    );
+    assert_eq!(outcome.output.len(), 10);
+    std::fs::remove_file(outcome.truncated.unwrap().full_output).unwrap();
+}
+
+#[test]
+fn failed_scripts_keep_their_output_and_truncation() {
+    let limits = Limits { output_bytes: 4, ..limits() };
+    let (outcome, _) = run_with("text('abcdefgh'); throw new Error('late');", &limits, &mut Store::new());
+    assert!(!outcome.ok);
+    assert_eq!(outcome.output, "abcd");
+    std::fs::remove_file(outcome.truncated.unwrap().full_output).unwrap();
+}
+
+#[test]
+fn trivial_run_is_fast() {
+    let started = Instant::now();
+    for _ in 0..10 {
+        assert!(run("text(1)").ok);
+    }
+    println!("trivial run: {:?} each", started.elapsed() / 10);
+}
+
+struct BrokenHost;
+
+impl Host for BrokenHost {
+    fn functions(&self) -> Vec<String> {
+        panic!("functions() blew up");
+    }
+
+    fn call(&self, _: &str, _: Value) -> Result<Value, HostError> {
+        Err(HostError::new("unreachable"))
+    }
+}
+
+#[test]
+fn a_dying_backend_thread_is_a_failed_outcome() {
+    let mut store = Store::from([("k".to_string(), json!(1))]);
+    let outcome = QuickJs.run("store('k', 2)", Arc::new(BrokenHost), &limits(), &mut store);
+    assert!(!outcome.ok);
+    let error = outcome.error.unwrap();
+    assert_eq!(error.kind, ErrorKind::Thrown);
+    assert!(error.message.contains("functions() blew up"), "{error:?}");
+    assert_eq!(store["k"], json!(1));
+}

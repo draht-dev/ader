@@ -1,0 +1,145 @@
+// Evaluated inside the VM before the script. Evaluates to a function
+// (native, names, hint) => run, where `native` holds the host bridge. The bridge stays in this
+// closure, so the script reaches the host only through the globals defined here.
+(function (native, names, hint) {
+	"use strict";
+	const { call, out, storeGet, storeSet } = native;
+	const stringify = JSON.stringify;
+	const parse = JSON.parse;
+	const ErrorCtor = Error;
+	const TypeErrorCtor = TypeError;
+	const keys = Object.keys;
+	const create = Object.create;
+	const defineProperty = Object.defineProperty;
+	const PromiseCtor = Promise;
+
+	function show(value) {
+		if (typeof value === "string") return value;
+		try {
+			const json = stringify(value, null, 2);
+			if (json !== undefined) return json;
+		} catch (_) {}
+		try {
+			return String(value);
+		} catch (_) {
+			return "[unprintable value]";
+		}
+	}
+
+	function compact(value) {
+		try {
+			const json = stringify(value);
+			if (json !== undefined) return json;
+		} catch (_) {}
+		return show(value);
+	}
+
+	const globals = globalThis;
+	globals.text = (value) => {
+		out(show(value));
+	};
+	const log = (...args) => {
+		out(args.map(show).join(" "));
+	};
+	globals.console = { log, info: log, warn: log, error: log };
+
+	globals.store = (key, value) => {
+		if (typeof key !== "string") throw new TypeErrorCtor("store: key must be a string");
+		if (value === undefined) return storeSet(key, undefined);
+		const json = stringify(value);
+		if (json === undefined) throw new TypeErrorCtor("store: value is not JSON-serializable");
+		storeSet(key, json);
+	};
+	globals.load = (key) => {
+		if (typeof key !== "string") throw new TypeErrorCtor("load: key must be a string");
+		const json = storeGet(key);
+		return json === undefined ? undefined : parse(json);
+	};
+	globals.api = () => names.slice();
+
+	// Host calls run synchronously when invoked; the promise only carries the outcome.
+	function invoke(name, args) {
+		const site = new ErrorCtor().stack;
+		return new PromiseCtor((resolve, reject) => {
+			const json = stringify(args);
+			const reply = parse(call(name, json === undefined ? "null" : json));
+			if (reply.ok) return resolve(reply.value);
+			const error = new ErrorCtor(reply.message);
+			error.name = reply.name;
+			for (const key of keys(reply.fields)) {
+				if (key !== "name" && key !== "message" && key !== "stack") error[key] = reply.fields[key];
+			}
+			// Keeps the line of the call; the rejection itself is raised from a job.
+			error.stack = site;
+			reject(error);
+		});
+	}
+
+	const tools = create(null);
+	for (const name of names) {
+		const path = name.split(".");
+		let node = tools;
+		let reachable = true;
+		for (const part of path.slice(0, -1)) {
+			if (node[part] === undefined) node[part] = create(null);
+			node = node[part];
+			if (typeof node !== "object") {
+				reachable = false;
+				break;
+			}
+		}
+		const leaf = path[path.length - 1];
+		if (reachable && node[leaf] === undefined) node[leaf] = (args) => invoke(name, args);
+	}
+	globals.tools = tools;
+
+	for (const name of [
+		"require",
+		"process",
+		"fs",
+		"Buffer",
+		"fetch",
+		"setTimeout",
+		"setInterval",
+		"setImmediate",
+		"clearTimeout",
+		"clearInterval",
+	]) {
+		defineProperty(globals, name, {
+			get() {
+				throw new ErrorCtor("`" + name + "` is not available: this script is not Node. " + hint);
+			},
+			set() {},
+			configurable: true,
+		});
+	}
+
+	function describe(e) {
+		if (!(e instanceof ErrorCtor)) {
+			return { name: "Error", message: "threw non-Error value: " + compact(e), stack: "", fields: {} };
+		}
+		const fields = {};
+		for (const key of keys(e)) {
+			if (key !== "name" && key !== "message" && key !== "stack") fields[key] = e[key];
+		}
+		let fieldsJson;
+		try {
+			fieldsJson = stringify(fields);
+		} catch (_) {}
+		return {
+			name: String(e.name),
+			message: String(e.message),
+			stack: String(e.stack),
+			fields: fieldsJson === undefined ? {} : parse(fieldsJson),
+		};
+	}
+
+	return function run(main) {
+		return (async () => main())()
+			.then((value) => {
+				if (value !== undefined) out(show(value));
+				return '{"ok":true}';
+			})
+			.catch((e) => stringify({ ok: false, error: describe(e) }));
+	};
+})
