@@ -1,0 +1,329 @@
+//! `fs.*` host functions. Each is split into policy, budget and body for the pipeline.
+
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
+
+use ader_engine::HostError;
+use ader_hooks::{Violation, ViolationKind};
+use ignore::WalkBuilder;
+use serde_json::{json, Value};
+
+use crate::args::{Args, Spec};
+use crate::paths::Sandbox;
+
+/// At most this many entries come back from `fs.list`.
+const MAX_LIST_ENTRIES: usize = 5000;
+
+pub const READ: Spec = Spec {
+    function: "fs.read",
+    shape: "{ path: string, offset?: number, length?: number }",
+    known: &["path", "offset", "length"],
+};
+pub const WRITE: Spec =
+    Spec { function: "fs.write", shape: "{ path: string, content: string }", known: &["path", "content"] };
+pub const REMOVE: Spec = Spec { function: "fs.remove", shape: "{ path: string }", known: &["path"] };
+pub const RENAME: Spec =
+    Spec { function: "fs.rename", shape: "{ from: string, to: string }", known: &["from", "to"] };
+pub const LIST: Spec = Spec {
+    function: "fs.list",
+    shape: "{ path?: string, recursive?: boolean }",
+    known: &["path", "recursive"],
+};
+
+/// `budget.max_file_kb`.
+#[derive(Debug, Clone, Copy)]
+pub struct FileLimit {
+    pub kb: u64,
+}
+
+impl FileLimit {
+    pub fn bytes(self) -> u64 {
+        self.kb.saturating_mul(1024)
+    }
+
+    fn violation(self, used_bytes: u64, message: String, hint: String) -> HostError {
+        Violation {
+            kind: ViolationKind::Budget,
+            rule: "budget.max_file_kb".into(),
+            limit: Some(self.kb),
+            used: Some(used_bytes.div_ceil(1024)),
+            message,
+            hint,
+        }
+        .into()
+    }
+}
+
+fn io_error(function: &str, what: &str, e: std::io::Error) -> HostError {
+    HostError::new(format!("{function}: {what}: {e}"))
+}
+
+// fs.read
+
+pub struct ReadReq {
+    path: PathBuf,
+    shown: String,
+    /// `Some` when the script asked for a part.
+    part: Option<(u64, Option<u64>)>,
+}
+
+pub fn read_policy(sb: &Sandbox, args: &Value) -> Result<ReadReq, HostError> {
+    let a = Args::parse(&READ, args)?;
+    let raw = a.string("path")?;
+    let (offset, length) = (a.opt_u64("offset")?, a.opt_u64("length")?);
+    let path = sb.check_read(&raw)?;
+    let part = (offset.is_some() || length.is_some()).then(|| (offset.unwrap_or(0), length));
+    Ok(ReadReq { shown: sb.display(&path), path, part })
+}
+
+fn read_hint(limit: FileLimit) -> String {
+    format!(
+        "Read it in parts: tools.fs.read({{ path, offset, length }}) with length <= {} bytes; \
+         total_bytes and eof tell you when you are done.",
+        limit.bytes()
+    )
+}
+
+pub fn read_budget(limit: FileLimit, req: &ReadReq) -> Result<(), HostError> {
+    match req.part {
+        None => {
+            let Ok(meta) = fs::metadata(&req.path) else { return Ok(()) };
+            if meta.is_file() && meta.len() > limit.bytes() {
+                return Err(limit.violation(
+                    meta.len(),
+                    format!(
+                        "`{}` is {} bytes, over the limit of {} KB per read",
+                        req.shown,
+                        meta.len(),
+                        limit.kb
+                    ),
+                    read_hint(limit),
+                ));
+            }
+        }
+        Some((_, Some(length))) if length > limit.bytes() => {
+            return Err(limit.violation(
+                length,
+                format!("a part of {length} bytes is over the limit of {} KB per read", limit.kb),
+                read_hint(limit),
+            ));
+        }
+        Some(_) => {}
+    }
+    Ok(())
+}
+
+pub fn read_body(limit: FileLimit, req: ReadReq) -> Result<Value, HostError> {
+    let fail = |what: &str, e| io_error("fs.read", &format!("{what} `{}`", req.shown), e);
+    let mut file = File::open(&req.path).map_err(|e| fail("cannot open", e))?;
+    let meta = file.metadata().map_err(|e| fail("cannot stat", e))?;
+    if !meta.is_file() {
+        return Err(HostError::new(format!("fs.read: `{}` is not a regular file", req.shown)));
+    }
+    let not_utf8 = |detail: String| {
+        HostError::new(format!(
+            "fs.read: `{}` is not valid UTF-8 text ({detail}); fs.read does not decode binary files",
+            req.shown
+        ))
+    };
+    let Some((offset, length)) = req.part else {
+        let mut bytes = Vec::new();
+        file.by_ref().take(limit.bytes() + 1).read_to_end(&mut bytes).map_err(|e| fail("cannot read", e))?;
+        if bytes.len() as u64 > limit.bytes() {
+            // The file grew after the budget check.
+            return Err(limit.violation(
+                bytes.len() as u64,
+                format!("`{}` is over the limit of {} KB per read", req.shown, limit.kb),
+                read_hint(limit),
+            ));
+        }
+        return String::from_utf8(bytes)
+            .map(Value::String)
+            .map_err(|e| not_utf8(format!("invalid byte at offset {}", e.utf8_error().valid_up_to())));
+    };
+
+    let total = meta.len();
+    let offset = offset.min(total);
+    let target_end = offset.saturating_add(length.unwrap_or(limit.bytes())).min(total);
+    // One byte past the end is read to see whether the cut lands inside a character.
+    let window_len = (target_end + 1).min(total) - offset;
+    file.seek(SeekFrom::Start(offset)).map_err(|e| fail("cannot seek in", e))?;
+    let mut window = Vec::new();
+    file.take(window_len).read_to_end(&mut window).map_err(|e| fail("cannot read", e))?;
+
+    let is_continuation = |b: u8| b & 0xC0 == 0x80;
+    let mut start = 0;
+    while start < window.len().min(3) && is_continuation(window[start]) {
+        start += 1;
+    }
+    let mut end = (target_end - offset) as usize;
+    let mut back = 0;
+    while end > start && end < window.len() && is_continuation(window[end]) && back < 3 {
+        end -= 1;
+        back += 1;
+    }
+    let end = end.max(start);
+    let text = std::str::from_utf8(&window[start..end]).map_err(|e| {
+        not_utf8(format!("invalid byte at offset {}", offset + (start + e.valid_up_to()) as u64))
+    })?;
+    let real_offset = offset + start as u64;
+    Ok(json!({
+        "text": text,
+        "offset": real_offset,
+        "bytes": end - start,
+        "total_bytes": total,
+        "eof": real_offset + (end - start) as u64 >= total,
+    }))
+}
+
+// fs.write
+
+pub struct WriteReq {
+    path: PathBuf,
+    shown: String,
+    content: String,
+}
+
+pub fn write_policy(sb: &Sandbox, args: &Value) -> Result<WriteReq, HostError> {
+    let a = Args::parse(&WRITE, args)?;
+    let (raw, content) = (a.string("path")?, a.string("content")?);
+    let path = sb.check_write(&raw, true)?;
+    Ok(WriteReq { shown: sb.display(&path), path, content })
+}
+
+pub fn write_budget(limit: FileLimit, req: &WriteReq) -> Result<(), HostError> {
+    let len = req.content.len() as u64;
+    if len > limit.bytes() {
+        return Err(limit.violation(
+            len,
+            format!(
+                "content for `{}` is {len} bytes, over the limit of {} KB per write",
+                req.shown, limit.kb
+            ),
+            format!(
+                "Write at most {} bytes per call; split the content across several files.",
+                limit.bytes()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+pub fn write_body(req: WriteReq) -> Result<Value, HostError> {
+    let fail = |e| io_error("fs.write", &format!("cannot write `{}`", req.shown), e);
+    if let Some(parent) = req.path.parent() {
+        fs::create_dir_all(parent).map_err(fail)?;
+    }
+    fs::write(&req.path, req.content.as_bytes()).map_err(fail)?;
+    Ok(json!({ "bytes": req.content.len() }))
+}
+
+// fs.remove
+
+pub struct RemoveReq {
+    path: PathBuf,
+    shown: String,
+}
+
+pub fn remove_policy(sb: &Sandbox, args: &Value) -> Result<RemoveReq, HostError> {
+    let a = Args::parse(&REMOVE, args)?;
+    let path = sb.check_write(&a.string("path")?, false)?;
+    Ok(RemoveReq { shown: sb.display(&path), path })
+}
+
+pub fn remove_body(req: RemoveReq) -> Result<Value, HostError> {
+    let meta = fs::symlink_metadata(&req.path)
+        .map_err(|e| io_error("fs.remove", &format!("cannot remove `{}`", req.shown), e))?;
+    let result = if meta.is_dir() { fs::remove_dir(&req.path) } else { fs::remove_file(&req.path) };
+    result.map_err(|e| {
+        let note = if meta.is_dir() { " (only empty directories can be removed)" } else { "" };
+        io_error("fs.remove", &format!("cannot remove `{}`{note}", req.shown), e)
+    })?;
+    Ok(json!({ "removed": true }))
+}
+
+// fs.rename
+
+pub struct RenameReq {
+    from: PathBuf,
+    to: PathBuf,
+    shown: String,
+}
+
+pub fn rename_policy(sb: &Sandbox, args: &Value) -> Result<RenameReq, HostError> {
+    let a = Args::parse(&RENAME, args)?;
+    let (from, to) = (a.string("from")?, a.string("to")?);
+    let (from, to) = (sb.check_write(&from, false)?, sb.check_write(&to, false)?);
+    Ok(RenameReq { shown: format!("{} -> {}", sb.display(&from), sb.display(&to)), from, to })
+}
+
+pub fn rename_body(req: RenameReq) -> Result<Value, HostError> {
+    if let Some(parent) = req.to.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| io_error("fs.rename", &format!("cannot rename {}", req.shown), e))?;
+    }
+    fs::rename(&req.from, &req.to)
+        .map_err(|e| io_error("fs.rename", &format!("cannot rename {}", req.shown), e))?;
+    Ok(json!({ "renamed": true }))
+}
+
+// fs.list
+
+pub struct ListReq {
+    path: PathBuf,
+    shown: String,
+    recursive: bool,
+}
+
+pub fn list_policy(sb: &Sandbox, args: &Value) -> Result<ListReq, HostError> {
+    let a = Args::parse(&LIST, args)?;
+    let raw = a.opt_string("path")?.unwrap_or_else(|| ".".into());
+    let recursive = a.opt_bool("recursive")?.unwrap_or(false);
+    let path = sb.check_read(&raw)?;
+    Ok(ListReq { shown: sb.display(&path), path, recursive })
+}
+
+pub fn list_body(sb: &Sandbox, req: ListReq) -> Result<Value, HostError> {
+    let fail =
+        |e: &dyn std::fmt::Display| HostError::new(format!("fs.list: cannot list `{}`: {e}", req.shown));
+    let mut found: Vec<(String, PathBuf, bool)> = Vec::new();
+    if req.recursive {
+        let walker = WalkBuilder::new(&req.path)
+            .hidden(false)
+            .parents(false)
+            .git_global(false)
+            .require_git(false)
+            .filter_entry(|e| !(e.depth() > 0 && e.file_name() == ".git"))
+            .build();
+        for entry in walker {
+            let entry = entry.map_err(|e| fail(&e))?;
+            if entry.depth() == 0 {
+                continue;
+            }
+            let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
+            found.push((sb.display(entry.path()), entry.into_path(), is_dir));
+        }
+    } else {
+        for entry in fs::read_dir(&req.path).map_err(|e| fail(&e))? {
+            let entry = entry.map_err(|e| fail(&e))?;
+            let is_dir = entry.file_type().map_err(|e| fail(&e))?.is_dir();
+            found.push((sb.display(&entry.path()), entry.path(), is_dir));
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    let total = found.len();
+    found.truncate(MAX_LIST_ENTRIES);
+    let entries = found
+        .into_iter()
+        .map(|(shown, path, is_dir)| {
+            let size = if is_dir { 0 } else { fs::symlink_metadata(&path).map_err(|e| fail(&e))?.len() };
+            Ok(json!({ "path": shown, "type": if is_dir { "dir" } else { "file" }, "size": size }))
+        })
+        .collect::<Result<Vec<_>, HostError>>()?;
+    let mut result = json!({ "entries": entries, "truncated": total > MAX_LIST_ENTRIES });
+    if total > MAX_LIST_ENTRIES {
+        result["total"] = json!(total);
+    }
+    Ok(result)
+}
