@@ -3,7 +3,7 @@
 A fast, minimal coding-agent harness in Rust. The model sees exactly **one tool:
 `codemode`**. It writes JavaScript that runs in a capability-free sandbox and
 reaches the outside world only through the host functions the project allows in
-`ader.toml` (`fs.read`, `fs.write`, `exec`, `net.fetch`, MCP namespaces). There
+`ader.toml` (`fs.read`, `fs.write`, `fs.list`, `fs.rename`, `fs.remove`, `exec`). There
 are no separate read, write, edit or bash tools.
 
 ader is a standalone product. It stays compatible with
@@ -11,7 +11,7 @@ ader is a standalone product. It stays compatible with
 `--mode rpc`, reading `.draht/router.json` and `.draht/mcp.json`, and shared
 codemode conformance fixtures.
 
-> Status: scaffold. Plan, scope and milestones:
+> Status: M2 in progress. Plan, scope and milestones:
 > [draht-dev/ops#198](https://github.com/draht-dev/ops/issues/198).
 > Work is tracked in this repo's issues and milestones (M1 to M4).
 
@@ -49,6 +49,17 @@ The installer verifies the SHA-256 checksum and installs `ader` to `~/.local/bin
 (`ADER_INSTALL_DIR` changes that; it never uses sudo). Pass a version to pin it:
 `sh install.sh 0.1.0`. Builds: Linux x86_64 and arm64 (static musl) and macOS arm64.
 Details: [docs/release.md](docs/release.md).
+
+## Tool discovery
+
+Inside a `codemode` script, `api()` lists the built-in function names. Use
+`return await api("fs.read", "exec")` for full signatures, or `return await api("fs")`
+for the filesystem namespace. Looking up a function doesn't run it or grant permission.
+
+`budget.declaration_tokens` in `ader.toml` controls how many TypeScript declarations
+appear up front (default `1200`, estimated at four characters per token). Set it to
+`0` to keep only the tool index and runtime types. The index and runtime types are
+outside this estimate. `budget.tokens` still counts actual usage across the whole task.
 
 ## Develop
 
