@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use ader_config::EFFORT_LEVELS;
 use lexopt::prelude::*;
 
 pub const USAGE: &str = "\
@@ -19,8 +20,6 @@ Options:
   -h, --help             Print this help
 
 Exit codes: 0 done, 1 error, 2 usage, 3 token budget exceeded, 130 cancelled.";
-
-const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 #[derive(Debug, PartialEq)]
 pub enum Command {
@@ -61,8 +60,11 @@ pub fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Comma
             Long("model") => model = Some(parser.value().map_err(err)?.string().map_err(err)?),
             Long("effort") => {
                 let level = parser.value().map_err(err)?.string().map_err(err)?;
-                if !EFFORTS.contains(&level.as_str()) {
-                    return Err(format!("--effort expects one of {}, got `{level}`", EFFORTS.join(", ")));
+                if !EFFORT_LEVELS.contains(&level.as_str()) {
+                    return Err(format!(
+                        "--effort expects one of {}, got `{level}`",
+                        EFFORT_LEVELS.join(", ")
+                    ));
                 }
                 effort = Some(level);
             }

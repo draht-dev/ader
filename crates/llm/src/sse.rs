@@ -1,31 +1,81 @@
 //! Incremental Server-Sent Events parser. Input arrives in arbitrary byte chunks.
 
-#[derive(Default)]
+/// Longest unterminated line, or event data, held in memory.
+const MAX_BUFFER: usize = 16 * 1024 * 1024;
+
 pub(crate) struct SseParser {
     buf: Vec<u8>,
+    /// `buf[..scanned]` holds no line terminator, so a rescan starts here.
+    scanned: usize,
+    /// The previous line ended in a bare `\r` at the end of the buffer; a following `\n`
+    /// belongs to that terminator.
+    skip_lf: bool,
     data: Vec<String>,
+    data_len: usize,
+    limit: usize,
+}
+
+impl Default for SseParser {
+    fn default() -> Self {
+        Self::with_limit(MAX_BUFFER)
+    }
 }
 
 impl SseParser {
-    pub(crate) fn push(&mut self, bytes: &[u8]) {
+    fn with_limit(limit: usize) -> Self {
+        Self { buf: Vec::new(), scanned: 0, skip_lf: false, data: Vec::new(), data_len: 0, limit }
+    }
+
+    /// Fails when the buffered, still unparsed input exceeds the limit.
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if self.buf.len().saturating_add(bytes.len()) > self.limit {
+            return Err(format!("SSE line too large (over {} bytes)", self.limit));
+        }
         self.buf.extend_from_slice(bytes);
+        Ok(())
     }
 
     /// Next complete event's `data` payload (multi-line data joined with `\n`).
     /// The `event:` name is ignored: the API repeats it as `type` inside the JSON.
-    pub(crate) fn next_event(&mut self) -> Option<String> {
+    /// Lines end in `\n`, `\r\n` or a bare `\r`, as the SSE spec says.
+    pub(crate) fn next_event(&mut self) -> Result<Option<String>, String> {
         loop {
-            let nl = self.buf.iter().position(|&b| b == b'\n')?;
-            let raw: Vec<u8> = self.buf.drain(..=nl).collect();
+            if self.skip_lf && !self.buf.is_empty() {
+                if self.buf[0] == b'\n' {
+                    self.buf.drain(..1);
+                }
+                self.skip_lf = false;
+            }
+            let Some(rel) = self.buf[self.scanned..].iter().position(|&b| b == b'\n' || b == b'\r') else {
+                self.scanned = self.buf.len();
+                return Ok(None);
+            };
+            let end = self.scanned + rel;
+            let cr = self.buf[end] == b'\r';
+            let mut consumed = end + 1;
+            if cr {
+                match self.buf.get(consumed) {
+                    Some(b'\n') => consumed += 1,
+                    Some(_) => {}
+                    None => self.skip_lf = true,
+                }
+            }
             // Only whole lines are decoded, so a multi-byte char split across reads is safe.
-            let line = String::from_utf8_lossy(&raw[..nl]);
-            let line = line.strip_suffix('\r').unwrap_or(&line);
+            let line = String::from_utf8_lossy(&self.buf[..end]).into_owned();
+            self.buf.drain(..consumed);
+            self.scanned = 0;
             if line.is_empty() {
                 if !self.data.is_empty() {
-                    return Some(std::mem::take(&mut self.data).join("\n"));
+                    self.data_len = 0;
+                    return Ok(Some(std::mem::take(&mut self.data).join("\n")));
                 }
             } else if let Some(rest) = line.strip_prefix("data:") {
-                self.data.push(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
+                let rest = rest.strip_prefix(' ').unwrap_or(rest);
+                self.data_len = self.data_len.saturating_add(rest.len());
+                if self.data_len > self.limit {
+                    return Err(format!("SSE event too large (over {} bytes)", self.limit));
+                }
+                self.data.push(rest.to_owned());
             }
             // `event:`, `id:`, `retry:` and `:` comments carry nothing we use.
         }
@@ -37,10 +87,12 @@ mod tests {
     use super::*;
 
     fn drain(p: &mut SseParser) -> Vec<String> {
-        std::iter::from_fn(|| p.next_event()).collect()
+        std::iter::from_fn(|| p.next_event().unwrap()).collect()
     }
 
     const STREAM: &str = "event: ping\ndata: {\"a\":\"é😀\"}\n\n: comment\r\nevent: x\r\ndata: one\r\ndata: two\r\n\r\ndata:nospace\n\n";
+    /// The same events with bare `\r` terminators, mixed with the other two forms.
+    const CR_STREAM: &str = "event: ping\rdata: {\"a\":\"é😀\"}\r\r: comment\revent: x\r\ndata: one\rdata: two\r\n\rdata:nospace\n\r";
 
     fn expected() -> Vec<String> {
         vec!["{\"a\":\"é😀\"}".into(), "one\ntwo".into(), "nospace".into()]
@@ -49,39 +101,87 @@ mod tests {
     #[test]
     fn whole_input() {
         let mut p = SseParser::default();
-        p.push(STREAM.as_bytes());
+        p.push(STREAM.as_bytes()).unwrap();
+        assert_eq!(drain(&mut p), expected());
+    }
+
+    #[test]
+    fn bare_cr_whole_input() {
+        let mut p = SseParser::default();
+        p.push(CR_STREAM.as_bytes()).unwrap();
         assert_eq!(drain(&mut p), expected());
     }
 
     #[test]
     fn split_at_every_byte_position() {
-        let bytes = STREAM.as_bytes();
-        for cut in 0..=bytes.len() {
-            let mut p = SseParser::default();
-            let mut got = Vec::new();
-            p.push(&bytes[..cut]);
-            got.extend(drain(&mut p));
-            p.push(&bytes[cut..]);
-            got.extend(drain(&mut p));
-            assert_eq!(got, expected(), "cut at {cut}");
+        for stream in [STREAM, CR_STREAM] {
+            let bytes = stream.as_bytes();
+            for cut in 0..=bytes.len() {
+                let mut p = SseParser::default();
+                let mut got = Vec::new();
+                p.push(&bytes[..cut]).unwrap();
+                got.extend(drain(&mut p));
+                p.push(&bytes[cut..]).unwrap();
+                got.extend(drain(&mut p));
+                assert_eq!(got, expected(), "cut at {cut} in {stream:?}");
+            }
         }
     }
 
     #[test]
     fn one_byte_at_a_time() {
-        let mut p = SseParser::default();
-        let mut got = Vec::new();
-        for b in STREAM.as_bytes() {
-            p.push(&[*b]);
-            got.extend(drain(&mut p));
+        for stream in [STREAM, CR_STREAM] {
+            let mut p = SseParser::default();
+            let mut got = Vec::new();
+            for b in stream.as_bytes() {
+                p.push(&[*b]).unwrap();
+                got.extend(drain(&mut p));
+            }
+            assert_eq!(got, expected());
         }
-        assert_eq!(got, expected());
+    }
+
+    #[test]
+    fn crlf_split_after_cr_is_one_terminator() {
+        // "\r" then "\n" arriving separately must not yield an extra blank line (event end).
+        let mut p = SseParser::default();
+        p.push(b"data: a\r").unwrap();
+        assert!(drain(&mut p).is_empty());
+        p.push(b"\ndata: b\r\n\r\n").unwrap();
+        assert_eq!(drain(&mut p), ["a\nb"]);
     }
 
     #[test]
     fn incomplete_event_is_not_emitted() {
         let mut p = SseParser::default();
-        p.push(b"data: partial\n");
+        p.push(b"data: partial\n").unwrap();
         assert_eq!(drain(&mut p), Vec::<String>::new());
+    }
+
+    #[test]
+    fn unterminated_line_beyond_the_limit_is_an_error() {
+        let mut p = SseParser::with_limit(64);
+        p.push(&[b'x'; 40]).unwrap();
+        assert!(p.push(&[b'x'; 40]).is_err());
+        // Within the limit nothing is rejected, however many lines pass through.
+        let mut p = SseParser::with_limit(64);
+        for _ in 0..100 {
+            p.push(b"data: abcdefghij\n\n").unwrap();
+            assert_eq!(drain(&mut p), ["abcdefghij"]);
+        }
+    }
+
+    #[test]
+    fn event_data_beyond_the_limit_is_an_error() {
+        let mut p = SseParser::with_limit(64);
+        let mut failed = false;
+        for _ in 0..20 {
+            p.push(b"data: abcdefghij\n").unwrap();
+            if p.next_event().is_err() {
+                failed = true;
+                break;
+            }
+        }
+        assert!(failed);
     }
 }

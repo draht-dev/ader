@@ -1,6 +1,8 @@
 use std::fmt;
 use std::time::Duration;
 
+use crate::Usage;
+
 /// Everything a provider call can fail with. No variant ever carries a credential.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LlmError {
@@ -8,11 +10,15 @@ pub enum LlmError {
     MissingCredentials,
     /// HTTP 401 or 403.
     Auth(String),
-    /// HTTP 429.
+    /// HTTP 429 that a later attempt can succeed. `retry_after` is capped at one day.
     RateLimited { retry_after: Option<Duration> },
+    /// HTTP 429 with `error.details.error_code == "enforced_spend_limit_reached"`: the
+    /// account's spend cap, not a rate limit. Never retried; requests fail until access resumes.
+    SpendLimitReached(String),
     /// HTTP 529 (or an `overloaded_error` stream event).
     Overloaded,
-    /// HTTP 400: the request itself is wrong, retrying will not help.
+    /// HTTP 400, or a request rejected locally before sending (more than 4 cache
+    /// breakpoints, empty user text): the request itself is wrong, retrying will not help.
     InvalidRequest(String),
     /// Any other API error response.
     Api { status: u16, kind: String, message: String },
@@ -20,11 +26,17 @@ pub enum LlmError {
     Network(String),
     /// An `error` event or a broken connection after the stream had started.
     Stream(String),
-    /// A tool input that is not valid JSON or was cut off by `max_tokens`.
-    /// The turn is lost; retry with a higher `max_tokens`.
+    /// `max_tokens` was reached in a turn with a tool call, so the tool input may be
+    /// truncated and the block cannot be replayed. The turn is lost; retry with a higher
+    /// `max_tokens`. (Tool input that is complete but not valid JSON is not an error: see
+    /// [`ToolUse::invalid`](crate::ToolUse::invalid).)
     ToolInput(String),
     /// The `cancel` flag was set.
     Cancelled,
+    /// Wraps any error that happened after `message_start`, with the usage seen up to
+    /// then: the API bills those tokens. Match on [`LlmError::kind`] to classify.
+    /// Errors before `message_start` (HTTP errors, connection failures) are never wrapped.
+    WithUsage { error: Box<LlmError>, usage: Usage },
 }
 
 impl fmt::Display for LlmError {
@@ -38,6 +50,7 @@ impl fmt::Display for LlmError {
                 write!(f, "rate limited, retry after {}s", d.as_secs())
             }
             Self::RateLimited { retry_after: None } => f.write_str("rate limited"),
+            Self::SpendLimitReached(m) => write!(f, "spend limit reached: {m}"),
             Self::Overloaded => f.write_str("API overloaded"),
             Self::InvalidRequest(m) => write!(f, "invalid request: {m}"),
             Self::Api { status, kind, message } => write!(f, "API error {status} ({kind}): {message}"),
@@ -45,6 +58,7 @@ impl fmt::Display for LlmError {
             Self::Stream(m) => write!(f, "stream error: {m}"),
             Self::ToolInput(m) => write!(f, "bad tool input: {m}"),
             Self::Cancelled => f.write_str("cancelled"),
+            Self::WithUsage { error, .. } => error.fmt(f),
         }
     }
 }
@@ -52,21 +66,51 @@ impl fmt::Display for LlmError {
 impl std::error::Error for LlmError {}
 
 impl LlmError {
+    /// Tokens billed before the error, for errors after `message_start`.
+    pub fn usage(&self) -> Option<&Usage> {
+        match self {
+            Self::WithUsage { usage, .. } => Some(usage),
+            _ => None,
+        }
+    }
+
+    /// The underlying error with any usage wrapper removed.
+    pub fn kind(&self) -> &LlmError {
+        match self {
+            Self::WithUsage { error, .. } => error.kind(),
+            other => other,
+        }
+    }
+
+    pub(crate) fn with_usage(self, usage: Usage) -> Self {
+        match self {
+            Self::WithUsage { .. } => self,
+            error => Self::WithUsage { error: Box::new(error), usage },
+        }
+    }
+
     /// Worth another attempt, provided nothing was delivered to the caller yet.
     pub(crate) fn is_retryable(&self) -> bool {
-        match self {
+        match self.kind() {
             Self::RateLimited { .. } | Self::Overloaded | Self::Network(_) => true,
             Self::Api { status, .. } => *status >= 500,
             _ => false,
         }
     }
 
-    /// Map an API error (HTTP or stream event) to a variant. Branches on status and
-    /// `error.type`, never on the human-readable message.
-    pub(crate) fn from_api(status: u16, kind: &str, message: String, retry_after: Option<Duration>) -> Self {
+    /// Map an API error (HTTP or stream event) to a variant. Branches on status,
+    /// `error.type` and `error.details.error_code`, never on the human-readable message.
+    pub(crate) fn from_api(
+        status: u16,
+        kind: &str,
+        code: Option<&str>,
+        message: String,
+        retry_after: Option<Duration>,
+    ) -> Self {
         let status = if status == 0 { status_for_kind(kind) } else { status };
         match status {
             401 | 403 => Self::Auth(message),
+            429 if code == Some("enforced_spend_limit_reached") => Self::SpendLimitReached(message),
             429 => Self::RateLimited { retry_after },
             529 => Self::Overloaded,
             400 => Self::InvalidRequest(message),

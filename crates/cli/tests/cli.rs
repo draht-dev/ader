@@ -255,3 +255,59 @@ fn an_api_error_exits_one() {
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("authentication failed: bad key"), "{}", stderr(&out));
 }
+
+/// An allowed program can read the files of its parent through `/proc`: `environ` holds every
+/// variable ader was started with. Making ader non-dumpable makes the kernel refuse that.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_child_process_cannot_read_the_environment_of_ader() {
+    const MARKER: &str = "marker-7c1e5a9d-visible";
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("ader.toml"), "[allow]\nexec = [\"sh\"]\n").unwrap();
+    let code =
+        "const r = await tools.exec({ cmd: 'sh', args: ['-c', 'cat /proc/$PPID/environ 2>&1; echo end'] }); \
+                return r.stdout + r.stderr";
+    let api = mock(vec![script_reply(code, 50), text_reply("done", 50)]);
+    let out =
+        with_mock(dir.path(), &api).env("ADER_TEST_MARKER", MARKER).args(["-p", "task"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    let bodies = api.bodies.lock().unwrap();
+    let result = bodies[1]["messages"][2]["content"][0]["content"].to_string();
+    assert!(result.contains("end"), "the script did not run: {result}");
+    assert!(!result.contains(MARKER), "a child read ader's environment: {result}");
+    assert!(result.contains("Permission denied"), "{result}");
+}
+
+#[test]
+fn a_final_answer_over_the_token_budget_exits_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("ader.toml"), "[budget]\ntokens = 10\n").unwrap();
+    let api = mock(vec![text_reply("the answer", 50)]);
+    let out = with_mock(dir.path(), &api).args(["-p", "task"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "the answer\n");
+}
+
+#[test]
+fn a_spend_limit_exits_one_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = json!({"type": "error", "error": {"type": "rate_limit_error", "message": "monthly cap",
+        "details": {"error_code": "enforced_spend_limit_reached"}}});
+    let api = mock(vec![(429, "application/json".into(), body.to_string().into_bytes())]);
+    let out = with_mock(dir.path(), &api).args(["-p", "task"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("the provider's spend limit was reached"), "{}", stderr(&out));
+}
+
+#[test]
+fn a_symlinked_state_directory_is_reported_once_and_the_task_still_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), dir.path().join(".ader")).unwrap();
+    let api = mock(vec![text_reply("hi", 10)]);
+    let out = with_mock(dir.path(), &api).args(["-p", "task"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stderr(&out).matches("warning").count(), 1, "{}", stderr(&out));
+    assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+}

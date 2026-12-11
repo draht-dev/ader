@@ -20,8 +20,9 @@ impl Session {
         Self { file: None, path: None, redactor }
     }
 
-    pub fn create(project_root: &Path, redactor: Redactor) -> io::Result<Self> {
-        let dir = project_root.join(".ader").join("sessions");
+    /// `state_dir` is the result of `ader_hooks::state_dir`.
+    pub fn create(state_dir: &Path, redactor: Redactor) -> io::Result<Self> {
+        let dir = state_dir.join("sessions");
         fs::create_dir_all(&dir)?;
         let path = dir.join(format!("{}-{}.jsonl", timestamp(), random_hex()));
         let file = OpenOptions::new().write(true).create_new(true).open(&path)?;

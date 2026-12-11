@@ -10,6 +10,7 @@ mod exec;
 mod fs;
 mod paths;
 
+use std::ffi::OsStr;
 use std::io;
 use std::path::PathBuf;
 
@@ -18,6 +19,8 @@ use ader_engine::{CallContext, Host, HostError};
 use ader_hooks::{Call, Pipeline, Redactor, TruncateField};
 use serde_json::Value;
 
+use crate::args::Spec;
+use crate::exec::{ExecEnv, Program};
 use crate::fs::FileLimit;
 use crate::paths::Sandbox;
 
@@ -35,20 +38,29 @@ pub struct ToolHost {
     sandbox: Sandbox,
     pipeline: Pipeline,
     limit: FileLimit,
-    allow_exec: Vec<String>,
+    programs: Vec<Program>,
 }
 
 impl ToolHost {
     /// Fails when `project_root` cannot be resolved or an `allow` path cannot be resolved.
+    /// `allow.exec` names are resolved against this process's `PATH` now, once.
     pub fn new(project_root: PathBuf, config: &Config, redactor: Redactor) -> io::Result<Self> {
+        let search_path = std::env::var_os("PATH").unwrap_or_default();
+        Self::with_search_path(project_root, config, redactor, &search_path)
+    }
+
+    /// Like [`ToolHost::new`] with an explicit PATH value. Entries that are empty, relative or
+    /// inside the project are ignored, so a script cannot plant a program there and have it run.
+    pub fn with_search_path(
+        project_root: PathBuf,
+        config: &Config,
+        redactor: Redactor,
+        search_path: &OsStr,
+    ) -> io::Result<Self> {
         let sandbox = Sandbox::new(&project_root, &config.allow)?;
         let pipeline = Pipeline::from_config(sandbox.root(), &config.hooks, redactor);
-        Ok(Self {
-            sandbox,
-            pipeline,
-            limit: FileLimit { kb: config.budget.max_file_kb },
-            allow_exec: config.allow.exec.clone(),
-        })
+        let programs = exec::resolve_programs(&config.allow.exec, search_path, sandbox.root());
+        Ok(Self { sandbox, pipeline, limit: FileLimit { kb: config.budget.max_file_kb }, programs })
     }
 }
 
@@ -57,41 +69,54 @@ impl Host for ToolHost {
         FUNCTIONS.iter().map(|f| (*f).to_owned()).collect()
     }
 
-    fn call(&self, function: &str, args: Value, _ctx: &CallContext<'_>) -> Result<Value, HostError> {
+    fn call(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError> {
         let sb = &self.sandbox;
         let limit = self.limit;
-        let call = |truncate| Call { function, log_args: args::log_args(&args), truncate };
+        let call = |spec: &Spec, truncate| Call { function, log_args: args::log_args(spec, &args), truncate };
         match function {
             "fs.read" => self.pipeline.run(
-                &call(&[]),
+                &call(&fs::READ, &[]),
                 || fs::read_policy(sb, &args),
                 |r| fs::read_budget(limit, r),
-                |r| fs::read_body(limit, r),
+                |r| fs::read_body(limit, self.pipeline.redactor(), r),
             ),
             "fs.write" => self.pipeline.run(
-                &call(&[]),
+                &call(&fs::WRITE, &[]),
                 || fs::write_policy(sb, &args),
                 |r| fs::write_budget(limit, r),
                 fs::write_body,
             ),
-            "fs.remove" => {
-                self.pipeline.run(&call(&[]), || fs::remove_policy(sb, &args), |_| Ok(()), fs::remove_body)
-            }
-            "fs.rename" => {
-                self.pipeline.run(&call(&[]), || fs::rename_policy(sb, &args), |_| Ok(()), fs::rename_body)
-            }
+            "fs.remove" => self.pipeline.run(
+                &call(&fs::REMOVE, &[]),
+                || fs::remove_policy(sb, &args),
+                |_| Ok(()),
+                fs::remove_body,
+            ),
+            "fs.rename" => self.pipeline.run(
+                &call(&fs::RENAME, &[]),
+                || fs::rename_policy(sb, &args),
+                |_| Ok(()),
+                fs::rename_body,
+            ),
             "fs.list" => self.pipeline.run(
-                &call(&[]),
+                &call(&fs::LIST, &[]),
                 || fs::list_policy(sb, &args),
                 |_| Ok(()),
                 |r| fs::list_body(sb, r),
             ),
-            "exec" => self.pipeline.run(
-                &call(&EXEC_TRUNCATE),
-                || exec::policy(sb, &self.allow_exec, &args),
-                |_| Ok(()),
-                exec::body,
-            ),
+            "exec" => {
+                let env = ExecEnv {
+                    project_root: sb.root(),
+                    redactor: self.pipeline.redactor(),
+                    truncate_bytes: self.pipeline.truncate_bytes(),
+                };
+                self.pipeline.run(
+                    &call(&exec::EXEC, &EXEC_TRUNCATE),
+                    || exec::policy(sb, &self.programs, &args),
+                    |_| Ok(()),
+                    |r| exec::body(r, &env, ctx),
+                )
+            }
             other => Err(HostError::new(format!(
                 "unknown host function `{other}`. Available: {}",
                 FUNCTIONS.join(", ")

@@ -1,5 +1,5 @@
 // Evaluated inside the VM before the script. Evaluates to a function
-// (native, names, hint) => run, where `native` holds the host bridge. The bridge stays in this
+// (native, names, hint) => { show, describe }, where `native` holds the host bridge. The bridge stays in this
 // closure, so the script reaches the host only through the globals defined here.
 (function (native, names, hint) {
 	"use strict";
@@ -134,12 +134,7 @@
 		};
 	}
 
-	return function run(main) {
-		return (async () => main())()
-			.then((value) => {
-				if (value !== undefined) out(show(value));
-				return '{"ok":true}';
-			})
-			.catch((e) => stringify({ ok: false, error: describe(e) }));
-	};
+	// The host decides success or failure from the script promise's native state and only asks
+	// these helpers for text, so replacing built-ins can at most turn a success into a failure.
+	return { show, describe: (e) => stringify(describe(e)) };
 })

@@ -1,6 +1,7 @@
 //! Secret redaction for host-call results.
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use serde_json::Value;
 
@@ -33,6 +34,45 @@ impl Redactor {
             }
         }
         out
+    }
+
+    /// Length in bytes of the longest secret; 0 when there are none.
+    pub fn max_secret_len(&self) -> usize {
+        self.secrets.first().map_or(0, String::len)
+    }
+
+    /// `window[part]` with every byte range that overlaps a secret occurrence replaced by
+    /// [`MARKER`] (one marker per merged range). Occurrences are searched in all of `window`,
+    /// so a secret that starts before `part` or ends after it is hidden too: pass a window
+    /// widened by `max_secret_len() - 1` bytes on each side. `None` when nothing overlaps.
+    pub fn redact_part(&self, window: &[u8], part: Range<usize>) -> Option<Vec<u8>> {
+        let mut hits: Vec<Range<usize>> = Vec::new();
+        for secret in &self.secrets {
+            let needle = secret.as_bytes();
+            for (at, candidate) in window.windows(needle.len()).enumerate() {
+                let (start, end) = (at.max(part.start), (at + needle.len()).min(part.end));
+                if start < end && candidate == needle {
+                    hits.push(start..end);
+                }
+            }
+        }
+        if hits.is_empty() {
+            return None;
+        }
+        hits.sort_by_key(|r| r.start);
+        let mut out = Vec::with_capacity(part.len());
+        let mut pos = part.start;
+        let mut hits = hits.into_iter().peekable();
+        while let Some(mut hit) = hits.next() {
+            while let Some(next) = hits.next_if(|n| n.start <= hit.end) {
+                hit.end = hit.end.max(next.end);
+            }
+            out.extend_from_slice(&window[pos..hit.start]);
+            out.extend_from_slice(MARKER.as_bytes());
+            pos = hit.end;
+        }
+        out.extend_from_slice(&window[pos..part.end]);
+        Some(out)
     }
 
     /// Redacts every string inside `value` (object keys are left alone).
@@ -95,5 +135,34 @@ mod tests {
             assert!(is_secret_name(name), "{name}");
         }
         assert!(!is_secret_name("PATH"));
+    }
+}
+
+#[cfg(test)]
+mod part_tests {
+    use super::*;
+
+    fn r() -> Redactor {
+        Redactor::new(["SECRET-VALUE".to_string()])
+    }
+
+    #[test]
+    fn redact_part_hides_secret_fragments_at_both_edges() {
+        let window = b"xxSECRET-VALUEyy";
+        // Part starts inside the secret: the fragment is replaced.
+        assert_eq!(r().redact_part(window, 8..16).unwrap(), b"[redacted]yy");
+        // Part ends inside the secret.
+        assert_eq!(r().redact_part(window, 0..6).unwrap(), b"xx[redacted]");
+        // Part around the whole secret: one marker.
+        assert_eq!(r().redact_part(window, 0..16).unwrap(), b"xx[redacted]yy");
+        // No overlap with the part.
+        assert_eq!(r().redact_part(window, 14..16), None);
+        assert_eq!(r().max_secret_len(), 12);
+    }
+
+    #[test]
+    fn overlapping_occurrences_merge_into_one_marker() {
+        let r = Redactor::new(["abcabcab".to_string()]);
+        assert_eq!(r.redact_part(b"abcabcabcab", 0..11).unwrap(), b"[redacted]");
     }
 }

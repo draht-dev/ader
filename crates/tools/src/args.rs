@@ -89,32 +89,41 @@ fn error(spec: &Spec, message: String) -> HostError {
     HostError::new(format!("{}: {message}. Expected {}", spec.function, spec.shape))
 }
 
-/// Compact arguments for the audit log: contents are replaced by their byte count and long
-/// strings are cut.
-pub fn log_args(args: &Value) -> Value {
+/// Compact arguments for the audit log. Runs before validation, so it keeps only the keys
+/// the function knows; contents are replaced by their byte count, strings are cut and arrays
+/// keep their first items with the real length in `<key>_count`. Nested values are dropped.
+pub fn log_args(spec: &Spec, args: &Value) -> Value {
     const MAX_CHARS: usize = 200;
+    const MAX_ITEMS: usize = 8;
     let Some(map) = args.as_object() else { return Value::Null };
+    let cut = |s: &str| s.chars().take(MAX_CHARS).collect::<String>();
     let mut out = Map::new();
-    for (key, value) in map {
-        match (key.as_str(), value) {
+    for key in spec.known {
+        let Some(value) = map.get(*key) else { continue };
+        match (*key, value) {
             ("content" | "stdin", Value::String(s)) => {
                 out.insert(format!("{key}_bytes"), s.len().into());
             }
             (_, Value::String(s)) => {
-                out.insert(key.clone(), s.chars().take(MAX_CHARS).collect::<String>().into());
+                out.insert((*key).to_owned(), cut(s).into());
             }
             (_, Value::Array(items)) => {
-                let items = items
+                if items.len() > MAX_ITEMS {
+                    out.insert(format!("{key}_count"), items.len().into());
+                }
+                let kept = items
                     .iter()
+                    .take(MAX_ITEMS)
                     .map(|v| match v {
-                        Value::String(s) => Value::String(s.chars().take(MAX_CHARS).collect()),
-                        other => other.clone(),
+                        Value::String(s) => Value::String(cut(s)),
+                        Value::Number(_) | Value::Bool(_) => v.clone(),
+                        _ => Value::Null,
                     })
                     .collect();
-                out.insert(key.clone(), Value::Array(items));
+                out.insert((*key).to_owned(), Value::Array(kept));
             }
             (_, Value::Number(_) | Value::Bool(_)) => {
-                out.insert(key.clone(), value.clone());
+                out.insert((*key).to_owned(), value.clone());
             }
             _ => {}
         }

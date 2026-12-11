@@ -20,17 +20,26 @@ const TOKEN: &str = "oauth-SECRET-token-456";
 struct Recorded {
     headers: HashMap<String, String>,
     body: Value,
+    /// The request body exactly as it went over the wire.
+    raw: Vec<u8>,
 }
 
 struct Reply {
     status: u16,
     headers: Vec<(&'static str, String)>,
     chunks: Vec<Vec<u8>>,
+    /// Keep the connection open this long after the last chunk.
+    stall: Duration,
 }
 
 impl Reply {
     fn sse(chunks: Vec<Vec<u8>>) -> Self {
-        Reply { status: 200, headers: vec![("content-type", "text/event-stream".into())], chunks }
+        Reply {
+            status: 200,
+            headers: vec![("content-type", "text/event-stream".into())],
+            chunks,
+            stall: Duration::ZERO,
+        }
     }
     fn error(status: u16, kind: &str, message: &str) -> Self {
         let body = json!({"type": "error", "error": {"type": kind, "message": message}});
@@ -38,6 +47,7 @@ impl Reply {
             status,
             headers: vec![("content-type", "application/json".into())],
             chunks: vec![body.to_string().into_bytes()],
+            stall: Duration::ZERO,
         }
     }
     fn with_header(mut self, k: &'static str, v: &str) -> Self {
@@ -52,7 +62,8 @@ struct Mock {
 }
 
 impl Mock {
-    /// Serves one reply per connection, in order, then stops listening.
+    /// Serves one reply per connection, in order. Further connections are recorded (so a
+    /// surplus attempt shows up in `requests()`) and dropped without a reply.
     fn start(replies: Vec<Reply>) -> Mock {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -66,6 +77,11 @@ impl Mock {
                 let rec = read_request(&mut conn);
                 seen2.lock().unwrap().push(rec);
                 let _ = write_reply(&mut conn, &reply);
+            }
+            while let Ok((mut conn, _)) = listener.accept() {
+                if let Some(rec) = try_read_request(&mut conn) {
+                    seen2.lock().unwrap().push(rec);
+                }
             }
         });
         Mock { url, seen }
@@ -86,10 +102,14 @@ impl Mock {
 }
 
 fn read_request(conn: &mut TcpStream) -> Recorded {
+    try_read_request(conn).unwrap()
+}
+
+fn try_read_request(conn: &mut TcpStream) -> Option<Recorded> {
     let mut data = Vec::new();
     let mut byte = [0u8; 1];
     while !data.ends_with(b"\r\n\r\n") {
-        if conn.read(&mut byte).unwrap() == 0 {
+        if conn.read(&mut byte).ok()? == 0 {
             break;
         }
         data.push(byte[0]);
@@ -103,8 +123,8 @@ fn read_request(conn: &mut TcpStream) -> Recorded {
         .collect();
     let len: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
     let mut body = vec![0u8; len];
-    conn.read_exact(&mut body).unwrap();
-    Recorded { headers, body: serde_json::from_slice(&body).unwrap() }
+    conn.read_exact(&mut body).ok()?;
+    Some(Recorded { headers, body: serde_json::from_slice(&body).ok()?, raw: body })
 }
 
 fn write_reply(conn: &mut TcpStream, r: &Reply) -> std::io::Result<()> {
@@ -120,6 +140,7 @@ fn write_reply(conn: &mut TcpStream, r: &Reply) -> std::io::Result<()> {
         conn.flush()?;
         thread::sleep(Duration::from_millis(2));
     }
+    thread::sleep(r.stall);
     Ok(())
 }
 
@@ -426,31 +447,80 @@ fn refusal_is_a_normal_response_without_tools() {
 }
 
 #[test]
-fn invalid_tool_json_is_an_error() {
-    let mock = Mock::start(vec![Reply::sse(vec![sse(&tool_stream(
-        &["{\"code\": \"unterminated"],
-        "tool_use",
-        true,
-    ))])]);
-    let r = run(&mock.client(api_key()), &request()).0;
-    assert!(matches!(r, Err(LlmError::ToolInput(_))), "{r:?}");
+fn refusal_after_a_closed_tool_use_drops_the_block() {
+    // Tool block completed (content_block_stop seen), then the refusal arrives.
+    let ev = tool_stream(&["{\"code\": \"1\"}"], "refusal", true);
+    let mock = Mock::start(vec![Reply::sse(vec![sse(&ev)])]);
+    let r = run(&mock.client(api_key()), &request()).0.unwrap();
+    assert_eq!(r.stop_reason, StopReason::Refusal);
+    assert!(r.tool_uses.is_empty());
+    assert_eq!(r.blocks, vec![json!({"type": "text", "text": "ok"})]);
 }
 
 #[test]
-fn max_tokens_with_open_tool_input_is_an_error() {
+fn invalid_tool_json_is_returned_marked_invalid() {
+    let raw = "{\"code\": \"unterminated";
+    let mock = Mock::start(vec![Reply::sse(vec![sse(&tool_stream(&[raw], "tool_use", true))])]);
+    let r = run(&mock.client(api_key()), &request()).0.unwrap();
+    assert_eq!(r.stop_reason, StopReason::ToolUse);
+    assert_eq!(r.tool_uses.len(), 1);
+    let t = &r.tool_uses[0];
+    assert_eq!((t.id.as_str(), t.name.as_str()), ("toolu_1", "codemode"));
+    assert_eq!(t.input, json!({}));
+    let reason = t.invalid.as_deref().unwrap();
+    assert!(reason.contains("not valid JSON") && reason.contains(raw), "{reason}");
+    // The replayable block is a valid tool_use with the placeholder input.
+    assert_eq!(r.blocks[1]["input"], json!({}));
+    assert_eq!(r.usage, Usage { input: 5, output: 20, cache_read: 0, cache_write: 0 });
+}
+
+#[test]
+fn non_object_tool_input_is_returned_marked_invalid() {
+    for raw in ["[1,2]", "\"str\"", "42", "null"] {
+        let mock = Mock::start(vec![Reply::sse(vec![sse(&tool_stream(&[raw], "tool_use", true))])]);
+        let r = run(&mock.client(api_key()), &request()).0.unwrap();
+        let t = &r.tool_uses[0];
+        let reason = t.invalid.as_deref().unwrap_or_else(|| panic!("{raw} accepted"));
+        assert!(reason.contains("not a JSON object") && reason.contains(raw), "{reason}");
+        assert_eq!(t.input, json!({}));
+        assert_eq!(r.blocks[1]["input"], json!({}));
+    }
+}
+
+#[test]
+fn valid_tool_input_is_not_marked_invalid() {
+    let mock =
+        Mock::start(vec![Reply::sse(vec![sse(&tool_stream(&["{\"code\": \"1\"}"], "tool_use", true))])]);
+    let r = run(&mock.client(api_key()), &request()).0.unwrap();
+    assert_eq!(r.tool_uses[0].invalid, None);
+}
+
+#[test]
+fn max_tokens_with_open_tool_input_is_an_error_with_usage() {
     let mock =
         Mock::start(vec![Reply::sse(vec![sse(&tool_stream(&["{\"code\": \"abc"], "max_tokens", false))])]);
-    let r = run(&mock.client(api_key()), &request()).0;
-    assert!(matches!(r, Err(LlmError::ToolInput(_))), "{r:?}");
+    let e = run(&mock.client(api_key()), &request()).0.unwrap_err();
+    assert!(matches!(e.kind(), LlmError::ToolInput(_)), "{e:?}");
+    assert_eq!(e.usage(), Some(&Usage { input: 5, output: 20, cache_read: 0, cache_write: 0 }));
 }
 
 #[test]
-fn max_tokens_after_a_closed_tool_block_is_still_an_error() {
+fn max_tokens_after_a_closed_tool_block_is_still_an_error_with_usage() {
     // A truncated input can happen to be valid JSON; the turn must not run its tool.
     let mock =
         Mock::start(vec![Reply::sse(vec![sse(&tool_stream(&["{\"code\": \"1\"}"], "max_tokens", true))])]);
-    let r = run(&mock.client(api_key()), &request()).0;
-    assert!(matches!(r, Err(LlmError::ToolInput(_))), "{r:?}");
+    let e = run(&mock.client(api_key()), &request()).0.unwrap_err();
+    assert!(matches!(e.kind(), LlmError::ToolInput(_)), "{e:?}");
+    assert_eq!(e.usage(), Some(&Usage { input: 5, output: 20, cache_read: 0, cache_write: 0 }));
+}
+
+#[test]
+fn max_tokens_with_invalid_tool_input_stays_an_error() {
+    let mock =
+        Mock::start(vec![Reply::sse(vec![sse(&tool_stream(&["{\"code\": \"ab"], "max_tokens", true))])]);
+    let e = run(&mock.client(api_key()), &request()).0.unwrap_err();
+    assert!(matches!(e.kind(), LlmError::ToolInput(_)), "{e:?}");
+    assert!(e.usage().is_some());
 }
 
 #[test]
@@ -550,7 +620,9 @@ fn error_event_mid_stream() {
     ev.push(json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}));
     let mock = Mock::start(vec![Reply::sse(vec![sse(&ev)])]);
     let (r, events) = run(&mock.client(api_key()), &request());
-    assert_eq!(r, Err(LlmError::Stream("overloaded_error: Overloaded".into())));
+    let e = r.unwrap_err();
+    assert_eq!(e.kind(), &LlmError::Stream("overloaded_error: Overloaded".into()));
+    assert_eq!(e.usage(), Some(&Usage { input: 10, output: 1, cache_read: 0, cache_write: 0 }));
     assert_eq!(events, ["text:par"]);
     assert_eq!(mock.requests(), 1, "no retry once output was delivered");
 }
@@ -574,7 +646,8 @@ fn connection_closed_mid_stream() {
     bytes.truncate(cut);
     let mock = Mock::start(vec![Reply::sse(vec![bytes])]);
     let (r, events) = run(&mock.client(api_key()), &request());
-    assert!(matches!(r, Err(LlmError::Stream(_))), "{r:?}");
+    assert!(matches!(r.as_ref().unwrap_err().kind(), LlmError::Stream(_)), "{r:?}");
+    assert!(r.unwrap_err().usage().is_some());
     assert_eq!(events, ["text:abc"]);
     assert_eq!(mock.requests(), 1);
 }
@@ -590,7 +663,7 @@ fn cancellation_between_events() {
             cancel.store(true, Ordering::Relaxed);
         }
     });
-    assert_eq!(r, Err(LlmError::Cancelled));
+    assert_eq!(r.unwrap_err().kind(), &LlmError::Cancelled);
     assert_eq!(seen, ["a"], "no event after the flag was set");
 }
 
@@ -630,8 +703,8 @@ fn no_credential_in_debug_output() {
 fn cost_values() {
     let u = Usage { input: 1_000_000, output: 1_000_000, cache_read: 1_000_000, cache_write: 1_000_000 };
     let close = |a: Option<f64>, b: f64| (a.unwrap() - b).abs() < 1e-9;
-    // haiku: 0.10 + 0.50 + read 0.01 (0.1x input) + write 0.125
-    assert!(close(cost_usd("claude-haiku-5-5", &u), 0.735));
+    // haiku, 3M prompt tokens so the >100K tier: 0.50 + 2.50 + read 0.05 (0.1x input) + write 0.625
+    assert!(close(cost_usd("claude-haiku-5-5", &u), 3.675));
     // sonnet: 2 + 10 + read 0.10 + write 2.5
     assert!(close(cost_usd("claude-sonnet-5-5", &u), 14.6));
     // opus: 4 + 20 + read 0.20 + write 5
@@ -642,4 +715,276 @@ fn cost_values() {
     ));
     assert_eq!(cost_usd("claude-unknown", &u), None);
     assert_eq!(cost_usd("claude-haiku-5-5-20260101", &u), None);
+}
+
+#[test]
+fn cost_haiku_above_100k_prompt_tokens_uses_the_higher_tier() {
+    let close = |a: Option<f64>, b: f64| (a.unwrap() - b).abs() < 1e-9;
+    let at = |input, cache_read, cache_write| Usage { input, output: 1_000_000, cache_read, cache_write };
+    // 100_000 prompt tokens exactly is still the low tier: 0.1 + 0.5.
+    assert!(close(cost_usd("claude-haiku-5-5", &at(100_000, 0, 0)), 0.01 + 0.50));
+    // 100_001 flips the whole call to $0.50 / $2.50.
+    assert!(close(cost_usd("claude-haiku-5-5", &at(100_001, 0, 0)), 100_001.0 * 0.5e-6 + 2.50));
+    // The prompt is input + cache read + cache write; read 0.1x, write 1.25x of the tier's input price.
+    let u = at(10, 89_990, 10_000);
+    assert!(close(
+        cost_usd("claude-haiku-5-5", &u),
+        10.0 * 0.1e-6 + 89_990.0 * 0.01e-6 + 10_000.0 * 0.125e-6 + 0.5
+    ));
+    let u = at(10, 89_990, 10_001);
+    assert!(close(
+        cost_usd("claude-haiku-5-5", &u),
+        10.0 * 0.5e-6 + 89_990.0 * 0.05e-6 + 10_001.0 * 0.625e-6 + 2.5
+    ));
+    // Other models have a single tier.
+    assert!(close(cost_usd("claude-sonnet-5-5", &at(200_000, 0, 0)), 0.4 + 10.0));
+    // Sums of huge network-supplied counts must not overflow.
+    let huge = Usage { input: u64::MAX, output: 0, cache_read: u64::MAX, cache_write: u64::MAX };
+    assert!(cost_usd("claude-haiku-5-5", &huge).unwrap().is_finite());
+}
+
+#[test]
+fn more_than_four_cache_breakpoints_is_rejected_locally() {
+    let mock = Mock::start(vec![]);
+    let mut req = request();
+    req.system =
+        vec![SystemBlock { text: "a".into(), cache: true }, SystemBlock { text: "b".into(), cache: true }];
+    req.messages = vec![
+        Message::User { text: "x".into(), cache: true },
+        Message::ToolResult { tool_use_id: "t".into(), content: "c".into(), is_error: false, cache: true },
+        Message::User { text: "y".into(), cache: true },
+    ];
+    let e = run(&mock.client(api_key()), &req).0.unwrap_err();
+    assert!(matches!(&e, LlmError::InvalidRequest(m) if m.contains("cache breakpoints")), "{e:?}");
+    assert_eq!(mock.requests(), 0);
+    // Exactly four is fine.
+    req.messages.pop();
+    let mock = Mock::start(vec![Reply::sse(vec![sse(&text_stream(&["x"]))])]);
+    run(&mock.client(api_key()), &req).0.unwrap();
+}
+
+#[test]
+fn empty_user_text_is_rejected_locally() {
+    for text in ["", "  \n\t"] {
+        let mock = Mock::start(vec![]);
+        let mut req = request();
+        req.messages.push(Message::User { text: text.into(), cache: false });
+        let e = run(&mock.client(api_key()), &req).0.unwrap_err();
+        assert!(matches!(&e, LlmError::InvalidRequest(m) if m.contains("empty")), "{e:?}");
+        assert_eq!(mock.requests(), 0);
+    }
+}
+
+/// A 429 whose `retry-after` is far beyond `Duration`'s range used to panic.
+#[test]
+fn huge_retry_after_does_not_panic_and_is_clamped() {
+    let mock =
+        Mock::start(vec![Reply::error(429, "rate_limit_error", "slow").with_header("retry-after", "1e20")]);
+    let client = mock.client(api_key());
+    let cancel = AtomicBool::new(false);
+    let r = thread::scope(|s| {
+        s.spawn(|| {
+            thread::sleep(Duration::from_millis(300));
+            cancel.store(true, Ordering::Relaxed);
+        });
+        client.send(&request(), &cancel, &mut |_| {})
+    });
+    // Waiting out the (clamped) retry-after was interrupted by cancel, after one attempt.
+    assert_eq!(r, Err(LlmError::Cancelled));
+    assert_eq!(mock.requests(), 1);
+}
+
+#[test]
+fn retry_after_is_honoured_on_529() {
+    let mock = Mock::start(vec![
+        Reply::error(529, "overloaded_error", "Overloaded").with_header("retry-after", "0.4"),
+        Reply::sse(vec![sse(&text_stream(&["done"]))]),
+    ]);
+    let started = std::time::Instant::now();
+    assert_eq!(run(&mock.client(api_key()), &request()).0.unwrap().text, "done");
+    assert_eq!(mock.requests(), 2);
+    assert!(started.elapsed() >= Duration::from_millis(400), "{:?}", started.elapsed());
+}
+
+#[test]
+fn retry_after_is_honoured_on_5xx() {
+    let mock = Mock::start(vec![
+        Reply::error(503, "api_error", "unavailable").with_header("retry-after", "0.4"),
+        Reply::sse(vec![sse(&text_stream(&["done"]))]),
+    ]);
+    let started = std::time::Instant::now();
+    assert_eq!(run(&mock.client(api_key()), &request()).0.unwrap().text, "done");
+    assert_eq!(mock.requests(), 2);
+    assert!(started.elapsed() >= Duration::from_millis(400), "{:?}", started.elapsed());
+}
+
+#[test]
+fn spend_limit_429_is_not_retried() {
+    let body = json!({"type": "error", "error": {"type": "rate_limit_error", "message": "cap reached",
+        "details": {"error_code": "enforced_spend_limit_reached"}}});
+    let mut reply = Reply::error(429, "rate_limit_error", "");
+    reply.chunks = vec![body.to_string().into_bytes()];
+    let mock = Mock::start(vec![reply.with_header("retry-after", "0")]);
+    let r = run(&mock.client(api_key()), &request()).0;
+    assert_eq!(r, Err(LlmError::SpendLimitReached("cap reached".into())));
+    assert_eq!(mock.requests(), 1);
+}
+
+#[test]
+fn cancel_is_seen_while_a_read_blocks() {
+    let mut reply = Reply::sse(vec![sse(&[message_start(json!({"input_tokens": 4, "output_tokens": 1}))])]);
+    reply.stall = Duration::from_secs(5);
+    let mock = Mock::start(vec![reply]);
+    let client = mock.client(api_key());
+    let cancel = AtomicBool::new(false);
+    let set_at = Mutex::new(None);
+    let r = thread::scope(|s| {
+        s.spawn(|| {
+            thread::sleep(Duration::from_millis(300));
+            *set_at.lock().unwrap() = Some(std::time::Instant::now());
+            cancel.store(true, Ordering::Relaxed);
+        });
+        client.send(&request(), &cancel, &mut |_| {})
+    });
+    let latency = set_at.lock().unwrap().unwrap().elapsed();
+    let e = r.unwrap_err();
+    assert_eq!(e.kind(), &LlmError::Cancelled);
+    assert_eq!(e.usage(), Some(&Usage { input: 4, output: 1, cache_read: 0, cache_write: 0 }));
+    assert!(latency < Duration::from_millis(500), "returned {latency:?} after the flag was set");
+}
+
+fn stream_error_for(events: Vec<Value>) -> LlmError {
+    let mock = Mock::start(vec![Reply::sse(vec![sse(&events)])]);
+    run(&mock.client(api_key()), &request()).0.unwrap_err()
+}
+
+#[test]
+fn second_block_start_while_a_tool_is_open_is_a_stream_error() {
+    let tool = |i: u64, id: &str| {
+        json!({"type": "content_block_start", "index": i, "content_block":
+            {"type": "tool_use", "id": id, "name": "codemode", "input": {}}})
+    };
+    let e = stream_error_for(vec![
+        message_start(json!({"input_tokens": 3, "output_tokens": 1})),
+        tool(0, "toolu_a"),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": "{\"a\":1}"}}),
+        tool(1, "toolu_b"),
+        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 2}}),
+        json!({"type": "message_stop"}),
+    ]);
+    assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("block start")), "{e:?}");
+    assert_eq!(e.usage().map(|u| u.input), Some(3));
+}
+
+#[test]
+fn input_json_delta_for_another_index_is_a_stream_error() {
+    let e = stream_error_for(vec![
+        message_start(json!({"input_tokens": 3, "output_tokens": 1})),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "content_block_start", "index": 1, "content_block":
+            {"type": "tool_use", "id": "toolu_a", "name": "codemode", "input": {}}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": "{}"}}),
+    ]);
+    assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("input_json_delta")), "{e:?}");
+}
+
+#[test]
+fn input_json_delta_without_an_open_tool_is_a_stream_error() {
+    let e = stream_error_for(vec![
+        message_start(json!({"input_tokens": 3, "output_tokens": 1})),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": "{}"}}),
+    ]);
+    assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("input_json_delta")), "{e:?}");
+}
+
+#[test]
+fn content_block_stop_for_an_unknown_index_is_a_stream_error() {
+    let e = stream_error_for(vec![
+        message_start(json!({"input_tokens": 3, "output_tokens": 1})),
+        json!({"type": "content_block_stop", "index": 7}),
+    ]);
+    assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("unknown")), "{e:?}");
+}
+
+#[test]
+fn sequential_tool_blocks_still_work() {
+    let tool = |i: u64, id: &str, input: &str| {
+        vec![
+            json!({"type": "content_block_start", "index": i, "content_block":
+                {"type": "tool_use", "id": id, "name": "codemode", "input": {}}}),
+            json!({"type": "content_block_delta", "index": i, "delta": {"type": "input_json_delta", "partial_json": input}}),
+            json!({"type": "content_block_stop", "index": i}),
+        ]
+    };
+    let mut ev = vec![message_start(json!({"input_tokens": 3, "output_tokens": 1}))];
+    ev.extend(tool(0, "toolu_a", "{\"a\":1}"));
+    ev.extend(tool(1, "toolu_b", "{\"b\":2}"));
+    ev.push(
+        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 2}}),
+    );
+    ev.push(json!({"type": "message_stop"}));
+    let mock = Mock::start(vec![Reply::sse(vec![sse(&ev)])]);
+    let r = run(&mock.client(api_key()), &request()).0.unwrap();
+    let inputs: Vec<_> = r.tool_uses.iter().map(|t| t.input.clone()).collect();
+    assert_eq!(inputs, [json!({"a": 1}), json!({"b": 2})]);
+}
+
+#[test]
+fn bare_cr_line_endings_are_accepted_end_to_end() {
+    let bytes = String::from_utf8(sse(&text_stream(&["a", "b"]))).unwrap().replace('\n', "\r");
+    let mock = Mock::start(vec![Reply::sse(vec![bytes.into_bytes()])]);
+    assert_eq!(run(&mock.client(api_key()), &request()).0.unwrap().text, "ab");
+}
+
+#[test]
+fn oversized_sse_line_is_a_stream_error() {
+    // 17 MiB without a line break.
+    let chunk = vec![b'x'; 1 << 20];
+    let mut chunks = vec![sse(&[message_start(json!({"input_tokens": 2, "output_tokens": 1}))])];
+    chunks.push(b"data: ".to_vec());
+    chunks.extend((0..17).map(|_| chunk.clone()));
+    let mock = Mock::start(vec![Reply::sse(chunks)]);
+    let e = run(&mock.client(api_key()), &request()).0.unwrap_err();
+    assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("too large")), "{e:?}");
+    assert_eq!(e.usage().map(|u| u.input), Some(2));
+}
+
+#[test]
+fn replay_keeps_signed_strings_and_tool_use_id_byte_for_byte() {
+    let thinking = "hmm \"quoted\" é\\ \u{1F600} /slash";
+    let signature = "EqQB/abc+def==";
+    let ev = vec![
+        message_start(json!({"input_tokens": 1, "output_tokens": 1})),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": thinking}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": signature}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "content_block_start", "index": 1, "content_block":
+            {"type": "tool_use", "id": "toolu_01AbC-xyz", "name": "codemode", "input": {}}}),
+        json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "{\"code\":\"1\"}"}}),
+        json!({"type": "content_block_stop", "index": 1}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 3}}),
+        json!({"type": "message_stop"}),
+    ];
+    let mock = Mock::start(vec![Reply::sse(vec![sse(&ev)]), Reply::sse(vec![sse(&text_stream(&["x"]))])]);
+    let client = mock.client(api_key());
+    let r = run(&client, &request()).0.unwrap();
+    let mut req = request();
+    req.messages.push(Message::Assistant { blocks: r.blocks.clone() });
+    run(&client, &req).0.unwrap();
+
+    let seen = mock.seen.lock().unwrap();
+    let raw = String::from_utf8(seen[1].raw.clone()).unwrap();
+    // The signed strings and the id must appear in the request bytes exactly as received.
+    // Expected literals are written by hand, not produced by the serializer under test.
+    let thinking_lit = r#""thinking":"hmm \"quoted\" é\\ 😀 /slash""#;
+    assert!(raw.contains(thinking_lit), "{raw}");
+    assert!(raw.contains(r#""signature":"EqQB/abc+def==""#), "{raw}");
+    assert!(raw.contains(r#""id":"toolu_01AbC-xyz""#), "{raw}");
+    // NOT byte-preserved: `tool_use.input` is parsed into a serde_json::Value and written
+    // back with sorted keys and normalized numbers. The reference only requires thinking
+    // blocks (signed) to come back unchanged, and tool input is plain JSON the API parses
+    // itself. The normalization is deterministic, so the prefix stays byte-identical
+    // across our own requests and prompt-cache hits are unaffected.
 }

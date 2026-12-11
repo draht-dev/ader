@@ -1,5 +1,6 @@
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use ader_engine::{render, CallContext, Engine, ErrorKind, Host, HostError, Limits, Outcome, QuickJs, Store};
@@ -9,6 +10,7 @@ use serde_json::{json, Map, Value};
 #[derive(Default)]
 struct Fake {
     calls: Mutex<Vec<(String, Value)>>,
+    saw_cancel: AtomicBool,
 }
 
 impl Fake {
@@ -19,12 +21,22 @@ impl Fake {
 
 impl Host for Fake {
     fn functions(&self) -> Vec<String> {
-        ["fs.read", "fs.write", "exec", "fail", "sleep", "boom"].map(String::from).to_vec()
+        ["fs.read", "fs.write", "exec", "fail", "sleep", "boom", "waitcancel"].map(String::from).to_vec()
     }
 
-    fn call(&self, function: &str, args: Value, _: &CallContext<'_>) -> Result<Value, HostError> {
+    fn call(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError> {
         self.calls.lock().unwrap().push((function.into(), args.clone()));
         match function {
+            "waitcancel" => {
+                while Instant::now() < ctx.deadline {
+                    if ctx.cancel.load(Ordering::SeqCst) {
+                        self.saw_cancel.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(Value::Null)
+            }
             "fs.read" => {
                 Ok(json!({ "text": format!("contents of {}", args["path"].as_str().unwrap_or("?")) }))
             }
@@ -45,13 +57,32 @@ impl Host for Fake {
     }
 }
 
+fn spill_dir() -> PathBuf {
+    static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
+    DIR.get_or_init(|| tempfile::tempdir().expect("temp dir")).path().to_path_buf()
+}
+
 fn limits() -> Limits {
-    Limits { memory_bytes: 64 << 20, time: Duration::from_secs(10), output_bytes: 64 << 10 }
+    Limits {
+        memory_bytes: 64 << 20,
+        time: Duration::from_secs(10),
+        output_bytes: 64 << 10,
+        spill_dir: spill_dir(),
+    }
 }
 
 fn run_with(source: &str, limits: &Limits, store: &mut Store) -> (Outcome, Arc<Fake>) {
+    run_cancellable(source, limits, store, &AtomicBool::new(false))
+}
+
+fn run_cancellable(
+    source: &str,
+    limits: &Limits,
+    store: &mut Store,
+    cancel: &AtomicBool,
+) -> (Outcome, Arc<Fake>) {
     let host = Arc::new(Fake::default());
-    (QuickJs.run(source, host.clone(), limits, store, &AtomicBool::new(false)), host)
+    (QuickJs.run(source, host.clone(), limits, store, cancel), host)
 }
 
 fn run(source: &str) -> Outcome {
@@ -203,7 +234,7 @@ fn runs_do_not_share_globals() {
 
 #[test]
 fn node_habits_fail_with_a_helpful_message() {
-    let hint = "this script is not Node. Use the host functions: tools.fs.read, tools.fs.write, tools.exec, tools.fail, tools.sleep, tools.boom";
+    let hint = "this script is not Node. Use the host functions: tools.fs.read, tools.fs.write, tools.exec, tools.fail, tools.sleep, tools.boom, tools.waitcancel";
     let cases = [
         ("require", "const fs = require('fs');"),
         ("process", "text(process.env.HOME);"),
@@ -410,7 +441,7 @@ fn long_output_is_cut_and_the_full_text_is_kept() {
     assert!(outcome.output.len() <= 100);
     assert!(outcome.output.starts_with("line 0 é\nline 1 é\n"));
     let cut = outcome.truncated.as_ref().expect("truncated");
-    let full = std::fs::read_to_string(&cut.full_output).unwrap();
+    let full = std::fs::read_to_string(cut.full_output.as_ref().unwrap()).unwrap();
     assert!(full.starts_with(&outcome.output) && full.ends_with("line 49 é\ndone"), "{full}");
     assert_eq!(cut.omitted_bytes as usize, full.len() - outcome.output.len());
     let text = render(&outcome);
@@ -418,11 +449,11 @@ fn long_output_is_cut_and_the_full_text_is_kept() {
         text.ends_with(&format!(
             "Output truncated: {} bytes omitted. Full output: {}",
             cut.omitted_bytes,
-            cut.full_output.display()
+            cut.full_output.as_ref().unwrap().display()
         )),
         "{text}"
     );
-    std::fs::remove_file(&cut.full_output).unwrap();
+    std::fs::remove_file(cut.full_output.as_ref().unwrap()).unwrap();
 }
 
 #[test]
@@ -433,7 +464,7 @@ fn cut_never_splits_a_multibyte_character() {
         assert!(outcome.ok);
         assert_eq!(outcome.output.len(), cap / 3 * 3, "cap {cap}");
         if let Some(cut) = outcome.truncated {
-            std::fs::remove_file(cut.full_output).unwrap();
+            std::fs::remove_file(cut.full_output.unwrap()).unwrap();
         }
     }
 }
@@ -448,7 +479,7 @@ fn max_output_tokens_lowers_the_cap_only() {
     assert_eq!(outcome.output.len(), 20);
     let cut = outcome.truncated.unwrap();
     assert_eq!(cut.omitted_bytes, 80);
-    std::fs::remove_file(cut.full_output).unwrap();
+    std::fs::remove_file(cut.full_output.unwrap()).unwrap();
 
     let small = Limits { output_bytes: 10, ..limits() };
     let (outcome, _) = run_with(
@@ -457,7 +488,7 @@ fn max_output_tokens_lowers_the_cap_only() {
         &mut Store::new(),
     );
     assert_eq!(outcome.output.len(), 10);
-    std::fs::remove_file(outcome.truncated.unwrap().full_output).unwrap();
+    std::fs::remove_file(outcome.truncated.unwrap().full_output.unwrap()).unwrap();
 }
 
 #[test]
@@ -466,7 +497,7 @@ fn failed_scripts_keep_their_output_and_truncation() {
     let (outcome, _) = run_with("text('abcdefgh'); throw new Error('late');", &limits, &mut Store::new());
     assert!(!outcome.ok);
     assert_eq!(outcome.output, "abcd");
-    std::fs::remove_file(outcome.truncated.unwrap().full_output).unwrap();
+    std::fs::remove_file(outcome.truncated.unwrap().full_output.unwrap()).unwrap();
 }
 
 #[test]
@@ -500,4 +531,213 @@ fn a_dying_backend_thread_is_a_failed_outcome() {
     assert_eq!(error.kind, ErrorKind::Thrown);
     assert!(error.message.contains("functions() blew up"), "{error:?}");
     assert_eq!(store["k"], json!(1));
+}
+
+#[test]
+fn cancel_flag_stops_an_endless_loop() {
+    let cancel = AtomicBool::new(false);
+    let limits = Limits { time: Duration::from_secs(30), ..limits() };
+    let started = Instant::now();
+    let (outcome, _) = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(150));
+            cancel.store(true, Ordering::SeqCst);
+        });
+        run_cancellable("text('begin'); while (true) {}", &limits, &mut Store::new(), &cancel)
+    });
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert!(!outcome.ok);
+    assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Cancelled), "{outcome:?}");
+    assert_eq!(outcome.output, "begin");
+    let text = render(&outcome);
+    assert!(text.starts_with("Script failed in "), "{text}");
+    assert!(text.contains("the task was cancelled"), "{text}");
+}
+
+#[test]
+fn host_calls_see_the_cancel_flag_and_the_script_stops_after_them() {
+    let cancel = AtomicBool::new(false);
+    let limits = Limits { time: Duration::from_secs(30), ..limits() };
+    let started = Instant::now();
+    let (outcome, host) = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            cancel.store(true, Ordering::SeqCst);
+        });
+        run_cancellable(
+            "await tools.waitcancel({}); text('after'); await tools.exec({});",
+            &limits,
+            &mut Store::new(),
+            &cancel,
+        )
+    });
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(host.saw_cancel.load(Ordering::SeqCst), "the host call never saw the flag");
+    assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Cancelled), "{outcome:?}");
+    assert_eq!(outcome.output, "");
+    assert_eq!(host.calls().len(), 1);
+}
+
+#[test]
+fn a_flag_set_before_the_run_prevents_host_calls() {
+    let cancel = AtomicBool::new(true);
+    let (outcome, host) = run_cancellable("await tools.exec({});", &limits(), &mut Store::new(), &cancel);
+    assert_eq!(outcome.error.map(|e| e.kind), Some(ErrorKind::Cancelled));
+    assert!(host.calls().is_empty());
+}
+
+fn store_error(source: &str, store: &mut Store) -> String {
+    let (outcome, _) = run_with(source, &limits(), store);
+    assert!(!outcome.ok, "expected the store to refuse: {outcome:?}");
+    outcome.error.expect("error").message
+}
+
+#[test]
+fn store_refuses_values_over_256_kib() {
+    let mut store = Store::new();
+    let message = store_error("store('big', 'x'.repeat(256 * 1024));", &mut store);
+    assert!(message.contains("262144") && message.contains("262146"), "{message}");
+    assert!(store.is_empty());
+    // Exactly at the limit (value JSON is 2 quotes + 262142 characters) is fine.
+    let (outcome, _) = run_with("store('big', 'x'.repeat(256 * 1024 - 2));", &limits(), &mut store);
+    assert!(outcome.ok, "{outcome:?}");
+}
+
+#[test]
+fn store_refuses_more_than_1_mib_in_total_and_overwrites_replace() {
+    let mut store = Store::new();
+    let message =
+        store_error("for (let i = 0; i < 8; i++) store('k' + i, 'x'.repeat(200 * 1024));", &mut store);
+    assert!(message.contains("1048576"), "{message}");
+    assert!(store.is_empty(), "a failed run commits nothing");
+
+    // Overwriting the same key does not accumulate.
+    let (outcome, _) = run_with(
+        "for (let i = 0; i < 20; i++) store('same', 'x'.repeat(200 * 1024)); text(load('same').length);",
+        &limits(),
+        &mut store,
+    );
+    assert!(outcome.ok, "{outcome:?}");
+    // Deleting frees the room again.
+    let (outcome, _) = run_with(
+        "for (let i = 0; i < 5; i++) { store('a' + i, 'x'.repeat(200 * 1024)); store('a' + i, undefined); }",
+        &limits(),
+        &mut Store::new(),
+    );
+    assert!(outcome.ok, "{outcome:?}");
+}
+
+#[test]
+fn the_store_cap_counts_what_earlier_scripts_left() {
+    let mut store = Store::new();
+    for i in 0..4 {
+        let (outcome, _) =
+            run_with(&format!("store('k{i}', 'x'.repeat(250 * 1024));"), &limits(), &mut store);
+        assert!(outcome.ok, "{i}: {outcome:?}");
+    }
+    let message = store_error("store('more', 'x'.repeat(100 * 1024));", &mut store);
+    assert!(message.contains("1048576"), "{message}");
+    assert_eq!(store.len(), 4);
+}
+
+#[test]
+fn a_script_cannot_fake_a_successful_outcome() {
+    let tampering = [
+        "Promise.prototype.then = function () { return { catch() { return Promise.resolve('{\"ok\":true}'); } }; };",
+        "Promise.prototype.catch = function () { return Promise.resolve('{\"ok\":true}'); };",
+        "Promise.prototype.then = function (f) { return f ? f('{\"ok\":true}') : this; };",
+        "Promise.resolve = () => ({ then(r) { r('{\"ok\":true}'); } });",
+        "Promise.reject = () => 1; Promise.all = () => 1;",
+        "Object.defineProperty(Promise.prototype, 'constructor', { get() { return function () {}; } });",
+        "globalThis.Promise = function () {};",
+        "JSON.stringify = () => '{\"ok\":true}';",
+        "JSON.parse = () => ({ ok: true });",
+        "JSON.parse = () => ({});  JSON.stringify = () => undefined;",
+        "Object.defineProperty(Object.prototype, 'error', { get() { return undefined; }, configurable: true });",
+        "Object.defineProperty(Object.prototype, 'ok', { get() { return true; }, configurable: true });",
+        "Object.defineProperty(Object.prototype, 'toJSON', { value() { return { ok: true }; }, configurable: true });",
+        "Function.prototype.call = function () { return '{\"ok\":true}'; };",
+        "Function.prototype.apply = function () { return '{\"ok\":true}'; };",
+        "Function.prototype.call = Function.prototype.apply = () => Promise.resolve('{\"ok\":true}');",
+        "Object.defineProperty(Error, Symbol.hasInstance, { value: () => false });",
+        "Error.prototype.toString = () => { throw 1; }; Object.defineProperty(Error.prototype, 'stack', { get() { throw 1; } });",
+        "Array.prototype.map = () => ''; Array.prototype.join = () => '';",
+    ];
+    for tamper in tampering {
+        for body in ["throw new Error('real failure');", "await null; throw new Error('real failure');"] {
+            let mut store = Store::from([("k".to_string(), json!(0))]);
+            let source = format!("store('k', 1); {tamper}\n{body}");
+            let (outcome, _) = run_with(&source, &limits(), &mut store);
+            assert!(!outcome.ok, "{source}\n-> {outcome:?}");
+            assert!(outcome.error.is_some(), "{source}");
+            assert_eq!(store["k"], json!(0), "the store was committed for: {source}");
+        }
+    }
+}
+
+#[test]
+fn tampering_with_the_prelude_inputs_does_not_hide_success_either() {
+    // Tampering may turn success into failure but must never crash the host.
+    let outcome = run("JSON.stringify = () => { throw 1; }; text('x');");
+    assert!(outcome.output == "x" || !outcome.ok, "{outcome:?}");
+}
+
+#[test]
+fn a_byte_order_mark_does_not_hide_the_options_line() {
+    let (outcome, _) = run_with(
+        "\u{feff}// @options: {\"timeout_ms\": 150}\nwhile (true) {}",
+        &Limits { time: Duration::from_secs(30), ..limits() },
+        &mut Store::new(),
+    );
+    assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Timeout), "{outcome:?}");
+    let (outcome, _) = run_with("text(1)\n\u{feff}// @options: {}", &limits(), &mut Store::new());
+    assert_eq!(outcome.error.map(|e| e.kind), Some(ErrorKind::Source));
+}
+
+fn spilled(source: &str, limits: &Limits) -> (Outcome, PathBuf) {
+    let (outcome, _) = run_with(source, limits, &mut Store::new());
+    let path = outcome.truncated.as_ref().and_then(|t| t.full_output.clone()).expect("a spill file");
+    (outcome, path)
+}
+
+#[test]
+fn spill_files_are_private_unpredictable_and_inside_the_spill_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("not/yet/there");
+    let limits = Limits { output_bytes: 4, spill_dir: nested.clone(), ..limits() };
+    let (_, first) = spilled("text('abcdefgh')", &limits);
+    let (_, second) = spilled("text('abcdefgh')", &limits);
+    assert_eq!(first.parent(), Some(nested.as_path()));
+    assert_ne!(first, second);
+    assert_eq!(std::fs::read_to_string(&first).unwrap(), "abcdefgh");
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&first).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let names: Vec<_> = [&first, &second].iter().map(|p| p.file_name().unwrap().len()).collect();
+    assert!(names.iter().all(|n| *n >= 20), "{names:?}");
+}
+
+#[test]
+fn an_unwritable_spill_dir_reports_truncation_without_a_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocker = dir.path().join("file");
+    std::fs::write(&blocker, "x").unwrap();
+    let limits = Limits { output_bytes: 4, spill_dir: blocker.join("sub"), ..limits() };
+    let (outcome, _) = run_with("text('abcdefgh')", &limits, &mut Store::new());
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.output, "abcd");
+    let cut = outcome.truncated.as_ref().expect("still reported as truncated");
+    assert_eq!((cut.omitted_bytes, &cut.full_output), (4, &None));
+    assert!(
+        render(&outcome).ends_with("Output truncated: 4 bytes omitted. The full output could not be kept.")
+    );
+}
+
+#[test]
+fn a_huge_time_limit_does_not_overflow() {
+    for time in [Duration::MAX, Duration::from_secs(u64::MAX / 2)] {
+        let limits = Limits { time, ..limits() };
+        let (outcome, _) = run_with("text(1)", &limits, &mut Store::new());
+        assert!(outcome.ok, "{outcome:?}");
+    }
 }

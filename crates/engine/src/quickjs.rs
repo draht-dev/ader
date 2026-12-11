@@ -1,10 +1,12 @@
 //! QuickJS backend (via `rquickjs`).
 
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -29,6 +31,14 @@ const JS_STACK_BYTES: usize = 512 * 1024;
 /// Thread stack: the JS stack plus room for native frames of the interpreter and host calls.
 const THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 const BYTES_PER_TOKEN: u64 = 4;
+/// Largest value `store()` accepts, as serialized JSON.
+const MAX_STORE_VALUE_BYTES: usize = 256 * 1024;
+/// Largest total the store may hold, as serialized JSON with the keys.
+const MAX_STORE_BYTES: usize = 1024 * 1024;
+/// Deadline used when `start + time` is not representable.
+const FALLBACK_DEADLINE: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+/// How often the caller thread looks at the cancel flag.
+const CANCEL_POLL: Duration = Duration::from_millis(5);
 
 /// Runs scripts as JavaScript in QuickJS, one fresh runtime on its own thread per run.
 ///
@@ -48,7 +58,7 @@ impl Engine for QuickJs {
         host: Arc<dyn Host>,
         limits: &Limits,
         store: &mut Store,
-        _cancel: &AtomicBool,
+        cancel: &AtomicBool,
     ) -> Outcome {
         let start = Instant::now();
         let parsed = match source::parse(source) {
@@ -62,23 +72,53 @@ impl Engine for QuickJs {
         let output_cap = parsed.max_output_tokens.map_or(limits.output_bytes, |t| {
             limits.output_bytes.min(usize::try_from(t.saturating_mul(BYTES_PER_TOKEN)).unwrap_or(usize::MAX))
         });
+        // A time limit too large for `Instant` means "no limit worth enforcing".
+        let deadline =
+            start.checked_add(time).or_else(|| start.checked_add(FALLBACK_DEADLINE)).unwrap_or(start);
+        let (calls, requests) = mpsc::channel::<Msg>();
         let job = Job {
             code: parsed.code,
-            host,
-            deadline: start + time,
+            deadline,
             time,
             memory_bytes: limits.memory_bytes,
             output_cap,
+            spill_dir: limits.spill_dir.clone(),
             store: store.clone(),
+            host: host.clone(),
+            calls: calls.clone(),
         };
-        let joined = thread::Builder::new()
-            .name("ader-quickjs".into())
-            .stack_size(THREAD_STACK_BYTES)
-            .spawn(move || execute(job))
-            .map_err(|e| format!("cannot start the script thread: {e}"))
-            .and_then(|handle| {
-                handle.join().map_err(|p| format!("the script thread died: {}", panic_text(&*p)))
-            });
+        // Quickjs closures must be `'static`, so the worker cannot borrow `cancel`. Host calls
+        // therefore run on this thread, which holds the real flag, and the worker sees the flag
+        // through `relayed`, updated at least every `CANCEL_POLL` and around each host call.
+        let relayed = Arc::new(AtomicBool::new(cancel.load(Ordering::SeqCst)));
+        let joined = thread::scope(|scope| {
+            let relay = relayed.clone();
+            let spawned = thread::Builder::new()
+                .name("ader-quickjs".into())
+                .stack_size(THREAD_STACK_BYTES)
+                .spawn_scoped(scope, move || {
+                    // Tells the loop below that the worker ended, also when it panicked.
+                    let _finished = Finished(calls);
+                    execute(job, relay)
+                })
+                .map_err(|e| format!("cannot start the script thread: {e}"))?;
+            loop {
+                match requests.recv_timeout(CANCEL_POLL) {
+                    Ok(Msg::Call { name, args, reply }) => {
+                        let text = serve(&*host, &name, args, deadline, cancel, &relayed);
+                        // The worker is gone only if it died, which `join` reports.
+                        let _ = reply.send(text);
+                    }
+                    Ok(Msg::Finished) | Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Timeout) => {
+                        if cancel.load(Ordering::SeqCst) {
+                            relayed.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
+            }
+            spawned.join().map_err(|p| format!("the script thread died: {}", panic_text(&*p)))
+        });
         match joined {
             Ok(done) => {
                 if let (None, Some(new_store)) = (&done.error, done.store) {
@@ -91,9 +131,55 @@ impl Engine for QuickJs {
     }
 }
 
+/// Worker-to-caller messages: host calls run on the caller's thread, which owns the cancel flag.
+enum Msg {
+    Call { name: String, args: Value, reply: mpsc::Sender<String> },
+    Finished,
+}
+
+/// Sends [`Msg::Finished`] when dropped, so the caller notices the worker ending, even by a panic.
+struct Finished(mpsc::Sender<Msg>);
+
+impl Drop for Finished {
+    fn drop(&mut self) {
+        let _ = self.0.send(Msg::Finished);
+    }
+}
+
+/// Runs one host call and returns the JSON reply for the prelude. A cancel seen before the call
+/// skips it; the worker then stops the script as it does for a passed deadline.
+fn serve(
+    host: &dyn Host,
+    name: &str,
+    args: Value,
+    deadline: Instant,
+    cancel: &AtomicBool,
+    relayed: &AtomicBool,
+) -> String {
+    if cancel.load(Ordering::SeqCst) {
+        relayed.store(true, Ordering::SeqCst);
+        return "{}".into();
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| host.call(name, args, &CallContext { deadline, cancel })));
+    if cancel.load(Ordering::SeqCst) {
+        relayed.store(true, Ordering::SeqCst);
+    }
+    let reply = match result {
+        Ok(Ok(value)) => json!({ "ok": true, "value": value }),
+        Ok(Err(e)) => json!({ "ok": false, "name": e.name, "message": e.message, "fields": e.fields }),
+        Err(p) => json!({
+            "ok": false,
+            "name": "Error",
+            "message": format!("host function `{name}` panicked: {}", panic_text(&*p)),
+            "fields": {},
+        }),
+    };
+    reply.to_string()
+}
+
 fn outcome(start: Instant, output: Collected, error: Option<ScriptError>) -> Outcome {
-    let truncated =
-        output.full_output.map(|full_output| Truncation { omitted_bytes: output.omitted_bytes, full_output });
+    let truncated = (output.omitted_bytes > 0 || output.full_output.is_some())
+        .then_some(Truncation { omitted_bytes: output.omitted_bytes, full_output: output.full_output });
     Outcome { ok: error.is_none(), duration: start.elapsed(), output: output.text, truncated, error }
 }
 
@@ -121,9 +207,6 @@ impl ScriptError {
     }
 }
 
-/// Placeholder until the cancel flag is threaded to the script thread.
-static NOT_CANCELLED: AtomicBool = AtomicBool::new(false);
-
 struct Job {
     code: String,
     host: Arc<dyn Host>,
@@ -131,7 +214,9 @@ struct Job {
     time: Duration,
     memory_bytes: usize,
     output_cap: usize,
+    spill_dir: PathBuf,
     store: Store,
+    calls: mpsc::Sender<Msg>,
 }
 
 struct Done {
@@ -145,10 +230,18 @@ struct Done {
 struct Shared {
     sink: RefCell<Sink>,
     store: RefCell<Store>,
+    /// Serialized bytes held by `store` (keys included), kept in step with it.
+    store_bytes: Cell<usize>,
     /// Set once the deadline passed. Sticky, so a script cannot recover by catching an error.
     expired: Arc<AtomicBool>,
+    /// Set once the caller cancelled. Sticky for the same reason.
+    cancelled: Arc<AtomicBool>,
     deadline: Instant,
     time: Duration,
+}
+
+fn entry_bytes(key: &str, value: &Value) -> usize {
+    key.len() + value.to_string().len()
 }
 
 impl Shared {
@@ -160,32 +253,92 @@ impl Shared {
         )
     }
 
-    fn check_deadline(&self) -> bool {
+    /// Whether the script must stop, for the deadline or for the cancel flag.
+    fn check_stop(&self) -> bool {
         if Instant::now() >= self.deadline {
             self.expired.store(true, Ordering::Relaxed);
         }
-        self.expired.load(Ordering::Relaxed)
+        self.cancelled.load(Ordering::Relaxed) || self.expired.load(Ordering::Relaxed)
+    }
+
+    /// The error for a stopped script. Cancelling wins when both apply.
+    fn stopped(&self) -> Option<ScriptError> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            Some(ScriptError::new(ErrorKind::Cancelled, "Cancelled", "the task was cancelled"))
+        } else if self.expired.load(Ordering::Relaxed) {
+            Some(self.timeout())
+        } else {
+            None
+        }
+    }
+
+    fn stop_message(&self) -> &'static str {
+        if self.cancelled.load(Ordering::Relaxed) {
+            "the task was cancelled"
+        } else {
+            "time limit exceeded"
+        }
+    }
+
+    /// `store(key, value)` from the script; `None` deletes. The values live in the Rust heap,
+    /// outside the runtime's memory limit, so the store has caps of its own.
+    fn store_set(&self, key: String, json: Option<String>) -> Result<(), String> {
+        let mut store = self.store.borrow_mut();
+        let old = store.get(&key).map_or(0, |value| entry_bytes(&key, value));
+        let Some(json) = json else {
+            store.remove(&key);
+            self.store_bytes.set(self.store_bytes.get() - old);
+            return Ok(());
+        };
+        let too_big = |size: usize| {
+            format!(
+                "store: the value for \"{key}\" is {size} bytes; a value may hold at most {MAX_STORE_VALUE_BYTES} bytes"
+            )
+        };
+        if json.len() > MAX_STORE_VALUE_BYTES {
+            return Err(too_big(json.len()));
+        }
+        let value: Value =
+            serde_json::from_str(&json).map_err(|e| format!("store: the value is not valid JSON: {e}"))?;
+        let size = value.to_string().len();
+        if size > MAX_STORE_VALUE_BYTES {
+            return Err(too_big(size));
+        }
+        let total = self.store_bytes.get() - old + key.len() + size;
+        if total > MAX_STORE_BYTES {
+            return Err(format!(
+                "store: keeping \"{key}\" would take the store to {total} bytes; the store may hold at most {MAX_STORE_BYTES} bytes in total (keys included)"
+            ));
+        }
+        store.insert(key, value);
+        self.store_bytes.set(total);
+        Ok(())
     }
 }
 
-fn execute(job: Job) -> Done {
+fn execute(job: Job, cancelled: Arc<AtomicBool>) -> Done {
+    let store_bytes = job.store.iter().map(|(key, value)| entry_bytes(key, value)).sum();
     let shared = Rc::new(Shared {
-        sink: RefCell::new(Sink::new(job.output_cap)),
+        sink: RefCell::new(Sink::new(job.output_cap, job.spill_dir.clone())),
         store: RefCell::new(job.store.clone()),
+        store_bytes: Cell::new(store_bytes),
         expired: Arc::new(AtomicBool::new(false)),
+        cancelled,
         deadline: job.deadline,
         time: job.time,
     });
-    let mut error = run_script(&job, &shared).err();
-    let mut output = shared.sink.borrow_mut().finish().unwrap_or_else(|message| {
-        error.get_or_insert_with(|| ScriptError::engine(message));
-        Collected::empty()
-    });
-    if output.full_output.is_none() {
-        output.omitted_bytes = 0;
-    }
+    let error = run_script(&job, &shared).err();
+    let output = shared.sink.borrow_mut().finish();
     let store = error.is_none().then(|| std::mem::take(&mut *shared.store.borrow_mut()));
     Done { output, error, store }
+}
+
+/// The prelude's helpers, captured before any script code runs.
+struct Hooks<'js> {
+    /// Text for a value, as `text()` would print it.
+    show: Function<'js>,
+    /// JSON `{ name, message, stack, fields }` for a thrown value.
+    describe: Function<'js>,
 }
 
 fn run_script(job: &Job, shared: &Rc<Shared>) -> Result<(), ScriptError> {
@@ -198,60 +351,48 @@ fn run_script(job: &Job, shared: &Rc<Shared>) -> Result<(), ScriptError> {
     runtime.set_memory_limit(job.memory_bytes);
     runtime.set_max_stack_size(JS_STACK_BYTES);
     let flag = shared.clone();
-    runtime.set_interrupt_handler(Some(Box::new(move || flag.check_deadline())));
+    runtime.set_interrupt_handler(Some(Box::new(move || flag.check_stop())));
     let denied = NoModules { message: format!("`import` is not available: this script is not Node. {hint}") };
     runtime.set_loader(denied.clone(), denied);
     let context = Context::full(&runtime).map_err(|e| from_js_error(None, &e, shared))?;
     context.with(|ctx| {
-        let run = install(&ctx, &job.host, shared, &functions, &hint)
+        let hooks = install(&ctx, &job.calls, shared, &functions, &hint)
             .map_err(|e| from_js_error(Some(&ctx), &e, shared))?;
         let main = compile(&ctx, &job.code, &hint, shared)?;
-        drive(&ctx, &run, main, shared)
+        drive(&ctx, &hooks, main, shared)
     })
 }
 
-/// Builds the host bridge and evaluates the prelude; returns the prelude's `run` function.
+/// Builds the host bridge and evaluates the prelude; returns the prelude's helpers.
 fn install<'js>(
     ctx: &Ctx<'js>,
-    host: &Arc<dyn Host>,
+    calls: &mpsc::Sender<Msg>,
     shared: &Rc<Shared>,
     functions: &[String],
     hint: &str,
-) -> rquickjs::Result<Function<'js>> {
+) -> rquickjs::Result<Hooks<'js>> {
     let native = Object::new(ctx.clone())?;
 
-    let host = host.clone();
+    let calls = calls.clone();
     let state = shared.clone();
     native.set(
         "call",
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, name: String, args: String| -> rquickjs::Result<String> {
-                if state.check_deadline() {
-                    return Err(Exception::throw_message(&ctx, "time limit exceeded"));
+                if state.check_stop() {
+                    return Err(Exception::throw_message(&ctx, state.stop_message()));
                 }
                 let args = serde_json::from_str(&args).unwrap_or(Value::Null);
-                let result = catch_unwind(AssertUnwindSafe(|| {
-                    let ctx = CallContext { deadline: state.deadline, cancel: &NOT_CANCELLED };
-                    host.call(&name, args, &ctx)
-                }));
-                // The call may have used up the time; stop the script instead of letting it continue.
-                if state.check_deadline() {
-                    return Err(Exception::throw_message(&ctx, "time limit exceeded"));
+                let (reply, answer) = mpsc::channel();
+                let sent = calls.send(Msg::Call { name, args, reply });
+                let text = sent.ok().and_then(|()| answer.recv().ok());
+                // The call may have used up the time or seen a cancel; stop the script instead
+                // of letting it continue.
+                if state.check_stop() {
+                    return Err(Exception::throw_message(&ctx, state.stop_message()));
                 }
-                let reply = match result {
-                    Ok(Ok(value)) => json!({ "ok": true, "value": value }),
-                    Ok(Err(e)) => {
-                        json!({ "ok": false, "name": e.name, "message": e.message, "fields": e.fields })
-                    }
-                    Err(p) => json!({
-                        "ok": false,
-                        "name": "Error",
-                        "message": format!("host function `{name}` panicked: {}", panic_text(&*p)),
-                        "fields": {},
-                    }),
-                };
-                Ok(reply.to_string())
+                text.ok_or_else(|| Exception::throw_message(&ctx, "the host is not available"))
             },
         )?,
     )?;
@@ -276,18 +417,15 @@ fn install<'js>(
     let state = shared.clone();
     native.set(
         "storeSet",
-        Function::new(ctx.clone(), move |key: String, json: Option<String>| {
-            let mut store = state.store.borrow_mut();
-            match json.and_then(|j| serde_json::from_str(&j).ok()) {
-                Some(value) => store.insert(key, value),
-                None => store.remove(&key),
-            };
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, key: String, json: Option<String>| {
+            state.store_set(key, json).map_err(|message| Exception::throw_message(&ctx, &message))
         })?,
     )?;
 
     let options = eval_options(PRELUDE_FILE);
     let factory: Function = ctx.eval_with_options(PRELUDE, options)?;
-    factory.call((native, functions.to_vec(), hint))
+    let helpers: Object = factory.call((native, functions.to_vec(), hint))?;
+    Ok(Hooks { show: helpers.get("show")?, describe: helpers.get("describe")? })
 }
 
 /// Compiles the script as the body of an async function. The wrapper opens on the script's
@@ -320,18 +458,24 @@ fn uses_static_import(code: &str) -> bool {
     })
 }
 
-/// Runs the job queue until the script's promise settles, the deadline passes, or nothing is left.
+/// Runs the script and the job queue until its promise settles, the script is stopped, or
+/// nothing is left to run.
+///
+/// The verdict is the promise's own state, read natively: nothing the script can replace
+/// (`Promise.prototype.then`, `JSON`, `Function.prototype.call`, ...) takes part in it. The
+/// prelude's helpers only supply the description of a failure or the text of the return
+/// value, and when they misbehave the outcome stays a failure.
 fn drive<'js>(
     ctx: &Ctx<'js>,
-    run: &Function<'js>,
+    hooks: &Hooks<'js>,
     main: Function<'js>,
     shared: &Shared,
 ) -> Result<(), ScriptError> {
-    let promise: Promise = run.call((main,)).map_err(|e| from_js_error(Some(ctx), &e, shared))?;
+    let promise: Promise = main.call(()).map_err(|e| from_js_error(Some(ctx), &e, shared))?;
     // The interrupt handler stops a job that runs too long, so draining cannot run past the deadline.
     let drained = ctx.drain_jobs();
-    if shared.expired.load(Ordering::Relaxed) {
-        return Err(shared.timeout());
+    if let Some(stopped) = shared.stopped() {
+        return Err(stopped);
     }
     if let Err(e) = drained {
         return Err(match e.into_value(ctx) {
@@ -339,19 +483,46 @@ fn drive<'js>(
             Err(e) => from_js_error(Some(ctx), &e, shared),
         });
     }
-    let Some(settled) = promise.result::<String>() else {
-        return Err(ScriptError::new(
+    let settled = promise.result::<JsValue>();
+    match settled {
+        Some(Ok(value)) => {
+            if value.is_undefined() {
+                return Ok(());
+            }
+            let shown = hooks.show.call::<_, String>((value,));
+            if let Some(stopped) = shared.stopped() {
+                return Err(stopped);
+            }
+            match shown {
+                Ok(text) => shared.sink.borrow_mut().push(&text).map_err(ScriptError::engine),
+                Err(e) => Err(from_js_error(Some(ctx), &e, shared)),
+            }
+        }
+        Some(Err(_)) => {
+            let thrown = ctx.catch();
+            let error = describe_thrown(hooks, &thrown);
+            Err(shared.stopped().unwrap_or(error))
+        }
+        None => Err(ScriptError::new(
             ErrorKind::Thrown,
             "Error",
             "the script never finished: its promise is still pending and nothing is left to run",
-        ));
-    };
-    let json = settled.map_err(|e| from_js_error(Some(ctx), &e, shared))?;
-    let report: Value = serde_json::from_str(&json)
-        .map_err(|e| ScriptError::engine(format!("unreadable script result: {e}")))?;
-    match report.get("error") {
-        None => Ok(()),
-        Some(error) => Err(script_error(error)),
+        )),
+    }
+}
+
+/// Describes what the script threw through the prelude, falling back to reading the value
+/// directly when the prelude's answer is unusable.
+fn describe_thrown<'js>(hooks: &Hooks<'js>, thrown: &JsValue<'js>) -> ScriptError {
+    let described = hooks
+        .describe
+        .call::<_, String>((thrown.clone(),))
+        .ok()
+        .and_then(|json| serde_json::from_str::<Value>(&json).ok())
+        .filter(|error| error.get("name").is_some_and(Value::is_string) && error.get("message").is_some());
+    match described {
+        Some(error) => script_error(&error),
+        None => describe_value(thrown),
     }
 }
 
@@ -400,8 +571,8 @@ fn describe_value(value: &JsValue<'_>) -> ScriptError {
 
 /// Maps a QuickJS failure outside the script's own promise to a script error.
 fn from_js_error(ctx: Option<&Ctx<'_>>, error: &JsError, shared: &Shared) -> ScriptError {
-    if shared.expired.load(Ordering::Relaxed) {
-        return shared.timeout();
+    if let Some(stopped) = shared.stopped() {
+        return stopped;
     }
     match error {
         JsError::Allocation => memory_error(),

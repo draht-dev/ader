@@ -12,6 +12,7 @@ dependencies = [
  "ader-hooks",
  "ader-llm",
  "lexopt",
+ "rustix",
  "serde_json",
  "signal-hook",
  "tempfile",
@@ -57,6 +58,7 @@ version = "0.0.1"
 dependencies = [
  "ader-config",
  "ader-engine",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

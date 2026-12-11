@@ -66,6 +66,11 @@ fn parse_options(directive: &str) -> Result<(Option<u64>, Option<Duration>), Str
     Ok((tokens, timeout))
 }
 
+/// Leading whitespace as JavaScript sees it: Rust's `trim_start` keeps the byte-order mark U+FEFF.
+fn trim_leading(line: &str) -> &str {
+    line.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+}
+
 /// Splits an optional first-line `// @options: {...}` from the script. Fails for empty input,
 /// invalid options, and an options line that is not the first line (it would be ignored silently).
 pub(crate) fn parse(input: &str) -> Result<Parsed, String> {
@@ -76,7 +81,7 @@ pub(crate) fn parse(input: &str) -> Result<Parsed, String> {
         .split('\n')
         .enumerate()
         .skip(1)
-        .find_map(|(i, line)| line.trim_start().starts_with(OPTIONS_PREFIX).then_some(i))
+        .find_map(|(i, line)| trim_leading(line).starts_with(OPTIONS_PREFIX).then_some(i))
     {
         return Err(format!(
             "The {OPTIONS_PREFIX} line must be the first line of the input; found one on line {}",
@@ -85,7 +90,7 @@ pub(crate) fn parse(input: &str) -> Result<Parsed, String> {
     }
     let newline = input.find('\n');
     let first = newline.map_or(input, |n| &input[..n]);
-    let trimmed = first.trim_end_matches('\r').trim_start();
+    let trimmed = trim_leading(first.trim_end_matches('\r'));
     let Some(directive) = trimmed.strip_prefix(OPTIONS_PREFIX) else {
         return Ok(Parsed { code: input.into(), max_output_tokens: None, timeout: None });
     };
@@ -154,6 +159,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_byte_order_mark_counts_as_leading_whitespace() {
+        let parsed = parse("\u{feff}// @options: {\"timeout_ms\": 10}\ntext(1)").unwrap();
+        assert_eq!(parsed.timeout, Some(Duration::from_millis(10)));
+        assert_eq!(parsed.code, "\ntext(1)");
+        assert_eq!(
+            err("text(1)\n\u{feff}// @options: {\"timeout_ms\": 1}"),
+            "The // @options: line must be the first line of the input; found one on line 2"
+        );
+    }
     #[test]
     fn invalid_input_is_rejected() {
         let cases = [

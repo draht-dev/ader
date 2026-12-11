@@ -66,7 +66,13 @@ pub struct Request {
 pub struct ToolUse {
     pub id: String,
     pub name: String,
+    /// The parsed input object. `{}` when `invalid` is set (the same placeholder the
+    /// replayable block in [`Response::blocks`] carries).
     pub input: Value,
+    /// `Some` when the completed input was not valid JSON or not a JSON object: the reason
+    /// followed by the raw text received. Do not run the tool; answer it with an
+    /// `is_error` [`Message::ToolResult`] carrying this text so the model can retry.
+    pub invalid: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -74,8 +80,10 @@ pub enum StopReason {
     EndTurn,
     ToolUse,
     MaxTokens,
-    /// A safety refusal. Not an error; `Response::tool_uses` is empty for it because a
-    /// refusal can cut a tool call off mid-input.
+    /// A safety refusal. Not an error. A refusal can cut a tool call off mid-input and the
+    /// API treats the partial output as incomplete, so `Response::tool_uses` is empty and
+    /// every `tool_use` block, finished or not, is removed from `Response::blocks`
+    /// (an unpaired `tool_use` could not be answered with a `tool_result`).
     Refusal,
     PauseTurn,
     Other(String),
@@ -94,7 +102,13 @@ pub struct Usage {
 pub struct Response {
     pub id: String,
     pub model: String,
-    /// Raw content blocks, to be replayed unchanged in [`Message::Assistant`].
+    /// Raw content blocks, to be replayed unchanged in [`Message::Assistant`]. Every
+    /// `tool_use` block here has a `tool_uses` entry to answer, and its `input` is always a
+    /// valid JSON object (`{}` for an invalid input, see [`ToolUse::invalid`]); on
+    /// [`StopReason::Refusal`] the `tool_use` blocks are dropped. Thinking blocks and text
+    /// are byte-for-byte what the stream carried; `tool_use.input` is re-serialized by
+    /// serde_json (sorted keys, normalized numbers), which the API accepts: only thinking
+    /// blocks are signed.
     pub blocks: Vec<Value>,
     /// Concatenated `text` blocks.
     pub text: String,
@@ -116,7 +130,9 @@ pub enum StreamEvent<'a> {
 
 pub trait Provider: Send + Sync {
     /// Send one request and block until the response is complete. `cancel` is polled
-    /// between stream events and yields [`LlmError::Cancelled`].
+    /// every ~25 ms while waiting for the network and between stream events, and yields
+    /// [`LlmError::Cancelled`]. Errors after `message_start` carry the usage so far
+    /// ([`LlmError::usage`]).
     fn send(
         &self,
         req: &Request,
@@ -125,10 +141,12 @@ pub trait Provider: Send + Sync {
     ) -> Result<Response, LlmError>;
 }
 
-/// (input, output, cache read) in USD per million tokens.
-fn prices(model: &str) -> Option<(f64, f64, Option<f64>)> {
+/// (input, output, cache read) in USD per million tokens. `prompt` is the call's prompt size
+/// in tokens (input + cache reads + cache writes), which selects Haiku 5.5's price tier.
+fn prices(model: &str, prompt: u64) -> Option<(f64, f64, Option<f64>)> {
     match model {
-        "claude-haiku-5-5" => Some((0.10, 0.50, None)),
+        "claude-haiku-5-5" if prompt <= 100_000 => Some((0.10, 0.50, None)),
+        "claude-haiku-5-5" => Some((0.50, 2.50, None)),
         "claude-sonnet-5-5" => Some((2.00, 10.00, Some(0.10))),
         "claude-opus-5-5" => Some((4.00, 20.00, Some(0.20))),
         _ => None,
@@ -137,8 +155,11 @@ fn prices(model: &str) -> Option<(f64, f64, Option<f64>)> {
 
 /// Cost of one response in USD, or `None` for an unknown model. Cache writes are priced
 /// at the 5-minute rate (1.25x input); cache reads at 0.1x input unless a price is listed.
+/// Claude Haiku 5.5 costs $0.10 / $0.50 per million up to a 100K-token prompt and
+/// $0.50 / $2.50 above it, applied to the whole call.
 pub fn cost_usd(model: &str, usage: &Usage) -> Option<f64> {
-    let (input, output, read) = prices(model)?;
+    let prompt = usage.input.saturating_add(usage.cache_read).saturating_add(usage.cache_write);
+    let (input, output, read) = prices(model, prompt)?;
     let read = read.unwrap_or(input * 0.1);
     let total = usage.input as f64 * input
         + usage.output as f64 * output
