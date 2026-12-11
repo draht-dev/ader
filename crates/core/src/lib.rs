@@ -1,1 +1,10 @@
-//! See the crate description in Cargo.toml. Filled in by the M1 slices.
+//! The agent loop of ader: prompt prefix, one-tool conversation with a model, token budget
+//! and the session log. Providers and script engines are injected, so tests run without a
+//! network.
+
+mod agent;
+mod prompt;
+mod session;
+
+pub use agent::{Agent, Event, Exit, Report, Task};
+pub use prompt::{tool_description, Prefix, CODEMODE, HINT, SYSTEM, TOOL_NAME};

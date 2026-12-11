@@ -21,6 +21,10 @@ use serde_json::Value;
 use crate::fs::FileLimit;
 use crate::paths::Sandbox;
 
+/// TypeScript declarations of the host functions, for the system prompt. Hand-written; the
+/// test below only checks that every function is named.
+pub const DECLARATIONS: &str = include_str!("declarations.d.ts");
+
 const FUNCTIONS: [&str; 6] = ["fs.read", "fs.write", "fs.remove", "fs.rename", "fs.list", "exec"];
 
 /// `stdout` and `stderr` are cut separately; stderr's keys carry a `stderr_` prefix.
@@ -92,6 +96,24 @@ impl Host for ToolHost {
                 "unknown host function `{other}`. Available: {}",
                 FUNCTIONS.join(", ")
             ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declarations_name_every_host_function() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = ToolHost::new(dir.path().to_path_buf(), &Config::default(), Redactor::default()).unwrap();
+        for name in host.functions() {
+            let method = name.rsplit('.').next().unwrap_or(&name);
+            assert!(DECLARATIONS.contains(&format!("{method}(args")), "{name} is not declared");
+            if let Some((object, _)) = name.split_once('.') {
+                assert!(DECLARATIONS.contains(&format!("{object}: {{")), "{object} is not declared");
+            }
         }
     }
 }

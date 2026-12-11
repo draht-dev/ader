@@ -17,3 +17,12 @@ path = "src/main.rs"
 [dependencies]
 ader-config.workspace = true
 ader-core.workspace = true
+ader-engine.workspace = true
+ader-hooks.workspace = true
+ader-llm.workspace = true
+lexopt = "0.3"
+signal-hook = { version = "0.3", default-features = false }
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile = "3"
