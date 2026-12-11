@@ -1,0 +1,602 @@
+//! The agent loop against a scripted provider, the real QuickJS engine and the real tool host
+//! in a temp project. No network.
+
+use std::collections::VecDeque;
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ader_config::Config;
+use ader_core::{tool_description, Agent, Event, Exit, Prefix, Report, Task, CODEMODE, HINT};
+use ader_engine::QuickJs;
+use ader_hooks::Redactor;
+use ader_llm::{LlmError, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+type Seen = Arc<Mutex<Vec<Request>>>;
+
+struct Fake {
+    replies: Mutex<VecDeque<Result<Response, LlmError>>>,
+    seen: Seen,
+}
+
+impl Provider for Fake {
+    fn send(
+        &self,
+        req: &Request,
+        _cancel: &AtomicBool,
+        on_event: &mut dyn FnMut(StreamEvent<'_>),
+    ) -> Result<Response, LlmError> {
+        self.seen.lock().unwrap().push(req.clone());
+        let reply = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Err(LlmError::Stream("the fake provider has no more replies".into())));
+        if let Ok(r) = &reply {
+            on_event(StreamEvent::TextDelta(&r.text));
+        }
+        reply
+    }
+}
+
+fn usage(input: u64, output: u64) -> Usage {
+    Usage { input, output, cache_read: 0, cache_write: 0 }
+}
+
+fn response(text: &str, tool_uses: Vec<ToolUse>, stop: StopReason, usage: Usage) -> Response {
+    let mut blocks = Vec::new();
+    if !text.is_empty() {
+        blocks.push(json!({"type": "text", "text": text}));
+    }
+    for t in &tool_uses {
+        blocks.push(json!({"type": "tool_use", "id": t.id, "name": t.name, "input": t.input}));
+    }
+    Response {
+        id: "msg".into(),
+        model: "claude-haiku-5-5".into(),
+        blocks,
+        text: text.into(),
+        tool_uses,
+        stop_reason: stop,
+        usage,
+    }
+}
+
+fn tool_use(id: &str, name: &str, input: Value) -> ToolUse {
+    ToolUse { id: id.into(), name: name.into(), input }
+}
+
+fn script(id: &str, code: &str) -> Response {
+    response("", vec![tool_use(id, "codemode", json!({ "code": code }))], StopReason::ToolUse, usage(100, 10))
+}
+
+fn done(text: &str) -> Response {
+    response(text, vec![], StopReason::EndTurn, usage(100, 10))
+}
+
+struct Harness {
+    dir: TempDir,
+    config: Config,
+    redactor: Option<Redactor>,
+}
+
+struct Run {
+    report: Report,
+    requests: Vec<Request>,
+    events: Vec<Event>,
+}
+
+impl Harness {
+    fn new() -> Self {
+        Self { dir: tempfile::tempdir().unwrap(), config: Config::default(), redactor: None }
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn run(&self, replies: Vec<Result<Response, LlmError>>) -> Run {
+        self.run_with(replies, &AtomicBool::new(false), true)
+    }
+
+    fn run_with(&self, replies: Vec<Result<Response, LlmError>>, cancel: &AtomicBool, session: bool) -> Run {
+        let seen: Seen = Arc::default();
+        let provider = Fake { replies: Mutex::new(replies.into()), seen: seen.clone() };
+        let mut agent = Agent::new(Box::new(provider), Box::new(QuickJs));
+        if let Some(r) = &self.redactor {
+            agent = agent.with_redactor(r.clone());
+        }
+        let task = Task { prompt: "do the task", project_root: self.path(), config: &self.config, session };
+        let mut events = Vec::new();
+        let report = agent.run(&task, cancel, &mut |e| {
+            events.push(e);
+        });
+        let requests = seen.lock().unwrap().clone();
+        Run { report, requests, events }
+    }
+}
+
+fn ok(r: Response) -> Result<Response, LlmError> {
+    Ok(r)
+}
+
+fn last_tool_results(req: &Request) -> Vec<(&str, &str, bool)> {
+    req.messages
+        .iter()
+        .rev()
+        .take_while(|m| matches!(m, Message::ToolResult { .. }))
+        .filter_map(|m| match m {
+            Message::ToolResult { tool_use_id, content, is_error, .. } => {
+                Some((tool_use_id.as_str(), content.as_str(), *is_error))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
+}
+
+fn without_cache_flags(messages: &[Message]) -> Vec<Message> {
+    messages
+        .iter()
+        .cloned()
+        .map(|mut m| {
+            match &mut m {
+                Message::User { cache, .. } | Message::ToolResult { cache, .. } => *cache = false,
+                Message::Assistant { .. } => {}
+            }
+            m
+        })
+        .collect()
+}
+
+fn flagged_messages(req: &Request) -> Vec<usize> {
+    req.messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            matches!(m, Message::User { cache: true, .. } | Message::ToolResult { cache: true, .. })
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// A task of `turns` model responses: `turns - 1` scripts, then the final answer.
+fn task_of(turns: usize) -> Vec<Result<Response, LlmError>> {
+    let mut replies: Vec<_> = (1..turns).map(|i| ok(script(&format!("t{i}"), "return 1"))).collect();
+    replies.push(ok(done("finished")));
+    replies
+}
+
+fn session_lines(report: &Report) -> Vec<Value> {
+    let text = fs::read_to_string(report.session_path.as_ref().unwrap()).unwrap();
+    text.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+
+#[test]
+fn two_script_task_changes_a_file() {
+    let h = Harness::new();
+    fs::write(h.path().join("a.txt"), "hello").unwrap();
+    let run = h.run(vec![
+        ok(script("t1", "return await tools.fs.read({ path: 'a.txt' })")),
+        ok(script("t2", "await tools.fs.write({ path: 'a.txt', content: 'hello world' }); return 'written'")),
+        ok(done("Changed a.txt.")),
+    ]);
+    assert_eq!(run.report.exit, Exit::Ok);
+    assert_eq!(run.report.final_text, "Changed a.txt.");
+    assert_eq!((run.report.turns, run.report.scripts, run.report.scripts_failed), (3, 2, 0));
+    assert_eq!(fs::read_to_string(h.path().join("a.txt")).unwrap(), "hello world");
+
+    let first = last_tool_results(&run.requests[1]);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].0, "t1");
+    assert!(first[0].1.starts_with("Script completed in "), "{}", first[0].1);
+    assert!(first[0].1.ends_with("\nhello"), "{}", first[0].1);
+    assert!(!first[0].2);
+    let second = last_tool_results(&run.requests[2]);
+    assert!(second[0].1.ends_with("\nwritten"), "{}", second[0].1);
+}
+
+#[test]
+fn requests_carry_one_tool_and_an_append_only_history() {
+    let h = Harness::new();
+    let run = h.run(task_of(5));
+    assert_eq!(run.requests.len(), 5);
+    for req in &run.requests {
+        assert_eq!(req.tool.name, "codemode");
+    }
+    for (earlier, later) in run.requests.iter().zip(run.requests.iter().skip(1)) {
+        let before = without_cache_flags(&earlier.messages);
+        let after = without_cache_flags(&later.messages);
+        assert_eq!(after[..before.len()], before[..], "earlier messages must not change");
+        assert!(after.len() > before.len());
+        assert!(matches!(after[before.len()], Message::Assistant { .. }));
+    }
+    // Assistant blocks are replayed exactly as returned.
+    let last = &run.requests[4];
+    let blocks: Vec<&Vec<Value>> = last
+        .messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::Assistant { blocks } => Some(blocks),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(blocks.len(), 4);
+    for (i, b) in blocks.iter().enumerate() {
+        assert_eq!(b[0]["id"], format!("t{}", i + 1));
+        assert_eq!(b[0]["input"], json!({"code": "return 1"}));
+    }
+}
+
+#[test]
+fn cache_breakpoints_are_at_most_four_and_where_specified() {
+    for turns in [1usize, 2, 5] {
+        let h = Harness::new();
+        let run = h.run(task_of(turns));
+        for (n, req) in run.requests.iter().enumerate() {
+            let n = n + 1;
+            let flags = flagged_messages(req);
+            let system: Vec<bool> = req.system.iter().map(|b| b.cache).collect();
+            assert_eq!(system, [true, true], "turns={turns} request {n}");
+            let last = 2 * n - 2;
+            let expected: Vec<usize> = if n == 1 { vec![0] } else { vec![last - 2, last] };
+            assert_eq!(flags, expected, "turns={turns} request {n}");
+            assert!(system.iter().filter(|c| **c).count() + flags.len() <= 4);
+        }
+    }
+}
+
+#[test]
+fn stored_history_carries_no_cache_flags() {
+    // A flag set on turn n must be gone again in turn n+1 unless it is one of that turn's two.
+    let h = Harness::new();
+    let run = h.run(task_of(5));
+    let req = &run.requests[4];
+    assert_eq!(flagged_messages(req), [6, 8]);
+    assert!(matches!(req.messages[4], Message::ToolResult { cache: false, .. }));
+}
+
+#[test]
+fn pause_turn_is_resent() {
+    let h = Harness::new();
+    let run =
+        h.run(vec![ok(response("thinking", vec![], StopReason::PauseTurn, usage(10, 1))), ok(done("ok"))]);
+    assert_eq!(run.report.exit, Exit::Ok);
+    assert_eq!(run.requests.len(), 2);
+    assert!(matches!(run.requests[1].messages.last(), Some(Message::Assistant { .. })));
+    assert_eq!(flagged_messages(&run.requests[1]), [0]);
+}
+
+fn session_hashes(run: &Run) -> Vec<String> {
+    session_lines(&run.report)
+        .iter()
+        .filter(|l| l["type"] == "assistant")
+        .map(|l| l["prefix_hash"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn prefix_hash_is_stable_across_turns_time_and_directory_contents() {
+    let h = Harness::new();
+    let first = h.run(task_of(4));
+    let hashes = session_hashes(&first);
+    assert_eq!(hashes.len(), 4);
+    assert!(hashes.iter().all(|x| *x == hashes[0]));
+    assert_eq!(hashes[0], Prefix::new(&h.config).hash);
+    assert_eq!(hashes[0].len(), 64);
+
+    std::thread::sleep(Duration::from_millis(1100));
+    fs::write(h.path().join("new.txt"), "x").unwrap();
+    fs::create_dir(h.path().join("sub")).unwrap();
+    let second = h.run(task_of(2));
+    assert_eq!(session_hashes(&second)[0], hashes[0]);
+    assert_eq!(second.requests[0].system, first.requests[0].system);
+    assert_eq!(second.requests[0].tool, first.requests[0].tool);
+
+    let other = Harness::new();
+    fs::write(other.path().join("different.md"), "other project").unwrap();
+    assert_eq!(session_hashes(&other.run(task_of(1)))[0], hashes[0]);
+}
+
+#[test]
+fn prefix_hash_changes_with_config_and_hint_but_not_key_order() {
+    let base = Prefix::new(&Config::default()).hash;
+    let mut longer = Config::default();
+    longer.budget.script_s += 1;
+    assert_ne!(Prefix::new(&longer).hash, base);
+    let mut no_hint = Config::default();
+    no_hint.hooks.hint = false;
+    assert_ne!(Prefix::new(&no_hint).hash, base);
+
+    let a = Config::parse(
+        "[allow]\nread = [\"b\", \"a\"]\nexec = [\"git\"]\n[budget]\nscript_s = 5\ntokens = 9\n",
+        Path::new("a"),
+    )
+    .unwrap();
+    let b = Config::parse(
+        "[budget]\ntokens = 9\nscript_s = 5\n[allow]\nexec = [\"git\"]\nread = [\"a\", \"b\"]\n",
+        Path::new("b"),
+    )
+    .unwrap();
+    assert_eq!(Prefix::new(&a).hash, Prefix::new(&b).hash);
+}
+
+#[test]
+fn hint_off_removes_exactly_the_hint() {
+    let on = tool_description(true);
+    let off = tool_description(false);
+    assert_eq!(off, CODEMODE);
+    assert_eq!(on.strip_suffix(HINT), Some(off.as_str()));
+    for needle in ["node -e", "tools.exec", "scratch"] {
+        assert!(HINT.contains(needle), "{needle}");
+    }
+
+    let mut h = Harness::new();
+    assert_eq!(h.run(task_of(1)).requests[0].tool.description, on);
+    h.config.hooks.hint = false;
+    assert_eq!(h.run(task_of(1)).requests[0].tool.description, off);
+}
+
+#[test]
+fn system_prompt_has_system_text_declarations_and_config_section() {
+    let h = Harness::new();
+    let req = &h.run(task_of(1)).requests[0];
+    assert_eq!(req.system.len(), 2);
+    assert!(req.system[0].text.contains("coding agent"));
+    assert!(req.system[0].text.contains("declare const tools"));
+    assert_eq!(req.system[1].text, h.config.prompt_section());
+    assert_eq!(req.tool.input_schema["required"], json!(["code"]));
+}
+
+#[test]
+fn endless_script_fails_naming_the_budget_and_the_loop_continues() {
+    let mut h = Harness::new();
+    h.config.budget.script_s = 1;
+    let run = h.run(vec![ok(script("t1", "while (true) {}")), ok(done("gave up"))]);
+    assert_eq!(run.report.exit, Exit::Ok);
+    assert_eq!((run.report.scripts, run.report.scripts_failed), (1, 1));
+    let result = last_tool_results(&run.requests[1]);
+    assert!(result[0].2, "is_error");
+    for needle in ["budget.script_s", "\"limit\":1", "\"hint\"", "Split the work"] {
+        assert!(result[0].1.contains(needle), "missing {needle}: {}", result[0].1);
+    }
+    assert!(run.events.iter().any(|e| matches!(e, Event::ScriptFinished { ok: false, .. })));
+}
+
+#[test]
+fn write_outside_the_allowed_paths_reaches_the_model_as_a_violation() {
+    let mut h = Harness::new();
+    h.config.allow.write = vec!["src".into()];
+    let run = h.run(vec![
+        ok(script("t1", "await tools.fs.write({ path: 'outside.txt', content: 'x' })")),
+        ok(done("blocked")),
+    ]);
+    let result = last_tool_results(&run.requests[1]);
+    assert!(result[0].2);
+    for needle in ["Violation", "\"rule\":\"allow.write\"", "\"hint\""] {
+        assert!(result[0].1.contains(needle), "missing {needle}: {}", result[0].1);
+    }
+    assert!(!h.path().join("outside.txt").exists());
+}
+
+#[test]
+fn unknown_tools_and_bad_inputs_get_error_results_and_results_return_together() {
+    let h = Harness::new();
+    let run = h.run(vec![
+        ok(response(
+            "",
+            vec![
+                tool_use("a", "bash", json!({"command": "ls"})),
+                tool_use("b", "codemode", json!({})),
+                tool_use("c", "codemode", json!({"code": "return 'ran'"})),
+            ],
+            StopReason::ToolUse,
+            usage(10, 1),
+        )),
+        ok(done("ok")),
+    ]);
+    let results = last_tool_results(&run.requests[1]);
+    assert_eq!(results.iter().map(|r| r.0).collect::<Vec<_>>(), ["a", "b", "c"]);
+    assert!(results[0].2 && results[0].1.contains("only tool is `codemode`"));
+    assert!(results[1].2 && results[1].1.contains("string field `code`"));
+    assert!(!results[2].2 && results[2].1.ends_with("ran"));
+    assert_eq!(run.report.scripts, 1);
+}
+
+#[test]
+fn store_lives_for_the_task() {
+    let h = Harness::new();
+    let run = h.run(vec![
+        ok(script("t1", "store('n', 41)")),
+        ok(script("t2", "return load('n') + 1")),
+        ok(done("ok")),
+    ]);
+    assert!(last_tool_results(&run.requests[2])[0].1.ends_with("\n42"));
+}
+
+#[test]
+fn token_budget_stops_the_task_without_further_calls_or_scripts() {
+    let mut h = Harness::new();
+    h.config.budget.tokens = 150;
+    let run = h.run(vec![
+        ok(script("t1", "return 1")),
+        ok(script("t2", "await tools.fs.write({ path: 'late.txt', content: 'x' })")),
+        ok(script("t3", "return 3")),
+    ]);
+    assert_eq!(run.report.exit, Exit::BudgetExceeded);
+    assert_eq!(run.report.exit.code(), 3);
+    assert_eq!(run.requests.len(), 2, "no model call after the budget is used up");
+    assert_eq!(run.report.scripts, 1, "the second response's script must not run");
+    assert!(!h.path().join("late.txt").exists());
+    assert!(run.events.contains(&Event::BudgetExceeded { used: 220, limit: 150 }));
+    let text = &run.report.final_text;
+    assert!(text.contains("budget of 150 tokens") && text.contains("after 2 turns"), "{text}");
+    assert!(text.contains("1 scripts ran"), "{text}");
+}
+
+#[test]
+fn refusal_max_tokens_provider_error_and_cut_off_script() {
+    let h = Harness::new();
+
+    let r = h.run(vec![ok(response("I can't help", vec![], StopReason::Refusal, usage(1, 1)))]);
+    assert_eq!(r.report.exit, Exit::Error);
+    assert!(r.report.error.unwrap().contains("refus"));
+    assert_eq!(r.report.final_text, "I can't help");
+
+    let r = h.run(vec![ok(response("partial", vec![], StopReason::MaxTokens, usage(1, 1)))]);
+    assert_eq!(r.report.exit, Exit::Error);
+    assert_eq!(r.report.final_text, "partial");
+    assert!(r.report.error.unwrap().contains("model.max_tokens"));
+
+    let r = h.run(vec![Err(LlmError::Overloaded)]);
+    assert_eq!((r.report.exit, r.report.error.as_deref()), (Exit::Error, Some("API overloaded")));
+
+    let r = h.run(vec![Err(LlmError::ToolInput("cut".into()))]);
+    assert_eq!(r.report.exit, Exit::Error);
+    let message = r.report.error.unwrap();
+    assert!(message.contains("script was cut off at model.max_tokens (32000)"), "{message}");
+
+    let r = h.run(vec![ok(response("x", vec![], StopReason::Other("weird".into()), usage(1, 1)))]);
+    assert_eq!(r.report.exit, Exit::Error);
+    assert!(r.report.error.unwrap().contains("weird"));
+}
+
+#[test]
+fn cancellation_before_and_during_a_run() {
+    let h = Harness::new();
+    let cancel = AtomicBool::new(true);
+    let r = h.run_with(task_of(2), &cancel, false);
+    assert_eq!((r.report.exit, r.requests.len()), (Exit::Cancelled, 0));
+    assert_eq!(r.report.exit.code(), 130);
+
+    let r = h.run(vec![Err(LlmError::Cancelled)]);
+    assert_eq!(r.report.exit, Exit::Cancelled);
+
+    // Cancel arrives while the first response streams in: its script must not run.
+    let flag = Arc::new(AtomicBool::new(false));
+    let seen: Seen = Arc::default();
+    let provider = CancelOnSend { flag: flag.clone(), seen: seen.clone() };
+    let agent = Agent::new(Box::new(provider), Box::new(QuickJs));
+    let task = Task { prompt: "p", project_root: h.path(), config: &h.config, session: false };
+    let report = agent.run(&task, &flag, &mut |_| {});
+    assert_eq!(report.exit, Exit::Cancelled);
+    assert_eq!(report.scripts, 0);
+    assert!(!h.path().join("never.txt").exists());
+}
+
+struct CancelOnSend {
+    flag: Arc<AtomicBool>,
+    seen: Seen,
+}
+
+impl Provider for CancelOnSend {
+    fn send(
+        &self,
+        req: &Request,
+        _cancel: &AtomicBool,
+        _on_event: &mut dyn FnMut(StreamEvent<'_>),
+    ) -> Result<Response, LlmError> {
+        self.seen.lock().unwrap().push(req.clone());
+        self.flag.store(true, Ordering::Relaxed);
+        Ok(script("t1", "await tools.fs.write({ path: 'never.txt', content: 'x' })"))
+    }
+}
+
+#[test]
+fn session_file_has_ordered_lines_and_no_secret() {
+    const SECRET: &str = "sk-planted-secret-9f8e7d";
+    let mut h = Harness::new();
+    h.redactor = Some(Redactor::new([SECRET.to_string()]));
+    let run = h.run(vec![
+        ok(script("t1", &format!("return '{SECRET}'"))),
+        ok(script("t2", "throw new Error('boom')")),
+        ok(done("done")),
+    ]);
+    let path = run.report.session_path.clone().unwrap();
+    assert!(path.starts_with(h.path().join(".ader/sessions")));
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let (stamp, rest) = name.split_once('-').unwrap();
+    assert!(stamp.len() == 16 && stamp.ends_with('Z') && stamp.as_bytes()[8] == b'T', "{name}");
+    assert!(rest
+        .strip_suffix(".jsonl")
+        .is_some_and(|r| r.len() == 8 && r.chars().all(|c| c.is_ascii_hexdigit())));
+
+    let lines = session_lines(&run.report);
+    let types: Vec<&str> = lines.iter().map(|l| l["type"].as_str().unwrap()).collect();
+    assert_eq!(
+        types,
+        ["session", "user", "assistant", "tool_result", "assistant", "tool_result", "assistant", "summary"]
+    );
+    assert_eq!(lines[0]["engine"], "quickjs");
+    assert_eq!(lines[0]["model"], "claude-haiku-5-5");
+    assert_eq!(lines[2]["stop_reason"], "tool_use");
+    assert_eq!(lines[2]["usage"]["input"], 100);
+    assert_eq!(lines[5]["is_error"], true);
+    assert!(lines[3]["duration_s"].is_number());
+    let summary = &lines[7];
+    assert_eq!(summary["exit"], "ok");
+    assert_eq!(
+        (summary["turns"].as_u64(), summary["scripts"].as_u64(), summary["scripts_failed"].as_u64()),
+        (Some(3), Some(2), Some(1))
+    );
+    assert!(summary["cost_usd"].is_number() && summary["wall_s"].is_number());
+
+    let raw = fs::read_to_string(&path).unwrap();
+    assert!(!raw.contains(SECRET), "secret leaked into the session log");
+    assert!(raw.contains("[redacted]"));
+}
+
+#[test]
+fn a_broken_session_log_does_not_fail_the_task() {
+    let h = Harness::new();
+    fs::write(h.path().join(".ader"), "a file where the directory should be").unwrap();
+    let run = h.run(task_of(2));
+    assert_eq!(run.report.exit, Exit::Ok);
+    assert!(run.report.session_path.is_none());
+    let errors = run.events.iter().filter(|e| matches!(e, Event::SessionError(_))).count();
+    assert_eq!(errors, 1);
+}
+
+#[test]
+fn no_session_writes_no_file() {
+    let h = Harness::new();
+    let run = h.run_with(task_of(1), &AtomicBool::new(false), false);
+    assert!(run.report.session_path.is_none());
+    assert!(!h.path().join(".ader/sessions").exists());
+}
+
+#[test]
+fn report_sums_usage_cost_and_cache_hit_rate() {
+    let h = Harness::new();
+    let first = Usage { input: 10, output: 5, cache_read: 0, cache_write: 90 };
+    let second = Usage { input: 10, output: 5, cache_read: 90, cache_write: 10 };
+    let run = h.run(vec![
+        ok(response(
+            "",
+            vec![tool_use("t1", "codemode", json!({"code": "return 1"}))],
+            StopReason::ToolUse,
+            first,
+        )),
+        ok(response("end", vec![], StopReason::EndTurn, second)),
+    ]);
+    assert_eq!(run.report.usage, Usage { input: 20, output: 10, cache_read: 90, cache_write: 100 });
+    assert!((run.report.cache_hit_rate.unwrap() - 90.0 / 210.0).abs() < 1e-9);
+    assert!(run.report.cost_usd.unwrap() > 0.0);
+    let rates: Vec<Option<f64>> = run
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Turn { cache_hit_rate, .. } => Some(*cache_hit_rate),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rates[0], Some(0.0));
+    assert!((rates[1].unwrap() - 90.0 / 110.0).abs() < 1e-9);
+}

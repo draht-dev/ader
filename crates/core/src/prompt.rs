@@ -1,0 +1,70 @@
+//! The part of every request that must stay byte-identical across the turns of a task (and,
+//! per config, across tasks): the tool definition and the system blocks. Nothing dynamic
+//! may be added here; see the prompt-caching rules in draht-dev/ader#6.
+
+use ader_config::Config;
+use ader_llm::{SystemBlock, Tool};
+use ader_tools::DECLARATIONS;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+pub const TOOL_NAME: &str = "codemode";
+/// Tool description. Versioned as a file so a variant can be measured against it.
+pub const CODEMODE: &str = include_str!("../prompts/codemode.md");
+/// Appended to the description when `hooks.hint` is on.
+pub const HINT: &str = include_str!("../prompts/codemode-hint.md");
+pub const SYSTEM: &str = include_str!("../prompts/system.md");
+
+pub fn tool_description(hint: bool) -> String {
+    if hint {
+        format!("{CODEMODE}{HINT}")
+    } else {
+        CODEMODE.to_owned()
+    }
+}
+
+/// Tool and system blocks of a task, with a hash to compare them between turns and runs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Prefix {
+    pub tool: Tool,
+    /// Block 1: static per version and hint setting. Block 2: static per project config.
+    /// Both carry a cache breakpoint.
+    pub system: Vec<SystemBlock>,
+    /// SHA-256 (hex) over the serialized tool and system blocks.
+    pub hash: String,
+}
+
+impl Prefix {
+    pub fn new(config: &Config) -> Self {
+        let tool = Tool {
+            name: TOOL_NAME.to_owned(),
+            description: tool_description(config.hooks.hint),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "description": "Body of an async JavaScript function; return or text() what you need to see."
+                    }
+                },
+                "required": ["code"],
+                "additionalProperties": false
+            }),
+        };
+        let system = vec![
+            SystemBlock { text: format!("{SYSTEM}\n{DECLARATIONS}"), cache: true },
+            SystemBlock { text: config.prompt_section(), cache: true },
+        ];
+        let hash = hash(&tool, &system);
+        Self { tool, system, hash }
+    }
+}
+
+fn hash(tool: &Tool, system: &[SystemBlock]) -> String {
+    let serialized = json!({
+        "tool": {"name": tool.name, "description": tool.description, "input_schema": tool.input_schema},
+        "system": system.iter().map(|b| json!({"text": b.text, "cache": b.cache})).collect::<Vec<_>>(),
+    })
+    .to_string();
+    Sha256::digest(serialized.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
