@@ -1,0 +1,20 @@
+[package]
+name = "ader-core"
+description = "Agent loop, prompt prefix, session JSONL"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ader-config.workspace = true
+ader-hooks.workspace = true
+ader-engine.workspace = true
+ader-tools.workspace = true
+ader-llm.workspace = true
+serde.workspace = true
+serde_json.workspace = true

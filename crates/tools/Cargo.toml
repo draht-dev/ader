@@ -1,0 +1,18 @@
+[package]
+name = "ader-tools"
+description = "Host functions fs.read, fs.write, fs.list and exec behind the hook pipeline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ader-config.workspace = true
+ader-hooks.workspace = true
+ader-engine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
