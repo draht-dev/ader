@@ -1,6 +1,6 @@
 // The M1 gate table. Usage: node gate-table.mjs results/<run>/results.tsv [...]   (cache.tsv is read next to each)
 // One row per task and mode, in the order they ran. Columns: answer ok (PASS + SCRATCH) and strict pass (PASS only) as
-// n/N, medians of turns, tokens (input + cache read + cache write + output), cost and cache-read share (turn 2 on),
+// n/N, medians of turns, Spike 0 tokens, budget tokens, cost and cache-read share (turn 2 on),
 // and the C1 verdicts. A row that did not run (budget stop) is simply missing.
 import { existsSync, readFileSync } from "node:fs";
 const read = (f) => { const [h, ...ls] = readFileSync(f, "utf8").trim().split("\n"); const c = h.split("\t"); return ls.map((l) => Object.fromEntries(l.split("\t").map((v, i) => [c[i], v]))); };
@@ -14,11 +14,16 @@ for (const f of process.argv.slice(2)) {
 }
 const med = (xs) => { const s = [...xs].sort((a, b) => a - b); return s.length ? (s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2) : null; };
 const n = (x) => Number(x) || 0;
-console.log("| task | mode | answer ok | strict pass | turns (median) | tokens (median) | cost USD (median) | cache-read share (median) | C1 pass/fail/n.a. |\n|---|---|---|---|---|---|---|---|---|");
+const spikeTokens = (r) => n(r.input) + n(r.cache_read) + n(r.output);
+console.log("| task | mode | answer ok | strict pass | turns (median) | Spike 0 tokens (median) | budget tokens (median) | cost USD (median) | cache-read share (median) | C1 pass/fail/n.a. |\n|---|---|---|---|---|---|---|---|---|---|");
 for (const [k, rs] of groups) {
   const [task, mode] = k.split(" "), N = rs.length;
   const shares = rs.filter((r) => r.c.share).map((r) => Number(r.c.share));
   const cost = med(rs.map((r) => n(r.cost_usd))), share = med(shares);
   const c1 = (v) => rs.filter((r) => r.c.c1 === v).length;
-  console.log(`| ${task} | ${mode} | ${rs.filter((r) => r.pass === "PASS" || r.pass === "SCRATCH").length}/${N} | ${rs.filter((r) => r.pass === "PASS").length}/${N} | ${med(rs.map((r) => n(r.turns)))} | ${Math.round(med(rs.map((r) => n(r.input) + n(r.cache_read) + n(r.c.cache_write) + n(r.output))))} | ${cost.toFixed(4)} | ${share === null ? "-" : share.toFixed(2)} | ${c1("PASS")}/${c1("FAIL")}/${c1("NA")} |`);
+  const spike = Math.round(med(rs.map(spikeTokens)));
+  // Add writes per run before taking the median. Missing cache data is not zero writes.
+  const budget = rs.every((r) => /^\d+$/.test(r.c.cache_write))
+    ? Math.round(med(rs.map((r) => spikeTokens(r) + Number(r.c.cache_write)))) : "-";
+  console.log(`| ${task} | ${mode} | ${rs.filter((r) => r.pass === "PASS" || r.pass === "SCRATCH").length}/${N} | ${rs.filter((r) => r.pass === "PASS").length}/${N} | ${med(rs.map((r) => n(r.turns)))} | ${spike} | ${budget} | ${cost.toFixed(4)} | ${share === null ? "-" : share.toFixed(2)} | ${c1("PASS")}/${c1("FAIL")}/${c1("NA")} |`);
 }

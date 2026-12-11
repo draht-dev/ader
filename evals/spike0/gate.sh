@@ -44,6 +44,6 @@ B=$(run ader "$B_TASKS" "$LEFT" b)
 echo
 node "$KIT/lib/gate-table.mjs" "$A" ${B:+"$B"}
 echo
-echo "model $MODEL, repeats $REPEATS. answer ok = PASS or SCRATCH, strict pass = PASS; tokens = input + cache read + cache write + output; cache-read share = cache read / prompt tokens from turn 2 on."
+echo "model $MODEL, repeats $REPEATS. answer ok = PASS or SCRATCH, strict pass = PASS; Spike 0 tokens = input + cache read + output; budget tokens also include cache writes; cache-read share = cache read / prompt tokens from turn 2 on."
 # Keep the raw rows: the temp dir goes away, the results do not.
 KEEP="${GATE_RESULTS:-$KIT/results/gate-$(date +%Y%m%d-%H%M%S)}"; mkdir -p "$KEEP" && cp -R "$G/main" "$G/b" "$KEEP/" 2>/dev/null && echo "raw results: $KEEP"
