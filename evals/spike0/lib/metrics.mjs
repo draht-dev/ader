@@ -1,4 +1,6 @@
 // Summarise one draht --mode json event log. Usage: node metrics.mjs run.jsonl
+// `input` is the uncached prompt part only (usage.input = Anthropic input_tokens); cacheRead and cacheWrite are separate.
+// Same definition as lib/metrics-ader.mjs, so input + cacheRead + output compares between draht and ader.
 import { readFileSync } from "node:fs";
 const r = { turns: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0, toolCalls: {}, toolErrors: 0, codemodeFailed: 0, stopReason: null, errorMessage: null };
 for (const line of readFileSync(process.argv[2], "utf8").split("\n")) {
