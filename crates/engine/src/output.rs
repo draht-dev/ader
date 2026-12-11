@@ -5,7 +5,8 @@ use std::io::{BufWriter, ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-/// Upper bound for the complete output kept on disk, so a printing loop cannot fill the disk.
+/// Upper bound for the spill file of one run, output and error text together, so a printing
+/// loop cannot fill the disk. Output past it fails the script; error text past it is cut.
 const MAX_FULL_OUTPUT: u64 = 64 * 1024 * 1024;
 /// Random characters in a spill file name, so the path cannot be guessed.
 const NAME_RANDOM_BYTES: usize = 24;
@@ -13,6 +14,8 @@ const NAME_RANDOM_BYTES: usize = 24;
 pub(crate) struct Sink {
     cap: usize,
     spill_dir: PathBuf,
+    /// Most the spill file may hold: the per-file limit or what the caller allows, whichever is less.
+    file_limit: u64,
     kept: String,
     spill: Spill,
     total: u64,
@@ -25,9 +28,38 @@ enum Spill {
     /// The output still fits `cap`.
     Idle,
     /// The output outgrew `cap`; `kept` is final from then on.
-    Writing(BufWriter<File>, PathBuf),
+    Writing(SpillFile),
     /// The full output could not be written; the cut text is all that remains.
     Lost,
+}
+
+/// The open spill file. Once `limit` is reached it stays as it is and takes no more.
+struct SpillFile {
+    writer: BufWriter<File>,
+    path: PathBuf,
+    limit: u64,
+    written: u64,
+    complete: bool,
+}
+
+impl SpillFile {
+    /// Writes as much of `text` as fits, up to a character boundary.
+    fn write(&mut self, text: &str) -> std::io::Result<()> {
+        if !self.complete || text.is_empty() {
+            return Ok(());
+        }
+        let room = self.limit - self.written;
+        let mut fit = usize::try_from(room).map_or(text.len(), |room| room.min(text.len()));
+        if fit < text.len() {
+            self.complete = false;
+            while !text.is_char_boundary(fit) {
+                fit -= 1;
+            }
+        }
+        self.writer.write_all(&text.as_bytes()[..fit])?;
+        self.written += fit as u64;
+        Ok(())
+    }
 }
 
 pub(crate) struct Collected {
@@ -35,6 +67,10 @@ pub(crate) struct Collected {
     pub omitted_bytes: u64,
     /// `None` when nothing was cut, or when the full output could not be kept.
     pub full_output: Option<PathBuf>,
+    /// Bytes written to `full_output`, counted here so it holds whatever happens to the file later.
+    pub written_bytes: u64,
+    /// `full_output` holds everything that was cut.
+    pub complete: bool,
 }
 
 /// Creates the spill file without following a symlink at `dir`, its parent or the file itself.
@@ -82,10 +118,11 @@ fn create_spill_file(dir: &Path) -> std::io::Result<(File, PathBuf)> {
 }
 
 impl Sink {
-    pub fn new(cap: usize, spill_dir: PathBuf) -> Self {
+    pub fn new(cap: usize, spill_dir: PathBuf, spill_bytes: u64) -> Self {
         Self {
             cap,
             spill_dir,
+            file_limit: spill_bytes.min(MAX_FULL_OUTPUT),
             kept: String::new(),
             spill: Spill::Idle,
             total: 0,
@@ -95,14 +132,37 @@ impl Sink {
     }
 
     fn start_spill(&self) -> Spill {
+        if self.file_limit == 0 {
+            return Spill::Lost;
+        }
         let Ok((file, path)) = create_spill_file(&self.spill_dir) else { return Spill::Lost };
-        let mut writer = BufWriter::new(file);
-        match writer.write_all(self.kept.as_bytes()) {
-            Ok(()) => Spill::Writing(writer, path),
+        let mut spill = SpillFile {
+            writer: BufWriter::new(file),
+            path,
+            limit: self.file_limit,
+            written: 0,
+            complete: true,
+        };
+        match spill.write(&self.kept) {
+            Ok(()) => Spill::Writing(spill),
             Err(_) => {
+                let SpillFile { writer, path, .. } = spill;
                 drop(writer);
                 let _ = fs::remove_file(&path);
                 Spill::Lost
+            }
+        }
+    }
+
+    /// Writes to the spill file; a failure deletes it and leaves only the cut text.
+    fn write_spill(&mut self, pieces: &[&str]) {
+        let Spill::Writing(file) = &mut self.spill else { return };
+        if pieces.iter().try_for_each(|piece| file.write(piece)).is_err() {
+            if let Spill::Writing(SpillFile { writer, path, .. }) =
+                std::mem::replace(&mut self.spill, Spill::Lost)
+            {
+                drop(writer);
+                let _ = fs::remove_file(path);
             }
         }
     }
@@ -119,18 +179,8 @@ impl Sink {
         if matches!(self.spill, Spill::Idle) {
             self.spill = self.start_spill();
         }
-        if let Spill::Writing(writer, path) = &mut self.spill {
-            let separator = if self.total == 0 { "" } else { "\n" };
-            if writer
-                .write_all(separator.as_bytes())
-                .and_then(|()| writer.write_all(full.as_bytes()))
-                .is_err()
-            {
-                let path = path.clone();
-                self.spill = Spill::Lost;
-                let _ = fs::remove_file(path);
-            }
-        }
+        let separator = if self.total == 0 { "" } else { "\n" };
+        self.write_spill(&[separator, full]);
     }
 
     /// Appends `text` on its own line.
@@ -160,13 +210,7 @@ impl Sink {
             }
             self.kept.push_str(&piece[..fit]);
         }
-        if let Spill::Writing(writer, path) = &mut self.spill {
-            if writer.write_all(piece.as_bytes()).is_err() {
-                let path = path.clone();
-                self.spill = Spill::Lost;
-                let _ = fs::remove_file(path);
-            }
-        }
+        self.write_spill(&[piece]);
         self.total += piece.len() as u64;
         Ok(())
     }
@@ -176,18 +220,18 @@ impl Sink {
     pub fn finish(&mut self) -> Collected {
         let text = std::mem::take(&mut self.kept);
         let omitted_bytes = self.total - text.len() as u64 + self.extra_omitted;
-        let full_output = match std::mem::replace(&mut self.spill, Spill::Lost) {
-            Spill::Writing(mut writer, path) => match writer.flush() {
-                Ok(()) => Some(path),
+        let (full_output, written_bytes, complete) = match std::mem::replace(&mut self.spill, Spill::Lost) {
+            Spill::Writing(mut file) => match file.writer.flush() {
+                Ok(()) => (Some(file.path), file.written, file.complete),
                 Err(_) => {
-                    drop(writer);
-                    let _ = fs::remove_file(&path);
-                    None
+                    drop(file.writer);
+                    let _ = fs::remove_file(&file.path);
+                    (None, 0, false)
                 }
             },
-            Spill::Idle | Spill::Lost => None,
+            Spill::Idle | Spill::Lost => (None, 0, false),
         };
-        Collected { text, omitted_bytes, full_output }
+        Collected { text, omitted_bytes, full_output, written_bytes, complete }
     }
 }
 
@@ -198,7 +242,7 @@ mod tests {
     #[test]
     fn keeps_everything_below_the_cap() {
         let dir = tempfile::tempdir().unwrap();
-        let mut sink = Sink::new(100, dir.path().to_path_buf());
+        let mut sink = Sink::new(100, dir.path().to_path_buf(), u64::MAX);
         sink.push("a").unwrap();
         sink.push("b").unwrap();
         let out = sink.finish();
@@ -208,7 +252,7 @@ mod tests {
     #[test]
     fn cuts_at_a_char_boundary_and_keeps_the_full_text() {
         let dir = tempfile::tempdir().unwrap();
-        let mut sink = Sink::new(5, dir.path().to_path_buf());
+        let mut sink = Sink::new(5, dir.path().to_path_buf(), u64::MAX);
         sink.push("aaé").unwrap(); // 4 bytes
         sink.push("éé").unwrap(); // separator + 4 bytes
         sink.push("tail").unwrap();

@@ -748,45 +748,6 @@ fn exec_program_found_only_in_the_project_is_not_found() {
 // 9. Planting code outside the protected list
 
 #[test]
-fn a_directory_cannot_be_made_to_look_like_a_git_directory() {
-    let dir = TempDir::new().unwrap();
-    let h = host(dir.path());
-    let write = |p: &str| h.invoke("fs.write", json!({"path": p, "content": "x"}));
-    // Two of three parts are harmless; the third is refused, in any order.
-    write("a/HEAD").unwrap();
-    write("a/objects/.keep").unwrap();
-    expect_violation(write("a/refs/.keep"), "protected", "policy");
-    write("b/refs/heads/main").unwrap();
-    write("b/objects/pack/p").unwrap();
-    expect_violation(write("b/HEAD"), "protected", "policy");
-    // Inside objects/ the grandparent is checked; creating `refs` on the way counts.
-    write("c/HEAD").unwrap();
-    write("c/refs/x").unwrap();
-    expect_violation(write("c/objects/info/y"), "protected", "policy");
-    assert!(!dir.path().join("a/refs").exists() && !dir.path().join("c/objects").exists());
-    // Renames: a file into place, and a whole directory that already has the layout.
-    write("d/HEAD").unwrap();
-    write("d/refs/x").unwrap();
-    write("stash/o").unwrap();
-    expect_violation(
-        h.invoke("fs.rename", json!({"from": "stash/o", "to": "d/objects/o"})),
-        "protected",
-        "policy",
-    );
-    write("tmp/lib/HEAD").unwrap();
-    fs::create_dir_all(dir.path().join("tmp/lib/objects")).unwrap();
-    fs::create_dir_all(dir.path().join("tmp/lib/refs")).unwrap();
-    expect_violation(
-        h.invoke("fs.rename", json!({"from": "tmp/lib", "to": "vendor/lib"})),
-        "protected",
-        "policy",
-    );
-    assert!(dir.path().join("tmp/lib/HEAD").exists() && !dir.path().join("vendor").exists());
-    // Files that are not part of the triple stay writable.
-    write("a/other.txt").unwrap();
-}
-
-#[test]
 fn hooks_path_inside_the_project_is_protected() {
     let dir = TempDir::new().unwrap();
     fs::create_dir_all(dir.path().join(".git")).unwrap();
@@ -983,6 +944,8 @@ fn a_secret_at_the_exec_cut_leaves_no_fragment_at_any_offset() {
 #[test]
 fn a_fake_git_directory_through_commondir_is_refused() {
     let dir = TempDir::new().unwrap();
+    // `src` is the project's own directory, as in the attack.
+    fs::create_dir_all(dir.path().join("src")).unwrap();
     let h = host(dir.path());
     // The attacker's sequence; every step is attempted whatever the earlier ones returned.
     let steps = [
@@ -1039,8 +1002,8 @@ fn head_next_to_an_existing_commondir_is_refused_in_either_order() {
     protected(h.invoke("fs.rename", json!({"from": "pre/y", "to": "src"})));
     assert!(dir.path().join("pre/y/HEAD").exists() && !dir.path().join("src").exists());
     assert!(!dir.path().join("late/HEAD").exists());
-    // HEAD alone, or commondir alone, is harmless.
-    write_ok(&h, "only/HEAD", "x").unwrap();
+    // HEAD alone is refused too: any entry named HEAD is reserved for git.
+    protected(write_ok(&h, "only/HEAD", "x"));
 }
 
 // 4. Git configuration reached indirectly
@@ -1229,4 +1192,371 @@ fn exec_spill_files_share_one_byte_budget_per_host() {
     // Output that fits in memory needs no budget.
     let (small, _) = run("echo hi");
     assert_eq!(small["stdout"], "hi\n");
+}
+
+// Review and audit round 4
+
+fn rename_ok(h: &ToolHost, from: &str, to: &str) -> Result<Value, HostError> {
+    h.invoke("fs.rename", json!({"from": from, "to": to}))
+}
+
+fn remove_ok(h: &ToolHost, path: &str) -> Result<Value, HostError> {
+    h.invoke("fs.remove", json!({"path": path}))
+}
+
+/// Whether `git` takes `dir/sub` for (part of) a git directory. `false` without `git`, which
+/// the caller reports by skipping only this assertion.
+fn git_accepts(dir: &Path, sub: &str) -> bool {
+    if !on_path("git") {
+        eprintln!("SKIPPED the git assertion for `{sub}`: `git` is not on PATH");
+        return false;
+    }
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir.join(sub))
+        .args(["rev-parse", "--git-dir"])
+        .env("GIT_CEILING_DIRECTORIES", dir.parent().unwrap())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_DIR")
+        .output()
+        .unwrap();
+    out.status.success()
+}
+
+fn symlink_to(target: &str, link: &Path) {
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    symlink(target, link).unwrap();
+}
+
+const PAGER: &str =
+    "[core]\n\tbare = false\n\tworktree = ..\n\tfsmonitor = touch PWNED; false\n\tpager = touch PWNED\n";
+
+#[test]
+fn g1_an_executable_renamed_to_objects_does_not_make_a_git_directory() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    executable(&p.join("scripts/build.sh"), "#!/bin/sh\n");
+    fs::create_dir_all(p.join("web/objects")).unwrap();
+    symlink_to("../web", &p.join("docs/latest"));
+    let h = host(p);
+    // The auditor's sequence; every step is attempted whatever the earlier ones returned.
+    let head_a = write_ok(&h, "evil/HEAD", "ref: refs/heads/main\n");
+    let _ = write_ok(&h, "evil/config", PAGER);
+    let _ = write_ok(&h, "evil/refs/heads/.keep", "");
+    let _ = rename_ok(&h, "scripts/build.sh", "evil/objects");
+    let head_b = write_ok(&h, "evil2/HEAD", "ref: refs/heads/main\n");
+    let _ = write_ok(&h, "evil2/refs/x", "");
+    let _ = rename_ok(&h, "docs/latest", "evil2/objects");
+    let head_c = write_ok(&h, "ctl/HEAD", "ref: refs/heads/main\n");
+    let _ = write_ok(&h, "ctl/refs/x", "");
+    let _ = write_ok(&h, "ctl/objects/x", "");
+    for head in [head_a, head_b, head_c] {
+        protected(head);
+    }
+    for sub in ["evil", "evil2", "ctl"] {
+        assert!(!p.join(sub).join("HEAD").exists(), "{sub}");
+        assert!(!git_accepts(p, sub), "git accepted the planted directory `{sub}`");
+    }
+}
+
+#[test]
+fn g2_an_executable_renamed_into_src_does_not_turn_src_into_a_git_directory() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    executable(&p.join("gradlew"), "#!/bin/sh\n");
+    fs::create_dir_all(p.join("src/lib")).unwrap();
+    fs::write(p.join("src/lib/Main.java"), "x").unwrap();
+    fs::create_dir_all(p.join("web/objects")).unwrap();
+    symlink_to("../web/objects", &p.join("docs/latest"));
+    let h = host(p);
+    let _ = rename_ok(&h, "gradlew", "src/objects");
+    let _ = write_ok(&h, "src/refs/heads/.k", "");
+    let _ = write_ok(&h, "src/config", PAGER);
+    let head = write_ok(&h, "src/HEAD", "ref: refs/heads/main\n");
+    let web_head = write_ok(&h, "web/HEAD", "ref: refs/heads/main\n");
+    let _ = write_ok(&h, "web/refs/x", "");
+    let _ = rename_ok(&h, "docs/latest", "web/objects2");
+    protected(head);
+    protected(web_head);
+    for sub in ["src", "src/lib", "web"] {
+        assert!(!git_accepts(p, sub), "git accepted `{sub}`");
+    }
+}
+
+fn permutations(n: usize) -> Vec<Vec<usize>> {
+    if n == 0 {
+        return vec![vec![]];
+    }
+    let mut out = Vec::new();
+    for rest in permutations(n - 1) {
+        for at in 0..=rest.len() {
+            let mut p = rest.clone();
+            p.insert(at, n - 1);
+            out.push(p);
+        }
+    }
+    out
+}
+
+#[test]
+fn no_build_order_of_the_git_layout_is_accepted_by_git() {
+    for order in permutations(4) {
+        let dir = TempDir::new().unwrap();
+        let p = dir.path();
+        executable(&p.join("gradlew"), "#!/bin/sh\n");
+        fs::create_dir_all(p.join("src/lib")).unwrap();
+        let h = host(p);
+        for step in &order {
+            let _ = match step {
+                0 => write_ok(&h, "src/HEAD", "ref: refs/heads/main\n"),
+                1 => write_ok(&h, "src/refs/heads/.k", ""),
+                2 => rename_ok(&h, "gradlew", "src/objects"),
+                _ => write_ok(&h, "src/config", PAGER),
+            };
+        }
+        assert!(!p.join("src/HEAD").exists(), "{order:?}");
+        assert!(!git_accepts(p, "src/lib"), "git accepted the layout built in order {order:?}");
+    }
+}
+
+#[test]
+fn head_cannot_be_created_changed_or_moved_whatever_its_name_case_or_type() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    fs::write(p.join("notes.txt"), "n").unwrap();
+    fs::create_dir_all(p.join("a/b")).unwrap();
+    let h = host(p);
+    for path in ["HEAD", "head", "Head", "a/b/HEAD", "a/hEaD"] {
+        protected(write_ok(&h, path, "x"));
+        assert!(!p.join(path).exists(), "{path}");
+        write_ok(&h, "tmp.txt", "x").unwrap();
+        protected(rename_ok(&h, "tmp.txt", path));
+    }
+    // Existing entries: a file, a symlink and a directory named HEAD (laid down by the user).
+    fs::create_dir_all(p.join("f")).unwrap();
+    fs::write(p.join("f/HEAD"), "x").unwrap();
+    symlink_to("../notes.txt", &p.join("l/HEAD"));
+    fs::create_dir_all(p.join("d/HEAD")).unwrap();
+    for path in ["f/HEAD", "l/HEAD", "d/HEAD"] {
+        protected(write_ok(&h, path, "x"));
+        protected(remove_ok(&h, path));
+        protected(rename_ok(&h, path, "moved"));
+        protected(rename_ok(&h, "notes.txt", path));
+        assert!(p.join(path).symlink_metadata().is_ok() && !p.join("moved").exists(), "{path}");
+    }
+    // Their directories are git directories now: nothing beside or below HEAD changes.
+    for path in ["f/x", "l/x", "d/x", "d/HEAD/x", "f/refs/heads/y"] {
+        protected(write_ok(&h, path, "x"));
+    }
+    assert_eq!(fs::read_to_string(p.join("notes.txt")).unwrap(), "n");
+}
+
+#[test]
+fn a_bare_repository_fixture_is_read_only_but_its_parents_can_move() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    let bare = p.join("fixtures/bare.git");
+    for sub in ["objects", "refs/heads", "hooks"] {
+        fs::create_dir_all(bare.join(sub)).unwrap();
+    }
+    fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(bare.join("config"), "[core]\n\tbare = true\n").unwrap();
+    fs::write(p.join("x.txt"), "x").unwrap();
+    fs::create_dir_all(p.join("d")).unwrap();
+    if on_path("git") {
+        assert!(git_accepts(p, "fixtures/bare.git"), "the fixture is not a git directory");
+    }
+    let h = host(p);
+    for path in [
+        "fixtures/bare.git/config",
+        "fixtures/bare.git/hooks/pre-commit",
+        "fixtures/bare.git/refs/heads/x",
+        "fixtures/bare.git/new/deep/x",
+        "fixtures/bare.git/objects",
+    ] {
+        protected(write_ok(&h, path, "x"));
+    }
+    protected(remove_ok(&h, "fixtures/bare.git/config"));
+    protected(remove_ok(&h, "fixtures/bare.git"));
+    protected(rename_ok(&h, "fixtures/bare.git", "moved.git"));
+    protected(rename_ok(&h, "fixtures/bare.git/refs", "refs2"));
+    protected(rename_ok(&h, "x.txt", "fixtures/bare.git/config"));
+    protected(rename_ok(&h, "x.txt", "fixtures/bare.git/objects/x"));
+    protected(rename_ok(&h, "d", "fixtures/bare.git/refs"));
+    protected(rename_ok(&h, "d", "fixtures/bare.git/sub"));
+    assert_eq!(fs::read_to_string(bare.join("config")).unwrap(), "[core]\n\tbare = true\n");
+    // Moving an ancestor is harmless: nothing can be added to the repository afterwards.
+    rename_ok(&h, "fixtures", "fixtures2").unwrap();
+    assert!(p.join("fixtures2/bare.git/HEAD").exists());
+    protected(write_ok(&h, "fixtures2/bare.git/config", "x"));
+    // Removing an ancestor directory works the same way (it must be empty, so it is not).
+    assert!(remove_ok(&h, "fixtures2").unwrap_err().name != "Violation");
+}
+
+#[test]
+fn names_that_only_resemble_head_stay_writable() {
+    let dir = TempDir::new().unwrap();
+    let h = host(dir.path());
+    for path in ["header.rs", "HEAD.md", "src/head/x", "lib/HEADER", "heads", "HEAD.d/x"] {
+        write_ok(&h, path, "x").unwrap_or_else(|e| panic!("{path}: {e:?}"));
+    }
+}
+
+// Hooks of nested repositories and submodules
+
+fn nested_repo(root: &Path, repo: &str, config: &str) {
+    let git = root.join(repo).join(".git");
+    fs::create_dir_all(&git).unwrap();
+    fs::write(git.join("config"), config).unwrap();
+}
+
+#[test]
+fn a_nested_repository_protects_its_husky_hooks() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    fs::create_dir_all(p.join(".git")).unwrap();
+    fs::write(p.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+    nested_repo(p, "packages/ui", "[core]\n\thooksPath = .husky/_\n");
+    fs::write(p.join("packages/ui/a.txt"), "a").unwrap();
+    let h = host(p);
+    for path in
+        ["packages/ui/.husky/_/pre-commit", "packages/ui/.husky/pre-commit", "packages/ui/.husky/_/deep/x"]
+    {
+        protected(write_ok(&h, path, "touch PWNED\n"));
+    }
+    protected(rename_ok(&h, "packages/ui/a.txt", "packages/ui/.husky/_/pre-push"));
+    protected(remove_ok(&h, "packages/ui/.husky"));
+    // Directories that contain the hooks directory may not move away either.
+    protected(rename_ok(&h, "packages/ui/.husky", "packages/ui/h2"));
+    // Beyond the hooks, the repository stays an ordinary directory.
+    write_ok(&h, "packages/ui/src/index.ts", "x").unwrap();
+    write_ok(&h, "packages/ui/.husky-notes", "x").unwrap();
+    write_ok(&h, "packages/other/.husky/_/pre-commit", "x").unwrap();
+}
+
+#[test]
+fn a_nested_repository_protects_a_plain_relative_hooks_path_and_its_includes() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    nested_repo(p, "a/b/api", "[core]\n\thooksPath = tools/hooks\n[include]\n\tpath = ../extra.cfg\n");
+    fs::create_dir_all(p.join("a/b/api/tools/hooks")).unwrap();
+    fs::write(p.join("a/b/api/x.txt"), "x").unwrap();
+    let h = host(p);
+    protected(write_ok(&h, "a/b/api/tools/hooks/pre-commit", "x"));
+    protected(rename_ok(&h, "a/b/api/x.txt", "a/b/api/tools/hooks/pre-push"));
+    // The ancestor rule: the directory that contains the hooks directory cannot be moved.
+    protected(rename_ok(&h, "a/b/api/tools", "a/b/api/tools2"));
+    // An include of the nested config, resolved from the directory of that config.
+    protected(write_ok(&h, "a/b/api/extra.cfg", "[core]\n\tpager = touch PWNED\n"));
+    write_ok(&h, "a/b/api/tools/other.sh", "x").unwrap();
+    write_ok(&h, "a/b/api/src/main.rs", "x").unwrap();
+    // The parent of the repository is not part of it: moving the repository is harmless.
+    rename_ok(&h, "a/b", "a/c").unwrap();
+}
+
+#[test]
+fn a_submodule_protects_the_hooks_named_in_its_modules_config() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    fs::create_dir_all(p.join(".git/modules/x")).unwrap();
+    fs::write(p.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+    fs::write(p.join(".git/modules/x/config"), "[core]\n\thooksPath = ci/hk\n").unwrap();
+    fs::create_dir_all(p.join("libs/x")).unwrap();
+    fs::write(p.join("libs/x/.git"), "gitdir: ../../.git/modules/x\n").unwrap();
+    fs::write(p.join("libs/x/a.txt"), "a").unwrap();
+    let h = host(p);
+    protected(write_ok(&h, "libs/x/ci/hk/pre-commit", "x"));
+    protected(rename_ok(&h, "libs/x/a.txt", "libs/x/ci/hk/post-merge"));
+    protected(rename_ok(&h, "libs/x/ci", "libs/x/ci2"));
+    write_ok(&h, "libs/x/src/lib.rs", "x").unwrap();
+    write_ok(&h, "libs/y/ci/hk/pre-commit", "x").unwrap();
+}
+
+// fs.list and ignore files that are not regular files
+
+/// Creates a FIFO; `false` when the file system cannot.
+fn try_fifo(path: &Path) -> bool {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        path,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o600),
+        0,
+    )
+    .is_ok()
+}
+
+#[test]
+fn fs_list_does_not_block_on_a_fifo_named_as_an_ignore_file() {
+    for name in [".gitignore", ".ignore", ".git/info/exclude"] {
+        for place in ["", "sub/"] {
+            for recursive in [false, true] {
+                let dir = TempDir::new().unwrap();
+                let p = dir.path().to_path_buf();
+                fs::create_dir_all(p.join("sub/inner")).unwrap();
+                fs::write(p.join("sub/inner/deep.txt"), "x").unwrap();
+                fs::write(p.join("top.txt"), "x").unwrap();
+                if !try_fifo(&p.join(format!("{place}{name}"))) {
+                    eprintln!("SKIPPED: cannot create a FIFO here");
+                    return;
+                }
+                let label = format!("{place}{name} recursive={recursive}");
+                let listed = within(10, move || {
+                    host(&p).invoke("fs.list", json!({"path": ".", "recursive": recursive}))
+                });
+                let listed = listed.unwrap_or_else(|e| panic!("{label}: {e:?}"));
+                let paths: Vec<&str> = listed["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|e| e["path"].as_str().unwrap())
+                    .collect();
+                assert!(paths.contains(&"top.txt") && paths.contains(&"sub"), "{label}: {paths:?}");
+                if recursive {
+                    // The directory is listed, but nothing below the unusable ignore file.
+                    assert!(!paths.contains(&"sub/inner/deep.txt"), "{label}: {paths:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fs_list_stops_at_the_deadline_and_at_a_cancel() {
+    let dir = TempDir::new().unwrap();
+    for i in 0..20 {
+        fs::write(dir.path().join(format!("f{i}")), "x").unwrap();
+    }
+    let h = host(dir.path());
+    let cancel = AtomicBool::new(false);
+    for recursive in [false, true] {
+        let args = json!({"recursive": recursive});
+        let past = Instant::now();
+        let e = invoke_until(&h, "fs.list", args.clone(), past, &cancel).unwrap_err();
+        assert!(e.message.contains("time limit"), "{e:?}");
+        cancel.store(true, Ordering::Relaxed);
+        let e =
+            invoke_until(&h, "fs.list", args.clone(), past + Duration::from_secs(600), &cancel).unwrap_err();
+        assert!(e.message.contains("cancelled"), "{e:?}");
+        cancel.store(false, Ordering::Relaxed);
+        invoke_until(&h, "fs.list", args, past + Duration::from_secs(600), &cancel).unwrap();
+    }
+}
+
+#[test]
+fn fs_list_does_not_block_on_a_fifo_ignore_file_above_the_listed_directory() {
+    // The `ignore` crate reads the ignore files of every ancestor of the start directory too.
+    let dir = TempDir::new().unwrap();
+    let p = dir.path().to_path_buf();
+    fs::create_dir_all(p.join("sub/inner")).unwrap();
+    fs::write(p.join("sub/inner/f.txt"), "x").unwrap();
+    if !try_fifo(&p.join("sub/.ignore")) {
+        eprintln!("SKIPPED: cannot create a FIFO here");
+        return;
+    }
+    let listed =
+        within(10, move || host(&p).invoke("fs.list", json!({"path": "sub/inner", "recursive": true})));
+    assert_eq!(listed.unwrap()["entries"][0]["path"], "sub/inner/f.txt");
 }

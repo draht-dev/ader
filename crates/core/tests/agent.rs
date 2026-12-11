@@ -83,6 +83,7 @@ struct Harness {
     dir: TempDir,
     config: Config,
     redactor: Option<Redactor>,
+    spill_allowance: Option<u64>,
 }
 
 struct Run {
@@ -93,7 +94,12 @@ struct Run {
 
 impl Harness {
     fn new() -> Self {
-        Self { dir: tempfile::tempdir().unwrap(), config: Config::default(), redactor: None }
+        Self {
+            dir: tempfile::tempdir().unwrap(),
+            config: Config::default(),
+            redactor: None,
+            spill_allowance: None,
+        }
     }
 
     fn path(&self) -> &Path {
@@ -110,6 +116,9 @@ impl Harness {
         let mut agent = Agent::new(Box::new(provider), Box::new(QuickJs));
         if let Some(r) = &self.redactor {
             agent = agent.with_redactor(r.clone());
+        }
+        if let Some(bytes) = self.spill_allowance {
+            agent = agent.with_spill_allowance(bytes);
         }
         let task = Task { prompt: "do the task", project_root: self.path(), config: &self.config, session };
         let mut events = Vec::new();
@@ -965,4 +974,26 @@ fn an_unusable_audit_log_is_reported_once_and_the_task_still_runs() {
         })
         .collect();
     assert_eq!(warnings.len(), 1, "{:?}", run.events);
+}
+
+#[test]
+fn scripts_of_one_task_share_a_spill_allowance_that_resets_per_task() {
+    let mut h = Harness::new();
+    h.spill_allowance = Some(150_000);
+    let replies = || {
+        vec![
+            ok(script("t1", BIG_OUTPUT)),
+            ok(script("t2", BIG_OUTPUT)),
+            ok(script("t3", BIG_OUTPUT)),
+            ok(done("ok")),
+        ]
+    };
+    let run = h.run(replies());
+    let note = |run: &Run, turn: usize| last_tool_results(&run.requests[turn])[0].1.to_owned();
+    assert!(note(&run, 1).contains("Full output: .ader/tmp/"), "{}", note(&run, 1));
+    assert!(note(&run, 2).contains("First 50000 bytes kept in .ader/tmp/"), "{}", note(&run, 2));
+    assert!(note(&run, 3).ends_with("The full output could not be kept."), "{}", note(&run, 3));
+
+    let run = h.run(replies());
+    assert!(note(&run, 1).contains("Full output: .ader/tmp/"), "{}", note(&run, 1));
 }

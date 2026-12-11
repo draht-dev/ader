@@ -4,7 +4,8 @@
 //! Everything is a bounded text parse; git itself is never run. Read on every path check, so a
 //! change by the user takes effect at once.
 //!
-//! Followed: `.git/config`; a `.git` file (`gitdir: <path>`, worktrees and submodules) and the
+//! Followed, for the project root and for every nested repository or submodule above the
+//! target of a call: `.git/config`; a `.git` file (`gitdir: <path>`, worktrees and submodules) and the
 //! `commondir` of that git directory with the config files there; the user's global config
 //! (`$GIT_CONFIG_GLOBAL`, else `$XDG_CONFIG_HOME/git/config` or `~/.config/git/config`, and
 //! `~/.gitconfig`); `include.path` entries, one level deep, relative to the including file.
@@ -46,60 +47,97 @@ impl GitPaths {
     }
 }
 
-pub fn collect(sb: &Sandbox, env: &dyn Fn(&str) -> Option<OsString>) -> GitPaths {
+/// Protected paths for a write, removal or rename at `target`: those of the project root's
+/// repository and of every nested repository or submodule on the way from `target` up to the
+/// root (the nearest `.git` file or directory of each ancestor level), since `git` run there
+/// uses that repository's own hooks. Cost: one `stat` per ancestor level, and for a level that
+/// is a repository the reads of its `.git` file, `commondir`, up to three config files and the
+/// files they include, each at most [`MAX_CONFIG_BYTES`]; the global configs are read once.
+pub fn collect_for(sb: &Sandbox, target: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> GitPaths {
     let root = sb.root();
-    let mut configs: Vec<PathBuf> = Vec::new();
     let mut found = GitPaths::default();
 
-    // The project's own git directory.
-    let dot_git = root.join(".git");
+    // The user's global config applies to every repository.
+    let mut global = Settings::default();
+    for config in global_configs(env) {
+        scan_config(sb, &config, env, &mut global);
+    }
+    found.files.extend(global.files.iter().cloned());
+
+    let nested = target.ancestors().skip(1).take_while(|a| *a != root && a.starts_with(root));
+    for repo in std::iter::once(root).chain(nested) {
+        repo_paths(sb, repo, repo == root, &global, env, &mut found);
+    }
+    found
+}
+
+/// `core.hooksPath` values (as written) and included files inside the project.
+#[derive(Default)]
+struct Settings {
+    hooks: Vec<String>,
+    files: Vec<PathBuf>,
+}
+
+/// Adds what the repository at `repo` protects. The root always counts (the global config
+/// applies even without a `.git`); a nested level only if it has a `.git`.
+fn repo_paths(
+    sb: &Sandbox,
+    repo: &Path,
+    is_root: bool,
+    global: &Settings,
+    env: &dyn Fn(&str) -> Option<OsString>,
+    found: &mut GitPaths,
+) {
+    let root = sb.root();
+    let dot_git = repo.join(".git");
     let git_dir = match fs::metadata(&dot_git) {
         Ok(meta) if meta.is_dir() => Some(dot_git),
         Ok(meta) if meta.is_file() => read_text(&dot_git)
             .as_deref()
             .and_then(gitdir_line)
-            .and_then(|line| resolve_in(sb, root, &line, env)),
-        _ => None,
+            .and_then(|line| resolve_in(sb, repo, &line, env)),
+        Ok(_) => None,
+        Err(_) if is_root => None,
+        Err(_) => return,
     };
+    let mut local = Settings::default();
     if let Some(dir) = git_dir {
         let common = read_text(&dir.join("commondir"))
             .and_then(|text| text.lines().next().map(|l| l.trim().to_owned()))
             .filter(|line| !line.is_empty())
             .and_then(|line| resolve_in(sb, &dir, &line, env))
             .unwrap_or_else(|| dir.clone());
-        configs.push(common.join("config"));
-        configs.push(dir.join("config"));
-        configs.push(dir.join("config.worktree"));
+        for config in [common.join("config"), dir.join("config"), dir.join("config.worktree")] {
+            scan_config(sb, &config, env, &mut local);
+        }
         found.dirs.extend([dir, common].into_iter().filter(|d| d.starts_with(root)));
     }
+    found.files.extend(local.files);
 
-    // The user's global config.
-    configs.extend(global_configs(env));
-    configs.dedup();
-
-    let mut hooks_dirs = Vec::new();
-    for config in configs {
-        let Some(text) = read_text(&config) else { continue };
-        hooks_dirs.extend(hooks_path_setting(&text).and_then(|v| resolve_in(sb, root, &v, env)));
-        let base = config.parent().unwrap_or(root).to_path_buf();
-        for include in include_paths(&text) {
-            let Some(target) = resolve_in(sb, &base, &include, env) else { continue };
-            // One level: what the included file includes is not followed.
-            if let Some(text) = read_text(&target) {
-                hooks_dirs.extend(hooks_path_setting(&text).and_then(|v| resolve_in(sb, root, &v, env)));
-            }
-            if target.starts_with(root) {
-                found.files.push(target);
-            }
-        }
-    }
-    for dir in hooks_dirs.into_iter().filter(|d| d.starts_with(root)) {
+    let values = local.hooks.iter().chain(&global.hooks);
+    for dir in values.filter_map(|v| resolve_in(sb, repo, v, env)).filter(|d| d.starts_with(root)) {
         // husky keeps the hooks in `_` as stubs that run the scripts one level up.
-        let parent = dir.parent().filter(|p| dir.file_name().is_some_and(|n| n == "_") && *p != root);
+        let parent = dir.parent().filter(|p| dir.file_name().is_some_and(|n| n == "_") && *p != repo);
         found.dirs.extend(parent.map(Path::to_path_buf));
         found.dirs.push(dir);
     }
-    found
+}
+
+/// Reads one config file: its hooks path, and the files it includes (one level deep: their own
+/// includes are not followed) with their hooks paths.
+fn scan_config(sb: &Sandbox, config: &Path, env: &dyn Fn(&str) -> Option<OsString>, out: &mut Settings) {
+    let Some(text) = read_text(config) else { return };
+    out.hooks.extend(hooks_path_setting(&text));
+    let base = config.parent().unwrap_or(sb.root());
+    for include in include_paths(&text) {
+        let Some(target) = resolve_in(sb, base, &include, env) else { continue };
+        if let Some(text) = read_text(&target) {
+            out.hooks.extend(hooks_path_setting(&text));
+        }
+        if target.starts_with(sb.root()) {
+            out.files.push(target);
+        }
+    }
 }
 
 fn global_configs(env: &dyn Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
@@ -258,7 +296,7 @@ mod tests {
         let sb = sandbox(&root);
         let home_value = home.clone().into_os_string();
         let env = move |name: &str| (name == "HOME").then(|| home_value.clone());
-        let found = collect(&sb, &env);
+        let found = collect_for(&sb, sb.root(), &env);
         let root = sb.root();
         for dir in ["xdg-hooks", "shared-hooks", "inc-hooks"] {
             assert!(found.touches(&root.join(dir).join("pre-commit")), "{dir}: {found:?}");
@@ -276,7 +314,7 @@ mod tests {
             "HOME" => Some(home_value.clone()),
             _ => None,
         };
-        let found = collect(&sb, &env);
+        let found = collect_for(&sb, sb.root(), &env);
         assert!(found.touches(&root.join("only-hooks/x")));
         assert!(!found.touches(&root.join("xdg-hooks/x")) && !found.touches(&root.join("inc.cfg")));
     }
@@ -300,7 +338,7 @@ mod tests {
             let sb = sandbox(&root);
             let value = fifo.into_os_string();
             let env = move |name: &str| (name == "GIT_CONFIG_GLOBAL").then(|| value.clone());
-            let _ = tx.send(collect(&sb, &env).dirs.len());
+            let _ = tx.send(collect_for(&sb, sb.root(), &env).dirs.len());
         });
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)).expect("blocked"), 0);
     }

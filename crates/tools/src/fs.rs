@@ -4,15 +4,17 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use ader_engine::HostError;
+use ader_engine::{CallContext, HostError};
 use ader_hooks::{open_nonblocking, open_regular, Redactor, Violation, ViolationKind};
 use ignore::WalkBuilder;
 use serde_json::{json, Value};
 
 use crate::args::{Args, Spec};
-use crate::paths::{Planted, Sandbox};
+use crate::paths::Sandbox;
 
 /// At most this many entries come back from `fs.list`.
 const MAX_LIST_ENTRIES: usize = 5000;
@@ -222,7 +224,6 @@ pub fn write_policy(sb: &Sandbox, args: &Value) -> Result<WriteReq, HostError> {
     let a = Args::parse(&WRITE, args)?;
     let (raw, content) = (a.string("path")?, a.string("content")?);
     let path = sb.check_write(&raw, true)?;
-    sb.check_not_git_dir(&raw, &path, Planted::File, None)?;
     Ok(WriteReq { shown: sb.display(&path), path, content })
 }
 
@@ -331,11 +332,6 @@ pub fn rename_policy(sb: &Sandbox, args: &Value) -> Result<RenameReq, HostError>
     let a = Args::parse(&RENAME, args)?;
     let (raw_from, raw_to) = (a.string("from")?, a.string("to")?);
     let (from, to) = (sb.check_write(&raw_from, false)?, sb.check_write(&raw_to, false)?);
-    let kind = match fs::symlink_metadata(&from) {
-        Ok(meta) if meta.is_dir() => Planted::Dir,
-        _ => Planted::File,
-    };
-    sb.check_not_git_dir(&raw_to, &to, kind, Some(&from))?;
     Ok(RenameReq { shown: format!("{} -> {}", sb.display(&from), sb.display(&to)), from, to })
 }
 
@@ -367,19 +363,64 @@ pub fn list_policy(sb: &Sandbox, args: &Value) -> Result<ListReq, HostError> {
     Ok(ListReq { shown: sb.display(&path), path, recursive })
 }
 
-pub fn list_body(sb: &Sandbox, req: ListReq) -> Result<Value, HostError> {
+/// Ignore files the `ignore` crate reads in a directory. It opens them with a blocking open,
+/// so a FIFO named like one would stall the listing.
+const IGNORE_FILES: [&str; 3] = [".gitignore", ".ignore", ".git/info/exclude"];
+
+/// Whether every ignore file of `dir` is missing or a regular file (not a link to one).
+fn ignore_files_are_safe(dir: &Path) -> bool {
+    IGNORE_FILES.iter().all(|name| match fs::symlink_metadata(dir.join(name)) {
+        Ok(meta) => meta.is_file(),
+        // `.git` of a submodule is a file: there is no `.git/info/exclude` below it.
+        Err(e) => matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory),
+    })
+}
+
+/// Stops a listing that outlived the script or whose task was cancelled.
+fn check_alive(ctx: &CallContext<'_>) -> Result<(), HostError> {
+    if ctx.cancel.load(Ordering::Relaxed) {
+        return Err(HostError::new("fs.list: cancelled"));
+    }
+    if Instant::now() >= ctx.deadline {
+        return Err(HostError::new("fs.list: stopped at the script's time limit"));
+    }
+    Ok(())
+}
+
+pub fn list_body(sb: &Sandbox, req: ListReq, ctx: &CallContext<'_>) -> Result<Value, HostError> {
     let fail =
         |e: &dyn std::fmt::Display| HostError::new(format!("fs.list: cannot list `{}`: {e}", req.shown));
     let mut found: Vec<(String, PathBuf, bool)> = Vec::new();
-    if req.recursive {
+    // The crate also reads the ignore files of every directory above the start, so those count.
+    let walkable = req.recursive && req.path.ancestors().all(ignore_files_are_safe);
+    if walkable {
+        // A directory whose ignore file is not a regular file is listed but not entered: the
+        // check runs before the crate looks into the directory.
+        let unsafe_dirs = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&unsafe_dirs);
         let walker = WalkBuilder::new(&req.path)
             .hidden(false)
             .parents(false)
             .git_global(false)
             .require_git(false)
-            .filter_entry(|e| !(e.depth() > 0 && e.file_name() == ".git"))
+            .filter_entry(move |e| {
+                if e.depth() == 0 {
+                    return true;
+                }
+                if e.file_name() == ".git" {
+                    return false;
+                }
+                if e.file_type().is_some_and(|t| t.is_dir()) && !ignore_files_are_safe(e.path()) {
+                    if let Ok(mut dirs) = record.lock() {
+                        dirs.push(e.path().to_path_buf());
+                    }
+                    return false;
+                }
+                true
+            })
             .build();
         for entry in walker {
+            check_alive(ctx)?;
             let entry = entry.map_err(|e| fail(&e))?;
             if entry.depth() == 0 {
                 continue;
@@ -387,9 +428,16 @@ pub fn list_body(sb: &Sandbox, req: ListReq) -> Result<Value, HostError> {
             let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
             found.push((sb.display(entry.path()), entry.into_path(), is_dir));
         }
+        let entered_not = unsafe_dirs.lock().map(|dirs| dirs.clone()).unwrap_or_default();
+        found.extend(entered_not.into_iter().map(|path| (sb.display(&path), path, true)));
     } else {
         for entry in fs::read_dir(&req.path).map_err(|e| fail(&e))? {
+            check_alive(ctx)?;
             let entry = entry.map_err(|e| fail(&e))?;
+            // A recursive listing that cannot use the ignore files is its first level only.
+            if req.recursive && entry.file_name() == ".git" {
+                continue;
+            }
             let is_dir = entry.file_type().map_err(|e| fail(&e))?.is_dir();
             found.push((sb.display(&entry.path()), entry.path(), is_dir));
         }

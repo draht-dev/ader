@@ -15,13 +15,13 @@ declare const tools: {
       eof: boolean;
       redacted?: true;
     }>;
-    /** Creates or replaces a regular file, creating missing directories. Throws Violation (allow.write, protected, budget.max_file_kb). protected also covers files named commondir or gitdir, config files git includes, and a write that would make a directory look like a git directory (HEAD with objects/ and refs/, or with commondir). */
+    /** Creates or replaces a regular file, creating missing directories. Throws Violation (allow.write, protected, budget.max_file_kb). protected also covers files named commondir or gitdir, config files git includes, git hooks directories (also of nested repositories), files named HEAD and directories that contain one (reserved for git). */
     write(args: { path: string; content: string }): Promise<{ bytes: number }>;
     /** Removes a file, a symlink or an empty directory. Throws Violation (allow.write, protected). */
     remove(args: { path: string }): Promise<{ removed: boolean }>;
     /** Moves a regular file, symlink or directory. Throws Violation (allow.write, protected) for either path. */
     rename(args: { from: string; to: string }): Promise<{ renamed: boolean }>;
-    /** Entries of a directory (default "."), sorted by path; recursive skips .git and honours .gitignore. At most 5000 entries; total is set when more exist. Throws Violation (allow.read). */
+    /** Entries of a directory (default "."), sorted by path; recursive skips .git and honours .gitignore (a directory whose ignore file is not a regular file is listed but not entered). At most 5000 entries; total is set when more exist. Throws Violation (allow.read). */
     list(args: { path?: string; recursive?: boolean }): Promise<{
       entries: { path: string; type: "file" | "dir"; size: number }[];
       truncated: boolean;

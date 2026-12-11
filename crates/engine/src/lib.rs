@@ -67,6 +67,9 @@ pub struct Limits {
     /// Where the complete output of a truncated run is written (created if missing, files are
     /// private to the user). The caller owns cleanup.
     pub spill_dir: PathBuf,
+    /// The most this run may write to its spill file, output and error text together. At the
+    /// limit the file is closed where it is. `0` writes no spill file.
+    pub spill_bytes: u64,
 }
 
 /// JSON values kept between scripts (`store` / `load` in the script).
@@ -78,6 +81,11 @@ pub struct Truncation {
     pub omitted_bytes: u64,
     /// The file with the complete output; `None` when it could not be kept.
     pub full_output: Option<PathBuf>,
+    /// `full_output` holds everything that was cut; `false` when it stops at `spill_bytes` (or
+    /// when there is no file).
+    pub full_output_complete: bool,
+    /// Bytes this run wrote to `full_output`, as counted by the engine, not read from the file.
+    pub written_bytes: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +160,12 @@ pub fn render(outcome: &Outcome) -> String {
     }
     if let Some(cut) = &outcome.truncated {
         match &cut.full_output {
+            Some(path) if !cut.full_output_complete => text.push_str(&format!(
+                "\nOutput truncated: {} bytes omitted. First {} bytes kept in {}",
+                cut.omitted_bytes,
+                cut.written_bytes,
+                path.display()
+            )),
             Some(path) => text.push_str(&format!(
                 "\nOutput truncated: {} bytes omitted. Full output: {}",
                 cut.omitted_bytes,
