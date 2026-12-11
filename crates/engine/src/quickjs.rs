@@ -19,6 +19,7 @@ use rquickjs::{
 };
 use serde_json::{json, Map, Value};
 
+use crate::bound::{self, ERROR_FLOOR};
 use crate::output::{Collected, Sink};
 use crate::source;
 use crate::{CallContext, Engine, ErrorKind, Host, Limits, Outcome, ScriptError, Store, Truncation};
@@ -65,6 +66,7 @@ impl Engine for QuickJs {
             Ok(parsed) => parsed,
             Err(message) => {
                 let error = ScriptError::new(ErrorKind::Source, "SourceError", message);
+                let error = bounded(error, limits.output_bytes.max(ERROR_FLOOR)).0;
                 return outcome(start, Collected::empty(), Some(error));
             }
         };
@@ -105,7 +107,7 @@ impl Engine for QuickJs {
             loop {
                 match requests.recv_timeout(CANCEL_POLL) {
                     Ok(Msg::Call { name, args, reply }) => {
-                        let text = serve(&*host, &name, args, deadline, cancel, &relayed);
+                        let text = serve(&*host, &name, args, deadline, cancel, &relayed, output_cap);
                         // The worker is gone only if it died, which `join` reports.
                         let _ = reply.send(text);
                     }
@@ -155,6 +157,7 @@ fn serve(
     deadline: Instant,
     cancel: &AtomicBool,
     relayed: &AtomicBool,
+    error_cap: usize,
 ) -> String {
     if cancel.load(Ordering::SeqCst) {
         relayed.store(true, Ordering::SeqCst);
@@ -166,7 +169,10 @@ fn serve(
     }
     let reply = match result {
         Ok(Ok(value)) => json!({ "ok": true, "value": value }),
-        Ok(Err(e)) => json!({ "ok": false, "name": e.name, "message": e.message, "fields": e.fields }),
+        Ok(Err(e)) => {
+            let e = bound::bound(&e.name, &e.message, &e.fields, error_cap.max(ERROR_FLOOR));
+            json!({ "ok": false, "name": e.name, "message": e.message, "fields": e.fields })
+        }
         Err(p) => json!({
             "ok": false,
             "name": "Error",
@@ -175,6 +181,21 @@ fn serve(
         }),
     };
     reply.to_string()
+}
+
+/// What the model may see of an error, and the complete text when something was cut.
+struct Full {
+    text: String,
+    omitted: u64,
+}
+
+fn bounded(error: ScriptError, allowance: usize) -> (ScriptError, Option<Full>) {
+    let b = bound::bound(&error.name, &error.message, &error.fields, allowance);
+    let full = (b.omitted > 0).then(|| Full {
+        text: bound::full_text(&error.name, &error.message, &error.fields),
+        omitted: b.omitted,
+    });
+    (ScriptError { name: b.name, message: b.message, fields: b.fields, ..error }, full)
 }
 
 fn outcome(start: Instant, output: Collected, error: Option<ScriptError>) -> Outcome {
@@ -327,7 +348,15 @@ fn execute(job: Job, cancelled: Arc<AtomicBool>) -> Done {
         deadline: job.deadline,
         time: job.time,
     });
-    let error = run_script(&job, &shared).err();
+    let error = run_script(&job, &shared).err().map(|error| {
+        let mut sink = shared.sink.borrow_mut();
+        let allowance = job.output_cap.saturating_sub(sink.kept_len()).max(ERROR_FLOOR);
+        let (error, full) = bounded(error, allowance);
+        if let Some(full) = full {
+            sink.keep_error(&full.text, full.omitted);
+        }
+        error
+    });
     let output = shared.sink.borrow_mut().finish();
     let store = error.is_none().then(|| std::mem::take(&mut *shared.store.borrow_mut()));
     Done { output, error, store }

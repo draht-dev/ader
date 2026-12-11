@@ -1,14 +1,20 @@
 //! `ader.toml`. Every key has a default, so ader runs without a file. See draht-dev/ader#1.
 
 use std::fmt;
-use std::io::ErrorKind;
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Read};
 use std::ops::Range;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
+use rustix::fs::OFlags;
+use rustix::io::Errno;
 use toml_edit::{Document, Item, TableLike};
 
 /// Name of the config file inside the project root.
 const FILE_NAME: &str = "ader.toml";
+/// Larger files are refused before they are parsed.
+const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
 const SECTIONS: &[&str] = &["model", "allow", "budget", "hooks"];
 const MODEL_KEYS: &[&str] = &["use", "effort", "max_tokens"];
@@ -123,19 +129,50 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Reads `<project_root>/ader.toml`; a missing file yields the defaults.
+    /// Reads `<project_root>/ader.toml`; a missing file yields the defaults. Only a regular file
+    /// of at most 1 MiB is read: a FIFO or device would block or never end, and a symbolic link
+    /// could point anywhere.
     pub fn load(project_root: &Path) -> Result<Config, ConfigError> {
         let display_path = Path::new(FILE_NAME);
-        match std::fs::read_to_string(project_root.join(FILE_NAME)) {
-            Ok(text) => Config::parse(&text, display_path),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Config::default()),
-            Err(e) => Err(ConfigError {
-                path: display_path.to_path_buf(),
-                line: None,
-                field: None,
-                message: format!("cannot read file: {e}"),
-            }),
+        let unreadable = |message: String| ConfigError {
+            path: display_path.to_path_buf(),
+            line: None,
+            field: None,
+            message: format!("cannot read file: {message}"),
+        };
+        // `O_NONBLOCK` keeps the open of a FIFO from waiting for a writer; the type is checked
+        // on the descriptor, so nothing can change between the check and the read.
+        let opened = OpenOptions::new()
+            .read(true)
+            .custom_flags((OFlags::NONBLOCK | OFlags::NOFOLLOW).bits() as i32)
+            .open(project_root.join(FILE_NAME));
+        let file = match opened {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Config::default()),
+            Err(e) if e.raw_os_error() == Some(Errno::LOOP.raw_os_error()) => {
+                return Err(unreadable(format!("{FILE_NAME} is a symbolic link; refusing to follow it")))
+            }
+            Err(e) => return Err(unreadable(e.to_string())),
+        };
+        let kind = file.metadata().map_err(|e| unreadable(e.to_string()))?.file_type();
+        if !kind.is_file() {
+            let what = if kind.is_dir() {
+                "a directory"
+            } else if kind.is_fifo() {
+                "a FIFO"
+            } else {
+                "not a file"
+            };
+            return Err(unreadable(format!("{FILE_NAME} is not a regular file (it is {what})")));
         }
+        let mut text = String::new();
+        // One byte more than the limit tells a file at the limit from one above it, even if
+        // the file grows while it is read.
+        file.take(MAX_FILE_BYTES + 1).read_to_string(&mut text).map_err(|e| unreadable(e.to_string()))?;
+        if text.len() as u64 > MAX_FILE_BYTES {
+            return Err(unreadable(format!("{FILE_NAME} is larger than 1 MiB")));
+        }
+        Config::parse(&text, display_path)
     }
 
     /// Parses `text`; `path` is only used to label errors. Absent keys keep their defaults.

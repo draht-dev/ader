@@ -1,7 +1,8 @@
 //! Output collection: the model sees a bounded prefix, a file in the spill directory keeps everything.
 
-use std::fs::{self, DirBuilder, File};
-use std::io::{BufWriter, Write};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{BufWriter, ErrorKind, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 /// Upper bound for the complete output kept on disk, so a printing loop cannot fill the disk.
@@ -16,6 +17,8 @@ pub(crate) struct Sink {
     spill: Spill,
     total: u64,
     entries: u64,
+    /// Bytes cut from error text, which is shown next to the output rather than inside it.
+    extra_omitted: u64,
 }
 
 enum Spill {
@@ -34,25 +37,100 @@ pub(crate) struct Collected {
     pub full_output: Option<PathBuf>,
 }
 
+/// Creates the spill file without following a symlink at `dir`, its parent or the file itself.
+/// A link swapped in between the check and the open still wins; closing that needs `openat`.
 fn create_spill_file(dir: &Path) -> std::io::Result<(File, PathBuf)> {
-    let mut builder = DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(dir)?;
-    // `tempfile` creates the file exclusively with mode 0600.
-    tempfile::Builder::new()
-        .prefix("ader-output-")
-        .suffix(".txt")
-        .rand_bytes(NAME_RANDOM_BYTES)
-        .tempfile_in(dir)?
-        .keep()
-        .map_err(|e| e.error)
+    let refuse = || std::io::Error::new(ErrorKind::PermissionDenied, "spill directory is behind a symlink");
+    let is_link = |path: &Path| match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.file_type().is_symlink()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    };
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if is_link(parent)? {
+            return Err(refuse());
+        }
+    }
+    if is_link(dir)? {
+        return Err(refuse());
+    }
+    // Only the last component: the caller creates the parent.
+    match DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(refuse());
+    }
+    loop {
+        let name: String = std::iter::repeat_with(fastrand::alphanumeric).take(NAME_RANDOM_BYTES).collect();
+        let path = dir.join(format!("ader-output-{name}.txt"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+        {
+            Ok(file) => return Ok((file, path)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 impl Sink {
     pub fn new(cap: usize, spill_dir: PathBuf) -> Self {
-        Self { cap, spill_dir, kept: String::new(), spill: Spill::Idle, total: 0, entries: 0 }
+        Self {
+            cap,
+            spill_dir,
+            kept: String::new(),
+            spill: Spill::Idle,
+            total: 0,
+            entries: 0,
+            extra_omitted: 0,
+        }
+    }
+
+    fn start_spill(&self) -> Spill {
+        let Ok((file, path)) = create_spill_file(&self.spill_dir) else { return Spill::Lost };
+        let mut writer = BufWriter::new(file);
+        match writer.write_all(self.kept.as_bytes()) {
+            Ok(()) => Spill::Writing(writer, path),
+            Err(_) => {
+                drop(writer);
+                let _ = fs::remove_file(&path);
+                Spill::Lost
+            }
+        }
+    }
+
+    /// Bytes of output kept for the model so far.
+    pub fn kept_len(&self) -> usize {
+        self.kept.len()
+    }
+
+    /// Records the complete text of an error that was cut for the model: it goes to the spill
+    /// file after the output, and `omitted` counts the bytes the model does not see.
+    pub fn keep_error(&mut self, full: &str, omitted: u64) {
+        self.extra_omitted += omitted;
+        if matches!(self.spill, Spill::Idle) {
+            self.spill = self.start_spill();
+        }
+        if let Spill::Writing(writer, path) = &mut self.spill {
+            let separator = if self.total == 0 { "" } else { "\n" };
+            if writer
+                .write_all(separator.as_bytes())
+                .and_then(|()| writer.write_all(full.as_bytes()))
+                .is_err()
+            {
+                let path = path.clone();
+                self.spill = Spill::Lost;
+                let _ = fs::remove_file(path);
+            }
+        }
     }
 
     /// Appends `text` on its own line.
@@ -75,20 +153,7 @@ impl Sink {
                 self.total += piece.len() as u64;
                 return Ok(());
             }
-            self.spill = match create_spill_file(&self.spill_dir) {
-                Ok((file, path)) => {
-                    let mut writer = BufWriter::new(file);
-                    match writer.write_all(self.kept.as_bytes()) {
-                        Ok(()) => Spill::Writing(writer, path),
-                        Err(_) => {
-                            drop(writer);
-                            let _ = fs::remove_file(&path);
-                            Spill::Lost
-                        }
-                    }
-                }
-                Err(_) => Spill::Lost,
-            };
+            self.spill = self.start_spill();
             let mut fit = self.cap - self.kept.len();
             while !piece.is_char_boundary(fit) {
                 fit -= 1;
@@ -110,7 +175,7 @@ impl Sink {
     /// without a path.
     pub fn finish(&mut self) -> Collected {
         let text = std::mem::take(&mut self.kept);
-        let omitted_bytes = self.total - text.len() as u64;
+        let omitted_bytes = self.total - text.len() as u64 + self.extra_omitted;
         let full_output = match std::mem::replace(&mut self.spill, Spill::Lost) {
             Spill::Writing(mut writer, path) => match writer.flush() {
                 Ok(()) => Some(path),

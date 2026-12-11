@@ -308,3 +308,53 @@ fn duplicate_keys_and_integer_overflow_name_the_field() {
 fn effort_levels_are_exported() {
     assert_eq!(ader_config::EFFORT_LEVELS, ["low", "medium", "high", "xhigh", "max"]);
 }
+
+/// `Config::load` on a worker thread, so that a hang is a test failure and not a stuck run.
+fn load_within(dir: &Path, limit: std::time::Duration) -> Option<Result<Config, ConfigError>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let dir = dir.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = tx.send(Config::load(&dir));
+    });
+    rx.recv_timeout(limit).ok()
+}
+
+#[test]
+fn a_fifo_in_place_of_the_file_is_refused_without_blocking() {
+    use rustix::fs::{mknodat, FileType, Mode, CWD};
+    let dir = temp_project("fifo");
+    if mknodat(CWD, dir.join("ader.toml"), FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).is_err() {
+        eprintln!("skipped: cannot create a FIFO here");
+        fs::remove_dir_all(dir).expect("cleanup");
+        return;
+    }
+    let result = load_within(&dir, std::time::Duration::from_secs(5));
+    fs::remove_dir_all(&dir).expect("cleanup");
+    let e = result.expect("Config::load hung on a FIFO").expect_err("a FIFO is not a config file");
+    assert!(e.message.contains("not a regular file"), "{e}");
+    assert_eq!((e.line, e.field.as_deref()), (None, None));
+}
+
+#[test]
+fn a_symlinked_file_is_refused() {
+    let dir = temp_project("symlink");
+    fs::write(dir.join("real.toml"), "[budget]\ntokens = 5\n").expect("write");
+    std::os::unix::fs::symlink(dir.join("real.toml"), dir.join("ader.toml")).expect("symlink");
+    let e = Config::load(&dir).expect_err("must fail");
+    fs::remove_dir_all(dir).expect("cleanup");
+    assert!(e.message.contains("symbolic link"), "{e}");
+}
+
+#[test]
+fn a_file_above_one_mebibyte_is_refused() {
+    let dir = temp_project("big");
+    let comment = "# padding\n";
+    let fits = comment.repeat(1024 * 1024 / comment.len());
+    fs::write(dir.join("ader.toml"), &fits).expect("write");
+    assert_eq!(Config::load(&dir).expect("just under the limit"), Config::default());
+    fs::write(dir.join("ader.toml"), format!("{fits}{}", "#".repeat(1024 * 1024 - fits.len() + 1)))
+        .expect("write");
+    let e = Config::load(&dir).expect_err("must fail");
+    fs::remove_dir_all(dir).expect("cleanup");
+    assert!(e.message.contains("1 MiB"), "{e}");
+}

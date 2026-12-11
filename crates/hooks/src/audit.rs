@@ -1,18 +1,17 @@
 //! Append-only audit log of host calls: `<project>/.ader/audit.jsonl`.
 
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rustix::fs::OFlags;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use crate::redact::Redactor;
-use crate::state::state_dir;
+use crate::state::{open_regular, state_dir};
 
 /// One line of the audit log.
 #[derive(Debug, Clone, Serialize)]
@@ -44,18 +43,42 @@ pub enum Outcome {
 pub struct AuditLog {
     root: PathBuf,
     path: PathBuf,
-    lock: Mutex<()>,
+    limit: u64,
+    state: Mutex<LogState>,
+}
+
+#[derive(Debug, Default)]
+struct LogState {
+    /// Bytes this run has appended.
+    written: u64,
+    /// The limit was reached and the closing line is out: nothing more is written.
+    full: bool,
+    /// Why logging was switched off for the rest of the run.
+    disabled: Option<String>,
 }
 
 /// One entry is at most this many bytes of JSON; larger ones are logged without arguments.
 pub const MAX_ENTRY_BYTES: usize = 4096;
 
+/// At most this many bytes are appended per run, so a script that makes millions of calls
+/// cannot fill the disk through the log.
+pub const MAX_LOG_BYTES: u64 = 8 << 20;
+
+/// Room kept for the closing `log_full` line.
+const FULL_LINE_RESERVE: u64 = 256;
+
 impl AuditLog {
     pub fn new(project_root: &std::path::Path) -> Self {
+        Self::with_limit(project_root, MAX_LOG_BYTES)
+    }
+
+    /// Like [`AuditLog::new`] with another per-run limit; for tests and unusual setups.
+    pub fn with_limit(project_root: &std::path::Path, limit_bytes: u64) -> Self {
         Self {
             root: project_root.to_path_buf(),
             path: project_root.join(".ader").join("audit.jsonl"),
-            lock: Mutex::new(()),
+            limit: limit_bytes,
+            state: Mutex::new(LogState::default()),
         }
     }
 
@@ -63,8 +86,15 @@ impl AuditLog {
         &self.path
     }
 
+    /// Why logging is off for this run, if it is: the log is not a regular file (a FIFO or
+    /// device a script put there). The caller can report it once.
+    pub fn disabled(&self) -> Option<String> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).disabled.clone()
+    }
+
     /// Appends one line. Failures are ignored: a broken log must not fail the host call.
-    /// Nothing is written when `.ader` or the log is a symlink.
+    /// Nothing is written when `.ader` or the log is a symlink or not a regular file (that
+    /// switches the log off for the run, see [`AuditLog::disabled`]), nor past the size limit.
     pub fn record(&self, entry: &AuditEntry) {
         let Ok(mut line) = serde_json::to_string(entry) else { return };
         if line.len() > MAX_ENTRY_BYTES {
@@ -74,17 +104,40 @@ impl AuditLog {
             line = slim_line;
         }
         line.push('\n');
-        let _guard = self.lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.full || state.disabled.is_some() {
+            return;
+        }
         if state_dir(&self.root).is_err() {
             return;
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
-            .open(&self.path);
-        if let Ok(mut file) = file {
-            let _ = file.write_all(line.as_bytes());
+        let file = open_regular(OpenOptions::new().create(true).append(true).mode(0o600), &self.path);
+        let mut file = match file {
+            Ok(file) => file,
+            Err(e) => {
+                // A path that exists and is not a plain file will not become one by itself.
+                // Other failures (a missing directory, permissions) may be fixed: retry next call.
+                if fs::symlink_metadata(&self.path).is_ok_and(|m| !m.is_file()) {
+                    state.disabled = Some(format!(
+                        "audit log {} is not a regular file; logging is off for this run ({e})",
+                        self.path.display()
+                    ));
+                }
+                return;
+            }
+        };
+        if state.written + line.len() as u64 + FULL_LINE_RESERVE > self.limit {
+            let closing = json!({
+                "event": "log_full",
+                "time": now_rfc3339(),
+                "limit_bytes": self.limit,
+            });
+            let _ = file.write_all(format!("{closing}\n").as_bytes());
+            state.full = true;
+            return;
+        }
+        if file.write_all(line.as_bytes()).is_ok() {
+            state.written += line.len() as u64;
         }
     }
 }
@@ -153,7 +206,9 @@ fn format_rfc3339(secs: u64, millis: u32) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{symlink, OpenOptionsExt};
+
+    use rustix::fs::OFlags;
 
     use super::*;
 
@@ -231,6 +286,88 @@ mod tests {
         symlink(&target, dir.path().join(".ader/audit.jsonl")).unwrap();
         AuditLog::new(dir.path()).record(&entry(json!({})));
         assert_eq!(fs::read_to_string(&target).unwrap(), "keep\n");
+    }
+
+    /// Runs `f` on a thread and fails the test, instead of hanging it, when `f` takes too long.
+    fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10)).expect("timed out: the call blocked")
+    }
+
+    fn mkfifo(path: &std::path::Path) {
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            path,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_fifo_in_place_of_the_log_disables_logging_without_blocking() {
+        // Without a reader an O_WRONLY open fails with ENXIO; with one it succeeds on a FIFO.
+        for with_reader in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::create_dir(dir.path().join(".ader")).unwrap();
+            let fifo = dir.path().join(".ader/audit.jsonl");
+            mkfifo(&fifo);
+            let _reader = with_reader.then(|| {
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(OFlags::NONBLOCK.bits() as i32)
+                    .open(&fifo)
+                    .unwrap()
+            });
+            let root = dir.path().to_path_buf();
+            let reason = within(move || {
+                let log = AuditLog::new(&root);
+                log.record(&entry(json!({})));
+                log.record(&entry(json!({})));
+                log.disabled()
+            });
+            let reason = reason.unwrap_or_default();
+            assert!(reason.contains("not a regular file"), "reader={with_reader}: {reason:?}");
+        }
+    }
+
+    #[test]
+    fn log_and_state_directory_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = AuditLog::new(dir.path());
+        log.record(&entry(json!({})));
+        let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(log.path()), 0o600);
+        assert_eq!(mode(&dir.path().join(".ader")), 0o700);
+    }
+
+    #[test]
+    fn the_log_stops_at_its_limit_with_one_final_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = AuditLog::with_limit(dir.path(), 900);
+        for _ in 0..20 {
+            log.record(&entry(json!({"path": "a"})));
+        }
+        let text = fs::read_to_string(log.path()).unwrap();
+        assert!(text.len() <= 900, "{}", text.len());
+        let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let last = lines.last().unwrap();
+        assert_eq!(last["event"], "log_full", "{last}");
+        assert_eq!(lines.iter().filter(|l| l["event"] == "log_full").count(), 1);
+        assert!(lines.len() >= 3, "some entries fit before the limit");
+        // Nothing more for this run, however many calls follow.
+        let size = text.len();
+        log.record(&entry(json!({})));
+        assert_eq!(fs::metadata(log.path()).unwrap().len() as usize, size);
+        // A new run (a new AuditLog) counts from zero again.
+        let fresh = AuditLog::with_limit(dir.path(), 900);
+        fresh.record(&entry(json!({})));
+        assert!(fs::metadata(log.path()).unwrap().len() as usize > size);
     }
 
     #[test]

@@ -121,6 +121,7 @@ struct Stats {
     usage: Usage,
     scripts: u32,
     scripts_failed: u32,
+    audit_warned: bool,
 }
 
 struct Finish {
@@ -211,6 +212,7 @@ impl Agent {
 
         let cost = cost_usd(&model, &stats.usage);
         let hit_rate = cache_hit_rate(&stats.usage);
+        let used = tokens(&stats.usage);
         log(
             &mut session,
             on_event,
@@ -222,6 +224,9 @@ impl Agent {
                 "turns": stats.turns,
                 "usage": usage_json(&stats.usage),
                 "cost_usd": cost,
+                "cost_known": cost.is_some(),
+                "tokens_used": used,
+                "budget_exceeded": used > task.config.budget.tokens,
                 "scripts": stats.scripts,
                 "scripts_failed": stats.scripts_failed,
                 "cache_hit_rate": hit_rate,
@@ -301,14 +306,14 @@ impl Agent {
                 Ok(response) => response,
                 Err(e) => {
                     // The API bills what it streamed before failing.
-                    if let Some(billed) = e.usage() {
+                    // The failure is the reason the task stopped (exit 1), so crossing the budget
+                    // here raises no `BudgetExceeded` event; the error text carries it as a note.
+                    let over_budget = e.usage().is_some_and(|billed| {
                         add(&mut stats.usage, billed);
-                        if budget.add(tokens(billed)) == BudgetState::Exceeded {
-                            on_event(Event::BudgetExceeded { used: budget.used(), limit: budget.limit() });
-                        }
-                    }
-                    return match e.kind() {
-                        LlmError::Cancelled => Finish::cancelled(),
+                        budget.add(tokens(billed)) == BudgetState::Exceeded
+                    });
+                    let mut finish = match e.kind() {
+                        LlmError::Cancelled => return Finish::cancelled(),
                         LlmError::ToolInput(detail) => Finish::error(
                             String::new(),
                             format!(
@@ -326,6 +331,14 @@ impl Agent {
                         ),
                         _ => Finish::error(String::new(), e.to_string()),
                     };
+                    if let (true, Some(message)) = (over_budget, finish.error.as_mut()) {
+                        message.push_str(&format!(
+                            " (the tokens billed for the failed call also used up the token budget of {}: {} used)",
+                            budget.limit(),
+                            budget.used()
+                        ));
+                    }
+                    return finish;
                 }
             };
 
@@ -374,6 +387,15 @@ impl Agent {
                     }
                     let result = self
                         .run_tool_use(tool_use, task, &host, &limits, &mut store, stats, cancel, on_event);
+                    // The log is opened on the first call, so this is the earliest point to know.
+                    if !stats.audit_warned {
+                        if let Some(reason) = host.audit_error() {
+                            stats.audit_warned = true;
+                            on_event(Event::SessionError(format!(
+                                "the audit log is off for this run: {reason}"
+                            )));
+                        }
+                    }
                     log(
                         session,
                         on_event,
@@ -536,7 +558,11 @@ fn remove_spill_dir(project_root: &Path) {
 }
 
 fn tokens(usage: &Usage) -> u64 {
-    usage.input + usage.cache_read + usage.cache_write + usage.output
+    usage
+        .input
+        .saturating_add(usage.cache_read)
+        .saturating_add(usage.cache_write)
+        .saturating_add(usage.output)
 }
 
 /// The engine reports a timeout as a plain error; the model should see it as the violation
@@ -613,14 +639,14 @@ fn budget_text(budget: &TokenBudget, stats: &Stats, last: &Response) -> String {
 }
 
 fn add(total: &mut Usage, more: &Usage) {
-    total.input += more.input;
-    total.output += more.output;
-    total.cache_read += more.cache_read;
-    total.cache_write += more.cache_write;
+    total.input = total.input.saturating_add(more.input);
+    total.output = total.output.saturating_add(more.output);
+    total.cache_read = total.cache_read.saturating_add(more.cache_read);
+    total.cache_write = total.cache_write.saturating_add(more.cache_write);
 }
 
 fn cache_hit_rate(usage: &Usage) -> Option<f64> {
-    let total = usage.cache_read + usage.cache_write + usage.input;
+    let total = usage.cache_read.saturating_add(usage.cache_write).saturating_add(usage.input);
     (total > 0).then(|| usage.cache_read as f64 / total as f64)
 }
 

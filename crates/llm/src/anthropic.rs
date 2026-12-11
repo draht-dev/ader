@@ -108,37 +108,40 @@ impl Anthropic {
         self
     }
 
-    fn post(&self, body: &[u8]) -> Result<ureq::http::Response<ureq::Body>, LlmError> {
-        let req = self
-            .agent
-            .post(&self.url)
-            .header("content-type", "application/json")
-            .header("accept", "text/event-stream")
-            .header("anthropic-version", API_VERSION);
-        let req = match &self.auth {
-            Auth::ApiKey(k) => req.header("x-api-key", k),
-            Auth::BearerToken(t) => req.header("authorization", format!("Bearer {t}")),
-        };
-        req.send(body).map_err(|e| LlmError::Network(e.to_string()))
-    }
-
     fn attempt(&self, body: &[u8], cancel: &AtomicBool, sink: &mut Sink<'_>) -> Result<Response, Failure> {
-        let resp = self.post(body)?;
-        let status = resp.status().as_u16();
-        let retry_after =
-            resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(parse_retry_after);
-        let chunks = Chunks::spawn(resp.into_body().into_reader())?;
-        if status >= 300 {
+        let credential = match &self.auth {
+            Auth::ApiKey(k) => ("x-api-key", k.clone()),
+            Auth::BearerToken(t) => ("authorization", format!("Bearer {t}")),
+        };
+        let call = Call {
+            agent: self.agent.clone(),
+            url: self.url.clone(),
+            headers: vec![
+                ("content-type", "application/json".to_owned()),
+                ("accept", "text/event-stream".to_owned()),
+                ("anthropic-version", API_VERSION.to_owned()),
+                credential,
+            ],
+            body: body.to_vec(),
+        };
+        let chunks = Chunks::spawn(call)?;
+        let head = chunks.head(cancel)?;
+        if head.status >= 300 {
             let mut raw = Vec::new();
-            // A failed or cancelled read leaves a short body; the status alone still classifies the error.
+            // A failed read leaves a short body; the status alone still classifies the error.
+            // A cancel is not an API error, though.
             while raw.len() < ERROR_BODY_LIMIT {
                 match chunks.next(cancel) {
                     Ok(Some(c)) => raw.extend_from_slice(&c),
+                    Err(LlmError::Cancelled) => return Err(LlmError::Cancelled.into()),
                     _ => break,
                 }
             }
             raw.truncate(ERROR_BODY_LIMIT);
-            return Err(Failure { error: http_error(status, &raw, retry_after), retry_after });
+            return Err(Failure {
+                error: http_error(head.status, &raw, head.retry_after),
+                retry_after: head.retry_after,
+            });
         }
         read_stream(&chunks, cancel, sink).map_err(Failure::from)
     }
@@ -156,21 +159,65 @@ impl From<LlmError> for Failure {
     }
 }
 
-/// Reads the body on a worker thread so the caller can poll `cancel` while a read blocks.
-/// Dropping this drops the receiver, which ends the worker at its next chunk. A worker
-/// parked in a stalled read lives at most until the 60 s read timeout, then drops the
-/// response (closing the connection) and exits: at most one such thread per cancelled request.
+/// Everything one HTTP request needs, owned, so that it can run on a worker thread.
+struct Call {
+    agent: ureq::Agent,
+    url: String,
+    headers: Vec<(&'static str, String)>,
+    body: Vec<u8>,
+}
+
+struct Head {
+    status: u16,
+    retry_after: Option<Duration>,
+}
+
+enum Item {
+    Head(Result<Head, LlmError>),
+    Chunk(std::io::Result<Vec<u8>>),
+}
+
+/// Runs the whole request (connect, send, response head, body reads) on a worker thread, so
+/// the caller can poll `cancel` in every phase. Dropping this drops the receiver, which ends
+/// the worker at its next send. A worker still parked in connect or in a read when the
+/// request is cancelled is detached, not joined, and does not delay process exit. It owns only
+/// a clone of the agent, the URL, the headers (credential included) and the request body, and
+/// touches nothing of the caller's. It ends when the 10 s connect timeout or the 60 s read
+/// timeout fires or the server closes the connection, and drops the socket then. Until
+/// then it can hold one connection open and, if the server answers late, read a response
+/// into a channel nobody reads: at most one such thread per cancelled request.
 struct Chunks {
-    rx: Receiver<std::io::Result<Vec<u8>>>,
+    rx: Receiver<Item>,
 }
 
 impl Chunks {
-    fn spawn(mut reader: impl Read + Send + 'static) -> Result<Self, LlmError> {
+    fn spawn(call: Call) -> Result<Self, LlmError> {
         // Small bound: a slow consumer pushes back on the socket instead of buffering.
         let (tx, rx) = mpsc::sync_channel(4);
         thread::Builder::new()
-            .name("ader-llm-read".into())
+            .name("ader-llm-request".into())
             .spawn(move || {
+                let mut req = call.agent.post(&call.url);
+                for (name, value) in &call.headers {
+                    req = req.header(*name, value);
+                }
+                let resp = match req.send(&call.body[..]) {
+                    Ok(resp) => resp,
+                    Err(e) => {
+                        let _ = tx.send(Item::Head(Err(LlmError::Network(e.to_string()))));
+                        return;
+                    }
+                };
+                let retry_after = resp
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_retry_after);
+                let head = Head { status: resp.status().as_u16(), retry_after };
+                if tx.send(Item::Head(Ok(head))).is_err() {
+                    return;
+                }
+                let mut reader = resp.into_body().into_reader();
                 let mut buf = [0u8; 8192];
                 loop {
                     let msg = match reader.read(&mut buf) {
@@ -181,30 +228,45 @@ impl Chunks {
                         Err(e) => Err(e),
                     };
                     let last = !matches!(&msg, Ok(c) if !c.is_empty());
-                    if tx.send(msg).is_err() || last {
+                    if tx.send(Item::Chunk(msg)).is_err() || last {
                         return;
                     }
                 }
             })
-            .map_err(|e| LlmError::Network(format!("cannot start reader thread: {e}")))?;
+            .map_err(|e| LlmError::Network(format!("cannot start request thread: {e}")))?;
         Ok(Self { rx })
     }
 
-    /// Next chunk, `None` at the end of the body.
-    fn next(&self, cancel: &AtomicBool) -> Result<Option<Vec<u8>>, LlmError> {
+    fn recv(&self, cancel: &AtomicBool) -> Result<Item, LlmError> {
         loop {
             if cancel.load(Ordering::Relaxed) {
                 return Err(LlmError::Cancelled);
             }
             match self.rx.recv_timeout(CANCEL_POLL) {
-                Ok(Ok(c)) if c.is_empty() => return Ok(None),
-                Ok(Ok(c)) => return Ok(Some(c)),
-                Ok(Err(e)) => return Err(LlmError::Stream(format!("read failed: {e}"))),
+                Ok(item) => return Ok(item),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
-                    return Err(LlmError::Stream("reader thread stopped".into()));
+                    return Err(LlmError::Stream("request thread stopped".into()));
                 }
             }
+        }
+    }
+
+    /// Status and headers of the response.
+    fn head(&self, cancel: &AtomicBool) -> Result<Head, LlmError> {
+        match self.recv(cancel)? {
+            Item::Head(head) => head,
+            Item::Chunk(_) => Err(LlmError::Stream("body before the response head".into())),
+        }
+    }
+
+    /// Next chunk, `None` at the end of the body.
+    fn next(&self, cancel: &AtomicBool) -> Result<Option<Vec<u8>>, LlmError> {
+        match self.recv(cancel)? {
+            Item::Chunk(Ok(c)) if c.is_empty() => Ok(None),
+            Item::Chunk(Ok(c)) => Ok(Some(c)),
+            Item::Chunk(Err(e)) => Err(LlmError::Stream(format!("read failed: {e}"))),
+            Item::Head(_) => Err(LlmError::Stream("a second response head".into())),
         }
     }
 }

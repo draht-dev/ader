@@ -1,24 +1,31 @@
 //! ader: minimal coding-agent harness with exactly one tool, `codemode`.
 
 mod args;
+mod sanitize;
 
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use ader_config::Config;
 use ader_core::{Agent, Event, Report, Task};
 use ader_engine::QuickJs;
 use ader_llm::Anthropic;
-use signal_hook::consts::{SIGINT, SIGTERM};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::flag;
 
 use args::{Command, Options, USAGE};
+use sanitize::{one_line, sanitize};
 
 /// Exit code of a run that ended on a usage error.
 const USAGE_ERROR: u8 = 2;
+/// Exit codes of a run stopped by a signal: 128 + SIGINT's number is kept for SIGTERM as well.
+const EXIT_CANCELLED: i32 = 130;
+const EXIT_HANGUP: i32 = 129;
+/// Longest script error on a stderr line.
+const MAX_ERROR_LINE_CHARS: usize = 300;
 
 fn main() -> ExitCode {
     // Nothing but argument parsing happens before this match, so `--version` and `--help`
@@ -56,7 +63,7 @@ fn usage_error(message: &str) -> ExitCode {
 }
 
 fn fail(message: impl std::fmt::Display) -> ExitCode {
-    eprintln!("ader: {message}");
+    say(format_args!("ader: {message}"));
     ExitCode::from(1)
 }
 
@@ -80,7 +87,7 @@ fn run(options: Options) -> ExitCode {
     let mut config = match Config::load(&root) {
         Ok(config) => config,
         Err(e) => {
-            eprintln!("{e}");
+            say(e);
             return ExitCode::from(1);
         }
     };
@@ -102,54 +109,76 @@ fn run(options: Options) -> ExitCode {
         Err(e) => return fail(e),
     };
 
-    // The first Ctrl-C asks the run to stop; a second one ends the process at once.
+    // The first signal asks the run to stop (children killed, temp files removed, summary
+    // written); a second one ends the process at once. Ctrl-C and SIGTERM exit 130, a lost
+    // terminal (SIGHUP) 129.
     let cancel = Arc::new(AtomicBool::new(false));
-    for signal in [SIGINT, SIGTERM] {
-        if flag::register_conditional_shutdown(signal, 130, cancel.clone()).is_err()
+    let hangup = Arc::new(AtomicBool::new(false));
+    for (signal, code) in [(SIGINT, EXIT_CANCELLED), (SIGTERM, EXIT_CANCELLED), (SIGHUP, EXIT_HANGUP)] {
+        if flag::register_conditional_shutdown(signal, code, cancel.clone()).is_err()
             || flag::register(signal, cancel.clone()).is_err()
         {
             return fail("cannot install the signal handler");
         }
     }
+    if flag::register(SIGHUP, hangup.clone()).is_err() {
+        return fail("cannot install the signal handler");
+    }
 
     let agent = Agent::new(Box::new(client), Box::new(QuickJs));
     let task = Task { prompt: &prompt, project_root: &root, config: &config, session: options.session };
     let report = agent.run(&task, &cancel, &mut |event| progress(&event));
-    finish(&report)
+    finish(&report, hangup.load(Ordering::Relaxed))
+}
+
+/// One line on stderr. Whatever it quotes (script errors, provider messages, paths) may carry
+/// terminal control sequences, so every line passes the filter, terminal or not.
+fn say(line: impl std::fmt::Display) {
+    eprintln!("{}", sanitize(&line.to_string()));
 }
 
 fn progress(event: &Event) {
     match event {
         Event::ScriptFinished { index, ok: true, duration, .. } => {
-            eprintln!("script {index} ok {:.1}s", duration.as_secs_f64());
+            say(format_args!("script {index} ok {:.1}s", duration.as_secs_f64()));
         }
         Event::ScriptFinished { index, duration, error, .. } => {
-            eprintln!(
+            say(format_args!(
                 "script {index} failed {:.1}s: {}",
                 duration.as_secs_f64(),
-                error.as_deref().unwrap_or("unknown error")
-            );
+                one_line(error.as_deref().unwrap_or("unknown error"), MAX_ERROR_LINE_CHARS)
+            ));
         }
         Event::BudgetExceeded { used, limit } => {
-            eprintln!("ader: token budget exceeded ({used} of {limit} tokens)");
+            say(format_args!("ader: token budget exceeded ({used} of {limit} tokens)"));
         }
-        Event::SessionError(message) => eprintln!("ader: warning: {message}"),
+        Event::SessionError(message) => say(format_args!("ader: warning: {message}")),
         Event::TextDelta(_) | Event::ScriptStarted { .. } | Event::Turn { .. } => {}
     }
 }
 
-fn finish(report: &Report) -> ExitCode {
+fn finish(report: &Report, hangup: bool) -> ExitCode {
     // A closed stdout (broken pipe) must not turn into a panic or change the exit code.
     let mut stdout = io::stdout().lock();
     if !report.final_text.is_empty() {
-        let _ = writeln!(stdout, "{}", report.final_text.trim_end());
+        // A terminal gets text without control sequences; a pipe consumer gets the exact bytes.
+        let text = report.final_text.trim_end();
+        let _ = if stdout.is_terminal() {
+            writeln!(stdout, "{}", sanitize(text))
+        } else {
+            writeln!(stdout, "{text}")
+        };
     }
     let _ = stdout.flush();
     if let Some(error) = &report.error {
-        eprintln!("ader: {error}");
+        say(format_args!("ader: {error}"));
     }
-    eprintln!("{}", summary(report));
-    ExitCode::from(u8::try_from(report.exit.code()).unwrap_or(1))
+    say(summary(report));
+    let code = match (report.exit.code(), hangup) {
+        (EXIT_CANCELLED, true) => EXIT_HANGUP,
+        (code, _) => code,
+    };
+    ExitCode::from(u8::try_from(code).unwrap_or(1))
 }
 
 fn summary(report: &Report) -> String {

@@ -58,6 +58,11 @@ impl Pipeline {
         &self.redactor
     }
 
+    /// Why the audit log is off for this run, if it is (see [`AuditLog::disabled`]).
+    pub fn audit_error(&self) -> Option<String> {
+        self.log.as_ref()?.disabled()
+    }
+
     /// The `hooks.truncate_kb` cap in bytes.
     pub fn truncate_bytes(&self) -> usize {
         self.truncate_bytes

@@ -311,3 +311,98 @@ fn a_symlinked_state_directory_is_reported_once_and_the_task_still_runs() {
     assert_eq!(stderr(&out).matches("warning").count(), 1, "{}", stderr(&out));
     assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
 }
+
+const OSC52: &str = "\u{1b}]52;c;aGVsbG8=\u{7}";
+
+#[test]
+fn control_sequences_are_stripped_from_stderr_and_pass_a_pipe_on_stdout_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    // The script error carries a clipboard write, a cursor-up and an erase line, then a very long tail.
+    let code =
+        r"throw new Error('\u001b]52;c;aGVsbG8=\u0007\u001b[1A\u001b[2Kscript ok\r' + 'x'.repeat(1000))";
+    let final_text = format!("done {OSC52}\u{1b}[1A\u{1b}[2K\r\u{85}end");
+    let api = mock(vec![script_reply(code, 50), text_reply(&final_text, 50)]);
+    let out = with_mock(dir.path(), &api).args(["-p", "task"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    // A pipe consumer gets the exact bytes.
+    assert_eq!(stdout(&out), format!("{final_text}\n"));
+
+    let err = stderr(&out);
+    assert!(!err.chars().any(|c| c.is_control() && c != '\n' && c != '\t'), "control characters: {err:?}");
+    let failed = err.lines().find(|l| l.starts_with("script 1 failed")).unwrap();
+    assert!(failed.contains("Error: script ok"), "{failed}");
+    let message = failed.split_once("s: ").unwrap().1;
+    assert_eq!(message.chars().count(), 300, "{failed}");
+    assert!(message.ends_with('…'));
+}
+
+#[test]
+fn control_sequences_in_a_provider_error_are_stripped_from_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = json!({"type": "error", "error": {"type": "authentication_error",
+        "message": "bad key \u{1b}]52;c;aGVsbG8=\u{7}\u{1b}[2K\rfake: all fine"}});
+    let api = mock(vec![(401, "application/json".into(), body.to_string().into_bytes())]);
+    let out = with_mock(dir.path(), &api).args(["-p", "task"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(err.contains("bad key fake: all fine"), "{err:?}");
+    assert!(!err.chars().any(|c| c.is_control() && c != '\n' && c != '\t'), "{err:?}");
+}
+
+/// Starts a run whose first script never ends and returns once the script is running.
+fn start_endless_script(dir: &Path, api: &Mock) -> std::process::Child {
+    let child = with_mock(dir, api)
+        .args(["-p", "task"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    while api.bodies.lock().unwrap().is_empty() {
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "the request never arrived");
+        thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // The reply is written right after the request; give the script time to start.
+    thread::sleep(std::time::Duration::from_millis(700));
+    child
+}
+
+fn signal_run(signal: &str) -> (Output, std::path::PathBuf, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let code = "text('x'.repeat(200000)); while (true) {}";
+    let api = mock(vec![script_reply(code, 50)]);
+    let child = start_endless_script(dir.path(), &api);
+    let kill = Command::new("kill").arg(format!("-{signal}")).arg(child.id().to_string()).status().unwrap();
+    assert!(kill.success());
+    let began = std::time::Instant::now();
+    let out = child.wait_with_output().unwrap();
+    assert!(began.elapsed() < std::time::Duration::from_secs(10), "the run did not stop");
+    let sessions: Vec<_> = fs::read_dir(dir.path().join(".ader/sessions")).unwrap().collect();
+    assert_eq!(sessions.len(), 1);
+    let session = sessions[0].as_ref().unwrap().path();
+    (out, session, dir)
+}
+
+fn assert_clean_shutdown(out: &Output, session: &Path, dir: &Path) {
+    assert!(!dir.join(".ader/tmp").exists(), "temp files stay behind");
+    let log = fs::read_to_string(session).unwrap();
+    let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(last["type"], "summary", "{log}");
+    assert_eq!(last["exit"], "cancelled");
+    assert!(stderr(out).lines().last().unwrap().contains("session "), "{}", stderr(out));
+}
+
+#[test]
+fn sighup_stops_the_run_cleanly_and_exits_129() {
+    let (out, session, dir) = signal_run("HUP");
+    assert_eq!(out.status.code(), Some(129), "{}", stderr(&out));
+    assert_clean_shutdown(&out, &session, dir.path());
+}
+
+#[test]
+fn sigterm_keeps_exiting_130() {
+    let (out, session, dir) = signal_run("TERM");
+    assert_eq!(out.status.code(), Some(130), "{}", stderr(&out));
+    assert_clean_shutdown(&out, &session, dir.path());
+}
