@@ -1,7 +1,8 @@
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ader_engine::{render, Engine, ErrorKind, Host, HostError, Limits, Outcome, QuickJs, Store};
+use ader_engine::{render, CallContext, Engine, ErrorKind, Host, HostError, Limits, Outcome, QuickJs, Store};
 use serde_json::{json, Map, Value};
 
 /// Host fake that records every call.
@@ -21,7 +22,7 @@ impl Host for Fake {
         ["fs.read", "fs.write", "exec", "fail", "sleep", "boom"].map(String::from).to_vec()
     }
 
-    fn call(&self, function: &str, args: Value) -> Result<Value, HostError> {
+    fn call(&self, function: &str, args: Value, _: &CallContext<'_>) -> Result<Value, HostError> {
         self.calls.lock().unwrap().push((function.into(), args.clone()));
         match function {
             "fs.read" => {
@@ -50,7 +51,7 @@ fn limits() -> Limits {
 
 fn run_with(source: &str, limits: &Limits, store: &mut Store) -> (Outcome, Arc<Fake>) {
     let host = Arc::new(Fake::default());
-    (QuickJs.run(source, host.clone(), limits, store), host)
+    (QuickJs.run(source, host.clone(), limits, store, &AtomicBool::new(false)), host)
 }
 
 fn run(source: &str) -> Outcome {
@@ -484,7 +485,7 @@ impl Host for BrokenHost {
         panic!("functions() blew up");
     }
 
-    fn call(&self, _: &str, _: Value) -> Result<Value, HostError> {
+    fn call(&self, _: &str, _: Value, _: &CallContext<'_>) -> Result<Value, HostError> {
         Err(HostError::new("unreachable"))
     }
 }
@@ -492,7 +493,8 @@ impl Host for BrokenHost {
 #[test]
 fn a_dying_backend_thread_is_a_failed_outcome() {
     let mut store = Store::from([("k".to_string(), json!(1))]);
-    let outcome = QuickJs.run("store('k', 2)", Arc::new(BrokenHost), &limits(), &mut store);
+    let outcome =
+        QuickJs.run("store('k', 2)", Arc::new(BrokenHost), &limits(), &mut store, &AtomicBool::new(false));
     assert!(!outcome.ok);
     let error = outcome.error.unwrap();
     assert_eq!(error.kind, ErrorKind::Thrown);

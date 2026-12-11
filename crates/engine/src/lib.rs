@@ -6,8 +6,9 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 
@@ -23,7 +24,17 @@ pub trait Host: Send + Sync {
     fn functions(&self) -> Vec<String>;
 
     /// Runs one host function. `args` is the single argument object the script passed.
-    fn call(&self, function: &str, args: Value) -> Result<Value, HostError>;
+    /// A call that can block (a child process, a slow file) must return by `ctx.deadline` and
+    /// should return early once `ctx.cancel` is set: the engine cannot interrupt a host call.
+    fn call(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError>;
+}
+
+/// What a host call may use up: the time left for the script, and the user's cancel flag.
+pub struct CallContext<'a> {
+    /// When the running script is stopped.
+    pub deadline: Instant,
+    /// Set when the user cancels the task.
+    pub cancel: &'a AtomicBool,
 }
 
 /// A failed host call. Thrown inside the script as an error with this `name` and `message`
@@ -103,7 +114,15 @@ pub trait Engine: Send + Sync {
     fn name(&self) -> &'static str;
 
     /// Runs `source` against `host`. `store` is replaced only when the script completes.
-    fn run(&self, source: &str, host: Arc<dyn Host>, limits: &Limits, store: &mut Store) -> Outcome;
+    /// Setting `cancel` stops the script like a passed deadline.
+    fn run(
+        &self,
+        source: &str,
+        host: Arc<dyn Host>,
+        limits: &Limits,
+        store: &mut Store,
+        cancel: &AtomicBool,
+    ) -> Outcome;
 }
 
 /// The text the model gets back for `outcome`.

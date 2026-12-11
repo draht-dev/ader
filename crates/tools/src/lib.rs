@@ -14,7 +14,7 @@ use std::io;
 use std::path::PathBuf;
 
 use ader_config::Config;
-use ader_engine::{Host, HostError};
+use ader_engine::{CallContext, Host, HostError};
 use ader_hooks::{Call, Pipeline, Redactor, TruncateField};
 use serde_json::Value;
 
@@ -57,7 +57,7 @@ impl Host for ToolHost {
         FUNCTIONS.iter().map(|f| (*f).to_owned()).collect()
     }
 
-    fn call(&self, function: &str, args: Value) -> Result<Value, HostError> {
+    fn call(&self, function: &str, args: Value, _ctx: &CallContext<'_>) -> Result<Value, HostError> {
         let sb = &self.sandbox;
         let limit = self.limit;
         let call = |truncate| Call { function, log_args: args::log_args(&args), truncate };
