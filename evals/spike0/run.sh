@@ -19,9 +19,9 @@ set -uo pipefail
 KIT="$(cd "$(dirname "$0")" && pwd)"; export KIT
 DRAHT="${DRAHT:-$KIT/tools/node_modules/.bin/draht}"
 ADER="${ADER:-$KIT/../../target/release/ader}"
-# budget.tokens sums input + cache reads + cache writes + output over EVERY call, so a long run is dominated by cache
-# reads (20-40k per turn). The default of 200000 would stop an ordinary 8-turn run with exit 3. The dollar budget
-# below is the real spending guard; this only catches loops. An estimate, not measured: 20 turns x 40k = 800k.
+# budget.tokens sums input + cache reads + cache writes + output over EVERY call. The dollar budget below is the
+# real spending guard; this only catches loops. Measured in the M1 gate (102 runs, low effort): the largest run
+# used 51405 tokens, so ader's default of 200000 would also have been enough for these tasks.
 ADER_TOKENS="${ADER_TOKENS:-2000000}"
 # allow.exec takes bare program names and starts them without a shell. One list for all tasks:
 #   bun  tests and build (T1-T4, T6, T8, T11 say "run bun test"; the checks run it too)
