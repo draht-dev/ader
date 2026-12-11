@@ -73,7 +73,7 @@ pub(crate) struct Collected {
     pub complete: bool,
 }
 
-/// Creates the spill file without following a symlink at `dir`, its parent or the file itself.
+/// Check all three levels of `.ader/tmp/<task>` before opening a spill file.
 /// A link swapped in between the check and the open still wins; closing that needs `openat`.
 fn create_spill_file(dir: &Path) -> std::io::Result<(File, PathBuf)> {
     let refuse = || std::io::Error::new(ErrorKind::PermissionDenied, "spill directory is behind a symlink");
@@ -82,13 +82,10 @@ fn create_spill_file(dir: &Path) -> std::io::Result<(File, PathBuf)> {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     };
-    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if is_link(parent)? {
+    for part in dir.ancestors().take(3) {
+        if is_link(part)? {
             return Err(refuse());
         }
-    }
-    if is_link(dir)? {
-        return Err(refuse());
     }
     // Only the last component: the caller creates the parent.
     match DirBuilder::new().mode(0o700).create(dir) {

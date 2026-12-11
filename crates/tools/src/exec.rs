@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ader_engine::{CallContext, HostError};
-use ader_hooks::{create_spill_file, is_secret_name, Redactor, Violation, ViolationKind};
+use ader_hooks::{is_secret_name, Redactor, TaskSpills, Violation, ViolationKind};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
 use rustix::process::{kill_process_group, waitid, Pid, Signal, WaitId, WaitIdOptions};
@@ -161,7 +161,7 @@ pub fn policy(sb: &Sandbox, programs: &[Program], args: &Value) -> Result<ExecRe
 
 /// What the body needs from the host besides the request.
 pub struct ExecEnv<'a> {
-    pub project_root: &'a Path,
+    pub files: &'a TaskSpills,
     pub redactor: &'a Redactor,
     /// `hooks.truncate_kb` in bytes.
     pub truncate_bytes: usize,
@@ -364,7 +364,7 @@ fn feed(pipe: &mut File, bytes: &[u8], sent: &mut usize) -> bool {
 }
 
 /// One output stream: the head in memory, everything past `truncate_bytes` in a spill file.
-struct Stream {
+struct Stream<'a> {
     pipe: Option<File>,
     /// At most `truncate_bytes` plus the longest secret: the extra is look-ahead, so that
     /// redaction sees a secret that straddles the cut.
@@ -375,12 +375,12 @@ struct Stream {
     spill: Option<(File, String)>,
     /// Bytes of the task's spill budget this stream holds.
     reserved: u64,
-    project_root: std::path::PathBuf,
+    files: &'a TaskSpills,
     cap_hit: bool,
 }
 
-impl Stream {
-    fn new(pipe: Option<File>, env: &ExecEnv<'_>) -> Self {
+impl<'a> Stream<'a> {
+    fn new(pipe: Option<File>, env: &ExecEnv<'a>) -> Self {
         Self {
             pipe,
             head: Vec::new(),
@@ -389,7 +389,7 @@ impl Stream {
             total: 0,
             spill: None,
             reserved: 0,
-            project_root: env.project_root.to_path_buf(),
+            files: env.files,
             cap_hit: false,
         }
     }
@@ -428,7 +428,7 @@ impl Stream {
             let need = self.head.len() as u64 + chunk.len() as u64;
             if budget.reserve(need) {
                 self.reserved += need;
-                let (mut file, path) = create_spill_file(&self.project_root)?;
+                let (mut file, path) = self.files.create_file()?;
                 file.write_all(&self.head)?;
                 file.write_all(chunk)?;
                 self.spill = Some((file, path));
@@ -445,7 +445,7 @@ impl Stream {
         }
         if !fits {
             if let Some((_, path)) = self.spill.take() {
-                let _ = fs::remove_file(self.project_root.join(path));
+                self.files.remove_file(&path);
             }
             budget.release(std::mem::take(&mut self.reserved));
         }

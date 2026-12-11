@@ -3,7 +3,6 @@
 //! The history is append-only. Dynamic information (violations, budget notes) only ever
 //! enters at its end, inside tool results, so the cached prefix stays valid.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -11,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use ader_config::Config;
 use ader_engine::{render, Engine, ErrorKind, Limits, Outcome, Store};
-use ader_hooks::{env_secrets, now_rfc3339, spill_dir, state_dir, BudgetState, Redactor, TokenBudget};
+use ader_hooks::{env_secrets, now_rfc3339, state_dir, BudgetState, Redactor, TokenBudget};
 use ader_llm::{
     cost_usd, LlmError, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage,
 };
@@ -28,10 +27,6 @@ const SCRIPT_OUTPUT_BYTES: usize = 40 * 1024;
 const SPILL_ALLOWANCE: u64 = 256 * 1024 * 1024;
 /// Consecutive `pause_turn` responses that are sent back before the task is given up.
 const MAX_PAUSE_RESENDS: u32 = 5;
-/// Names under the project root that `ader_hooks::spill_dir` is made of; spill paths shown to the
-/// model are `.ader/tmp/<file>`.
-const STATE_DIR: &str = ".ader";
-const SPILL_SUBDIR: &str = "tmp";
 const EXPECTED_INPUT: &str = "call it with {\"code\": \"<JavaScript>\"}.";
 
 pub struct Task<'a> {
@@ -188,11 +183,6 @@ impl Agent {
             ))),
             Err(_) => {}
         }
-        let spill = match &state {
-            Ok(_) => spill_dir(task.project_root),
-            // A path no directory can be created at, so a truncated output is reported as not kept.
-            Err(_) => PathBuf::from("/dev/null/ader-tmp"),
-        };
         log(
             &mut session,
             on_event,
@@ -215,10 +205,7 @@ impl Agent {
         );
 
         let mut stats = Stats::default();
-        let finish = self.drive(task, &prefix, &model, &spill, cancel, on_event, &mut session, &mut stats);
-        if state.is_ok() {
-            remove_spill_dir(task.project_root);
-        }
+        let finish = self.drive(task, &prefix, &model, cancel, on_event, &mut session, &mut stats);
 
         let cost = cost_usd(&model, &stats.usage);
         let hit_rate = cache_hit_rate(&stats.usage);
@@ -263,7 +250,6 @@ impl Agent {
         task: &Task,
         prefix: &Prefix,
         model: &str,
-        spill: &Path,
         cancel: &AtomicBool,
         on_event: &mut dyn FnMut(Event),
         session: &mut Session,
@@ -283,7 +269,8 @@ impl Agent {
             memory_bytes: SCRIPT_MEMORY_BYTES,
             time: Duration::from_secs(config.budget.script_s),
             output_bytes: SCRIPT_OUTPUT_BYTES,
-            spill_dir: spill.to_path_buf(),
+            // Set before each script, once the task's directory has been checked.
+            spill_dir: PathBuf::new(),
             // What is left of the task's allowance; every run subtracts what it wrote.
             spill_bytes: self.spill_allowance,
         };
@@ -527,13 +514,18 @@ impl Agent {
             return ToolRun { content, is_error: true, duration: None, cancelled: false };
         };
 
+        match host.spills().path() {
+            Ok(dir) => limits.spill_dir = dir.to_owned(),
+            // The task can continue; truncated output will be reported as not kept.
+            Err(_) => limits.spill_bytes = 0,
+        }
         let mut outcome = self.engine.run(code, host.clone(), limits, store, cancel);
         // The engine counts what it wrote; the file itself could have been changed by the script.
-        if let Some(cut) = &outcome.truncated {
+        if let Some(cut) = &mut outcome.truncated {
             limits.spill_bytes = limits.spill_bytes.saturating_sub(cut.written_bytes);
+            cut.full_output = cut.full_output.as_deref().and_then(|path| host.spills().relative_path(path));
         }
         name_time_limit(&mut outcome, task.config.budget.script_s);
-        project_relative_spill_path(&mut outcome);
         if !outcome.ok {
             stats.scripts_failed += 1;
         }
@@ -561,24 +553,6 @@ struct ToolRun {
     duration: Option<Duration>,
     /// The script was stopped by the cancel flag.
     cancelled: bool,
-}
-
-/// The model reads a spilled output with `tools.fs.read`, which takes project-relative paths.
-fn project_relative_spill_path(outcome: &mut Outcome) {
-    let Some(cut) = outcome.truncated.as_mut() else { return };
-    cut.full_output = cut
-        .full_output
-        .take()
-        .and_then(|path| path.file_name().map(|name| Path::new(STATE_DIR).join(SPILL_SUBDIR).join(name)));
-}
-
-/// Deletes the task's spill files. Not through a `.ader` that has become a symlink since the
-/// task started.
-fn remove_spill_dir(project_root: &Path) {
-    let real_dir = fs::symlink_metadata(project_root.join(STATE_DIR)).is_ok_and(|m| m.file_type().is_dir());
-    if real_dir {
-        let _ = fs::remove_dir_all(spill_dir(project_root));
-    }
 }
 
 fn tokens(usage: &Usage) -> u64 {

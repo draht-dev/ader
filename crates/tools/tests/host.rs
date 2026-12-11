@@ -1187,7 +1187,7 @@ fn exec_spill_files_share_one_byte_budget_per_host() {
     assert_eq!(second["stdout"].as_str().unwrap().len(), 1024);
     assert!(took < Duration::from_secs(20), "{took:?}");
     // The refused call's partial file is gone; the first call's file is still there.
-    let files = fs::read_dir(dir.path().join(".ader/tmp")).unwrap().count();
+    let files = fs::read_dir(h.spills().path().unwrap()).unwrap().count();
     assert_eq!(files, 1);
     // Output that fits in memory needs no budget.
     let (small, _) = run("echo hi");

@@ -42,7 +42,7 @@ declare const tools: {
     timed_out: boolean;
     truncated: boolean;
     omitted_bytes?: number;
-    full_output?: string; // relative to the project root, e.g. ".ader/tmp/out-<id>.txt"
+    full_output?: string; // relative to the project root, e.g. ".ader/tmp/run-<id>/out-<id>.txt"
     stderr_omitted_bytes?: number;
     stderr_full_output?: string;
     output_cap_hit?: boolean; // 64 MiB per stream or 256 MiB per task reached; the program was killed

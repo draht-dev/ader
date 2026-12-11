@@ -7,6 +7,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustix::fs::OFlags;
@@ -36,8 +37,7 @@ fn not_regular(path: &Path) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a regular file", path.display()))
 }
 
-/// Where `exec` and truncation put output that did not fit in a result. The agent loop
-/// deletes it at the end of a task.
+/// Shared parent of all tasks' temporary output. Never recursively delete this directory.
 pub fn spill_dir(project_root: &Path) -> PathBuf {
     project_root.join(STATE_DIR).join("tmp")
 }
@@ -56,17 +56,85 @@ pub fn state_dir(project_root: &Path) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-/// A new, empty, owner-only file in [`spill_dir`] with an unpredictable name. Returns it with
-/// its path relative to the project root (with `/` separators), which a script can pass to
-/// `fs.read`.
-pub fn create_spill_file(project_root: &Path) -> io::Result<(File, String)> {
-    state_dir(project_root)?;
-    let dir = spill_dir(project_root);
-    ensure_dir(&dir, 0o700)?;
-    let name = format!("out-{}.txt", unpredictable_token());
-    // `create_new` fails on an existing path, including a symlink, so nothing is followed.
-    let file = open_regular(OpenOptions::new().write(true).create_new(true).mode(0o600), &dir.join(&name))?;
-    Ok((file, format!("{STATE_DIR}/tmp/{name}")))
+/// One directory per task, shared by script, exec and hook output. Independent of session logging.
+#[derive(Debug)]
+pub struct TaskSpills {
+    root: PathBuf,
+    dir: OnceLock<io::Result<PathBuf>>,
+}
+
+impl TaskSpills {
+    pub fn new(root: &Path) -> Self {
+        Self { root: root.to_owned(), dir: OnceLock::new() }
+    }
+
+    fn create_dir(&self) -> io::Result<PathBuf> {
+        state_dir(&self.root)?;
+        let parent = spill_dir(&self.root);
+        let dir = parent.join(format!("run-{}", unpredictable_token()));
+        // Another task may remove the empty parent between mkdir calls. Only claim a
+        // directory we created ourselves, never an existing entry.
+        let create = || {
+            ensure_dir(&parent, 0o700)?;
+            DirBuilder::new().mode(0o700).create(&dir)
+        };
+        match create() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => create()?,
+            result => result?,
+        }
+        Ok(dir)
+    }
+
+    pub fn path(&self) -> io::Result<&Path> {
+        let dir = self
+            .dir
+            .get_or_init(|| self.create_dir())
+            .as_ref()
+            .map_err(|e| io::Error::new(e.kind(), e.to_string()))?;
+        for path in dir.ancestors().take(3) {
+            if !fs::symlink_metadata(path)?.is_dir() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid spill directory"));
+            }
+        }
+        Ok(dir)
+    }
+
+    /// Return only project-relative names of files directly in this task's directory.
+    pub fn relative_path(&self, path: &Path) -> Option<PathBuf> {
+        let dir = self.dir.get()?.as_ref().ok()?;
+        if path.parent()? != dir {
+            return None;
+        }
+        Some(path.strip_prefix(&self.root).ok()?.to_owned())
+    }
+
+    pub fn create_file(&self) -> io::Result<(File, String)> {
+        let path = self.path()?.join(format!("out-{}.txt", unpredictable_token()));
+        let file = open_regular(OpenOptions::new().write(true).create_new(true).mode(0o600), &path)?;
+        let rel = self.relative_path(&path).ok_or_else(|| io::Error::other("invalid spill file path"))?;
+        Ok((file, rel.to_string_lossy().into_owned()))
+    }
+
+    pub fn remove_file(&self, relative: &str) {
+        let path = self.root.join(relative);
+        if self.relative_path(&path).is_some() && self.path().is_ok() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+impl Drop for TaskSpills {
+    fn drop(&mut self) {
+        // Don't initialize the directory for a task that never used it.
+        if self.dir.get().is_none() {
+            return;
+        }
+        if let Ok(dir) = self.path() {
+            let _ = fs::remove_dir_all(dir);
+            // Non-recursive: succeeds only when no other task or unrelated file remains.
+            let _ = fs::remove_dir(spill_dir(&self.root));
+        }
+    }
 }
 
 fn ensure_dir(dir: &Path, mode: u32) -> io::Result<()> {
@@ -139,13 +207,14 @@ mod tests {
     #[test]
     fn spill_files_are_private_unique_and_relative() {
         let dir = tempfile::tempdir().unwrap();
-        let (_a, rel_a) = create_spill_file(dir.path()).unwrap();
-        let (_b, rel_b) = create_spill_file(dir.path()).unwrap();
+        let spills = TaskSpills::new(dir.path());
+        let (_a, rel_a) = spills.create_file().unwrap();
+        let (_b, rel_b) = spills.create_file().unwrap();
         assert_ne!(rel_a, rel_b);
-        assert!(rel_a.starts_with(".ader/tmp/out-"), "{rel_a}");
+        assert!(rel_a.starts_with(".ader/tmp/run-"), "{rel_a}");
         let mode = fs::metadata(dir.path().join(&rel_a)).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
-        let dir_mode = fs::metadata(spill_dir(dir.path())).unwrap().permissions().mode() & 0o777;
+        let dir_mode = fs::metadata(spills.path().unwrap()).unwrap().permissions().mode() & 0o777;
         assert_eq!(dir_mode, 0o700);
     }
 
@@ -155,8 +224,22 @@ mod tests {
         let elsewhere = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join(".ader")).unwrap();
         symlink(elsewhere.path(), spill_dir(dir.path())).unwrap();
-        assert!(create_spill_file(dir.path()).is_err());
+        assert!(TaskSpills::new(dir.path()).create_file().is_err());
         assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn cleanup_skips_a_replaced_parent_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let spills = TaskSpills::new(dir.path());
+        let (_, rel) = spills.create_file().unwrap();
+        let parent = spill_dir(dir.path());
+        let moved = dir.path().join("moved");
+        fs::rename(&parent, &moved).unwrap();
+        symlink(&moved, &parent).unwrap();
+        assert!(spills.create_file().is_err());
+        drop(spills);
+        assert!(dir.path().join(rel).is_file());
     }
 
     #[test]

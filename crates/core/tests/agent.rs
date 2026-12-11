@@ -633,14 +633,56 @@ fn events_of_scripts(run: &Run) -> Vec<(u32, Option<bool>)> {
 #[test]
 fn truncated_output_names_a_project_relative_file_that_a_script_can_read() {
     let h = Harness::new();
-    let read_back = "const l = await tools.fs.list({ path: '.ader/tmp' }); \
+    let read_back = "const runs = await tools.fs.list({ path: '.ader/tmp' }); \
+                     const l = await tools.fs.list({ path: runs.entries[0].path }); \
                      return (await tools.fs.read({ path: l.entries[0].path, offset: 0, length: 8 })).text";
     let run = h.run(vec![ok(script("t1", BIG_OUTPUT)), ok(script("t2", read_back)), ok(done("ok"))]);
     let first = last_tool_results(&run.requests[1])[0].1.to_owned();
-    assert!(first.contains("Full output: .ader/tmp/"), "{first}");
+    assert!(first.contains("Full output: .ader/tmp/run-"), "{first}");
     assert!(!first.contains(h.path().to_str().unwrap()), "absolute path leaked: {first}");
     let second = last_tool_results(&run.requests[2]);
     assert!(!second[0].2 && second[0].1.ends_with("\nxxxxxxxx"), "{}", second[0].1);
+}
+
+#[test]
+fn overlapping_tasks_clean_up_only_their_own_script_and_exec_output() {
+    let mut h = Harness::new();
+    h.config.allow.exec = vec!["cat".into()];
+    h.config.hooks.truncate_kb = 1;
+    let tmp = h.path().join(".ader/tmp");
+    fs::create_dir_all(&tmp).unwrap();
+    let unrelated = tmp.join("keep.txt");
+    fs::write(&unrelated, "keep").unwrap();
+
+    let code = "const r = await tools.exec({cmd:'cat', stdin:'a'.repeat(4096)}); \
+                store('path', r.full_output); text('x'.repeat(100000))";
+    let read_back = "return (await tools.fs.read({path:load('path')})).length";
+    let seen: Seen = Arc::default();
+    let provider = Fake {
+        replies: Mutex::new([ok(script("a", code)), ok(script("b", read_back)), ok(done("ok"))].into()),
+        seen: seen.clone(),
+    };
+    let agent = Agent::new(Box::new(provider), Box::new(QuickJs));
+    let task = Task { prompt: "outer", project_root: h.path(), config: &h.config, session: false };
+    let report = agent.run(&task, &AtomicBool::new(false), &mut |event| {
+        if let Event::ScriptFinished { index: 1, ok: success, .. } = event {
+            assert!(success);
+            // Deterministically finish a second task between the first task's two scripts.
+            let inner = h.run(vec![ok(script("inner", code)), Err(LlmError::Overloaded)]);
+            assert_eq!(inner.report.exit, Exit::Error);
+            assert_eq!(inner.report.scripts_failed, 0);
+            assert_eq!(fs::read_to_string(&unrelated).unwrap(), "keep");
+            let runs: Vec<_> =
+                fs::read_dir(&tmp).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir()).collect();
+            assert_eq!(runs.len(), 1);
+            assert_eq!(fs::read_dir(&runs[0]).unwrap().count(), 2);
+        }
+    });
+    assert_eq!(report.exit, Exit::Ok);
+    let requests = seen.lock().unwrap();
+    assert!(last_tool_results(&requests[2])[0].1.ends_with("\n4096"));
+    assert_eq!(fs::read_dir(tmp).unwrap().count(), 1);
+    assert!(unrelated.exists());
 }
 
 #[test]
