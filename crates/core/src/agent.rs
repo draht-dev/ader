@@ -328,8 +328,8 @@ impl Agent {
                     if cancel.load(Ordering::Relaxed) {
                         return Finish::cancelled();
                     }
-                    let (content, is_error, duration) =
-                        self.run_tool_use(tool_use, &host, &limits, &mut store, config, stats, on_event);
+                    let (content, is_error, duration) = self
+                        .run_tool_use(tool_use, &host, &limits, &mut store, config, stats, cancel, on_event);
                     log(
                         session,
                         on_event,
@@ -394,6 +394,7 @@ impl Agent {
         store: &mut Store,
         config: &Config,
         stats: &mut Stats,
+        cancel: &AtomicBool,
         on_event: &mut dyn FnMut(Event),
     ) -> (String, bool, Option<Duration>) {
         if tool_use.name != TOOL_NAME {
@@ -417,7 +418,7 @@ impl Agent {
         stats.scripts += 1;
         let index = stats.scripts;
         on_event(Event::ScriptStarted { index });
-        let mut outcome = self.engine.run(code, host.clone(), limits, store);
+        let mut outcome = self.engine.run(code, host.clone(), limits, store, cancel);
         name_time_limit(&mut outcome, config.budget.script_s);
         if !outcome.ok {
             stats.scripts_failed += 1;

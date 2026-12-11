@@ -4,11 +4,25 @@ use std::path::Path;
 use std::time::Duration;
 
 use ader_config::Config;
-use ader_engine::{Host, HostError};
+use ader_engine::{CallContext, Host, HostError};
 use ader_hooks::{env_secrets, Redactor};
 use ader_tools::ToolHost;
 use serde_json::{json, Value};
 use tempfile::TempDir;
+
+/// `Host::call` with a generous deadline and no cancellation.
+trait Invoke {
+    fn invoke(&self, function: &str, args: Value) -> Result<Value, HostError>;
+}
+
+impl<T: Host> Invoke for T {
+    fn invoke(&self, function: &str, args: Value) -> Result<Value, HostError> {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let ctx =
+            CallContext { deadline: std::time::Instant::now() + Duration::from_secs(600), cancel: &cancel };
+        self.call(function, args, &ctx)
+    }
+}
 
 fn host_with(dir: &Path, tweak: impl FnOnce(&mut Config)) -> ToolHost {
     let mut config = Config::default();
@@ -48,13 +62,13 @@ fn write_outside_allow_write_is_a_typed_violation() {
     let dir = TempDir::new().unwrap();
     let h = host_with(dir.path(), |c| c.allow.write = strings(&["out"]));
     let err = expect_violation(
-        h.call("fs.write", json!({"path": "src/x.txt", "content": "x"})),
+        h.invoke("fs.write", json!({"path": "src/x.txt", "content": "x"})),
         "allow.write",
         "policy",
     );
     assert!(err.fields["hint"].as_str().unwrap().contains("`out`"));
     assert!(!dir.path().join("src").exists());
-    h.call("fs.write", json!({"path": "out/deep/x.txt", "content": "ok"})).unwrap();
+    h.invoke("fs.write", json!({"path": "out/deep/x.txt", "content": "ok"})).unwrap();
     assert_eq!(fs::read_to_string(dir.path().join("out/deep/x.txt")).unwrap(), "ok");
 }
 
@@ -74,18 +88,22 @@ fn dotdot_absolute_and_symlink_escapes_are_blocked() {
     for path in
         ["out/../src/x", "../escape", abs_inside.as_str(), abs_outside.as_str(), "out/link/x", "out/link"]
     {
-        expect_violation(h.call("fs.write", json!({"path": path, "content": "x"})), "allow.write", "policy");
+        expect_violation(
+            h.invoke("fs.write", json!({"path": path, "content": "x"})),
+            "allow.write",
+            "policy",
+        );
     }
-    assert!(h.call("fs.write", json!({"path": "out/dangling", "content": "x"})).is_err());
+    assert!(h.invoke("fs.write", json!({"path": "out/dangling", "content": "x"})).is_err());
     assert!(!outside.path().join("x").exists() && !outside.path().join("missing").exists());
 
     fs::write(outside.path().join("secret.txt"), "s").unwrap();
-    expect_violation(h.call("fs.read", json!({"path": "out/link/secret.txt"})), "allow.read", "policy");
-    expect_violation(h.call("fs.list", json!({"path": "out/link"})), "allow.read", "policy");
+    expect_violation(h.invoke("fs.read", json!({"path": "out/link/secret.txt"})), "allow.read", "policy");
+    expect_violation(h.invoke("fs.list", json!({"path": "out/link"})), "allow.read", "policy");
     // An absolute path inside the root is accepted.
     let inside = dir.path().join("out/a.txt").to_string_lossy().into_owned();
-    h.call("fs.write", json!({"path": inside, "content": "a"})).unwrap();
-    assert_eq!(h.call("fs.read", json!({"path": "out/a.txt"})).unwrap(), json!("a"));
+    h.invoke("fs.write", json!({"path": inside, "content": "a"})).unwrap();
+    assert_eq!(h.invoke("fs.read", json!({"path": "out/a.txt"})).unwrap(), json!("a"));
 }
 
 #[test]
@@ -98,24 +116,24 @@ fn protected_paths_cannot_be_changed() {
     symlink(dir.path().join(".git"), dir.path().join("g")).unwrap();
     let h = host(dir.path());
     for path in [".git/hooks/pre-commit", ".git/config", ".ader/audit.jsonl", "ader.toml", "g/hooks/x", "."] {
-        expect_violation(h.call("fs.write", json!({"path": path, "content": "x"})), "protected", "policy");
+        expect_violation(h.invoke("fs.write", json!({"path": path, "content": "x"})), "protected", "policy");
     }
-    expect_violation(h.call("fs.remove", json!({"path": "ader.toml"})), "protected", "policy");
-    expect_violation(h.call("fs.remove", json!({"path": ".git/hooks"})), "protected", "policy");
+    expect_violation(h.invoke("fs.remove", json!({"path": "ader.toml"})), "protected", "policy");
+    expect_violation(h.invoke("fs.remove", json!({"path": ".git/hooks"})), "protected", "policy");
     expect_violation(
-        h.call("fs.rename", json!({"from": "ader.toml", "to": "b.toml"})),
+        h.invoke("fs.rename", json!({"from": "ader.toml", "to": "b.toml"})),
         "protected",
         "policy",
     );
     expect_violation(
-        h.call("fs.rename", json!({"from": "a.txt", "to": ".git/hooks/pre-commit"})),
+        h.invoke("fs.rename", json!({"from": "a.txt", "to": ".git/hooks/pre-commit"})),
         "protected",
         "policy",
     );
     assert!(dir.path().join("ader.toml").exists());
     assert!(!dir.path().join(".git/hooks/pre-commit").exists());
     // Reading them stays allowed.
-    h.call("fs.read", json!({"path": "ader.toml"})).unwrap();
+    h.invoke("fs.read", json!({"path": "ader.toml"})).unwrap();
 }
 
 #[test]
@@ -125,7 +143,7 @@ fn remove_and_rename_act_on_the_link_not_its_target() {
     fs::write(outside.path().join("keep"), "k").unwrap();
     symlink(outside.path().join("keep"), dir.path().join("l")).unwrap();
     let h = host(dir.path());
-    h.call("fs.remove", json!({"path": "l"})).unwrap();
+    h.invoke("fs.remove", json!({"path": "l"})).unwrap();
     assert!(outside.path().join("keep").exists());
     assert!(dir.path().join("l").symlink_metadata().is_err());
 }
@@ -134,36 +152,36 @@ fn remove_and_rename_act_on_the_link_not_its_target() {
 fn fs_remove_and_rename() {
     let dir = TempDir::new().unwrap();
     let h = host(dir.path());
-    h.call("fs.write", json!({"path": "d/f.txt", "content": "x"})).unwrap();
-    let err = h.call("fs.remove", json!({"path": "d"})).unwrap_err();
+    h.invoke("fs.write", json!({"path": "d/f.txt", "content": "x"})).unwrap();
+    let err = h.invoke("fs.remove", json!({"path": "d"})).unwrap_err();
     assert!(err.message.contains("empty"), "{}", err.message);
     assert_eq!(
-        h.call("fs.rename", json!({"from": "d/f.txt", "to": "e/g.txt"})).unwrap(),
+        h.invoke("fs.rename", json!({"from": "d/f.txt", "to": "e/g.txt"})).unwrap(),
         json!({"renamed": true})
     );
-    assert_eq!(h.call("fs.remove", json!({"path": "e/g.txt"})).unwrap(), json!({"removed": true}));
-    assert_eq!(h.call("fs.remove", json!({"path": "d"})).unwrap(), json!({"removed": true}));
-    assert!(h.call("fs.remove", json!({"path": "nope"})).is_err());
+    assert_eq!(h.invoke("fs.remove", json!({"path": "e/g.txt"})).unwrap(), json!({"removed": true}));
+    assert_eq!(h.invoke("fs.remove", json!({"path": "d"})).unwrap(), json!({"removed": true}));
+    assert!(h.invoke("fs.remove", json!({"path": "nope"})).is_err());
 }
 
 #[test]
 fn argument_errors_name_the_argument_and_the_shape() {
     let dir = TempDir::new().unwrap();
     let h = host(dir.path());
-    let e = h.call("fs.write", json!({"path": "a"})).unwrap_err();
+    let e = h.invoke("fs.write", json!({"path": "a"})).unwrap_err();
     assert!(
         e.message.contains("missing argument `content`")
             && e.message.contains("{ path: string, content: string }")
     );
-    let e = h.call("fs.read", json!({"path": "a", "len": 3})).unwrap_err();
+    let e = h.invoke("fs.read", json!({"path": "a", "len": 3})).unwrap_err();
     assert!(
         e.message.contains("unknown argument `len`") && e.message.contains("offset?: number"),
         "{}",
         e.message
     );
-    let e = h.call("fs.read", json!({"path": 3})).unwrap_err();
+    let e = h.invoke("fs.read", json!({"path": 3})).unwrap_err();
     assert!(e.message.contains("`path` must be a string"));
-    assert!(h.call("net.fetch", json!({})).unwrap_err().message.contains("unknown host function"));
+    assert!(h.invoke("net.fetch", json!({})).unwrap_err().message.contains("unknown host function"));
 }
 
 // Budgets and reads
@@ -173,7 +191,8 @@ fn reading_a_file_over_the_limit_fails_with_a_usable_hint() {
     let dir = TempDir::new().unwrap();
     fs::write(dir.path().join("big.txt"), "x".repeat(3000)).unwrap();
     let h = host_with(dir.path(), |c| c.budget.max_file_kb = 1);
-    let err = expect_violation(h.call("fs.read", json!({"path": "big.txt"})), "budget.max_file_kb", "budget");
+    let err =
+        expect_violation(h.invoke("fs.read", json!({"path": "big.txt"})), "budget.max_file_kb", "budget");
     assert_eq!((err.fields["limit"].as_u64(), err.fields["used"].as_u64()), (Some(1), Some(3)));
     let hint = err.fields["hint"].as_str().unwrap();
     assert!(
@@ -181,7 +200,7 @@ fn reading_a_file_over_the_limit_fails_with_a_usable_hint() {
         "{hint}"
     );
     expect_violation(
-        h.call("fs.read", json!({"path": "big.txt", "length": 2048})),
+        h.invoke("fs.read", json!({"path": "big.txt", "length": 2048})),
         "budget.max_file_kb",
         "budget",
     );
@@ -190,7 +209,7 @@ fn reading_a_file_over_the_limit_fails_with_a_usable_hint() {
     let mut text = String::new();
     let mut offset = 0;
     loop {
-        let part = h.call("fs.read", json!({"path": "big.txt", "offset": offset, "length": 1024})).unwrap();
+        let part = h.invoke("fs.read", json!({"path": "big.txt", "offset": offset, "length": 1024})).unwrap();
         text += part["text"].as_str().unwrap();
         offset = part["offset"].as_u64().unwrap() + part["bytes"].as_u64().unwrap();
         assert_eq!(part["total_bytes"], 3000);
@@ -206,14 +225,14 @@ fn write_over_the_limit_is_a_budget_violation() {
     let dir = TempDir::new().unwrap();
     let h = host_with(dir.path(), |c| c.budget.max_file_kb = 1);
     let e = expect_violation(
-        h.call("fs.write", json!({"path": "a", "content": "x".repeat(1025)})),
+        h.invoke("fs.write", json!({"path": "a", "content": "x".repeat(1025)})),
         "budget.max_file_kb",
         "budget",
     );
     assert_eq!(e.fields["limit"], 1);
     assert!(!dir.path().join("a").exists());
     assert_eq!(
-        h.call("fs.write", json!({"path": "a", "content": "x".repeat(1024)})).unwrap(),
+        h.invoke("fs.write", json!({"path": "a", "content": "x".repeat(1024)})).unwrap(),
         json!({"bytes": 1024})
     );
 }
@@ -226,13 +245,14 @@ fn three_megabyte_multibyte_file_reads_back_exactly_in_parts() {
     fs::write(dir.path().join("m.txt"), &original).unwrap();
     let h = host(dir.path());
     // Whole-file read is over the default 1024 KB.
-    expect_violation(h.call("fs.read", json!({"path": "m.txt"})), "budget.max_file_kb", "budget");
+    expect_violation(h.invoke("fs.read", json!({"path": "m.txt"})), "budget.max_file_kb", "budget");
     let mut rebuilt = String::new();
     let mut offset = 0u64;
     let mut calls = 0;
     loop {
         // An odd length makes cuts land inside characters.
-        let part = h.call("fs.read", json!({"path": "m.txt", "offset": offset, "length": 100_003})).unwrap();
+        let part =
+            h.invoke("fs.read", json!({"path": "m.txt", "offset": offset, "length": 100_003})).unwrap();
         assert_eq!(part["offset"].as_u64().unwrap(), offset, "parts must be contiguous");
         let text = part["text"].as_str().unwrap();
         assert_eq!(part["bytes"].as_u64().unwrap(), text.len() as u64);
@@ -252,14 +272,14 @@ fn partial_read_defaults_and_bounds() {
     let dir = TempDir::new().unwrap();
     fs::write(dir.path().join("t.txt"), "héllo").unwrap();
     let h = host(dir.path());
-    let p = h.call("fs.read", json!({"path": "t.txt", "length": 2})).unwrap();
+    let p = h.invoke("fs.read", json!({"path": "t.txt", "length": 2})).unwrap();
     // "h" is 1 byte, "é" is bytes 1..3: the cut at 2 snaps back to 1.
     assert_eq!(p, json!({"text": "h", "offset": 0, "bytes": 1, "total_bytes": 6, "eof": false}));
-    let p = h.call("fs.read", json!({"path": "t.txt", "offset": 2})).unwrap();
+    let p = h.invoke("fs.read", json!({"path": "t.txt", "offset": 2})).unwrap();
     assert_eq!(p, json!({"text": "llo", "offset": 3, "bytes": 3, "total_bytes": 6, "eof": true}));
-    let p = h.call("fs.read", json!({"path": "t.txt", "offset": 99})).unwrap();
+    let p = h.invoke("fs.read", json!({"path": "t.txt", "offset": 99})).unwrap();
     assert_eq!(p, json!({"text": "", "offset": 6, "bytes": 0, "total_bytes": 6, "eof": true}));
-    assert_eq!(h.call("fs.read", json!({"path": "t.txt"})).unwrap(), json!("héllo"));
+    assert_eq!(h.invoke("fs.read", json!({"path": "t.txt"})).unwrap(), json!("héllo"));
 }
 
 #[test]
@@ -268,7 +288,7 @@ fn non_utf8_file_is_an_error_not_lossy_text() {
     fs::write(dir.path().join("b.bin"), [b'a', 0xff, 0xfe, b'b']).unwrap();
     let h = host(dir.path());
     for args in [json!({"path": "b.bin"}), json!({"path": "b.bin", "offset": 0, "length": 4})] {
-        let e = h.call("fs.read", args).unwrap_err();
+        let e = h.invoke("fs.read", args).unwrap_err();
         assert!(e.message.contains("not valid UTF-8"), "{}", e.message);
     }
 }
@@ -289,7 +309,7 @@ fn list_honours_gitignore_and_skips_dot_git() {
     fs::write(p.join("run.log"), "x").unwrap();
     fs::write(p.join("b.txt"), "bb").unwrap();
     let h = host(p);
-    let r = h.call("fs.list", json!({"recursive": true})).unwrap();
+    let r = h.invoke("fs.list", json!({"recursive": true})).unwrap();
     let paths: Vec<&str> =
         r["entries"].as_array().unwrap().iter().map(|e| e["path"].as_str().unwrap()).collect();
     assert_eq!(paths, [".gitignore", "b.txt", "src", "src/main.rs"]);
@@ -297,7 +317,7 @@ fn list_honours_gitignore_and_skips_dot_git() {
     assert_eq!(r["entries"][1], json!({"path": "b.txt", "type": "file", "size": 2}));
     assert_eq!(r["entries"][2]["type"], "dir");
 
-    let flat = h.call("fs.list", json!({"path": "src"})).unwrap();
+    let flat = h.invoke("fs.list", json!({"path": "src"})).unwrap();
     assert_eq!(flat["entries"], json!([{"path": "src/main.rs", "type": "file", "size": 12}]));
 }
 
@@ -307,7 +327,7 @@ fn list_is_capped_and_says_so() {
     for i in 0..5002 {
         fs::write(dir.path().join(format!("f{i:05}")), "").unwrap();
     }
-    let r = host(dir.path()).call("fs.list", json!({})).unwrap();
+    let r = host(dir.path()).invoke("fs.list", json!({})).unwrap();
     assert_eq!(r["entries"].as_array().unwrap().len(), 5000);
     assert_eq!((r["truncated"].clone(), r["total"].clone()), (json!(true), json!(5002)));
 }
@@ -319,20 +339,20 @@ fn exec_runs_only_allowed_programs() {
     let dir = TempDir::new().unwrap();
     let h = host(dir.path());
     let e = expect_violation(
-        h.call("exec", json!({"cmd": "sh", "args": ["-c", "true"]})),
+        h.invoke("exec", json!({"cmd": "sh", "args": ["-c", "true"]})),
         "allow.exec",
         "policy",
     );
     assert!(e.fields["hint"].as_str().unwrap().contains("ader.toml"));
 
     let h = host_with(dir.path(), |c| c.allow.exec = strings(&["sh"]));
-    let e = expect_violation(h.call("exec", json!({"cmd": "ls"})), "allow.exec", "policy");
+    let e = expect_violation(h.invoke("exec", json!({"cmd": "ls"})), "allow.exec", "policy");
     assert!(e.fields["hint"].as_str().unwrap().contains("`sh`"));
-    expect_violation(h.call("exec", json!({"cmd": "/bin/sh"})), "allow.exec", "policy");
-    expect_violation(h.call("exec", json!({"cmd": "sh", "cwd": ".."})), "cwd", "policy");
+    expect_violation(h.invoke("exec", json!({"cmd": "/bin/sh"})), "allow.exec", "policy");
+    expect_violation(h.invoke("exec", json!({"cmd": "sh", "cwd": ".."})), "cwd", "policy");
 
     let r = h
-        .call("exec", json!({"cmd": "sh", "args": ["-c", "cat; echo err >&2; echo $PWD; exit 3"], "stdin": "in\n", "cwd": "."}))
+        .invoke("exec", json!({"cmd": "sh", "args": ["-c", "cat; echo err >&2; echo $PWD; exit 3"], "stdin": "in\n", "cwd": "."}))
         .unwrap();
     let pwd = dir.path().canonicalize().unwrap();
     assert_eq!(
@@ -345,7 +365,7 @@ fn exec_runs_only_allowed_programs() {
 fn exec_does_not_use_a_shell() {
     let dir = TempDir::new().unwrap();
     let h = host_with(dir.path(), |c| c.allow.exec = strings(&["echo"]));
-    let r = h.call("exec", json!({"cmd": "echo", "args": ["$HOME", "a;b", "*"]})).unwrap();
+    let r = h.invoke("exec", json!({"cmd": "echo", "args": ["$HOME", "a;b", "*"]})).unwrap();
     assert_eq!(r["stdout"], "$HOME a;b *\n");
 }
 
@@ -356,7 +376,7 @@ fn exec_timeout_kills_the_whole_process_group() {
     // The grandchild would create the marker after 3 s if it survived.
     let script = "(sleep 3; echo alive > marker) & sleep 60";
     let started = std::time::Instant::now();
-    let r = h.call("exec", json!({"cmd": "sh", "args": ["-c", script], "timeout_s": 1})).unwrap();
+    let r = h.invoke("exec", json!({"cmd": "sh", "args": ["-c", script], "timeout_s": 1})).unwrap();
     assert_eq!(r["timed_out"], true);
     assert!(started.elapsed() < Duration::from_secs(10));
     std::thread::sleep(Duration::from_secs(4));
@@ -368,7 +388,7 @@ fn five_megabytes_of_stdout_come_back_truncated_with_the_full_output_in_a_file()
     let dir = TempDir::new().unwrap();
     let h = host_with(dir.path(), |c| c.allow.exec = strings(&["sh"]));
     let script = "head -c 5000000 /dev/zero | tr '\\0' 'a'; echo done >&2";
-    let r = h.call("exec", json!({"cmd": "sh", "args": ["-c", script]})).unwrap();
+    let r = h.invoke("exec", json!({"cmd": "sh", "args": ["-c", script]})).unwrap();
     assert_eq!(r["code"], 0);
     assert_eq!(r["truncated"], true);
     assert_eq!(r["stdout"].as_str().unwrap().len(), 256 * 1024);
@@ -389,7 +409,7 @@ fn secrets_stay_out_of_the_child_and_out_of_results() {
     std::env::set_var("ADER_TEST_API_TOKEN", secret);
     let h = host_with(dir.path(), |c| c.allow.exec = strings(&["sh"]));
     let r = h
-        .call(
+        .invoke(
             "exec",
             json!({"cmd": "sh", "args": ["-c", format!("echo \"env=[$ADER_TEST_API_TOKEN]\"; echo {secret}")]}),
         )
@@ -397,7 +417,7 @@ fn secrets_stay_out_of_the_child_and_out_of_results() {
     assert_eq!(r["stdout"], "env=[]\n[redacted]\n");
     // Also redacted when a script reads it from a file.
     fs::write(dir.path().join("n.txt"), format!("key {secret}")).unwrap();
-    assert_eq!(h.call("fs.read", json!({"path": "n.txt"})).unwrap(), json!("key [redacted]"));
+    assert_eq!(h.invoke("fs.read", json!({"path": "n.txt"})).unwrap(), json!("key [redacted]"));
 }
 
 // Audit log
@@ -406,11 +426,11 @@ fn secrets_stay_out_of_the_child_and_out_of_results() {
 fn audit_log_has_one_json_line_per_call_without_contents() {
     let dir = TempDir::new().unwrap();
     let h = host_with(dir.path(), |c| c.allow.write = strings(&["ok"]));
-    let _ = h.call("fs.write", json!({"path": "ok/a.txt", "content": "CONTENT-MARKER"}));
-    let _ = h.call("fs.write", json!({"path": "no/a.txt", "content": "CONTENT-MARKER"}));
-    let _ = h.call("fs.read", json!({"path": "missing"}));
-    let _ = h.call("fs.write", json!({"path": "ok/b.txt", "content": "CONTENT-MARKER", "bogus": 1}));
-    h.call("fs.read", json!({"path": "ok/a.txt"})).unwrap();
+    let _ = h.invoke("fs.write", json!({"path": "ok/a.txt", "content": "CONTENT-MARKER"}));
+    let _ = h.invoke("fs.write", json!({"path": "no/a.txt", "content": "CONTENT-MARKER"}));
+    let _ = h.invoke("fs.read", json!({"path": "missing"}));
+    let _ = h.invoke("fs.write", json!({"path": "ok/b.txt", "content": "CONTENT-MARKER", "bogus": 1}));
+    h.invoke("fs.read", json!({"path": "ok/a.txt"})).unwrap();
     let raw = fs::read_to_string(dir.path().join(".ader/audit.jsonl")).unwrap();
     assert!(!raw.contains("CONTENT-MARKER"));
     let lines = audit_lines(dir.path());
@@ -433,6 +453,6 @@ fn audit_log_has_one_json_line_per_call_without_contents() {
 fn audit_log_can_be_disabled() {
     let dir = TempDir::new().unwrap();
     let h = host_with(dir.path(), |c| c.hooks.log = false);
-    h.call("fs.write", json!({"path": "a", "content": "x"})).unwrap();
+    h.invoke("fs.write", json!({"path": "a", "content": "x"})).unwrap();
     assert!(!dir.path().join(".ader").exists());
 }

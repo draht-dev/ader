@@ -19,7 +19,7 @@ use serde_json::{json, Map, Value};
 
 use crate::output::{Collected, Sink};
 use crate::source;
-use crate::{Engine, ErrorKind, Host, Limits, Outcome, ScriptError, Store, Truncation};
+use crate::{CallContext, Engine, ErrorKind, Host, Limits, Outcome, ScriptError, Store, Truncation};
 
 const PRELUDE: &str = include_str!("prelude.js");
 const PRELUDE_FILE: &str = "prelude";
@@ -42,7 +42,14 @@ impl Engine for QuickJs {
         "quickjs"
     }
 
-    fn run(&self, source: &str, host: Arc<dyn Host>, limits: &Limits, store: &mut Store) -> Outcome {
+    fn run(
+        &self,
+        source: &str,
+        host: Arc<dyn Host>,
+        limits: &Limits,
+        store: &mut Store,
+        _cancel: &AtomicBool,
+    ) -> Outcome {
         let start = Instant::now();
         let parsed = match source::parse(source) {
             Ok(parsed) => parsed,
@@ -113,6 +120,9 @@ impl ScriptError {
         Self::new(ErrorKind::Thrown, "EngineError", message)
     }
 }
+
+/// Placeholder until the cancel flag is threaded to the script thread.
+static NOT_CANCELLED: AtomicBool = AtomicBool::new(false);
 
 struct Job {
     code: String,
@@ -221,7 +231,10 @@ fn install<'js>(
                     return Err(Exception::throw_message(&ctx, "time limit exceeded"));
                 }
                 let args = serde_json::from_str(&args).unwrap_or(Value::Null);
-                let result = catch_unwind(AssertUnwindSafe(|| host.call(&name, args)));
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    let ctx = CallContext { deadline: state.deadline, cancel: &NOT_CANCELLED };
+                    host.call(&name, args, &ctx)
+                }));
                 // The call may have used up the time; stop the script instead of letting it continue.
                 if state.check_deadline() {
                     return Err(Exception::throw_message(&ctx, "time limit exceeded"));
