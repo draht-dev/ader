@@ -17,7 +17,7 @@ use serde_json::{json, Map, Value};
 pub use audit::{now_rfc3339, AuditEntry, AuditLog, Outcome};
 pub use pipeline::{truncate_field, Call, Pipeline, TruncateField};
 pub use redact::{env_secrets, is_secret_name, Redactor, MARKER};
-pub use state::{create_spill_file, spill_dir, state_dir};
+pub use state::{create_spill_file, open_nonblocking, open_regular, spill_dir, state_dir};
 
 /// Why a host call was refused. Reaches the script as a thrown error with exactly these fields.
 #[derive(Debug, Clone, PartialEq, Serialize)]

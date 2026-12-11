@@ -1,12 +1,14 @@
 //! One JSONL file per run under `.ader/sessions/`. Writing is best effort: a broken log
 //! must never fail the task.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ader_hooks::{now_rfc3339, Redactor};
+use rustix::fs::OFlags;
 use serde_json::Value;
 
 pub struct Session {
@@ -23,9 +25,15 @@ impl Session {
     /// `state_dir` is the result of `ader_hooks::state_dir`.
     pub fn create(state_dir: &Path, redactor: Redactor) -> io::Result<Self> {
         let dir = state_dir.join("sessions");
-        fs::create_dir_all(&dir)?;
+        // The log holds every file the model read: private to the user, whatever the umask.
+        DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
         let path = dir.join(format!("{}-{}.jsonl", timestamp(), random_hex()));
-        let file = OpenOptions::new().write(true).create_new(true).open(&path)?;
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+            .open(&path)?;
         Ok(Self { file: Some(file), path: Some(path), redactor })
     }
 

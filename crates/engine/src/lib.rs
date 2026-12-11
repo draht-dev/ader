@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 
+mod bound;
 mod output;
 mod quickjs;
 mod source;

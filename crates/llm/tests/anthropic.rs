@@ -988,3 +988,105 @@ fn replay_keeps_signed_strings_and_tool_use_id_byte_for_byte() {
     // itself. The normalization is deterministic, so the prefix stays byte-identical
     // across our own requests and prompt-cache hits are unaffected.
 }
+
+/// Runs `send` and sets the cancel flag after 300 ms; returns the result and how long the
+/// call took to return after the flag was set.
+fn cancel_after_300ms(client: &Anthropic) -> (Result<ader_llm::Response, LlmError>, Duration) {
+    let cancel = AtomicBool::new(false);
+    let set_at = Mutex::new(None);
+    let r = thread::scope(|s| {
+        s.spawn(|| {
+            thread::sleep(Duration::from_millis(300));
+            *set_at.lock().unwrap() = Some(std::time::Instant::now());
+            cancel.store(true, Ordering::Relaxed);
+        });
+        client.send(&request(), &cancel, &mut |_| {})
+    });
+    let latency = set_at.lock().unwrap().unwrap().elapsed();
+    (r, latency)
+}
+
+#[test]
+fn cancel_is_seen_while_the_server_never_answers() {
+    // Accepts and keeps the connection open without a byte of reply.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        let mut held = Vec::new();
+        while let Ok((conn, _)) = listener.accept() {
+            held.push(conn);
+        }
+    });
+    let client = Anthropic::new(url, api_key());
+    let (r, latency) = cancel_after_300ms(&client);
+    assert_eq!(r.unwrap_err().kind(), &LlmError::Cancelled);
+    assert!(latency < Duration::from_millis(250), "returned {latency:?} after the flag was set");
+}
+
+#[test]
+fn cancel_is_seen_while_the_server_stalls_before_the_headers_end() {
+    // A partial status line and header block, then silence.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        let mut held = Vec::new();
+        while let Ok((mut conn, _)) = listener.accept() {
+            let _ = conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-str");
+            held.push(conn);
+        }
+    });
+    let client = Anthropic::new(url, api_key());
+    let (r, latency) = cancel_after_300ms(&client);
+    assert_eq!(r.unwrap_err().kind(), &LlmError::Cancelled);
+    assert!(latency < Duration::from_millis(250), "returned {latency:?} after the flag was set");
+}
+
+#[test]
+fn cancel_is_seen_while_the_server_stalls_after_the_headers() {
+    let mut reply = Reply::sse(vec![]);
+    reply.stall = Duration::from_secs(5);
+    let mock = Mock::start(vec![reply]);
+    let (r, latency) = cancel_after_300ms(&mock.client(api_key()));
+    assert_eq!(r.unwrap_err().kind(), &LlmError::Cancelled);
+    assert!(latency < Duration::from_millis(250), "returned {latency:?} after the flag was set");
+}
+
+#[test]
+fn cancel_is_seen_during_the_retry_backoff() {
+    let mock =
+        Mock::start(vec![Reply::error(529, "overloaded_error", "busy").with_header("retry-after", "30")]);
+    let (r, latency) = cancel_after_300ms(&mock.client(api_key()));
+    assert_eq!(r.unwrap_err().kind(), &LlmError::Cancelled);
+    assert!(latency < Duration::from_millis(250), "returned {latency:?} after the flag was set");
+    assert_eq!(mock.requests(), 1);
+}
+
+#[test]
+fn cancel_while_an_error_body_is_read_is_cancelled_not_the_api_error() {
+    let mut reply = Reply::error(400, "invalid_request_error", "bad");
+    // Promise more body than is sent, then stall.
+    reply.headers.push(("content-length", "100000".into()));
+    reply.chunks = vec![b"{\"type\":\"error\",".to_vec()];
+    reply.stall = Duration::from_secs(5);
+    let mock = Mock::start(vec![reply]);
+    let (r, latency) = cancel_after_300ms(&mock.client(api_key()));
+    assert_eq!(r, Err(LlmError::Cancelled));
+    assert!(latency < Duration::from_millis(250), "returned {latency:?} after the flag was set");
+}
+
+#[test]
+fn huge_token_counts_from_the_server_do_not_overflow() {
+    let mut ev = text_stream(&["x"]);
+    ev[0] = message_start(json!({"input_tokens": u64::MAX, "output_tokens": u64::MAX,
+        "cache_read_input_tokens": u64::MAX, "cache_creation_input_tokens": u64::MAX}));
+    let mock = Mock::start(vec![Reply::sse(vec![sse(&ev)])]);
+    let r = run(&mock.client(api_key()), &request()).0.unwrap();
+    // The later `message_delta` replaces the output count; the rest stays as sent.
+    assert_eq!(r.usage.input, u64::MAX);
+    for model in ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"] {
+        let all = Usage { input: u64::MAX, output: u64::MAX, cache_read: u64::MAX, cache_write: u64::MAX };
+        let cost = cost_usd(model, &all).unwrap();
+        assert!(cost.is_finite() && cost > 0.0, "{model}: {cost}");
+        assert!(cost_usd(model, &r.usage).unwrap().is_finite());
+    }
+}

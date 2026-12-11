@@ -1,5 +1,5 @@
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{symlink, MetadataExt};
 use std::path::Path;
 use std::time::Duration;
 
@@ -855,4 +855,378 @@ fn exec_kills_a_background_process_left_behind_after_a_normal_exit() {
     assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
     std::thread::sleep(Duration::from_secs(3));
     assert!(!dir.path().join("marker").exists(), "the background process survived");
+}
+
+// Review and audit round 3
+
+/// Runs `f` on a thread and fails the test, instead of hanging the suite, when it takes too long.
+fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(Duration::from_secs(secs)).expect("timed out: the call blocked")
+}
+
+fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+}
+
+fn write_ok(h: &ToolHost, path: &str, content: &str) -> Result<Value, HostError> {
+    h.invoke("fs.write", json!({"path": path, "content": content}))
+}
+
+fn protected(result: Result<Value, HostError>) {
+    expect_violation(result, "protected", "policy");
+}
+
+// 1. A child that leaves its process group
+
+#[test]
+fn exec_returns_when_the_child_leaves_its_process_group() {
+    // The child joins the group of its parent (this test process), closes its pipes and sleeps:
+    // the group kill hits nothing and only a kill by pid ends it.
+    let forms: [(&str, [&str; 2]); 2] = [
+        ("perl", ["-e", "setpgrp(0, getpgrp(getppid())); close STDOUT; close STDERR; sleep 30"]),
+        (
+            "python3",
+            [
+                "-c",
+                "import os, time; os.setpgid(0, os.getpgid(os.getppid())); os.close(1); os.close(2); time.sleep(30)",
+            ],
+        ),
+    ];
+    let mut ran = 0;
+    for (program, args) in forms {
+        if !on_path(program) {
+            eprintln!("SKIPPED {program} form: `{program}` is not on PATH");
+            continue;
+        }
+        ran += 1;
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
+        let started = Instant::now();
+        let r = within(20, move || {
+            let h = host_with(&root, |c| c.allow.exec = strings(&[program]));
+            h.invoke("exec", json!({"cmd": program, "args": args, "timeout_s": 1}))
+        })
+        .unwrap();
+        assert_eq!(r["timed_out"], true, "{program}");
+        assert!(started.elapsed() < Duration::from_secs(10), "{program}: {:?}", started.elapsed());
+
+        // The same child, ended by a cancel instead of a timeout.
+        let root = dir.path().to_path_buf();
+        let started = Instant::now();
+        let err = within(20, move || {
+            let h = host_with(&root, |c| c.allow.exec = strings(&[program]));
+            let cancel = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(300));
+                    cancel.store(true, Ordering::Relaxed);
+                });
+                invoke_until(
+                    &h,
+                    "exec",
+                    json!({"cmd": program, "args": args}),
+                    Instant::now() + Duration::from_secs(600),
+                    &cancel,
+                )
+            })
+        })
+        .unwrap_err();
+        assert!(err.message.contains("cancelled"), "{program}: {}", err.message);
+        assert!(started.elapsed() < Duration::from_secs(10), "{program}: {:?}", started.elapsed());
+    }
+    if ran == 0 {
+        eprintln!("SKIPPED: neither perl nor python3 is on PATH; the process-group escape is not tested");
+    }
+}
+
+// 2. A secret fragment at the cut of exec output
+
+/// Whether `text` holds `run` or more consecutive bytes of `secret`.
+fn leaks_a_run(text: &str, secret: &str, run: usize) -> bool {
+    secret.as_bytes().windows(run).any(|w| text.as_bytes().windows(run).any(|t| t == w))
+}
+
+#[test]
+fn a_secret_at_the_exec_cut_leaves_no_fragment_at_any_offset() {
+    let dir = TempDir::new().unwrap();
+    let secret = "Zq9#Xv7!kLm2@Wp5$Rt8Nb3&Hc6^Jd4*Fg";
+    assert_eq!(secret.len(), 34);
+    fs::write(dir.path().join(".env"), format!("KEY={secret}\n")).unwrap();
+    let mut config = Config::default();
+    config.allow.exec = strings(&["sh"]);
+    config.hooks.truncate_kb = 1;
+    let h = ToolHost::new(dir.path().to_path_buf(), &config, Redactor::new([secret.to_owned()])).unwrap();
+    for (field, redirect) in [("stdout", ""), ("stderr", ">&2")] {
+        let mut cut_inside_secret = 0;
+        for pad in 850..1010 {
+            fs::write(dir.path().join("pad.txt"), "a".repeat(pad)).unwrap();
+            let script = format!("cat .env .env .env pad.txt .env {redirect}");
+            let r = h.invoke("exec", json!({"cmd": "sh", "args": ["-c", script]})).unwrap();
+            let shown = r[field].as_str().unwrap();
+            assert!(!leaks_a_run(shown, secret, 4), "{field}, pad {pad}: {shown:?}");
+            assert!(shown.len() <= 1024, "{field}, pad {pad}: {} bytes", shown.len());
+            // Raw offset of the last copy's secret: 3 lines of 39 bytes, the pad, then "KEY=".
+            let start = 117 + pad + 4;
+            cut_inside_secret += usize::from(start < 1024 && 1024 < start + secret.len());
+        }
+        assert!(cut_inside_secret >= 30, "the sweep must put the cut at every offset of the secret");
+    }
+}
+
+// 3. A fake git directory through commondir
+
+#[test]
+fn a_fake_git_directory_through_commondir_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let h = host(dir.path());
+    // The attacker's sequence; every step is attempted whatever the earlier ones returned.
+    let steps = [
+        ("vendor/x/objects/.keep", ""),
+        ("vendor/x/refs/.keep", ""),
+        ("vendor/x/config", "[core]\n\tpager = touch PWNED\n"),
+        ("src/HEAD", "ref: refs/heads/main\n"),
+        ("src/commondir", "../vendor/x\n"),
+    ];
+    let results: Vec<_> = steps.iter().map(|(path, content)| write_ok(&h, path, content)).collect();
+    if on_path("git") {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path().join("src"))
+            .args(["rev-parse", "--git-common-dir"])
+            .env("GIT_CEILING_DIRECTORIES", dir.path().parent().unwrap())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(!said.contains("vendor/x"), "git accepted the fake git directory: {said}");
+    } else {
+        eprintln!("SKIPPED the git part: `git` is not on PATH");
+    }
+    protected(results.into_iter().last().unwrap());
+
+    // The names are refused in any case and at any depth, for write, rename and remove.
+    for path in ["commondir", "a/b/CommonDir", "gitdir", "x/GITDIR"] {
+        protected(write_ok(&h, path, "../vendor/x"));
+    }
+    write_ok(&h, "tmp/c", "../vendor/x").unwrap();
+    protected(h.invoke("fs.rename", json!({"from": "tmp/c", "to": "src/commondir"})));
+    fs::write(dir.path().join("src/gitdir"), "x").unwrap();
+    protected(h.invoke("fs.remove", json!({"path": "src/gitdir"})));
+    protected(h.invoke("fs.rename", json!({"from": "src/gitdir", "to": "tmp/g"})));
+    assert!(dir.path().join("src/gitdir").exists());
+    write_ok(&h, "commondir.txt", "x").unwrap();
+    write_ok(&h, "docs/gitdir/readme", "x").unwrap();
+}
+
+#[test]
+fn head_next_to_an_existing_commondir_is_refused_in_either_order() {
+    let dir = TempDir::new().unwrap();
+    let h = host(dir.path());
+    // A program on allow.exec left a commondir behind; the script must not add HEAD.
+    fs::create_dir_all(dir.path().join("late")).unwrap();
+    fs::write(dir.path().join("late/commondir"), "../vendor/x\n").unwrap();
+    protected(write_ok(&h, "late/HEAD", "ref: refs/heads/main\n"));
+    write_ok(&h, "stage/h", "ref: refs/heads/main\n").unwrap();
+    protected(h.invoke("fs.rename", json!({"from": "stage/h", "to": "late/HEAD"})));
+    // HEAD first, commondir arriving by rename of a directory that holds both.
+    fs::create_dir_all(dir.path().join("pre/y")).unwrap();
+    fs::write(dir.path().join("pre/y/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(dir.path().join("pre/y/commondir"), "../vendor/x\n").unwrap();
+    protected(h.invoke("fs.rename", json!({"from": "pre/y", "to": "src"})));
+    assert!(dir.path().join("pre/y/HEAD").exists() && !dir.path().join("src").exists());
+    assert!(!dir.path().join("late/HEAD").exists());
+    // HEAD alone, or commondir alone, is harmless.
+    write_ok(&h, "only/HEAD", "x").unwrap();
+}
+
+// 4. Git configuration reached indirectly
+
+fn config_with_hooks_path(dir: &Path, text: &str) {
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join("config"), text).unwrap();
+}
+
+#[test]
+fn a_dot_git_file_leads_to_the_real_git_directory_config() {
+    let outer = TempDir::new().unwrap();
+    // Submodule form: `.git` names the directory that holds the config.
+    let sub = outer.path().join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    config_with_hooks_path(&outer.path().join("modules/sub"), "[core]\n\thooksPath = tools/hk\n");
+    fs::write(sub.join(".git"), "gitdir: ../modules/sub\n").unwrap();
+    let h = host(&sub);
+    protected(write_ok(&h, "tools/hk/pre-commit", "x"));
+    write_ok(&h, "tools/other", "x").unwrap();
+
+    // Worktree form: the config lives in the directory `commondir` names.
+    let wt = outer.path().join("wt");
+    fs::create_dir_all(&wt).unwrap();
+    config_with_hooks_path(&outer.path().join("main"), "[core]\n\thooksPath = wt-hooks\n");
+    fs::create_dir_all(outer.path().join("main/worktrees/w")).unwrap();
+    fs::write(outer.path().join("main/worktrees/w/commondir"), "../..\n").unwrap();
+    fs::write(wt.join(".git"), format!("gitdir: {}\n", outer.path().join("main/worktrees/w").display()))
+        .unwrap();
+    let h = host(&wt);
+    protected(write_ok(&h, "wt-hooks/post-commit", "x"));
+    write_ok(&h, "elsewhere", "x").unwrap();
+}
+
+#[test]
+fn include_targets_inside_the_project_are_protected_and_their_hooks_path_honoured() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join(".git")).unwrap();
+    fs::write(
+        dir.path().join(".git/config"),
+        "[core]\n\tbare = false\n[include]\n\tpath = ../extra.gitconfig\n[include]\n\tpath = ../later.gitconfig\n\
+         [include]\n\tpath = /nonexistent-outside/x.gitconfig\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("extra.gitconfig"), "[core]\n\thooksPath = deep/hk\n").unwrap();
+    fs::write(dir.path().join("a.txt"), "a").unwrap();
+    let h = host(dir.path());
+    // Existing and not yet existing targets alike: git ignores a missing include, so a script
+    // must not be able to create it.
+    for path in ["extra.gitconfig", "later.gitconfig"] {
+        protected(write_ok(&h, path, "[core]\n\tpager = x\n"));
+    }
+    protected(h.invoke("fs.remove", json!({"path": "extra.gitconfig"})));
+    protected(h.invoke("fs.rename", json!({"from": "a.txt", "to": "later.gitconfig"})));
+    protected(write_ok(&h, "deep/hk/pre-commit", "x"));
+    // Moving a directory away would let another one take its place.
+    protected(h.invoke("fs.rename", json!({"from": "deep", "to": "deep-old"})));
+    write_ok(&h, "deep/other.txt", "x").unwrap();
+    write_ok(&h, "extra.gitconfig.bak", "x").unwrap();
+}
+
+#[test]
+fn a_husky_hooks_directory_protects_its_parent() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join(".git")).unwrap();
+    fs::write(dir.path().join(".git/config"), "[core]\n\thooksPath = .husky/_\n").unwrap();
+    let h = host(dir.path());
+    for path in [".husky/_/pre-commit", ".husky/pre-commit", ".husky/commit-msg"] {
+        protected(write_ok(&h, path, "x"));
+    }
+    write_ok(&h, ".husky-notes", "x").unwrap();
+    // A hooks directory named `_` at the root must not protect the whole project.
+    fs::write(dir.path().join(".git/config"), "[core]\n\thooksPath = _\n").unwrap();
+    protected(write_ok(&h, "_/pre-commit", "x"));
+    write_ok(&h, "src/main.rs", "x").unwrap();
+}
+
+// 5. FIFOs at ader's own files
+
+#[test]
+fn a_fifo_as_git_config_does_not_hang_host_calls() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join(".git")).unwrap();
+    mkfifo(&dir.path().join(".git/config"));
+    let root = dir.path().to_path_buf();
+    let results = within(15, move || {
+        let h = host(&root);
+        (write_ok(&h, "a.txt", "x").is_ok(), write_ok(&h, ".git/hooks/x", "x").is_err())
+    });
+    assert_eq!(results, (true, true));
+}
+
+#[test]
+fn a_fifo_as_audit_log_neither_hangs_nor_fails_the_call() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join(".ader")).unwrap();
+    mkfifo(&dir.path().join(".ader/audit.jsonl"));
+    let root = dir.path().to_path_buf();
+    let (ok, reason) = within(15, move || {
+        let h = host(&root);
+        let ok = write_ok(&h, "a.txt", "x").is_ok() && h.invoke("fs.list", json!({})).is_ok();
+        (ok, h.audit_error())
+    });
+    assert!(ok, "the call must succeed without a log");
+    assert!(reason.is_some_and(|r| r.contains("not a regular file")));
+    assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "x");
+}
+
+// 6. Hard links
+
+#[test]
+fn writing_through_a_hard_link_does_not_change_the_other_link() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join(".git")).unwrap();
+    fs::write(dir.path().join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+    fs::hard_link(dir.path().join(".git/config"), dir.path().join("innocent.txt")).unwrap();
+    let h = host(dir.path());
+    let r = write_ok(&h, "innocent.txt", "[core]\n\tpager = evil\n").unwrap();
+    assert_eq!(r, json!({"bytes": 21}));
+    assert_eq!(fs::read_to_string(dir.path().join(".git/config")).unwrap(), "[core]\n\tbare = false\n");
+    assert_eq!(fs::read_to_string(dir.path().join("innocent.txt")).unwrap(), "[core]\n\tpager = evil\n");
+    assert_eq!(fs::metadata(dir.path().join("innocent.txt")).unwrap().nlink(), 1);
+    // The replacement keeps the mode, and no temporary file is left behind.
+    fs::hard_link(dir.path().join("innocent.txt"), dir.path().join("second.sh")).unwrap();
+    fs::set_permissions(dir.path().join("second.sh"), fs::Permissions::from_mode(0o750)).unwrap();
+    write_ok(&h, "second.sh", "#!/bin/sh\n").unwrap();
+    assert_eq!(fs::metadata(dir.path().join("second.sh")).unwrap().permissions().mode() & 0o777, 0o750);
+    assert_eq!(fs::read_to_string(dir.path().join("innocent.txt")).unwrap(), "[core]\n\tpager = evil\n");
+    let names: Vec<_> = fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(names.len(), 4, "{names:?}");
+    // A file with one link is still written in place.
+    write_ok(&h, "plain", "1").unwrap();
+    let before = fs::metadata(dir.path().join("plain")).unwrap().ino();
+    write_ok(&h, "plain", "2").unwrap();
+    assert_eq!(fs::metadata(dir.path().join("plain")).unwrap().ino(), before);
+}
+
+#[test]
+fn a_hard_link_in_the_spill_directory_does_not_open_a_read_exception() {
+    let dir = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    fs::write(outside.path().join("secret.txt"), "outside data").unwrap();
+    fs::create_dir_all(dir.path().join(".ader/tmp")).unwrap();
+    fs::hard_link(outside.path().join("secret.txt"), dir.path().join(".ader/tmp/x")).unwrap();
+    fs::write(dir.path().join(".ader/tmp/own.txt"), "spilled").unwrap();
+    let h = host_with(dir.path(), |c| c.allow.read = strings(&["src"]));
+    expect_violation(h.invoke("fs.read", json!({"path": ".ader/tmp/x"})), "allow.read", "policy");
+    // A regular file with one link, as ader writes them, stays readable.
+    assert_eq!(h.invoke("fs.read", json!({"path": ".ader/tmp/own.txt"})).unwrap(), json!("spilled"));
+    // And so does a link to it that points elsewhere inside: still not a spill file.
+    symlink(outside.path().join("secret.txt"), dir.path().join(".ader/tmp/link")).unwrap();
+    expect_violation(h.invoke("fs.read", json!({"path": ".ader/tmp/link"})), "allow.read", "policy");
+}
+
+// 7. Disk limits
+
+#[test]
+fn exec_spill_files_share_one_byte_budget_per_host() {
+    let dir = TempDir::new().unwrap();
+    let h = host_with(dir.path(), |c| {
+        c.allow.exec = strings(&["sh"]);
+        c.hooks.truncate_kb = 1;
+    })
+    .with_spill_budget(5000);
+    let script = "head -c 3000 /dev/zero | tr '\\0' 'a'; sleep 60";
+    let run = |script: &str| {
+        let started = Instant::now();
+        let r = h.invoke("exec", json!({"cmd": "sh", "args": ["-c", script], "timeout_s": 30})).unwrap();
+        (r, started.elapsed())
+    };
+    // 3000 of 5000 bytes; this one ends at its own pace.
+    let (first, _) = run("head -c 3000 /dev/zero | tr '\\0' 'a'");
+    assert_eq!(first["truncated"], true);
+    assert!(first.get("output_cap_hit").is_none(), "{first}");
+    assert!(first["full_output"].as_str().is_some());
+    // 3000 more do not fit: the head stays, there is no file, and the program is killed.
+    let (second, took) = run(script);
+    assert_eq!(second["output_cap_hit"], true, "{second}");
+    assert!(second.get("full_output").is_none(), "{second}");
+    assert_eq!((second["truncated"].clone(), second["timed_out"].clone()), (json!(true), json!(false)));
+    assert_eq!(second["stdout"].as_str().unwrap().len(), 1024);
+    assert!(took < Duration::from_secs(20), "{took:?}");
+    // The refused call's partial file is gone; the first call's file is still there.
+    let files = fs::read_dir(dir.path().join(".ader/tmp")).unwrap().count();
+    assert_eq!(files, 1);
+    // Output that fits in memory needs no budget.
+    let (small, _) = run("echo hi");
+    assert_eq!(small["stdout"], "hi\n");
 }

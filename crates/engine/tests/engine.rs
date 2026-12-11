@@ -703,7 +703,8 @@ fn spilled(source: &str, limits: &Limits) -> (Outcome, PathBuf) {
 #[test]
 fn spill_files_are_private_unpredictable_and_inside_the_spill_dir() {
     let dir = tempfile::tempdir().unwrap();
-    let nested = dir.path().join("not/yet/there");
+    std::fs::create_dir(dir.path().join("parent")).unwrap();
+    let nested = dir.path().join("parent/there");
     let limits = Limits { output_bytes: 4, spill_dir: nested.clone(), ..limits() };
     let (_, first) = spilled("text('abcdefgh')", &limits);
     let (_, second) = spilled("text('abcdefgh')", &limits);
@@ -740,4 +741,217 @@ fn a_huge_time_limit_does_not_overflow() {
         let (outcome, _) = run_with("text(1)", &limits, &mut Store::new());
         assert!(outcome.ok, "{outcome:?}");
     }
+}
+
+// ---- error text is bounded by the output cap ----
+
+const ERROR_SLACK: usize = 1024 + 1024;
+
+fn small_cap() -> Limits {
+    Limits {
+        output_bytes: 4096,
+        memory_bytes: 512 << 20,
+        spill_dir: tempfile::tempdir().unwrap().keep(),
+        ..limits()
+    }
+}
+
+/// Runs a failing script, checks the rendered bound and returns the outcome with the spill text.
+fn bounded_failure(source: &str, limits: &Limits) -> (Outcome, String, String) {
+    let (outcome, _) = run_with(source, limits, &mut Store::new());
+    assert!(!outcome.ok);
+    let rendered = render(&outcome);
+    assert!(rendered.len() <= limits.output_bytes + ERROR_SLACK, "rendered {} bytes", rendered.len());
+    let full = outcome
+        .truncated
+        .as_ref()
+        .and_then(|t| t.full_output.as_ref())
+        .map(|p| std::fs::read_to_string(p).unwrap())
+        .unwrap_or_default();
+    (outcome, rendered, full)
+}
+
+#[test]
+fn a_20_mb_error_message_is_cut_and_kept_whole_in_the_spill_file() {
+    let limits = small_cap();
+    let (outcome, rendered, full) =
+        bounded_failure(r#"throw new Error("m".repeat(20 * 1000 * 1000))"#, &limits);
+    let error = outcome.error.as_ref().unwrap();
+    assert!(error.message.contains("bytes omitted]"), "{}", &error.message[error.message.len() - 60..]);
+    assert!(rendered.contains("Output truncated"));
+    assert_eq!(full, format!("Error: {}", "m".repeat(20_000_000)));
+}
+
+#[test]
+fn a_20_mb_error_field_is_cut_and_kept_whole_in_the_spill_file() {
+    let limits = small_cap();
+    let source = r#"const e = new Error("small"); e.big = "f".repeat(20 * 1000 * 1000); throw e"#;
+    let (outcome, rendered, full) = bounded_failure(source, &limits);
+    assert_eq!(outcome.error.as_ref().unwrap().message, "small");
+    assert!(rendered.contains("truncated_fields"));
+    assert!(full.starts_with("Error: small\n{\"big\":\"fff"));
+    assert!(full.len() > 20_000_000);
+}
+
+#[test]
+fn a_long_error_name_is_cut() {
+    let limits = small_cap();
+    let source = r#"const e = new Error("m"); e.name = "N".repeat(1000000); throw e"#;
+    let (outcome, _, full) = bounded_failure(source, &limits);
+    assert!(outcome.error.as_ref().unwrap().name.len() < 300);
+    assert!(full.starts_with(&format!("{}: m", "N".repeat(1_000_000))));
+}
+
+#[test]
+fn deeply_nested_fields_stay_bounded() {
+    let limits = small_cap();
+    let source = r#"
+        const e = new Error("deep");
+        let v = "x".repeat(10000);
+        for (let i = 0; i < 100; i++) v = { a: v, pad: "p".repeat(5000) };
+        e.nest = v;
+        throw e
+    "#;
+    let (outcome, rendered, full) = bounded_failure(source, &limits);
+    assert_eq!(outcome.error.as_ref().unwrap().message, "deep");
+    assert!(rendered.contains("truncated_fields"));
+    assert!(full.len() > 500_000);
+    // Deeper than the JSON parser accepts: the fields are dropped, the message survives.
+    let source = r#"
+        const e = new Error("deeper");
+        let v = 1;
+        for (let i = 0; i < 1000; i++) v = [v];
+        e.nest = v;
+        throw e
+    "#;
+    let (outcome, _, _) = bounded_failure(source, &limits);
+    assert_eq!(outcome.error.as_ref().unwrap().message, "deeper");
+}
+
+#[test]
+fn a_cut_never_splits_a_multi_byte_character() {
+    for cap in [4093, 4094, 4095] {
+        let limits = Limits { output_bytes: cap, ..small_cap() };
+        let (outcome, _, full) = bounded_failure(r#"throw new Error("€".repeat(1000000))"#, &limits);
+        let message = &outcome.error.as_ref().unwrap().message;
+        let kept = message.split("... [").next().unwrap();
+        assert!(kept.chars().all(|c| c == '\u{20ac}') && !kept.is_empty(), "cap {cap}");
+        assert!(message.ends_with(&format!("... [{} bytes omitted]", 3_000_000 - kept.len())));
+        assert_eq!(full.len(), "Error: ".len() + 3_000_000);
+    }
+}
+
+#[test]
+fn error_text_shares_the_allowance_with_the_script_output() {
+    let limits = small_cap();
+    let source = r#"text("o".repeat(100000)); throw new Error("e".repeat(100000))"#;
+    let (outcome, rendered, full) = bounded_failure(source, &limits);
+    assert_eq!(outcome.output.len(), 4096);
+    assert!(rendered.len() < 4096 + ERROR_SLACK);
+    assert_eq!(full, format!("{}\nError: {}", "o".repeat(100000), "e".repeat(100000)));
+}
+
+#[test]
+fn a_small_error_is_untouched_and_not_spilled() {
+    let (outcome, _, full) = bounded_failure(r#"throw new Error("plain")"#, &small_cap());
+    assert_eq!(outcome.error.as_ref().unwrap().message, "plain");
+    assert!(outcome.truncated.is_none() && full.is_empty());
+}
+
+struct BigFailure;
+
+impl Host for BigFailure {
+    fn functions(&self) -> Vec<String> {
+        vec!["big".into()]
+    }
+
+    fn call(&self, _: &str, _: Value, _: &CallContext<'_>) -> Result<Value, HostError> {
+        let mut fields = Map::new();
+        fields.insert("blob".into(), json!("b".repeat(20_000_000)));
+        Err(HostError { name: "N".repeat(10_000), message: "h".repeat(20_000_000), fields })
+    }
+}
+
+#[test]
+fn a_host_error_is_bounded_before_it_reaches_the_script() {
+    let limits = small_cap();
+    let source = r#"
+        try { await tools.big({}) } catch (e) {
+            return JSON.stringify([e.name.length, e.message.length, JSON.stringify(e.blob ?? e.truncated_fields).length]);
+        }
+    "#;
+    let outcome =
+        QuickJs.run(source, Arc::new(BigFailure), &limits, &mut Store::new(), &AtomicBool::new(false));
+    assert!(outcome.ok, "{outcome:?}");
+    let sizes: Vec<usize> =
+        serde_json::from_str(outcome.output.trim_matches('"').replace('\\', "").as_str()).unwrap();
+    assert!(sizes.iter().all(|s| *s < 4096 + 256), "{sizes:?}");
+}
+
+// ---- the spill file does not follow symlinks ----
+
+fn output_limits(spill_dir: PathBuf) -> Limits {
+    Limits { output_bytes: 4, spill_dir, ..limits() }
+}
+
+fn run_spill(spill_dir: PathBuf) -> Outcome {
+    run_with("text('abcdefgh')", &output_limits(spill_dir), &mut Store::new()).0
+}
+
+fn assert_refused(outcome: &Outcome) {
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.output, "abcd");
+    let cut = outcome.truncated.as_ref().expect("truncated");
+    assert_eq!((cut.omitted_bytes, &cut.full_output), (4, &None));
+}
+
+#[test]
+fn a_symlinked_spill_dir_is_refused_and_nothing_is_written_through_it() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target");
+    std::fs::create_dir(&target).unwrap();
+    let link = root.path().join("tmp");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert_refused(&run_spill(link));
+    assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+}
+
+#[test]
+fn a_symlinked_parent_of_the_spill_dir_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target");
+    std::fs::create_dir(&target).unwrap();
+    let link = root.path().join("ader");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert_refused(&run_spill(link.join("tmp")));
+    assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+}
+
+#[test]
+fn a_dangling_symlink_as_spill_dir_is_refused_and_not_created() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("missing");
+    let link = root.path().join("tmp");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert_refused(&run_spill(link));
+    assert!(!target.exists());
+}
+
+#[test]
+fn a_missing_parent_is_not_created_for_the_caller() {
+    let root = tempfile::tempdir().unwrap();
+    assert_refused(&run_spill(root.path().join("absent/tmp")));
+    assert!(!root.path().join("absent").exists());
+}
+
+#[test]
+fn the_normal_spill_dir_is_private_and_holds_a_0600_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("tmp");
+    let outcome = run_spill(dir.clone());
+    let path = outcome.truncated.unwrap().full_output.expect("kept");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "abcdefgh");
+    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
 }

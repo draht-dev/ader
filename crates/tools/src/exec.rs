@@ -7,8 +7,8 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::Ordering;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ader_engine::{CallContext, HostError};
@@ -29,6 +29,31 @@ const PIPE_GRACE: Duration = Duration::from_secs(2);
 /// Per stream, whatever `hooks.truncate_kb` says: past this the program is killed.
 const HARD_CAP_BYTES: u64 = 64 << 20;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// Bytes all spill files of one task (one `ToolHost`) may use together.
+pub const DEFAULT_SPILL_BUDGET: u64 = 256 << 20;
+
+/// What is left of the disk space `exec` may use for spilled output.
+#[derive(Debug)]
+pub struct SpillBudget {
+    left: AtomicU64,
+}
+
+impl SpillBudget {
+    pub fn new(bytes: u64) -> Self {
+        Self { left: AtomicU64::new(bytes) }
+    }
+
+    /// Takes `bytes` if that many are left; all or nothing.
+    fn reserve(&self, bytes: u64) -> bool {
+        self.left.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(bytes)).is_ok()
+    }
+
+    fn release(&self, bytes: u64) {
+        let _ = self
+            .left
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| Some(left.saturating_add(bytes)));
+    }
+}
 
 pub const EXEC: Spec = Spec {
     function: "exec",
@@ -140,12 +165,15 @@ pub struct ExecEnv<'a> {
     pub redactor: &'a Redactor,
     /// `hooks.truncate_kb` in bytes.
     pub truncate_bytes: usize,
+    pub spill: &'a SpillBudget,
 }
 
 /// Runs the program on this thread: one poll loop feeds stdin and drains both pipes, so no
 /// helper thread can outlive the call. Ends at exit, at the earlier of `timeout_s` and
-/// `ctx.deadline` (the group is killed, `timed_out: true`), when a stream hits the hard cap
-/// (killed, `output_cap_hit: true`) or when `ctx.cancel` is set (killed, an error).
+/// `ctx.deadline` (the group is killed, `timed_out: true`), when a stream hits the hard cap or
+/// the task's spill budget is used up (killed, `output_cap_hit: true`) or when `ctx.cancel` is
+/// set (killed, an error). Every kill also kills the child by pid: a program that left its
+/// process group is out of the group's reach.
 pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Value, HostError> {
     let start = Instant::now();
     let deadline = (start + req.timeout).min(ctx.deadline);
@@ -183,18 +211,12 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
         Stream::new(open(child.stderr.take().map(Into::into)).map_err(|e| setup("stderr", e))?, env);
 
     let pid = i32::try_from(child.id()).ok().and_then(Pid::from_raw);
-    let kill_group = || {
-        if let Some(pid) = pid {
-            let _ = kill_process_group(pid, Signal::KILL);
-        }
-    };
     let mut ended: Option<Instant> = None;
     let mut timed_out = false;
     loop {
         if ctx.cancel.load(Ordering::Relaxed) {
-            kill_group();
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_all(&mut child, pid);
+            let _ = reap(&mut child);
             return Err(HostError::new("exec: cancelled; the program was killed"));
         }
         let now = Instant::now();
@@ -202,14 +224,14 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
             if exited(&mut child, pid) {
                 // The program is gone but not yet reaped, so its group id cannot be reused:
                 // kill what it left behind, such as a background process holding the pipes.
-                kill_group();
+                kill_all(&mut child, pid);
                 ended = Some(now);
             } else if now >= deadline {
-                kill_group();
+                kill_all(&mut child, pid);
                 timed_out = true;
                 ended = Some(now);
             } else if out.cap_hit || err.cap_hit {
-                kill_group();
+                kill_all(&mut child, pid);
                 ended = Some(now);
             }
         }
@@ -222,12 +244,12 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
         let wait = POLL_INTERVAL.min(deadline.saturating_duration_since(now)).max(Duration::from_millis(1));
         wait_for_io(&out, &err, stdin.as_ref().map(|(f, _, _)| f), wait);
         let mut io_failed = |e: io::Error| {
-            kill_group();
-            let _ = child.wait();
+            kill_all(&mut child, pid);
+            let _ = reap(&mut child);
             HostError::new(format!("exec: cannot save the program's output: {e}"))
         };
-        out.drain().map_err(&mut io_failed)?;
-        err.drain().map_err(&mut io_failed)?;
+        out.drain(env.spill).map_err(&mut io_failed)?;
+        err.drain(env.spill).map_err(&mut io_failed)?;
         if let Some((pipe, bytes, sent)) = &mut stdin {
             if feed(pipe, bytes, sent) {
                 stdin = None;
@@ -235,8 +257,7 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
         }
     }
     drop(stdin);
-    let status =
-        child.wait().map_err(|e| HostError::new(format!("exec: waiting for the program failed: {e}")))?;
+    let status = wait_for_exit(&mut child, pid, ctx, &mut timed_out)?;
 
     let mut result = Map::new();
     result.insert("code".into(), json!(status.code()));
@@ -251,6 +272,56 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
         result.insert("output_cap_hit".into(), true.into());
     }
     Ok(Value::Object(result))
+}
+
+/// SIGKILL to the process group and to the child itself. The group kill alone misses a child
+/// that moved to another group (`setpgid`).
+fn kill_all(child: &mut Child, pid: Option<Pid>) {
+    if let Some(pid) = pid {
+        let _ = kill_process_group(pid, Signal::KILL);
+    }
+    let _ = child.kill();
+}
+
+/// Waits for a killed child, but not for good: a process stuck in the kernel must not hang the call.
+fn reap(child: &mut Child) -> Option<ExitStatus> {
+    let until = Instant::now() + PIPE_GRACE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(2)),
+            _ => return None,
+        }
+    }
+}
+
+/// The final wait: polls, so that the script's deadline and a cancel are still honoured when
+/// the child has not exited yet (a kill that did not reach it).
+fn wait_for_exit(
+    child: &mut Child,
+    pid: Option<Pid>,
+    ctx: &CallContext<'_>,
+    timed_out: &mut bool,
+) -> Result<ExitStatus, HostError> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            Err(e) => return Err(HostError::new(format!("exec: waiting for the program failed: {e}"))),
+        }
+        if ctx.cancel.load(Ordering::Relaxed) {
+            kill_all(child, pid);
+            let _ = reap(child);
+            return Err(HostError::new("exec: cancelled; the program was killed"));
+        }
+        if Instant::now() >= ctx.deadline {
+            kill_all(child, pid);
+            *timed_out = true;
+            return reap(child)
+                .ok_or_else(|| HostError::new("exec: the program did not exit after it was killed"));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 fn nonblocking(fd: OwnedFd) -> io::Result<File> {
@@ -295,13 +366,15 @@ fn feed(pipe: &mut File, bytes: &[u8], sent: &mut usize) -> bool {
 /// One output stream: the head in memory, everything past `truncate_bytes` in a spill file.
 struct Stream {
     pipe: Option<File>,
-    /// At most `truncate_bytes` plus the longest secret: the extra lets redaction see a
-    /// secret that straddles the cut.
+    /// At most `truncate_bytes` plus the longest secret: the extra is look-ahead, so that
+    /// redaction sees a secret that straddles the cut.
     head: Vec<u8>,
     head_cap: usize,
     cut_at: usize,
     total: u64,
     spill: Option<(File, String)>,
+    /// Bytes of the task's spill budget this stream holds.
+    reserved: u64,
     project_root: std::path::PathBuf,
     cap_hit: bool,
 }
@@ -315,21 +388,23 @@ impl Stream {
             cut_at: env.truncate_bytes,
             total: 0,
             spill: None,
+            reserved: 0,
             project_root: env.project_root.to_path_buf(),
             cap_hit: false,
         }
     }
 
-    /// Reads what is available now; closes the stream at end of file or at the hard cap.
-    fn drain(&mut self) -> io::Result<()> {
+    /// Reads what is available now; closes the stream at end of file, at the hard cap or when
+    /// the task's spill budget is used up.
+    fn drain(&mut self, budget: &SpillBudget) -> io::Result<()> {
         let mut chunk = [0u8; 64 * 1024];
         while let Some(pipe) = &mut self.pipe {
             match pipe.read(&mut chunk) {
                 Ok(0) => self.pipe = None,
                 Ok(n) => {
                     let room = usize::try_from(HARD_CAP_BYTES - self.total).unwrap_or(usize::MAX);
-                    self.accept(&chunk[..n.min(room)])?;
-                    if n > room || self.total >= HARD_CAP_BYTES {
+                    let fits = self.accept(&chunk[..n.min(room)], budget)?;
+                    if !fits || n > room || self.total >= HARD_CAP_BYTES {
                         self.cap_hit = true;
                         self.pipe = None;
                     }
@@ -343,55 +418,78 @@ impl Stream {
         Ok(())
     }
 
-    fn accept(&mut self, chunk: &[u8]) -> io::Result<()> {
+    /// Keeps the chunk in the head and, past the cut, in the spill file. False when the spill
+    /// budget has no room for it: the file is then deleted and the stream keeps only its head.
+    fn accept(&mut self, chunk: &[u8], budget: &SpillBudget) -> io::Result<bool> {
         let new_total = self.total + chunk.len() as u64;
+        let mut fits = true;
         if self.spill.is_none() && new_total > self.cut_at as u64 {
-            let (mut file, path) = create_spill_file(&self.project_root)?;
-            file.write_all(&self.head)?;
-            self.spill = Some((file, path));
+            // Everything before this chunk is still in the head, and goes into the file first.
+            let need = self.head.len() as u64 + chunk.len() as u64;
+            if budget.reserve(need) {
+                self.reserved += need;
+                let (mut file, path) = create_spill_file(&self.project_root)?;
+                file.write_all(&self.head)?;
+                file.write_all(chunk)?;
+                self.spill = Some((file, path));
+            } else {
+                fits = false;
+            }
+        } else if let Some((file, _)) = &mut self.spill {
+            if budget.reserve(chunk.len() as u64) {
+                self.reserved += chunk.len() as u64;
+                file.write_all(chunk)?;
+            } else {
+                fits = false;
+            }
         }
-        if let Some((file, _)) = &mut self.spill {
-            file.write_all(chunk)?;
+        if !fits {
+            if let Some((_, path)) = self.spill.take() {
+                let _ = fs::remove_file(self.project_root.join(path));
+            }
+            budget.release(std::mem::take(&mut self.reserved));
         }
         let keep = self.head_cap.saturating_sub(self.head.len()).min(chunk.len());
         self.head.extend_from_slice(&chunk[..keep]);
         self.total = new_total;
-        Ok(())
+        Ok(fits)
     }
 
     /// The text to return, redacted and cut to `truncate_bytes`; adds `<prefix>omitted_bytes`
-    /// and `<prefix>full_output` (path relative to the project root) when it was cut; the flag
-    /// says whether it was.
-    /// `omitted_bytes` counts bytes of the full output not shown, so redaction that shortens
-    /// text can make it off by the difference.
+    /// and, when a spill file exists, `<prefix>full_output` (path relative to the project
+    /// root); the flag says whether the output was cut.
+    ///
+    /// The cut is made in raw bytes, then the kept range is redacted with the bytes after the
+    /// cut as context (as for a partial `fs.read`): a secret that straddles the cut is
+    /// replaced, and earlier copies of it that shrink the text cannot move the cut.
+    /// `omitted_bytes` counts the raw bytes past the cut.
     fn finish(&self, env: &ExecEnv<'_>, prefix: &str, result: &mut Map<String, Value>) -> (String, bool) {
-        let mut head: &[u8] = &self.head;
-        if (head.len() as u64) < self.total {
-            // The cut may split a character; drop the incomplete tail.
-            if let Err(e) = std::str::from_utf8(head) {
-                if e.error_len().is_none() {
-                    head = &head[..e.valid_up_to()];
-                }
-            }
+        let cut_needed = self.total > self.cut_at as u64 || self.cap_hit;
+        if !cut_needed {
+            let text = env.redactor.redact_str(&String::from_utf8_lossy(&self.head)).into_owned();
+            return (text, false);
         }
-        let mut text = env.redactor.redact_str(&String::from_utf8_lossy(head)).into_owned();
-        let cut_needed = self.spill.is_some() || self.cap_hit;
-        if cut_needed && text.len() > env.truncate_bytes {
-            let mut cut = env.truncate_bytes;
-            while !text.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            text.truncate(cut);
+        let mut cut = self.cut_at.min(self.head.len());
+        // Not inside a character: start from the byte that begins the one the cut would split.
+        while cut > 0 && self.head.get(cut).is_some_and(|b| b & 0xC0 == 0x80) {
+            cut -= 1;
         }
-        if cut_needed {
-            result.insert(
-                format!("{prefix}omitted_bytes"),
-                self.total.saturating_sub(text.len() as u64).into(),
-            );
-            if let Some((_, path)) = &self.spill {
-                result.insert(format!("{prefix}full_output"), path.clone().into());
+        let mut text = match env.redactor.redact_part(&self.head, 0..cut) {
+            Some(redacted) => String::from_utf8_lossy(&redacted).into_owned(),
+            None => String::from_utf8_lossy(&self.head[..cut]).into_owned(),
+        };
+        // A marker can be longer than the fragment it replaces. Cutting redacted text is safe.
+        if text.len() > env.truncate_bytes {
+            let mut end = env.truncate_bytes;
+            while !text.is_char_boundary(end) {
+                end -= 1;
             }
+            text.truncate(end);
         }
-        (text, cut_needed)
+        result.insert(format!("{prefix}omitted_bytes"), self.total.saturating_sub(cut as u64).into());
+        if let Some((_, path)) = &self.spill {
+            result.insert(format!("{prefix}full_output"), path.clone().into());
+        }
+        (text, true)
     }
 }

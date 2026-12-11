@@ -8,6 +8,7 @@
 mod args;
 mod exec;
 mod fs;
+mod gitconfig;
 mod paths;
 
 use std::ffi::OsStr;
@@ -20,7 +21,7 @@ use ader_hooks::{Call, Pipeline, Redactor, TruncateField};
 use serde_json::Value;
 
 use crate::args::Spec;
-use crate::exec::{ExecEnv, Program};
+use crate::exec::{ExecEnv, Program, SpillBudget, DEFAULT_SPILL_BUDGET};
 use crate::fs::FileLimit;
 use crate::paths::Sandbox;
 
@@ -39,6 +40,7 @@ pub struct ToolHost {
     pipeline: Pipeline,
     limit: FileLimit,
     programs: Vec<Program>,
+    spill: SpillBudget,
 }
 
 impl ToolHost {
@@ -60,7 +62,25 @@ impl ToolHost {
         let sandbox = Sandbox::new(&project_root, &config.allow)?;
         let pipeline = Pipeline::from_config(sandbox.root(), &config.hooks, redactor);
         let programs = exec::resolve_programs(&config.allow.exec, search_path, sandbox.root());
-        Ok(Self { sandbox, pipeline, limit: FileLimit { kb: config.budget.max_file_kb }, programs })
+        Ok(Self {
+            sandbox,
+            pipeline,
+            limit: FileLimit { kb: config.budget.max_file_kb },
+            programs,
+            spill: SpillBudget::new(DEFAULT_SPILL_BUDGET),
+        })
+    }
+
+    /// Replaces the disk budget for spilled `exec` output (default 256 MiB for the whole task).
+    #[must_use]
+    pub fn with_spill_budget(mut self, bytes: u64) -> Self {
+        self.spill = SpillBudget::new(bytes);
+        self
+    }
+
+    /// Why the audit log is off for this run, if it is. The caller can report it once.
+    pub fn audit_error(&self) -> Option<String> {
+        self.pipeline.audit_error()
     }
 }
 
@@ -109,6 +129,7 @@ impl Host for ToolHost {
                     project_root: sb.root(),
                     redactor: self.pipeline.redactor(),
                     truncate_bytes: self.pipeline.truncate_bytes(),
+                    spill: &self.spill,
                 };
                 self.pipeline.run(
                     &call(&exec::EXEC, &EXEC_TRUNCATE),

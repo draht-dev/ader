@@ -9,7 +9,32 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rustix::fs::OFlags;
+
 const STATE_DIR: &str = ".ader";
+
+/// Opens `path` without blocking and without following a final symlink. A FIFO would
+/// otherwise block `open` until a peer shows up. The caller checks the file type on the
+/// descriptor, or uses [`open_regular`].
+pub fn open_nonblocking(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
+    options.custom_flags((OFlags::NONBLOCK | OFlags::NOFOLLOW).bits() as i32).open(path)
+}
+
+/// [`open_nonblocking`], then refuses anything but a regular file (checked on the descriptor,
+/// so a swap between check and use cannot get past it). Use it for every file ader opens on its
+/// own account, where a script may have put a FIFO, device or socket.
+pub fn open_regular(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
+    let file = open_nonblocking(options, path)?;
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(not_regular(path))
+    }
+}
+
+fn not_regular(path: &Path) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a regular file", path.display()))
+}
 
 /// Where `exec` and truncation put output that did not fit in a result. The agent loop
 /// deletes it at the end of a task.
@@ -17,13 +42,13 @@ pub fn spill_dir(project_root: &Path) -> PathBuf {
     project_root.join(STATE_DIR).join("tmp")
 }
 
-/// `<project>/.ader/`, created if missing. Refuses a symlink or a non-directory in its place,
-/// so ader never writes through a link a script planted. A fresh directory gets a `.gitignore`
-/// with `*`, so ader's files never show up as changes in the user's repository.
+/// `<project>/.ader/`, created if missing (mode 0700). Refuses a symlink or a non-directory in
+/// its place, so ader never writes through a link a script planted. A fresh directory gets a
+/// `.gitignore` with `*`, so ader's files never show up as changes in the user's repository.
 pub fn state_dir(project_root: &Path) -> io::Result<PathBuf> {
     let dir = project_root.join(STATE_DIR);
-    ensure_dir(&dir, 0o755)?;
-    match OpenOptions::new().write(true).create_new(true).open(dir.join(".gitignore")) {
+    ensure_dir(&dir, 0o700)?;
+    match open_regular(OpenOptions::new().write(true).create_new(true), &dir.join(".gitignore")) {
         Ok(mut file) => file.write_all(b"*\n")?,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e),
@@ -40,7 +65,7 @@ pub fn create_spill_file(project_root: &Path) -> io::Result<(File, String)> {
     ensure_dir(&dir, 0o700)?;
     let name = format!("out-{}.txt", unpredictable_token());
     // `create_new` fails on an existing path, including a symlink, so nothing is followed.
-    let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(dir.join(&name))?;
+    let file = open_regular(OpenOptions::new().write(true).create_new(true).mode(0o600), &dir.join(&name))?;
     Ok((file, format!("{STATE_DIR}/tmp/{name}")))
 }
 
@@ -132,5 +157,52 @@ mod tests {
         symlink(elsewhere.path(), spill_dir(dir.path())).unwrap();
         assert!(create_spill_file(dir.path()).is_err());
         assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn open_regular_refuses_fifos_and_links_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        let plain = dir.path().join("plain");
+        fs::write(&plain, "x").unwrap();
+        symlink(&plain, dir.path().join("link")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (fifo2, link) = (fifo.clone(), dir.path().join("link"));
+        std::thread::spawn(move || {
+            let read = |p: &Path| open_regular(OpenOptions::new().read(true), p).is_err();
+            let write = open_regular(OpenOptions::new().write(true), &fifo2).is_err();
+            let _ = tx.send((read(&fifo2), write, read(&link)));
+        });
+        let refused = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("open blocked");
+        assert_eq!(refused, (true, true, true));
+        assert!(open_regular(OpenOptions::new().read(true), &plain).is_ok());
+    }
+
+    #[test]
+    fn a_fifo_named_gitignore_does_not_block_state_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join(".ader")).unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            dir.path().join(".ader/.gitignore"),
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let root = dir.path().to_path_buf();
+        std::thread::spawn(move || {
+            let _ = tx.send(state_dir(&root).is_ok());
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(10)).expect("state_dir blocked"));
     }
 }

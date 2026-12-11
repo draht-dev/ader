@@ -692,7 +692,11 @@ fn usage_of_a_failed_call_counts_for_the_budget_and_the_report() {
     let run = h.run(vec![ok(script("t1", "return 1")), Err(failed)]);
     // 110 tokens answered, 110 more billed for the call that failed: over the limit of 150.
     assert_eq!(run.report.exit, Exit::Error);
-    assert!(run.events.contains(&Event::BudgetExceeded { used: 220, limit: 150 }));
+    assert!(
+        !run.events.iter().any(|e| matches!(e, Event::BudgetExceeded { .. })),
+        "the failure is the reason"
+    );
+    assert!(run.report.error.as_deref().unwrap().contains("token budget of 150"));
     assert_eq!(run.report.usage, Usage { input: 200, output: 20, cache_read: 0, cache_write: 0 });
 
     let h = Harness::new();
@@ -861,4 +865,104 @@ fn a_cancelled_outcome_ends_the_task_with_exit_cancelled() {
     let report = agent.run(&task, &AtomicBool::new(false), &mut |_| {});
     assert_eq!(report.exit, Exit::Cancelled);
     assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn huge_token_counts_saturate_instead_of_overflowing() {
+    // A budget no count can exceed, so the loop goes on and sums the counts of both turns.
+    let mut h = Harness::new();
+    h.config.budget.tokens = u64::MAX;
+    let huge = Usage { input: u64::MAX, output: u64::MAX, cache_read: u64::MAX, cache_write: u64::MAX };
+    let mut first = script("t1", "return 1");
+    first.usage = huge;
+    let mut last = done("fin");
+    last.usage = huge;
+    let run = h.run(vec![ok(first), ok(last)]);
+    assert_eq!(run.report.exit, Exit::Ok, "{:?}", run.report.error);
+    assert_eq!(run.report.usage, huge);
+    assert!(run.report.cache_hit_rate.is_some_and(f64::is_finite));
+    assert!(run.report.cost_usd.is_some_and(f64::is_finite));
+    let summary = session_lines(&run.report).pop().unwrap();
+    assert_eq!(summary["usage"]["input"], u64::MAX);
+}
+
+#[test]
+fn huge_token_counts_stop_the_task_at_the_budget() {
+    let h = Harness::new();
+    let mut first = script("t1", "await tools.fs.write({ path: 'late.txt', content: 'x' })");
+    first.usage = Usage { input: u64::MAX, output: 1, cache_read: 1, cache_write: 1 };
+    let run = h.run(vec![ok(first)]);
+    assert_eq!(run.report.exit, Exit::BudgetExceeded);
+    assert!(!h.path().join("late.txt").exists());
+}
+
+#[test]
+fn a_failed_call_over_the_budget_is_reported_as_the_error_only() {
+    let mut h = Harness::new();
+    h.config.budget.tokens = 150;
+    let failed =
+        LlmError::WithUsage { error: Box::new(LlmError::Stream("cut".into())), usage: usage(100, 10) };
+    let run = h.run(vec![ok(script("t1", "return 1")), Err(failed)]);
+    // The call failed, so the failure is the reason: exit 1, and no event that names another reason.
+    assert_eq!(run.report.exit, Exit::Error);
+    assert!(!run.events.iter().any(|e| matches!(e, Event::BudgetExceeded { .. })), "{:?}", run.events);
+    let error = run.report.error.as_deref().unwrap();
+    assert!(error.starts_with("stream error: cut"), "{error}");
+    assert!(error.contains("also") && error.contains("150"), "the budget state is still reported: {error}");
+
+    let summary = session_lines(&run.report).pop().unwrap();
+    assert_eq!(summary["exit"], "error");
+    assert_eq!(summary["budget_exceeded"], true);
+    assert_eq!(summary["tokens_used"], 220);
+
+    // Under the budget nothing is added.
+    let h = Harness::new();
+    let run = h.run(vec![Err(LlmError::Stream("cut".into()))]);
+    assert_eq!(run.report.error.as_deref(), Some("stream error: cut"));
+    let summary = session_lines(&run.report).pop().unwrap();
+    assert_eq!(summary["budget_exceeded"], false);
+}
+
+#[test]
+fn the_summary_says_whether_the_cost_is_known() {
+    let h = Harness::new();
+    let summary = session_lines(&h.run(vec![ok(done("a"))]).report).pop().unwrap();
+    assert_eq!(summary["cost_known"], true);
+    assert!(summary["cost_usd"].is_number());
+
+    let mut h = Harness::new();
+    h.config.model.use_ = "anthropic/claude-unpriced".into();
+    let summary = session_lines(&h.run(vec![ok(done("a"))]).report).pop().unwrap();
+    assert_eq!(summary["cost_known"], false);
+    assert!(summary["cost_usd"].is_null());
+}
+
+#[test]
+fn session_files_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Harness::new();
+    let run = h.run(vec![ok(done("a"))]);
+    let path = run.report.session_path.unwrap();
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&path), 0o600);
+    assert_eq!(mode(path.parent().unwrap()), 0o700);
+}
+
+#[test]
+fn an_unusable_audit_log_is_reported_once_and_the_task_still_runs() {
+    let h = Harness::new();
+    // A directory where the log file belongs: logging is off for the run, calls still work.
+    fs::create_dir_all(h.path().join(".ader/audit.jsonl")).unwrap();
+    let code = "await tools.fs.write({ path: 'a.txt', content: 'x' }); text('ok');";
+    let run = h.run(vec![ok(script("t1", code)), ok(script("t2", code)), ok(done("done"))]);
+    assert_eq!(run.report.exit, Exit::Ok);
+    let warnings: Vec<&String> = run
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::SessionError(m) if m.contains("audit log") => Some(m),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(warnings.len(), 1, "{:?}", run.events);
 }

@@ -130,7 +130,8 @@ pub enum StreamEvent<'a> {
 
 pub trait Provider: Send + Sync {
     /// Send one request and block until the response is complete. `cancel` is polled
-    /// every ~25 ms while waiting for the network and between stream events, and yields
+    /// every ~25 ms in every phase (connect, response head, body, retry back-off) and between
+    /// stream events, and yields
     /// [`LlmError::Cancelled`]. Errors after `message_start` carry the usage so far
     /// ([`LlmError::usage`]).
     fn send(

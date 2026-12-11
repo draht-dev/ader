@@ -1,14 +1,14 @@
 //! `fs.*` host functions. Each is split into policy, budget and body for the pipeline.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ader_engine::HostError;
-use ader_hooks::{Redactor, Violation, ViolationKind};
+use ader_hooks::{open_nonblocking, open_regular, Redactor, Violation, ViolationKind};
 use ignore::WalkBuilder;
-use rustix::fs::OFlags;
 use serde_json::{json, Value};
 
 use crate::args::{Args, Spec};
@@ -204,12 +204,6 @@ pub fn read_body(limit: FileLimit, redactor: &Redactor, req: ReadReq) -> Result<
     Ok(result)
 }
 
-/// Opens without blocking and without following a final symlink. A FIFO would otherwise
-/// block `open` until a peer shows up; the caller checks the type on the descriptor.
-fn open_nonblocking(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
-    options.custom_flags((OFlags::NONBLOCK | OFlags::NOFOLLOW).bits() as i32).open(path)
-}
-
 fn not_regular(function: &str, shown: &str) -> HostError {
     HostError::new(format!(
         "{function}: `{shown}` is not a regular file (FIFO, socket or device); scripts may only use regular files and directories"
@@ -262,12 +256,34 @@ pub fn write_body(req: WriteReq) -> Result<Value, HostError> {
     // Not truncated on open: opening a FIFO for writing must not block, and the type is
     // checked on the descriptor before anything is cut (this also covers a swap after the check).
     let mut file = open_nonblocking(OpenOptions::new().write(true).create(true), &req.path).map_err(fail)?;
-    if !file.metadata().map_err(fail)?.is_file() {
+    let meta = file.metadata().map_err(fail)?;
+    if !meta.is_file() {
         return Err(not_regular("fs.write", &req.shown));
     }
-    file.set_len(0).map_err(fail)?;
-    file.write_all(req.content.as_bytes()).map_err(fail)?;
+    if meta.nlink() > 1 {
+        // Another name leads to this file (a hard link, possibly to one the path rules protect):
+        // writing through would change it too. A new file takes this name instead.
+        drop(file);
+        replace_file(&req.path, meta.mode() & 0o777, req.content.as_bytes()).map_err(fail)?;
+    } else {
+        file.set_len(0).map_err(fail)?;
+        file.write_all(req.content.as_bytes()).map_err(fail)?;
+    }
     Ok(json!({ "bytes": req.content.len() }))
+}
+
+/// Writes `content` to a new file next to `path` and renames it over `path`.
+fn replace_file(path: &Path, mode: u32, content: &[u8]) -> io::Result<()> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let temp = path.with_file_name(format!(".{name}.ader-{}-{nanos}.tmp", std::process::id()));
+    // `create_new` never opens an existing path, so nothing planted there is written to.
+    let mut file = open_regular(OpenOptions::new().write(true).create_new(true).mode(mode), &temp)?;
+    let written = file.write_all(content).and_then(|()| fs::rename(&temp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    written
 }
 
 // fs.remove
