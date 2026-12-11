@@ -1,0 +1,15 @@
+[package]
+name = "ader-llm"
+description = "Model providers: Anthropic Messages with SSE streaming, usage and cost"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

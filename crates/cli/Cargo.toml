@@ -1,0 +1,19 @@
+[package]
+name = "ader"
+description = "Minimal, fast coding-agent harness with exactly one tool: codemode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "ader"
+path = "src/main.rs"
+
+[dependencies]
+ader-config.workspace = true
+ader-core.workspace = true
