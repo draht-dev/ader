@@ -1,5 +1,61 @@
 //! `ader.toml`. Every key has a default, so ader runs without a file. See draht-dev/ader#1.
 
+use std::fmt;
+use std::io::ErrorKind;
+use std::ops::Range;
+use std::path::{Component, Path, PathBuf};
+
+use toml_edit::{Document, Item, TableLike};
+
+/// Name of the config file inside the project root.
+const FILE_NAME: &str = "ader.toml";
+
+const SECTIONS: &[&str] = &["model", "allow", "budget", "hooks"];
+const MODEL_KEYS: &[&str] = &["use", "effort", "max_tokens"];
+const ALLOW_KEYS: &[&str] = &["read", "write", "exec"];
+const BUDGET_KEYS: &[&str] = &["max_file_kb", "script_s", "tokens"];
+const HOOKS_KEYS: &[&str] = &["log", "truncate_kb", "hint"];
+const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+/// Keys that are on the roadmap. Rejected with a dedicated message so that a user who copies
+/// them from the plan is not told they are misspelled.
+const PLANNED_KEYS: &[&str] = &[
+    "allow.net",
+    "budget.read_mb",
+    "budget.write_mb",
+    "budget.exec_max",
+    "budget.task_min",
+    "budget.cost_usd",
+    "hooks.deny",
+];
+
+/// A problem in `ader.toml`, located by line and field where the parser can tell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigError {
+    /// File the error is about. [`Config::load`] uses the bare file name, not the absolute path.
+    pub path: PathBuf,
+    /// 1-based line of the offending key or value.
+    pub line: Option<usize>,
+    /// Dotted key, e.g. `budget.max_file_kb`.
+    pub field: Option<String>,
+    pub message: String,
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.path.display())?;
+        if let Some(line) = self.line {
+            write!(f, ":{line}")?;
+        }
+        if let Some(field) = &self.field {
+            write!(f, ": {field}")?;
+        }
+        write!(f, ": {}", self.message)
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
 /// Effective configuration of one project.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
@@ -59,4 +115,314 @@ impl Default for Config {
             hooks: Hooks { log: true, truncate_kb: 256, hint: true },
         }
     }
+}
+
+impl Config {
+    /// Reads `<project_root>/ader.toml`; a missing file yields the defaults.
+    pub fn load(project_root: &Path) -> Result<Config, ConfigError> {
+        let display_path = Path::new(FILE_NAME);
+        match std::fs::read_to_string(project_root.join(FILE_NAME)) {
+            Ok(text) => Config::parse(&text, display_path),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(ConfigError {
+                path: display_path.to_path_buf(),
+                line: None,
+                field: None,
+                message: format!("cannot read file: {e}"),
+            }),
+        }
+    }
+
+    /// Parses `text`; `path` is only used to label errors. Absent keys keep their defaults.
+    pub fn parse(text: &str, path: &Path) -> Result<Config, ConfigError> {
+        let src = Source { text, path };
+        let doc = Document::parse(text).map_err(|e| src.error(e.span(), None, e.message()))?;
+        let mut config = Config::default();
+
+        for (name, item) in doc.as_table().iter() {
+            let span = section_span(&doc, name, item);
+            if name == "mcp" {
+                return Err(src.error(span, Some(name), "[mcp.*] is planned but not built yet; remove it"));
+            }
+            if !SECTIONS.contains(&name) {
+                return Err(src.error(
+                    span,
+                    Some(name),
+                    format!("unknown section; valid sections: {}", SECTIONS.join(", ")),
+                ));
+            }
+            let Some(table) = item.as_table_like() else {
+                return Err(src.error(span, Some(name), format!("expected a table, got {}", describe(item))));
+            };
+            src.check_keys(table, name, valid_keys(name))?;
+            match name {
+                "model" => src.model(table, &mut config.model)?,
+                "allow" => src.allow(table, &mut config.allow)?,
+                "budget" => src.budget(table, &mut config.budget)?,
+                _ => src.hooks(table, &mut config.hooks)?,
+            }
+        }
+        Ok(config)
+    }
+
+    /// Text for the system prompt describing what scripts may do. It is part of the cached
+    /// prompt prefix, so it depends only on the effective values and never changes between
+    /// runs: lists are sorted and de-duplicated, and nothing environment-specific is included.
+    pub fn prompt_section(&self) -> String {
+        let list = |items: &[String]| {
+            let mut items = items.to_vec();
+            items.sort();
+            items.dedup();
+            if items.is_empty() {
+                "none".to_string()
+            } else {
+                items.join(", ")
+            }
+        };
+        format!(
+            "Host limits for scripts (from ader.toml):\n\
+             - readable paths: {}\n\
+             - writable paths: {}\n\
+             - programs exec may start: {}\n\
+             - max file size per read or write: {} KB\n\
+             - max script run time: {} s\n\
+             - token budget per task: {}\n\
+             Anything else is denied.\n",
+            list(&self.allow.read),
+            list(&self.allow.write),
+            list(&self.allow.exec),
+            self.budget.max_file_kb,
+            self.budget.script_s,
+            self.budget.tokens,
+        )
+    }
+}
+
+fn valid_keys(section: &str) -> &'static [&'static str] {
+    match section {
+        "model" => MODEL_KEYS,
+        "allow" => ALLOW_KEYS,
+        "budget" => BUDGET_KEYS,
+        _ => HOOKS_KEYS,
+    }
+}
+
+/// Source text plus label, used to turn byte spans into located errors.
+struct Source<'a> {
+    text: &'a str,
+    path: &'a Path,
+}
+
+impl Source<'_> {
+    fn error(
+        &self,
+        span: Option<Range<usize>>,
+        field: Option<&str>,
+        message: impl Into<String>,
+    ) -> ConfigError {
+        let line = span.and_then(|s| self.text.get(..s.start)).map(|before| before.matches('\n').count() + 1);
+        ConfigError {
+            path: self.path.to_path_buf(),
+            line,
+            field: field.map(str::to_string),
+            message: message.into(),
+        }
+    }
+
+    /// Rejects planned and unknown keys, in document order.
+    fn check_keys(&self, table: &dyn TableLike, section: &str, valid: &[&str]) -> Result<(), ConfigError> {
+        for (key, item) in table.iter() {
+            let field = format!("{section}.{key}");
+            let span = table.get_key_value(key).and_then(|(k, _)| k.span()).or_else(|| item.span());
+            if PLANNED_KEYS.contains(&field.as_str()) {
+                return Err(self.error(
+                    span,
+                    Some(&field),
+                    format!("{field} is planned but not built yet; remove it"),
+                ));
+            }
+            if !valid.contains(&key) {
+                return Err(self.error(
+                    span,
+                    Some(&field),
+                    format!("unknown key; valid keys: {}", valid.join(", ")),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn model(&self, table: &dyn TableLike, out: &mut Model) -> Result<(), ConfigError> {
+        if let Some(item) = table.get("use") {
+            let value = self.string(item, "model.use")?;
+            let valid = value
+                .split_once('/')
+                .is_some_and(|(p, m)| !p.is_empty() && !m.is_empty() && !value.contains(char::is_whitespace));
+            if !valid {
+                return Err(self.error(
+                    item.span(),
+                    Some("model.use"),
+                    format!("expected \"provider/model\", got {}", describe(item)),
+                ));
+            }
+            out.use_ = value;
+        }
+        if let Some(item) = table.get("effort") {
+            let value = self.string(item, "model.effort")?;
+            if !EFFORTS.contains(&value.as_str()) {
+                return Err(self.error(
+                    item.span(),
+                    Some("model.effort"),
+                    format!("expected one of {}, got {}", EFFORTS.join(", "), describe(item)),
+                ));
+            }
+            out.effort = Some(value);
+        }
+        if let Some(item) = table.get("max_tokens") {
+            let value = self.positive(item, "model.max_tokens")?;
+            out.max_tokens =
+                u32::try_from(value).map_err(|_| self.positive_error(item, "model.max_tokens"))?;
+        }
+        Ok(())
+    }
+
+    fn allow(&self, table: &dyn TableLike, out: &mut Allow) -> Result<(), ConfigError> {
+        if let Some(item) = table.get("read") {
+            out.read = self.paths(item, "allow.read")?;
+        }
+        if let Some(item) = table.get("write") {
+            out.write = self.paths(item, "allow.write")?;
+        }
+        if let Some(item) = table.get("exec") {
+            out.exec = self.strings(item, "allow.exec")?;
+        }
+        Ok(())
+    }
+
+    fn budget(&self, table: &dyn TableLike, out: &mut Budget) -> Result<(), ConfigError> {
+        if let Some(item) = table.get("max_file_kb") {
+            out.max_file_kb = self.positive(item, "budget.max_file_kb")?;
+        }
+        if let Some(item) = table.get("script_s") {
+            out.script_s = self.positive(item, "budget.script_s")?;
+        }
+        if let Some(item) = table.get("tokens") {
+            out.tokens = self.positive(item, "budget.tokens")?;
+        }
+        Ok(())
+    }
+
+    fn hooks(&self, table: &dyn TableLike, out: &mut Hooks) -> Result<(), ConfigError> {
+        if let Some(item) = table.get("log") {
+            out.log = self.boolean(item, "hooks.log")?;
+        }
+        if let Some(item) = table.get("truncate_kb") {
+            out.truncate_kb = self.positive(item, "hooks.truncate_kb")?;
+        }
+        if let Some(item) = table.get("hint") {
+            out.hint = self.boolean(item, "hooks.hint")?;
+        }
+        Ok(())
+    }
+
+    fn positive_error(&self, item: &Item, field: &str) -> ConfigError {
+        self.error(item.span(), Some(field), format!("expected a positive integer, got {}", describe(item)))
+    }
+
+    fn positive(&self, item: &Item, field: &str) -> Result<u64, ConfigError> {
+        item.as_integer()
+            .and_then(|n| u64::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .ok_or_else(|| self.positive_error(item, field))
+    }
+
+    fn boolean(&self, item: &Item, field: &str) -> Result<bool, ConfigError> {
+        item.as_bool().ok_or_else(|| {
+            self.error(item.span(), Some(field), format!("expected a boolean, got {}", describe(item)))
+        })
+    }
+
+    fn string(&self, item: &Item, field: &str) -> Result<String, ConfigError> {
+        item.as_str().filter(|s| !s.is_empty()).map(str::to_string).ok_or_else(|| {
+            self.error(
+                item.span(),
+                Some(field),
+                format!("expected a non-empty string, got {}", describe(item)),
+            )
+        })
+    }
+
+    fn strings(&self, item: &Item, field: &str) -> Result<Vec<String>, ConfigError> {
+        let array = item.as_array().ok_or_else(|| {
+            self.error(
+                item.span(),
+                Some(field),
+                format!("expected an array of non-empty strings, got {}", describe(item)),
+            )
+        })?;
+        array
+            .iter()
+            .map(|v| match v.as_str() {
+                Some(s) if !s.is_empty() => Ok(s.to_string()),
+                _ => Err(self.error(
+                    v.span(),
+                    Some(field),
+                    format!("expected an array of non-empty strings, got entry {}", v.to_string().trim()),
+                )),
+            })
+            .collect()
+    }
+
+    /// Project-relative paths without `..`, normalized so `./src/` and `src` are the same entry.
+    fn paths(&self, item: &Item, field: &str) -> Result<Vec<String>, ConfigError> {
+        let array = item.as_array();
+        let raw = self.strings(item, field)?;
+        let mut out = Vec::with_capacity(raw.len());
+        for (i, entry) in raw.iter().enumerate() {
+            let span = array.and_then(|a| a.get(i)).and_then(|v| v.span());
+            let mut parts = Vec::new();
+            for component in Path::new(entry).components() {
+                match component {
+                    Component::Normal(p) => parts.push(p.to_string_lossy().into_owned()),
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        return Err(self.error(
+                            span,
+                            Some(field),
+                            format!("path {entry:?} must not contain \"..\""),
+                        ));
+                    }
+                    Component::RootDir | Component::Prefix(_) => {
+                        return Err(self.error(
+                            span,
+                            Some(field),
+                            format!("path {entry:?} must be relative to the project root"),
+                        ));
+                    }
+                }
+            }
+            out.push(if parts.is_empty() { ".".to_string() } else { parts.join("/") });
+        }
+        Ok(out)
+    }
+}
+
+/// The value as written, for "got ..." in messages.
+fn describe(item: &Item) -> String {
+    match item {
+        Item::Value(v) => v.to_string().trim().to_string(),
+        Item::Table(_) => "a table".to_string(),
+        Item::ArrayOfTables(_) => "an array of tables".to_string(),
+        Item::None => "nothing".to_string(),
+    }
+}
+
+/// Span of a top-level entry. Implicit tables (`[mcp.x]` without `[mcp]`) carry no span of
+/// their own, so fall back to the first child key.
+fn section_span(doc: &Document<&str>, name: &str, item: &Item) -> Option<Range<usize>> {
+    let own = doc.as_table().get_key_value(name).and_then(|(k, _)| k.span()).or_else(|| item.span());
+    own.or_else(|| {
+        let table = item.as_table_like()?;
+        table.iter().find_map(|(k, _)| table.get_key_value(k)?.0.span())
+    })
 }
