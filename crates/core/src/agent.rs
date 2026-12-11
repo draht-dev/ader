@@ -199,6 +199,7 @@ impl Agent {
                     "max_file_kb": task.config.budget.max_file_kb,
                     "script_s": task.config.budget.script_s,
                     "tokens": task.config.budget.tokens,
+                    "declaration_tokens": task.config.budget.declaration_tokens,
                     "hint": task.config.hooks.hint,
                 },
             }),
