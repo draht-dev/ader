@@ -1,0 +1,270 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use ader_config::{Config, ConfigError};
+
+const FULL: &str = r#"[model]
+use = "openai/gpt-5"
+effort = "high"
+max_tokens = 16000
+
+[allow]
+read  = ["."]
+write = ["src", "test"]
+exec  = ["bun", "git", "rg"]
+
+[budget]
+max_file_kb = 512
+script_s    = 30
+tokens      = 150000
+
+[hooks]
+log = false
+truncate_kb = 128
+hint = false
+"#;
+
+fn parse(text: &str) -> Result<Config, ConfigError> {
+    Config::parse(text, Path::new("ader.toml"))
+}
+
+fn parse_err(text: &str) -> ConfigError {
+    match parse(text) {
+        Ok(c) => panic!("expected an error, got {c:?}"),
+        Err(e) => e,
+    }
+}
+
+/// Asserts line and field exactly and returns the message for further checks.
+fn assert_at(text: &str, line: Option<usize>, field: Option<&str>) -> String {
+    let e = parse_err(text);
+    assert_eq!((e.line, e.field.as_deref()), (line, field), "{e}");
+    e.message
+}
+
+fn temp_project(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("ader-config-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+#[test]
+fn defaults_when_no_file_exists() {
+    let dir = temp_project("nofile");
+    assert_eq!(Config::load(&dir).expect("load"), Config::default());
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
+fn empty_file_gives_defaults() {
+    assert_eq!(parse("").expect("parse"), Config::default());
+}
+
+#[test]
+fn full_file_is_read_from_the_project_root() {
+    let dir = temp_project("full");
+    fs::write(dir.join("ader.toml"), FULL).expect("write");
+    let c = Config::load(&dir).expect("load");
+    fs::remove_dir_all(dir).expect("cleanup");
+
+    assert_eq!(c.model.use_, "openai/gpt-5");
+    assert_eq!(c.model.effort.as_deref(), Some("high"));
+    assert_eq!(c.model.max_tokens, 16_000);
+    assert_eq!(c.allow.read, ["."]);
+    assert_eq!(c.allow.write, ["src", "test"]);
+    assert_eq!(c.allow.exec, ["bun", "git", "rg"]);
+    assert_eq!((c.budget.max_file_kb, c.budget.script_s, c.budget.tokens), (512, 30, 150_000));
+    assert_eq!((c.hooks.log, c.hooks.truncate_kb, c.hooks.hint), (false, 128, false));
+}
+
+#[test]
+fn partial_file_keeps_other_defaults() {
+    let c = parse("[budget]\nscript_s = 5\n").expect("parse");
+    let d = Config::default();
+    assert_eq!(c.budget.script_s, 5);
+    assert_eq!(c.budget.tokens, d.budget.tokens);
+    assert_eq!(c.model, d.model);
+}
+
+#[test]
+fn dotted_keys_and_path_normalization() {
+    let c = parse("budget.tokens = 9\nallow.write = [\"./src/\", \"src\", \".\"]\n").expect("parse");
+    assert_eq!(c.budget.tokens, 9);
+    assert_eq!(c.allow.write, ["src", "src", "."]);
+}
+
+#[test]
+fn error_display_names_file_line_and_field() {
+    let e = parse_err("[budget]\n\n\nmax_file_kb = \"big\"\n");
+    assert_eq!(e.to_string(), "ader.toml:4: budget.max_file_kb: expected a positive integer, got \"big\"");
+}
+
+#[test]
+fn unreadable_file_is_an_error_without_line() {
+    let dir = temp_project("unreadable");
+    fs::create_dir(dir.join("ader.toml")).expect("dir in place of file");
+    let e = Config::load(&dir).expect_err("must fail");
+    fs::remove_dir_all(dir).expect("cleanup");
+    assert_eq!((e.line, e.field.as_deref()), (None, None));
+    assert!(e.message.starts_with("cannot read file"), "{e}");
+}
+
+#[test]
+fn toml_syntax_error_has_line_and_no_field() {
+    assert_at("[model]\nuse = \"a/b\"\n[budget\ntokens = 1\n", Some(3), None);
+}
+
+#[test]
+fn wrong_type_is_reported_per_field() {
+    assert_at("[budget]\ntokens = \"lots\"\n", Some(2), Some("budget.tokens"));
+    assert_at("[budget]\nscript_s = 1.5\n", Some(2), Some("budget.script_s"));
+    assert_at("[hooks]\n\nlog = \"yes\"\n", Some(3), Some("hooks.log"));
+    assert_at("[model]\nuse = 3\n", Some(2), Some("model.use"));
+    assert_at("[allow]\nexec = \"git\"\n", Some(2), Some("allow.exec"));
+    assert_at("[allow]\nexec = [\"git\", 1]\n", Some(2), Some("allow.exec"));
+    assert_at("model = 3\n", Some(1), Some("model"));
+}
+
+#[test]
+fn zero_negative_and_oversized_numbers_are_rejected() {
+    assert_at("[budget]\nmax_file_kb = 0\n", Some(2), Some("budget.max_file_kb"));
+    assert_at("[budget]\n\ntokens = -5\n", Some(3), Some("budget.tokens"));
+    assert_at("[hooks]\ntruncate_kb = 0\n", Some(2), Some("hooks.truncate_kb"));
+    assert_at("[model]\nmax_tokens = 0\n", Some(2), Some("model.max_tokens"));
+    assert_at("[model]\nmax_tokens = 5000000000\n", Some(2), Some("model.max_tokens"));
+}
+
+#[test]
+fn empty_strings_are_rejected() {
+    assert_at("[model]\nuse = \"\"\n", Some(2), Some("model.use"));
+    assert_at("[model]\n\neffort = \"\"\n", Some(3), Some("model.effort"));
+    assert_at("[allow]\nexec = [\"git\", \"\"]\n", Some(2), Some("allow.exec"));
+    assert_at("[allow]\nread = [\"\"]\n", Some(2), Some("allow.read"));
+}
+
+#[test]
+fn model_use_needs_provider_and_model() {
+    for bad in ["claude", "/claude", "anthropic/", "a b/c"] {
+        let msg = assert_at(&format!("[model]\nuse = \"{bad}\"\n"), Some(2), Some("model.use"));
+        assert!(msg.contains("provider/model"), "{msg}");
+    }
+    assert!(parse("[model]\nuse = \"openrouter/meta/llama\"\n").is_ok());
+}
+
+#[test]
+fn unknown_effort_lists_the_valid_levels() {
+    let msg = assert_at("[model]\neffort = \"extreme\"\n", Some(2), Some("model.effort"));
+    assert!(msg.contains("low, medium, high, xhigh, max"), "{msg}");
+    assert!(msg.contains("\"extreme\""), "{msg}");
+}
+
+#[test]
+fn unknown_key_lists_the_valid_keys() {
+    let msg = assert_at("[budget]\ntokens = 1\nmax_file_kbb = 3\n", Some(3), Some("budget.max_file_kbb"));
+    assert!(msg.contains("unknown"), "{msg}");
+    assert!(msg.contains("max_file_kb, script_s, tokens"), "{msg}");
+}
+
+#[test]
+fn unknown_section_lists_the_valid_sections() {
+    let msg = assert_at("[model]\n\n[budgit]\ntokens = 1\n", Some(3), Some("budgit"));
+    assert!(msg.contains("unknown section"), "{msg}");
+    assert!(msg.contains("model, allow, budget, hooks"), "{msg}");
+}
+
+#[test]
+fn planned_keys_say_they_are_not_built_yet() {
+    let cases = [
+        ("allow", "net", "net = [\"example.com\"]"),
+        ("budget", "read_mb", "read_mb = 1"),
+        ("budget", "write_mb", "write_mb = 1"),
+        ("budget", "exec_max", "exec_max = 1"),
+        ("budget", "task_min", "task_min = 1"),
+        ("budget", "cost_usd", "cost_usd = 1"),
+        ("hooks", "deny", "deny = []"),
+    ];
+    for (section, key, line) in cases {
+        let field = format!("{section}.{key}");
+        let msg = assert_at(&format!("[{section}]\n{line}\n"), Some(2), Some(field.as_str()));
+        assert!(msg.contains("planned but not built yet"), "{msg}");
+        assert!(!msg.contains("unknown"), "{msg}");
+    }
+}
+
+#[test]
+fn mcp_sections_are_planned_not_unknown() {
+    for (text, line) in [("[model]\n\n[mcp.github]\ncommand = \"x\"\n", 3), ("\n[mcp]\n", 2)] {
+        let msg = assert_at(text, Some(line), Some("mcp"));
+        assert!(msg.contains("planned but not built yet"), "{msg}");
+    }
+}
+
+#[test]
+fn allow_paths_must_be_relative_and_stay_inside() {
+    let abs = assert_at("[allow]\nread = [\"/etc\"]\n", Some(2), Some("allow.read"));
+    assert!(abs.contains("relative"), "{abs}");
+    for bad in ["../x", "src/../../x", "a/.."] {
+        let msg =
+            assert_at(&format!("[allow]\nwrite = [\".\",\n  \"{bad}\"]\n"), Some(3), Some("allow.write"));
+        assert!(msg.contains(".."), "{msg}");
+    }
+}
+
+#[test]
+fn prompt_section_ignores_section_key_and_list_order() {
+    let a = FULL;
+    let b = r#"[hooks]
+hint = false
+truncate_kb = 128
+log = false
+
+[budget]
+tokens      = 150000
+script_s    = 30
+max_file_kb = 512
+
+[allow]
+exec  = ["rg", "bun", "git", "git"]
+write = ["test", "./src/", "src"]
+read  = ["."]
+
+[model]
+max_tokens = 16000
+effort = "high"
+use = "openai/gpt-5"
+"#;
+    let pa = parse(a).expect("a").prompt_section();
+    let pb = parse(b).expect("b").prompt_section();
+    assert_eq!(pa, pb);
+    assert!(pa.contains("src, test"), "{pa}");
+    assert!(pa.contains("bun, git, rg"), "{pa}");
+}
+
+#[test]
+fn prompt_section_states_the_limits_in_a_short_stable_form() {
+    let p = parse(FULL).expect("parse").prompt_section();
+    assert!(!p.contains('\r'));
+    assert!(p.ends_with('\n'));
+    assert!((6..=10).contains(&p.lines().count()), "{p}");
+    for needle in ["512 KB", "30 s", "150000"] {
+        assert!(p.contains(needle), "{needle} missing in {p}");
+    }
+    let none = parse("[allow]\nread = []\nwrite = []\n").expect("parse").prompt_section();
+    assert!(none.contains("readable paths: none"), "{none}");
+    assert!(none.contains("programs exec may start: none"), "{none}");
+}
+
+#[test]
+fn prompt_section_changes_when_a_value_changes() {
+    let base = parse(FULL).expect("base").prompt_section();
+    for (from, to) in [
+        ("max_file_kb = 512", "max_file_kb = 513"),
+        ("script_s    = 30", "script_s    = 31"),
+        ("tokens      = 150000", "tokens      = 150001"),
+        ("\"bun\", ", ""),
+        ("[\"src\", \"test\"]", "[\"src\"]"),
+    ] {
+        assert_ne!(parse(&FULL.replace(from, to)).expect(to).prompt_section(), base, "{to}");
+    }
+}
