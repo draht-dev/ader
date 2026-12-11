@@ -1,7 +1,7 @@
 //! The fixed order around every host call.
 
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 
 use ader_config::Hooks;
@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use crate::audit::{now_rfc3339, sanitize_args, AuditEntry, AuditLog, Outcome};
 use crate::redact::Redactor;
-use crate::state::create_spill_file;
+use crate::state::TaskSpills;
 
 /// A string field of a result that `truncate` may cut.
 #[derive(Debug, Clone, Copy)]
@@ -35,7 +35,7 @@ pub struct Call<'a> {
 /// The order is fixed and not configurable.
 #[derive(Debug)]
 pub struct Pipeline {
-    project_root: PathBuf,
+    spills: TaskSpills,
     redactor: Redactor,
     log: Option<AuditLog>,
     truncate_bytes: usize,
@@ -45,7 +45,7 @@ impl Pipeline {
     /// `project_root` is where cut output is saved (`.ader/tmp/`).
     pub fn new(project_root: &Path, redactor: Redactor, log: Option<AuditLog>, truncate_kb: u64) -> Self {
         let truncate_bytes = usize::try_from(truncate_kb.saturating_mul(1024)).unwrap_or(usize::MAX);
-        Self { project_root: project_root.to_path_buf(), redactor, log, truncate_bytes }
+        Self { spills: TaskSpills::new(project_root), redactor, log, truncate_bytes }
     }
 
     /// Builds the pipeline from `[hooks]`; `hooks.log = false` disables the audit log.
@@ -56,6 +56,10 @@ impl Pipeline {
 
     pub fn redactor(&self) -> &Redactor {
         &self.redactor
+    }
+
+    pub fn spills(&self) -> &TaskSpills {
+        &self.spills
     }
 
     /// Why the audit log is off for this run, if it is (see [`AuditLog::disabled`]).
@@ -102,9 +106,9 @@ impl Pipeline {
 
     fn truncate(&self, value: &mut Value, fields: &[TruncateField<'_>]) -> Result<(), HostError> {
         for f in fields {
-            truncate_field(value, f.field, f.prefix, self.truncate_bytes, &self.project_root).map_err(
-                |e| HostError::new(format!("could not save the full output of `{}`: {e}", f.field)),
-            )?;
+            truncate_field(value, f.field, f.prefix, self.truncate_bytes, &self.spills).map_err(|e| {
+                HostError::new(format!("could not save the full output of `{}`: {e}", f.field))
+            })?;
         }
         Ok(())
     }
@@ -140,14 +144,14 @@ pub fn truncate_field(
     field: &str,
     prefix: &str,
     max_bytes: usize,
-    project_root: &Path,
+    spills: &TaskSpills,
 ) -> io::Result<()> {
     let Some(map) = result.as_object_mut() else { return Ok(()) };
     let Some(Value::String(text)) = map.get_mut(field) else { return Ok(()) };
     if text.len() <= max_bytes {
         return Ok(());
     }
-    let (mut file, path) = create_spill_file(project_root)?;
+    let (mut file, path) = spills.create_file()?;
     file.write_all(text.as_bytes())?;
     let mut cut = max_bytes;
     while !text.is_char_boundary(cut) {

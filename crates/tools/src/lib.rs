@@ -17,7 +17,7 @@ use std::path::PathBuf;
 
 use ader_config::Config;
 use ader_engine::{CallContext, Host, HostError};
-use ader_hooks::{Call, Pipeline, Redactor, TruncateField};
+use ader_hooks::{Call, Pipeline, Redactor, TaskSpills, TruncateField};
 use serde_json::Value;
 
 use crate::args::Spec;
@@ -82,6 +82,11 @@ impl ToolHost {
     pub fn audit_error(&self) -> Option<String> {
         self.pipeline.audit_error()
     }
+
+    /// Script output uses the same task directory as host output.
+    pub fn spills(&self) -> &TaskSpills {
+        self.pipeline.spills()
+    }
 }
 
 impl Host for ToolHost {
@@ -126,7 +131,7 @@ impl Host for ToolHost {
             ),
             "exec" => {
                 let env = ExecEnv {
-                    project_root: sb.root(),
+                    files: self.spills(),
                     redactor: self.pipeline.redactor(),
                     truncate_bytes: self.pipeline.truncate_bytes(),
                     spill: &self.spill,

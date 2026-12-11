@@ -17,7 +17,7 @@ use serde_json::{json, Map, Value};
 pub use audit::{now_rfc3339, AuditEntry, AuditLog, Outcome};
 pub use pipeline::{truncate_field, Call, Pipeline, TruncateField};
 pub use redact::{env_secrets, is_secret_name, Redactor, MARKER};
-pub use state::{create_spill_file, open_nonblocking, open_regular, spill_dir, state_dir};
+pub use state::{open_nonblocking, open_regular, spill_dir, state_dir, TaskSpills};
 
 /// Why a host call was refused. Reaches the script as a thrown error with exactly these fields.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -207,7 +207,8 @@ mod tests {
         let steps = RefCell::new(Vec::new());
         let text = format!("{}topsecret-value{}", "a".repeat(1020), "b".repeat(3000));
         let fields = [TruncateField { field: "out", prefix: "" }];
-        let result = pipeline(dir.path(), 1)
+        let pipeline = pipeline(dir.path(), 1);
+        let result = pipeline
             .run(
                 &call(&fields),
                 || {
@@ -236,6 +237,8 @@ mod tests {
         assert!(full.contains("[redacted]"));
         assert_eq!(result["omitted_bytes"].as_u64().unwrap() as usize, full.len() - kept.len());
         assert_eq!(log_lines(dir.path())[0]["outcome"], "ok");
+        drop(pipeline);
+        assert!(!full_path.exists());
     }
 
     #[test]
@@ -253,12 +256,13 @@ mod tests {
     #[test]
     fn truncation_cuts_at_char_boundary() {
         let dir = tempfile::tempdir().unwrap();
+        let spills = TaskSpills::new(dir.path());
         let mut v = json!({"s": "ééé"});
-        truncate_field(&mut v, "s", "", 3, dir.path()).unwrap();
+        truncate_field(&mut v, "s", "", 3, &spills).unwrap();
         assert_eq!(v["s"], "é");
         assert_eq!(v["omitted_bytes"], 4);
         let mut small = json!({"s": "abc"});
-        truncate_field(&mut small, "s", "", 3, dir.path()).unwrap();
+        truncate_field(&mut small, "s", "", 3, &spills).unwrap();
         assert_eq!(small, json!({"s": "abc"}));
     }
 
