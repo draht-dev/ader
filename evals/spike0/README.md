@@ -19,6 +19,7 @@ standard tools? Measured with the existing draht codemode before any Rust is wri
 - `lib/metrics.mjs` turns, tokens, cost and tool calls from draht's JSON events; `lib/metrics-ader.mjs` the same from an ader session log.
 - `selftest-ader.sh` plumbing test of the ader modes against `lib/mock-anthropic.mjs` (see below).
 - `lib/summarize.mjs` aggregates `results.tsv` files to Markdown.
+- `gate.sh` the M1 gate in one command (see "M1 gate run"); `lib/gate-table.mjs` renders its table.
 - `tools/` pinned draht (`npm ci` here installs it).
 
 ## Modes
@@ -55,7 +56,31 @@ Variables: `ADER` (binary, default `<repo>/target/release/ader`; build with `car
 `./selftest-ader.sh` starts a local mock of the Messages API, runs `run.sh` in mode `ader` for T1 and checks: row is PASS, 2 turns,
 the token and cost columns equal the numbers the mock sent, the session copy exists, key and endpoint reach the mock, the exec list and
 effort arrive, `ader.toml` is not in the diff; and a no-op script gives FAIL with `ader0` (hint off). It proves the plumbing.
-It proves nothing about model behaviour, real token counts, prices of other models, or tasks other than T1 (the checks of all tasks are covered by `selftest.sh`).
+It proves nothing about model behaviour, real token counts or prices of other models; apart from the B1, B3, B4 and C1 cases it uses T1 only (the checks of the other tasks are covered by `selftest.sh`).
+
+### Harness evals B1, B3, B4 and C1 (ader only)
+
+`tasks/B1-large-file`, `B3-endless-loop`, `B4-tiny-budget` test the harness's limits and carry an `ader-only` file: the draht modes skip them with a `skip ...` line.
+Each has an `ader.toml` fragment (B1 `budget.max_file_kb = 64`, B3 `budget.script_s = 3`, B4 `budget.tokens = 4000`, a guess of two calls at about 2k prefix tokens each).
+Merge: `run.sh` writes the kit's default config, then `lib/merge-toml.mjs` lets the fragment's keys replace the same keys of the same section (new keys and sections are added; only `[section]` and one-line `key = value` are accepted). The fragment wins over `ADER_TOKENS`.
+The checks of ader rows get `ADER_SESSION` (session log), `ADER_AUDIT` (audit log, B1 report) and `ADER_FINAL` (ader's stdout); `rescore.sh` sets them from the saved files.
+Pass rules: B1 `out/answer.json` or the final text has all three numbers (the check also reports whether the whole-file read was refused with `budget.max_file_kb` and how many partial reads followed; informational);
+B3 exit `ok`, `out/count.txt` right and exactly one failed script, the time limit naming `budget.script_s`; B4 exit `budget_exceeded` (3), no script result logged after the call that crossed the budget, wall time at most `B4_MAX_WALL_S` (60).
+C1 is not a task: every ader row also gets a line in `cache.tsv` from `lib/check-cache.mjs` (`PASS`, `FAIL`, `NA`): the prefix hash is the same on every turn and the cache-read share of the prompt is at least `C1_THRESHOLD` (0.70) on every turn from 2 on.
+`NA` when the prompt stays below the model's minimum cacheable size (512 tokens for the 5.5 models), because then no cache read can occur. `summarize.mjs` prints it.
+`selftest.sh` covers B1 and B3 (tree only) and skips B4; `selftest-ader.sh` proves all of them, pass and fail, against the mock.
+
+## M1 gate run
+
+```sh
+cd evals/spike0
+ANTHROPIC_API_KEY=... ./gate.sh anthropic/claude-haiku-5-5:low 3 30     # model, repeats (3), budget in USD (30, whole gate)
+GATE_DRY=1 ./gate.sh anthropic/claude-haiku-5-5:low                      # against the local mock, no key, no network
+```
+
+It runs T1, T3, T6, T7, T9, T10, T11 in `ader` and `ader0`, then B1, B3, B4 in `ader`: with 3 repeats 42 + 9 = 51 live runs (printed before it starts; it refuses without a key).
+Output is one Markdown table per task and mode: `answer ok` (PASS or SCRATCH) and `strict pass` as n/N, medians of turns, tokens (input + cache read + cache write + output), cost and cache-read share (turn 2 on), and the C1 verdicts.
+Raw rows go to `results/gate-<time>/` (`GATE_RESULTS` to move them).
 
 ## Run
 

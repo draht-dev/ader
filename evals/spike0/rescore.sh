@@ -14,7 +14,7 @@ for R in "$@"; do
     else
       "$KIT/prepare.sh" "$task" "$W" >/dev/null </dev/null
       if [ -s "$R/$ID.diff" ] && ! (cd "$W" && git apply --whitespace=nowarn "$R/$ID.diff" </dev/null 2>"$R/$ID.recheck"); then P=NOAPPLY
-      else (cd "$W" && bash "$KIT/tasks/$task/check.sh" > "$R/$ID.recheck" 2>&1 </dev/null); case $? in 0) P=PASS;; 3) P=SCRATCH;; *) P=FAIL;; esac
+      else (cd "$W" && env ADER_SESSION="$R/$ID.jsonl" ADER_AUDIT="$R/$ID.audit.jsonl" ADER_FINAL="$R/$ID.out" bash "$KIT/tasks/$task/check.sh" > "$R/$ID.recheck" 2>&1 </dev/null); case $? in 0) P=PASS;; 3) P=SCRATCH;; *) P=FAIL;; esac
       fi
     fi
     case "$pass/$P" in PASS/PASS|FAIL/FAIL|FAIL/SCRATCH|SCRATCH/SCRATCH) ;; *) echo "MISMATCH $R $ID: recorded $pass, rescored $P" >&2; bad=1;; esac
