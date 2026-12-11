@@ -23,6 +23,9 @@ use crate::session::Session;
 
 const SCRIPT_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 const SCRIPT_OUTPUT_BYTES: usize = 40 * 1024;
+/// What all scripts of one task may write to spill files together (the figure the exec spill
+/// files in `ader-tools` use).
+const SPILL_ALLOWANCE: u64 = 256 * 1024 * 1024;
 /// Consecutive `pause_turn` responses that are sent back before the task is given up.
 const MAX_PAUSE_RESENDS: u32 = 5;
 /// Names under the project root that `ader_hooks::spill_dir` is made of; spill paths shown to the
@@ -113,6 +116,7 @@ pub struct Agent {
     provider: Box<dyn Provider>,
     engine: Box<dyn Engine>,
     redactor: Redactor,
+    spill_allowance: u64,
 }
 
 #[derive(Default)]
@@ -148,11 +152,17 @@ impl Agent {
     /// Redacts the values of secret-looking environment variables, in tool output and in the
     /// session log.
     pub fn new(provider: Box<dyn Provider>, engine: Box<dyn Engine>) -> Self {
-        Self { provider, engine, redactor: Redactor::new(env_secrets()) }
+        Self { provider, engine, redactor: Redactor::new(env_secrets()), spill_allowance: SPILL_ALLOWANCE }
     }
 
     pub fn with_redactor(mut self, redactor: Redactor) -> Self {
         self.redactor = redactor;
+        self
+    }
+
+    /// Replaces the bytes all scripts of one task may write to spill files together.
+    pub fn with_spill_allowance(mut self, bytes: u64) -> Self {
+        self.spill_allowance = bytes;
         self
     }
 
@@ -269,11 +279,13 @@ impl Agent {
                 )
             }
         };
-        let limits = Limits {
+        let mut limits = Limits {
             memory_bytes: SCRIPT_MEMORY_BYTES,
             time: Duration::from_secs(config.budget.script_s),
             output_bytes: SCRIPT_OUTPUT_BYTES,
             spill_dir: spill.to_path_buf(),
+            // What is left of the task's allowance; every run subtracts what it wrote.
+            spill_bytes: self.spill_allowance,
         };
         let budget = TokenBudget::new(config.budget.tokens);
         let mut store = Store::new();
@@ -385,8 +397,16 @@ impl Agent {
                     if cancel.load(Ordering::Relaxed) {
                         return Finish::cancelled();
                     }
-                    let result = self
-                        .run_tool_use(tool_use, task, &host, &limits, &mut store, stats, cancel, on_event);
+                    let result = self.run_tool_use(
+                        tool_use,
+                        task,
+                        &host,
+                        &mut limits,
+                        &mut store,
+                        stats,
+                        cancel,
+                        on_event,
+                    );
                     // The log is opened on the first call, so this is the earliest point to know.
                     if !stats.audit_warned {
                         if let Some(reason) = host.audit_error() {
@@ -472,7 +492,7 @@ impl Agent {
         tool_use: &ToolUse,
         task: &Task,
         host: &Arc<ToolHost>,
-        limits: &Limits,
+        limits: &mut Limits,
         store: &mut Store,
         stats: &mut Stats,
         cancel: &AtomicBool,
@@ -508,6 +528,10 @@ impl Agent {
         };
 
         let mut outcome = self.engine.run(code, host.clone(), limits, store, cancel);
+        // The engine counts what it wrote; the file itself could have been changed by the script.
+        if let Some(cut) = &outcome.truncated {
+            limits.spill_bytes = limits.spill_bytes.saturating_sub(cut.written_bytes);
+        }
         name_time_limit(&mut outcome, task.config.budget.script_s);
         project_relative_spill_path(&mut outcome);
         if !outcome.ok {

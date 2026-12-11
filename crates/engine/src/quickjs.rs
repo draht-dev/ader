@@ -85,6 +85,7 @@ impl Engine for QuickJs {
             memory_bytes: limits.memory_bytes,
             output_cap,
             spill_dir: limits.spill_dir.clone(),
+            spill_bytes: limits.spill_bytes,
             store: store.clone(),
             host: host.clone(),
             calls: calls.clone(),
@@ -199,8 +200,12 @@ fn bounded(error: ScriptError, allowance: usize) -> (ScriptError, Option<Full>) 
 }
 
 fn outcome(start: Instant, output: Collected, error: Option<ScriptError>) -> Outcome {
-    let truncated = (output.omitted_bytes > 0 || output.full_output.is_some())
-        .then_some(Truncation { omitted_bytes: output.omitted_bytes, full_output: output.full_output });
+    let truncated = (output.omitted_bytes > 0 || output.full_output.is_some()).then_some(Truncation {
+        omitted_bytes: output.omitted_bytes,
+        full_output: output.full_output,
+        full_output_complete: output.complete,
+        written_bytes: output.written_bytes,
+    });
     Outcome { ok: error.is_none(), duration: start.elapsed(), output: output.text, truncated, error }
 }
 
@@ -214,7 +219,7 @@ fn panic_text(payload: &(dyn Any + Send)) -> String {
 
 impl Collected {
     fn empty() -> Self {
-        Self { text: String::new(), omitted_bytes: 0, full_output: None }
+        Self { text: String::new(), omitted_bytes: 0, full_output: None, written_bytes: 0, complete: false }
     }
 }
 
@@ -236,6 +241,7 @@ struct Job {
     memory_bytes: usize,
     output_cap: usize,
     spill_dir: PathBuf,
+    spill_bytes: u64,
     store: Store,
     calls: mpsc::Sender<Msg>,
 }
@@ -340,7 +346,7 @@ impl Shared {
 fn execute(job: Job, cancelled: Arc<AtomicBool>) -> Done {
     let store_bytes = job.store.iter().map(|(key, value)| entry_bytes(key, value)).sum();
     let shared = Rc::new(Shared {
-        sink: RefCell::new(Sink::new(job.output_cap, job.spill_dir.clone())),
+        sink: RefCell::new(Sink::new(job.output_cap, job.spill_dir.clone(), job.spill_bytes)),
         store: RefCell::new(job.store.clone()),
         store_bytes: Cell::new(store_bytes),
         expired: Arc::new(AtomicBool::new(false)),

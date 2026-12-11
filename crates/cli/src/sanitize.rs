@@ -25,11 +25,18 @@ pub fn sanitize(text: &str) -> String {
             },
             '\u{9b}' => skip_csi(&mut chars),
             '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => skip_string(&mut chars),
-            c if c.is_control() => {}
+            c if c.is_control() || is_invisible_format(c) => {}
             c => out.push(c),
         }
     }
     out
+}
+
+/// Format characters (not controls) that reorder or hide text: the bidi embeddings, overrides and
+/// isolates, the zero-width and directional marks, the word joiner, the BOM and the Arabic
+/// letter mark. An error line could otherwise read differently from what it says.
+fn is_invisible_format(c: char) -> bool {
+    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}' | '\u{61c}')
 }
 
 type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
@@ -115,6 +122,25 @@ mod tests {
     #[test]
     fn c0_del_and_c1_characters_go() {
         assert_eq!(sanitize("a\0b\u{7}c\u{8}d\re\u{7f}f\u{85}g\u{80}h"), "abcdefgh");
+    }
+
+    #[test]
+    fn bidi_and_zero_width_format_characters_go() {
+        for c in [
+            '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}',
+            '\u{2069}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{200e}', '\u{200f}', '\u{2060}', '\u{feff}',
+            '\u{61c}',
+        ] {
+            assert_eq!(sanitize(&format!("a{c}b")), "ab", "U+{:04X}", c as u32);
+        }
+        // The characters next to the ranges are ordinary text.
+        assert_eq!(sanitize("\u{2029}\u{2065}\u{2010}\u{200a}"), "\u{2029}\u{2065}\u{2010}\u{200a}");
+        assert_eq!(sanitize("\u{202e}txt.exe"), "txt.exe");
+    }
+
+    #[test]
+    fn one_line_drops_format_characters_too() {
+        assert_eq!(one_line("ok\u{202e}\u{200b} done", 300), "ok done");
     }
 
     #[test]

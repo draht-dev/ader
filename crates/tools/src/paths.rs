@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -94,7 +95,10 @@ impl Sandbox {
 
     pub fn check_write(&self, raw: &str, follow_last: bool) -> Result<PathBuf, HostError> {
         let path = self.resolve(raw, follow_last)?;
-        if self.is_protected(&path) {
+        // A write follows a final symlink, but the name the script used still counts: a link
+        // named `HEAD` or `.git` is refused whatever it points to.
+        let link = if follow_last { self.resolve(raw, false).ok().filter(|l| *l != path) } else { None };
+        if self.is_protected(&path) || link.is_some_and(|l| self.is_protected(&l)) {
             return Err(Violation {
                 kind: ViolationKind::Policy,
                 rule: "protected".into(),
@@ -103,7 +107,8 @@ impl Sandbox {
                 message: format!("`{raw}` is protected and cannot be written, removed or renamed"),
                 hint: "`.git/`, `.ader/` and `ader.toml` (at any depth), files named `commondir` or `gitdir`, the git hooks \
                        directory, config files that git includes and the project root itself are never writable \
-                       from a script; change them by hand."
+                       from a script; change them by hand. Files named `HEAD` and directories containing one are \
+                       reserved for git."
                     .into(),
             }
             .into());
@@ -113,7 +118,26 @@ impl Sandbox {
         }
         Err(outside("allow.write", "write to", raw, &self.write_names))
     }
-
+    /// What a script may never write, remove or rename (as source or target). Besides `.git`,
+    /// `.ader`, `ader.toml`, `commondir`, `gitdir` and what git's configuration names (hooks
+    /// directories, included config files), two rules keep a script from planting a git
+    /// directory, whose `config` runs programs for whoever runs `git` there:
+    ///
+    /// * R1: an entry named `HEAD` (ASCII case ignored) is never created, overwritten, removed
+    ///   or moved, and nothing is moved onto that name, whatever its type. Only the last
+    ///   component counts: a missing directory on the way is made by the write, and a
+    ///   directory is no `HEAD` for git (it wants a file or a symlink).
+    /// * R2: a directory that directly contains an entry named `HEAD` of any type is treated
+    ///   like `.git`: nothing at or beneath it changes. Its ancestors may still be moved or
+    ///   removed: the repository travels intact and nothing can be added to it.
+    ///
+    /// Why this closes the class: git takes a directory for a git directory only if it has
+    /// `HEAD`, whatever else it accepts for `objects`, `refs` or `commondir` (directories,
+    /// files, symlinks). A script cannot create that entry (R1), and where one exists it
+    /// cannot add anything beside it (R2), so it can neither build a git directory nor change
+    /// the `config` of one that exists; nothing depends on what git accepts for the other
+    /// parts. The price: a project file literally named `HEAD` is read-only for scripts, and
+    /// so is every directory that holds one.
     fn is_protected(&self, path: &Path) -> bool {
         // ASCII case-insensitive: on a case-insensitive file system `.GIT` is `.git`.
         let is =
@@ -131,59 +155,13 @@ impl Sandbox {
         if path.components().next_back().is_some_and(|c| is(c, "commondir") || is(c, "gitdir")) {
             return true;
         }
-        gitconfig::collect(self, &|name| std::env::var_os(name)).touches(path)
-    }
-
-    /// Refuses a write or rename that would leave a directory looking like a git directory
-    /// (a `HEAD` file with either `objects/` and `refs/` directories or a `commondir` file):
-    /// git runs commands named in its `config`, so such a directory is code execution for
-    /// whoever runs `git` there. `commondir` makes the directory borrow the `config` of another.
-    /// `kind` is what ends up at `target`; `vacated` is a rename's source, which disappears.
-    pub fn check_not_git_dir(
-        &self,
-        raw: &str,
-        target: &Path,
-        kind: Planted,
-        vacated: Option<&Path>,
-    ) -> Result<(), HostError> {
-        let looks_like_git = |dir: &Path| {
-            let entry = |name: &str, want_dir: bool| {
-                let p = dir.join(name);
-                let is_target = target.parent() == Some(dir)
-                    && target
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.eq_ignore_ascii_case(name));
-                if is_target {
-                    return want_dir == (kind == Planted::Dir);
-                }
-                // Missing directories on the way to the target are created by the write.
-                if target.starts_with(&p) {
-                    return want_dir;
-                }
-                vacated != Some(p.as_path()) && is_kind(&p, want_dir)
-            };
-            entry("HEAD", false)
-                && ((entry("objects", true) && entry("refs", true)) || entry("commondir", false))
-        };
-        let moved_dir_is_git = kind == Planted::Dir && vacated.is_some_and(has_git_layout);
-        let in_git_dir =
-            target.ancestors().skip(1).take_while(|a| a.starts_with(&self.root)).any(looks_like_git);
-        if moved_dir_is_git || in_git_dir {
-            return Err(Violation {
-                kind: ViolationKind::Policy,
-                rule: "protected".into(),
-                limit: None,
-                used: None,
-                message: format!("`{raw}` would make a directory look like a git directory"),
-                hint: "A directory with HEAD and either objects/ and refs/ or commondir is a git directory, and git runs programs \
-                       named in its config. Scripts may not create one; use `git init` or `git clone` \
-                       through exec if they are allowed."
-                    .into(),
-            }
-            .into());
+        // R1 and R2.
+        if path.components().next_back().is_some_and(|c| is(c, "HEAD"))
+            || path.ancestors().take_while(|a| a.starts_with(&self.root)).any(holds_head)
+        {
+            return true;
         }
-        Ok(())
+        gitconfig::collect_for(self, path, &|name| std::env::var_os(name)).touches(path)
     }
 
     /// Path relative to the project root with `/` separators; `.` for the root itself.
@@ -246,19 +224,15 @@ fn canonical(path: &Path, follow_last: bool) -> io::Result<PathBuf> {
     }
 }
 
-/// What a write or rename leaves at its target.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Planted {
-    File,
-    Dir,
-}
-
-fn is_kind(path: &Path, want_dir: bool) -> bool {
-    fs::metadata(path).is_ok_and(|m| m.is_dir() == want_dir && (want_dir || m.is_file()))
-}
-
-fn has_git_layout(dir: &Path) -> bool {
-    is_kind(&dir.join("HEAD"), false)
-        && ((is_kind(&dir.join("objects"), true) && is_kind(&dir.join("refs"), true))
-            || is_kind(&dir.join("commondir"), false))
+fn holds_head(dir: &Path) -> bool {
+    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    match fs::read_dir(dir) {
+        Ok(mut entries) => {
+            entries.any(|e| e.map_or(true, |e| e.file_name().as_bytes().eq_ignore_ascii_case(b"HEAD")))
+        }
+        // A directory that cannot be listed cannot be shown to be free of `HEAD`.
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+    }
 }

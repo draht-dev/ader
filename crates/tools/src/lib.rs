@@ -122,7 +122,7 @@ impl Host for ToolHost {
                 &call(&fs::LIST, &[]),
                 || fs::list_policy(sb, &args),
                 |_| Ok(()),
-                |r| fs::list_body(sb, r),
+                |r| fs::list_body(sb, r, ctx),
             ),
             "exec" => {
                 let env = ExecEnv {

@@ -68,6 +68,7 @@ fn limits() -> Limits {
         time: Duration::from_secs(10),
         output_bytes: 64 << 10,
         spill_dir: spill_dir(),
+        spill_bytes: u64::MAX,
     }
 }
 
@@ -954,4 +955,85 @@ fn the_normal_spill_dir_is_private_and_holds_a_0600_file() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "abcdefgh");
     assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
     assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+}
+
+// ---- the spill allowance ----
+
+fn spill_limits(output_bytes: usize, spill_bytes: u64) -> Limits {
+    Limits { output_bytes, spill_bytes, ..small_cap() }
+}
+
+#[test]
+fn error_text_counts_against_the_spill_allowance() {
+    let limits = spill_limits(4096, 1000);
+    let (outcome, rendered, full) = bounded_failure(r#"throw new Error("m".repeat(20000))"#, &limits);
+    assert_eq!(full.len(), 1000);
+    assert!(full.starts_with("Error: mmm"));
+    let cut = outcome.truncated.as_ref().unwrap();
+    assert_eq!((cut.full_output_complete, cut.written_bytes), (false, 1000));
+    assert!(rendered.contains("First 1000 bytes kept in "), "{rendered}");
+}
+
+#[test]
+fn output_and_error_text_share_one_spill_allowance() {
+    let limits = spill_limits(8, 30);
+    let source = r#"text("o".repeat(20)); throw new Error("e".repeat(20000))"#;
+    let (outcome, _, full) = bounded_failure(source, &limits);
+    assert_eq!(full.len(), 30, "{full:?}");
+    assert!(full.starts_with(&"o".repeat(20)));
+    assert_eq!(outcome.truncated.as_ref().unwrap().written_bytes, 30);
+}
+
+#[test]
+fn the_spill_file_is_closed_where_the_allowance_ends_mid_output() {
+    let limits = spill_limits(4, 10);
+    let (outcome, _) = run_with("text('abcdefghijklmnopqrst')", &limits, &mut Store::new());
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.output, "abcd");
+    let cut = outcome.truncated.as_ref().unwrap();
+    assert_eq!((cut.omitted_bytes, cut.full_output_complete, cut.written_bytes), (16, false, 10));
+    let path = cut.full_output.as_ref().unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "abcdefghij");
+    let note = render(&outcome);
+    assert!(
+        note.ends_with(&format!(
+            "Output truncated: 16 bytes omitted. First 10 bytes kept in {}",
+            path.display()
+        )),
+        "{note}"
+    );
+}
+
+#[test]
+fn the_allowance_stops_at_a_character_boundary() {
+    let limits = spill_limits(2, 5);
+    let (outcome, _) = run_with("text('ééééé')", &limits, &mut Store::new());
+    let cut = outcome.truncated.as_ref().unwrap();
+    assert_eq!(cut.written_bytes, 4);
+    assert_eq!(std::fs::read_to_string(cut.full_output.as_ref().unwrap()).unwrap(), "éé");
+}
+
+#[test]
+fn no_allowance_writes_no_spill_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let spill = dir.path().join("tmp");
+    let limits = Limits { spill_dir: spill.clone(), ..spill_limits(4, 0) };
+    let (outcome, _) = run_with("text('abcdefgh')", &limits, &mut Store::new());
+    let cut = outcome.truncated.as_ref().unwrap();
+    assert_eq!(
+        (cut.omitted_bytes, &cut.full_output, cut.full_output_complete, cut.written_bytes),
+        (4, &None, false, 0)
+    );
+    assert!(!spill.exists());
+    assert!(render(&outcome).ends_with("The full output could not be kept."));
+}
+
+#[test]
+fn a_complete_spill_file_says_so() {
+    let limits = spill_limits(4, 1 << 20);
+    let (outcome, path) = spilled("text('abcdefgh')", &limits);
+    let cut = outcome.truncated.as_ref().unwrap();
+    assert_eq!((cut.full_output_complete, cut.written_bytes), (true, 8));
+    assert!(render(&outcome)
+        .ends_with(&format!("Output truncated: 4 bytes omitted. Full output: {}", path.display())));
 }
