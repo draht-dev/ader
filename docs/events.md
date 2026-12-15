@@ -95,6 +95,9 @@ Blank lines (empty or only whitespace) are ignored and get no response. Commands
 A `task_end` is published only after the process is idle again: a command sent after reading it never sees `busy`, a stale `get_state` or a wrong `abort` answer.
 
 Leaving (`shutdown`, a signal or EOF): once no task runs, ader still handles every command it had already read from stdin: `shutdown` is answered, `prompt` gets `shutting_down`, `abort` and `get_state` their normal answer. Lines that arrive later are not read.
+End every command with LF. A last line without LF counts as read only if stdin had already
+reached EOF when ader read it; if the client closes stdin after that read, the unterminated
+line may go unanswered.
 
 Closing stdin is an orderly shutdown: a running task finishes first, then ader exits 0.
 SIGINT and SIGTERM cancel the running task, write its `task_end` and exit 130; SIGHUP exits
