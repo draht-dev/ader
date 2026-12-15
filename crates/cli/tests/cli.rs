@@ -406,3 +406,347 @@ fn sigterm_keeps_exiting_130() {
     assert_eq!(out.status.code(), Some(130), "{}", stderr(&out));
     assert_clean_shutdown(&out, &session, dir.path());
 }
+
+fn events(out: &Output) -> Vec<Value> {
+    stdout(out)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("stdout line is not JSON ({e}): {l}")))
+        .collect()
+}
+
+fn types(events: &[Value]) -> Vec<&str> {
+    events.iter().map(|e| e["type"].as_str().unwrap()).collect()
+}
+
+#[test]
+fn json_mode_streams_one_versioned_event_per_line_and_nothing_else_on_stdout() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("ader.toml"), "[allow]\nwrite = [\"out\"]\n").unwrap();
+    // One call that works, one that breaks the write allowlist, one whose path carries a secret.
+    let code = format!(
+        "await tools.fs.list({{ path: '.' }});\n\
+         try {{ await tools.fs.write({{ path: 'elsewhere.txt', content: 'x' }}) }} catch (e) {{}}\n\
+         try {{ await tools.fs.read({{ path: '{KEY}.txt' }}) }} catch (e) {{}}\n\
+         return 'ok'"
+    );
+    let api = mock(vec![script_reply(&code, 120), text_reply("All done.", 150)]);
+    let out = with_mock(dir.path(), &api).args(["--mode", "json", "-p", "go"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    let all = events(&out);
+    assert!(all.iter().all(|e| e["v"] == 1 && e["time"].is_string()), "{all:?}");
+    let kinds = types(&all);
+    assert_eq!(kinds.first(), Some(&"task_start"), "{kinds:?}");
+    assert_eq!(kinds.last(), Some(&"task_end"), "{kinds:?}");
+    let position = |kind: &str| kinds.iter().position(|k| *k == kind).unwrap();
+    assert!(position("turn") < position("script_start"));
+    assert!(position("script_start") < position("host_call"));
+    assert!(position("host_call") < position("script_end"));
+    assert!(position("script_end") < position("final_answer"));
+
+    let start = &all[0];
+    assert_eq!(
+        (start["model"].as_str(), start["budget"]["tokens"].as_u64()),
+        (Some("claude-haiku-5-5"), Some(200_000))
+    );
+    let turn = all.iter().find(|e| e["type"] == "turn").unwrap();
+    assert_eq!((turn["turn"].as_u64(), turn["usage"]["input"].as_u64()), (Some(1), Some(120)));
+
+    let calls: Vec<&Value> = all.iter().filter(|e| e["type"] == "host_call").collect();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert_eq!((calls[0]["function"].as_str(), calls[0]["outcome"].as_str()), (Some("fs.list"), Some("ok")));
+    assert_eq!(calls[0]["script"], 1);
+    assert_eq!(
+        (
+            calls[1]["function"].as_str(),
+            calls[1]["outcome"].as_str(),
+            calls[1]["violation"].as_str(),
+            calls[1]["rule"].as_str()
+        ),
+        (Some("fs.write"), Some("violation"), Some("policy"), Some("allow.write"))
+    );
+    assert_eq!(calls[2]["outcome"], "error");
+    assert!(!stdout(&out).contains(KEY), "the API key leaked into an event");
+    assert!(calls[2]["args"].to_string().contains("[redacted]"), "{}", calls[2]);
+
+    let end = all.iter().find(|e| e["type"] == "script_end").unwrap();
+    assert_eq!((end["index"].as_u64(), end["ok"].as_bool()), (Some(1), Some(true)));
+    let answer = all.iter().find(|e| e["type"] == "final_answer").unwrap();
+    assert_eq!(answer["text"], "All done.");
+    let last = all.last().unwrap();
+    assert_eq!(
+        (last["exit"].as_str(), last["exit_code"].as_i64(), last["turns"].as_u64(), last["scripts"].as_u64()),
+        (Some("ok"), Some(0), Some(2), Some(1))
+    );
+    assert_eq!(last["usage"]["input"], 270);
+    // Human output stays on stderr.
+    assert!(stderr(&out).contains("script 1 ok "), "{}", stderr(&out));
+}
+
+#[test]
+fn json_mode_reports_a_failed_task_as_error_events_and_keeps_the_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = json!({"type": "error", "error": {"type": "authentication_error", "message": "bad key"}});
+    let api = mock(vec![(401, "application/json".into(), body.to_string().into_bytes())]);
+    let out = with_mock(dir.path(), &api).args(["--mode", "json", "-p", "task"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let all = events(&out);
+    let kinds = types(&all);
+    assert_eq!(kinds, ["task_start", "error", "task_end"], "{all:?}");
+    assert!(all[1]["message"].as_str().unwrap().contains("authentication failed: bad key"));
+    assert_eq!((all[2]["exit"].as_str(), all[2]["exit_code"].as_i64()), (Some("error"), Some(1)));
+}
+
+#[test]
+fn json_mode_reports_a_startup_failure_as_an_error_event() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("ader.toml"), "[budget]\nscript_s = \"fast\"\n").unwrap();
+    let out = ader(dir.path()).args(["--mode", "json", "-p", "task"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).starts_with("ader.toml:2: budget.script_s: "), "{}", stderr(&out));
+    let all = events(&out);
+    assert_eq!((types(&all), all[0]["exit_code"].as_i64()), (vec!["error"], Some(1)));
+    assert!(all[0]["message"].as_str().unwrap().contains("budget.script_s"));
+}
+
+#[test]
+fn a_bad_mode_is_a_usage_error() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [&["--mode", "tui", "-p", "t"][..], &["--mode", "rpc", "-p", "t"][..]] {
+        let out = ader(dir.path()).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(stdout(&out).is_empty());
+    }
+}
+
+#[test]
+fn a_project_file_that_loosens_the_global_one_exits_two_naming_both_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join("ader.toml"), "[budget]\ntokens = 1000\n").unwrap();
+    fs::write(dir.path().join("ader.toml"), "[budget]\n\ntokens = 5000\n").unwrap();
+    let out = ader(dir.path()).env("ADER_CONFIG_HOME", home.path()).args(["-p", "task"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.starts_with("ader.toml:3: budget.tokens: loosens the global rule"), "{err}");
+    assert!(err.contains(&format!("{}/ader.toml:2", home.path().display())), "{err}");
+
+    let json = ader(dir.path())
+        .env("ADER_CONFIG_HOME", home.path())
+        .args(["--mode", "json", "-p", "t"])
+        .output()
+        .unwrap();
+    assert_eq!(json.status.code(), Some(2));
+    assert_eq!(events(&json)[0]["exit_code"], 2);
+}
+
+#[test]
+fn the_global_file_applies_and_a_narrower_project_file_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join("ader.toml"), "[budget]\ntokens = 5000\nscript_s = 30\n").unwrap();
+    fs::write(dir.path().join("ader.toml"), "[budget]\nscript_s = 10\n").unwrap();
+    let api = mock(vec![text_reply("hi", 10)]);
+    let out = with_mock(dir.path(), &api)
+        .env("ADER_CONFIG_HOME", home.path())
+        .args(["--mode", "json", "-p", "t"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let start = &events(&out)[0];
+    assert_eq!(
+        (start["budget"]["tokens"].as_u64(), start["budget"]["script_s"].as_u64()),
+        (Some(5000), Some(10))
+    );
+}
+
+/// A running `--mode rpc` process whose stdout is parsed line by line on a thread.
+struct Rpc {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    lines: std::sync::mpsc::Receiver<Value>,
+    seen: Vec<Value>,
+}
+
+impl Rpc {
+    fn start(dir: &Path, api: &Mock) -> Rpc {
+        let mut child = with_mock(dir, api)
+            .args(["--mode", "rpc", "--no-session"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, lines) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            for line in std::io::BufRead::lines(std::io::BufReader::new(stdout)) {
+                let line = line.unwrap();
+                let value = serde_json::from_str(&line).unwrap_or_else(|e| panic!("not JSON ({e}): {line}"));
+                if tx.send(value).is_err() {
+                    return;
+                }
+            }
+        });
+        let stdin = child.stdin.take();
+        Rpc { child, stdin, lines, seen: Vec::new() }
+    }
+
+    fn send(&mut self, line: &str) {
+        let stdin = self.stdin.as_mut().unwrap();
+        stdin.write_all(line.as_bytes()).unwrap();
+        stdin.write_all(b"\n").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    /// The next line that satisfies `pred`; everything before it is kept in `seen`.
+    fn until(&mut self, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            let line = self
+                .lines
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .unwrap_or_else(|_| panic!("timed out waiting for {what}; seen: {:?}", self.seen));
+            self.seen.push(line.clone());
+            if pred(&line) {
+                return line;
+            }
+        }
+    }
+
+    fn response(&mut self, id: &str) -> Value {
+        self.until(&format!("the response to {id}"), |v| v["type"] == "response" && v["id"] == id)
+    }
+
+    fn finish(mut self) -> Output {
+        drop(self.stdin.take());
+        let mut rest = String::new();
+        let _ = self.child.stderr.take().map(|mut e| e.read_to_string(&mut rest));
+        let status = self.child.wait().unwrap();
+        Output { status, stdout: Vec::new(), stderr: rest.into_bytes() }
+    }
+}
+
+#[test]
+fn rpc_runs_a_prompt_streams_tagged_events_and_answers_get_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = mock(vec![text_reply("first", 10), text_reply("second", 10)]);
+    let mut rpc = Rpc::start(dir.path(), &api);
+
+    rpc.send(r#"{"id":"s0","type":"get_state"}"#);
+    let state = rpc.response("s0");
+    assert_eq!(state["success"], true);
+    assert_eq!(state["data"]["isStreaming"], false);
+    assert_eq!(state["data"]["model"], "anthropic/claude-haiku-5-5");
+
+    rpc.send(r#"{"id":"p1","type":"prompt","message":"one"}"#);
+    let accepted = rpc.response("p1");
+    assert_eq!(
+        (accepted["command"].as_str(), accepted["data"]["disposition"].as_str()),
+        (Some("prompt"), Some("started"))
+    );
+    let end = rpc.until("task_end", |v| v["type"] == "task_end");
+    assert_eq!((end["id"].as_str(), end["exit_code"].as_i64()), (Some("p1"), Some(0)));
+    let events: Vec<&Value> = rpc.seen.iter().filter(|v| v["type"] != "response").collect();
+    assert!(events.iter().all(|e| e["id"] == "p1" && e["v"] == 1), "{events:?}");
+    assert_eq!(events[0]["type"], "task_start");
+    assert!(events.iter().any(|e| e["type"] == "final_answer" && e["text"] == "first"));
+
+    // A second task runs after the first one ended.
+    rpc.send(r#"{"id":"p2","type":"prompt","message":"two"}"#);
+    let second = rpc.until("the second final answer", |v| v["type"] == "final_answer");
+    assert_eq!((second["id"].as_str(), second["text"].as_str()), (Some("p2"), Some("second")));
+    rpc.until("the second task_end", |v| v["type"] == "task_end" && v["id"] == "p2");
+    rpc.send(r#"{"id":"s1","type":"get_state"}"#);
+    assert_eq!(rpc.response("s1")["data"]["tasksRun"], 2);
+
+    rpc.send(r#"{"id":"bye","type":"shutdown"}"#);
+    assert_eq!(rpc.response("bye")["success"], true);
+    let out = rpc.finish();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+}
+
+#[test]
+fn rpc_refuses_a_second_prompt_while_one_runs_and_abort_stops_only_the_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let endless = script_reply("while (true) {}", 50);
+    let api = mock(vec![endless, text_reply("after the abort", 10)]);
+    let mut rpc = Rpc::start(dir.path(), &api);
+
+    rpc.send(r#"{"id":"p1","type":"prompt","message":"spin"}"#);
+    rpc.until("script_start", |v| v["type"] == "script_start");
+    rpc.send(r#"{"id":"p2","type":"prompt","message":"parallel"}"#);
+    let busy = rpc.response("p2");
+    assert_eq!((busy["success"].as_bool(), busy["code"].as_str()), (Some(false), Some("busy")), "{busy}");
+    rpc.send(r#"{"id":"s","type":"get_state"}"#);
+    let state = rpc.response("s");
+    assert_eq!(
+        (state["data"]["isStreaming"].as_bool(), state["data"]["promptId"].as_str()),
+        (Some(true), Some("p1"))
+    );
+
+    rpc.send(r#"{"id":"a","type":"abort"}"#);
+    let aborted = rpc.response("a");
+    assert_eq!(
+        (aborted["success"].as_bool(), aborted["data"]["aborted"].as_bool()),
+        (Some(true), Some(true))
+    );
+    // The abort is answered after the task ended.
+    let end = rpc.seen.iter().find(|v| v["type"] == "task_end").expect("task_end before the abort response");
+    assert_eq!(
+        (end["id"].as_str(), end["exit"].as_str(), end["exit_code"].as_i64()),
+        (Some("p1"), Some("cancelled"), Some(130))
+    );
+
+    // The process is still alive and takes the next task.
+    rpc.send(r#"{"id":"p3","type":"prompt","message":"again"}"#);
+    let answer = rpc.until("final_answer", |v| v["type"] == "final_answer");
+    assert_eq!((answer["id"].as_str(), answer["text"].as_str()), (Some("p3"), Some("after the abort")));
+    let out = rpc.finish();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+}
+
+#[test]
+fn rpc_answers_bad_input_with_typed_failures_and_ends_on_eof() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = mock(vec![]);
+    let mut rpc = Rpc::start(dir.path(), &api);
+
+    rpc.send("not json");
+    let parse = rpc.until("a parse response", |v| v["command"] == "parse");
+    assert_eq!((parse["success"].as_bool(), parse["code"].as_str()), (Some(false), Some("parse_error")));
+    assert!(parse.get("id").is_none());
+
+    rpc.send(r#"{"id":"x","type":"steer","message":"m"}"#);
+    let unsupported = rpc.response("x");
+    assert_eq!(
+        (unsupported["success"].as_bool(), unsupported["code"].as_str()),
+        (Some(false), Some("unsupported"))
+    );
+
+    rpc.send(r#"{"id":"e","type":"prompt","message":"  "}"#);
+    assert_eq!(rpc.response("e")["code"], "invalid_request");
+    rpc.send(r#"{"id":"n","type":"prompt"}"#);
+    assert_eq!(rpc.response("n")["code"], "invalid_request");
+    rpc.send(r#"{"id":"idle","type":"abort"}"#);
+    assert_eq!(rpc.response("idle")["data"]["aborted"], false);
+
+    // Closing stdin is an orderly shutdown.
+    let out = rpc.finish();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(api.bodies.lock().unwrap().is_empty());
+}
+
+#[test]
+fn rpc_stops_a_running_task_on_sigterm_and_exits_130() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = mock(vec![script_reply("while (true) {}", 50)]);
+    let mut rpc = Rpc::start(dir.path(), &api);
+    rpc.send(r#"{"id":"p1","type":"prompt","message":"spin"}"#);
+    rpc.until("script_start", |v| v["type"] == "script_start");
+    let kill = Command::new("kill").arg("-TERM").arg(rpc.child.id().to_string()).status().unwrap();
+    assert!(kill.success());
+    let end = rpc.until("task_end", |v| v["type"] == "task_end");
+    assert_eq!(end["exit"], "cancelled");
+    let out = rpc.finish();
+    assert_eq!(out.status.code(), Some(130), "{}", stderr(&out));
+}
