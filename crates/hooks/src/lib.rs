@@ -394,4 +394,29 @@ mod tests {
         p.run(&call(&[]), || Ok(()), |()| Ok(()), |()| Ok(json!(1))).unwrap();
         assert!(!dir.path().join(".ader").exists());
     }
+
+    #[test]
+    fn finished_calls_are_handed_out_once_redacted_and_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let hooks = ader_config::Hooks { log: false, truncate_kb: 1, hint: true };
+        let p = Pipeline::from_config(dir.path(), &hooks, Redactor::new(["topsecret-value".to_string()]));
+        let secret = Call { function: "t.f", log_args: json!({"path": "topsecret-value"}), truncate: &[] };
+        let blocked = p.run(&secret, || Err::<(), _>(violation().into()), |()| Ok(()), |()| Ok(json!(1)));
+        assert!(blocked.is_err());
+        let (calls, dropped) = p.take_calls();
+        assert_eq!(dropped, 0);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].args, json!({"path": MARKER}));
+        assert_eq!(
+            (calls[0].outcome, calls[0].violation.as_deref(), calls[0].rule.as_deref()),
+            (Outcome::Violation, Some("policy"), Some("allow.write"))
+        );
+        // The buffer is emptied by taking, and a call past the cap is counted, not kept.
+        assert_eq!(p.take_calls(), (Vec::new(), 0));
+        for _ in 0..MAX_PENDING_CALLS + 3 {
+            p.run(&call(&[]), || Ok(()), |()| Ok(()), |()| Ok(json!(1))).unwrap();
+        }
+        let (calls, dropped) = p.take_calls();
+        assert_eq!((calls.len(), dropped), (MAX_PENDING_CALLS, 3));
+    }
 }
