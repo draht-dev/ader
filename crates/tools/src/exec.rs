@@ -182,7 +182,7 @@ pub struct ExecEnv<'a> {
 /// Runs the program on this thread: one poll loop feeds stdin and drains both pipes, so no
 /// helper thread can outlive the call. Ends at exit, at the earlier of `timeout_s` and
 /// `ctx.deadline` (the group is killed, `timed_out: true`), when a stream hits the hard cap or
-/// the task's spill budget is used up (killed, `output_cap_hit: true`) or when `ctx.cancel` is
+/// the task's spill budget is used up (killed, `output_cap_hit: true`) or when `ctx.is_cancelled()` is
 /// set (killed, an error). Every kill also kills the child by pid: a program that left its
 /// process group is out of the group's reach.
 pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Value, HostError> {
@@ -225,7 +225,7 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
     let mut ended: Option<Instant> = None;
     let mut timed_out = false;
     loop {
-        if ctx.cancel.load(Ordering::Relaxed) {
+        if ctx.is_cancelled() {
             kill_all(&mut child, pid);
             let _ = reap(&mut child);
             return Err(HostError::new("exec: cancelled; the program was killed"));
@@ -320,7 +320,7 @@ fn wait_for_exit(
             Ok(None) => {}
             Err(e) => return Err(HostError::new(format!("exec: waiting for the program failed: {e}"))),
         }
-        if ctx.cancel.load(Ordering::Relaxed) {
+        if ctx.is_cancelled() {
             kill_all(child, pid);
             let _ = reap(child);
             return Err(HostError::new("exec: cancelled; the program was killed"));
@@ -455,10 +455,12 @@ impl<'a> Stream<'a> {
             }
         }
         if !fits {
-            if let Some((_, path)) = self.spill.take() {
-                self.files.remove_file(&path);
+            let gone = self.spill.take().is_none_or(|(_, path)| self.files.remove_file(&path));
+            let reserved = std::mem::take(&mut self.reserved);
+            // A file that is still on disk keeps its reservation.
+            if gone {
+                budget.release(reserved);
             }
-            budget.release(std::mem::take(&mut self.reserved));
         }
         let keep = self.head_cap.saturating_sub(self.head.len()).min(chunk.len());
         self.head.extend_from_slice(&chunk[..keep]);

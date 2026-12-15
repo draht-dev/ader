@@ -211,11 +211,10 @@ fn cut_and_spill(
         match outcome {
             Ok(path) => Some(path),
             Err((e, partial)) => {
-                // A partly written file would hold bytes the refund no longer accounts for.
-                if let Some(path) = partial {
-                    spills.remove_file(&path);
-                }
-                if let Some(c) = charge {
+                // A partly written file would hold bytes the refund no longer accounts for; one that
+                // cannot be deleted keeps its reservation.
+                let gone = partial.is_none_or(|path| spills.remove_file(&path));
+                if let (true, Some(c)) = (gone, charge) {
                     c.release(size);
                 }
                 return Err(e);
@@ -275,5 +274,40 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(spills.path().unwrap()).unwrap().collect();
         assert!(left.is_empty(), "{left:?}");
         assert_eq!(budget.0.load(Ordering::SeqCst), 2400);
+    }
+    /// The write fails and the file cannot be deleted (its directory is read-only): the bytes are
+    /// still on disk, so they must stay charged. Without that the allowance can be exceeded.
+    #[test]
+    fn a_spill_file_that_cannot_be_deleted_keeps_its_reservation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let spills = TaskSpills::new(dir.path());
+        let spill_dir = spills.path().unwrap().to_owned();
+        let on_disk = || -> u64 {
+            std::fs::read_dir(&spill_dir).unwrap().map(|e| e.unwrap().metadata().unwrap().len()).sum()
+        };
+        let allowance = 2400;
+        let budget = Budget(AtomicU64::new(allowance));
+        let fail_after_locking = |file: &mut std::fs::File, bytes: &[u8]| {
+            file.write_all(bytes)?;
+            std::fs::set_permissions(&spill_dir, std::fs::Permissions::from_mode(0o500))?;
+            Err(io::Error::other("disk full"))
+        };
+        let mut result = json!({ "stdout": "x".repeat(1200) });
+        let failed =
+            cut_and_spill(&mut result, "stdout", "", 1024, &spills, Some(&budget), fail_after_locking);
+        std::fs::set_permissions(&spill_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(failed.is_err());
+        // Root ignores the mode, so there the file is gone and nothing is left to account for.
+        let leaked = on_disk();
+        assert_eq!(budget.0.load(Ordering::SeqCst), allowance - leaked);
+        for _ in 0..5 {
+            let mut result = json!({ "stdout": "x".repeat(1200) });
+            let _ = cut_and_spill(&mut result, "stdout", "", 1024, &spills, Some(&budget), |file, bytes| {
+                file.write_all(bytes)
+            });
+        }
+        assert!(on_disk() <= allowance, "{} bytes on disk for an allowance of {allowance}", on_disk());
     }
 }

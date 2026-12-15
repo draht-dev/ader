@@ -15,7 +15,6 @@ mod paths;
 use std::ffi::OsStr;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -48,6 +47,9 @@ pub struct ToolHost {
     programs: Vec<Program>,
     spill: Arc<SpillBudget>,
     lock: Arc<ProjectLock>,
+    /// Runs after the budget step of every call, to hold a call there in tests.
+    #[cfg(test)]
+    after_budget: std::sync::Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl ToolHost {
@@ -78,6 +80,8 @@ impl ToolHost {
             programs,
             spill,
             lock: ProjectLock::for_root(&project_root),
+            #[cfg(test)]
+            after_budget: std::sync::Mutex::new(None),
         })
     }
 
@@ -107,10 +111,10 @@ impl ToolHost {
         // Only held for their `Drop`.
         let waited = match function {
             "fs.read" | "fs.list" => {
-                self.lock.shared_until(ctx.deadline, ctx.cancel).map(|g| (Some(g), None))
+                self.lock.shared_until_or(ctx.deadline, ctx.cancel, ctx.stop).map(|g| (Some(g), None))
             }
             "fs.write" | "fs.remove" | "fs.rename" | "exec" => {
-                self.lock.exclusive_until(ctx.deadline, ctx.cancel).map(|g| (None, Some(g)))
+                self.lock.exclusive_until_or(ctx.deadline, ctx.cancel, ctx.stop).map(|g| (None, Some(g)))
             }
             _ => Ok((None, None)),
         };
@@ -134,7 +138,7 @@ impl ToolHost {
 }
 
 fn lock_refusal(ctx: &CallContext<'_>) -> Option<LockError> {
-    if ctx.cancel.load(Ordering::SeqCst) {
+    if ctx.is_cancelled() {
         Some(LockError::Cancelled)
     } else if Instant::now() >= ctx.deadline {
         Some(LockError::Deadline)
@@ -162,36 +166,82 @@ impl Host for ToolHost {
 }
 
 impl ToolHost {
+    /// The pipeline, with a last look at cancel and deadline between the budget and the body: the
+    /// body is the side effect, and policy or budget may have taken long enough for either to
+    /// have come.
+    fn run<P>(
+        &self,
+        ctx: &CallContext<'_>,
+        function: &str,
+        call: &Call<'_>,
+        policy: impl FnOnce() -> Result<P, HostError>,
+        budget: impl FnOnce(&P) -> Result<(), HostError>,
+        body: impl FnOnce(P) -> Result<Value, HostError>,
+    ) -> Result<Value, HostError> {
+        self.pipeline.run(
+            call,
+            policy,
+            |p| {
+                budget(p)?;
+                #[cfg(test)]
+                if let Some(hook) = &*self.after_budget.lock().unwrap_or_else(|e| e.into_inner()) {
+                    hook();
+                }
+                Ok(())
+            },
+            |p| {
+                if let Some(why) = lock_refusal(ctx) {
+                    let why = match why {
+                        LockError::Deadline => "the time limit passed before it could act",
+                        LockError::Cancelled => "the task was cancelled before it could act",
+                    };
+                    return Err(HostError::new(format!("`{function}` was not started: {why}")));
+                }
+                body(p)
+            },
+        )
+    }
+
     fn dispatch(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError> {
         let sb = &self.sandbox;
         let limit = self.limit;
         let call = |spec: &Spec, truncate| Call { function, log_args: args::log_args(spec, &args), truncate };
         match function {
-            "fs.read" => self.pipeline.run(
+            "fs.read" => self.run(
+                ctx,
+                function,
                 &call(&fs::READ, &[]),
                 || fs::read_policy(sb, &args),
                 |r| fs::read_budget(limit, r),
                 |r| fs::read_body(limit, self.pipeline.redactor(), r),
             ),
-            "fs.write" => self.pipeline.run(
+            "fs.write" => self.run(
+                ctx,
+                function,
                 &call(&fs::WRITE, &[]),
                 || fs::write_policy(sb, &args),
                 |r| fs::write_budget(limit, r),
                 fs::write_body,
             ),
-            "fs.remove" => self.pipeline.run(
+            "fs.remove" => self.run(
+                ctx,
+                function,
                 &call(&fs::REMOVE, &[]),
                 || fs::remove_policy(sb, &args),
                 |_| Ok(()),
                 fs::remove_body,
             ),
-            "fs.rename" => self.pipeline.run(
+            "fs.rename" => self.run(
+                ctx,
+                function,
                 &call(&fs::RENAME, &[]),
                 || fs::rename_policy(sb, &args),
                 |_| Ok(()),
                 fs::rename_body,
             ),
-            "fs.list" => self.pipeline.run(
+            "fs.list" => self.run(
+                ctx,
+                function,
                 &call(&fs::LIST, &[]),
                 || fs::list_policy(sb, &args),
                 |_| Ok(()),
@@ -204,7 +254,9 @@ impl ToolHost {
                     truncate_bytes: self.pipeline.truncate_bytes(),
                     spill: &self.spill,
                 };
-                self.pipeline.run(
+                self.run(
+                    ctx,
+                    function,
                     &call(&exec::EXEC, &EXEC_TRUNCATE),
                     || exec::policy(sb, &self.programs, &args),
                     |_| Ok(()),
@@ -239,7 +291,7 @@ mod tests {
         std::fs::create_dir_all(root.join("staging/data/HEAD")).unwrap();
         let host = ToolHost::new(root.to_path_buf(), &Config::default(), Redactor::default()).unwrap();
         let cancel = AtomicBool::new(false);
-        let ctx = CallContext { deadline: Instant::now() + Duration::from_secs(30), cancel: &cancel };
+        let ctx = CallContext::new(Instant::now() + Duration::from_secs(30), &cancel);
         let (paused, at_pause) = mpsc::channel::<()>();
         let (resume, resumed) = mpsc::channel::<()>();
         let resumed = std::sync::Mutex::new(resumed);
@@ -296,14 +348,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let host = ToolHost::new(dir.path().to_path_buf(), &Config::default(), Redactor::default()).unwrap();
         let cancel = AtomicBool::new(false);
-        let ctx = CallContext { deadline: Instant::now() + Duration::from_millis(100), cancel: &cancel };
+        let ctx = CallContext::new(Instant::now() + Duration::from_millis(100), &cancel);
         let _held = host.project_lock().exclusive();
         let error = host.call("fs.list", json!({"path": "."}), &ctx).unwrap_err();
         assert!(error.message.contains("time limit passed while it waited"), "{error:?}");
         let error = host.call("fs.write", json!({"path": "a", "content": "b"}), &ctx).unwrap_err();
         assert!(error.message.contains("was not started"), "{error:?}");
         cancel.store(true, Ordering::SeqCst);
-        let far = CallContext { deadline: Instant::now() + Duration::from_secs(60), cancel: &cancel };
+        let far = CallContext::new(Instant::now() + Duration::from_secs(60), &cancel);
         let error = host.call("fs.read", json!({"path": "a"}), &far).unwrap_err();
         assert!(error.message.contains("cancelled while it waited"), "{error:?}");
     }
@@ -317,12 +369,45 @@ mod tests {
         let host = ToolHost::new(dir.path().to_path_buf(), &Config::default(), Redactor::default()).unwrap();
         let args = json!({"path": "out.txt", "content": "x"});
         let cancelled = AtomicBool::new(true);
-        let ctx = CallContext { deadline: Instant::now() + Duration::from_secs(60), cancel: &cancelled };
+        let ctx = CallContext::new(Instant::now() + Duration::from_secs(60), &cancelled);
         assert!(host.call("fs.write", args.clone(), &ctx).is_err());
         let live = AtomicBool::new(false);
-        let expired = CallContext { deadline: Instant::now(), cancel: &live };
+        let expired = CallContext::new(Instant::now(), &live);
         assert!(host.call("fs.write", args, &expired).is_err());
         assert!(!dir.path().join("out.txt").exists());
+    }
+
+    /// Policy and budget can take any time; whatever came due meanwhile must stop the write, which
+    /// is the call's side effect. The injected step runs after the budget and ends only when the
+    /// event it stands for has happened.
+    #[test]
+    fn a_cancel_or_deadline_that_comes_after_the_budget_stops_the_write() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let args = json!({"path": "out.txt", "content": "x"});
+        for cancel_comes in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let host =
+                ToolHost::new(dir.path().to_path_buf(), &Config::default(), Redactor::default()).unwrap();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let near = Instant::now() + Duration::from_millis(200);
+            let deadline = if cancel_comes { Instant::now() + Duration::from_secs(60) } else { near };
+            let flag = cancel.clone();
+            *host.after_budget.lock().unwrap() = Some(Box::new(move || {
+                if cancel_comes {
+                    flag.store(true, Ordering::SeqCst);
+                } else {
+                    while Instant::now() < near {
+                        std::thread::yield_now();
+                    }
+                }
+            }));
+            let error =
+                host.call("fs.write", args.clone(), &CallContext::new(deadline, &cancel)).unwrap_err();
+            assert!(error.message.contains("was not started"), "{error:?}");
+            assert!(!dir.path().join("out.txt").exists(), "cancel_comes={cancel_comes}");
+        }
     }
 
     #[test]
@@ -335,7 +420,7 @@ mod tests {
         let second =
             ToolHost::new(dir.path().to_path_buf(), &Config::default(), Redactor::default()).unwrap();
         let cancel = AtomicBool::new(false);
-        let ctx = CallContext { deadline: Instant::now() + Duration::from_millis(50), cancel: &cancel };
+        let ctx = CallContext::new(Instant::now() + Duration::from_millis(50), &cancel);
         let _held = first.project_lock().exclusive();
         let error = second.call("fs.list", json!({"path": "."}), &ctx).unwrap_err();
         assert!(error.message.contains("was not started"), "{error:?}");

@@ -57,6 +57,14 @@ pub struct SharedGuard<'a>(&'a ProjectLock);
 #[must_use = "the lock is released when the guard is dropped"]
 pub struct ExclusiveGuard<'a>(&'a ProjectLock);
 
+/// When a bounded wait gives up.
+#[derive(Clone, Copy)]
+struct Limit<'a> {
+    deadline: Instant,
+    cancel: &'a AtomicBool,
+    stop: Option<&'a AtomicBool>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Shared,
@@ -99,7 +107,7 @@ impl ProjectLock {
 
     /// Like [`shared`](Self::shared), giving up at `deadline` or when `cancel` is set.
     pub fn shared_until(&self, deadline: Instant, cancel: &AtomicBool) -> Result<SharedGuard<'_>, LockError> {
-        self.acquire(Mode::Shared, Some((deadline, cancel))).map(|()| SharedGuard(self))
+        self.shared_until_or(deadline, cancel, None)
     }
 
     /// Like [`exclusive`](Self::exclusive), giving up at `deadline` or when `cancel` is set.
@@ -108,14 +116,39 @@ impl ProjectLock {
         deadline: Instant,
         cancel: &AtomicBool,
     ) -> Result<ExclusiveGuard<'_>, LockError> {
-        self.acquire(Mode::Exclusive, Some((deadline, cancel))).map(|()| ExclusiveGuard(self))
+        self.exclusive_until_or(deadline, cancel, None)
+    }
+
+    /// [`shared_until`](Self::shared_until) that also gives up when `stop` is set.
+    pub fn shared_until_or(
+        &self,
+        deadline: Instant,
+        cancel: &AtomicBool,
+        stop: Option<&AtomicBool>,
+    ) -> Result<SharedGuard<'_>, LockError> {
+        self.acquire(Mode::Shared, Some(Limit { deadline, cancel, stop })).map(|()| SharedGuard(self))
+    }
+
+    /// [`exclusive_until`](Self::exclusive_until) that also gives up when `stop` is set.
+    pub fn exclusive_until_or(
+        &self,
+        deadline: Instant,
+        cancel: &AtomicBool,
+        stop: Option<&AtomicBool>,
+    ) -> Result<ExclusiveGuard<'_>, LockError> {
+        self.acquire(Mode::Exclusive, Some(Limit { deadline, cancel, stop })).map(|()| ExclusiveGuard(self))
+    }
+
+    /// Exclusive requests currently waiting for the lock.
+    pub fn waiting_writers(&self) -> usize {
+        self.state().waiting_writers
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn acquire(&self, mode: Mode, limit: Option<(Instant, &AtomicBool)>) -> Result<(), LockError> {
+    fn acquire(&self, mode: Mode, limit: Option<Limit<'_>>) -> Result<(), LockError> {
         let mut state = self.state();
         if mode == Mode::Exclusive {
             state.waiting_writers += 1;
@@ -128,8 +161,8 @@ impl ProjectLock {
             // Cancel and deadline come first, on every attempt, so a request that is already
             // cancelled or expired never gets the lock, free or not.
             let left = match limit {
-                Some((deadline, cancel)) => {
-                    if cancel.load(Ordering::SeqCst) {
+                Some(Limit { deadline, cancel, stop }) => {
+                    if cancel.load(Ordering::SeqCst) || stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
                         break Err(LockError::Cancelled);
                     }
                     let left = deadline.saturating_duration_since(Instant::now());
@@ -187,12 +220,17 @@ impl Drop for ExclusiveGuard<'_> {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicUsize;
-    use std::sync::mpsc;
 
     use super::*;
 
+    /// For requests that must be refused: the deadline is what ends them.
     fn soon() -> Instant {
         Instant::now() + Duration::from_millis(50)
+    }
+
+    /// For requests that must succeed: only a hang can reach it.
+    fn generous() -> Instant {
+        Instant::now() + Duration::from_secs(30)
     }
 
     #[test]
@@ -218,7 +256,7 @@ mod tests {
             let held = lock.exclusive();
             std::thread::scope(|scope| {
                 let waiter = scope.spawn(|| lock.exclusive_until(far, &cancel).map(drop));
-                while lock.state().waiting_writers == 0 {
+                while lock.waiting_writers() == 0 {
                     std::thread::yield_now();
                 }
                 cancel.store(true, Ordering::SeqCst);
@@ -252,7 +290,7 @@ mod tests {
         let lock = ProjectLock::new();
         let cancel = AtomicBool::new(false);
         let _a = lock.shared();
-        let _b = lock.shared_until(soon(), &cancel).expect("a second reader");
+        let _b = lock.shared_until(generous(), &cancel).expect("a second reader");
     }
 
     #[test]
@@ -263,8 +301,8 @@ mod tests {
         assert_eq!(lock.shared_until(soon(), &cancel).unwrap_err(), LockError::Deadline);
         assert_eq!(lock.exclusive_until(soon(), &cancel).unwrap_err(), LockError::Deadline);
         drop(held);
-        drop(lock.exclusive_until(soon(), &cancel).expect("free again"));
-        drop(lock.shared_until(soon(), &cancel).expect("free again"));
+        drop(lock.exclusive_until(generous(), &cancel).expect("free again"));
+        drop(lock.shared_until(generous(), &cancel).expect("free again"));
     }
 
     #[test]
@@ -274,7 +312,7 @@ mod tests {
         let reader = lock.shared();
         assert_eq!(lock.exclusive_until(soon(), &cancel).unwrap_err(), LockError::Deadline);
         drop(reader);
-        drop(lock.exclusive_until(soon(), &cancel).expect("no reader left"));
+        drop(lock.exclusive_until(generous(), &cancel).expect("no reader left"));
     }
 
     #[test]
@@ -282,24 +320,17 @@ mod tests {
         let lock = ProjectLock::new();
         let cancel = AtomicBool::new(false);
         let reader = lock.shared();
-        let (queued, queue_seen) = mpsc::channel();
         std::thread::scope(|scope| {
-            let writer = scope.spawn(|| {
-                queued.send(()).unwrap();
-                drop(lock.exclusive());
-            });
-            queue_seen.recv().unwrap();
-            // Once the writer is waiting, a new reader must queue behind it.
-            let mut refused = false;
-            for _ in 0..200 {
-                if lock.shared_until(Instant::now() + Duration::from_millis(5), &cancel).is_err() {
-                    refused = true;
-                    break;
-                }
+            let writer = scope.spawn(|| drop(lock.exclusive()));
+            // The writer is registered as waiting only once this count says so.
+            while lock.waiting_writers() == 0 {
+                std::thread::yield_now();
             }
+            // A new reader must queue behind it, so only its deadline ends the request.
+            let overtook = lock.shared_until(soon(), &cancel).is_ok();
             drop(reader);
             writer.join().unwrap();
-            assert!(refused, "a reader overtook the waiting writer");
+            assert!(!overtook, "a reader overtook the waiting writer");
         });
     }
 

@@ -49,6 +49,8 @@ const WAIT_FOR_ROOM: Duration = Duration::from_millis(2);
 const MAX_PENDING_CALLS: usize = 1024;
 /// Total serialized arguments of waiting calls; a call is always accepted when none is waiting.
 const MAX_PENDING_ARG_BYTES: usize = 64 * 1024 * 1024;
+/// Smallest reply cap in force: the error that replaces an oversized reply has to fit.
+const MIN_REPLY_BYTES: usize = 256;
 
 /// Runs scripts as JavaScript in QuickJS, one fresh runtime on its own thread per run.
 ///
@@ -121,7 +123,7 @@ impl Engine for QuickJs {
             cancel,
             stop: &stop,
             output_cap,
-            max_reply: limits.max_reply_bytes,
+            max_reply: limits.max_reply_bytes.max(MIN_REPLY_BYTES),
             // 0 would hold every call back for good; one reply at a time is the smallest useful budget.
             max_pending_replies: limits.max_pending_reply_bytes.max(1),
         };
@@ -158,8 +160,18 @@ impl Engine for QuickJs {
                                 // Without a single worker nobody would answer this call.
                                 Err(e) if workers == 0 => {
                                     active.fetch_sub(1, Ordering::SeqCst);
-                                    let text =
-                                        failure_reply(&format!("cannot start a host call thread: {e}"));
+                                    // This thread is the only worker there is, so it takes the same turn at
+                                    // the reply budget that a worker would.
+                                    while outstanding.load(Ordering::SeqCst) >= pool.max_pending_replies
+                                        && !pool.halted()
+                                        && !spawned.is_finished()
+                                    {
+                                        thread::sleep(WAIT_FOR_ROOM);
+                                    }
+                                    let text = failure_reply(
+                                        &format!("cannot start a host call thread: {e}"),
+                                        pool.max_reply,
+                                    );
                                     send_reply(&outstanding, &answers, Reply { id, text });
                                     continue;
                                 }
@@ -294,7 +306,14 @@ impl Pool<'_> {
         if self.halted() {
             return "{}".into();
         }
-        let text = serve(self.host, name, args, self.deadline, self.stop, self.output_cap, self.max_reply);
+        let text = serve(
+            self.host,
+            name,
+            args,
+            (self.deadline, self.cancel, self.stop),
+            self.output_cap,
+            self.max_reply,
+        );
         self.halted();
         text
     }
@@ -317,7 +336,10 @@ fn cancelled() -> ScriptError {
 /// script thread is gone).
 fn send_reply(outstanding: &AtomicUsize, answers: &mpsc::Sender<Reply>, reply: Reply) {
     let bytes = reply.text.len();
-    outstanding.fetch_add(bytes, Ordering::SeqCst);
+    let held = outstanding.fetch_add(bytes, Ordering::SeqCst) + bytes;
+    #[cfg(test)]
+    PEAK_OUTSTANDING.with(|peak| peak.set(peak.get().max(held)));
+    let _ = held;
     if answers.send(reply).is_err() {
         refund_reply(outstanding, bytes);
     }
@@ -332,6 +354,8 @@ fn refund_reply(outstanding: &AtomicUsize, bytes: usize) {
 #[cfg(test)]
 thread_local! {
     static FAIL_SPAWNS: Cell<usize> = const { Cell::new(0) };
+    // The most reply bytes this thread's `send_reply` calls left outstanding.
+    static PEAK_OUTSTANDING: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -348,23 +372,38 @@ fn spawn_failure_injected() -> bool {
     false
 }
 
-fn failure_reply(message: &str) -> String {
-    json!({ "ok": false, "name": "Error", "message": message, "fields": {} }).to_string()
+/// A failure reply of at most `cap` bytes: the message is cut when it would not fit.
+fn failure_reply(message: &str, cap: usize) -> String {
+    let render = |m: &str| json!({ "ok": false, "name": "Error", "message": m, "fields": {} }).to_string();
+    let mut end = message.len();
+    loop {
+        let text = render(&message[..end]);
+        if text.len() <= cap || end == 0 {
+            return text;
+        }
+        // An escaped byte takes at most 6 bytes, so this always makes progress.
+        end -= ((text.len() - cap) / 6).max(1).min(end);
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+    }
 }
 
 /// Runs one host call and returns the JSON reply for the prelude. A stop seen before the call
 /// skips it; the script thread then ends the script as it does for a passed deadline.
+/// `flags` are the deadline, the caller's own cancel flag and the engine's stop flag; the host
+/// sees the first two directly, so a cancel reaches it with no relay in between.
 fn serve(
     host: &dyn Host,
     name: &str,
     args: Value,
-    deadline: Instant,
-    stop: &AtomicBool,
+    flags: (Instant, &AtomicBool, &AtomicBool),
     error_cap: usize,
     max_reply: usize,
 ) -> String {
-    let result =
-        catch_unwind(AssertUnwindSafe(|| host.call(name, args, &CallContext { deadline, cancel: stop })));
+    let (deadline, cancel, stop) = flags;
+    let ctx = CallContext { deadline, cancel, stop: Some(stop) };
+    let result = catch_unwind(AssertUnwindSafe(|| host.call(name, args, &ctx)));
     let reply = match result {
         Ok(Ok(value)) => json!({ "ok": true, "value": value }),
         Ok(Err(e)) => {
@@ -380,10 +419,13 @@ fn serve(
     };
     let text = reply.to_string();
     if text.len() > max_reply {
-        return failure_reply(&format!(
-            "the reply of `{name}` is {} bytes; a host reply may hold at most {max_reply} bytes",
-            text.len()
-        ));
+        return failure_reply(
+            &format!(
+                "the reply of `{name}` is {} bytes; a host reply may hold at most {max_reply} bytes",
+                text.len()
+            ),
+            max_reply,
+        );
     }
     text
 }
@@ -1047,8 +1089,7 @@ mod tests {
             &host,
             "big",
             Value::Null,
-            Instant::now() + Duration::from_secs(60),
-            &stop,
+            (Instant::now() + Duration::from_secs(60), &cancel, &stop),
             4096,
             usize::MAX,
         )
@@ -1140,5 +1181,62 @@ mod tests {
         drop(replies);
         send_reply(&outstanding, &answers, Reply { id: 0, text: "x".repeat(10) });
         assert_eq!(outstanding.load(Ordering::SeqCst), 0);
+    }
+
+    /// Every spawn fails, so the calling thread answers each call itself. Its replies must wait
+    /// for room like a worker's: with a one-byte budget and one worker the documented bound is a
+    /// single reply of at most `max_reply_bytes`.
+    #[test]
+    fn failure_replies_wait_for_room_like_any_other_reply() {
+        const CAP: usize = 512;
+        FAIL_SPAWNS.with(|left| left.set(16));
+        PEAK_OUTSTANDING.with(|peak| peak.set(0));
+        let outcome = QuickJs.run(
+            "const all = await Promise.allSettled(Array.from({ length: 16 }, (_, n) => tools.echo({ n })));
+             text(all.filter((r) => r.status === 'rejected').length);",
+            Arc::new(Plain),
+            &Limits {
+                concurrent_calls: 1,
+                max_reply_bytes: CAP,
+                max_pending_reply_bytes: 1,
+                time: Duration::from_secs(30),
+                ..limits()
+            },
+            &mut Store::new(),
+            &AtomicBool::new(false),
+        );
+        assert!(outcome.ok, "{outcome:?}");
+        assert_eq!(outcome.output, "16");
+        let peak = PEAK_OUTSTANDING.with(Cell::get);
+        assert!(peak > 0 && peak <= CAP, "{peak} reply bytes were outstanding at once; the bound is {CAP}");
+    }
+
+    #[test]
+    fn a_fallback_error_fits_the_reply_cap() {
+        for cap in [MIN_REPLY_BYTES, 300, 1024] {
+            for message in [String::new(), "x".repeat(10_000), "\"\\\n\u{1}é".repeat(500), "€".repeat(3000)]
+            {
+                let text = failure_reply(&message, cap);
+                assert!(text.len() <= cap, "{} > {cap}", text.len());
+                let parsed: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(parsed["ok"], false);
+            }
+        }
+        // The cap in force is never below the floor, so the envelope always fits.
+        assert!(failure_reply("", MIN_REPLY_BYTES).len() < MIN_REPLY_BYTES);
+    }
+
+    #[test]
+    fn an_oversized_reply_under_a_tiny_cap_becomes_a_bounded_error() {
+        let outcome = QuickJs.run(
+            "try { await tools.big({}); text('no error'); } catch (e) { text(e.message); }",
+            Arc::new(Counting { completed: AtomicUsize::new(0) }),
+            &Limits { max_reply_bytes: 64, time: Duration::from_secs(30), ..limits() },
+            &mut Store::new(),
+            &AtomicBool::new(false),
+        );
+        assert!(outcome.ok, "{outcome:?}");
+        assert!(outcome.output.starts_with("the reply of `big` is "), "{}", outcome.output);
+        assert!(outcome.output.len() <= MIN_REPLY_BYTES, "{}", outcome.output);
     }
 }

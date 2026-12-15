@@ -28,8 +28,7 @@ fn parallel_cat(bytes: usize, budget: u64, calls: usize) -> Vec<u64> {
             .map(|_| {
                 scope.spawn(|| {
                     gate.wait();
-                    let ctx =
-                        CallContext { deadline: Instant::now() + Duration::from_secs(30), cancel: &cancel };
+                    let ctx = CallContext::new(Instant::now() + Duration::from_secs(30), &cancel);
                     host.call("exec", json!({"cmd": "cat", "args": ["data"]}), &ctx).unwrap()
                 })
             })

@@ -115,10 +115,16 @@ impl TaskSpills {
         Ok((file, rel.to_string_lossy().into_owned()))
     }
 
-    pub fn remove_file(&self, relative: &str) {
+    /// Whether the file is gone. A file that could not be deleted still takes disk space, so
+    /// the caller must keep its budget reservation.
+    pub fn remove_file(&self, relative: &str) -> bool {
         let path = self.root.join(relative);
-        if self.relative_path(&path).is_some() && self.path().is_ok() {
-            let _ = fs::remove_file(path);
+        if self.relative_path(&path).is_none() || self.path().is_err() {
+            return false;
+        }
+        match fs::remove_file(path) {
+            Ok(()) => true,
+            Err(e) => e.kind() == io::ErrorKind::NotFound,
         }
     }
 }

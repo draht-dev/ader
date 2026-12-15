@@ -18,8 +18,7 @@ trait Invoke {
 impl<T: Host> Invoke for T {
     fn invoke(&self, function: &str, args: Value) -> Result<Value, HostError> {
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let ctx =
-            CallContext { deadline: std::time::Instant::now() + Duration::from_secs(600), cancel: &cancel };
+        let ctx = CallContext::new(std::time::Instant::now() + Duration::from_secs(600), &cancel);
         self.call(function, args, &ctx)
     }
 }
@@ -476,7 +475,7 @@ fn invoke_until(
     deadline: Instant,
     cancel: &AtomicBool,
 ) -> Result<Value, HostError> {
-    h.call(function, args, &CallContext { deadline, cancel })
+    h.call(function, args, &CallContext::new(deadline, cancel))
 }
 
 fn host_on_path(dir: &Path, search: &str, tweak: impl FnOnce(&mut Config)) -> ToolHost {

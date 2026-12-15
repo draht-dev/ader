@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -34,7 +34,7 @@ pub trait Host: Send + Sync {
 
     /// Runs one host function. `args` is the single argument object the script passed.
     /// A call that can block (a child process, a slow file) must return by `ctx.deadline` and
-    /// should return early once `ctx.cancel` is set: the engine cannot interrupt a host call.
+    /// should return early once the context says so ([`CallContext::is_cancelled`]): the engine cannot interrupt a host call.
     /// Calls of one script may run on several threads at once, so `call` must be re-entrant.
     fn call(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError>;
 }
@@ -43,8 +43,23 @@ pub trait Host: Send + Sync {
 pub struct CallContext<'a> {
     /// When the running script is stopped.
     pub deadline: Instant,
-    /// Set when the user cancels the task, or when the script ended and no longer needs the call.
+    /// The caller's own cancel flag: set the moment the user cancels the task, with no relay in
+    /// between.
     pub cancel: &'a AtomicBool,
+    /// Set by the engine when the script ended and no longer needs the call.
+    pub stop: Option<&'a AtomicBool>,
+}
+
+impl<'a> CallContext<'a> {
+    /// A context without an engine-side stop flag.
+    pub fn new(deadline: Instant, cancel: &'a AtomicBool) -> Self {
+        Self { deadline, cancel, stop: None }
+    }
+
+    /// Whether the task was cancelled or the script no longer needs this call.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst) || self.stop.is_some_and(|s| s.load(Ordering::SeqCst))
+    }
 }
 
 /// A failed host call. Thrown inside the script as an error with this `name` and `message`
@@ -83,7 +98,8 @@ pub struct Limits {
     /// wait for a free slot.
     pub concurrent_calls: usize,
     /// The most one host reply may hold, as serialized JSON. A larger reply reaches the script as
-    /// an error, so a single call cannot push a huge value into the runtime.
+    /// an error, so a single call cannot push a huge value into the runtime. Values below 256
+    /// are treated as 256, so that the error replacing an oversized reply always fits.
     pub max_reply_bytes: usize,
     /// A soft limit on replies that finished but that the script has not taken yet: a worker
     /// starts no new host call while they hold this much or more. Workers that had already

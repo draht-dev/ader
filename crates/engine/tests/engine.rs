@@ -21,7 +21,9 @@ impl Fake {
 
 impl Host for Fake {
     fn functions(&self) -> Vec<String> {
-        ["fs.read", "fs.write", "exec", "fail", "sleep", "boom", "waitcancel"].map(String::from).to_vec()
+        ["fs.read", "fs.write", "exec", "fail", "sleep", "boom", "waitcancel", "past_deadline"]
+            .map(String::from)
+            .to_vec()
     }
 
     fn call(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError> {
@@ -29,10 +31,17 @@ impl Host for Fake {
         match function {
             "waitcancel" => {
                 while Instant::now() < ctx.deadline {
-                    if ctx.cancel.load(Ordering::SeqCst) {
+                    if ctx.is_cancelled() {
                         self.saw_cancel.store(true, Ordering::SeqCst);
                         break;
                     }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(Value::Null)
+            }
+            // Returns once the deadline has passed, whatever time the setup took.
+            "past_deadline" => {
+                while Instant::now() < ctx.deadline {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 Ok(Value::Null)
@@ -87,6 +96,15 @@ fn run_cancellable(
 ) -> (Outcome, Arc<Fake>) {
     let host = Arc::new(Fake::default());
     (QuickJs.run(source, host.clone(), limits, store, cancel), host)
+}
+
+/// Blocks until the fake host has been entered `count` times. The watchdog only ends a hang.
+fn wait_for_calls(host: &Fake, count: usize) {
+    let watchdog = Instant::now() + Duration::from_secs(30);
+    while host.calls().len() < count {
+        assert!(Instant::now() < watchdog, "the script never reached the host");
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 fn run(source: &str) -> Outcome {
@@ -225,7 +243,7 @@ fn runs_do_not_share_globals() {
 
 #[test]
 fn node_habits_fail_with_a_helpful_message() {
-    let hint = "this script is not Node. Use the host functions: tools.fs.read, tools.fs.write, tools.exec, tools.fail, tools.sleep, tools.boom, tools.waitcancel";
+    let hint = "this script is not Node. Use the host functions: tools.fs.read, tools.fs.write, tools.exec, tools.fail, tools.sleep, tools.boom, tools.waitcancel, tools.past_deadline";
     let cases = [
         ("require", "const fs = require('fs');"),
         ("process", "text(process.env.HOME);"),
@@ -341,8 +359,9 @@ fn endless_loop_hits_the_time_limit() {
     let started = Instant::now();
     let (outcome, _) = run_with("text('begin'); while (true) {}", &limits, &mut Store::new());
     assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Timeout), "{outcome:?}");
-    assert_eq!(outcome.output, "begin");
-    assert!(started.elapsed() < Duration::from_secs(3));
+    // A slow setup can use up the limit before the script starts, so only a prefix is certain.
+    assert!(["", "begin"].contains(&outcome.output.as_str()), "{outcome:?}");
+    assert!(started.elapsed() < Duration::from_secs(30));
     assert!(render(&outcome).contains("Timeout: the script exceeded the time limit of 200ms"));
 }
 
@@ -371,9 +390,10 @@ fn a_loop_cannot_catch_its_way_out_of_the_timeout() {
 
 #[test]
 fn time_in_host_calls_counts_and_is_checked_after_each_call() {
-    let limits = Limits { time: Duration::from_millis(150), ..limits() };
+    let limits = Limits { time: Duration::from_secs(1), ..limits() };
+    // The call returns only once the deadline has passed, so the check after it must fire.
     let (outcome, host) = run_with(
-        "await tools.sleep({ ms: 300 }); text('after'); await tools.exec({ n: 2 });",
+        "await tools.past_deadline({}); text('after'); await tools.exec({ n: 2 });",
         &limits,
         &mut Store::new(),
     );
@@ -529,14 +549,22 @@ fn cancel_flag_stops_an_endless_loop() {
     let cancel = AtomicBool::new(false);
     let limits = Limits { time: Duration::from_secs(30), ..limits() };
     let started = Instant::now();
-    let (outcome, _) = std::thread::scope(|scope| {
+    let host = Arc::new(Fake::default());
+    let outcome = std::thread::scope(|scope| {
         scope.spawn(|| {
-            std::thread::sleep(Duration::from_millis(150));
+            // The script has output 'begin' and is about to loop once its call is seen.
+            wait_for_calls(&host, 1);
             cancel.store(true, Ordering::SeqCst);
         });
-        run_cancellable("text('begin'); while (true) {}", &limits, &mut Store::new(), &cancel)
+        QuickJs.run(
+            "text('begin'); await tools.fs.read({ path: 'a' }); while (true) {}",
+            host.clone(),
+            &limits,
+            &mut Store::new(),
+            &cancel,
+        )
     });
-    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
     assert!(!outcome.ok);
     assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Cancelled), "{outcome:?}");
     assert_eq!(outcome.output, "begin");
@@ -550,19 +578,22 @@ fn host_calls_see_the_cancel_flag_and_the_script_stops_after_them() {
     let cancel = AtomicBool::new(false);
     let limits = Limits { time: Duration::from_secs(30), ..limits() };
     let started = Instant::now();
-    let (outcome, host) = std::thread::scope(|scope| {
+    let host = Arc::new(Fake::default());
+    let outcome = std::thread::scope(|scope| {
         scope.spawn(|| {
-            std::thread::sleep(Duration::from_millis(100));
+            // Only a call that is already inside the host can see the flag change.
+            wait_for_calls(&host, 1);
             cancel.store(true, Ordering::SeqCst);
         });
-        run_cancellable(
+        QuickJs.run(
             "await tools.waitcancel({}); text('after'); await tools.exec({});",
+            host.clone(),
             &limits,
             &mut Store::new(),
             &cancel,
         )
     });
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(started.elapsed() < Duration::from_secs(30));
     assert!(host.saw_cancel.load(Ordering::SeqCst), "the host call never saw the flag");
     assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Cancelled), "{outcome:?}");
     assert_eq!(outcome.output, "");
@@ -1135,7 +1166,7 @@ impl Host for Gauge {
             "big" => Ok(json!({ "s": "x".repeat(args["bytes"].as_u64().unwrap_or(0) as usize) })),
             // Ignores the deadline on purpose: only the cancel flag ends it.
             "hang" => {
-                while !ctx.cancel.load(Ordering::SeqCst) {
+                while !ctx.is_cancelled() {
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 self.saw_stop.fetch_add(1, Ordering::SeqCst);

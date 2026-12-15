@@ -4,7 +4,6 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -378,7 +377,7 @@ fn ignore_files_are_safe(dir: &Path) -> bool {
 
 /// Stops a listing that outlived the script or whose task was cancelled.
 fn check_alive(ctx: &CallContext<'_>) -> Result<(), HostError> {
-    if ctx.cancel.load(Ordering::Relaxed) {
+    if ctx.is_cancelled() {
         return Err(HostError::new("fs.list: cancelled"));
     }
     if Instant::now() >= ctx.deadline {

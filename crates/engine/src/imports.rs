@@ -124,6 +124,10 @@ fn lex(code: &str) -> Vec<Tok> {
     let mut braces: Vec<bool> = Vec::new();
     // One entry per open `(`: whether it opens the head of a control statement.
     let mut parens: Vec<bool> = Vec::new();
+    // One entry per open `{`: whether it holds members (object literal, class body), where `if (` is
+    // a method name and not a statement.
+    let mut members: Vec<bool> = Vec::new();
+    let mut class_pending = false;
     let mut closed_control = false;
     let mut i = 0;
     while i < chars.len() {
@@ -149,13 +153,19 @@ fn lex(code: &str) -> Vec<Tok> {
             i = string_end(&chars, i);
             toks.push(Tok::Str);
         } else if c == '`' {
+            let open = braces.len();
             i = template_text(&chars, i + 1, &mut braces, &mut toks);
+            if braces.len() > open {
+                members.push(false);
+            }
         } else if is_word_start(c) {
             let start = i;
             while chars.get(i).is_some_and(|c| is_word_part(*c)) {
                 i += 1;
             }
-            toks.push(Tok::Word(chars[start..i].iter().collect()));
+            let word: String = chars[start..i].iter().collect();
+            class_pending |= word == "class" && toks.last() != Some(&Tok::Punct('.'));
+            toks.push(Tok::Word(word));
         } else if c.is_ascii_digit() {
             while chars.get(i).is_some_and(|c| is_word_part(*c) || *c == '.') {
                 i += 1;
@@ -163,21 +173,36 @@ fn lex(code: &str) -> Vec<Tok> {
             toks.push(Tok::Num);
         } else if c == '}' && braces.last() == Some(&true) {
             braces.pop();
+            members.pop();
+            let open = braces.len();
             i = template_text(&chars, i + 1, &mut braces, &mut toks);
+            if braces.len() > open {
+                members.push(false);
+            }
         } else {
             match c {
                 '(' => {
                     let control = match toks.as_slice() {
                         [.., Tok::Word(f), Tok::Word(a)] if f == "for" && a == "await" => true,
-                        [.., Tok::Word(w)] => matches!(w.as_str(), "if" | "while" | "for" | "with"),
+                        // A property (`o.if(...)`) or method (`{ for() {} }`) is not a statement head.
+                        [.., Tok::Punct('.'), Tok::Word(_)] => false,
+                        [.., Tok::Word(w)] => {
+                            matches!(w.as_str(), "if" | "while" | "for" | "with")
+                                && !members.last().copied().unwrap_or(false)
+                        }
                         _ => false,
                     };
                     parens.push(control);
                 }
                 ')' => closes_control = parens.pop().unwrap_or(false),
-                '{' => braces.push(false),
+                '{' => {
+                    members.push(opens_members(toks.last(), class_pending));
+                    class_pending = false;
+                    braces.push(false);
+                }
                 '}' => {
                     braces.pop();
+                    members.pop();
                 }
                 _ => {}
             }
@@ -190,6 +215,19 @@ fn lex(code: &str) -> Vec<Tok> {
         }
     }
     toks
+}
+
+/// Whether a `{` after `previous` opens an object literal (or, with `class` pending, a class body)
+/// rather than a block.
+fn opens_members(previous: Option<&Tok>, class_pending: bool) -> bool {
+    class_pending
+        || match previous {
+            Some(Tok::Word(word)) => {
+                REGEX_AFTER.contains(&word.as_str()) && !matches!(word.as_str(), "else" | "do")
+            }
+            Some(Tok::Punct(p)) => !matches!(p, ')' | ';' | '{' | '}'),
+            _ => false,
+        }
 }
 
 /// Index of the `)` matching the `(` at `open`.
@@ -257,6 +295,10 @@ mod tests {
             "while (a) /* c */ /['\"]/.test(b); import fs from 'fs'",
             "for await (const x of y) /['\"]/.test(x); import fs from 'fs'",
             "text(`${await import('node:fs')}`)",
+            "o.if(4) / 2; import fs from \"node:fs/promises\";",
+            "o . /* c */ while(4) / 2; import fs from 'fs'",
+            "x = { for() {} }.for() / 2; import fs from 'fs'",
+            "class A { if(a) {} } x = a / 2; import fs from 'fs'",
         ] {
             assert!(uses_import(code), "{code:?}");
         }
@@ -287,6 +329,9 @@ mod tests {
             "const r = /[/]import/; let = ;",
             "if (true) /import fs/.test(\"x\"); let = ;",
             "const d = (a) / 2 / import_; let = ;",
+            "o.if(4) / 2 / import_; let = ;",
+            "x = { for() {} }.for() / 2; / import fs/.test(\"x\"); let = ;",
+            "class A { if(a) {} } x = a / 2; / import fs/.test(b); let = ;",
         ] {
             assert!(!uses_import(code), "{code:?}");
         }
