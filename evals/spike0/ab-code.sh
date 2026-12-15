@@ -11,12 +11,21 @@ MODEL="${1:?model, e.g. anthropic/claude-haiku-5-5:low}"; REPEATS="${2:-3}"; BUD
 case $REPEATS in ''|*[!0-9]*|0) echo "repeats must be a positive integer" >&2; exit 2;; esac
 RES="$(mktemp -d "${TMPDIR:-/tmp}/ader-code-ab.XXXXXX")"
 echo "ab-code: $MODEL, $REPEATS repeat(s) x 2 modes on T9, budget \$$BUDGET, results in $RES"
-RESULTS_DIR="$RES" "$KIT/run.sh" "$MODEL" "ader aderc" T9-dead-exports "$BUDGET" "$REPEATS" || echo "ab-code: run.sh ended early (see above); the table shows what ran" >&2
+RC=0
+RESULTS_DIR="$RES" "$KIT/run.sh" "$MODEL" "ader aderc" T9-dead-exports "$BUDGET" "$REPEATS" || { RC=$?; echo "ab-code: run.sh ended early with exit $RC (see above); the table shows what ran" >&2; }
 TSV=$(ls "$RES"/*/results.tsv 2>/dev/null | head -1)
 [ -n "$TSV" ] || { echo "ab-code: no results" >&2; exit 1; }
 node "$KIT/lib/summarize.mjs" "$TSV"
 echo; echo "code.* calls per aderc run (voluntary use):"
-for f in "$(dirname "$TSV")"/T9-dead-exports.aderc.*.audit.jsonl; do
-  [ -f "$f" ] || { echo "  none: no audit log (no host call was made)"; break; }
-  echo "  $(basename "$f" .audit.jsonl): $(grep -c '"function":"code\.' "$f") of $(grep -c . "$f") host calls"
-done
+# One line per aderc row of results.tsv: a run that made no host call has no audit log and still gets its line.
+DIR="$(dirname "$TSV")"
+while IFS=$'\t' read -r task mode rep _; do
+  [ "$mode" = aderc ] || continue
+  f="$DIR/$task.aderc.$rep.audit.jsonl"
+  if [ -f "$f" ]; then
+    echo "  $task.aderc.$rep: $(grep -c '"function":"code\.' "$f" || true) of $(grep -c . "$f" || true) host calls"
+  else
+    echo "  $task.aderc.$rep: 0 of 0 host calls (no audit log)"
+  fi
+done < <(tail -n +2 "$TSV")
+exit "$RC"
