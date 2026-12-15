@@ -478,7 +478,7 @@ fn brief_hits_count_every_visited_element_and_poll_while_reading_required() {
 #[test]
 fn discovery_is_not_a_success_when_masking_runs_past_the_deadline() {
     // Rendering is quick; masking the answer against many secrets is not.
-    let secrets: Vec<String> = (0..20_000).map(|i| format!("never-in-text-{i:08}")).collect();
+    let secrets: Vec<String> = (0..80_000).map(|i| format!("never-in-text-{i:08}")).collect();
     let redactor = Redactor::new(secrets);
     let tools: Vec<_> = (0..16)
         .map(|i| tool(&["m"], &format!("t{i}")).description(&"d".repeat(MAX_DESCRIPTION_BYTES)))
@@ -492,7 +492,11 @@ fn discovery_is_not_a_success_when_masking_runs_past_the_deadline() {
     let started = Instant::now();
     let deadline = started + Duration::from_millis(150);
     let result = call_with(&host, "@api", json!({ "names": names }), deadline, false);
-    assert!(started.elapsed() > Duration::from_millis(150), "the test needs masking to outlast the deadline");
+    assert!(
+        started.elapsed() > Duration::from_millis(150),
+        "the test needs masking to outlast the deadline: {:?}",
+        started.elapsed()
+    );
     let err = result.unwrap_err();
     assert!(err.message.contains("deadline passed or the task was cancelled"), "{}", err.message);
 }
