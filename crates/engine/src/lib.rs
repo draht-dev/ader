@@ -44,6 +44,11 @@ pub trait Host: Send + Sync {
     fn call_number(&self) -> Option<u64> {
         None
     }
+
+    /// A call the script made was refused by the engine before it reached the host (too many calls
+    /// waiting). Report it as a refused call with the number taken for it; the script has already
+    /// got the error. Called in the order of the calls, with their numbers. Default: nothing.
+    fn call_refused(&self, _function: &str, _seq: Option<u64>, _reason: &str) {}
 }
 
 /// What a host call may use up: the time left for the script, and the user's cancel flag.

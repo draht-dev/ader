@@ -507,6 +507,26 @@ mod tests {
         assert_eq!(calls.iter().map(|c| c.seq.clone()).collect::<Vec<_>>(), [json!(2), json!(1), json!(3)]);
     }
 
+    /// Once the audit log is full it stops, the events go on: lines and events are matched by `seq`.
+    #[test]
+    fn when_the_audit_log_is_full_the_events_go_on_and_seq_still_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let p =
+            Pipeline::new(dir.path(), Redactor::default(), Some(AuditLog::with_limit(dir.path(), 1500)), 1);
+        for _ in 0..30 {
+            p.run(&call(&[]), || Ok(()), |()| Ok(()), |()| Ok(json!(1))).unwrap();
+        }
+        let (calls, dropped) = p.take_calls();
+        assert_eq!((calls.len(), dropped), (30, 0));
+        let lines = log_lines(dir.path());
+        let (closing, written) = lines.split_last().unwrap();
+        assert_eq!(closing["event"], "log_full");
+        assert!(!written.is_empty() && written.len() < 30, "{}", written.len());
+        for (call, line) in calls.iter().zip(written) {
+            assert_eq!(call.seq, line["seq"]);
+        }
+    }
+
     #[test]
     fn reported_calls_equal_the_audit_records() {
         let dir = tempfile::tempdir().unwrap();

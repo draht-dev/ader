@@ -313,6 +313,21 @@ impl Host for ToolHost {
         Some(self.pipeline.next_seq())
     }
 
+    fn call_refused(&self, function: &str, seq: Option<u64>, reason: &str) {
+        // Only a name the host knows is written down: the engine passes what the script called.
+        if function != DISCOVERY && self.catalog.get(function).is_none() {
+            return;
+        }
+        let _ = self.pipeline.run_prepared_until(
+            function,
+            || Ok(Prepared { log_args: Value::Null, truncate: &[] }),
+            || Err::<(), _>(HostError::new(reason)),
+            |()| Ok(()),
+            |()| Ok(Value::Null),
+            Until { stop: &|| false, seq },
+        );
+    }
+
     fn call(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError> {
         // The discovery global, under a name no tool identifier can have, so a tool called `api`
         // is just another tool.

@@ -93,6 +93,9 @@ fn of_event(event: &Event) -> Value {
                 "duration_ms": call.duration_ms,
             }),
         ),
+        Event::EventsTruncated { index, last_seq } => {
+            line("events_truncated", json!({"script": index, "last_seq": last_seq}))
+        }
         Event::HostCallsDropped { index, count } => {
             line("host_calls_dropped", json!({"script": index, "count": count}))
         }

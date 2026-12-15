@@ -1302,3 +1302,72 @@ fn rpc_events_and_audit_records_agree_in_position_under_parallel_calls() {
     rpc.response("bye");
     rpc.finish();
 }
+
+#[test]
+fn calls_refused_for_a_full_queue_are_numbered_and_reported_like_any_refused_call() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..1100 {
+        fs::write(dir.path().join(format!("f{i}")), "x").unwrap();
+    }
+    // Calls made while 1,024 wait for an answer are refused; which ones depends on how fast answers arrive.
+    let code = "const ps = []; for (let i = 0; i < 1100; i++) { \
+         ps.push(tools.fs.read({path: 'f' + i}).catch(() => null)); } \
+         await Promise.all(ps); return ps.length";
+    let api = mock(vec![script_reply(code, 120), text_reply("done", 150)]);
+    let out = with_mock(dir.path(), &api).args(["--mode", "json", "-p", "go"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let all = events(&out);
+    let calls: Vec<&Value> = all.iter().filter(|e| e["type"] == "host_call").collect();
+    let have: std::collections::BTreeSet<u64> = calls.iter().map(|c| c["seq"].as_u64().unwrap()).collect();
+    let missing: Vec<u64> = (1..=1100).filter(|s| !have.contains(s)).collect();
+    assert_eq!(
+        calls.len(),
+        1100,
+        "missing seqs {:?}..{:?} ({}); {}",
+        missing.first(),
+        missing.last(),
+        missing.len(),
+        stderr(&out)
+    );
+    // The i-th call of the script is numbered i + 1, whether it ran or was refused.
+    let mut refused = Vec::new();
+    for c in &calls {
+        let seq = c["seq"].as_u64().unwrap();
+        match c["args"]["path"].as_str() {
+            Some(path) => assert_eq!(path, format!("f{}", seq - 1)),
+            None => refused.push(seq),
+        }
+    }
+    assert!(!refused.is_empty() && refused.iter().all(|s| *s > 1024), "{refused:?}");
+    assert!(calls.iter().filter(|c| c["args"].is_null()).all(|c| c["outcome"] == "error"));
+    let mut seqs: Vec<u64> = calls.iter().map(|c| c["seq"].as_u64().unwrap()).collect();
+    seqs.sort_unstable();
+    assert_eq!(seqs, (1..=1100).collect::<Vec<u64>>());
+    let audit = audit_records(dir.path());
+    assert_eq!(audit.len(), 1100);
+    assert!(calls.iter().zip(&audit).all(|(c, a)| c["seq"] == a["seq"] && c["function"] == a["function"]));
+}
+
+#[test]
+fn past_the_event_cap_one_events_truncated_names_the_last_seq_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "x").unwrap();
+    let code = "for (let b = 0; b < 11; b++) { \
+         await Promise.all(Array.from({length: 1000}, () => tools.fs.read({path: 'a.txt'}))); } return 'ok'";
+    let api = mock(vec![script_reply(code, 120), text_reply("done", 150)]);
+    let out = with_mock(dir.path(), &api).args(["--mode", "json", "-p", "go"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let all = events(&out);
+    let kinds = types(&all);
+    let calls: Vec<&Value> = all.iter().filter(|e| e["type"] == "host_call").collect();
+    assert_eq!(calls.len(), 10_000);
+    let truncated: Vec<&Value> = all.iter().filter(|e| e["type"] == "events_truncated").collect();
+    assert_eq!(truncated.len(), 1, "{kinds:?}");
+    assert_eq!((truncated[0]["script"].as_u64(), &truncated[0]["last_seq"]), (Some(1), &calls[9999]["seq"]));
+    let at = |kind: &str| kinds.iter().rposition(|k| *k == kind).unwrap();
+    assert!(at("host_call") < at("events_truncated") && at("events_truncated") < at("host_calls_dropped"));
+    // The audit log has room for all of them; position matches up to the cap and `seq` beyond it.
+    let audit = audit_records(dir.path());
+    assert_eq!(audit.len(), 11_000);
+    assert!(calls.iter().zip(&audit).all(|(c, a)| c["seq"] == a["seq"]));
+}

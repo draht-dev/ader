@@ -69,6 +69,12 @@ pub enum Event {
         index: u32,
         call: HostCall,
     },
+    /// The reporting of a script's host calls stopped at the cap: the calls after `last_seq` (the
+    /// `seq` of the last one reported) are not reported, though they are enforced and audited.
+    EventsTruncated {
+        index: u32,
+        last_seq: serde_json::Value,
+    },
     /// Host calls of a script that were not reported because there were too many.
     HostCallsDropped {
         index: u32,
@@ -609,10 +615,12 @@ impl Agent {
             cut.full_output = cut.full_output.as_deref().and_then(|path| host.spills().relative_path(path));
         }
         let (calls, dropped) = host.take_calls();
+        let last_seq = calls.last().map(|c| c.seq.clone());
         for call in calls {
             on_event(Event::HostCall { index, call });
         }
         if dropped > 0 {
+            on_event(Event::EventsTruncated { index, last_seq: last_seq.unwrap_or(serde_json::Value::Null) });
             on_event(Event::HostCallsDropped { index, count: dropped });
         }
         name_time_limit(&mut outcome, task.config.budget.script_s);

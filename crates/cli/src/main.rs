@@ -200,6 +200,7 @@ fn progress(event: &Event) {
         | Event::ScriptStarted { .. }
         | Event::HostCall { .. }
         | Event::HostCallsDropped { .. }
+        | Event::EventsTruncated { .. }
         | Event::Turn { .. } => {}
     }
 }

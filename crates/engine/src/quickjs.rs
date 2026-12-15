@@ -173,6 +173,10 @@ impl Engine for QuickJs {
                         }
                         let _ = tasks.send(Task { id, seq, name, args });
                     }
+                    Ok(Msg::Refused { name, message }) => {
+                        let seq = pool.host.call_number();
+                        pool.host.call_refused(&name, seq, &message);
+                    }
                     Ok(Msg::Finished) | Err(RecvTimeoutError::Disconnected) => break,
                     Err(RecvTimeoutError::Timeout) => {}
                 }
@@ -210,6 +214,12 @@ enum Msg {
         id: u32,
         name: String,
         args: String,
+    },
+    /// A call the script made that was refused before it was queued (too many waiting). It is
+    /// numbered and reported like any call; the script gets the error from the engine.
+    Refused {
+        name: String,
+        message: String,
     },
     Finished,
 }
@@ -764,8 +774,10 @@ fn install<'js>(
                     return Err(Exception::throw_message(&ctx, state.stop_message()));
                 }
                 let bytes = args.len();
-                let id =
-                    state.start_call(bytes).map_err(|message| Exception::throw_message(&ctx, &message))?;
+                let id = state.start_call(bytes).map_err(|message| {
+                    let _ = calls.send(Msg::Refused { name: name.clone(), message: message.clone() });
+                    Exception::throw_message(&ctx, &message)
+                })?;
                 if calls.send(Msg::Call { id, name, args }).is_err() {
                     state.finish_call(id);
                     return Err(Exception::throw_message(&ctx, "the host is not available"));
