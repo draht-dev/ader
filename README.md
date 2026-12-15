@@ -38,10 +38,11 @@ ADER_RELEASE_BASE_URL=file://$PWD/ader-dl sh install.sh 0.1.0   # install.sh fro
 ```
 
 Once the repository is public, one line does it (`-f` makes a 404 fail instead of running an
-error page; the installer only ever downloads over HTTPS):
+error page; the `--proto` flags keep the bootstrap on HTTPS, as the installer does itself):
 
 ```sh
-curl -fsSL https://github.com/draht-dev/ader/releases/latest/download/install.sh | sh
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
+  https://github.com/draht-dev/ader/releases/latest/download/install.sh | sh
 ```
 
 The installer verifies the SHA-256 checksum and installs `ader` to `~/.local/bin`

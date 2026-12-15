@@ -9,6 +9,9 @@ target=$1
 version=$2
 binary=$3
 
+# touch -t and bsdtar read the local time zone; pin it so the archive does not depend on it.
+export TZ=UTC0
+
 name="ader-$version-$target"
 root=$(cd "$(dirname "$0")/.." && pwd)
 dist=${DIST_DIR:-$root/dist}
