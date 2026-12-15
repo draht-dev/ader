@@ -1,51 +1,105 @@
 //! What `exec` hands to the OS sandbox ([`ader_sandbox`]): which paths the program may read and
-//! write, its environment, and the process that runs it. The rules come from the same
-//! `[allow]` lists and protected-path rules that `tools.fs.*` uses.
+//! write, its environment, and the process that runs it; and what happens to its changes
+//! afterwards. The rules come from the same `[allow]` lists and protected-path rules that
+//! `tools.fs.*` uses. See `docs/sandbox.md`.
+//!
+//! Two backends, tried in this order by `auto`:
+//!
+//! * **bwrap, staged:** every write root is an overlay; the program's changes land outside the
+//!   project and ader applies them afterwards, after checking each one, or none of them.
+//! * **landlock, split:** the program writes in place, but only where the write roots minus
+//!   the protected paths are granted; protected names created anyway are removed afterwards.
 
+use std::collections::BTreeSet;
+use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ader_config::SandboxBackend;
 use ader_engine::HostError;
-use ader_hooks::{TaskSpills, Violation, ViolationKind};
-use ader_sandbox::{Available, Net, Spec, Want, SUPERVISE};
+use ader_hooks::{Violation, ViolationKind};
+use ader_sandbox::{Backend, Net, Os, Overlay, Spec, SUPERVISE};
 
 use crate::gitconfig::{self, GitPaths};
 use crate::paths::Sandbox;
+use crate::stage::{self, Policy};
 
-/// Directory levels below a write root that are searched for protected entries. Deeper
-/// directories are granted whole.
-const SCAN_DEPTH: usize = 3;
-/// Directory entries one search looks at, as a bound on the cost of a call.
-const SCAN_ENTRIES: usize = 200_000;
+/// Directory entries one search of a write root may look at. A tree this big is refused by
+/// the native backend (it cannot show that nothing protected is in it) and cut short for
+/// bubblewrap, which only uses the result to keep known protected paths read-only up front.
+const NATIVE_SCAN_ENTRIES: usize = 1_000_000;
+const STAGED_SCAN_ENTRIES: usize = 100_000;
 /// Environment variables of ader that the program may inherit. Nothing else is: not `PATH`
 /// (rebuilt below), not `HOME`, and no name that could hold a secret.
 const INHERITED_ENV: &[&str] = &["LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "LC_COLLATE", "LC_TIME", "TZ"];
+/// Words in a program's error output that mean "the sandbox said no".
+const DENIAL_WORDS: &[&str] = &["Permission denied", "Operation not permitted", "Read-only file system"];
 
-/// How `exec` confines programs, and the one-time check that the chosen way works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Want {
+    Auto,
+    Landlock,
+    Bwrap,
+}
+
+/// The backend a call runs on.
+#[derive(Debug, Clone)]
+pub struct Chosen {
+    pub backend: Backend,
+    pub bwrap: Option<PathBuf>,
+}
+
+/// How `exec` confines programs, and the one-time checks that the chosen ways work.
 #[derive(Debug)]
 pub struct SandboxRuntime {
     want: Option<Want>,
     helper: PathBuf,
-    bwrap: Option<PathBuf>,
-    search_path: OsString,
+    bwrap_path: Option<PathBuf>,
+    stage_root: PathBuf,
+    project_root: PathBuf,
     /// Absolute `PATH` entries outside the project, for the program's `PATH`.
     path_dirs: Vec<PathBuf>,
-    detected: OnceLock<Result<Available, String>>,
+    scan_entries: usize,
+    landlock: OnceLock<Result<(), String>>,
+    bwrap: OnceLock<Result<PathBuf, String>>,
     seq: AtomicU64,
+}
+
+fn violation(message: String, hint: &str) -> Violation {
+    Violation {
+        kind: ViolationKind::Policy,
+        rule: "sandbox".into(),
+        limit: None,
+        used: None,
+        message,
+        hint: hint.into(),
+    }
+}
+
+/// Where staged changes and job files go: outside the project, as an overlay's upper directory
+/// cannot be inside its lower one.
+fn default_stage_root(project_root: &Path) -> PathBuf {
+    let absolute = |name: &str| env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
+    let cache = absolute("XDG_CACHE_HOME").or_else(|| absolute("HOME").map(|h| h.join(".cache")));
+    match cache.map(|c| c.join("ader").join("stage")) {
+        Some(root) if !root.starts_with(project_root) => root,
+        _ => env::temp_dir().join("ader-stage"),
+    }
 }
 
 impl SandboxRuntime {
     pub fn new(
         backend: SandboxBackend,
+        project_root: PathBuf,
         helper: PathBuf,
-        search_path: OsString,
+        bwrap_path: Option<PathBuf>,
         path_dirs: Vec<PathBuf>,
     ) -> Self {
         let want = match backend {
@@ -57,10 +111,13 @@ impl SandboxRuntime {
         Self {
             want,
             helper,
-            bwrap: None,
-            search_path,
+            bwrap_path,
+            stage_root: default_stage_root(&project_root),
+            project_root,
             path_dirs,
-            detected: OnceLock::new(),
+            scan_entries: NATIVE_SCAN_ENTRIES,
+            landlock: OnceLock::new(),
+            bwrap: OnceLock::new(),
             seq: AtomicU64::new(0),
         }
     }
@@ -70,98 +127,219 @@ impl SandboxRuntime {
     }
 
     pub fn set_bwrap(&mut self, bwrap: PathBuf) {
-        self.bwrap = Some(bwrap);
+        self.bwrap_path = Some(bwrap);
+    }
+
+    pub fn set_stage_root(&mut self, root: PathBuf) {
+        self.stage_root = root;
+    }
+
+    pub fn set_scan_entries(&mut self, entries: usize) {
+        self.scan_entries = entries;
     }
 
     pub fn is_off(&self) -> bool {
         self.want.is_none()
     }
 
-    /// The backend to use, `None` when the sandbox is switched off. The check runs once; if no
-    /// backend works the answer is a violation, so `exec` fails closed.
-    pub fn backend(&self) -> Result<Option<&Available>, Violation> {
-        let Some(want) = self.want else { return Ok(None) };
-        let found = self.detected.get_or_init(|| {
-            ader_sandbox::detect(want, &self.helper, self.bwrap.as_deref(), &self.search_path)
-        });
-        match found {
-            Ok(available) => Ok(Some(available)),
-            Err(reason) => Err(Violation {
-                kind: ViolationKind::Policy,
-                rule: "sandbox".into(),
-                limit: None,
-                used: None,
-                message: format!("exec is refused: no OS sandbox works on this machine ({reason})"),
-                hint: "Programs run only inside an OS sandbox. Use Linux 6.2 or newer with Landlock, or install \
-                       bubblewrap with unprivileged user namespaces. Only the user can change this: \
-                       `[sandbox] backend = \"off\"` in ader.toml runs programs without confinement."
-                    .into(),
-            }),
-        }
+    fn landlock_ready(&self) -> Result<(), String> {
+        self.landlock.get_or_init(|| ader_sandbox::detect_landlock(&self.helper)).clone()
     }
 
-    /// Writes the job description and creates the scratch directory. Both disappear with the
+    fn bwrap_ready(&self) -> Result<PathBuf, String> {
+        self.bwrap
+            .get_or_init(|| {
+                let path = ader_sandbox::find_bwrap(self.bwrap_path.as_deref(), &self.project_root)?;
+                fs::create_dir_all(&self.stage_root)
+                    .map_err(|e| format!("cannot create {}: {e}", self.stage_root.display()))?;
+                fs::set_permissions(&self.stage_root, fs::Permissions::from_mode(0o700)).ok();
+                ader_sandbox::detect_bwrap(&self.helper, &path, &self.stage_root)?;
+                Ok(path)
+            })
+            .clone()
+    }
+
+    /// Whether staging can enforce the configuration. It cannot give a program write access to
+    /// a path without read access (an overlay is read), nor stage a single file.
+    fn staging_fits(&self, sb: &Sandbox) -> Result<(), String> {
+        for root in sb.write_roots() {
+            if !sb.read_roots().iter().any(|r| root.starts_with(r)) {
+                return Err(format!(
+                    "bubblewrap cannot give a program write access to `{}` without read access (it is in \
+                     allow.write but not under allow.read)",
+                    sb.display(root)
+                ));
+            }
+            if root.exists() && !root.is_dir() {
+                return Err(format!("bubblewrap stages directories, and `{}` is a file", sb.display(root)));
+            }
+        }
+        Ok(())
+    }
+
+    /// The backend for this call, `None` when the sandbox is switched off. The backends are
+    /// checked once by running them; if none can be used the answer is a violation, so `exec`
+    /// fails closed.
+    pub fn choose(&self, sb: &Sandbox) -> Result<Option<Chosen>, Violation> {
+        let Some(want) = self.want else { return Ok(None) };
+        let mut reasons = Vec::new();
+        if matches!(want, Want::Auto | Want::Bwrap) {
+            match self.staging_fits(sb).and_then(|()| self.bwrap_ready()) {
+                Ok(path) => return Ok(Some(Chosen { backend: Backend::Bwrap, bwrap: Some(path) })),
+                Err(e) => reasons.push(e),
+            }
+        }
+        if matches!(want, Want::Auto | Want::Landlock) {
+            match self.landlock_ready() {
+                Ok(()) => return Ok(Some(Chosen { backend: Backend::Landlock, bwrap: None })),
+                Err(e) => reasons.push(e),
+            }
+        }
+        Err(violation(
+            format!("exec is refused: no OS sandbox can be used here ({})", reasons.join("; ")),
+            "Programs run only inside an OS sandbox: bubblewrap with user namespaces, or Linux 6.2 or newer with \
+             Landlock. Only the user can change this: `[sandbox] backend = \"off\"` in ader.toml runs programs \
+             without confinement.",
+        ))
+    }
+
+    fn call_dir(&self) -> Result<PathBuf, HostError> {
+        let fail = |e: std::io::Error| {
+            HostError::new(format!(
+                "exec: cannot create the staging directory in {}: {e}",
+                self.stage_root.display()
+            ))
+        };
+        DirBuilder::new().recursive(true).mode(0o700).create(&self.stage_root).map_err(fail)?;
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+        let n = self.seq.fetch_add(1, Ordering::Relaxed);
+        let dir = self.stage_root.join(format!("call-{}-{n}-{nanos}", std::process::id()));
+        DirBuilder::new().mode(0o700).create(&dir).map_err(fail)?;
+        Ok(dir)
+    }
+
+    /// Creates the call's private directory, with the job description and the scratch
+    /// directory in it, and the plan for what happens afterwards. All of it disappears with the
     /// returned [`Job`].
-    pub fn prepare(
-        &self,
-        sb: &Sandbox,
-        files: &TaskSpills,
-        available: &Available,
-        run: &Run<'_>,
-    ) -> Result<Job, HostError> {
+    pub fn prepare(&self, sb: &Sandbox, chosen: &Chosen, run: &Run<'_>) -> Result<Job, HostError> {
+        let dir = self.call_dir()?;
+        let mut job = Job {
+            dir,
+            command: None,
+            plan: Plan::Native { before: BTreeSet::new(), roots: Vec::new() },
+            scan_entries: self.scan_entries,
+        };
         let fail = |what: &str, e: &dyn std::fmt::Display| {
             HostError::new(format!("exec: cannot prepare the sandbox ({what}: {e})"))
         };
-        let dir = files.path().map_err(|e| fail("task directory", &e))?;
-        let n = self.seq.fetch_add(1, Ordering::Relaxed);
-        let scratch = dir.join(format!("scratch-{n}"));
+        let scratch = job.dir.join("scratch");
         DirBuilder::new().mode(0o700).create(&scratch).map_err(|e| fail("scratch directory", &e))?;
-        let spec_file = dir.join(format!("job-{n}.json"));
-        let mut job = Job { spec_file, scratch, command: None };
 
         let mut read = sb.read_roots().to_vec();
         read.extend(self.path_dirs.iter().cloned());
-        let mut write = writable(sb, sb.write_roots());
-        write.push(job.scratch.clone());
-        let spec = Spec {
-            backend: available.backend,
-            bwrap: available.bwrap.clone(),
-            program: run.program.to_owned(),
+        let mut spec = Spec {
+            backend: chosen.backend,
+            bwrap: chosen.bwrap.as_deref().map(Os::new),
+            program: Os::new(run.program),
             argv0: run.argv0.to_owned(),
             args: run.args.to_vec(),
-            cwd: run.cwd.to_owned(),
-            env: self.environment(&job.scratch),
-            read,
-            write,
+            cwd: Os::new(run.cwd),
+            env: self.environment(&scratch),
+            read: read.iter().map(Os::new).collect(),
+            write: Vec::new(),
+            overlays: Vec::new(),
+            read_only: Vec::new(),
+            scratch: Os::new(&scratch),
             net: Net::None,
         };
+        let roots = write_roots(sb);
+        match chosen.backend {
+            Backend::Landlock => {
+                let found = scan(sb, &roots, self.scan_entries);
+                if let Some(why) = found.incomplete {
+                    return Err(violation(
+                        format!("exec is refused: the project cannot be searched completely for protected paths ({why})"),
+                        "The native sandbox grants write access per directory and must know every protected path \
+                         first. Use the bubblewrap backend, or narrow allow.write.",
+                    )
+                    .into());
+                }
+                spec.write = found.grants.iter().map(Os::new).collect();
+                job.plan = Plan::Native { before: found.names, roots };
+            }
+            Backend::Bwrap => {
+                for root in &roots {
+                    // A write root that does not exist yet is created, so that it can be staged.
+                    if !root.exists() {
+                        fs::create_dir_all(root).map_err(|e| fail("write root", &e))?;
+                    }
+                }
+                let found = scan(sb, &roots, STAGED_SCAN_ENTRIES);
+                spec.read_only = found.protected.iter().map(Os::new).collect();
+                let mut staged = Vec::new();
+                for (i, dest) in roots.iter().enumerate() {
+                    let (upper, work) =
+                        (job.dir.join(format!("upper-{i}")), job.dir.join(format!("work-{i}")));
+                    for d in [&upper, &work] {
+                        DirBuilder::new().mode(0o700).create(d).map_err(|e| fail("overlay directory", &e))?;
+                    }
+                    spec.overlays.push(Overlay {
+                        dest: Os::new(dest),
+                        upper: Os::new(&upper),
+                        work: Os::new(&work),
+                    });
+                    staged.push((dest.clone(), upper));
+                }
+                job.plan = Plan::Staged { overlays: staged };
+            }
+        }
+        let spec_file = job.dir.join("job.json");
         let text = serde_json::to_vec(&spec).map_err(|e| fail("job description", &e))?;
-        let mut file = open_new(&job.spec_file).map_err(|e| fail("job description", &e))?;
-        file.write_all(&text).map_err(|e| fail("job description", &e))?;
-        drop(file);
-
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&spec_file)
+            .and_then(|mut f| f.write_all(&text))
+            .map_err(|e| fail("job description", &e))?;
         let mut command = Command::new(&self.helper);
-        command.arg(SUPERVISE).arg(&job.spec_file).env_clear();
+        command.arg(SUPERVISE).arg(&spec_file).env_clear();
         job.command = Some(command);
         Ok(job)
     }
 
-    fn environment(&self, scratch: &Path) -> Vec<(String, String)> {
-        let mut env = Vec::new();
-        let path = std::env::join_paths(&self.path_dirs).ok().and_then(|p| p.into_string().ok());
-        env.extend(path.map(|p| ("PATH".to_owned(), p)));
-        let scratch = scratch.to_string_lossy().into_owned();
+    fn environment(&self, scratch: &Path) -> Vec<(Os, Os)> {
+        let mut vars: Vec<(OsString, OsString)> = Vec::new();
+        if let Ok(path) = env::join_paths(&self.path_dirs) {
+            vars.push(("PATH".into(), path));
+        }
         // Writable and private to the call; `~/.gitconfig` and other dot files are not seen.
-        env.push(("HOME".into(), scratch.clone()));
-        env.push(("TMPDIR".into(), scratch));
-        env.push(("TERM".into(), "dumb".into()));
+        vars.push(("HOME".into(), scratch.into()));
+        vars.push(("TMPDIR".into(), scratch.into()));
+        vars.push(("TERM".into(), "dumb".into()));
         for name in INHERITED_ENV {
-            if let Some(value) = std::env::var_os(name).and_then(|v| v.into_string().ok()) {
-                env.push(((*name).to_owned(), value));
+            if let Some(value) = env::var_os(name) {
+                vars.push(((*name).into(), value));
             }
         }
-        env
+        vars.iter().map(|(k, v)| (Os::new(k), Os::new(v))).collect()
     }
+}
+
+/// The write roots a backend works with: those that are not protected themselves, without
+/// roots that lie inside another one.
+fn write_roots(sb: &Sandbox) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = sb
+        .write_roots()
+        .iter()
+        .filter(|r| sb.root().starts_with(r) || !sb.is_protected(r))
+        .cloned()
+        .collect();
+    roots.sort();
+    roots.dedup();
+    let all = roots.clone();
+    roots.retain(|r| !all.iter().any(|other| other != r && r.starts_with(other)));
+    roots
 }
 
 /// The program of one call.
@@ -172,91 +350,229 @@ pub struct Run<'a> {
     pub cwd: &'a Path,
 }
 
-/// The files of one sandboxed call, removed when it is dropped. Take [`Job::command`] to run it.
+enum Plan {
+    Staged { overlays: Vec<(PathBuf, PathBuf)> },
+    Native { before: BTreeSet<PathBuf>, roots: Vec<PathBuf> },
+}
+
+/// What came of a call's changes.
+#[derive(Debug, Default)]
+pub struct Outcome {
+    /// Staged changes applied to the project.
+    pub applied: usize,
+    /// Staged changes thrown away because the call did not end normally.
+    pub discarded: usize,
+    pub hint: Option<String>,
+}
+
+/// One sandboxed call: its private directory (removed on drop) and what to do afterwards.
 pub struct Job {
-    spec_file: PathBuf,
-    scratch: PathBuf,
+    dir: PathBuf,
     command: Option<Command>,
+    plan: Plan,
+    scan_entries: usize,
 }
 
 impl Job {
     pub fn command(&mut self) -> Command {
         self.command.take().unwrap_or_else(|| Command::new("false"))
     }
+
+    /// After the program is gone. Staged: checks every change against the protected-path
+    /// policy and applies all or none (`apply` false: none, counted as discarded). Native:
+    /// removes protected names that the program managed to create. `code` and `stderr` are
+    /// for the hint.
+    pub fn finish(
+        &mut self,
+        sb: &Sandbox,
+        apply: bool,
+        code: Option<i32>,
+        stderr: &[u8],
+    ) -> Result<Outcome, HostError> {
+        match &self.plan {
+            Plan::Staged { overlays } => finish_staged(sb, overlays, apply),
+            Plan::Native { before, roots } => {
+                let hint = (code != Some(0) && DENIAL_WORDS.iter().any(|w| contains(stderr, w.as_bytes()))).then(|| {
+                    "The program was refused somewhere. Under the native sandbox a program cannot create, rename or \
+                     remove entries directly in a directory that holds a protected entry (the project root, a \
+                     nested repository): create the directory once with tools.fs.write (for example \
+                     `target/.keep`) and run again."
+                        .to_owned()
+                });
+                let after = scan(sb, roots, self.scan_entries);
+                if let Some(why) = after.incomplete {
+                    return Err(violation(
+                        format!("the project cannot be searched for protected paths the program may have created ({why})"),
+                        "Check the project by hand.",
+                    )
+                    .into());
+                }
+                let planted: Vec<PathBuf> = after.names.difference(before).cloned().collect();
+                if planted.is_empty() {
+                    return Ok(Outcome { hint, ..Outcome::default() });
+                }
+                let mut removed = Vec::new();
+                for path in &planted {
+                    let gone = match fs::symlink_metadata(path) {
+                        Ok(m) if m.is_dir() => remove_tree(path),
+                        Ok(_) => fs::remove_file(path),
+                        Err(_) => Ok(()),
+                    };
+                    removed.push((
+                        path.clone(),
+                        if gone.is_ok() { "removed" } else { "could NOT be removed" }.to_owned(),
+                    ));
+                }
+                Err(protected_violation(
+                    format!(
+                        "the program created protected paths, which are not allowed: {}",
+                        stage::list(sb, &removed)
+                    ),
+                    "`.git`, `.ader`, `ader.toml`, `commondir`, `gitdir` and entries named `HEAD` cannot be created by \
+                     a program. Under the native sandbox this is detected after the call and the paths are removed.",
+                ))
+            }
+        }
+    }
 }
 
 impl Drop for Job {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.spec_file);
-        let _ = fs::remove_dir_all(&self.scratch);
+        let _ = remove_tree(&self.dir);
     }
 }
 
-fn open_new(path: &Path) -> io::Result<File> {
-    OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// Whether a program that exited with `code` and wrote `stderr` did not run at all because the
-/// sandbox could not be set up.
-pub fn setup_failure(code: Option<i32>, stderr: &[u8]) -> Option<String> {
-    let marker = ader_sandbox::SETUP_FAILED.as_bytes();
-    if code != Some(i32::from(ader_sandbox::SETUP_EXIT)) || !stderr.starts_with(marker) {
-        return None;
+fn protected_violation(message: String, hint: &str) -> HostError {
+    Violation {
+        kind: ViolationKind::Policy,
+        rule: "protected".into(),
+        limit: None,
+        used: None,
+        message,
+        hint: hint.into(),
     }
-    let text = String::from_utf8_lossy(stderr);
-    Some(
-        text.lines()
-            .next()
-            .unwrap_or_default()
-            .trim_start_matches(ader_sandbox::SETUP_FAILED)
-            .trim()
-            .to_owned(),
-    )
+    .into()
 }
 
-/// Names at any depth that are never writable for a program, as for a script (`is_protected`
-/// in `paths.rs`).
+/// `remove_dir_all` that also takes directories whose mode forbids it: overlayfs makes its
+/// work directory unreadable, and a program may do the same on purpose.
+fn remove_tree(path: &Path) -> std::io::Result<()> {
+    fn open_up(path: &Path) {
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.is_dir() {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+                if let Ok(entries) = fs::read_dir(path) {
+                    entries.flatten().for_each(|e| open_up(&e.path()));
+                }
+            }
+        }
+    }
+    open_up(path);
+    fs::remove_dir_all(path)
+}
+
+fn finish_staged(sb: &Sandbox, overlays: &[(PathBuf, PathBuf)], apply: bool) -> Result<Outcome, HostError> {
+    let io = |e: std::io::Error| HostError::new(format!("exec: cannot read the staged changes: {e}"));
+    let mut changes = Vec::new();
+    let mut refused: Vec<(PathBuf, String)> = Vec::new();
+    for (dest, upper) in overlays {
+        let found = stage::collect(dest, upper).map_err(io)?;
+        refused.extend(found.unsupported);
+        changes.extend(found.changes);
+    }
+    if !apply {
+        return Ok(Outcome { discarded: changes.len() + refused.len(), ..Outcome::default() });
+    }
+    let roots: Vec<PathBuf> = overlays.iter().map(|(d, _)| d.clone()).collect();
+    let policy = Policy::new(sb, &roots);
+    refused.extend(changes.iter().filter_map(|c| policy.refuse(c).map(|why| (c.path.clone(), why))));
+    if !refused.is_empty() {
+        refused.sort();
+        return Err(protected_violation(
+            format!(
+                "the program's changes were NOT applied (nothing was changed in the project): {}",
+                stage::list(sb, &refused)
+            ),
+            "A program may not change protected paths (`.git`, `.ader`, `ader.toml`, git hooks and included git \
+             config, `commondir`, `gitdir`, entries named `HEAD`) or anything outside allow.write. Run it again \
+             without touching them; change those by hand.",
+        ));
+    }
+    match stage::apply(&changes) {
+        Ok(applied) => Ok(Outcome { applied, ..Outcome::default() }),
+        Err((done, e)) => Err(HostError::new(format!(
+            "exec: applying the program's changes failed after {done} of {}: {e}. The project may be partly updated.",
+            changes.len()
+        ))),
+    }
+}
+
+/// The result of searching write roots for protected paths.
+#[derive(Debug, Default)]
+pub struct Scan {
+    /// Paths that together cover the write roots minus the protected ones.
+    pub grants: Vec<PathBuf>,
+    /// Existing protected paths: names, directories that hold a `HEAD`, what git config names.
+    pub protected: Vec<PathBuf>,
+    /// Entries that carry a protected name (not the directories around a `HEAD`).
+    pub names: BTreeSet<PathBuf>,
+    /// Why the search is not complete; then `grants` must not be used.
+    pub incomplete: Option<String>,
+}
+
 fn protected_name(name: &OsStr) -> bool {
     [".git", ".ader", "ader.toml", "commondir", "gitdir", "HEAD"].iter().any(|p| name.eq_ignore_ascii_case(p))
 }
 
-/// Landlock and a mount namespace both grant a directory with everything below it, so a
-/// protected entry inside a writable directory can only be kept out by not granting that
-/// directory: its children are granted one by one instead. The result is the minimal list of
-/// paths that together cover the write roots minus the protected paths.
+/// Landlock and mount grants are additive: a writable directory makes everything below it
+/// writable, and no rule can carve out `.git` again. So a directory that holds a protected
+/// entry is not granted; its other children are, recursively. The result is the minimal list
+/// of paths that covers the write roots minus the protected paths. The project root is always
+/// split, so a program cannot create `ader.toml` or `.git` there.
 ///
-/// Consequences, the same in both backends: a program cannot create, rename or remove entries
-/// directly in a directory that holds a protected one (the project root, `src/` with a nested
-/// `.git`); it can change everything below the unprotected entries. Protected entries are
-/// searched [`SCAN_DEPTH`] levels down; below that, and in a directory that has no protected
-/// entry yet, a program can create one (a nested `.git`).
-pub fn writable(sb: &Sandbox, roots: &[PathBuf]) -> Vec<PathBuf> {
-    let env = |name: &str| std::env::var_os(name);
+/// The search has no depth limit. If it cannot finish (more than `budget` entries, a directory
+/// that cannot be listed) `incomplete` says why and nothing unexamined is granted.
+pub fn scan(sb: &Sandbox, roots: &[PathBuf], budget: usize) -> Scan {
+    let env = |name: &str| env::var_os(name);
     let mut walk = Walk {
         sb,
         git: gitconfig::collect_for(sb, &sb.root().join(".ader-scan"), &env),
-        budget: SCAN_ENTRIES,
+        budget,
+        out: Scan::default(),
     };
-    let mut grants = Vec::new();
     for root in roots {
         let covers_project = sb.root().starts_with(root);
-        if !covers_project && sb.is_protected(root) {
-            continue;
-        }
-        grants.extend(walk.split(root, 0, covers_project));
+        let parts = walk.split(root, covers_project);
+        walk.out.grants.extend(parts);
     }
-    grants.sort();
-    grants.dedup();
-    grants
+    let Walk { git, mut out, .. } = walk;
+    let inside = |p: &&PathBuf| p.starts_with(sb.root()) && p.exists();
+    out.protected.extend(git.dirs.iter().chain(&git.files).filter(inside).cloned());
+    out.protected.extend(out.names.iter().cloned());
+    out.protected.sort();
+    out.protected.dedup();
+    out.grants.sort();
+    out.grants.dedup();
+    out
 }
 
 struct Walk<'a> {
     sb: &'a Sandbox,
     git: GitPaths,
     budget: usize,
+    out: Scan,
 }
 
 impl Walk<'_> {
+    fn incomplete(&mut self, why: String) -> Vec<PathBuf> {
+        self.out.incomplete.get_or_insert(why);
+        Vec::new()
+    }
+
     fn inside_git(&self, path: &Path) -> bool {
         self.git.dirs.iter().any(|d| path.starts_with(d)) || self.git.files.iter().any(|f| path == f)
     }
@@ -266,30 +582,44 @@ impl Walk<'_> {
         self.git.dirs.iter().any(below) || self.git.files.iter().any(below)
     }
 
-    /// The paths to grant for `dir`: `[dir]` when nothing in it is protected. `must_split` keeps
-    /// the project root itself from being granted: a program could create `ader.toml` or `.git`
-    /// there.
-    fn split(&mut self, dir: &Path, depth: usize, must_split: bool) -> Vec<PathBuf> {
-        let Ok(meta) = fs::symlink_metadata(dir) else { return Vec::new() };
+    /// The paths to grant for `dir`: `[dir]` when nothing in it is protected.
+    fn split(&mut self, dir: &Path, must_split: bool) -> Vec<PathBuf> {
+        let meta = match fs::symlink_metadata(dir) {
+            Ok(meta) => meta,
+            // A write root that does not exist grants nothing.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(e) => return self.incomplete(format!("cannot examine {}: {e}", dir.display())),
+        };
         if !meta.is_dir() {
+            if protected_name(dir.file_name().unwrap_or_default()) {
+                self.out.names.insert(dir.to_owned());
+            }
             return if protected_name(dir.file_name().unwrap_or_default()) || meta.file_type().is_symlink() {
                 Vec::new()
             } else {
                 vec![dir.to_owned()]
             };
         }
-        if depth > SCAN_DEPTH || self.budget == 0 {
-            return if must_split { Vec::new() } else { vec![dir.to_owned()] };
+        let entries = match fs::read_dir(dir).and_then(|e| e.collect::<Result<Vec<_>, _>>()) {
+            Ok(entries) => entries,
+            Err(e) => return self.incomplete(format!("cannot list {}: {e}", dir.display())),
+        };
+        if entries.len() + 1 > self.budget {
+            self.budget = 0;
+            return self
+                .incomplete(format!("more than the limit of directory entries under {}", dir.display()));
         }
-        let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
-        let entries: Vec<_> = entries.flatten().collect();
-        self.budget = self.budget.saturating_sub(entries.len() + 1);
+        self.budget -= entries.len() + 1;
         // A directory with an entry named HEAD is treated like `.git`: nothing at or below it.
         if entries.iter().any(|e| e.file_name().eq_ignore_ascii_case("HEAD")) {
+            self.out.protected.push(dir.to_owned());
+            self.out.names.extend(
+                entries.iter().filter(|e| e.file_name().eq_ignore_ascii_case("HEAD")).map(|e| e.path()),
+            );
             return Vec::new();
         }
         if entries.iter().any(|e| e.file_name() == ".git") {
-            let found = gitconfig::collect_for(self.sb, &dir.join(".ader-scan"), &|n| std::env::var_os(n));
+            let found = gitconfig::collect_for(self.sb, &dir.join(".ader-scan"), &|n| env::var_os(n));
             self.git.dirs.extend(found.dirs);
             self.git.files.extend(found.files);
         }
@@ -302,10 +632,13 @@ impl Walk<'_> {
                 whole = false;
                 continue;
             };
-            if protected_name(&entry.file_name()) || self.inside_git(&path) {
+            if protected_name(&entry.file_name()) {
+                self.out.names.insert(path);
+                whole = false;
+            } else if self.inside_git(&path) {
                 whole = false;
             } else if kind.is_dir() {
-                let sub = self.split(&path, depth + 1, false);
+                let sub = self.split(&path, false);
                 if sub.len() == 1 && sub[0] == path {
                     parts.push(path);
                 } else {
@@ -328,6 +661,24 @@ impl Walk<'_> {
     }
 }
 
+/// Whether a program that exited with `code` and wrote `stderr` did not run at all because the
+/// sandbox could not be set up (or could not clean up after it).
+pub fn setup_failure(code: Option<i32>, stderr: &[u8]) -> Option<String> {
+    let marker = ader_sandbox::SETUP_FAILED.as_bytes();
+    if code != Some(i32::from(ader_sandbox::SETUP_EXIT)) || !stderr.starts_with(marker) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(stderr);
+    Some(
+        text.lines()
+            .next()
+            .unwrap_or_default()
+            .trim_start_matches(ader_sandbox::SETUP_FAILED)
+            .trim()
+            .to_owned(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,21 +698,47 @@ mod tests {
         fs::write(root.join("ader.toml"), "").unwrap();
         fs::write(root.join("README.md"), "").unwrap();
         let sb = Sandbox::new(&root, &allow(&["."])).unwrap();
-        let grants = writable(&sb, sb.write_roots());
-        assert_eq!(grants, [root.join("README.md"), root.join("src"), root.join("target")]);
+        let found = scan(&sb, sb.write_roots(), 1000);
+        assert_eq!(found.grants, [root.join("README.md"), root.join("src"), root.join("target")]);
+        assert!(found.incomplete.is_none());
     }
 
     #[test]
-    fn a_nested_repository_and_a_head_file_are_kept_out() {
+    fn a_nested_repository_and_a_head_file_are_kept_out_at_any_depth() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        for d in ["vendor/lib/.git", "vendor/other", "bare"] {
+        for d in ["vendor/lib/.git", "vendor/other", "bare", "deep/a/b/c/d/e/f/.git"] {
             fs::create_dir_all(root.join(d)).unwrap();
         }
         fs::write(root.join("vendor/lib/a.c"), "").unwrap();
         fs::write(root.join("bare/HEAD"), "").unwrap();
-        let sb = Sandbox::new(&root, &allow(&["vendor", "bare"])).unwrap();
-        let grants = writable(&sb, sb.write_roots());
-        assert_eq!(grants, [root.join("vendor/lib/a.c"), root.join("vendor/other")]);
+        fs::write(root.join("deep/a/b/c/d/e/f/x"), "").unwrap();
+        let sb = Sandbox::new(&root, &allow(&["vendor", "bare", "deep"])).unwrap();
+        let found = scan(&sb, sb.write_roots(), 1000);
+        assert_eq!(
+            found.grants,
+            [root.join("deep/a/b/c/d/e/f/x"), root.join("vendor/lib/a.c"), root.join("vendor/other")]
+        );
+    }
+
+    #[test]
+    fn an_exhausted_budget_grants_nothing_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for i in 0..20 {
+            fs::create_dir_all(root.join(format!("d{i}/sub"))).unwrap();
+        }
+        let sb = Sandbox::new(&root, &allow(&["."])).unwrap();
+        let found = scan(&sb, sb.write_roots(), 10);
+        assert!(found.incomplete.is_some_and(|w| w.contains("limit")));
+    }
+
+    #[test]
+    fn only_the_helper_failure_marker_with_its_exit_code_is_a_setup_failure() {
+        let marker = format!("{} cannot enter the cgroup\nmore", ader_sandbox::SETUP_FAILED);
+        let exit = Some(i32::from(ader_sandbox::SETUP_EXIT));
+        assert_eq!(setup_failure(exit, marker.as_bytes()).as_deref(), Some("cannot enter the cgroup"));
+        assert_eq!(setup_failure(Some(1), marker.as_bytes()), None);
+        assert_eq!(setup_failure(exit, b"a program wrote this"), None);
     }
 }

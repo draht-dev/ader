@@ -20,10 +20,6 @@ serde_json.workspace = true
 ignore = "0.4"
 rustix = { version = "1", features = ["process", "fs", "event"] }
 
-[[bin]]
-# Stands in for `ader` as the sandbox helper where the tests are not the ader binary.
-name = "ader-sandbox-helper"
-path = "src/bin/ader-sandbox-helper.rs"
 
 [dev-dependencies]
 tempfile = "3"

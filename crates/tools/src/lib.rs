@@ -9,8 +9,10 @@ mod args;
 mod exec;
 mod fs;
 mod gitconfig;
+mod lock;
 mod paths;
 mod sandbox;
+mod stage;
 
 use std::ffi::OsStr;
 use std::io;
@@ -24,6 +26,7 @@ use serde_json::Value;
 use crate::args::Spec;
 use crate::exec::{ExecEnv, Program, SpillBudget, DEFAULT_SPILL_BUDGET};
 use crate::fs::FileLimit;
+use crate::lock::ProjectLock;
 use crate::paths::Sandbox;
 use crate::sandbox::SandboxRuntime;
 
@@ -45,6 +48,8 @@ pub struct ToolHost {
     spill: SpillBudget,
     confinement: SandboxRuntime,
     exec_allowed: bool,
+    /// Taken by `exec` for a whole call and by the host functions that change files.
+    project_lock: ProjectLock,
 }
 
 impl ToolHost {
@@ -73,14 +78,22 @@ impl ToolHost {
         let dirs = exec::search_dirs(search_path, sandbox.root());
         let programs = exec::resolve_programs(&config.allow.exec, &dirs, sandbox.root());
         let helper = std::env::current_exe().unwrap_or_default();
+        let root = sandbox.root().to_owned();
         Ok(Self {
             sandbox,
             pipeline,
             limit: FileLimit { kb: config.budget.max_file_kb },
             programs,
             spill: SpillBudget::new(DEFAULT_SPILL_BUDGET),
-            confinement: SandboxRuntime::new(config.sandbox.backend, helper, search_path.to_owned(), dirs),
+            confinement: SandboxRuntime::new(
+                config.sandbox.backend,
+                root,
+                helper,
+                config.sandbox.bwrap_path.clone(),
+                dirs,
+            ),
             exec_allowed: !config.allow.exec.is_empty(),
+            project_lock: ProjectLock::default(),
         })
     }
 
@@ -92,10 +105,27 @@ impl ToolHost {
         self
     }
 
-    /// Uses this bubblewrap instead of looking for `bwrap` on `PATH`.
+    /// Uses this bubblewrap (checked like one found by itself: outside the project, owned by
+    /// root or the user, not writable by others, not setuid) instead of the configured or the
+    /// system one.
     #[must_use]
     pub fn with_bwrap(mut self, bwrap: PathBuf) -> Self {
         self.confinement.set_bwrap(bwrap);
+        self
+    }
+
+    /// Keeps staged changes and job files in `root` instead of the user cache directory. It must
+    /// be outside the project.
+    #[must_use]
+    pub fn with_stage_root(mut self, root: PathBuf) -> Self {
+        self.confinement.set_stage_root(root);
+        self
+    }
+
+    /// Limits how many directory entries the native sandbox may look at per call.
+    #[must_use]
+    pub fn with_scan_entries(mut self, entries: usize) -> Self {
+        self.confinement.set_scan_entries(entries);
         self
     }
 
@@ -134,6 +164,14 @@ impl Host for ToolHost {
 
     fn call(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError> {
         let sb = &self.sandbox;
+        // Held from the policy check to the end of the body: the policy reads the project, and exec
+        // applies its staged changes at the end.
+        let _shared;
+        let _exclusive;
+        match function {
+            "fs.read" | "fs.list" => _shared = Some(self.project_lock.shared(ctx)?),
+            _ => _exclusive = Some(self.project_lock.exclusive(ctx)?),
+        }
         let limit = self.limit;
         let call = |spec: &Spec, truncate| Call { function, log_args: args::log_args(spec, &args), truncate };
         match function {

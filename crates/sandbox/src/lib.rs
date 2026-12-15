@@ -10,9 +10,14 @@
 //! * `supervise` is a child subreaper and kills every descendant when the program ends.
 //! * `apply` restricts itself (Landlock, seccomp, `no_new_privs`) and replaces itself with the
 //!   program, with the environment and working directory of the job description.
+//!
+//! Only Linux has backends. On other systems every `detect_*` function returns an error, so
+//! callers refuse to run programs unless the user turned the sandbox off.
 
 #[cfg(target_os = "linux")]
 mod bwrap;
+#[cfg(target_os = "linux")]
+mod cgroup;
 #[cfg(target_os = "linux")]
 mod detect;
 #[cfg(target_os = "linux")]
@@ -26,8 +31,13 @@ mod spec;
 mod supervisor;
 
 #[cfg(target_os = "linux")]
-pub use detect::{detect, Available, Want};
-pub use spec::{Backend, Net, Spec};
+pub use detect::{detect_bwrap, detect_landlock, find_bwrap, validate_bwrap};
+pub use spec::{Backend, Net, Os, Overlay, Spec};
+
+#[cfg(not(target_os = "linux"))]
+mod unsupported;
+#[cfg(not(target_os = "linux"))]
+pub use unsupported::{detect_bwrap, detect_landlock, find_bwrap, validate_bwrap};
 
 use std::process::ExitCode;
 
@@ -124,14 +134,15 @@ where
             if let Err(e) = detect::confine(&spec) {
                 return Some(fail(&e));
             }
-            let error = Command::new(&spec.program)
+            let program = spec.program.to_path();
+            let error = Command::new(&program)
                 .arg0(&spec.argv0)
                 .args(&spec.args)
                 .env_clear()
-                .envs(spec.env.iter().map(|(k, v)| (k, v)))
-                .current_dir(&spec.cwd)
+                .envs(spec.env.iter().map(|(k, v)| (k.to_os_string(), v.to_os_string())))
+                .current_dir(spec.cwd.to_path())
                 .exec();
-            fail(&format!("cannot start {}: {error}", spec.program.display()))
+            fail(&format!("cannot start {}: {error}", program.display()))
         }
         PROBE => match rest.first().and_then(|a| a.to_str()) {
             Some(kind) => match detect::probe(kind) {

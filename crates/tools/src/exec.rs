@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 
 use ader_engine::{CallContext, HostError};
 use ader_hooks::{is_secret_name, Redactor, TaskSpills, Violation, ViolationKind};
-use ader_sandbox::Available;
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
 use rustix::process::{kill_process, kill_process_group, waitid, Pid, Signal, WaitId, WaitIdOptions};
@@ -21,7 +20,7 @@ use serde_json::{json, Map, Value};
 
 use crate::args::{Args, Spec};
 use crate::paths::Sandbox;
-use crate::sandbox::{self, Run, SandboxRuntime};
+use crate::sandbox::{self, Chosen, Run, SandboxRuntime};
 
 const DEFAULT_TIMEOUT_S: u64 = 120;
 const MAX_TIMEOUT_S: u64 = 600;
@@ -102,7 +101,7 @@ pub struct ExecReq {
     stdin: Option<String>,
     timeout: Duration,
     /// `None` when `[sandbox] backend = "off"`.
-    confinement: Option<Available>,
+    confinement: Option<Chosen>,
 }
 
 pub fn policy(
@@ -163,7 +162,7 @@ pub fn policy(
         return Err(a.error(format!("`cwd` `{cwd_raw}` is not a directory")));
     }
     // Last, so that a request that is refused for another reason does not run the backend check.
-    let confinement = rt.backend()?.cloned();
+    let confinement = rt.choose(sb)?;
     Ok(ExecReq {
         cmd,
         program: path.clone(),
@@ -205,7 +204,7 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
     let mut command = match &req.confinement {
         Some(available) => {
             let run = Run { program: &req.program, argv0: &req.cmd, args: &req.args, cwd: &req.cwd };
-            let mut prepared = env.sandbox.prepare(env.sb, env.files, available, &run)?;
+            let mut prepared = env.sandbox.prepare(env.sb, available, &run)?;
             let command = prepared.command();
             job = Some(prepared);
             command
@@ -296,6 +295,11 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
             return Err(HostError::new(format!("exec: the sandbox could not start `{}`: {why}", req.cmd)));
         }
     }
+    let mut outcome = sandbox::Outcome::default();
+    if let Some(job) = &mut job {
+        let ended_normally = !timed_out && !out.cap_hit && !err.cap_hit;
+        outcome = job.finish(env.sb, ended_normally, status.code(), &err.head)?;
+    }
 
     let mut result = Map::new();
     result.insert("code".into(), json!(status.code()));
@@ -308,6 +312,15 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
     result.insert("truncated".into(), truncated.into());
     if out.cap_hit || err.cap_hit {
         result.insert("output_cap_hit".into(), true.into());
+    }
+    if outcome.applied > 0 {
+        result.insert("applied_changes".into(), outcome.applied.into());
+    }
+    if outcome.discarded > 0 {
+        result.insert("discarded_changes".into(), outcome.discarded.into());
+    }
+    if let Some(hint) = outcome.hint {
+        result.insert("sandbox_hint".into(), hint.into());
     }
     Ok(Value::Object(result))
 }

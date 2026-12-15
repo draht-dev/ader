@@ -3,7 +3,7 @@ use std::os::unix::fs::{symlink, MetadataExt};
 use std::path::Path;
 use std::time::Duration;
 
-use ader_config::Config;
+use ader_config::{Config, SandboxBackend};
 use ader_engine::{CallContext, Host, HostError};
 use ader_hooks::{env_secrets, Redactor};
 use ader_tools::ToolHost;
@@ -24,8 +24,16 @@ impl<T: Host> Invoke for T {
     }
 }
 
-fn host_with(dir: &Path, tweak: impl FnOnce(&mut Config)) -> ToolHost {
+/// These tests are about `exec`'s behaviour, not the OS sandbox (its tests are in `ader`'s `tests/sandbox.rs`,
+/// where the helper binary exists).
+fn off() -> Config {
     let mut config = Config::default();
+    config.sandbox.backend = SandboxBackend::Off;
+    config
+}
+
+fn host_with(dir: &Path, tweak: impl FnOnce(&mut Config)) -> ToolHost {
+    let mut config = off();
     tweak(&mut config);
     ToolHost::new(dir.to_path_buf(), &config, Redactor::new(env_secrets())).unwrap()
 }
@@ -480,13 +488,13 @@ fn invoke_until(
 }
 
 fn host_on_path(dir: &Path, search: &str, tweak: impl FnOnce(&mut Config)) -> ToolHost {
-    let mut config = Config::default();
+    let mut config = off();
     tweak(&mut config);
     ToolHost::with_search_path(dir.to_path_buf(), &config, Redactor::default(), OsStr::new(search)).unwrap()
 }
 
 fn host_redacting(dir: &Path, secret: &str) -> ToolHost {
-    ToolHost::new(dir.to_path_buf(), &Config::default(), Redactor::new([secret.to_owned()])).unwrap()
+    ToolHost::new(dir.to_path_buf(), &off(), Redactor::new([secret.to_owned()])).unwrap()
 }
 
 fn mkfifo(path: &Path) {
@@ -623,7 +631,7 @@ fn spilled_output_is_private_relative_and_readable_by_the_script() {
 fn a_secret_straddling_the_exec_cut_does_not_leak_a_fragment() {
     let dir = TempDir::new().unwrap();
     let secret = "s3cr3t-value-for-test-1234";
-    let mut config = Config::default();
+    let mut config = off();
     config.allow.exec = strings(&["sh"]);
     config.hooks.truncate_kb = 1;
     let h = ToolHost::new(dir.path().to_path_buf(), &config, Redactor::new([secret.to_owned()])).unwrap();
@@ -918,7 +926,7 @@ fn a_secret_at_the_exec_cut_leaves_no_fragment_at_any_offset() {
     let secret = "Zq9#Xv7!kLm2@Wp5$Rt8Nb3&Hc6^Jd4*Fg";
     assert_eq!(secret.len(), 34);
     fs::write(dir.path().join(".env"), format!("KEY={secret}\n")).unwrap();
-    let mut config = Config::default();
+    let mut config = off();
     config.allow.exec = strings(&["sh"]);
     config.hooks.truncate_kb = 1;
     let h = ToolHost::new(dir.path().to_path_buf(), &config, Redactor::new([secret.to_owned()])).unwrap();

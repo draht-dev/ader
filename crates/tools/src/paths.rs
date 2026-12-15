@@ -147,6 +147,12 @@ impl Sandbox {
     /// parts. The price: a project file literally named `HEAD` is read-only for scripts, and
     /// so is every directory that holds one.
     pub(crate) fn is_protected(&self, path: &Path) -> bool {
+        self.protected_by_name(path)
+            || gitconfig::collect_for(self, path, &|name| std::env::var_os(name)).touches(path)
+    }
+
+    /// The part of [`Sandbox::is_protected`] that needs no git configuration: names, R1 and R2.
+    pub(crate) fn protected_by_name(&self, path: &Path) -> bool {
         // ASCII case-insensitive: on a case-insensitive file system `.GIT` is `.git`.
         let is =
             |c: Component, name: &str| c.as_os_str().to_str().is_some_and(|s| s.eq_ignore_ascii_case(name));
@@ -169,7 +175,7 @@ impl Sandbox {
         {
             return true;
         }
-        gitconfig::collect_for(self, path, &|name| std::env::var_os(name)).touches(path)
+        false
     }
 
     /// Path relative to the project root with `/` separators; `.` for the root itself.

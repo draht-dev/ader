@@ -264,9 +264,12 @@ fn a_child_process_cannot_read_the_environment_of_ader() {
     const MARKER: &str = "marker-7c1e5a9d-visible";
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("ader.toml"), "[allow]\nexec = [\"sh\"]\n").unwrap();
-    let code =
-        "const r = await tools.exec({ cmd: 'sh', args: ['-c', 'cat /proc/$PPID/environ 2>&1; echo end'] }); \
-                return r.stdout + r.stderr";
+    // Every process environment this user can open, not only the parent's; the outcome (the marker
+    // is not readable) does not depend on a backend or on the wording of a diagnostic. A host
+    // without a working sandbox refuses the call, which the script reports as UNAVAILABLE.
+    let code = "try { const r = await tools.exec({ cmd: 'sh', args: ['-c', \
+                'cat /proc/$PPID/environ /proc/[0-9]*/environ 2>/dev/null; echo end'] }); \
+                return r.stdout; } catch (e) { return 'UNAVAILABLE ' + e.message; }";
     let api = mock(vec![script_reply(code, 50), text_reply("done", 50)]);
     let out =
         with_mock(dir.path(), &api).env("ADER_TEST_MARKER", MARKER).args(["-p", "task"]).output().unwrap();
@@ -274,9 +277,11 @@ fn a_child_process_cannot_read_the_environment_of_ader() {
 
     let bodies = api.bodies.lock().unwrap();
     let result = bodies[1]["messages"][2]["content"][0]["content"].to_string();
-    assert!(result.contains("end"), "the script did not run: {result}");
     assert!(!result.contains(MARKER), "a child read ader's environment: {result}");
-    assert!(result.contains("Permission denied"), "{result}");
+    if result.contains("UNAVAILABLE") {
+        return eprintln!("SKIPPED: no sandbox available here, the program did not run: {result}");
+    }
+    assert!(result.contains("end"), "the script did not run: {result}");
 }
 
 #[test]

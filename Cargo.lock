@@ -12,6 +12,7 @@ dependencies = [
  "ader-hooks",
  "ader-llm",
  "ader-sandbox",
+ "ader-tools",
  "lexopt",
  "rustix",
  "serde_json",
@@ -90,6 +91,7 @@ dependencies = [
  "serde",
  "serde_json",
  "signal-hook",
+ "tempfile",
 ]
 
 [[package]]

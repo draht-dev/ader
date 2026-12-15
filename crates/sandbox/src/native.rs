@@ -3,18 +3,25 @@
 use std::path::{Path, PathBuf};
 
 use landlock::{
-    make_bitflags, Access, AccessFs, AccessNet, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset,
-    RulesetAttr, RulesetCreatedAttr, RulesetStatus, Scope, ABI,
+    make_bitflags, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, PathBeneath, PathFd,
+    Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, Scope, ABI,
 };
 
 use crate::spec::Spec;
 use crate::{DEVICE_FILES, PROC_FILES, SYSTEM_READ};
 
-/// The oldest Landlock ABI the native backend accepts. V3 (Linux 6.2) is the first that can
-/// deny `truncate(2)` (without it a file that the program may not write can still be emptied)
-/// and, since V2, `refer` (without it a hard link makes a protected file writable under
-/// another name).
+/// The oldest Landlock ABI the native backend accepts, and what it guarantees (the mandatory
+/// properties, which `docs/sandbox.md` lists too): V3 (Linux 6.2) is the first that can deny
+/// `truncate(2)` (without it a file that the program may not write can still be emptied) and,
+/// since V2, `refer` (without it a hard link makes a protected file writable under another
+/// name). On an older kernel the backend is not weakened but unavailable.
 pub const MIN_ABI: ABI = ABI::V3;
+
+/// What a write grant gives: everything that changes the tree, but no reading. Reading is the
+/// business of the read list, so that `read` and `write` stay independent.
+fn write_only() -> BitFlags<AccessFs> {
+    AccessFs::from_all(MIN_ABI) & !AccessFs::from_read(MIN_ABI)
+}
 
 /// Restricts the calling thread, and everything it starts, to the rules of `spec`. Fails when
 /// the kernel is older than [`MIN_ABI`].
@@ -36,22 +43,32 @@ pub fn restrict(spec: &Spec) -> Result<(), String> {
 
     let read = AccessFs::from_read(MIN_ABI);
     let file = AccessFs::from_file(MIN_ABI);
-    let own_proc = format!("/proc/{}", std::process::id());
-    let grants = SYSTEM_READ
+    let own_proc = PathBuf::from(format!("/proc/{}", std::process::id()));
+    let reads: Vec<PathBuf> = SYSTEM_READ
         .iter()
         .chain(PROC_FILES)
-        .map(Path::new)
-        .chain(spec.read.iter().map(PathBuf::as_path))
-        .map(|p| (p, read))
-        .chain(spec.write.iter().map(|p| (p.as_path(), all)))
-        .chain(DEVICE_FILES.iter().map(|p| (Path::new(p), file)))
+        .map(PathBuf::from)
+        .chain(spec.read.iter().map(|p| p.to_path()))
         // The program's own `/proc/<pid>`: this process becomes the program, so the pid is the same.
-        .chain(std::iter::once((Path::new(&own_proc), read)));
-    for (path, access) in grants {
+        .chain([own_proc])
+        .collect();
+    let scratch = spec.scratch.to_path();
+    let writes: Vec<PathBuf> = spec.write.iter().map(|p| p.to_path()).collect();
+    let devices: Vec<&Path> = DEVICE_FILES.iter().map(Path::new).collect();
+    let rules = reads
+        .iter()
+        .map(|p| (p.as_path(), read))
+        .chain(writes.iter().map(|p| (p.as_path(), write_only())))
+        .chain([(scratch.as_path(), all)])
+        .chain(devices.into_iter().map(|p| (p, file)));
+    for (path, access) in rules {
         // A path that does not exist (or cannot be opened) grants nothing: that only narrows the rules.
         let Ok(fd) = PathFd::new(path) else { continue };
         // Directory-only rights are refused for a file.
         let access = if path.is_dir() { access } else { access & file };
+        if access.is_empty() {
+            continue;
+        }
         ruleset = ruleset
             .add_rule(PathBeneath::new(fd, access))
             .map_err(|e| format!("Landlock rule for {}: {e}", path.display()))?;
