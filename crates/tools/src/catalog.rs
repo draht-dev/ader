@@ -16,6 +16,14 @@ use serde_json::Value;
 
 use crate::names::to_identifier;
 
+/// Most namespace segments above a tool. With [`MAX_SEGMENT_BYTES`] per identifier segment this keeps
+/// every identifier within what `api()` accepts as a name.
+pub const MAX_NAMESPACE_DEPTH: usize = 7;
+/// Identifier segments longer than this are cut (a clash is numbered like any other).
+const MAX_SEGMENT_BYTES: usize = 100;
+/// The longest identifier path the catalog can produce, and the longest name `api()` takes.
+pub(crate) const MAX_ID_BYTES: usize = 1024;
+
 /// Where a tool comes from; picks the [`crate::ToolProvider`] that runs it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Source {
@@ -97,6 +105,11 @@ impl ToolEntry {
         &self.id
     }
 
+    /// The path the source gives the tool, dotted. Not an identifier: what built-in dispatch is keyed on.
+    pub fn key(&self) -> String {
+        raw_path(self)
+    }
+
     /// The last segment of [`ToolEntry::id`].
     pub fn member(&self) -> &str {
         self.id.rsplit('.').next().unwrap_or(&self.id)
@@ -164,6 +177,8 @@ pub struct Namespace {
 pub enum CatalogError {
     /// A tool or namespace with an empty name or an empty path segment.
     EmptyName,
+    /// A namespace path with more than [`MAX_NAMESPACE_DEPTH`] segments.
+    TooDeep(String),
     /// The same namespace and name registered twice.
     Duplicate(String),
 }
@@ -172,6 +187,9 @@ impl fmt::Display for CatalogError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyName => f.write_str("a tool or namespace has an empty name"),
+            Self::TooDeep(name) => {
+                write!(f, "`{name}` is nested more than {MAX_NAMESPACE_DEPTH} namespaces deep")
+            }
             Self::Duplicate(name) => write!(f, "tool `{name}` is registered twice"),
         }
     }
@@ -213,6 +231,14 @@ impl CatalogBuilder {
             || namespaces.iter().any(|n| n.path.is_empty() || named(&n.path))
         {
             return Err(CatalogError::EmptyName);
+        }
+        if let Some(deep) = entries
+            .iter()
+            .map(|e| &e.namespace)
+            .chain(namespaces.iter().map(|n| &n.path))
+            .find(|p| p.len() > MAX_NAMESPACE_DEPTH)
+        {
+            return Err(CatalogError::TooDeep(deep.join(".")));
         }
         entries.sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
         if let Some(pair) =
@@ -266,24 +292,35 @@ impl Identifiers {
                 paths.insert(path[..end].to_vec());
             }
         }
-        let mut leaves: BTreeMap<&[String], Vec<&str>> = BTreeMap::new();
+        // Built-in tools and the namespaces holding them keep their names whatever else is
+        // registered: the host dispatches them by that name.
+        let mut builtin_paths: BTreeSet<&[String]> = BTreeSet::new();
+        let mut leaves: BTreeMap<&[String], Vec<(&str, bool)>> = BTreeMap::new();
         for entry in entries {
-            leaves.entry(&entry.namespace).or_default().push(&entry.name);
+            let builtin = entry.source == Source::Builtin;
+            if builtin {
+                for end in 1..=entry.namespace.len() {
+                    builtin_paths.insert(&entry.namespace[..end]);
+                }
+            }
+            leaves.entry(&entry.namespace).or_default().push((&entry.name, builtin));
         }
         let mut out = Self { namespace: BTreeMap::new(), leaf: BTreeMap::new() };
         // A path sorts after its parent, so a parent's identifier exists when its children come.
         for parent in std::iter::once(Vec::new()).chain(paths.iter().cloned()) {
             let prefix = out.namespace.get(&parent).map_or(String::new(), |id| format!("{id}."));
-            let mut candidates: Vec<(&str, bool)> = paths
+            // (name, is a tool, is built in)
+            let mut candidates: Vec<(&str, bool, bool)> = paths
                 .iter()
                 .filter(|p| p.len() == parent.len() + 1 && p.starts_with(&parent))
-                .map(|p| (p[parent.len()].as_str(), false))
+                .map(|p| (p[parent.len()].as_str(), false, builtin_paths.contains(p.as_slice())))
                 .collect();
-            candidates.extend(leaves.get(parent.as_slice()).into_iter().flatten().map(|name| (*name, true)));
-            candidates.sort_by_key(|(raw, leaf)| (to_identifier(raw) != *raw, *leaf, *raw));
+            candidates
+                .extend(leaves.get(parent.as_slice()).into_iter().flatten().map(|(n, b)| (*n, true, *b)));
+            candidates.sort_by_key(|(raw, leaf, builtin)| (!*builtin, segment(raw) != *raw, *leaf, *raw));
             let mut taken = BTreeSet::new();
-            for (raw, leaf) in candidates {
-                let base = to_identifier(raw);
+            for (raw, leaf, _) in candidates {
+                let base = segment(raw);
                 let mut ident = base.clone();
                 let mut n = 2;
                 while !taken.insert(ident.clone()) {
@@ -302,6 +339,13 @@ impl Identifiers {
         }
         out
     }
+}
+
+/// One identifier segment: normalized and cut to [`MAX_SEGMENT_BYTES`] (identifiers are ASCII).
+fn segment(raw: &str) -> String {
+    let mut id = to_identifier(raw);
+    id.truncate(MAX_SEGMENT_BYTES);
+    id
 }
 
 /// The tools of one task, sorted by identifier. Immutable.

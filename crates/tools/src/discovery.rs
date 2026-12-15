@@ -8,12 +8,14 @@ use std::collections::BTreeSet;
 use ader_engine::HostError;
 use serde_json::Value;
 
-use crate::catalog::{Namespace, ToolCatalog, ToolEntry};
+use crate::catalog::{Namespace, ToolCatalog, ToolEntry, MAX_ID_BYTES};
 use crate::ranking::{rank_indices, tool_search_text, SearchDocument};
 use crate::render::{comment, first_sentence, signature, Detail};
 
 const MAX_ARGS: usize = 32;
-const MAX_NAME_BYTES: usize = 256;
+const MAX_NAME_BYTES: usize = MAX_ID_BYTES;
+/// Longest `query` of the object form.
+const MAX_QUERY_BYTES: usize = 1024;
 const DEFAULT_SEARCH_LIMIT: usize = 6;
 const MAX_SEARCH_LIMIT: usize = 50;
 /// Search results after this many are one line each.
@@ -67,15 +69,30 @@ fn namespace_spellings(namespace: &Namespace) -> Vec<String> {
 impl ToolCatalog {
     /// Answers one `api(...)` call. Looking things up does not run them or grant permission.
     pub fn api(&self, args: &[Value]) -> Result<String, HostError> {
+        self.api_until(args, &|| false)
+    }
+
+    /// Like [`ToolCatalog::api`], but gives up with an error once `stop` returns true (the task's
+    /// deadline passed or it was cancelled). Checked between arguments and while ranking and
+    /// rendering.
+    pub fn api_until(&self, args: &[Value], stop: &dyn Fn() -> bool) -> Result<String, HostError> {
         if args.len() > MAX_ARGS {
             return Err(HostError::new(format!("api() accepts at most {MAX_ARGS} arguments")));
         }
-        let mut answer = Answer { catalog: self, blocks: Vec::new(), headers: BTreeSet::new() };
+        let mut answer = Answer::new(self, stop);
         for arg in args {
+            if stop() {
+                break;
+            }
             match arg {
                 Value::Object(object) => {
                     let query = object.get("query").and_then(Value::as_str).map_or("", str::trim);
                     let namespace = object.get("namespace").and_then(Value::as_str);
+                    if query.len() > MAX_QUERY_BYTES || namespace.is_some_and(|n| n.len() > MAX_NAME_BYTES) {
+                        return Err(HostError::new(format!(
+                            "api() query must be at most {MAX_QUERY_BYTES} bytes and namespace at most {MAX_NAME_BYTES}"
+                        )));
+                    }
                     let limit = object
                         .get("limit")
                         .and_then(Value::as_f64)
@@ -97,6 +114,11 @@ impl ToolCatalog {
                     )))
                 }
             }
+        }
+        if answer.stopped || stop() {
+            return Err(HostError::new(
+                "api() stopped: the script deadline passed or the task was cancelled",
+            ));
         }
         Ok(answer.blocks.join("\n\n"))
     }
@@ -134,6 +156,8 @@ struct Answer<'a> {
     catalog: &'a ToolCatalog,
     blocks: Vec<String>,
     headers: BTreeSet<String>,
+    stop: &'a dyn Fn() -> bool,
+    stopped: bool,
 }
 
 fn all_signatures(entry: &ToolEntry, detail: Detail) -> String {
@@ -165,7 +189,24 @@ fn header(catalog: &ToolCatalog, headers: &mut BTreeSet<String>, id: &str) -> St
 }
 
 impl<'a> Answer<'a> {
+    fn new(catalog: &'a ToolCatalog, stop: &'a dyn Fn() -> bool) -> Self {
+        Self { catalog, blocks: Vec::new(), headers: BTreeSet::new(), stop, stopped: false }
+    }
+
     fn name(&mut self, name: &str) {
+        // A spelling that is exactly a tool's or namespace's identifier beats any looser reading,
+        // so no source name or alias can take over a name another tool is called by.
+        let wanted = loose(name);
+        let catalog = self.catalog;
+        let exact: Vec<&ToolEntry> = catalog.entries().iter().filter(|e| loose(e.id()) == wanted).collect();
+        if !exact.is_empty() {
+            self.tools(&exact);
+            return;
+        }
+        if let Some(namespace) = catalog.namespaces().iter().find(|n| loose(&n.id) == wanted) {
+            self.namespace_view(namespace);
+            return;
+        }
         let namespaces = self.catalog.find_namespaces(name);
         if !namespaces.is_empty() {
             for namespace in namespaces {
@@ -178,19 +219,24 @@ impl<'a> Answer<'a> {
             self.blocks.push(format!("// no namespace or tool named {name:?}; searching instead"));
             self.search(name, None, DEFAULT_SEARCH_LIMIT);
         } else {
-            let text: Vec<_> = tools
-                .iter()
-                .map(|tool| {
-                    let head = header(self.catalog, &mut self.headers, tool.namespace_id());
-                    [head, all_signatures(tool, Detail::Full)]
-                        .into_iter()
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .collect();
-            self.blocks.push(text.join("\n"));
+            self.tools(&tools);
         }
+    }
+
+    /// Tools asked for by name, with their whole documentation, under their namespaces' headers.
+    fn tools(&mut self, tools: &[&ToolEntry]) {
+        let text: Vec<_> = tools
+            .iter()
+            .map(|tool| {
+                let head = header(self.catalog, &mut self.headers, tool.namespace_id());
+                [head, all_signatures(tool, Detail::Full)]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .collect();
+        self.blocks.push(text.join("\n"));
     }
 
     fn namespace(&mut self, name: &str) {
@@ -232,6 +278,10 @@ impl<'a> Answer<'a> {
         let mut parts = vec![header(self.catalog, &mut headers, &namespace.id)];
         let mut size = 0;
         for tool in self.catalog.tools_under(namespace) {
+            if (self.stop)() {
+                self.stopped = true;
+                return false;
+            }
             let text = all_signatures(tool, detail);
             size += text.chars().count() + 1;
             if size > NAMESPACE_BUDGET {
@@ -250,7 +300,7 @@ impl<'a> Answer<'a> {
     fn search(&mut self, query: &str, namespace: Option<&str>, limit: usize) {
         let within = namespace.map(|n| self.catalog.find_namespaces(n));
         if let Some(within) = within.as_ref().filter(|w| !w.is_empty()) {
-            let mut probe = Answer { catalog: self.catalog, blocks: Vec::new(), headers: BTreeSet::new() };
+            let mut probe = Answer::new(self.catalog, self.stop);
             if within.iter().all(|n| probe.fitting(n, Detail::Full)) {
                 for n in within {
                     self.fitting(n, Detail::Full);
@@ -261,7 +311,13 @@ impl<'a> Answer<'a> {
         let place = namespace.map_or(String::new(), |n| format!(" in {n}"));
         let found = match &within {
             Some(w) if w.is_empty() => Vec::new(),
-            _ => self.rank(query, within.as_deref(), limit),
+            _ => match self.rank(query, within.as_deref(), limit) {
+                Some(found) => found,
+                None => {
+                    self.stopped = true;
+                    return;
+                }
+            },
         };
         if found.is_empty() {
             self.blocks.push(match &within {
@@ -292,7 +348,7 @@ impl<'a> Answer<'a> {
 
     /// BM25 over names, descriptions, parameters and namespace text. Within namespaces their own
     /// text is left out: every candidate shares it, so its words would match every tool.
-    fn rank(&self, query: &str, within: Option<&[&Namespace]>, limit: usize) -> Vec<&'a ToolEntry> {
+    fn rank(&self, query: &str, within: Option<&[&Namespace]>, limit: usize) -> Option<Vec<&'a ToolEntry>> {
         let catalog: &'a ToolCatalog = self.catalog;
         let pool: Vec<&ToolEntry> = match within {
             None => catalog.entries().iter().collect(),
@@ -304,9 +360,12 @@ impl<'a> Answer<'a> {
                 catalog.entries().iter().filter(|e| ids.contains(e.id())).collect()
             }
         };
-        let documents: Vec<_> = pool
-            .iter()
-            .map(|tool| {
+        let mut documents = Vec::with_capacity(pool.len());
+        for tool in &pool {
+            if (self.stop)() {
+                return None;
+            }
+            documents.push({
                 let text: Vec<_> = tool
                     .signatures()
                     .map(|sig| tool_search_text(&sig.description, &sig.input_schema))
@@ -318,9 +377,10 @@ impl<'a> Answer<'a> {
                     Some(_) => None,
                 };
                 SearchDocument { name: tool.id().replace('.', "__"), text: text.join(" "), namespace_text }
-            })
-            .collect();
-        rank_indices(query, &documents, limit).into_iter().map(|i| pool[i]).collect()
+            });
+        }
+        let ranked = rank_indices(query, &documents, limit, self.stop).ok()?;
+        Some(ranked.into_iter().map(|i| pool[i]).collect())
     }
 }
 
