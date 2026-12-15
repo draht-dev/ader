@@ -1,5 +1,6 @@
 //! The fixed order around every host call.
 
+use std::borrow::Cow;
 use std::io::{self, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
@@ -31,6 +32,18 @@ pub struct Call<'a> {
     /// Result fields that are cut when larger than `hooks.truncate_kb`. Empty: never cut.
     pub truncate: &'a [TruncateField<'a>],
 }
+
+/// The parts of a [`Call`] that code outside the pipeline computes. Built inside the pipeline's
+/// failure boundary by [`Pipeline::run_prepared`], so a failure while computing them is an
+/// audited error of the call, not a crash.
+#[derive(Debug)]
+pub struct Prepared<'a> {
+    pub log_args: Value,
+    pub truncate: &'a [TruncateField<'a>],
+}
+
+/// Longest `field` and `prefix` of a [`TruncateField`] that is accepted.
+const MAX_DESCRIPTOR_BYTES: usize = 128;
 
 /// Runs host calls in this order: policy, budget, function, redact, truncate, log.
 /// The order is fixed and not configurable.
@@ -84,23 +97,53 @@ impl Pipeline {
         budget: impl FnOnce(&P) -> Result<(), HostError>,
         body: impl FnOnce(P) -> Result<Value, HostError>,
     ) -> Result<Value, HostError> {
+        let prepare = || Ok(Prepared { log_args: call.log_args.clone(), truncate: call.truncate });
+        self.run_prepared(call.function, prepare, policy, budget, body)
+    }
+
+    /// Like [`Pipeline::run`], for a call whose audit arguments and truncation fields come from code
+    /// the pipeline does not own (a tool provider). `prepare` runs first, inside the same
+    /// boundary as the other steps: an error or a panic in it ends the call, which is logged
+    /// with no arguments, and `policy`, `budget` and `body` do not run.
+    pub fn run_prepared<'a, P>(
+        &self,
+        function: &str,
+        prepare: impl FnOnce() -> Result<Prepared<'a>, HostError>,
+        policy: impl FnOnce() -> Result<P, HostError>,
+        budget: impl FnOnce(&P) -> Result<(), HostError>,
+        body: impl FnOnce(P) -> Result<Value, HostError>,
+    ) -> Result<Value, HostError> {
         let started = Instant::now();
+        let mut prepared = None;
         // A panic is an error of this call, logged like any other; its payload may hold anything the
         // function saw, so only the function's name is reported.
-        let outcome =
-            catch_unwind(AssertUnwindSafe(|| policy().and_then(|p| budget(&p).map(|()| p)).and_then(body)))
-                .unwrap_or_else(|_| {
-                    Err(HostError::new(format!("host function `{}` panicked", call.function)))
-                });
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            prepared = Some(prepare()?);
+            let truncate = prepared.as_ref().map_or(&[][..], |p| p.truncate);
+            self.check_descriptors(truncate)?;
+            let p = policy()?;
+            budget(&p)?;
+            body(p)
+        }))
+        .unwrap_or_else(|_| Err(HostError::new(format!("host function `{}` panicked", self.safe(function)))));
         let outcome = match outcome {
             Ok(mut value) => {
                 self.redactor.redact_value(&mut value);
-                self.truncate(&mut value, call.truncate).map(|()| value)
+                let truncate = prepared.as_ref().map_or(&[][..], |p| p.truncate);
+                match self.truncate(&mut value, truncate) {
+                    Ok(()) => Ok(value),
+                    Err(err) => Err(self.redact_error(err)),
+                }
             }
             Err(err) => Err(self.redact_error(err)),
         };
-        self.log_call(call, &outcome, started);
+        let log_args = prepared.map_or(Value::Null, |p| p.log_args);
+        self.log_call(function, log_args, &outcome, started);
         outcome
+    }
+
+    fn safe<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        self.redactor.redact_str(text)
     }
 
     fn redact_error(&self, mut err: HostError) -> HostError {
@@ -114,16 +157,42 @@ impl Pipeline {
         err
     }
 
+    /// A descriptor decides the names of keys the script sees and of the key it cuts, so it must
+    /// be well formed and must not spell a secret in the keys it generates.
+    fn check_descriptors(&self, fields: &[TruncateField<'_>]) -> Result<(), HostError> {
+        let ok = |f: &TruncateField<'_>| {
+            !f.field.is_empty()
+                && f.field.len() <= MAX_DESCRIPTOR_BYTES
+                && f.prefix.len() <= MAX_DESCRIPTOR_BYTES
+                && f.prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && !self.redactor.contains_secret(&format!("{}omitted_bytes", f.prefix))
+                && !self.redactor.contains_secret(&format!("{}full_output", f.prefix))
+        };
+        if fields.iter().all(ok) {
+            Ok(())
+        } else {
+            Err(HostError::new("the tool declares an invalid truncation field, so the call was not run"))
+        }
+    }
+
     fn truncate(&self, value: &mut Value, fields: &[TruncateField<'_>]) -> Result<(), HostError> {
         for f in fields {
-            truncate_field(value, f.field, f.prefix, self.truncate_bytes, &self.spills).map_err(|e| {
-                HostError::new(format!("could not save the full output of `{}`: {e}", f.field))
-            })?;
+            // Redaction has already renamed result keys that held a secret, so find the field under
+            // the name it has now; looking for the raw name would leave it uncut.
+            let field = self.redactor.redact_str(f.field);
+            truncate_field(value, &field, f.prefix, self.truncate_bytes, &self.spills)
+                .map_err(|e| HostError::new(format!("could not save the full output of `{field}`: {e}")))?;
         }
         Ok(())
     }
 
-    fn log_call(&self, call: &Call<'_>, outcome: &Result<Value, HostError>, started: Instant) {
+    fn log_call(
+        &self,
+        function: &str,
+        log_args: Value,
+        outcome: &Result<Value, HostError>,
+        started: Instant,
+    ) {
         let Some(log) = &self.log else { return };
         let (kind, rule, result_bytes) = match outcome {
             Ok(value) => (Outcome::Ok, None, serde_json::to_vec(value).map_or(0, |b| b.len() as u64)),
@@ -132,10 +201,12 @@ impl Pipeline {
             }
             Err(_) => (Outcome::Error, None, 0),
         };
-        let args = sanitize_args(&call.log_args, &self.redactor);
+        let args = sanitize_args(&log_args, &self.redactor);
         log.record(&AuditEntry {
             time: now_rfc3339(),
-            function: call.function.to_owned(),
+            // The name is a catalog identifier, which a catalog never builds from a secret; this
+            // does not rely on that.
+            function: self.safe(function).into_owned(),
             args,
             outcome: kind,
             rule,

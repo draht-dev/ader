@@ -1,6 +1,7 @@
 //! Secret redaction for host-call results.
 
 use std::borrow::Cow;
+use std::fmt;
 use std::ops::Range;
 
 use serde_json::Value;
@@ -11,19 +12,42 @@ pub const MARKER: &str = "[redacted]";
 /// Secrets shorter than this are ignored: redacting short strings would mangle ordinary text.
 const MIN_SECRET_BYTES: usize = 8;
 
+/// The longest text a JSON number is written as.
+const MAX_NUMBER_TEXT: usize = 32;
+
 /// Replaces known secret strings in any string of a JSON value.
-#[derive(Debug, Clone, Default)]
+///
+/// Equality compares the secret sets, so a catalog can tell whether it was sanitized for the same
+/// secrets a task redacts.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Redactor {
     /// Longest first, so a secret that contains another one is replaced as a whole.
     secrets: Vec<String>,
+    /// Whether some secret could occur in a number's text, so numbers need checking at all.
+    numeric: bool,
 }
+
+// The secrets must not reach a log through `{:?}` of a struct that holds a redactor.
+impl fmt::Debug for Redactor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Redactor({} secrets)", self.secrets.len())
+    }
+}
+
+/// Two object keys of a value became equal once their secrets were replaced, so one entry
+/// replaced the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyCollision;
 
 impl Redactor {
     pub fn new(secrets: impl IntoIterator<Item = String>) -> Self {
         let mut secrets: Vec<String> = secrets.into_iter().filter(|s| s.len() >= MIN_SECRET_BYTES).collect();
         secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         secrets.dedup();
-        Self { secrets }
+        let numeric = secrets.iter().any(|s| {
+            s.len() <= MAX_NUMBER_TEXT && s.bytes().all(|b| b.is_ascii_digit() || b"+-.eE".contains(&b))
+        });
+        Self { secrets, numeric }
     }
 
     pub fn redact_str<'a>(&self, text: &'a str) -> Cow<'a, str> {
@@ -80,30 +104,51 @@ impl Redactor {
         self.secrets.iter().any(|s| text.contains(s.as_str()))
     }
 
-    /// Redacts every string inside `value`, object keys included (a key that becomes equal to
-    /// another one replaces it).
+    /// Redacts every string inside `value`, object keys included, and every number whose text
+    /// contains a secret (it becomes the string [`MARKER`]). Iterative: a value of any depth is safe.
+    /// Keys that become equal replace one another; see [`Redactor::redact_value_checked`].
     pub fn redact_value(&self, value: &mut Value) {
+        let _ = self.redact_value_checked(value);
+    }
+
+    /// Like [`Redactor::redact_value`], and says when redacting keys made two keys equal (a key
+    /// named after a secret next to one literally named `[redacted]`). The value is redacted either
+    /// way; a caller that hashes it can refuse such a value instead of depending on which key won.
+    pub fn redact_value_checked(&self, value: &mut Value) -> Result<(), KeyCollision> {
         if self.secrets.is_empty() {
-            return;
+            return Ok(());
         }
-        match value {
-            Value::String(s) => {
-                if let Cow::Owned(redacted) = self.redact_str(s) {
-                    *s = redacted;
+        let mut collided = false;
+        let mut stack = vec![value];
+        while let Some(node) = stack.pop() {
+            if let Value::Number(n) = node {
+                if self.numeric && self.contains_secret(&n.to_string()) {
+                    *node = Value::String(MARKER.to_owned());
                 }
+                continue;
             }
-            Value::Array(items) => items.iter_mut().for_each(|v| self.redact_value(v)),
-            Value::Object(map) => {
-                if map.keys().any(|k| self.contains_secret(k)) {
-                    for (key, mut v) in std::mem::take(map) {
-                        self.redact_value(&mut v);
-                        map.insert(self.redact_str(&key).into_owned(), v);
+            match node {
+                Value::String(s) => {
+                    if let Cow::Owned(redacted) = self.redact_str(s) {
+                        *s = redacted;
                     }
-                } else {
-                    map.values_mut().for_each(|v| self.redact_value(v));
                 }
+                Value::Array(items) => stack.extend(items.iter_mut()),
+                Value::Object(map) => {
+                    if map.keys().any(|k| self.contains_secret(k)) {
+                        for (key, v) in std::mem::take(map) {
+                            collided |= map.insert(self.redact_str(&key).into_owned(), v).is_some();
+                        }
+                    }
+                    stack.extend(map.values_mut());
+                }
+                _ => {}
             }
-            _ => {}
+        }
+        if collided {
+            Err(KeyCollision)
+        } else {
+            Ok(())
         }
     }
 }
@@ -187,5 +232,64 @@ mod part_tests {
     fn overlapping_occurrences_merge_into_one_marker() {
         let r = Redactor::new(["abcabcab".to_string()]);
         assert_eq!(r.redact_part(b"abcabcabcab", 0..11).unwrap(), b"[redacted]");
+    }
+}
+
+#[cfg(test)]
+mod value_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn numbers_that_contain_a_secret_are_redacted() {
+        let r = Redactor::new(["123456789".to_string()]);
+        let mut v = json!({"a": 123456789, "b": [1234567890, 12345678, 1.5], "c": true});
+        r.redact_value(&mut v);
+        assert_eq!(v, json!({"a": "[redacted]", "b": ["[redacted]", 12345678, 1.5], "c": true}));
+    }
+
+    #[test]
+    fn a_very_deep_value_is_redacted_without_recursion() {
+        let r = Redactor::new(["supersecret-1".to_string()]);
+        let found = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut deep = json!("supersecret-1");
+                for i in 0..50_000 {
+                    deep = if i % 2 == 0 {
+                        Value::Array(vec![deep])
+                    } else {
+                        // Not `json!`: it serializes (recursively) what it is given.
+                        Value::Object([("k".to_owned(), deep)].into_iter().collect())
+                    };
+                }
+                r.redact_value(&mut deep);
+                // Taken apart by hand: the default drop of a value this deep is recursive too.
+                let mut stack = vec![deep];
+                let mut found = false;
+                while let Some(v) = stack.pop() {
+                    match v {
+                        Value::Array(a) => stack.extend(a),
+                        Value::Object(m) => stack.extend(m.into_iter().map(|(_, v)| v)),
+                        Value::String(s) => found = s == "[redacted]",
+                        _ => {}
+                    }
+                }
+                found
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(found);
+    }
+
+    #[test]
+    fn keys_that_collide_once_redacted_are_reported() {
+        let r = Redactor::new(["supersecret-1".to_string()]);
+        let mut v = json!({"supersecret-1": 1, "[redacted]": 2});
+        assert_eq!(r.redact_value_checked(&mut v), Err(KeyCollision));
+        let mut v = json!({"supersecret-1": 1, "other": 2});
+        assert_eq!(r.redact_value_checked(&mut v), Ok(()));
     }
 }

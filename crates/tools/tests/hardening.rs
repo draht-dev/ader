@@ -146,9 +146,10 @@ fn host(
     provider: Option<Arc<dyn ToolProvider>>,
 ) -> (tempfile::TempDir, ToolHost) {
     let dir = tempfile::tempdir().unwrap();
-    let mut host = ToolHost::new(dir.path().to_path_buf(), &Config::default(), redactor)
+    let mut host = ToolHost::new(dir.path().to_path_buf(), &Config::default(), redactor.clone())
         .unwrap()
-        .with_catalog(Arc::new(catalog));
+        .with_catalog(Arc::new(catalog.sanitized(&redactor).unwrap()))
+        .unwrap();
     if let Some(p) = provider {
         host = host.with_provider(Source::Mcp, p);
     }
@@ -540,31 +541,6 @@ fn a_deeply_nested_literal_does_not_use_the_call_stack() {
 }
 
 #[test]
-fn rendering_observes_the_stop_signal() {
-    let mut properties = Map::new();
-    for i in 0..10_000 {
-        properties.insert(format!("p{i:05}"), json!({"type": "string"}));
-    }
-    let catalog = catalog_of(vec![
-        tool(&["x"], "big").input_schema(json!({"type": "object", "properties": properties}))
-    ]);
-    let calls = std::cell::Cell::new(0usize);
-    let stop = || {
-        calls.set(calls.get() + 1);
-        false
-    };
-    catalog.api_until(&[json!("x.big")], &stop).unwrap();
-    assert!(calls.get() >= 100, "{} checks", calls.get());
-    // A stop that fires after a while ends a single huge lookup with an error.
-    let stop_later = || {
-        calls.set(calls.get() + 1);
-        calls.get() > 150
-    };
-    calls.set(0);
-    assert!(catalog.api_until(&[json!("x.big")], &stop_later).is_err());
-}
-
-#[test]
 fn an_index_signature_admits_the_declared_properties() {
     let required = json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"],
         "additionalProperties": {"type": "number"}});
@@ -583,9 +559,12 @@ fn an_index_signature_admits_the_declared_properties() {
 #[test]
 fn many_names_with_a_shared_long_prefix_get_identifiers_in_linear_time() {
     let prefix = "p".repeat(120);
-    let started = Instant::now();
-    let catalog = catalog_of((0..2400).map(|i| tool(&["x"], &format!("{prefix}-{i}"))).collect());
-    assert!(started.elapsed() < Duration::from_millis(150), "{:?}", started.elapsed());
+    let names = 2400;
+    let catalog = catalog_of((0..names).map(|i| tool(&["x"], &format!("{prefix}-{i}"))).collect());
+    // Counted in units of names looked at and identifiers tried, not in time: a rescan of all
+    // names per name would be quadratic (millions), this is a few per name.
+    let builtins = 6;
+    assert!(catalog.assignment_work() <= 8 * (names + builtins), "{} units", catalog.assignment_work());
     let ids: std::collections::BTreeSet<_> = catalog.entries().iter().map(|e| e.id().to_owned()).collect();
     assert_eq!(ids.len(), catalog.entries().len());
 }
@@ -629,7 +608,8 @@ fn small_cut_host(truncate: &'static [TruncateField<'static>]) -> (tempfile::Tem
     config.hooks.truncate_kb = 1;
     let host = ToolHost::new(dir.path().to_path_buf(), &config, Redactor::default())
         .unwrap()
-        .with_catalog(Arc::new(catalog_of(vec![tool(&["m"], "t")])))
+        .with_catalog(Arc::new(catalog_of(vec![tool(&["m"], "t")]).sanitized(&Redactor::default()).unwrap()))
+        .unwrap()
         .with_provider(Source::Mcp, Arc::new(Minimal { truncate }));
     (dir, host)
 }

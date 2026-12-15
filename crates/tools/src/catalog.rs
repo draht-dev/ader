@@ -193,11 +193,19 @@ pub enum CatalogError {
     EmptyName,
     /// A namespace path with more than [`MAX_NAMESPACE_DEPTH`] segments.
     TooDeep(String),
-    /// A name, namespace path or alias contains a known secret. Scripts, `api()` and the audit
-    /// log all show identifiers, so there is no safe form of it; the name is not repeated here.
+    /// A name, namespace path, alias or the identifier made of them contains a known secret.
+    /// Scripts, `api()` and the audit log all show identifiers, so there is no safe form of
+    /// it; the name is not repeated here.
     Secret,
     /// The same namespace and name registered twice.
     Duplicate(String),
+    /// `tools` is the root of every identifier (`api("tools.x")` means `x`), so no top-level
+    /// namespace can have that name: its identifiers would not round-trip.
+    Reserved,
+    /// Two keys of a schema are the same once secrets are replaced (a property named after a secret
+    /// and one named `[redacted]`). Which one would win depends on the secret, and so would the
+    /// prefix hash; the catalog is refused instead. Neither key is repeated here.
+    KeyCollision,
 }
 
 impl fmt::Display for CatalogError {
@@ -209,11 +217,62 @@ impl fmt::Display for CatalogError {
                 write!(f, "`{name}` is nested more than {MAX_NAMESPACE_DEPTH} namespaces deep")
             }
             Self::Duplicate(name) => write!(f, "tool `{name}` is registered twice"),
+            Self::Reserved => f.write_str("`tools` is reserved and cannot name a top-level namespace"),
+            Self::KeyCollision => f.write_str("two schema keys are equal once known secrets are redacted"),
         }
     }
 }
 
 impl std::error::Error for CatalogError {}
+
+/// Containers nested deeper than this inside a schema are replaced by `{}` when a tool is
+/// registered, so nothing downstream (redaction, cloning, dropping) meets an arbitrarily deep value.
+pub const MAX_SCHEMA_DEPTH: usize = 64;
+
+/// Replaces containers deeper than [`MAX_SCHEMA_DEPTH`] with `{}` and takes the removed subtrees
+/// apart without recursion (the default drop of a deep value recurses).
+fn bound_depth(root: &mut Value) {
+    let mut removed = Vec::new();
+    let mut stack: Vec<(&mut Value, usize)> = vec![(root, 0)];
+    while let Some((node, depth)) = stack.pop() {
+        let children: Box<dyn Iterator<Item = &mut Value> + '_> = match node {
+            Value::Array(items) => Box::new(items.iter_mut()),
+            Value::Object(map) => Box::new(map.values_mut()),
+            _ => continue,
+        };
+        for child in children {
+            if !matches!(child, Value::Array(_) | Value::Object(_)) {
+                continue;
+            }
+            if depth + 1 > MAX_SCHEMA_DEPTH {
+                removed.push(std::mem::replace(child, Value::Object(serde_json::Map::new())));
+            } else {
+                stack.push((child, depth + 1));
+            }
+        }
+    }
+    let mut pending = removed;
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Array(items) => pending.extend(items),
+            Value::Object(map) => pending.extend(map.into_iter().map(|(_, v)| v)),
+            _ => {}
+        }
+    }
+}
+
+fn bound_entry(entry: &mut ToolEntry) {
+    bound_depth(&mut entry.input_schema);
+    if let Some(schema) = &mut entry.output_schema {
+        bound_depth(schema);
+    }
+    for sig in &mut entry.overloads {
+        bound_depth(&mut sig.input_schema);
+        if let Some(schema) = &mut sig.output_schema {
+            bound_depth(schema);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct CatalogBuilder {
@@ -231,7 +290,9 @@ impl CatalogBuilder {
         Self { entries: builtin_entries(), namespaces: Vec::new() }
     }
 
-    pub fn add_tool(&mut self, entry: ToolEntry) -> &mut Self {
+    /// Schemas nested deeper than [`MAX_SCHEMA_DEPTH`] are cut here, deterministically.
+    pub fn add_tool(&mut self, mut entry: ToolEntry) -> &mut Self {
+        bound_entry(&mut entry);
         self.entries.push(entry);
         self
     }
@@ -242,41 +303,23 @@ impl CatalogBuilder {
         self
     }
 
+    /// Builds a catalog for a task without secrets (see [`CatalogBuilder::build_with`]). Not
+    /// [`SanitizedCatalog`]: a host and a prefix only take one that was built for their redactor.
     pub fn build(self) -> Result<ToolCatalog, CatalogError> {
-        self.build_with(&Redactor::default())
+        self.build_with(&Redactor::default()).map(SanitizedCatalog::into_inner)
     }
 
     /// Builds the catalog for a task that redacts `redactor`'s secrets. Everything the model or the
-    /// audit log will see of a tool is sanitized: descriptions, schemas (strings and keys,
-    /// so defaults, enums, titles and examples too) and namespace texts; a name or alias that
-    /// contains a secret is refused with [`CatalogError::Secret`].
-    pub fn build_with(self, redactor: &Redactor) -> Result<ToolCatalog, CatalogError> {
+    /// audit log will see of a tool is sanitized: descriptions, schemas (strings, keys and
+    /// numbers, so defaults, enums, titles and examples too) and namespace texts. A name or alias
+    /// that contains a secret, and an identifier that does after normalization or numbering, is
+    /// refused with [`CatalogError::Secret`].
+    pub fn build_with(self, redactor: &Redactor) -> Result<SanitizedCatalog, CatalogError> {
         let Self { mut entries, mut namespaces } = self;
-        let secret = |s: &String| redactor.contains_secret(s);
-        if entries.iter().any(|e| secret(&e.name) || e.namespace.iter().any(secret))
-            || namespaces.iter().any(|n| n.path.iter().chain(&n.aliases).any(secret))
-        {
-            return Err(CatalogError::Secret);
-        }
-        let clean = |text: &mut String| *text = redactor.redact_str(text).into_owned();
-        for entry in &mut entries {
-            clean(&mut entry.description);
-            redactor.redact_value(&mut entry.input_schema);
-            if let Some(schema) = &mut entry.output_schema {
-                redactor.redact_value(schema);
-            }
-            for sig in &mut entry.overloads {
-                clean(&mut sig.description);
-                redactor.redact_value(&mut sig.input_schema);
-                if let Some(schema) = &mut sig.output_schema {
-                    redactor.redact_value(schema);
-                }
-            }
-        }
-        for info in &mut namespaces {
-            clean(&mut info.description);
-            clean(&mut info.instructions);
-        }
+        // Public fields let a caller put a deep schema in after `add_tool`; cut it before any
+        // early return can drop it.
+        entries.iter_mut().for_each(bound_entry);
+        check_names(&entries, namespaces.iter(), redactor)?;
         let named = |segments: &[String]| segments.iter().any(String::is_empty);
         if entries.iter().any(|e| e.name.is_empty() || named(&e.namespace))
             || namespaces.iter().any(|n| n.path.is_empty() || named(&n.path))
@@ -299,15 +342,16 @@ impl CatalogBuilder {
         }
 
         let identifiers = Identifiers::assign(&entries, &namespaces);
+        let assign_work = identifiers.work;
         for entry in &mut entries {
             entry.id = identifiers.leaf[&(entry.namespace.clone(), entry.name.clone())].clone();
         }
         entries.sort_by(|a, b| a.id.cmp(&b.id));
         let mut infos: BTreeMap<Vec<String>, NamespaceInfo> = BTreeMap::new();
-        for info in namespaces {
+        for info in namespaces.drain(..) {
             infos.insert(info.path.clone(), info);
         }
-        let namespaces = identifiers
+        let mut namespaces = identifiers
             .namespace
             .into_iter()
             .map(|(path, id)| {
@@ -316,12 +360,80 @@ impl CatalogBuilder {
                 Namespace { id, info }
             })
             .collect::<Vec<_>>();
-        let mut namespaces = namespaces;
         namespaces.sort_by(|a, b| a.id.cmp(&b.id));
-        let by_id = entries.iter().enumerate().map(|(i, e)| (e.id.clone(), i)).collect();
-        Ok(ToolCatalog { entries, namespaces, by_id })
+        finish(entries, namespaces, redactor, assign_work)
     }
 }
+
+/// Raw names and aliases that contain a secret.
+fn check_names<'a>(
+    entries: &[ToolEntry],
+    namespaces: impl Iterator<Item = &'a NamespaceInfo>,
+    redactor: &Redactor,
+) -> Result<(), CatalogError> {
+    let secret = |s: &String| redactor.contains_secret(s);
+    if entries.iter().any(|e| secret(&e.name) || e.namespace.iter().any(secret)) || { namespaces }
+        .any(|n| n.path.iter().chain(&n.aliases).any(secret))
+    {
+        return Err(CatalogError::Secret);
+    }
+    Ok(())
+}
+
+/// The last checks and cleaning, shared by a fresh build and by [`ToolCatalog::sanitized`]: the
+/// final identifiers (what scripts, `api()` and the audit log show) must not hold a secret nor
+/// the reserved root, and everything else shown is cleaned.
+fn finish(
+    mut entries: Vec<ToolEntry>,
+    mut namespaces: Vec<Namespace>,
+    redactor: &Redactor,
+    assign_work: usize,
+) -> Result<SanitizedCatalog, CatalogError> {
+    let ids = entries.iter().map(ToolEntry::id).chain(namespaces.iter().map(|n| n.id.as_str()));
+    for id in ids {
+        if redactor.contains_secret(id) {
+            return Err(CatalogError::Secret);
+        }
+        // A tool may be called `tools`; a namespace may not, nor may any identifier run through one.
+        if id.starts_with("tools.") {
+            return Err(CatalogError::Reserved);
+        }
+    }
+    if namespaces.iter().any(|n| n.id == RESERVED_ROOT) {
+        return Err(CatalogError::Reserved);
+    }
+    let clean = |text: &mut String| *text = redactor.redact_str(text).into_owned();
+    let schema = |value: &mut Value| {
+        bound_depth(value);
+        redactor.redact_value_checked(value).map_err(|_| CatalogError::KeyCollision)
+    };
+    for entry in &mut entries {
+        clean(&mut entry.description);
+        schema(&mut entry.input_schema)?;
+        if let Some(s) = &mut entry.output_schema {
+            schema(s)?;
+        }
+        for sig in &mut entry.overloads {
+            clean(&mut sig.description);
+            schema(&mut sig.input_schema)?;
+            if let Some(s) = &mut sig.output_schema {
+                schema(s)?;
+            }
+        }
+    }
+    for namespace in &mut namespaces {
+        clean(&mut namespace.info.description);
+        clean(&mut namespace.info.instructions);
+    }
+    let by_id = entries.iter().enumerate().map(|(i, e)| (e.id.clone(), i)).collect();
+    Ok(SanitizedCatalog {
+        catalog: ToolCatalog { entries, namespaces, by_id, assign_work },
+        redactor: redactor.clone(),
+    })
+}
+
+/// The root of every identifier in scripts: `tools.mcp.x` is `mcp.x`.
+const RESERVED_ROOT: &str = "tools";
 
 fn raw_path(entry: &ToolEntry) -> String {
     entry.namespace.iter().map(String::as_str).chain([entry.name.as_str()]).collect::<Vec<_>>().join(".")
@@ -333,13 +445,17 @@ fn raw_path(entry: &ToolEntry) -> String {
 struct Identifiers {
     namespace: BTreeMap<Vec<String>, String>,
     leaf: BTreeMap<(Vec<String>, String), String>,
+    /// Names looked at and identifiers tried; linear in the number of names.
+    work: usize,
 }
 
 impl Identifiers {
     fn assign(entries: &[ToolEntry], infos: &[NamespaceInfo]) -> Self {
+        let mut work = 0usize;
         let mut paths: BTreeSet<Vec<String>> = BTreeSet::new();
         for path in entries.iter().map(|e| &e.namespace).chain(infos.iter().map(|i| &i.path)) {
             for end in 1..=path.len() {
+                work += 1;
                 paths.insert(path[..end].to_vec());
             }
         }
@@ -348,6 +464,7 @@ impl Identifiers {
         let mut builtin_paths: BTreeSet<&[String]> = BTreeSet::new();
         let mut leaves: BTreeMap<&[String], Vec<(&str, bool)>> = BTreeMap::new();
         for entry in entries {
+            work += 1;
             let builtin = entry.source == Source::Builtin;
             if builtin {
                 for end in 1..=entry.namespace.len() {
@@ -356,29 +473,40 @@ impl Identifiers {
             }
             leaves.entry(&entry.namespace).or_default().push((&entry.name, builtin));
         }
-        let mut out = Self { namespace: BTreeMap::new(), leaf: BTreeMap::new() };
+        // Each namespace under its parent, grouped once.
+        let mut children: BTreeMap<&[String], Vec<(&str, bool)>> = BTreeMap::new();
+        for path in &paths {
+            work += 1;
+            if let Some((last, parent)) = path.split_last() {
+                children.entry(parent).or_default().push((last, builtin_paths.contains(path.as_slice())));
+            }
+        }
+        let mut out = Self { namespace: BTreeMap::new(), leaf: BTreeMap::new(), work: 0 };
+        let root: Vec<String> = Vec::new();
         // A path sorts after its parent, so a parent's identifier exists when its children come.
-        for parent in std::iter::once(Vec::new()).chain(paths.iter().cloned()) {
-            let prefix = out.namespace.get(&parent).map_or(String::new(), |id| format!("{id}."));
-            // (name, is a tool, is built in)
-            let mut candidates: Vec<(&str, bool, bool)> = paths
-                .iter()
-                .filter(|p| p.len() == parent.len() + 1 && p.starts_with(&parent))
-                .map(|p| (p[parent.len()].as_str(), false, builtin_paths.contains(p.as_slice())))
-                .collect();
-            candidates
-                .extend(leaves.get(parent.as_slice()).into_iter().flatten().map(|(n, b)| (*n, true, *b)));
-            candidates.sort_by_key(|(raw, leaf, builtin)| (!*builtin, segment(raw) != *raw, *leaf, *raw));
-            let mut taken = BTreeSet::new();
+        for parent in std::iter::once(&root).chain(paths.iter()) {
+            let prefix = out.namespace.get(parent).map_or(String::new(), |id| format!("{id}."));
+            // (identifier base, original name, is a tool, is built in)
+            let mut candidates: Vec<(String, &str, bool, bool)> = Vec::new();
+            for (raw, builtin) in children.get(parent.as_slice()).into_iter().flatten() {
+                candidates.push((segment(raw), raw, false, *builtin));
+            }
+            for (raw, builtin) in leaves.get(parent.as_slice()).into_iter().flatten() {
+                candidates.push((segment(raw), raw, true, *builtin));
+            }
+            work += candidates.len();
+            candidates.sort_by(|a, b| (!a.3, a.0 != a.1, a.2, a.1).cmp(&(!b.3, b.0 != b.1, b.2, b.1)));
+            let mut taken: BTreeSet<String> = BTreeSet::new();
             let mut next: BTreeMap<String, usize> = BTreeMap::new();
-            for (raw, leaf, _) in candidates {
-                let base = segment(raw);
+            for (base, raw, leaf, _) in candidates {
+                work += 1;
                 let mut ident = base.clone();
                 if !taken.insert(ident.clone()) {
                     // Resume where the last clash of this base stopped: names that share a long
                     // prefix would otherwise retry every number again and again.
                     let n = next.entry(base.clone()).or_insert(2);
                     loop {
+                        work += 1;
                         ident = format!("{base}_{n}");
                         *n += 1;
                         if taken.insert(ident.clone()) {
@@ -396,6 +524,7 @@ impl Identifiers {
                 }
             }
         }
+        out.work = work;
         out
     }
 }
@@ -407,16 +536,42 @@ fn segment(raw: &str) -> String {
     id
 }
 
-/// The tools of one task, sorted by identifier. Immutable.
+/// The tools of one task, sorted by identifier. Immutable. May hold secrets in what it shows;
+/// what a prompt or a host takes is a [`SanitizedCatalog`].
 #[derive(Debug, Clone)]
 pub struct ToolCatalog {
     entries: Vec<ToolEntry>,
     namespaces: Vec<Namespace>,
     by_id: BTreeMap<String, usize>,
+    assign_work: usize,
+}
+
+/// A catalog whose names, identifiers, texts and schemas were checked and cleaned for one set of
+/// secrets. Only [`CatalogBuilder::build_with`] and [`ToolCatalog::sanitized`] make one, so
+/// whatever renders the prompt prefix, answers `api()` or dispatches calls has been through
+/// sanitization. Reads like a [`ToolCatalog`].
+///
+/// ```compile_fail
+/// use ader_tools::{CatalogBuilder, SanitizedCatalog};
+/// // `build` makes a plain catalog; a sanitized one cannot be made without a redactor.
+/// let _: SanitizedCatalog = CatalogBuilder::new().build().unwrap();
+/// ```
+#[derive(Debug, Clone)]
+pub struct SanitizedCatalog {
+    catalog: ToolCatalog,
+    redactor: Redactor,
 }
 
 static BUILTIN: LazyLock<Arc<ToolCatalog>> = LazyLock::new(|| {
     Arc::new(CatalogBuilder::with_builtins().build().expect("built-in tool names are unique"))
+});
+
+static BUILTIN_SANITIZED: LazyLock<Arc<SanitizedCatalog>> = LazyLock::new(|| {
+    Arc::new(
+        CatalogBuilder::with_builtins()
+            .build_with(&Redactor::default())
+            .expect("built-in tool names are unique"),
+    )
 });
 
 fn builtin_entries() -> Vec<ToolEntry> {
@@ -444,14 +599,12 @@ fn builtin_entries() -> Vec<ToolEntry> {
 }
 
 impl ToolCatalog {
-    /// This catalog with `redactor`'s secrets removed from everything it shows (see
-    /// [`CatalogBuilder::build_with`]). Do this once per task, before the prefix is rendered.
-    pub fn sanitized(&self, redactor: &Redactor) -> Result<Self, CatalogError> {
-        let builder = CatalogBuilder {
-            entries: self.entries.clone(),
-            namespaces: self.namespaces.iter().map(|n| n.info.clone()).collect(),
-        };
-        builder.build_with(redactor)
+    /// This catalog checked and cleaned for `redactor`'s secrets (see
+    /// [`CatalogBuilder::build_with`]). Do this once per task, before the prefix is rendered. The
+    /// identifiers already assigned are kept, not computed again.
+    pub fn sanitized(&self, redactor: &Redactor) -> Result<SanitizedCatalog, CatalogError> {
+        check_names(&self.entries, self.namespaces.iter().map(|n| &n.info), redactor)?;
+        finish(self.entries.clone(), self.namespaces.clone(), redactor, 0)
     }
 
     /// The catalog of the built-in tools.
@@ -475,5 +628,61 @@ impl ToolCatalog {
     /// Identifiers of all tools, sorted.
     pub fn ids(&self) -> Vec<String> {
         self.by_id.keys().cloned().collect()
+    }
+
+    /// Units of work assigning identifiers took when this catalog was built (0 for one made by
+    /// [`ToolCatalog::sanitized`], which keeps them). For tests of its complexity.
+    #[doc(hidden)]
+    pub fn assignment_work(&self) -> usize {
+        self.assign_work
+    }
+}
+
+impl SanitizedCatalog {
+    /// The built-in tools, for a task without secrets.
+    pub fn builtin() -> Arc<Self> {
+        Arc::clone(&BUILTIN_SANITIZED)
+    }
+
+    /// Whether this catalog was sanitized for exactly `redactor`'s secrets.
+    pub fn is_for(&self, redactor: &Redactor) -> bool {
+        self.redactor == *redactor
+    }
+
+    /// The declarations of [`ToolCatalog::declarations`], with a last pass over the finished text:
+    /// a secret that only appears where pieces meet (two numbers, a key and a value) is
+    /// replaced too.
+    pub fn declarations(&self, budget: usize) -> String {
+        self.redactor.redact_str(&self.catalog.declarations(budget)).into_owned()
+    }
+
+    /// The plain catalog, for reading. It does not give back the right to hand it to a host.
+    pub fn into_inner(self) -> ToolCatalog {
+        self.catalog
+    }
+}
+
+impl std::ops::Deref for SanitizedCatalog {
+    type Target = ToolCatalog;
+
+    fn deref(&self) -> &ToolCatalog {
+        &self.catalog
+    }
+}
+
+impl SanitizedCatalog {
+    /// [`ToolCatalog::api`] with the same last pass over the finished text as
+    /// [`SanitizedCatalog::declarations`].
+    pub fn api(&self, args: &[Value]) -> Result<String, ader_engine::HostError> {
+        self.catalog.api(args).map(|text| self.redactor.redact_str(&text).into_owned())
+    }
+
+    /// [`ToolCatalog::api_until`], scrubbed the same way.
+    pub fn api_until(
+        &self,
+        args: &[Value],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<String, ader_engine::HostError> {
+        self.catalog.api_until(args, stop).map(|text| self.redactor.redact_str(&text).into_owned())
     }
 }

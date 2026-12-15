@@ -18,19 +18,19 @@ mod ranking;
 mod render;
 mod schema;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use ader_config::Config;
 use ader_engine::{CallContext, Host, HostError};
 pub use ader_hooks::TruncateField;
-use ader_hooks::{Call, Pipeline, Redactor, TaskSpills};
+use ader_hooks::{Call, Pipeline, Prepared, Redactor, TaskSpills};
 use serde_json::Value;
 
 use crate::args::Spec;
@@ -39,11 +39,11 @@ use crate::fs::FileLimit;
 use crate::paths::Sandbox;
 
 pub use catalog::{
-    CatalogBuilder, CatalogError, Namespace, NamespaceInfo, Signature, Source, ToolCatalog, ToolEntry,
-    MAX_NAMESPACE_DEPTH,
+    CatalogBuilder, CatalogError, Namespace, NamespaceInfo, SanitizedCatalog, Signature, Source, ToolCatalog,
+    ToolEntry, MAX_NAMESPACE_DEPTH, MAX_SCHEMA_DEPTH,
 };
 pub use ranking::{rank_documents, tokenize, tool_search_text, SearchDocument};
-pub use schema::{schema_to_type, schema_work};
+pub use schema::{schema_to_type, schema_work, schema_work_until};
 
 /// Runs the tools of one [`Source`] that is not built in. Registered with [`ToolHost::with_provider`]
 /// next to the entries it serves in the catalog.
@@ -52,6 +52,13 @@ pub use schema::{schema_to_type, schema_work};
 /// then `budget`, then `call`; the result or error is redacted, the fields named by `truncate`
 /// are cut, and the call is written to the audit log with `log_args`. A provider only decides
 /// what is refused (return a `Violation`, see `ader_hooks::Violation`) and what the call does.
+///
+/// A provider is trusted ader code, so a panic in any of its methods is a bug, handled safely:
+/// the call fails with a generic `ProviderPanic` error (the payload is not shown to the script),
+/// it is audited like any failed call, and the provider is disabled for the rest of the task:
+/// every later call of its tools fails at once with `ProviderDisabled`, also audited. Rust's
+/// default panic hook still prints the payload to stderr (the user's terminal, not the model).
+/// `log_args` and `truncate` run inside the same boundary as `policy`, `budget` and `call`.
 pub trait ToolProvider: Send + Sync {
     /// Hard limits and argument checks; return a `Violation` to refuse. The host has already
     /// checked that `args` is an object. There is no default: a provider says what it allows.
@@ -92,7 +99,9 @@ pub struct ToolHost {
     limit: FileLimit,
     programs: Vec<Program>,
     spill: SpillBudget,
-    catalog: Arc<ToolCatalog>,
+    catalog: Arc<SanitizedCatalog>,
+    /// Sources whose provider panicked; see [`ToolProvider`].
+    disabled: Mutex<BTreeSet<Source>>,
     providers: BTreeMap<Source, Arc<dyn ToolProvider>>,
 }
 
@@ -115,13 +124,19 @@ impl ToolHost {
         let sandbox = Sandbox::new(&project_root, &config.allow)?;
         let pipeline = Pipeline::from_config(sandbox.root(), &config.hooks, redactor);
         let programs = exec::resolve_programs(&config.allow.exec, search_path, sandbox.root());
+        let catalog = if *pipeline.redactor() == Redactor::default() {
+            SanitizedCatalog::builtin()
+        } else {
+            Arc::new(ToolCatalog::builtin().sanitized(pipeline.redactor()).map_err(io::Error::other)?)
+        };
         Ok(Self {
             sandbox,
             pipeline,
             limit: FileLimit { kb: config.budget.max_file_kb },
             programs,
             spill: SpillBudget::new(DEFAULT_SPILL_BUDGET),
-            catalog: ToolCatalog::builtin(),
+            catalog,
+            disabled: Mutex::new(BTreeSet::new()),
             providers: BTreeMap::new(),
         })
     }
@@ -134,11 +149,16 @@ impl ToolHost {
     }
 
     /// Replaces the tools scripts can call (default: the built-in ones). The same catalog should
-    /// render the prompt prefix, so what the model is told is what can be called.
-    #[must_use]
-    pub fn with_catalog(mut self, catalog: Arc<ToolCatalog>) -> Self {
-        self.catalog = catalog;
-        self
+    /// render the prompt prefix, so what the model is told is what can be called. Only a
+    /// [`SanitizedCatalog`] is taken; one sanitized for other secrets than this host redacts is
+    /// sanitized again for them, which fails like any sanitization.
+    pub fn with_catalog(mut self, catalog: Arc<SanitizedCatalog>) -> Result<Self, CatalogError> {
+        self.catalog = if catalog.is_for(self.pipeline.redactor()) {
+            catalog
+        } else {
+            Arc::new(catalog.sanitized(self.pipeline.redactor())?)
+        };
+        Ok(self)
     }
 
     /// Runs the catalog's tools of `source`.
@@ -148,7 +168,7 @@ impl ToolHost {
         self
     }
 
-    pub fn catalog(&self) -> &Arc<ToolCatalog> {
+    pub fn catalog(&self) -> &Arc<SanitizedCatalog> {
         &self.catalog
     }
 
@@ -200,23 +220,52 @@ impl Host for ToolHost {
         let Some(provider) = self.providers.get(&entry.source) else {
             return Err(HostError::new(format!("no provider is registered for `{function}`")));
         };
-        // These two run before the pipeline; a panic in them must not carry its payload to the script either.
-        let log_args =
-            catch_unwind(AssertUnwindSafe(|| provider.log_args(entry, &args))).unwrap_or(Value::Null);
-        let Ok(truncate) = catch_unwind(AssertUnwindSafe(|| provider.truncate(entry))) else {
-            return Err(HostError::new(format!("host function `{function}` panicked")));
-        };
-        self.pipeline.run(
-            &Call { function, log_args, truncate },
+        // Everything that runs provider code, including the audit arguments and the truncation
+        // fields, is inside the pipeline's boundary, so a failure there is an audited error.
+        self.pipeline.run_prepared(
+            function,
+            || {
+                self.guard(&entry.source, function, || Prepared {
+                    log_args: provider.log_args(entry, &args),
+                    truncate: provider.truncate(entry),
+                })
+            },
             || {
                 if !args.is_object() {
                     return Err(HostError::new(format!("`{function}` takes one argument object")));
                 }
-                provider.policy(entry, &args)
+                self.guard(&entry.source, function, || provider.policy(entry, &args))?
             },
-            |()| provider.budget(entry, &args),
-            |()| provider.call(entry, &args, ctx),
+            |()| self.guard(&entry.source, function, || provider.budget(entry, &args))?,
+            |()| self.guard(&entry.source, function, || provider.call(entry, &args, ctx))?,
         )
+    }
+}
+
+impl ToolHost {
+    /// Runs provider code. A panic is an error of this call without the payload (it may hold
+    /// anything the provider saw, and the script must not read it), and the provider's source is
+    /// disabled for the rest of the task: its state is unknown after a panic, so later calls fail at
+    /// once with `ProviderDisabled`, audited like any call. Rust's default panic hook still prints
+    /// the payload to stderr, the user's terminal. A provider panic is a bug of ader's own code,
+    /// so the payload's destructor is trusted not to panic.
+    fn guard<T>(&self, source: &Source, function: &str, f: impl FnOnce() -> T) -> Result<T, HostError> {
+        let disabled = || self.disabled.lock().unwrap_or_else(PoisonError::into_inner);
+        if disabled().contains(source) {
+            let mut err = HostError::new(format!(
+                "the tool provider for `{function}` panicked earlier and is disabled for this task"
+            ));
+            err.name = "ProviderDisabled".into();
+            return Err(err);
+        }
+        catch_unwind(AssertUnwindSafe(f)).map_err(|_| {
+            disabled().insert(source.clone());
+            let mut err = HostError::new(format!(
+                "host function `{function}` panicked; its tool provider is disabled for this task"
+            ));
+            err.name = "ProviderPanic".into();
+            err
+        })
     }
 }
 
