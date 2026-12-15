@@ -6,7 +6,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
-use ader_config::Allow;
+use ader_config::{Allow, Floor};
 use ader_engine::HostError;
 use ader_hooks::{spill_dir, Violation, ViolationKind};
 
@@ -43,6 +43,38 @@ impl Sandbox {
         sandbox.read = read;
         sandbox.write = write;
         Ok(sandbox)
+    }
+
+    /// Checks that every resolved `allow` root of this sandbox lies inside a resolved root of the
+    /// global file's rules, resolving both the way every call does (symlinks followed, also
+    /// through a suffix that does not exist yet). The merge of the config files can only compare
+    /// names; a project entry can name a symlink that leaves the global one.
+    pub fn check_floor(&self, floor: &Floor) -> Result<(), String> {
+        let global_for = |names: &Option<Vec<String>>| -> Result<Option<Vec<PathBuf>>, String> {
+            let Some(names) = names else { return Ok(None) };
+            let allow = Allow { read: names.clone(), write: names.clone(), exec: Vec::new() };
+            let global = Self::new(&self.root, &allow).map_err(|e| {
+                format!("the global file {} names a path that cannot be resolved: {e}", floor.file.display())
+            })?;
+            Ok(Some(global.read))
+        };
+        let fields = [
+            ("allow.read", &self.read_names, &self.read, global_for(&floor.read)?),
+            ("allow.write", &self.write_names, &self.write, global_for(&floor.write)?),
+        ];
+        for (field, names, roots, global) in fields {
+            let Some(global) = global else { continue };
+            for (name, root) in names.iter().zip(roots) {
+                if !global.iter().any(|g| root.starts_with(g)) {
+                    return Err(format!(
+                        "{field}: `{name}` resolves to {}, outside the global rule in {} (a project file may only narrow the global one)",
+                        root.display(),
+                        floor.file.display()
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn root(&self) -> &Path {

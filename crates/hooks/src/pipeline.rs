@@ -1,14 +1,18 @@
 //! The fixed order around every host call.
 
+use std::borrow::Cow;
 use std::io::{self, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::Instant;
 
 use ader_config::Hooks;
 use ader_engine::HostError;
+use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::audit::{now_rfc3339, sanitize_args, AuditEntry, AuditLog, Outcome};
+use crate::audit::{now_rfc3339, recorded, sanitize_args, AuditEntry, AuditLog, Outcome};
 use crate::redact::Redactor;
 use crate::state::TaskSpills;
 
@@ -31,6 +35,51 @@ pub struct Call<'a> {
     pub truncate: &'a [TruncateField<'a>],
 }
 
+/// The parts of a [`Call`] that code outside the pipeline computes. Built inside the pipeline's
+/// failure boundary by [`Pipeline::run_prepared`], so a failure while computing them is an
+/// audited error of the call, not a crash.
+#[derive(Debug)]
+pub struct Prepared<'a> {
+    pub log_args: Value,
+    pub truncate: &'a [TruncateField<'a>],
+}
+
+/// Longest `field` and `prefix` of a [`TruncateField`] that is accepted.
+const MAX_DESCRIPTOR_BYTES: usize = 128;
+
+/// How a call is run: when to give up, and whether its function is ader's own.
+#[derive(Clone, Copy)]
+struct Origin<'s> {
+    stop: &'s dyn Fn() -> bool,
+    host_made: bool,
+}
+
+/// Most calls kept for [`Pipeline::take_calls`]; later ones are only counted. A script that
+/// makes millions of calls must not grow this buffer without bound.
+pub const MAX_PENDING_CALLS: usize = 10_000;
+
+/// One finished host call, for the front end's event stream. Arguments are sanitized and
+/// redacted exactly like the audit log's.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HostCall {
+    pub function: String,
+    pub args: Value,
+    pub outcome: Outcome,
+    /// `policy`, `budget` or `deny` when the call was blocked by a violation.
+    pub violation: Option<String>,
+    /// Rule of the violation, e.g. `allow.write`.
+    pub rule: Option<String>,
+    /// A number, or `[redacted]` where the number would spell a secret.
+    pub duration_ms: Value,
+}
+
+/// Calls made since the last [`Pipeline::take_calls`].
+#[derive(Debug, Default)]
+struct Pending {
+    calls: Vec<HostCall>,
+    dropped: u64,
+}
+
 /// Runs host calls in this order: policy, budget, function, redact, truncate, log.
 /// The order is fixed and not configurable.
 #[derive(Debug)]
@@ -39,13 +88,20 @@ pub struct Pipeline {
     redactor: Redactor,
     log: Option<AuditLog>,
     truncate_bytes: usize,
+    pending: Mutex<Pending>,
 }
 
 impl Pipeline {
     /// `project_root` is where cut output is saved (`.ader/tmp/`).
     pub fn new(project_root: &Path, redactor: Redactor, log: Option<AuditLog>, truncate_kb: u64) -> Self {
         let truncate_bytes = usize::try_from(truncate_kb.saturating_mul(1024)).unwrap_or(usize::MAX);
-        Self { spills: TaskSpills::new(project_root), redactor, log, truncate_bytes }
+        Self {
+            spills: TaskSpills::new(project_root),
+            redactor,
+            log,
+            truncate_bytes,
+            pending: Mutex::default(),
+        }
     }
 
     /// Builds the pipeline from `[hooks]`; `hooks.log = false` disables the audit log.
@@ -67,6 +123,14 @@ impl Pipeline {
         self.log.as_ref()?.disabled()
     }
 
+    /// The calls finished since the last call of this method, oldest first, and how many more
+    /// were not kept because [`MAX_PENDING_CALLS`] was reached.
+    pub fn take_calls(&self) -> (Vec<HostCall>, u64) {
+        let mut pending = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let pending = std::mem::take(&mut *pending);
+        (pending.calls, pending.dropped)
+    }
+
     /// The `hooks.truncate_kb` cap in bytes.
     pub fn truncate_bytes(&self) -> usize {
         self.truncate_bytes
@@ -83,62 +147,233 @@ impl Pipeline {
         budget: impl FnOnce(&P) -> Result<(), HostError>,
         body: impl FnOnce(P) -> Result<Value, HostError>,
     ) -> Result<Value, HostError> {
+        let prepare = || Ok(Prepared { log_args: call.log_args.clone(), truncate: call.truncate });
+        // The function is the host's own: the metadata it already put in the result is its own.
+        self.run_inner(
+            call.function,
+            prepare,
+            policy,
+            budget,
+            body,
+            Origin { stop: &|| false, host_made: true },
+        )
+    }
+
+    /// Like [`Pipeline::run`], for a call whose audit arguments and truncation fields come from code
+    /// the pipeline does not own (a tool provider). `prepare` runs first, inside the same
+    /// boundary as the other steps: an error or a panic in it ends the call, which is logged
+    /// with no arguments, and `policy`, `budget` and `body` do not run.
+    pub fn run_prepared<'a, P>(
+        &self,
+        function: &str,
+        prepare: impl FnOnce() -> Result<Prepared<'a>, HostError>,
+        policy: impl FnOnce() -> Result<P, HostError>,
+        budget: impl FnOnce(&P) -> Result<(), HostError>,
+        body: impl FnOnce(P) -> Result<Value, HostError>,
+    ) -> Result<Value, HostError> {
+        self.run_prepared_until(function, prepare, policy, budget, body, &|| false)
+    }
+
+    /// [`Pipeline::run_prepared`] that gives up once `stop` returns true (the task's deadline passed
+    /// or it was cancelled): checked before the result is processed and while a cut result is
+    /// written to its file. The result is then dropped, a partial file deleted, and the call fails
+    /// (and is logged) like any other.
+    pub fn run_prepared_until<'a, P>(
+        &self,
+        function: &str,
+        prepare: impl FnOnce() -> Result<Prepared<'a>, HostError>,
+        policy: impl FnOnce() -> Result<P, HostError>,
+        budget: impl FnOnce(&P) -> Result<(), HostError>,
+        body: impl FnOnce(P) -> Result<Value, HostError>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Value, HostError> {
+        self.run_inner(function, prepare, policy, budget, body, Origin { stop, host_made: false })
+    }
+
+    /// `host_made`: the function is ader's own, so truncation metadata in its result is the
+    /// host's and is kept; otherwise the function's source is untrusted and the host's cuts replace
+    /// any such keys it supplied.
+    fn run_inner<'a, P>(
+        &self,
+        function: &str,
+        prepare: impl FnOnce() -> Result<Prepared<'a>, HostError>,
+        policy: impl FnOnce() -> Result<P, HostError>,
+        budget: impl FnOnce(&P) -> Result<(), HostError>,
+        body: impl FnOnce(P) -> Result<Value, HostError>,
+        how: Origin<'_>,
+    ) -> Result<Value, HostError> {
+        let Origin { stop, host_made } = how;
         let started = Instant::now();
-        let outcome = policy().and_then(|p| budget(&p).map(|()| p)).and_then(body);
+        let mut prepared = None;
+        // A panic is an error of this call, logged like any other; its payload may hold anything the
+        // function saw, so only the function's name is reported.
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            prepared = Some(prepare()?);
+            let truncate = prepared.as_ref().map_or(&[][..], |p| p.truncate);
+            self.check_descriptors(truncate)?;
+            let p = policy()?;
+            budget(&p)?;
+            body(p)
+        }))
+        .unwrap_or_else(|_| Err(HostError::new(format!("host function `{}` panicked", self.safe(function)))));
         let outcome = match outcome {
+            Ok(_) if stop() => Err(self.redact_error(stopped())),
             Ok(mut value) => {
                 self.redactor.redact_value(&mut value);
-                self.truncate(&mut value, call.truncate).map(|()| value)
+                let truncate = prepared.as_ref().map_or(&[][..], |p| p.truncate);
+                // Redacting a large result takes time: a result is not returned as a success
+                // after the deadline or a cancel, whichever step it was reached in.
+                match self.truncate(&mut value, truncate, stop, host_made) {
+                    Ok(()) if stop() => Err(self.redact_error(stopped())),
+                    Ok(()) => Ok(value),
+                    Err(err) => Err(self.redact_error(err)),
+                }
             }
             Err(err) => Err(self.redact_error(err)),
         };
-        self.log_call(call, &outcome, started);
+        let log_args = prepared.map_or(Value::Null, |p| p.log_args);
+        self.log_call(function, log_args, &outcome, started);
         outcome
     }
 
+    fn safe<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        self.redactor.redact_str(text)
+    }
+
     fn redact_error(&self, mut err: HostError) -> HostError {
+        err.name = self.redactor.redact_str(&err.name).into_owned();
         err.message = self.redactor.redact_str(&err.message).into_owned();
-        for value in err.fields.values_mut() {
-            self.redactor.redact_value(value);
+        let mut fields = Value::Object(std::mem::take(&mut err.fields));
+        self.redactor.redact_value(&mut fields);
+        if let Value::Object(map) = fields {
+            err.fields = map;
         }
         err
     }
 
-    fn truncate(&self, value: &mut Value, fields: &[TruncateField<'_>]) -> Result<(), HostError> {
+    /// A descriptor decides the names of keys the script sees and of the key it cuts, so it must
+    /// be well formed and must not spell a secret in the keys it generates.
+    fn check_descriptors(&self, fields: &[TruncateField<'_>]) -> Result<(), HostError> {
+        let ok = |f: &TruncateField<'_>| {
+            !f.field.is_empty()
+                && f.field.len() <= MAX_DESCRIPTOR_BYTES
+                && f.prefix.len() <= MAX_DESCRIPTOR_BYTES
+                && f.prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && !self.redactor.contains_secret(&format!("{}omitted_bytes", f.prefix))
+                && !self.redactor.contains_secret(&format!("{}full_output", f.prefix))
+        };
+        if fields.iter().all(ok) {
+            Ok(())
+        } else {
+            Err(HostError::new("the tool declares an invalid truncation field, so the call was not run"))
+        }
+    }
+
+    fn truncate(
+        &self,
+        value: &mut Value,
+        fields: &[TruncateField<'_>],
+        stop: &dyn Fn() -> bool,
+        host_made: bool,
+    ) -> Result<(), HostError> {
+        // When any field is cut, the metadata the host reports is the host's alone: every reserved
+        // key a provider supplied, of every field, goes, and the cuts below set what is true.
+        let cuts = |value: &Value| {
+            fields.iter().any(|f| {
+                let field = self.redactor.redact_str(f.field);
+                value.get(&*field).and_then(Value::as_str).is_some_and(|t| t.len() > self.truncate_bytes)
+            })
+        };
+        if !host_made && cuts(value) {
+            if let Some(map) = value.as_object_mut() {
+                map.remove("truncated");
+                for f in fields {
+                    map.remove(&format!("{}omitted_bytes", f.prefix));
+                    map.remove(&format!("{}full_output", f.prefix));
+                }
+            }
+        }
         for f in fields {
-            truncate_field(value, f.field, f.prefix, self.truncate_bytes, &self.spills).map_err(|e| {
-                HostError::new(format!("could not save the full output of `{}`: {e}", f.field))
-            })?;
+            // Redaction has already renamed result keys that held a secret, so find the field under
+            // the name it has now; looking for the raw name would leave it uncut.
+            let field = self.redactor.redact_str(f.field);
+            truncate_field_until(value, &field, f.prefix, self.truncate_bytes, &self.spills, stop).map_err(
+                |e| match e.kind() {
+                    io::ErrorKind::Interrupted => stopped(),
+                    _ => HostError::new(format!("could not save the full output of `{field}`: {e}")),
+                },
+            )?;
+            // The generated count is a number a script reads, so a secret may not be spelled by it.
+            let omitted = format!("{}omitted_bytes", f.prefix);
+            if let Some(count) = value.as_object_mut().and_then(|map| map.get_mut(&omitted)) {
+                self.redactor.redact_value(count);
+            }
         }
         Ok(())
     }
 
-    fn log_call(&self, call: &Call<'_>, outcome: &Result<Value, HostError>, started: Instant) {
-        let Some(log) = &self.log else { return };
-        let (kind, rule, result_bytes) = match outcome {
-            Ok(value) => (Outcome::Ok, None, serde_json::to_vec(value).map_or(0, |b| b.len() as u64)),
+    fn log_call(
+        &self,
+        function: &str,
+        log_args: Value,
+        outcome: &Result<Value, HostError>,
+        started: Instant,
+    ) {
+        let (kind, violation, rule, result_bytes) = match outcome {
+            Ok(value) => (Outcome::Ok, None, None, serde_json::to_vec(value).map_or(0, |b| b.len() as u64)),
             Err(e) if e.name == "Violation" => {
-                (Outcome::Violation, e.fields.get("rule").and_then(Value::as_str).map(str::to_owned), 0)
+                let text = |key: &str| e.fields.get(key).and_then(Value::as_str).map(str::to_owned);
+                (Outcome::Violation, text("kind"), text("rule"), 0)
             }
-            Err(_) => (Outcome::Error, None, 0),
+            Err(_) => (Outcome::Error, None, None, 0),
         };
-        let args = sanitize_args(&call.log_args, &self.redactor);
-        log.record(&AuditEntry {
+        let args = sanitize_args(&log_args, &self.redactor);
+        let entry = AuditEntry {
             time: now_rfc3339(),
-            function: call.function.to_owned(),
+            // The name is a catalog identifier, which a catalog never builds from a secret; this
+            // does not rely on that.
+            function: self.safe(function).into_owned(),
             args,
             outcome: kind,
             rule,
             duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             result_bytes,
-        });
+        };
+        // The front end gets the call as the audit log records it, after the last redaction,
+        // whether or not the log is on.
+        if let Some(recorded) = recorded(&entry, &self.redactor) {
+            let mut pending = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if pending.calls.len() < MAX_PENDING_CALLS {
+                pending.calls.push(HostCall {
+                    function: recorded["function"].as_str().unwrap_or_default().to_owned(),
+                    args: recorded["args"].clone(),
+                    outcome: kind,
+                    violation: violation.map(|v| self.safe(&v).into_owned()),
+                    rule: recorded["rule"].as_str().map(str::to_owned),
+                    duration_ms: recorded["duration_ms"].clone(),
+                });
+            } else {
+                pending.dropped += 1;
+            }
+        }
+        if let Some(log) = &self.log {
+            log.record_with(&entry, &self.redactor);
+        }
     }
 }
+
+fn stopped() -> HostError {
+    HostError::new("the script deadline passed or the task was cancelled; the result was dropped")
+}
+
+/// A spill file is written in pieces of this size, checking the stop signal between them.
+const SPILL_CHUNK: usize = 64 * 1024;
 
 /// Cuts `result[field]` to `max_bytes` (at a UTF-8 boundary) when it is longer. The complete
 /// value goes to a file in `<project_root>/.ader/tmp/` and the result gets `truncated: true`,
 /// `<prefix>omitted_bytes` and `<prefix>full_output` (the file's path relative to the project
-/// root, readable with `fs.read`). No note is added to the text itself.
+/// root, readable with `fs.read`). No note is added to the text itself. When the task's spill
+/// budget has no room for the file, the text is cut without `full_output`.
 pub fn truncate_field(
     result: &mut Value,
     field: &str,
@@ -146,13 +381,35 @@ pub fn truncate_field(
     max_bytes: usize,
     spills: &TaskSpills,
 ) -> io::Result<()> {
+    truncate_field_until(result, field, prefix, max_bytes, spills, &|| false)
+}
+
+/// [`truncate_field`] that fails with [`io::ErrorKind::Interrupted`] once `stop` returns true,
+/// checked before the file is created and between its pieces. A partial file is deleted and its
+/// budget given back only when the deletion succeeded.
+pub fn truncate_field_until(
+    result: &mut Value,
+    field: &str,
+    prefix: &str,
+    max_bytes: usize,
+    spills: &TaskSpills,
+    stop: &dyn Fn() -> bool,
+) -> io::Result<()> {
     let Some(map) = result.as_object_mut() else { return Ok(()) };
     let Some(Value::String(text)) = map.get_mut(field) else { return Ok(()) };
     if text.len() <= max_bytes {
         return Ok(());
     }
-    let (mut file, path) = spills.create_file()?;
-    file.write_all(text.as_bytes())?;
+    let interrupted = || io::Error::new(io::ErrorKind::Interrupted, "stopped");
+    if stop() {
+        return Err(interrupted());
+    }
+    let size = text.len() as u64;
+    let saved = if spills.budget().reserve(size) {
+        Some(write_spill(text.as_bytes(), size, spills, stop)?)
+    } else {
+        None
+    };
     let mut cut = max_bytes;
     while !text.is_char_boundary(cut) {
         cut -= 1;
@@ -161,6 +418,39 @@ pub fn truncate_field(
     text.truncate(cut);
     map.insert("truncated".into(), json!(true));
     map.insert(format!("{prefix}omitted_bytes"), json!(omitted));
-    map.insert(format!("{prefix}full_output"), json!(path));
+    // Only the host says where the full text is; a key of the provider's own is never kept.
+    let full_output = format!("{prefix}full_output");
+    match saved {
+        Some(path) => map.insert(full_output, json!(path)),
+        None => map.remove(&full_output),
+    };
     Ok(())
+}
+
+/// Writes `bytes` to a new spill file whose `size` is already reserved in the task's budget; the
+/// file's path relative to the project root.
+fn write_spill(bytes: &[u8], size: u64, spills: &TaskSpills, stop: &dyn Fn() -> bool) -> io::Result<String> {
+    let (mut file, path) = match spills.create_file() {
+        Ok(created) => created,
+        Err(e) => {
+            spills.budget().release(size);
+            return Err(e);
+        }
+    };
+    let written = bytes.chunks(SPILL_CHUNK).try_for_each(|chunk| {
+        if stop() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+        }
+        file.write_all(chunk)
+    });
+    match written {
+        Ok(()) => Ok(path),
+        Err(e) => {
+            drop(file);
+            if spills.remove_file(&path) {
+                spills.budget().release(size);
+            }
+            Err(e)
+        }
+    }
 }

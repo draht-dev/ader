@@ -1,9 +1,10 @@
 //! Secret redaction for host-call results.
 
 use std::borrow::Cow;
+use std::fmt;
 use std::ops::Range;
 
-use serde_json::Value;
+use serde_json::{Number, Value};
 
 /// Replacement text for a redacted secret.
 pub const MARKER: &str = "[redacted]";
@@ -11,19 +12,42 @@ pub const MARKER: &str = "[redacted]";
 /// Secrets shorter than this are ignored: redacting short strings would mangle ordinary text.
 const MIN_SECRET_BYTES: usize = 8;
 
+/// The longest text a JSON number is written as.
+const MAX_NUMBER_TEXT: usize = 32;
+
 /// Replaces known secret strings in any string of a JSON value.
-#[derive(Debug, Clone, Default)]
+///
+/// Equality compares the secret sets, so a catalog can tell whether it was sanitized for the same
+/// secrets a task redacts.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Redactor {
     /// Longest first, so a secret that contains another one is replaced as a whole.
     secrets: Vec<String>,
+    /// Whether some secret could occur in a number's text, so numbers need checking at all.
+    numeric: bool,
 }
+
+// The secrets must not reach a log through `{:?}` of a struct that holds a redactor.
+impl fmt::Debug for Redactor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Redactor({} secrets)", self.secrets.len())
+    }
+}
+
+/// Two object keys of a value became equal once their secrets were replaced, so one entry
+/// replaced the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyCollision;
 
 impl Redactor {
     pub fn new(secrets: impl IntoIterator<Item = String>) -> Self {
         let mut secrets: Vec<String> = secrets.into_iter().filter(|s| s.len() >= MIN_SECRET_BYTES).collect();
         secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         secrets.dedup();
-        Self { secrets }
+        let numeric = secrets.iter().any(|s| {
+            s.len() <= MAX_NUMBER_TEXT && s.bytes().all(|b| b.is_ascii_digit() || b"+-.eE".contains(&b))
+        });
+        Self { secrets, numeric }
     }
 
     pub fn redact_str<'a>(&self, text: &'a str) -> Cow<'a, str> {
@@ -75,22 +99,98 @@ impl Redactor {
         Some(out)
     }
 
-    /// Redacts every string inside `value` (object keys are left alone).
+    /// Whether any known secret occurs in `text`.
+    pub fn contains_secret(&self, text: &str) -> bool {
+        self.secrets.iter().any(|s| text.contains(s.as_str()))
+    }
+
+    /// Whether a number's text contains a secret, in either rendering a reader can see: serde's
+    /// (`3.0986124e19`) and the one JavaScript's `String()` gives the same value
+    /// (`30986124000000000000`), so a secret cannot hide in the difference.
+    pub fn number_has_secret(&self, n: &Number) -> bool {
+        self.numeric
+            && (self.contains_secret(&n.to_string())
+                || n.as_f64().is_some_and(|f| self.contains_secret(&js_number_text(f))))
+    }
+
+    /// Redacts every string inside `value`, object keys included, and every number whose text
+    /// contains a secret (it becomes the string [`MARKER`]). Iterative: a value of any depth is safe.
+    /// Keys that become equal replace one another; see [`Redactor::redact_value_checked`].
     pub fn redact_value(&self, value: &mut Value) {
+        let _ = self.redact_value_checked(value);
+    }
+
+    /// Like [`Redactor::redact_value`], and says when redacting keys made two keys equal (a key
+    /// named after a secret next to one literally named `[redacted]`). The value is redacted either
+    /// way; a caller that hashes it can refuse such a value instead of depending on which key won.
+    pub fn redact_value_checked(&self, value: &mut Value) -> Result<(), KeyCollision> {
         if self.secrets.is_empty() {
-            return;
+            return Ok(());
         }
-        match value {
-            Value::String(s) => {
-                if let Cow::Owned(redacted) = self.redact_str(s) {
-                    *s = redacted;
+        let mut collided = false;
+        let mut stack = vec![value];
+        while let Some(node) = stack.pop() {
+            if let Value::Number(n) = node {
+                if self.number_has_secret(n) {
+                    *node = Value::String(MARKER.to_owned());
                 }
+                continue;
             }
-            Value::Array(items) => items.iter_mut().for_each(|v| self.redact_value(v)),
-            Value::Object(map) => map.values_mut().for_each(|v| self.redact_value(v)),
-            _ => {}
+            match node {
+                Value::String(s) => {
+                    if let Cow::Owned(redacted) = self.redact_str(s) {
+                        *s = redacted;
+                    }
+                }
+                Value::Array(items) => stack.extend(items.iter_mut()),
+                Value::Object(map) => {
+                    if map.keys().any(|k| self.contains_secret(k)) {
+                        for (key, v) in std::mem::take(map) {
+                            collided |= map.insert(self.redact_str(&key).into_owned(), v).is_some();
+                        }
+                    }
+                    stack.extend(map.values_mut());
+                }
+                _ => {}
+            }
+        }
+        if collided {
+            Err(KeyCollision)
+        } else {
+            Ok(())
         }
     }
+}
+
+/// `Number.prototype.toString()` of a finite double: the shortest digits that round-trip, plain
+/// below 1e21 and above 1e-7, else with an exponent (ECMA-262 `Number::toString`).
+fn js_number_text(value: f64) -> String {
+    if value == 0.0 {
+        return "0".into();
+    }
+    let sign = if value < 0.0 { "-" } else { "" };
+    // Rust's `{:e}` gives the shortest round-trip digits: `d.ddde<exp>`.
+    let scientific = format!("{:e}", value.abs());
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let k = digits.len() as i32;
+    let n = exponent.parse::<i32>().unwrap_or(0) + 1;
+    let body = if k <= n && n <= 21 {
+        format!("{digits}{}", "0".repeat((n - k) as usize))
+    } else if 0 < n && n <= 21 {
+        format!("{}.{}", &digits[..n as usize], &digits[n as usize..])
+    } else if -6 < n && n <= 0 {
+        format!("0.{}{digits}", "0".repeat((-n) as usize))
+    } else {
+        let e = n - 1;
+        let exp = format!("e{}{}", if e < 0 { '-' } else { '+' }, e.abs());
+        if k == 1 {
+            format!("{digits}{exp}")
+        } else {
+            format!("{}.{}{exp}", &digits[..1], &digits[1..])
+        }
+    };
+    format!("{sign}{body}")
 }
 
 /// Whether an environment variable name looks like it holds a secret
@@ -148,6 +248,14 @@ mod tests {
     }
 
     #[test]
+    fn redacts_object_keys_at_every_depth() {
+        let r = Redactor::new(["supersecret-1".to_string()]);
+        let mut v = json!({"supersecret-1": 1, "a": {"x-supersecret-1": [{"supersecret-1": 2}]}});
+        r.redact_value(&mut v);
+        assert_eq!(v, json!({"[redacted]": 1, "a": {"x-[redacted]": [{"[redacted]": 2}]}}));
+    }
+
+    #[test]
     fn longer_secret_wins_over_contained_one() {
         let r = Redactor::new(["abcdefgh".to_string(), "abcdefgh-and-more".to_string()]);
         assert_eq!(r.redact_str("abcdefgh-and-more"), "[redacted]");
@@ -188,5 +296,108 @@ mod part_tests {
     fn overlapping_occurrences_merge_into_one_marker() {
         let r = Redactor::new(["abcabcab".to_string()]);
         assert_eq!(r.redact_part(b"abcabcabcab", 0..11).unwrap(), b"[redacted]");
+    }
+}
+
+#[cfg(test)]
+mod value_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn numbers_that_contain_a_secret_are_redacted() {
+        let r = Redactor::new(["123456789".to_string()]);
+        let mut v = json!({"a": 123456789, "b": [1234567890, 12345678, 1.5], "c": true});
+        r.redact_value(&mut v);
+        assert_eq!(v, json!({"a": "[redacted]", "b": ["[redacted]", 12345678, 1.5], "c": true}));
+    }
+
+    #[test]
+    fn a_very_deep_value_is_redacted_without_recursion() {
+        let r = Redactor::new(["supersecret-1".to_string()]);
+        let found = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut deep = json!("supersecret-1");
+                for i in 0..50_000 {
+                    deep = if i % 2 == 0 {
+                        Value::Array(vec![deep])
+                    } else {
+                        // Not `json!`: it serializes (recursively) what it is given.
+                        Value::Object([("k".to_owned(), deep)].into_iter().collect())
+                    };
+                }
+                r.redact_value(&mut deep);
+                // Taken apart by hand: the default drop of a value this deep is recursive too.
+                let mut stack = vec![deep];
+                let mut found = false;
+                while let Some(v) = stack.pop() {
+                    match v {
+                        Value::Array(a) => stack.extend(a),
+                        Value::Object(m) => stack.extend(m.into_iter().map(|(_, v)| v)),
+                        Value::String(s) => found = s == "[redacted]",
+                        _ => {}
+                    }
+                }
+                found
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(found);
+    }
+
+    #[test]
+    fn keys_that_collide_once_redacted_are_reported() {
+        let r = Redactor::new(["supersecret-1".to_string()]);
+        let mut v = json!({"supersecret-1": 1, "[redacted]": 2});
+        assert_eq!(r.redact_value_checked(&mut v), Err(KeyCollision));
+        let mut v = json!({"supersecret-1": 1, "other": 2});
+        assert_eq!(r.redact_value_checked(&mut v), Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod number_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_number_is_checked_in_serdes_and_in_javascripts_rendering() {
+        // Past u64, serde keeps a double and prints `3.0986124e19`; a script's `String()` shows
+        // the digits.
+        let big: Value = serde_json::from_str("30986124000000000000").unwrap();
+        assert_eq!(big.to_string(), "3.0986124e+19");
+        let r = Redactor::new(["30986124000000000000".to_string()]);
+        let mut v = json!({ "n": big, "ok": 1.5 });
+        r.redact_value(&mut v);
+        assert_eq!(v, json!({"n": "[redacted]", "ok": 1.5}));
+        // The exponent form a script shows too.
+        let r = Redactor::new(["1.5e+300".to_string()]);
+        let mut v: Value = serde_json::from_str("[1.5e300, 15]").unwrap();
+        r.redact_value(&mut v);
+        assert_eq!(v, json!(["[redacted]", 15]));
+    }
+
+    #[test]
+    fn javascript_number_text_follows_number_to_string() {
+        for (value, text) in [
+            (0.0, "0"),
+            (-0.0, "0"),
+            (1.0, "1"),
+            (-12.5, "-12.5"),
+            (3.0986124e19, "30986124000000000000"),
+            (1e21, "1e+21"),
+            (1.5e300, "1.5e+300"),
+            (123456789012345680000.0, "123456789012345680000"),
+            (0.000001, "0.000001"),
+            (1e-7, "1e-7"),
+            (1.25e-9, "1.25e-9"),
+            (0.5, "0.5"),
+        ] {
+            assert_eq!(js_number_text(value), text, "{value}");
+        }
     }
 }

@@ -6,30 +6,91 @@
 //! can do anything the user can.
 
 mod args;
+mod catalog;
+mod discovery;
 mod exec;
 mod fs;
 mod gitconfig;
+mod names;
 mod paths;
+mod prefix;
+mod ranking;
+mod render;
+mod schema;
 
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use ader_config::Config;
 use ader_engine::{CallContext, Host, HostError};
-use ader_hooks::{Call, Pipeline, Redactor, TaskSpills, TruncateField};
+pub use ader_hooks::TruncateField;
+use ader_hooks::{Call, HostCall, Pipeline, Prepared, Redactor, TaskSpills};
 use serde_json::Value;
 
 use crate::args::Spec;
-use crate::exec::{ExecEnv, Program, SpillBudget, DEFAULT_SPILL_BUDGET};
+use crate::discovery::fit_answer;
+use crate::exec::{ExecEnv, Program};
 use crate::fs::FileLimit;
 use crate::paths::Sandbox;
 
-/// TypeScript declarations of the host functions, for the system prompt. Hand-written; the
-/// test below only checks that every function is named.
-pub const DECLARATIONS: &str = include_str!("declarations.d.ts");
+pub use catalog::{
+    CatalogBuilder, CatalogError, Namespace, NamespaceInfo, SanitizedCatalog, Signature, Source, ToolCatalog,
+    ToolEntry, MAX_CATALOG_TEXT_BYTES, MAX_DESCRIPTION_BYTES, MAX_INSTRUCTIONS_BYTES, MAX_NAMESPACE_DEPTH,
+    MAX_SCHEMA_DEPTH,
+};
+pub use ranking::{rank_documents, tokenize, tool_search_text, SearchDocument};
+pub use schema::{schema_to_type, schema_work, schema_work_until};
 
-const FUNCTIONS: [&str; 6] = ["fs.read", "fs.write", "fs.remove", "fs.rename", "fs.list", "exec"];
+/// Runs the tools of one [`Source`] that is not built in. Registered with [`ToolHost::with_provider`]
+/// next to the entries it serves in the catalog.
+///
+/// The host runs every provider call through the same pipeline as a built-in one: `policy`,
+/// then `budget`, then `call`; the result or error is redacted, the fields named by `truncate`
+/// are cut, and the call is written to the audit log with `log_args`. A provider only decides
+/// what is refused (return a `Violation`, see `ader_hooks::Violation`) and what the call does.
+///
+/// A provider is trusted ader code, so a panic in any of its methods is a bug, handled safely:
+/// the call fails with a generic `ProviderPanic` error (the payload is not shown to the script),
+/// it is audited like any failed call, and the provider is disabled for the rest of the task:
+/// every later call of its tools fails at once with `ProviderDisabled`, also audited. Rust's
+/// default panic hook still prints the payload to stderr (the user's terminal, not the model).
+/// `log_args` and `truncate` run inside the same boundary as `policy`, `budget` and `call`.
+pub trait ToolProvider: Send + Sync {
+    /// Hard limits and argument checks; return a `Violation` to refuse. The host has already
+    /// checked that `args` is an object. There is no default: a provider says what it allows.
+    fn policy(&self, tool: &ToolEntry, args: &Value) -> Result<(), HostError>;
+
+    /// Budget checks, after `policy`. Return `Ok(())` if the tool has none.
+    fn budget(&self, tool: &ToolEntry, args: &Value) -> Result<(), HostError>;
+
+    /// What the audit log records of the arguments. Must not contain file contents or secrets;
+    /// the default records only the argument names.
+    fn log_args(&self, _tool: &ToolEntry, args: &Value) -> Value {
+        match args.as_object() {
+            Some(map) => Value::Array(map.keys().cloned().map(Value::String).collect()),
+            None => Value::Null,
+        }
+    }
+
+    /// String fields of the result cut at `hooks.truncate_kb`, the full text going to a file.
+    /// Return `&[]` only for a tool whose result is small by construction.
+    fn truncate(&self, tool: &ToolEntry) -> &'static [TruncateField<'static>];
+
+    fn call(&self, tool: &ToolEntry, args: &Value, ctx: &CallContext<'_>) -> Result<Value, HostError>;
+}
+
+/// The function name the engine's `api()` calls the host with. Not an identifier, so no tool has it. It is also
+/// what the audit log records, so a call of a tool called `api` is told apart from discovery.
+const DISCOVERY: &str = "@api";
+/// Names an "unknown host function" error lists.
+const MAX_LISTED: usize = 20;
 
 /// `stdout` and `stderr` are cut separately; stderr's keys carry a `stderr_` prefix.
 const EXEC_TRUNCATE: [TruncateField<'static>; 2] =
@@ -40,7 +101,10 @@ pub struct ToolHost {
     pipeline: Pipeline,
     limit: FileLimit,
     programs: Vec<Program>,
-    spill: SpillBudget,
+    catalog: Arc<SanitizedCatalog>,
+    /// Sources whose provider panicked; see [`ToolProvider`].
+    disabled: Mutex<BTreeSet<Source>>,
+    providers: BTreeMap<Source, Arc<dyn ToolProvider>>,
 }
 
 impl ToolHost {
@@ -60,27 +124,76 @@ impl ToolHost {
         search_path: &OsStr,
     ) -> io::Result<Self> {
         let sandbox = Sandbox::new(&project_root, &config.allow)?;
+        if let Some(floor) = &config.floor {
+            sandbox.check_floor(floor).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        }
         let pipeline = Pipeline::from_config(sandbox.root(), &config.hooks, redactor);
         let programs = exec::resolve_programs(&config.allow.exec, search_path, sandbox.root());
+        let catalog = if *pipeline.redactor() == Redactor::default() {
+            SanitizedCatalog::builtin()
+        } else {
+            Arc::new(ToolCatalog::builtin().sanitized(pipeline.redactor()).map_err(io::Error::other)?)
+        };
         Ok(Self {
             sandbox,
             pipeline,
             limit: FileLimit { kb: config.budget.max_file_kb },
             programs,
-            spill: SpillBudget::new(DEFAULT_SPILL_BUDGET),
+            catalog,
+            disabled: Mutex::new(BTreeSet::new()),
+            providers: BTreeMap::new(),
         })
     }
 
-    /// Replaces the disk budget for spilled `exec` output (default 256 MiB for the whole task).
+    /// Checks `config.floor` against the resolved `allow` roots, as [`ToolHost::new`] does for
+    /// every task. For callers that want to refuse a run up front. `Ok` without a floor.
+    pub fn check_floor(project_root: &std::path::Path, config: &Config) -> Result<(), String> {
+        let Some(floor) = &config.floor else { return Ok(()) };
+        // A project that cannot be resolved at all is reported when the host is built.
+        let Ok(sandbox) = Sandbox::new(project_root, &config.allow) else { return Ok(()) };
+        sandbox.check_floor(floor)
+    }
+
+    /// Replaces the disk budget for spilled output, `exec` and provider results alike (default
+    /// 256 MiB for the whole task).
     #[must_use]
-    pub fn with_spill_budget(mut self, bytes: u64) -> Self {
-        self.spill = SpillBudget::new(bytes);
+    pub fn with_spill_budget(self, bytes: u64) -> Self {
+        self.spills().set_budget(bytes);
         self
+    }
+
+    /// Replaces the tools scripts can call (default: the built-in ones). The same catalog should
+    /// render the prompt prefix, so what the model is told is what can be called. Only a
+    /// [`SanitizedCatalog`] is taken; one sanitized for other secrets than this host redacts is
+    /// sanitized again for them, which fails like any sanitization.
+    pub fn with_catalog(mut self, catalog: Arc<SanitizedCatalog>) -> Result<Self, CatalogError> {
+        self.catalog = if catalog.is_for(self.pipeline.redactor()) {
+            catalog
+        } else {
+            Arc::new(catalog.sanitized(self.pipeline.redactor())?)
+        };
+        Ok(self)
+    }
+
+    /// Runs the catalog's tools of `source`.
+    #[must_use]
+    pub fn with_provider(mut self, source: Source, provider: Arc<dyn ToolProvider>) -> Self {
+        self.providers.insert(source, provider);
+        self
+    }
+
+    pub fn catalog(&self) -> &Arc<SanitizedCatalog> {
+        &self.catalog
     }
 
     /// Why the audit log is off for this run, if it is. The caller can report it once.
     pub fn audit_error(&self) -> Option<String> {
         self.pipeline.audit_error()
+    }
+
+    /// The host calls finished since the last call, and how many more were not kept.
+    pub fn take_calls(&self) -> (Vec<HostCall>, u64) {
+        self.pipeline.take_calls()
     }
 
     /// Script output uses the same task directory as host output.
@@ -91,13 +204,113 @@ impl ToolHost {
 
 impl Host for ToolHost {
     fn functions(&self) -> Vec<String> {
-        FUNCTIONS.iter().map(|f| (*f).to_owned()).collect()
+        self.catalog.ids()
     }
 
     fn call(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError> {
+        // The discovery global, under a name no tool identifier can have, so a tool called `api`
+        // is just another tool.
+        if function == DISCOVERY {
+            // The pipeline redacts the answer, and only then is it held to the size limit and given
+            // its truncation marker: nothing redacts or cuts after that.
+            let truncated = Cell::new(false);
+            // Deadline and cancel are checked after the redaction too, as for a provider's call.
+            let stop = || ctx.cancel.load(Ordering::Relaxed) || Instant::now() >= ctx.deadline;
+            let answered = self.pipeline.run_prepared_until(
+                DISCOVERY,
+                || Ok(Prepared { log_args: Value::Null, truncate: &[] }),
+                || Ok(()),
+                |()| Ok(()),
+                |()| {
+                    let names =
+                        args["names"].as_array().ok_or_else(|| HostError::new("api() expects names"))?;
+                    let (body, cut) = self.catalog.api_parts_until(names, &stop)?;
+                    truncated.set(cut);
+                    Ok(Value::String(body))
+                },
+                &stop,
+            );
+            return answered.map(|answer| match answer {
+                Value::String(text) => Value::String(fit_answer(&text, truncated.get())),
+                other => other,
+            });
+        }
+        let Some(entry) = self.catalog.get(function) else {
+            let ids = self.catalog.ids();
+            let shown: Vec<_> = ids.iter().take(MAX_LISTED).map(String::as_str).collect();
+            let more = if ids.len() > MAX_LISTED { ", ..." } else { "" };
+            return Err(HostError::new(format!(
+                "unknown host function `{function}`. Available: {}{more}",
+                shown.join(", ")
+            )));
+        };
+        if entry.source == Source::Builtin {
+            // Keyed by the name the source gave it, which a catalog never renames for a built-in.
+            return self.call_builtin(&entry.key(), args, ctx);
+        }
+        let Some(provider) = self.providers.get(&entry.source) else {
+            return Err(HostError::new(format!("no provider is registered for `{function}`")));
+        };
+        // Everything that runs provider code, including the audit arguments and the truncation
+        // fields, is inside the pipeline's boundary, so a failure there is an audited error.
+        let stop = || ctx.cancel.load(Ordering::Relaxed) || Instant::now() >= ctx.deadline;
+        self.pipeline.run_prepared_until(
+            function,
+            || {
+                self.guard(&entry.source, function, || Prepared {
+                    log_args: provider.log_args(entry, &args),
+                    truncate: provider.truncate(entry),
+                })
+            },
+            || {
+                if !args.is_object() {
+                    return Err(HostError::new(format!("`{function}` takes one argument object")));
+                }
+                self.guard(&entry.source, function, || provider.policy(entry, &args))?
+            },
+            |()| self.guard(&entry.source, function, || provider.budget(entry, &args))?,
+            |()| self.guard(&entry.source, function, || provider.call(entry, &args, ctx))?,
+            &stop,
+        )
+    }
+}
+
+impl ToolHost {
+    /// Runs provider code. A panic is an error of this call without the payload (it may hold
+    /// anything the provider saw, and the script must not read it), and the provider's source is
+    /// disabled for the rest of the task: its state is unknown after a panic, so later calls fail at
+    /// once with `ProviderDisabled`, audited like any call. Rust's default panic hook still prints
+    /// the payload to stderr, the user's terminal. A provider panic is a bug of ader's own code,
+    /// so the payload's destructor is trusted not to panic.
+    fn guard<T>(&self, source: &Source, function: &str, f: impl FnOnce() -> T) -> Result<T, HostError> {
+        let disabled = || self.disabled.lock().unwrap_or_else(PoisonError::into_inner);
+        if disabled().contains(source) {
+            let mut err = HostError::new(format!(
+                "the tool provider for `{function}` panicked earlier and is disabled for this task"
+            ));
+            err.name = "ProviderDisabled".into();
+            return Err(err);
+        }
+        catch_unwind(AssertUnwindSafe(f)).map_err(|_| {
+            disabled().insert(source.clone());
+            let mut err = HostError::new(format!(
+                "host function `{function}` panicked; its tool provider is disabled for this task"
+            ));
+            err.name = "ProviderPanic".into();
+            err
+        })
+    }
+}
+
+impl ToolHost {
+    fn call_builtin(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError> {
         let sb = &self.sandbox;
         let limit = self.limit;
-        let call = |spec: &Spec, truncate| Call { function, log_args: args::log_args(spec, &args), truncate };
+        let call = |spec: &Spec, truncate| Call {
+            function,
+            log_args: args::log_args(spec, &args, self.pipeline.redactor()),
+            truncate,
+        };
         match function {
             "fs.read" => self.pipeline.run(
                 &call(&fs::READ, &[]),
@@ -134,7 +347,7 @@ impl Host for ToolHost {
                     files: self.spills(),
                     redactor: self.pipeline.redactor(),
                     truncate_bytes: self.pipeline.truncate_bytes(),
-                    spill: &self.spill,
+                    spill: self.spills().budget(),
                 };
                 self.pipeline.run(
                     &call(&exec::EXEC, &EXEC_TRUNCATE),
@@ -143,28 +356,47 @@ impl Host for ToolHost {
                     |r| exec::body(r, &env, ctx),
                 )
             }
-            other => Err(HostError::new(format!(
-                "unknown host function `{other}`. Available: {}",
-                FUNCTIONS.join(", ")
-            ))),
+            other => Err(HostError::new(format!("`{other}` has no built-in implementation"))),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     #[test]
     fn declarations_name_every_host_function() {
         let dir = tempfile::tempdir().unwrap();
         let host = ToolHost::new(dir.path().to_path_buf(), &Config::default(), Redactor::default()).unwrap();
+        let text = host.catalog().declarations(Config::default().budget.declaration_tokens);
         for name in host.functions() {
             let method = name.rsplit('.').next().unwrap_or(&name);
-            assert!(DECLARATIONS.contains(&format!("{method}(args")), "{name} is not declared");
+            assert!(text.contains(&format!("{method}(args")), "{name} is not declared");
             if let Some((object, _)) = name.split_once('.') {
-                assert!(DECLARATIONS.contains(&format!("{object}: {{")), "{object} is not declared");
+                assert!(text.contains(&format!("{object}: {{")), "{object} is not declared");
             }
+        }
+    }
+
+    #[test]
+    fn builtin_names_and_argument_keys_match_the_host() {
+        let catalog = ToolCatalog::builtin();
+        let ids: BTreeSet<_> = catalog.ids().into_iter().collect();
+        let expected = ["fs.read", "fs.write", "fs.remove", "fs.rename", "fs.list", "exec"];
+        assert_eq!(ids, expected.iter().map(|s| (*s).to_owned()).collect());
+        for spec in [fs::READ, fs::WRITE, fs::LIST, fs::RENAME, fs::REMOVE, exec::EXEC] {
+            let entry = catalog.get(spec.function).unwrap();
+            let keys: BTreeSet<_> = entry
+                .signatures()
+                .flat_map(|sig| {
+                    sig.input_schema["properties"].as_object().unwrap().keys().cloned().collect::<Vec<_>>()
+                })
+                .collect();
+            let known: BTreeSet<_> = spec.known.iter().map(|k| (*k).to_owned()).collect();
+            assert_eq!(keys, known, "{}", spec.function);
         }
     }
 }

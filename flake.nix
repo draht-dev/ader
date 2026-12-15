@@ -7,11 +7,28 @@
     let
       systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
       forAll = f: nixpkgs.lib.genAttrs systems (s: f nixpkgs.legacyPackages.${s});
+      cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
     in {
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {
           packages = with pkgs; [ cargo rustc clippy rustfmt rust-analyzer ];
         };
       });
+
+      # Reproducible static (musl) build for the host's Linux architecture:
+      # `nix build .#ader-static`. Not offered on darwin, which cannot link fully static.
+      packages = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (system:
+        let static = nixpkgs.legacyPackages.${system}.pkgsStatic; in {
+          ader-static = static.rustPlatform.buildRustPackage {
+            pname = "ader";
+            version = cargoToml.workspace.package.version;
+            src = nixpkgs.lib.cleanSource ./.;
+            cargoLock.lockFile = ./Cargo.lock;
+            cargoBuildFlags = [ "--package" "ader" ];
+            doCheck = false;
+            stripAllList = [ "bin" ];
+            meta.mainProgram = "ader";
+          };
+        });
     };
 }

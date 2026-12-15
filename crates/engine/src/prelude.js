@@ -55,7 +55,8 @@
 		const json = storeGet(key);
 		return json === undefined ? undefined : parse(json);
 	};
-	globals.api = () => names.slice();
+	// Keep the original synchronous index; detailed lookups use the host's catalog.
+	globals.api = (...args) => args.length ? invoke("@api", { names: args.flat() }) : names.slice();
 
 	// Host calls run synchronously when invoked; the promise only carries the outcome.
 	function invoke(name, args) {
