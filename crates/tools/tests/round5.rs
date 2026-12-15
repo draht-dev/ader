@@ -496,3 +496,34 @@ fn discovery_is_not_a_success_when_masking_runs_past_the_deadline() {
     let err = result.unwrap_err();
     assert!(err.message.contains("deadline passed or the task was cancelled"), "{}", err.message);
 }
+
+#[test]
+fn exec_keeps_the_truncation_metadata_the_host_made_for_both_streams() {
+    let plain = "head -c 1025 /dev/zero | tr '\\0' 'o'";
+    let masked = "{ printf abcdefgh; head -c 1016 /dev/zero | tr '\\0' 'e'; }";
+    // The mask makes the cut stream 1,026 bytes: the pipeline sees it as over the limit too.
+    for (out, err, allowance) in [(plain, masked, 4096), (masked, plain, 4096), (plain, masked, 1025)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.allow.exec = vec!["sh".to_owned()];
+        config.hooks.truncate_kb = 1;
+        let host = ToolHost::new(dir.path().to_path_buf(), &config, Redactor::new(["abcdefgh".to_owned()]))
+            .unwrap()
+            .with_spill_budget(allowance);
+        let script = format!("{out}; {err} >&2");
+        let result = call(&host, "exec", json!({"cmd": "sh", "args": ["-c", script]})).unwrap();
+        let files = spill_files(&host);
+        let keys = ["full_output", "stderr_full_output"].iter().filter(|k| result.get(**k).is_some()).count();
+        // Every file that exists is reported, with its omitted count.
+        assert_eq!(files, keys, "{result}");
+        for (file, omitted) in
+            [("full_output", "omitted_bytes"), ("stderr_full_output", "stderr_omitted_bytes")]
+        {
+            assert!(result.get(omitted).is_some(), "{omitted} missing: {result}");
+            let _ = file;
+        }
+        if allowance >= 4096 {
+            assert_eq!(files, 2, "{result}");
+        }
+    }
+}

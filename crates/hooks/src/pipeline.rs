@@ -45,6 +45,13 @@ pub struct Prepared<'a> {
 /// Longest `field` and `prefix` of a [`TruncateField`] that is accepted.
 const MAX_DESCRIPTOR_BYTES: usize = 128;
 
+/// How a call is run: when to give up, and whether its function is ader's own.
+#[derive(Clone, Copy)]
+struct Origin<'s> {
+    stop: &'s dyn Fn() -> bool,
+    host_made: bool,
+}
+
 /// Runs host calls in this order: policy, budget, function, redact, truncate, log.
 /// The order is fixed and not configurable.
 #[derive(Debug)]
@@ -98,7 +105,15 @@ impl Pipeline {
         body: impl FnOnce(P) -> Result<Value, HostError>,
     ) -> Result<Value, HostError> {
         let prepare = || Ok(Prepared { log_args: call.log_args.clone(), truncate: call.truncate });
-        self.run_prepared(call.function, prepare, policy, budget, body)
+        // The function is the host's own: the metadata it already put in the result is its own.
+        self.run_inner(
+            call.function,
+            prepare,
+            policy,
+            budget,
+            body,
+            Origin { stop: &|| false, host_made: true },
+        )
     }
 
     /// Like [`Pipeline::run`], for a call whose audit arguments and truncation fields come from code
@@ -129,6 +144,22 @@ impl Pipeline {
         body: impl FnOnce(P) -> Result<Value, HostError>,
         stop: &dyn Fn() -> bool,
     ) -> Result<Value, HostError> {
+        self.run_inner(function, prepare, policy, budget, body, Origin { stop, host_made: false })
+    }
+
+    /// `host_made`: the function is ader's own, so truncation metadata in its result is the
+    /// host's and is kept; otherwise the function's source is untrusted and the host's cuts replace
+    /// any such keys it supplied.
+    fn run_inner<'a, P>(
+        &self,
+        function: &str,
+        prepare: impl FnOnce() -> Result<Prepared<'a>, HostError>,
+        policy: impl FnOnce() -> Result<P, HostError>,
+        budget: impl FnOnce(&P) -> Result<(), HostError>,
+        body: impl FnOnce(P) -> Result<Value, HostError>,
+        how: Origin<'_>,
+    ) -> Result<Value, HostError> {
+        let Origin { stop, host_made } = how;
         let started = Instant::now();
         let mut prepared = None;
         // A panic is an error of this call, logged like any other; its payload may hold anything the
@@ -149,7 +180,7 @@ impl Pipeline {
                 let truncate = prepared.as_ref().map_or(&[][..], |p| p.truncate);
                 // Redacting a large result takes time: a result is not returned as a success
                 // after the deadline or a cancel, whichever step it was reached in.
-                match self.truncate(&mut value, truncate, stop) {
+                match self.truncate(&mut value, truncate, stop, host_made) {
                     Ok(()) if stop() => Err(self.redact_error(stopped())),
                     Ok(()) => Ok(value),
                     Err(err) => Err(self.redact_error(err)),
@@ -200,6 +231,7 @@ impl Pipeline {
         value: &mut Value,
         fields: &[TruncateField<'_>],
         stop: &dyn Fn() -> bool,
+        host_made: bool,
     ) -> Result<(), HostError> {
         // When any field is cut, the metadata the host reports is the host's alone: every reserved
         // key a provider supplied, of every field, goes, and the cuts below set what is true.
@@ -209,7 +241,7 @@ impl Pipeline {
                 value.get(&*field).and_then(Value::as_str).is_some_and(|t| t.len() > self.truncate_bytes)
             })
         };
-        if cuts(value) {
+        if !host_made && cuts(value) {
             if let Some(map) = value.as_object_mut() {
                 map.remove("truncated");
                 for f in fields {
