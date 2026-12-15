@@ -23,9 +23,9 @@ pub struct Sandbox {
     write_names: Vec<String>,
     /// The directory of the global config file, symlinks resolved. See [`Sandbox::protect_global_config`].
     global_dir: Option<PathBuf>,
-    /// Every entry met while looking the global file up: each prefix of its path and each hop of every
-    /// symlink on the way, named as `resolve(.., false)` names an entry (the directory above it
-    /// resolved).
+    /// Every entry the kernel walks while looking the global file up: each prefix of its path, each
+    /// hop of every symlink and every directory entered on the way, also one left again through
+    /// `..`. Named as `resolve(.., false)` names an entry (the directory above it resolved).
     lookup: Vec<PathBuf>,
 }
 
@@ -81,6 +81,11 @@ impl Sandbox {
     /// The resolved directory of the global config file, if there is one.
     pub(crate) fn config_dir(&self) -> Option<&Path> {
         self.global_dir.as_deref()
+    }
+
+    /// The real directories among the lookup entries (not links to one).
+    pub(crate) fn lookup_dirs(&self) -> impl Iterator<Item = &Path> {
+        self.lookup.iter().filter(|e| fs::symlink_metadata(e).is_ok_and(|m| m.is_dir())).map(PathBuf::as_path)
     }
 
     /// `path` is part of the global config: its directory or something in it, or an entry of the
@@ -337,10 +342,10 @@ fn canonical(path: &Path, follow_last: bool) -> io::Result<PathBuf> {
     }
 }
 
-/// Every entry met while resolving `file` the way the kernel does, named as it is once the
-/// directory above it is resolved: the prefixes of the path that are not real directories (those
-/// are only ancestors of the rest) and, for each symlink, the entries of
-/// its target (so every hop of a chain). A part that does not exist yet counts too.
+/// Every entry the kernel walks while resolving `file`, named as it is once the
+/// directory above it is resolved: each prefix of the path as spelled, each symlink hop and every
+/// directory entered while resolving a link target, also one that only leads to a `..`. A part that
+/// does not exist yet counts too.
 fn lookup_chain(file: &Path) -> io::Result<Vec<PathBuf>> {
     const MAX_LINKS: usize = 40;
     let names = |path: &Path| -> VecDeque<OsString> {
@@ -358,10 +363,7 @@ fn lookup_chain(file: &Path) -> io::Result<Vec<PathBuf>> {
         }
         let entry = resolved.join(&name);
         let meta = fs::symlink_metadata(&entry);
-        // An existing real directory is only an ancestor of what comes next: its other entries are free.
-        if !meta.as_ref().is_ok_and(fs::Metadata::is_dir) {
-            chain.push(entry.clone());
-        }
+        chain.push(entry.clone());
         match meta {
             Ok(meta) if meta.file_type().is_symlink() => {
                 links += 1;
@@ -386,6 +388,16 @@ fn lookup_chain(file: &Path) -> io::Result<Vec<PathBuf>> {
     }
     chain.sort();
     chain.dedup();
+    // A real directory with another entry of the chain below it is only an ancestor of that entry
+    // (`holds_config` covers it) and its other entries are free. One with nothing of the chain
+    // below it (it was entered and left again through `..`) stays: removing it breaks the walk.
+    let real_dir = |p: &PathBuf| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    let keep: Vec<bool> = chain
+        .iter()
+        .map(|p| !real_dir(p) || !chain.iter().any(|other| other != p && other.starts_with(p)))
+        .collect();
+    let mut keep = keep.into_iter();
+    chain.retain(|_| keep.next().unwrap_or(true));
     Ok(chain)
 }
 

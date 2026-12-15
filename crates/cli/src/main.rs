@@ -113,9 +113,9 @@ fn run(options: Options) -> ExitCode {
     };
     let mut config = match Config::load_layered(global.as_deref(), &root) {
         Ok(config) => config,
-        // A project file that loosens the global one is a usage error; one that cannot be read
-        // or parsed keeps exit 1.
-        Err(e) => return die(mode, if e.loosens { USAGE_ERROR } else { 1 }, &e, &e),
+        // A project file that loosens the global one, or a global file that cannot be looked up, is a
+        // usage error; one that cannot be read or parsed keeps exit 1.
+        Err(e) => return die(mode, if e.loosens || e.global_lookup { USAGE_ERROR } else { 1 }, &e, &e),
     };
     // The merge compared names; this compares the paths they resolve to (symlinks).
     if let Err(message) = ToolHost::check_floor(&root, &config) {

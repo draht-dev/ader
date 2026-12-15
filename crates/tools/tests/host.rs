@@ -1825,3 +1825,74 @@ fn an_ordinary_directory_that_holds_the_lookup_link_cannot_be_moved_or_removed()
     let s = LookupSetup::new(&["box"], &[("box/cfg", "../real/ader")], "box/cfg/ader.toml");
     s.refuses(&[remove("up/box"), rename("up/box", "up/moved"), rename("up/other", "up/box")]);
 }
+
+// A link target may go into a real directory and back out through `..`; the kernel walks that
+// directory too, so removing it dangles the link and the next load silently uses the defaults.
+
+/// `<base>/store/ader.toml` is the global file reached through `links` (name, target relative to the
+/// link's directory, or absolute with `{root}`); `dirs` are real directories.
+fn dotdot_setup(dirs: &[&str], links: &[(&str, &str)], global: &str) -> LookupSetup {
+    let mut all = vec!["store"];
+    all.extend_from_slice(dirs);
+    let s = LookupSetup::new(&all, &[], global);
+    let root = s.base.path().canonicalize().unwrap();
+    fs::write(root.join("store/ader.toml"), "[budget]\ntokens = 555\n").unwrap();
+    for (name, target) in links {
+        symlink(target.replace("{root}", root.to_str().unwrap()), root.join(name)).unwrap();
+    }
+    s
+}
+
+#[test]
+fn a_directory_walked_before_a_dotdot_in_a_link_target_cannot_be_changed() {
+    let s = dotdot_setup(&["realdir"], &[("cfg", "realdir/../store")], "cfg/ader.toml");
+    s.refuses(&[
+        remove("up/realdir"),
+        remove("up/cfg"),
+        rename("up/realdir", "up/moved"),
+        rename("up/other", "up/realdir"),
+    ]);
+}
+
+#[test]
+fn every_depth_of_a_dotdot_in_a_link_target_is_protected() {
+    let s = dotdot_setup(&["a/b/c"], &[("cfg", "a/b/c/../../../store")], "cfg/ader.toml");
+    s.refuses(&[
+        remove("up/a"),
+        remove("up/a/b"),
+        remove("up/a/b/c"),
+        rename("up/a/b", "up/a/moved"),
+        rename("up/a/b/c", "up/a/b/moved"),
+        rename("up/other", "up/a/b/c"),
+    ]);
+}
+
+#[test]
+fn a_dotdot_through_a_directory_beside_the_link_is_protected() {
+    let s = dotdot_setup(&["box/inner"], &[("box/cfg", "inner/../../store")], "box/cfg/ader.toml");
+    s.refuses(&[remove("up/box/inner"), rename("up/box/inner", "up/box/moved"), remove("up/box")]);
+}
+
+#[test]
+fn an_absolute_link_target_with_a_dotdot_is_protected() {
+    let s = dotdot_setup(&["realdir"], &[("cfg", "{root}/realdir/../store")], "cfg/ader.toml");
+    s.refuses(&[remove("up/realdir"), rename("up/realdir", "up/moved"), remove("up/cfg")]);
+}
+
+#[test]
+fn a_chain_of_links_that_each_use_a_dotdot_is_protected() {
+    let s = dotdot_setup(&["d1", "d2"], &[("cfg", "d1/../mid"), ("mid", "d2/../store")], "cfg/ader.toml");
+    s.refuses(&[
+        remove("up/d1"),
+        remove("up/d2"),
+        remove("up/mid"),
+        rename("up/d1", "up/moved"),
+        rename("up/d2", "up/moved"),
+    ]);
+}
+
+#[test]
+fn a_dotdot_in_the_global_path_itself_protects_the_directory_it_leaves() {
+    let s = dotdot_setup(&["realdir"], &[], "realdir/../store/ader.toml");
+    s.refuses(&[remove("up/realdir"), rename("up/realdir", "up/moved")]);
+}

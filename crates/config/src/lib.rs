@@ -58,6 +58,9 @@ pub struct ConfigError {
     /// Dotted key, e.g. `budget.max_file_kb`.
     pub field: Option<String>,
     pub message: String,
+    /// The global file could not be looked up: a component of its path is a dangling symlink, a
+    /// symlink loop or cannot be examined. Callers report this like a loosening: with exit 2.
+    pub global_lookup: bool,
     /// The file is valid, but a project value loosens a global rule (see [`Config::load_layered`]). Callers
     /// report this with a different exit code than a file that cannot be parsed.
     pub loosens: bool,
@@ -205,7 +208,9 @@ impl Config {
     }
 
     /// Like [`Config::load`], but `global_file` (see [`global_config_file`]) is read first and
-    /// the project file may only narrow it. A missing file is a layer with no opinion.
+    /// the project file may only narrow it. A global file that is plainly absent is a layer with no
+    /// opinion; a path to it with a dangling symlink, a symlink loop or a component that cannot be
+    /// examined is an error (`global_lookup`), never "no global file".
     pub fn load_layered(global_file: Option<&Path>, project_root: &Path) -> Result<Config, ConfigError> {
         let project_label = Path::new(FILE_NAME);
         let project = read_file(&project_root.join(FILE_NAME), project_label)?
@@ -215,7 +220,10 @@ impl Config {
             layer::check_project(project, project_label)?;
         }
         let global = match global_file {
-            Some(file) => read_file(file, file)?.map(|text| Layer::parse(&text, file)).transpose()?,
+            Some(file) => {
+                layer::check_lookup(file)?;
+                read_file(file, file)?.map(|text| Layer::parse(&text, file)).transpose()?
+            }
             None => None,
         };
         let mut config = match (global, project) {
@@ -272,6 +280,7 @@ fn read_file(path: &Path, label: &Path) -> Result<Option<String>, ConfigError> {
         field: None,
         message: format!("cannot read file: {message}"),
         loosens: false,
+        global_lookup: false,
     };
     // `O_NONBLOCK` keeps the open of a FIFO from waiting for a writer; the type is checked
     // on the descriptor, so nothing can change between the check and the read.
@@ -398,6 +407,7 @@ impl Source<'_> {
             field: field.map(str::to_string),
             message: message.into(),
             loosens: false,
+            global_lookup: false,
         }
     }
 

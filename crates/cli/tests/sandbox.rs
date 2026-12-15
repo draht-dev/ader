@@ -489,3 +489,35 @@ fn a_program_cannot_remove_or_replace_the_global_config_directory_when_it_is_not
         assert_eq!(fs::read_to_string(&global).unwrap(), "[budget]\ntokens = 555\n");
     });
 }
+
+#[test]
+fn a_program_cannot_remove_a_directory_the_global_config_link_walks_through() {
+    each_backend(|backend| {
+        let f = Fixture::new();
+        let p = f.root().canonicalize().unwrap();
+        let base = f.outside().canonicalize().unwrap().join("base");
+        fs::create_dir_all(base.join("realdir")).unwrap();
+        fs::create_dir_all(base.join("store")).unwrap();
+        fs::create_dir_all(base.join("free")).unwrap();
+        fs::write(base.join("store/ader.toml"), "[budget]\ntokens = 555\n").unwrap();
+        // `cfg` goes into `realdir` and back out through `..`: removing `realdir` would dangle it.
+        std::os::unix::fs::symlink("realdir/../store", base.join("cfg")).unwrap();
+        std::os::unix::fs::symlink(&base, p.join("up")).unwrap();
+        let global = base.join("cfg/ader.toml");
+        let h = host(&p, backend, |c| {
+            c.allow.read = vec![".".into(), "up".into()];
+            c.allow.write = vec!["up".into(), "src".into()];
+            c.global_file = Some(global.clone());
+        });
+        for script in ["rmdir up/realdir", "rm -rf up/realdir", "mv up/realdir up/moved", "rm up/cfg"] {
+            let r = sh(&h, script);
+            assert_ne!(code(&r), 0, "{backend:?}: `{script}` worked: {r}");
+        }
+        assert!(base.join("realdir").is_dir(), "{backend:?}");
+        assert!(fs::symlink_metadata(base.join("cfg")).unwrap().file_type().is_symlink(), "{backend:?}");
+        assert_eq!(fs::read_to_string(&global).unwrap(), "[budget]\ntokens = 555\n");
+        // The rest of the write root stays usable.
+        let r = sh(&h, "echo x > up/free/x.txt");
+        assert_eq!(code(&r), 0, "{backend:?}: {r}");
+    });
+}

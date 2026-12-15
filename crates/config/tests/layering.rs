@@ -418,3 +418,101 @@ fn a_project_bwrap_path_is_refused_even_when_the_global_one_does_not_exist() {
     let kept = load(global, "[budget]\ntokens = 5\n").unwrap();
     assert_eq!(kept.sandbox.bwrap_path.as_deref(), Some(Path::new("/nonexistent/dir/bwrap")));
 }
+
+// The lookup path of the global file fails closed: only a plain absence means "no global file".
+
+fn lookup_in(dir: &Path, file: &str) -> Result<Config, ConfigError> {
+    let project = dir.join("project");
+    fs::create_dir_all(&project).unwrap();
+    Config::load_layered(Some(&dir.join(file)), &project)
+}
+
+fn assert_lookup_error(err: &ConfigError, file: &Path, needle: &str) {
+    assert!(err.global_lookup && !err.loosens, "{err}");
+    assert_eq!(err.path, file, "{err}");
+    assert!(err.to_string().contains(needle), "{err}");
+}
+
+#[test]
+fn a_plainly_absent_global_file_loads_without_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::create_dir(root.join("home")).unwrap();
+    std::os::unix::fs::symlink("home", root.join("homelink")).unwrap();
+    // Missing file, missing directories, and a missing file below a link that works.
+    for file in ["home/ader.toml", "nothing/at/all/ader.toml", "homelink/ader/ader.toml"] {
+        let config = lookup_in(&root, file).unwrap_or_else(|e| panic!("{file}: {e}"));
+        assert_eq!(config.budget.tokens, Config::default().budget.tokens, "{file}");
+        assert_eq!(config.global_file, Some(root.join(file)));
+    }
+}
+
+#[test]
+fn a_dangling_link_on_the_way_to_the_global_file_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::os::unix::fs::symlink("missing", root.join("cfg")).unwrap();
+    assert_lookup_error(
+        &lookup_in(&root, "cfg/ader.toml").unwrap_err(),
+        &root.join("cfg/ader.toml"),
+        "dangling",
+    );
+    fs::create_dir(root.join("d")).unwrap();
+    std::os::unix::fs::symlink("../gone.toml", root.join("d/ader.toml")).unwrap();
+    assert_lookup_error(&lookup_in(&root, "d/ader.toml").unwrap_err(), &root.join("d/ader.toml"), "dangling");
+}
+
+#[test]
+fn a_link_that_dangles_after_a_directory_it_walked_was_removed_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::create_dir(root.join("store")).unwrap();
+    fs::write(root.join("store/ader.toml"), "[budget]\ntokens = 555\n").unwrap();
+    fs::create_dir(root.join("realdir")).unwrap();
+    std::os::unix::fs::symlink("realdir/../store", root.join("cfg")).unwrap();
+    assert_eq!(lookup_in(&root, "cfg/ader.toml").unwrap().budget.tokens, 555);
+    fs::remove_dir(root.join("realdir")).unwrap();
+    assert_lookup_error(
+        &lookup_in(&root, "cfg/ader.toml").unwrap_err(),
+        &root.join("cfg/ader.toml"),
+        "dangling",
+    );
+}
+
+#[test]
+fn a_symlink_loop_on_the_way_to_the_global_file_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::os::unix::fs::symlink("b", root.join("a")).unwrap();
+    std::os::unix::fs::symlink("a", root.join("b")).unwrap();
+    std::os::unix::fs::symlink("self", root.join("self")).unwrap();
+    for file in ["a/ader.toml", "self/ader/ader.toml"] {
+        assert_lookup_error(
+            &lookup_in(&root, file).unwrap_err(),
+            &root.join(file),
+            "too many symbolic links",
+        );
+    }
+}
+
+#[test]
+fn a_component_that_cannot_be_examined_is_an_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::create_dir_all(root.join("locked/ader")).unwrap();
+    fs::write(root.join("plain"), "x").unwrap();
+    // A file where a directory is expected cannot be looked into either.
+    assert_lookup_error(
+        &lookup_in(&root, "plain/ader.toml").unwrap_err(),
+        &root.join("plain/ader.toml"),
+        "plain",
+    );
+    fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+    let result = lookup_in(&root, "locked/ader/ader.toml");
+    fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+    if fs::read_dir(root.join("locked")).is_ok() && result.is_ok() {
+        return eprintln!("SKIPPED: permissions are not enforced for this user");
+    }
+    assert_lookup_error(&result.unwrap_err(), &root.join("locked/ader/ader.toml"), "locked");
+}

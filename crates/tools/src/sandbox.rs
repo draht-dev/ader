@@ -853,6 +853,11 @@ pub fn scan(sb: &Sandbox, roots: &[PathBuf], budget: usize, check_links: bool) -
     out.protected.extend(
         sb.config_dir().filter(|d| roots.iter().any(|r| d.starts_with(r)) && d.is_dir()).map(Path::to_owned),
     );
+    // So do the real directories the lookup of the global file walks through (also those it only
+    // enters to leave again through `..`). Not a write root itself: that would end all writing in it.
+    out.protected.extend(
+        sb.lookup_dirs().filter(|d| roots.iter().any(|r| d.starts_with(r) && d != r)).map(Path::to_owned),
+    );
     out.protected.sort();
     out.protected.dedup();
     out.grants.sort();
@@ -1263,6 +1268,21 @@ mod tests {
         assert_eq!(roots, [root.join("settings")]);
         let found = scan(&sb, &roots, 1000, true);
         assert_eq!(found.grants, [root.join("settings/other")]);
+    }
+
+    #[test]
+    fn a_directory_walked_to_reach_a_dotdot_in_the_config_link_is_not_granted_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for d in ["realdir/sub", "store", "other"] {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        fs::write(root.join("store/ader.toml"), "").unwrap();
+        std::os::unix::fs::symlink("realdir/sub/../../store", root.join("cfg")).unwrap();
+        let mut sb = Sandbox::new(&root, &allow(&["."])).unwrap();
+        sb.protect_global_config(&root.join("cfg/ader.toml")).unwrap();
+        let found = scan(&sb, &write_roots(&sb), 1000, true);
+        assert_eq!(found.grants, [root.join("other")]);
     }
 
     #[test]

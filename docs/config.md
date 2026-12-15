@@ -5,13 +5,19 @@ ader reads two files, in this order:
 1. The global file: `$ADER_CONFIG_HOME/ader.toml` if `ADER_CONFIG_HOME` is set (for tests and
    containers; it must be an absolute path, a relative one is refused because it could name a
    directory of the project), else `$XDG_CONFIG_HOME/ader/ader.toml` (an absolute path), else
-   `~/.config/ader/ader.toml`. A missing file is fine.
+   `~/.config/ader/ader.toml`. A file that is plainly absent (nothing there, as for a user who never
+   made one) is fine. A path to it that cannot be looked up is not: a dangling symlink on the way
+   (also one that dangles because a directory its target passed through, e.g. `realdir` in
+   `cfg -> realdir/../store`, was removed), a symlink loop, or a component that cannot be examined
+   (permission denied, a file where a directory is expected) is a configuration error naming the
+   path, and ader exits with code 2 before any model call. It is never read as "no global file":
+   that would silently drop the global rules.
 2. The project file `<project>/ader.toml`.
 
 The global file and the directory it lives in cannot be changed by scripts: `tools.fs.write`,
 `remove` and `rename` refuse them (and anything created in that directory) however the project
 reaches them, also through a symlink named in `allow.write`, and the OS sandbox denies the
-same to programs. The same holds for the path that leads to the file: every symlink on the way (each hop of a chain) and every directory above it cannot be removed, moved, replaced or created over, or the next run would find no global file and load the defaults. A write root that lies above the global directory stays usable beside it. Other projects inherit the global file, so a project must not rewrite it.
+same to programs. The same holds for the path that leads to the file: every entry the kernel walks while resolving it is protected: each prefix of the path, each symlink (each hop of a chain) and every directory entered while resolving a link target, also one that is only passed through on the way to a `..` (`cfg -> realdir/../store` protects `realdir`), and every directory above them. None of these can be removed, moved (as source or destination), replaced or created over, or the next run would find a broken path. A write root that lies above the global directory stays usable beside it. Other projects inherit the global file, so a project must not rewrite it.
 
 Both use the same keys. The global file sets rules for every project; **the project file may
 only narrow them**. A project value that loosens a global one is a configuration error naming

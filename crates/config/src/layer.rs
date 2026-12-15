@@ -4,8 +4,11 @@
 //! field; a project value that loosens a global one is an error naming both files, never a
 //! silent clamp. A field the global file does not set is not constrained.
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 
 use crate::{Config, ConfigError, Floor, Layer, SandboxBackend};
 
@@ -28,6 +31,7 @@ pub fn global_config_file(var: impl Fn(&str) -> Option<OsString>) -> Result<Opti
                     "must be an absolute path (a relative one could name a directory the project controls)"
                         .to_owned(),
                 loosens: false,
+                global_lookup: false,
             });
         }
         return Ok(Some(dir.join(FILE_NAME)));
@@ -50,6 +54,7 @@ pub(crate) fn check_project(project: &Layer, project_path: &Path) -> Result<(), 
             message: "only the global file may set this: a bwrap binary named by a project file would defeat the sandbox"
                 .to_owned(),
             loosens: true,
+            global_lookup: false,
         }),
     }
 }
@@ -157,6 +162,7 @@ impl Merge<'_> {
                             self.global_path.display()
                         ),
                         loosens: true,
+                        global_lookup: false,
                     })
                 }
             },
@@ -220,4 +226,74 @@ fn programs_within(global: &[String], project: &[String]) -> Option<String> {
 
 fn quote<S: AsRef<str>>(items: &[S]) -> String {
     items.iter().map(|i| format!("{:?}", i.as_ref())).collect::<Vec<_>>().join(", ")
+}
+
+/// Walks the path of the global file the way the kernel resolves it and fails closed. Only a first
+/// missing component that is a plain absence (nothing there, and not named by a symlink's target) means
+/// "there is no global file", as for a user who never created one. A dangling symlink (also one that
+/// dangles after a directory its target walked through was removed), a symlink loop and a component
+/// that cannot be examined are errors: loading the defaults instead would silently drop the global
+/// rules.
+pub(crate) fn check_lookup(file: &Path) -> Result<(), ConfigError> {
+    const MAX_LINKS: usize = 40;
+    let error = |message: String| ConfigError {
+        path: file.to_path_buf(),
+        line: None,
+        field: None,
+        message,
+        loosens: false,
+        global_lookup: true,
+    };
+    let names = |path: &Path, from_link: bool| -> VecDeque<(OsString, bool)> {
+        path.components()
+            .filter(|c| !matches!(c, Component::RootDir | Component::Prefix(_) | Component::CurDir))
+            .map(|c| (c.as_os_str().to_owned(), from_link))
+            .collect()
+    };
+    let (mut resolved, mut todo, mut links) = (PathBuf::from("/"), names(file, false), 0);
+    while let Some((name, from_link)) = todo.pop_front() {
+        if name == ".." {
+            resolved.pop();
+            continue;
+        }
+        let entry = resolved.join(&name);
+        match fs::symlink_metadata(&entry) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                links += 1;
+                if links > MAX_LINKS {
+                    return Err(error(format!(
+                        "cannot look up the global file: too many symbolic links (a loop?) on the way, at {}",
+                        entry.display()
+                    )));
+                }
+                let target = fs::read_link(&entry).map_err(|e| {
+                    error(format!(
+                        "cannot look up the global file: cannot read the symbolic link {}: {e}",
+                        entry.display()
+                    ))
+                })?;
+                if target.is_absolute() {
+                    resolved = PathBuf::from("/");
+                }
+                for name in names(&target, true).into_iter().rev() {
+                    todo.push_front(name);
+                }
+            }
+            Ok(_) => resolved = entry,
+            Err(e) if e.kind() == ErrorKind::NotFound && !from_link => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Err(error(format!(
+                    "cannot look up the global file: dangling symbolic link on the way ({} does not exist)",
+                    entry.display()
+                )))
+            }
+            Err(e) => {
+                return Err(error(format!(
+                    "cannot look up the global file: cannot examine {}: {e}",
+                    entry.display()
+                )))
+            }
+        }
+    }
+    Ok(())
 }

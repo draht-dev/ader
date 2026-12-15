@@ -559,6 +559,27 @@ fn a_project_cannot_raise_the_declaration_budget_of_the_global_file() {
 }
 
 #[test]
+fn a_global_path_that_dangles_exits_two_naming_it_and_a_plain_absence_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let cfg = home.path().canonicalize().unwrap().join("cfg");
+    std::os::unix::fs::symlink("gone", &cfg).unwrap();
+    let out = ader(dir.path()).env("ADER_CONFIG_HOME", &cfg).args(["-p", "task"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains(&format!("{}/ader.toml", cfg.display())), "{}", stderr(&out));
+    assert!(stderr(&out).contains("dangling"), "{}", stderr(&out));
+    let json =
+        ader(dir.path()).env("ADER_CONFIG_HOME", &cfg).args(["--mode", "json", "-p", "t"]).output().unwrap();
+    assert_eq!(json.status.code(), Some(2), "{}", stderr(&json));
+    assert_eq!(events(&json)[0]["type"], "error");
+    // Nothing at all there (the user never made the directory) is no global file.
+    let api = mock(vec![text_reply("hi", 10)]);
+    let absent = home.path().join("never/made");
+    let ok = with_mock(dir.path(), &api).env("ADER_CONFIG_HOME", &absent).args(["-p", "t"]).output().unwrap();
+    assert_eq!(ok.status.code(), Some(0), "{}", stderr(&ok));
+}
+
+#[test]
 fn the_global_file_applies_and_a_narrower_project_file_wins() {
     let dir = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
