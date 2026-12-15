@@ -64,6 +64,8 @@ fn response(text: &str, tool_uses: Vec<ToolUse>, stop: StopReason, usage: Usage)
         tool_uses,
         stop_reason: stop,
         usage,
+        known: ader_llm::UsageKnown::ALL,
+        reported_cost_usd: None,
     }
 }
 
@@ -1038,4 +1040,99 @@ fn scripts_of_one_task_share_a_spill_allowance_that_resets_per_task() {
 
     let run = h.run(replies());
     assert!(note(&run, 1).contains("Full output: .ader/tmp/"), "{}", note(&run, 1));
+}
+
+/// A provider with its own price table: only `priced-model` has a price.
+struct Priced(Fake);
+
+impl Provider for Priced {
+    fn send(
+        &self,
+        req: &Request,
+        cancel: &AtomicBool,
+        on_event: &mut dyn FnMut(StreamEvent<'_>),
+    ) -> Result<Response, LlmError> {
+        self.0.send(req, cancel, on_event)
+    }
+
+    fn price(&self, model: &str, usage: &Usage) -> Option<f64> {
+        (model == "priced-model").then_some(usage.input as f64 * 0.001)
+    }
+}
+
+fn run_priced(model: &str, replies: Vec<Result<Response, LlmError>>) -> (Report, Vec<Value>) {
+    let h = Harness::new();
+    let mut config = h.config.clone();
+    config.model.use_ = format!("openai/{model}");
+    let fake = Fake { replies: Mutex::new(replies.into()), seen: Arc::default() };
+    let agent = Agent::new(Box::new(Priced(fake)), Box::new(QuickJs));
+    let task = Task { prompt: "do the task", project_root: h.path(), config: &config, session: true };
+    let report = agent.run(&task, &AtomicBool::new(false), &mut |_| {});
+    let lines = session_lines(&report);
+    (report, lines)
+}
+
+fn unknown(mut r: Response, known: ader_llm::UsageKnown, cost: Option<f64>) -> Result<Response, LlmError> {
+    r.known = known;
+    r.reported_cost_usd = cost;
+    Ok(r)
+}
+
+#[test]
+fn unreported_usage_is_null_in_the_log_and_unknown_in_the_report() {
+    let none = ader_llm::UsageKnown::NONE;
+    let (report, lines) = run_priced("local-model", vec![unknown(done("x"), none, None)]);
+    let assistant = lines.iter().find(|l| l["type"] == "assistant").unwrap();
+    assert_eq!(
+        assistant["usage"],
+        json!({"input": null, "output": null, "cache_read": null, "cache_write": null})
+    );
+    assert_eq!(assistant["cost_usd"], Value::Null);
+    assert_eq!(assistant["cache_hit_rate"], Value::Null);
+    let summary = lines.iter().find(|l| l["type"] == "summary").unwrap();
+    assert_eq!(summary["usage"]["input"], Value::Null);
+    assert_eq!(summary["cost_usd"], Value::Null);
+    assert_eq!(summary["cost_known"], false);
+    assert_eq!(report.usage_known, none);
+    assert_eq!((report.cost_usd, report.cache_hit_rate), (None, None));
+    assert_eq!(lines[0]["provider"], "openai");
+}
+
+#[test]
+fn cache_fields_the_provider_does_not_report_stay_null_while_the_rest_is_counted() {
+    // OpenAI style: tokens and cache reads, no cache writes.
+    let known = ader_llm::UsageKnown { tokens: true, cache_read: true, cache_write: false };
+    let u = Usage { input: 100, output: 10, cache_read: 900, cache_write: 0 };
+    let (report, lines) =
+        run_priced("local-model", vec![unknown(response("x", vec![], StopReason::EndTurn, u), known, None)]);
+    let assistant = lines.iter().find(|l| l["type"] == "assistant").unwrap();
+    assert_eq!(
+        assistant["usage"],
+        json!({"input": 100, "output": 10, "cache_read": 900, "cache_write": null})
+    );
+    assert!((assistant["cache_hit_rate"].as_f64().unwrap() - 0.9).abs() < 1e-9);
+    assert!((report.cache_hit_rate.unwrap() - 0.9).abs() < 1e-9);
+}
+
+#[test]
+fn cost_comes_from_the_price_table_then_from_the_provider() {
+    // Table price wins over a reported cost.
+    let (report, lines) =
+        run_priced("priced-model", vec![unknown(done("x"), ader_llm::UsageKnown::ALL, Some(9.0))]);
+    assert_eq!(report.cost_usd, Some(0.1));
+    assert_eq!(lines.iter().find(|l| l["type"] == "assistant").unwrap()["cost_usd"], 0.1);
+    // No table price: the reported cost, summed over the turns.
+    let replies = vec![
+        unknown(script("t1", "return 1"), ader_llm::UsageKnown::ALL, Some(0.25)),
+        unknown(done("x"), ader_llm::UsageKnown::ALL, Some(0.5)),
+    ];
+    let (report, lines) = run_priced("other-model", replies);
+    assert_eq!(report.cost_usd, Some(0.75));
+    assert_eq!(lines.iter().find(|l| l["type"] == "summary").unwrap()["cost_known"], true);
+    // One turn without a reported cost makes the total unknown rather than understated.
+    let replies = vec![
+        unknown(script("t1", "return 1"), ader_llm::UsageKnown::ALL, Some(0.25)),
+        unknown(done("x"), ader_llm::UsageKnown::ALL, None),
+    ];
+    assert_eq!(run_priced("other-model", replies).0.cost_usd, None);
 }

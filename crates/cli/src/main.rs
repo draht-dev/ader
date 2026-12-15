@@ -12,7 +12,7 @@ use std::sync::Arc;
 use ader_config::Config;
 use ader_core::{Agent, Event, Report, Task};
 use ader_engine::QuickJs;
-use ader_llm::Anthropic;
+use ader_llm::provider_from_env;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::flag;
 
@@ -97,14 +97,7 @@ fn run(options: Options) -> ExitCode {
     if options.effort.is_some() {
         config.model.effort = options.effort;
     }
-    let provider = config.model.use_.split_once('/').map_or("", |(p, _)| p);
-    if provider != "anthropic" {
-        return fail(format!(
-            "unknown provider `{provider}` in `{}`; only `anthropic` is available",
-            config.model.use_
-        ));
-    }
-    let client = match Anthropic::from_env() {
+    let client = match provider_from_env(&config.model.use_) {
         Ok(client) => client,
         Err(e) => return fail(e),
     };
@@ -125,7 +118,7 @@ fn run(options: Options) -> ExitCode {
         return fail("cannot install the signal handler");
     }
 
-    let agent = Agent::new(Box::new(client), Box::new(QuickJs));
+    let agent = Agent::new(client, Box::new(QuickJs));
     let task = Task { prompt: &prompt, project_root: &root, config: &config, session: options.session };
     let report = agent.run(&task, &cancel, &mut |event| progress(&event));
     finish(&report, hangup.load(Ordering::Relaxed))
@@ -182,10 +175,18 @@ fn finish(report: &Report, hangup: bool) -> ExitCode {
 }
 
 fn summary(report: &Report) -> String {
-    let u = &report.usage;
+    let (u, k) = (&report.usage, &report.usage_known);
+    // A count the provider did not report is shown as ?, not as 0.
+    let n = |known: bool, v: u64| if known { v.to_string() } else { "?".to_owned() };
     let mut line = format!(
         "{} turns, {} scripts ({} failed), tokens: input {} cache read {} cache write {} output {}",
-        report.turns, report.scripts, report.scripts_failed, u.input, u.cache_read, u.cache_write, u.output
+        report.turns,
+        report.scripts,
+        report.scripts_failed,
+        n(k.tokens, u.input),
+        n(k.cache_read, u.cache_read),
+        n(k.cache_write, u.cache_write),
+        n(k.tokens, u.output)
     );
     if let Some(rate) = report.cache_hit_rate {
         line.push_str(&format!(", cache hit {:.0}%", rate * 100.0));

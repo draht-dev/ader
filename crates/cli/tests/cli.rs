@@ -80,9 +80,9 @@ fn a_missing_credential_names_the_variables() {
 #[test]
 fn another_provider_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
-    let out = ader(dir.path()).args(["-p", "task", "--model", "openai/gpt"]).output().unwrap();
+    let out = ader(dir.path()).args(["-p", "task", "--model", "bogus/gpt"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr(&out).contains("unknown provider `openai`"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("unknown provider `bogus`"), "{}", stderr(&out));
 }
 
 type Reply = (u16, String, Vec<u8>);
@@ -405,4 +405,168 @@ fn sigterm_keeps_exiting_130() {
     let (out, session, dir) = signal_run("TERM");
     assert_eq!(out.status.code(), Some(130), "{}", stderr(&out));
     assert_clean_shutdown(&out, &session, dir.path());
+}
+
+fn chat(events: &[Value]) -> Reply {
+    let mut text: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+    text.push_str("data: [DONE]\n\n");
+    (200, "text/event-stream".into(), text.into_bytes())
+}
+
+fn chat_chunk(delta: Value, finish: Option<&str>) -> Value {
+    json!({"id": "chatcmpl-1", "model": "x", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+}
+
+/// A turn in which the model calls `codemode` with `arguments` (raw text, split in two
+/// fragments), reported with OpenRouter-style usage.
+fn chat_script(arguments: &str, prompt: u64) -> Reply {
+    let (a, b) = arguments.split_at(arguments.len() / 2);
+    let fragment = |id: Option<&str>, args: &str| {
+        let mut call = json!({"index": 0, "function": {"arguments": args}});
+        if let Some(id) = id {
+            call["id"] = json!(id);
+            call["function"]["name"] = json!("codemode");
+        }
+        json!({"tool_calls": [call]})
+    };
+    chat(&[
+        chat_chunk(fragment(Some("call_1"), a), None),
+        chat_chunk(fragment(None, b), None),
+        chat_chunk(json!({}), Some("tool_calls")),
+        json!({"id": "chatcmpl-1", "choices": [], "usage": {"prompt_tokens": prompt, "completion_tokens": 20,
+            "cost": 0.001, "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 50}}}),
+    ])
+}
+
+fn chat_text(text: &str, prompt: u64, cached: u64) -> Reply {
+    chat(&[
+        chat_chunk(json!({"content": text}), None),
+        chat_chunk(json!({}), Some("stop")),
+        json!({"id": "chatcmpl-1", "choices": [], "usage": {"prompt_tokens": prompt, "completion_tokens": 7,
+            "cost": 0.002, "prompt_tokens_details": {"cached_tokens": cached, "cache_write_tokens": 0}}}),
+    ])
+}
+
+fn with_openrouter(dir: &Path, mock: &Mock) -> Command {
+    let mut cmd = ader(dir);
+    cmd.env("OPENROUTER_BASE_URL", &mock.url).env("OPENROUTER_API_KEY", KEY);
+    cmd
+}
+
+fn session_lines(dir: &Path) -> Vec<Value> {
+    let sessions = dir.join(".ader/sessions");
+    let file = fs::read_dir(sessions).unwrap().next().unwrap().unwrap().path();
+    fs::read_to_string(file).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+
+#[test]
+fn end_to_end_with_an_openai_compatible_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let code = "await tools.fs.write({ path: 'out.txt', content: 'written' }); return 'ok'";
+    let api =
+        mock(vec![chat_script(&json!({"code": code}).to_string(), 150), chat_text("All done.", 220, 150)]);
+    let out = with_openrouter(dir.path(), &api)
+        .args(["-p", "write out.txt", "--model", "openrouter/vendor/some-model", "--effort", "high"])
+        .output()
+        .unwrap();
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "All done.\n");
+    assert_eq!(fs::read_to_string(dir.path().join("out.txt")).unwrap(), "written");
+    // input = prompt - cached - written: 100 + 70, cache read 150, write 50, output 27.
+    let summary = stderr(&out).lines().last().unwrap().to_owned();
+    for needle in ["2 turns", "input 170", "cache read 150", "cache write 50", "output 27", "cost $0.0030"] {
+        assert!(summary.contains(needle), "missing `{needle}` in: {summary}");
+    }
+
+    let bodies = api.bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 2);
+    // The model name is the part after `openrouter/`; one tool; effort in OpenRouter's form.
+    assert_eq!(bodies[0]["model"], "vendor/some-model");
+    assert_eq!(bodies[0]["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(bodies[0]["tools"][0]["function"]["name"], "codemode");
+    assert_eq!(bodies[0]["reasoning"], json!({"effort": "high"}));
+    assert_eq!(bodies[0]["stream_options"], json!({"include_usage": true}));
+    // The second request replays the call and answers it under the same id.
+    let msgs = bodies[1]["messages"].as_array().unwrap();
+    let roles: Vec<&str> = msgs.iter().map(|m| m["role"].as_str().unwrap()).collect();
+    assert_eq!(roles, ["system", "user", "assistant", "tool"]);
+    assert_eq!(msgs[2]["tool_calls"][0]["id"], "call_1");
+    assert_eq!(msgs[3]["tool_call_id"], "call_1");
+    assert_eq!(&bodies[0]["messages"].as_array().unwrap()[..2], &msgs[..2]);
+
+    let lines = session_lines(dir.path());
+    assert_eq!(lines[0]["provider"], "openrouter");
+    assert_eq!(lines[0]["model"], "vendor/some-model");
+    let turns: Vec<&Value> = lines.iter().filter(|l| l["type"] == "assistant").collect();
+    assert_eq!(turns[0]["usage"], json!({"input": 100, "output": 20, "cache_read": 0, "cache_write": 50}));
+    assert_eq!(turns[1]["usage"], json!({"input": 70, "output": 7, "cache_read": 150, "cache_write": 0}));
+    assert_eq!(turns[0]["cost_usd"], 0.001);
+    assert_eq!(turns[0]["prefix_hash"], turns[1]["prefix_hash"]);
+}
+
+#[test]
+fn malformed_arguments_reach_the_model_as_a_failed_script() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = mock(vec![chat_script("{\"code\": \"return 1", 100), chat_text("Sorry.", 120, 0)]);
+    let out =
+        with_openrouter(dir.path(), &api).args(["-p", "go", "--model", "openrouter/a/b"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stderr(&out).contains("script 1 failed"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("1 scripts (1 failed)"), "{}", stderr(&out));
+    let bodies = api.bodies.lock().unwrap();
+    let tool = &bodies[1]["messages"].as_array().unwrap()[3];
+    assert_eq!(tool["role"], "tool");
+    assert_eq!(tool["tool_call_id"], "call_1");
+    let content = tool["content"].as_str().unwrap();
+    assert!(content.contains("not valid JSON") && content.contains("return 1"), "{content}");
+}
+
+#[test]
+fn missing_usage_is_shown_as_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let api =
+        mock(vec![chat(&[chat_chunk(json!({"content": "hi"}), None), chat_chunk(json!({}), Some("stop"))])]);
+    let out = ader(dir.path())
+        .env("OPENAI_COMPAT_BASE_URL", &api.url)
+        .args(["-p", "go", "--model", "openai-compat/local"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let summary = stderr(&out).lines().last().unwrap().to_owned();
+    assert!(summary.contains("input ? cache read ? cache write ? output ?"), "{summary}");
+    assert!(!summary.contains("cost $"), "{summary}");
+    let turn = session_lines(dir.path()).into_iter().find(|l| l["type"] == "assistant").unwrap();
+    assert_eq!(
+        turn["usage"],
+        json!({"input": null, "output": null, "cache_read": null, "cache_write": null})
+    );
+}
+
+#[test]
+fn credentials_come_from_the_environment_of_the_chosen_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    for (model, var) in [
+        ("openai/gpt-4o", "OPENAI_API_KEY"),
+        ("openrouter/a/b", "OPENROUTER_API_KEY"),
+        ("openai-compat/m", "OPENAI_COMPAT_BASE_URL"),
+    ] {
+        // Another provider's key must not be picked up.
+        let out = ader(dir.path())
+            .env("ANTHROPIC_API_KEY", KEY)
+            .args(["-p", "task", "--model", model])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{model}");
+        assert!(stderr(&out).contains(var), "{model}: {}", stderr(&out));
+    }
+}
+
+#[test]
+fn a_base_url_in_ader_toml_is_not_a_setting() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("ader.toml"), "[model]\nbase_url = \"http://127.0.0.1:1\"\n").unwrap();
+    let out = ader(dir.path()).args(["-p", "task"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("base_url"), "{}", stderr(&out));
 }

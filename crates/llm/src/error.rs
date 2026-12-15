@@ -8,6 +8,9 @@ use crate::Usage;
 pub enum LlmError {
     /// Neither `ANTHROPIC_API_KEY` nor `ANTHROPIC_AUTH_TOKEN` is set.
     MissingCredentials,
+    /// A provider cannot be set up from the model string and the environment: unknown
+    /// provider, missing key or base URL variable, malformed base URL. Never carries a key.
+    Setup(String),
     /// HTTP 401 or 403.
     Auth(String),
     /// HTTP 429 that a later attempt can succeed. `retry_after` is capped at one day.
@@ -45,6 +48,7 @@ impl fmt::Display for LlmError {
             Self::MissingCredentials => {
                 f.write_str("no credentials: set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN")
             }
+            Self::Setup(m) => f.write_str(m),
             Self::Auth(m) => write!(f, "authentication failed: {m}"),
             Self::RateLimited { retry_after: Some(d) } => {
                 write!(f, "rate limited, retry after {}s", d.as_secs())

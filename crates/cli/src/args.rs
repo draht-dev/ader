@@ -13,7 +13,9 @@ ader runs a coding agent with exactly one tool, `codemode`, in a project directo
 Options:
   -p, --print <task>     Run the task and print the final answer ('-' reads it from stdin)
   -C <dir>               Project root (default: current directory)
-      --model <p/id>     Model as provider/id, overrides model.use (e.g. anthropic/claude-haiku-5-5)
+      --model <p/id>     Model as provider/id, overrides model.use (anthropic/claude-haiku-5-5, openai/<model>,
+                         openrouter/<vendor>/<model>, openai-compat/<model>); keys and base URLs
+                         come from the environment (README: Providers)
       --effort <level>   Effort: low, medium, high, xhigh or max
       --no-session       Do not write a session log to .ader/sessions/
   -V, --version          Print the version

@@ -1,0 +1,824 @@
+//! The OpenAI-compatible provider against a canned HTTP server on localhost. No network.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use ader_llm::{
+    LlmError, Message, OpenAi, OpenAiFlavor, Provider, Request, Response, StopReason, StreamEvent,
+    SystemBlock, Tool, Usage, UsageKnown,
+};
+use serde_json::{json, Value};
+
+const KEY: &str = "sk-SECRET-openai-key-123";
+
+struct Recorded {
+    headers: HashMap<String, String>,
+    body: Value,
+    raw: Vec<u8>,
+}
+
+struct Reply {
+    status: u16,
+    headers: Vec<(&'static str, String)>,
+    chunks: Vec<Vec<u8>>,
+    stall: Duration,
+}
+
+impl Reply {
+    fn sse(chunks: Vec<Vec<u8>>) -> Self {
+        Reply {
+            status: 200,
+            headers: vec![("content-type", "text/event-stream".into())],
+            chunks,
+            stall: Duration::ZERO,
+        }
+    }
+    fn error(status: u16, body: Value) -> Self {
+        Reply {
+            status,
+            headers: vec![("content-type", "application/json".into())],
+            chunks: vec![body.to_string().into_bytes()],
+            stall: Duration::ZERO,
+        }
+    }
+    fn with_header(mut self, k: &'static str, v: &str) -> Self {
+        self.headers.push((k, v.into()));
+        self
+    }
+}
+
+struct Mock {
+    url: String,
+    seen: Arc<Mutex<Vec<Recorded>>>,
+}
+
+impl Mock {
+    fn start(replies: Vec<Reply>) -> Mock {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        thread::spawn(move || {
+            for reply in replies {
+                let Ok((mut conn, _)) = listener.accept() else { return };
+                if let Some(rec) = read_request(&mut conn) {
+                    seen2.lock().unwrap().push(rec);
+                }
+                let _ = write_reply(&mut conn, &reply);
+            }
+            // Surplus attempts are recorded and dropped without a reply.
+            while let Ok((mut conn, _)) = listener.accept() {
+                if let Some(rec) = read_request(&mut conn) {
+                    seen2.lock().unwrap().push(rec);
+                }
+            }
+        });
+        Mock { url, seen }
+    }
+
+    fn client(&self) -> OpenAi {
+        OpenAi::new(OpenAiFlavor::OpenAi, self.url.clone(), Some(KEY.into()))
+            .with_retry_backoff(Duration::from_millis(5))
+    }
+
+    fn requests(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+
+    fn nth(&self, n: usize) -> (HashMap<String, String>, Value, Vec<u8>) {
+        let seen = self.seen.lock().unwrap();
+        (seen[n].headers.clone(), seen[n].body.clone(), seen[n].raw.clone())
+    }
+}
+
+fn read_request(conn: &mut TcpStream) -> Option<Recorded> {
+    let mut data = Vec::new();
+    let mut byte = [0u8; 1];
+    while !data.ends_with(b"\r\n\r\n") {
+        if conn.read(&mut byte).ok()? == 0 {
+            break;
+        }
+        data.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&data).into_owned();
+    let headers: HashMap<String, String> = head
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_owned()))
+        .collect();
+    let len: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut body = vec![0u8; len];
+    conn.read_exact(&mut body).ok()?;
+    Some(Recorded { headers, body: serde_json::from_slice(&body).ok()?, raw: body })
+}
+
+fn write_reply(conn: &mut TcpStream, r: &Reply) -> std::io::Result<()> {
+    conn.set_nodelay(true)?;
+    let mut head = format!("HTTP/1.1 {} X\r\nconnection: close\r\n", r.status);
+    for (k, v) in &r.headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    conn.write_all(head.as_bytes())?;
+    for c in &r.chunks {
+        conn.write_all(c)?;
+        conn.flush()?;
+        thread::sleep(Duration::from_millis(2));
+    }
+    thread::sleep(r.stall);
+    Ok(())
+}
+
+fn data(events: &[Value]) -> Vec<u8> {
+    events.iter().map(|e| format!("data: {e}\n\n")).collect::<String>().into_bytes()
+}
+
+fn done() -> Vec<u8> {
+    b"data: [DONE]\n\n".to_vec()
+}
+
+fn chunk(delta: Value, finish: Option<&str>) -> Value {
+    json!({"id": "chatcmpl-1", "object": "chat.completion.chunk", "model": "gpt-4o-mini-2024-07-18",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+}
+
+fn usage_chunk(usage: Value) -> Value {
+    json!({"id": "chatcmpl-1", "object": "chat.completion.chunk", "model": "gpt-4o-mini-2024-07-18",
+        "choices": [], "usage": usage})
+}
+
+fn text_stream(parts: &[&str]) -> Vec<Value> {
+    let mut ev = vec![chunk(json!({"role": "assistant", "content": ""}), None)];
+    for p in parts {
+        ev.push(chunk(json!({"content": p}), None));
+    }
+    ev.push(chunk(json!({}), Some("stop")));
+    ev.push(usage_chunk(json!({
+        "prompt_tokens": 2006, "completion_tokens": 7, "total_tokens": 2013,
+        "prompt_tokens_details": {"cached_tokens": 1920}})));
+    ev
+}
+
+fn call_fragment(index: u64, id: Option<&str>, name: Option<&str>, args: &str) -> Value {
+    let mut call = json!({"index": index, "function": {"arguments": args}});
+    if let Some(id) = id {
+        call["id"] = json!(id);
+        call["type"] = json!("function");
+    }
+    if let Some(name) = name {
+        call["function"]["name"] = json!(name);
+    }
+    json!({"tool_calls": [call]})
+}
+
+fn request() -> Request {
+    Request {
+        model: "gpt-4o-mini".into(),
+        system: vec![],
+        tool: Tool {
+            name: "codemode".into(),
+            description: "Run code".into(),
+            input_schema: json!({"type": "object", "properties": {"code": {"type": "string"}}}),
+        },
+        messages: vec![Message::User { text: "hi".into(), cache: false }],
+        max_tokens: 1024,
+        effort: None,
+    }
+}
+
+fn run(client: &OpenAi, req: &Request) -> (Result<Response, LlmError>, Vec<String>) {
+    let cancel = AtomicBool::new(false);
+    let mut events = Vec::new();
+    let r = client.send(req, &cancel, &mut |e| {
+        events.push(match e {
+            StreamEvent::TextDelta(t) => format!("text:{t}"),
+            StreamEvent::ToolUseStart { name } => format!("start:{name}"),
+            StreamEvent::ToolInputDelta(d) => format!("input:{d}"),
+        })
+    });
+    (r, events)
+}
+
+#[test]
+fn streams_text_and_reads_the_terminal_usage_chunk() {
+    let mock = Mock::start(vec![Reply::sse(vec![data(&text_stream(&["Hel", "lo"])), done()])]);
+    let (r, events) = run(&mock.client(), &request());
+    let r = r.unwrap();
+    assert_eq!(r.text, "Hello");
+    assert_eq!(r.stop_reason, StopReason::EndTurn);
+    assert_eq!(r.id, "chatcmpl-1");
+    assert_eq!(r.blocks, vec![json!({"type": "text", "text": "Hello"})]);
+    assert_eq!(events, ["text:Hel", "text:lo"]);
+    // prompt_tokens includes the cached part: no double counting.
+    assert_eq!(r.usage, Usage { input: 86, output: 7, cache_read: 1920, cache_write: 0 });
+    assert_eq!(r.known, UsageKnown { tokens: true, cache_read: true, cache_write: false });
+    assert_eq!(r.reported_cost_usd, None);
+}
+
+#[test]
+fn credentials_and_headers_on_the_wire() {
+    let mock = Mock::start(vec![Reply::sse(vec![data(&text_stream(&["x"])), done()])]);
+    run(&mock.client(), &request()).0.unwrap();
+    let (headers, body, _) = mock.nth(0);
+    assert_eq!(headers["authorization"], format!("Bearer {KEY}"));
+    assert_eq!(headers["accept"], "text/event-stream");
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["stream_options"], json!({"include_usage": true}));
+    assert_eq!(body["model"], "gpt-4o-mini");
+}
+
+#[test]
+fn no_key_sends_no_authorization_header() {
+    let mock = Mock::start(vec![Reply::sse(vec![data(&text_stream(&["x"])), done()])]);
+    let client = OpenAi::new(OpenAiFlavor::Compatible, mock.url.clone(), None);
+    run(&client, &request()).0.unwrap();
+    assert!(!mock.nth(0).0.contains_key("authorization"));
+}
+
+#[test]
+fn the_key_is_never_printed() {
+    let client = OpenAi::new(OpenAiFlavor::OpenAi, "http://x/v1".into(), Some(KEY.into()));
+    assert!(!format!("{client:?}").contains("SECRET"));
+}
+
+#[test]
+fn request_body_has_exactly_one_function_tool_named_codemode() {
+    let mut req = request();
+    req.system = vec![
+        SystemBlock { text: "stable".into(), cache: true },
+        SystemBlock { text: "volatile".into(), cache: true },
+    ];
+    let mock = Mock::start(vec![Reply::sse(vec![data(&text_stream(&["x"])), done()])]);
+    run(&mock.client(), &req).0.unwrap();
+    let (_, body, _) = mock.nth(0);
+    let tools = body["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(
+        tools[0],
+        json!({"type": "function", "function": {
+            "name": "codemode", "description": "Run code",
+            "parameters": {"type": "object", "properties": {"code": {"type": "string"}}}}})
+    );
+    // One system message first; no cache breakpoints of any kind.
+    assert_eq!(body["messages"][0], json!({"role": "system", "content": "stable\n\nvolatile"}));
+    assert_eq!(body["messages"][1], json!({"role": "user", "content": "hi"}));
+    assert!(!body.to_string().contains("cache_control"));
+    assert_eq!(body["max_completion_tokens"], 1024);
+    assert!(body.get("tool_choice").is_none());
+}
+
+#[test]
+fn tool_call_fragments_split_across_chunks_are_assembled() {
+    let args = json!({"code": "return 'a\\nb'"}).to_string();
+    let (a, b) = args.split_at(7);
+    let (b, c) = b.split_at(9);
+    let ev = vec![
+        chunk(json!({"role": "assistant", "content": null}), None),
+        chunk(call_fragment(0, Some("call_abc"), Some("codemode"), ""), None),
+        chunk(call_fragment(0, None, None, a), None),
+        chunk(call_fragment(0, None, None, b), None),
+        chunk(call_fragment(0, None, None, c), None),
+        chunk(json!({}), Some("tool_calls")),
+        usage_chunk(json!({"prompt_tokens": 10, "completion_tokens": 5})),
+    ];
+    // The bytes are cut inside events and inside the JSON of a fragment, too.
+    let bytes: Vec<u8> = data(&ev).into_iter().chain(done()).collect();
+    let chunks = bytes.chunks(13).map(<[u8]>::to_vec).collect();
+    let mock = Mock::start(vec![Reply::sse(chunks)]);
+    let (r, events) = run(&mock.client(), &request());
+    let r = r.unwrap();
+    assert_eq!(r.stop_reason, StopReason::ToolUse);
+    assert_eq!(r.tool_uses.len(), 1);
+    let t = &r.tool_uses[0];
+    assert_eq!((t.id.as_str(), t.name.as_str()), ("call_abc", "codemode"));
+    assert_eq!(t.input, json!({"code": "return 'a\\nb'"}));
+    assert_eq!(t.invalid, None);
+    assert_eq!(
+        r.blocks,
+        vec![
+            json!({"type": "tool_use", "id": "call_abc", "name": "codemode", "input": {"code": "return 'a\\nb'"}})
+        ]
+    );
+    assert_eq!(events[0], "start:codemode");
+    let streamed: String = events[1..].iter().map(|e| e.strip_prefix("input:").unwrap()).collect();
+    assert_eq!(streamed, args);
+}
+
+#[test]
+fn multiple_tool_calls_keep_ids_and_order() {
+    let ev = vec![
+        chunk(json!({"content": "two scripts"}), None),
+        chunk(call_fragment(0, Some("call_a"), Some("codemode"), "{\"code\":"), None),
+        chunk(call_fragment(1, Some("call_b"), Some("codemode"), "{\"code\":"), None),
+        // Fragments of the two calls interleave; the index tells them apart.
+        chunk(call_fragment(1, None, None, "\"return 2\"}"), None),
+        chunk(call_fragment(0, None, None, "\"return 1\"}"), None),
+        chunk(json!({}), Some("tool_calls")),
+        usage_chunk(json!({"prompt_tokens": 10, "completion_tokens": 5})),
+    ];
+    let mock = Mock::start(vec![Reply::sse(vec![data(&ev), done()])]);
+    let r = run(&mock.client(), &request()).0.unwrap();
+    let got: Vec<_> =
+        r.tool_uses.iter().map(|t| (t.id.as_str(), t.input["code"].as_str().unwrap())).collect();
+    assert_eq!(got, [("call_a", "return 1"), ("call_b", "return 2")]);
+    assert_eq!(r.text, "two scripts");
+    assert_eq!(r.blocks.len(), 3);
+}
+
+#[test]
+fn a_server_without_indexes_or_ids_still_gets_distinct_calls() {
+    // Ollama-style: the whole call in one fragment, no `index`.
+    let whole = |code: &str| {
+        chunk(
+            json!({"tool_calls": [{"id": "", "function": {"name": "codemode", "arguments": {"code": code}}}]}),
+            None,
+        )
+    };
+    let ev = vec![whole("1"), whole("2"), chunk(json!({}), Some("stop"))];
+    let mock = Mock::start(vec![Reply::sse(vec![data(&ev), done()])]);
+    let r = run(&mock.client(), &request()).0.unwrap();
+    // Without ids and indexes the fragments are one call that continues; two objects in a row
+    // cannot be valid JSON together, which the model hears about.
+    assert_eq!(r.tool_uses.len(), 1);
+    assert!(r.tool_uses[0].invalid.is_some());
+    // The id is generated, stable and non-empty.
+    assert!(!r.tool_uses[0].id.is_empty());
+}
+
+#[test]
+fn malformed_arguments_become_an_invalid_tool_use() {
+    let ev = vec![
+        chunk(call_fragment(0, Some("call_1"), Some("codemode"), "{\"code\": \"return 1"), None),
+        chunk(json!({}), Some("tool_calls")),
+        usage_chunk(json!({"prompt_tokens": 10, "completion_tokens": 5})),
+    ];
+    let mock = Mock::start(vec![Reply::sse(vec![data(&ev), done()])]);
+    let r = run(&mock.client(), &request()).0.unwrap();
+    let t = &r.tool_uses[0];
+    assert_eq!(t.input, json!({}));
+    let why = t.invalid.as_deref().unwrap();
+    assert!(why.contains("not valid JSON") && why.contains("raw input: {\"code\": \"return 1"), "{why}");
+    // The replayable block carries a valid placeholder.
+    assert_eq!(r.blocks[0]["input"], json!({}));
+
+    let ev = vec![
+        chunk(call_fragment(0, Some("call_1"), Some("codemode"), "[1]"), None),
+        chunk(json!({}), Some("tool_calls")),
+    ];
+    let mock = Mock::start(vec![Reply::sse(vec![data(&ev), done()])]);
+    let r = run(&mock.client(), &request()).0.unwrap();
+    assert!(r.tool_uses[0].invalid.as_deref().unwrap().contains("not a JSON object"));
+}
+
+#[test]
+fn empty_arguments_are_an_empty_object() {
+    let ev = vec![
+        chunk(call_fragment(0, Some("call_1"), Some("codemode"), ""), None),
+        chunk(json!({}), Some("tool_calls")),
+    ];
+    let mock = Mock::start(vec![Reply::sse(vec![data(&ev), done()])]);
+    let r = run(&mock.client(), &request()).0.unwrap();
+    assert_eq!((r.tool_uses[0].input.clone(), r.tool_uses[0].invalid.clone()), (json!({}), None));
+}
+
+#[test]
+fn missing_usage_is_unknown() {
+    let ev = vec![chunk(json!({"content": "x"}), None), chunk(json!({}), Some("stop"))];
+    let mock = Mock::start(vec![Reply::sse(vec![data(&ev), done()])]);
+    let r = run(&mock.client(), &request()).0.unwrap();
+    assert_eq!(r.known, UsageKnown::NONE);
+    assert_eq!(r.usage, Usage::default());
+    assert_eq!(r.reported_cost_usd, None);
+}
+
+#[test]
+fn openrouter_usage_with_cache_write_and_cost() {
+    let mut ev = text_stream(&["x"]);
+    *ev.last_mut().unwrap() = usage_chunk(json!({
+        "prompt_tokens": 1500, "completion_tokens": 40, "cost": 0.000215,
+        "prompt_tokens_details": {"cached_tokens": 1000, "cache_write_tokens": 400}}));
+    // OpenRouter also sends comment lines while it routes.
+    let mut body = b": OPENROUTER PROCESSING\n\n".to_vec();
+    body.extend(data(&ev));
+    body.extend(done());
+    let mock = Mock::start(vec![Reply::sse(vec![body])]);
+    let client = OpenAi::new(OpenAiFlavor::OpenRouter, mock.url.clone(), Some(KEY.into()));
+    let r = run(&client, &request()).0.unwrap();
+    assert_eq!(r.usage, Usage { input: 100, output: 40, cache_read: 1000, cache_write: 400 });
+    assert_eq!(r.known, UsageKnown::ALL);
+    assert_eq!(r.reported_cost_usd, Some(0.000215));
+}
+
+#[test]
+fn finish_reasons_map_to_stop_reasons() {
+    for (finish, want) in [
+        ("stop", StopReason::EndTurn),
+        ("length", StopReason::MaxTokens),
+        ("content_filter", StopReason::Refusal),
+        ("weird", StopReason::Other("weird".into())),
+    ] {
+        let ev = vec![chunk(json!({"content": "x"}), None), chunk(json!({}), Some(finish))];
+        let mock = Mock::start(vec![Reply::sse(vec![data(&ev), done()])]);
+        assert_eq!(run(&mock.client(), &request()).0.unwrap().stop_reason, want, "{finish}");
+    }
+}
+
+#[test]
+fn a_cut_off_tool_call_is_an_error_and_a_refusal_drops_it() {
+    let ev = vec![
+        chunk(call_fragment(0, Some("call_1"), Some("codemode"), "{\"code\":\"x\"}"), None),
+        chunk(json!({}), Some("length")),
+    ];
+    let mock = Mock::start(vec![Reply::sse(vec![data(&ev), done()])]);
+    let e = run(&mock.client(), &request()).0.unwrap_err();
+    assert!(matches!(e.kind(), LlmError::ToolInput(_)), "{e:?}");
+
+    let ev = vec![
+        chunk(call_fragment(0, Some("call_1"), Some("codemode"), "{\"code\":"), None),
+        chunk(json!({}), Some("content_filter")),
+    ];
+    let mock = Mock::start(vec![Reply::sse(vec![data(&ev), done()])]);
+    let r = run(&mock.client(), &request()).0.unwrap();
+    assert_eq!(r.stop_reason, StopReason::Refusal);
+    assert!(r.tool_uses.is_empty() && r.blocks.is_empty());
+}
+
+#[test]
+fn a_stream_without_done_is_fine_after_finish_reason() {
+    let mock = Mock::start(vec![Reply::sse(vec![data(&text_stream(&["ok"]))])]);
+    assert_eq!(run(&mock.client(), &request()).0.unwrap().text, "ok");
+}
+
+#[test]
+fn disconnect_mid_stream_is_a_stream_error() {
+    let ev = vec![chunk(json!({"content": "par"}), None)];
+    let mock = Mock::start(vec![Reply::sse(vec![data(&ev)])]);
+    let (r, events) = run(&mock.client(), &request());
+    let e = r.unwrap_err();
+    assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("before finish_reason")), "{e:?}");
+    assert_eq!(events, ["text:par"]);
+    // Output was delivered, so there is no retry.
+    assert_eq!(mock.requests(), 1);
+}
+
+#[test]
+fn a_connection_cut_inside_an_event_is_a_stream_error() {
+    let mut bytes = data(&text_stream(&["abc"]));
+    // Cut in the middle of the second event.
+    bytes.truncate(bytes.iter().position(|&b| b == b'\n').unwrap() + 40);
+    let mock = Mock::start(vec![Reply::sse(vec![bytes])]);
+    assert!(matches!(run(&mock.client(), &request()).0.unwrap_err().kind(), LlmError::Stream(_)));
+}
+
+#[test]
+fn invalid_json_in_an_event_is_a_stream_error() {
+    let mock = Mock::start(vec![Reply::sse(vec![b"data: {not json\n\n".to_vec()])]);
+    let e = run(&mock.client(), &request()).0.unwrap_err();
+    assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("malformed stream chunk")), "{e:?}");
+}
+
+#[test]
+fn done_without_finish_reason_is_a_stream_error() {
+    let ev = vec![chunk(json!({"content": "x"}), None)];
+    let mock = Mock::start(vec![Reply::sse(vec![data(&ev), done()])]);
+    let e = run(&mock.client(), &request()).0.unwrap_err();
+    assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("without finish_reason")), "{e:?}");
+}
+
+#[test]
+fn an_error_after_usage_carries_the_usage() {
+    let mut ev = text_stream(&["x"]);
+    ev.push(json!({"error": {"message": "upstream died", "code": "server_error"}}));
+    let mock = Mock::start(vec![Reply::sse(vec![data(&ev)])]);
+    let e = run(&mock.client(), &request()).0.unwrap_err();
+    assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("upstream died")), "{e:?}");
+    assert_eq!(e.usage(), Some(&Usage { input: 86, output: 7, cache_read: 1920, cache_write: 0 }));
+}
+
+#[test]
+fn http_errors_are_typed() {
+    let cases = [
+        (
+            401,
+            json!({"error": {"message": "bad key", "type": "invalid_request_error", "code": "invalid_api_key"}}),
+        ),
+        (403, json!({"error": {"message": "no", "code": 403}})),
+        (400, json!({"error": {"message": "bad", "type": "invalid_request_error"}})),
+        (422, json!({"error": {"message": "bad"}})),
+        (404, json!({"error": {"message": "no such model", "code": "model_not_found"}})),
+        (
+            429,
+            json!({"error": {"message": "quota", "type": "insufficient_quota", "code": "insufficient_quota"}}),
+        ),
+        (402, json!({"error": {"message": "credits", "code": 402}})),
+    ];
+    let got: Vec<LlmError> = cases
+        .into_iter()
+        .map(|(status, body)| {
+            let mock = Mock::start(vec![Reply::error(status, body)]);
+            let e = run(&mock.client(), &request()).0.unwrap_err();
+            assert_eq!(mock.requests(), 1, "status {status} must not be retried");
+            e
+        })
+        .collect();
+    assert_eq!(got[0], LlmError::Auth("bad key".into()));
+    assert_eq!(got[1], LlmError::Auth("no".into()));
+    assert_eq!(got[2], LlmError::InvalidRequest("bad".into()));
+    assert_eq!(got[3], LlmError::InvalidRequest("bad".into()));
+    assert!(matches!(&got[4], LlmError::Api { status: 404, message, .. } if message == "no such model"));
+    assert_eq!(got[5], LlmError::SpendLimitReached("quota".into()));
+    assert_eq!(got[6], LlmError::SpendLimitReached("credits".into()));
+    assert!(!format!("{:?}", got[0]).contains(KEY));
+}
+
+#[test]
+fn a_non_json_error_body_is_quoted() {
+    let replies = (0..3)
+        .map(|_| {
+            let mut r = Reply::error(502, json!(null)).with_header("retry-after", "0");
+            r.chunks = vec![b"<html>bad gateway</html>".to_vec()];
+            r
+        })
+        .collect();
+    let mock = Mock::start(replies);
+    let e = run(&mock.client(), &request()).0.unwrap_err();
+    assert!(
+        matches!(e, LlmError::Api { status: 502, ref message, .. } if message.contains("bad gateway")),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn rate_limit_is_retried_honouring_retry_after() {
+    let mock = Mock::start(vec![
+        Reply::error(
+            429,
+            json!({"error": {"message": "slow down", "type": "requests", "code": "rate_limit_exceeded"}}),
+        )
+        .with_header("retry-after", "1"),
+        Reply::sse(vec![data(&text_stream(&["done"])), done()]),
+    ]);
+    let started = std::time::Instant::now();
+    let r = run(&mock.client(), &request()).0.unwrap();
+    assert_eq!(r.text, "done");
+    assert_eq!(mock.requests(), 2);
+    // The 5 ms test backoff would be far shorter; the header must have been honoured.
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    // Both attempts carried the same body.
+    assert_eq!(mock.nth(0).2, mock.nth(1).2);
+}
+
+#[test]
+fn rate_limit_gives_up_after_two_retries() {
+    let replies = (0..3)
+        .map(|_| Reply::error(429, json!({"error": {"message": "no"}})).with_header("retry-after", "0"))
+        .collect();
+    let mock = Mock::start(replies);
+    let r = run(&mock.client(), &request()).0;
+    assert_eq!(r, Err(LlmError::RateLimited { retry_after: Some(Duration::ZERO) }));
+    assert_eq!(mock.requests(), 3);
+}
+
+#[test]
+fn server_errors_and_overload_are_retried() {
+    for status in [500, 502, 503] {
+        let mock = Mock::start(vec![
+            Reply::error(status, json!({"error": {"message": "oops"}})).with_header("retry-after", "0"),
+            Reply::sse(vec![data(&text_stream(&["ok"])), done()]),
+        ]);
+        assert_eq!(run(&mock.client(), &request()).0.unwrap().text, "ok", "status {status}");
+        assert_eq!(mock.requests(), 2);
+    }
+    let replies = (0..3).map(|_| Reply::error(503, json!({"error": {"message": "busy"}}))).collect();
+    let mock = Mock::start(replies);
+    assert_eq!(run(&mock.client(), &request()).0, Err(LlmError::Overloaded));
+    assert_eq!(mock.requests(), 3);
+}
+
+#[test]
+fn huge_retry_after_does_not_panic_and_is_clamped() {
+    let mock = Mock::start(vec![
+        Reply::error(429, json!({"error": {"message": "x"}})).with_header("retry-after", "1e300")
+    ]);
+    // Cancelled while it waits, long before the clamped 60 s are over.
+    let cancel = AtomicBool::new(false);
+    let r = thread::scope(|s| {
+        s.spawn(|| {
+            thread::sleep(Duration::from_millis(200));
+            cancel.store(true, Ordering::Relaxed);
+        });
+        mock.client().send(&request(), &cancel, &mut |_| {})
+    });
+    assert_eq!(r.unwrap_err().kind(), &LlmError::Cancelled);
+    assert_eq!(mock.requests(), 1);
+}
+
+#[test]
+fn an_error_event_before_any_output_is_classified_and_retried() {
+    let mock = Mock::start(vec![
+        Reply::sse(vec![data(&[json!({"error": {"message": "busy", "code": 503}})])]),
+        Reply::sse(vec![data(&text_stream(&["ok"])), done()]),
+    ]);
+    assert_eq!(run(&mock.client(), &request()).0.unwrap().text, "ok");
+    assert_eq!(mock.requests(), 2);
+}
+
+fn cancel_after_300ms(client: &OpenAi) -> (Result<Response, LlmError>, Duration) {
+    let cancel = AtomicBool::new(false);
+    let set_at = Mutex::new(None);
+    let r = thread::scope(|s| {
+        s.spawn(|| {
+            thread::sleep(Duration::from_millis(300));
+            *set_at.lock().unwrap() = Some(std::time::Instant::now());
+            cancel.store(true, Ordering::Relaxed);
+        });
+        client.send(&request(), &cancel, &mut |_| {})
+    });
+    let latency = set_at.lock().unwrap().unwrap().elapsed();
+    (r, latency)
+}
+
+#[test]
+fn cancel_is_seen_while_the_server_stalls_after_the_headers() {
+    let mut reply = Reply::sse(vec![]);
+    reply.stall = Duration::from_secs(5);
+    let mock = Mock::start(vec![reply]);
+    let (r, latency) = cancel_after_300ms(&mock.client());
+    assert_eq!(r.unwrap_err().kind(), &LlmError::Cancelled);
+    assert!(latency < Duration::from_millis(250), "returned {latency:?} after the flag was set");
+}
+
+#[test]
+fn cancel_is_seen_while_the_server_never_answers() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        let mut held = Vec::new();
+        while let Ok((conn, _)) = listener.accept() {
+            held.push(conn);
+        }
+    });
+    let client = OpenAi::new(OpenAiFlavor::OpenAi, url, Some(KEY.into()));
+    let (r, latency) = cancel_after_300ms(&client);
+    assert_eq!(r.unwrap_err().kind(), &LlmError::Cancelled);
+    assert!(latency < Duration::from_millis(250), "returned {latency:?} after the flag was set");
+}
+
+#[test]
+fn cancel_is_seen_during_the_retry_backoff() {
+    let mock = Mock::start(vec![
+        Reply::error(503, json!({"error": {"message": "busy"}})).with_header("retry-after", "30")
+    ]);
+    let (r, latency) = cancel_after_300ms(&mock.client());
+    assert_eq!(r.unwrap_err().kind(), &LlmError::Cancelled);
+    assert!(latency < Duration::from_millis(250), "returned {latency:?} after the flag was set");
+    assert_eq!(mock.requests(), 1);
+}
+
+#[test]
+fn cancelled_before_sending_makes_no_request() {
+    let mock = Mock::start(vec![]);
+    let cancel = AtomicBool::new(true);
+    let r = mock.client().send(&request(), &cancel, &mut |_| {});
+    assert_eq!(r.unwrap_err(), LlmError::Cancelled);
+    assert_eq!(mock.requests(), 0);
+}
+
+#[test]
+fn cancellation_between_events() {
+    let mock = Mock::start(vec![Reply::sse(vec![data(&text_stream(&["a", "b", "c"])), done()])]);
+    let cancel = AtomicBool::new(false);
+    let r = mock.client().send(&request(), &cancel, &mut |_| cancel.store(true, Ordering::Relaxed));
+    assert_eq!(r.unwrap_err().kind(), &LlmError::Cancelled);
+}
+
+/// A conversation as the agent loop keeps it: the model asked for a script twice.
+fn history(turns: usize) -> Vec<Message> {
+    let mut m = vec![Message::User { text: "fix it".into(), cache: false }];
+    for i in 0..turns {
+        m.push(Message::Assistant {
+            blocks: vec![
+                json!({"type": "text", "text": "running"}),
+                json!({"type": "tool_use", "id": format!("call_{i}"), "name": "codemode",
+                    "input": {"code": format!("return {i}")}}),
+            ],
+        });
+        m.push(Message::ToolResult {
+            tool_use_id: format!("call_{i}"),
+            content: format!("result {i}"),
+            is_error: i == 0,
+            cache: false,
+        });
+    }
+    m
+}
+
+#[test]
+fn history_is_replayed_as_tool_calls_and_tool_messages() {
+    let mut req = request();
+    req.system = vec![SystemBlock { text: "sys".into(), cache: true }];
+    req.messages = history(1);
+    req.messages.push(Message::Assistant {
+        blocks: vec![json!({"type": "thinking", "thinking": "hm", "signature": "s"})],
+    });
+    let mock = Mock::start(vec![Reply::sse(vec![data(&text_stream(&["x"])), done()])]);
+    run(&mock.client(), &req).0.unwrap();
+    let (_, body, _) = mock.nth(0);
+    assert_eq!(
+        body["messages"],
+        json!([
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "fix it"},
+            {"role": "assistant", "content": "running", "tool_calls": [
+                {"id": "call_0", "type": "function",
+                 "function": {"name": "codemode", "arguments": "{\"code\":\"return 0\"}"}}]},
+            {"role": "tool", "tool_call_id": "call_0", "content": "result 0"},
+            {"role": "assistant", "content": ""},
+        ])
+    );
+    // A tool call without text has null content, as the API itself sends it.
+    let msg = ader_llm_assistant(&[json!({"type": "tool_use", "id": "c", "name": "codemode", "input": {}})]);
+    assert_eq!(msg["messages"][1]["content"], Value::Null);
+}
+
+/// The body for a lone assistant history entry.
+fn ader_llm_assistant(blocks: &[Value]) -> Value {
+    let mut req = request();
+    req.messages = vec![
+        Message::User { text: "u".into(), cache: false },
+        Message::Assistant { blocks: blocks.to_vec() },
+    ];
+    let mock = Mock::start(vec![Reply::sse(vec![data(&text_stream(&["x"])), done()])]);
+    run(&mock.client(), &req).0.unwrap();
+    mock.nth(0).1
+}
+
+#[test]
+fn each_request_starts_with_the_bytes_of_the_one_before() {
+    let mut req = request();
+    req.system = vec![
+        SystemBlock { text: "block one".into(), cache: true },
+        SystemBlock { text: "block two".into(), cache: true },
+    ];
+    let mock = Mock::start((0..3).map(|_| Reply::sse(vec![data(&text_stream(&["x"])), done()])).collect());
+    // The agent loop only appends. The cache flags it moves around must not change a byte.
+    for (turns, flag) in [(1, false), (2, true), (3, false)] {
+        req.messages = history(turns);
+        if let Some(Message::ToolResult { cache, .. }) = req.messages.last_mut() {
+            *cache = flag;
+        }
+        run(&mock.client(), &req).0.unwrap();
+    }
+    let raw: Vec<String> = (0..3).map(|i| String::from_utf8(mock.nth(i).2).unwrap()).collect();
+    for pair in raw.windows(2) {
+        // `messages` is the last key: everything before the closing `]}` is shared.
+        let shared = pair[0].strip_suffix("]}").unwrap();
+        assert!(pair[1].starts_with(shared), "the next request does not start with the previous one");
+        assert!(pair[1].len() > pair[0].len());
+    }
+    // System and tool come before the history in the bytes, too.
+    let first = &raw[0];
+    let (sys, tools, msgs) = (
+        first.find("block one").unwrap(),
+        first.find("\"tools\"").unwrap(),
+        first.find("\"fix it\"").unwrap(),
+    );
+    assert!(tools < sys && sys < msgs);
+}
+
+#[test]
+fn the_same_history_always_gives_the_same_bytes() {
+    let mut req = request();
+    req.messages = history(4);
+    let mock = Mock::start((0..2).map(|_| Reply::sse(vec![data(&text_stream(&["x"])), done()])).collect());
+    run(&mock.client(), &req).0.unwrap();
+    run(&mock.client(), &req).0.unwrap();
+    assert_eq!(mock.nth(0).2, mock.nth(1).2);
+}
+
+#[test]
+fn reasoning_effort_goes_where_the_api_supports_it() {
+    let mut req = request();
+    req.effort = Some("low".into());
+    for (flavor, check) in [
+        (OpenAiFlavor::OpenAi, "reasoning_effort"),
+        (OpenAiFlavor::OpenRouter, "reasoning"),
+        (OpenAiFlavor::Compatible, ""),
+    ] {
+        let mock = Mock::start(vec![Reply::sse(vec![data(&text_stream(&["x"])), done()])]);
+        let client = OpenAi::new(flavor, mock.url.clone(), None);
+        run(&client, &req).0.unwrap();
+        let body = mock.nth(0).1;
+        match check {
+            "reasoning_effort" => assert_eq!(body["reasoning_effort"], "low"),
+            "reasoning" => assert_eq!(body["reasoning"], json!({"effort": "low"})),
+            _ => assert!(body.get("reasoning").is_none() && body.get("reasoning_effort").is_none()),
+        }
+    }
+}

@@ -1,30 +1,21 @@
 //! Anthropic Messages API client (blocking, streaming).
 
 use std::fmt;
-use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::Arc;
-use std::thread;
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
-use ureq::tls::TlsConfig;
 
 use crate::error::LlmError;
+use crate::http::{new_agent, with_retries, Call, Chunks, Failure, Sink};
+#[cfg(test)]
+use crate::http::{parse_retry_after, MAX_RETRY_AFTER_SECS};
 use crate::sse::SseParser;
-use crate::{Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage};
+use crate::{Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage, UsageKnown};
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const API_VERSION: &str = "2026-10-21";
-const MAX_RETRIES: u32 = 2;
-const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
-const ERROR_BODY_LIMIT: usize = 64 * 1024;
-/// Upper bound kept for a `retry-after` header (one day); far below `Duration`'s range.
-const MAX_RETRY_AFTER_SECS: f64 = 86_400.0;
 const MAX_CACHE_BREAKPOINTS: usize = 4;
-/// How often a blocked wait looks at the cancel flag.
-const CANCEL_POLL: Duration = Duration::from_millis(25);
 
 /// Credential and the header it travels in. Never printed.
 #[derive(Clone)]
@@ -66,7 +57,7 @@ impl Anthropic {
         Self::from_lookup(|k| std::env::var(k).ok())
     }
 
-    fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, LlmError> {
+    pub(crate) fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, LlmError> {
         let non_empty = |k: &str| get(k).filter(|v| !v.trim().is_empty());
         let auth = match (non_empty("ANTHROPIC_API_KEY"), non_empty("ANTHROPIC_AUTH_TOKEN")) {
             (Some(key), _) => Auth::ApiKey(key),
@@ -79,22 +70,8 @@ impl Anthropic {
 
     pub fn new(base_url: String, auth: Auth) -> Self {
         let base = base_url.trim_end_matches('/');
-        // rustls deprecates the ring provider only for lacking post-quantum key exchange;
-        // classical X25519/P-256 is what we can offer without aws-lc.
-        #[allow(deprecated)]
-        let provider = rustls::crypto::ring::default_provider();
-        let tls = TlsConfig::builder().unversioned_rustls_crypto_provider(Arc::new(provider)).build();
-        let agent = ureq::Agent::config_builder()
-            .tls_config(tls)
-            .http_status_as_error(false)
-            // A redirect would replay our credential header to another host.
-            .max_redirects(0)
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_per_read(Some(Duration::from_secs(60)))
-            .build()
-            .new_agent();
         Self {
-            agent,
+            agent: new_agent(),
             url: format!("{base}/v1/messages"),
             auth,
             eager: base == DEFAULT_BASE_URL,
@@ -124,150 +101,8 @@ impl Anthropic {
             ],
             body: body.to_vec(),
         };
-        let chunks = Chunks::spawn(call)?;
-        let head = chunks.head(cancel)?;
-        if head.status >= 300 {
-            let mut raw = Vec::new();
-            // A failed read leaves a short body; the status alone still classifies the error.
-            // A cancel is not an API error, though.
-            while raw.len() < ERROR_BODY_LIMIT {
-                match chunks.next(cancel) {
-                    Ok(Some(c)) => raw.extend_from_slice(&c),
-                    Err(LlmError::Cancelled) => return Err(LlmError::Cancelled.into()),
-                    _ => break,
-                }
-            }
-            raw.truncate(ERROR_BODY_LIMIT);
-            return Err(Failure {
-                error: http_error(head.status, &raw, head.retry_after),
-                retry_after: head.retry_after,
-            });
-        }
+        let chunks = Chunks::open(call, cancel, http_error)?;
         read_stream(&chunks, cancel, sink).map_err(Failure::from)
-    }
-}
-
-/// A failed attempt plus the server's `retry-after` hint, which applies to 429, 529 and 5xx.
-struct Failure {
-    error: LlmError,
-    retry_after: Option<Duration>,
-}
-
-impl From<LlmError> for Failure {
-    fn from(error: LlmError) -> Self {
-        Self { error, retry_after: None }
-    }
-}
-
-/// Everything one HTTP request needs, owned, so that it can run on a worker thread.
-struct Call {
-    agent: ureq::Agent,
-    url: String,
-    headers: Vec<(&'static str, String)>,
-    body: Vec<u8>,
-}
-
-struct Head {
-    status: u16,
-    retry_after: Option<Duration>,
-}
-
-enum Item {
-    Head(Result<Head, LlmError>),
-    Chunk(std::io::Result<Vec<u8>>),
-}
-
-/// Runs the whole request (connect, send, response head, body reads) on a worker thread, so
-/// the caller can poll `cancel` in every phase. Dropping this drops the receiver, which ends
-/// the worker at its next send. A worker still parked in connect or in a read when the
-/// request is cancelled is detached, not joined, and does not delay process exit. It owns only
-/// a clone of the agent, the URL, the headers (credential included) and the request body, and
-/// touches nothing of the caller's. It ends when the 10 s connect timeout or the 60 s read
-/// timeout fires or the server closes the connection, and drops the socket then. Until
-/// then it can hold one connection open and, if the server answers late, read a response
-/// into a channel nobody reads: at most one such thread per cancelled request.
-struct Chunks {
-    rx: Receiver<Item>,
-}
-
-impl Chunks {
-    fn spawn(call: Call) -> Result<Self, LlmError> {
-        // Small bound: a slow consumer pushes back on the socket instead of buffering.
-        let (tx, rx) = mpsc::sync_channel(4);
-        thread::Builder::new()
-            .name("ader-llm-request".into())
-            .spawn(move || {
-                let mut req = call.agent.post(&call.url);
-                for (name, value) in &call.headers {
-                    req = req.header(*name, value);
-                }
-                let resp = match req.send(&call.body[..]) {
-                    Ok(resp) => resp,
-                    Err(e) => {
-                        let _ = tx.send(Item::Head(Err(LlmError::Network(e.to_string()))));
-                        return;
-                    }
-                };
-                let retry_after = resp
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(parse_retry_after);
-                let head = Head { status: resp.status().as_u16(), retry_after };
-                if tx.send(Item::Head(Ok(head))).is_err() {
-                    return;
-                }
-                let mut reader = resp.into_body().into_reader();
-                let mut buf = [0u8; 8192];
-                loop {
-                    let msg = match reader.read(&mut buf) {
-                        // An empty chunk marks the end of the body.
-                        Ok(0) => Ok(Vec::new()),
-                        Ok(n) => Ok(buf[..n].to_vec()),
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(e) => Err(e),
-                    };
-                    let last = !matches!(&msg, Ok(c) if !c.is_empty());
-                    if tx.send(Item::Chunk(msg)).is_err() || last {
-                        return;
-                    }
-                }
-            })
-            .map_err(|e| LlmError::Network(format!("cannot start request thread: {e}")))?;
-        Ok(Self { rx })
-    }
-
-    fn recv(&self, cancel: &AtomicBool) -> Result<Item, LlmError> {
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(LlmError::Cancelled);
-            }
-            match self.rx.recv_timeout(CANCEL_POLL) {
-                Ok(item) => return Ok(item),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Err(LlmError::Stream("request thread stopped".into()));
-                }
-            }
-        }
-    }
-
-    /// Status and headers of the response.
-    fn head(&self, cancel: &AtomicBool) -> Result<Head, LlmError> {
-        match self.recv(cancel)? {
-            Item::Head(head) => head,
-            Item::Chunk(_) => Err(LlmError::Stream("body before the response head".into())),
-        }
-    }
-
-    /// Next chunk, `None` at the end of the body.
-    fn next(&self, cancel: &AtomicBool) -> Result<Option<Vec<u8>>, LlmError> {
-        match self.recv(cancel)? {
-            Item::Chunk(Ok(c)) if c.is_empty() => Ok(None),
-            Item::Chunk(Ok(c)) => Ok(Some(c)),
-            Item::Chunk(Err(e)) => Err(LlmError::Stream(format!("read failed: {e}"))),
-            Item::Head(_) => Err(LlmError::Stream("a second response head".into())),
-        }
     }
 }
 
@@ -282,25 +117,7 @@ impl Provider for Anthropic {
         let body = serde_json::to_vec(&build_body(req, self.eager))
             .map_err(|e| LlmError::InvalidRequest(e.to_string()))?;
         let mut sink = Sink { f: on_event, count: 0 };
-        let mut attempt = 0;
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(LlmError::Cancelled);
-            }
-            match self.attempt(&body, cancel, &mut sink) {
-                Ok(r) => return Ok(r),
-                // Once the caller has seen output, a retry would duplicate it.
-                Err(f) if sink.count == 0 && f.error.is_retryable() && attempt < MAX_RETRIES => {
-                    let wait = match f.retry_after {
-                        Some(d) => d.min(MAX_RETRY_WAIT),
-                        None => self.backoff.saturating_mul(1 << attempt),
-                    };
-                    attempt += 1;
-                    sleep(wait, cancel)?;
-                }
-                Err(f) => return Err(f.error),
-            }
-        }
+        with_retries(self.backoff, cancel, &mut sink, |sink| self.attempt(&body, cancel, sink))
     }
 }
 
@@ -327,26 +144,6 @@ fn validate(req: &Request) -> Result<(), LlmError> {
     Ok(())
 }
 
-fn sleep(total: Duration, cancel: &AtomicBool) -> Result<(), LlmError> {
-    let mut left = total;
-    while !left.is_zero() {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(LlmError::Cancelled);
-        }
-        let step = left.min(CANCEL_POLL);
-        thread::sleep(step);
-        left -= step;
-    }
-    Ok(())
-}
-
-fn parse_retry_after(v: &str) -> Option<Duration> {
-    // Only the delta-seconds form; an HTTP-date falls back to our own backoff.
-    let secs: f64 = v.trim().parse().ok()?;
-    // Clamp before converting: `from_secs_f64` panics beyond Duration's range.
-    (secs.is_finite() && secs >= 0.0).then(|| Duration::from_secs_f64(secs.min(MAX_RETRY_AFTER_SECS)))
-}
-
 fn http_error(status: u16, raw: &[u8], retry_after: Option<Duration>) -> LlmError {
     let parsed: Option<Value> = serde_json::from_slice(raw).ok();
     let err = parsed.as_ref().and_then(|v| v.get("error"));
@@ -359,19 +156,6 @@ fn http_error(status: u16, raw: &[u8], retry_after: Option<Duration>) -> LlmErro
         None => String::from_utf8_lossy(raw).chars().take(500).collect(),
     };
     LlmError::from_api(status, kind, code, message, retry_after)
-}
-
-/// Counts events handed to the caller so retries know whether output was already seen.
-struct Sink<'a> {
-    f: &'a mut dyn FnMut(StreamEvent<'_>),
-    count: usize,
-}
-
-impl Sink<'_> {
-    fn emit(&mut self, ev: StreamEvent<'_>) {
-        self.count += 1;
-        (self.f)(ev);
-    }
 }
 
 fn read_stream(chunks: &Chunks, cancel: &AtomicBool, sink: &mut Sink<'_>) -> Result<Response, LlmError> {
@@ -626,6 +410,8 @@ impl Accumulator {
             tool_uses,
             stop_reason,
             usage: self.usage,
+            known: UsageKnown::ALL,
+            reported_cost_usd: None,
         })
     }
 }

@@ -12,7 +12,7 @@ use ader_config::Config;
 use ader_engine::{render, Engine, ErrorKind, Limits, Outcome, Store};
 use ader_hooks::{env_secrets, now_rfc3339, state_dir, BudgetState, Redactor, TokenBudget};
 use ader_llm::{
-    cost_usd, LlmError, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage,
+    LlmError, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage, UsageKnown,
 };
 use ader_tools::ToolHost;
 use serde_json::{json, Value};
@@ -97,7 +97,9 @@ pub struct Report {
     pub turns: u32,
     /// Sum over all responses.
     pub usage: Usage,
-    /// `None` when the model has no known price.
+    /// Which fields of `usage` every response reported; the others are 0 there but unknown.
+    pub usage_known: UsageKnown,
+    /// `None` when neither the provider's price table nor the provider itself gave a price.
     pub cost_usd: Option<f64>,
     pub scripts: u32,
     pub scripts_failed: u32,
@@ -114,13 +116,30 @@ pub struct Agent {
     spill_allowance: u64,
 }
 
-#[derive(Default)]
 struct Stats {
     turns: u32,
     usage: Usage,
+    /// What every response so far reported.
+    known: UsageKnown,
+    /// Sum of the costs the provider reported; `None` once a response came without one.
+    reported_cost: Option<f64>,
     scripts: u32,
     scripts_failed: u32,
     audit_warned: bool,
+}
+
+impl Stats {
+    fn new() -> Self {
+        Self {
+            turns: 0,
+            usage: Usage::default(),
+            known: UsageKnown::ALL,
+            reported_cost: Some(0.0),
+            scripts: 0,
+            scripts_failed: 0,
+            audit_warned: false,
+        }
+    }
 }
 
 struct Finish {
@@ -161,6 +180,20 @@ impl Agent {
         self
     }
 
+    /// The provider's price table first, then the cost the provider reported; `None` when
+    /// there is neither. Tokens the provider did not report cannot be priced.
+    fn turn_cost(&self, model: &str, response: &Response) -> Option<f64> {
+        let priced = response.known.tokens.then(|| self.provider.price(model, &response.usage)).flatten();
+        priced.or(response.reported_cost_usd)
+    }
+
+    /// As [`Self::turn_cost`] for the whole task. Priced on the summed usage, as the table
+    /// tiers are per call; the reported costs are summed.
+    fn total_cost(&self, model: &str, stats: &Stats) -> Option<f64> {
+        let priced = stats.known.tokens.then(|| self.provider.price(model, &stats.usage)).flatten();
+        priced.or(if stats.turns > 0 { stats.reported_cost } else { None })
+    }
+
     /// Runs the task to its end. Every failure ends up in the [`Report`]; nothing panics on
     /// provider or script behaviour.
     pub fn run(&self, task: &Task, cancel: &AtomicBool, on_event: &mut dyn FnMut(Event)) -> Report {
@@ -190,6 +223,7 @@ impl Agent {
                 "type": "session",
                 "time": now_rfc3339(),
                 "ader_version": env!("CARGO_PKG_VERSION"),
+                "provider": task.config.model.use_.split_once('/').map_or("", |(p, _)| p),
                 "model": model,
                 "effort": task.config.model.effort,
                 "engine": self.engine.name(),
@@ -204,11 +238,11 @@ impl Agent {
             }),
         );
 
-        let mut stats = Stats::default();
+        let mut stats = Stats::new();
         let finish = self.drive(task, &prefix, &model, cancel, on_event, &mut session, &mut stats);
 
-        let cost = cost_usd(&model, &stats.usage);
-        let hit_rate = cache_hit_rate(&stats.usage);
+        let cost = self.total_cost(&model, &stats);
+        let hit_rate = cache_hit_rate(&stats.usage, stats.known);
         let used = tokens(&stats.usage);
         log(
             &mut session,
@@ -219,7 +253,7 @@ impl Agent {
                 "exit_code": finish.exit.code(),
                 "error": finish.error,
                 "turns": stats.turns,
-                "usage": usage_json(&stats.usage),
+                "usage": usage_json(&stats.usage, stats.known),
                 "cost_usd": cost,
                 "cost_known": cost.is_some(),
                 "tokens_used": used,
@@ -235,6 +269,7 @@ impl Agent {
             final_text: finish.final_text,
             turns: stats.turns,
             usage: stats.usage,
+            usage_known: stats.known,
             cost_usd: cost,
             scripts: stats.scripts,
             scripts_failed: stats.scripts_failed,
@@ -343,8 +378,10 @@ impl Agent {
 
             stats.turns += 1;
             add(&mut stats.usage, &response.usage);
-            let hit_rate = cache_hit_rate(&response.usage);
-            let cost = cost_usd(model, &response.usage);
+            stats.known = stats.known.and(response.known);
+            stats.reported_cost = stats.reported_cost.zip(response.reported_cost_usd).map(|(a, b)| a + b);
+            let hit_rate = cache_hit_rate(&response.usage, response.known);
+            let cost = self.turn_cost(model, &response);
             on_event(Event::Turn {
                 turn: stats.turns,
                 usage: response.usage,
@@ -360,7 +397,7 @@ impl Agent {
                     "time": now_rfc3339(),
                     "blocks": response.blocks,
                     "stop_reason": stop_reason_name(&response.stop_reason),
-                    "usage": usage_json(&response.usage),
+                    "usage": usage_json(&response.usage, response.known),
                     "cost_usd": cost,
                     "prefix_hash": prefix.hash,
                     "cache_hit_rate": hit_rate,
@@ -643,17 +680,22 @@ fn add(total: &mut Usage, more: &Usage) {
     total.cache_write = total.cache_write.saturating_add(more.cache_write);
 }
 
-fn cache_hit_rate(usage: &Usage) -> Option<f64> {
+fn cache_hit_rate(usage: &Usage, known: UsageKnown) -> Option<f64> {
+    if !known.tokens || !known.cache_read {
+        return None;
+    }
     let total = usage.cache_read.saturating_add(usage.cache_write).saturating_add(usage.input);
     (total > 0).then(|| usage.cache_read as f64 / total as f64)
 }
 
-fn usage_json(usage: &Usage) -> Value {
+/// A field the provider did not report is null, not 0.
+fn usage_json(usage: &Usage, known: UsageKnown) -> Value {
+    let field = |known: bool, n: u64| if known { json!(n) } else { Value::Null };
     json!({
-        "input": usage.input,
-        "output": usage.output,
-        "cache_read": usage.cache_read,
-        "cache_write": usage.cache_write,
+        "input": field(known.tokens, usage.input),
+        "output": field(known.tokens, usage.output),
+        "cache_read": field(known.cache_read, usage.cache_read),
+        "cache_write": field(known.cache_write, usage.cache_write),
     })
 }
 

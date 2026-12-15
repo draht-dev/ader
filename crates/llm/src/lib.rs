@@ -1,4 +1,5 @@
-//! Model providers. Currently Anthropic Messages over blocking HTTP with SSE streaming.
+//! Model providers: Anthropic Messages and OpenAI-compatible Chat Completions, both over
+//! blocking HTTP with SSE streaming.
 //!
 //! The model sees exactly one tool, so [`Request`] holds a single [`Tool`] by construction.
 //! Assistant content blocks are kept as raw JSON so they can be replayed unchanged
@@ -6,6 +7,9 @@
 
 mod anthropic;
 mod error;
+mod http;
+mod openai;
+mod provider;
 mod sse;
 
 use std::sync::atomic::AtomicBool;
@@ -14,6 +18,8 @@ use serde_json::Value;
 
 pub use anthropic::{Anthropic, Auth};
 pub use error::LlmError;
+pub use openai::{openai_cost_usd, OpenAi, OpenAiFlavor};
+pub use provider::from_env as provider_from_env;
 
 /// A system prompt block; `cache` puts a 5-minute ephemeral cache breakpoint on it.
 #[derive(Debug, Clone, PartialEq)]
@@ -98,6 +104,30 @@ pub struct Usage {
     pub cache_write: u64,
 }
 
+/// Which parts of a [`Usage`] the provider actually reported. A field it did not report is
+/// unknown, which is not the same as 0: logs and tables show it as null.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsageKnown {
+    /// `input` and `output`.
+    pub tokens: bool,
+    pub cache_read: bool,
+    pub cache_write: bool,
+}
+
+impl UsageKnown {
+    pub const ALL: Self = Self { tokens: true, cache_read: true, cache_write: true };
+    pub const NONE: Self = Self { tokens: false, cache_read: false, cache_write: false };
+
+    /// Known only where both are.
+    pub fn and(self, other: Self) -> Self {
+        Self {
+            tokens: self.tokens && other.tokens,
+            cache_read: self.cache_read && other.cache_read,
+            cache_write: self.cache_write && other.cache_write,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Response {
     pub id: String,
@@ -115,6 +145,10 @@ pub struct Response {
     pub tool_uses: Vec<ToolUse>,
     pub stop_reason: StopReason,
     pub usage: Usage,
+    /// Which fields of `usage` were reported; the others are 0 in `usage` but unknown.
+    pub known: UsageKnown,
+    /// Cost in USD as the provider reports it (OpenRouter `usage.cost`), if it does.
+    pub reported_cost_usd: Option<f64>,
 }
 
 /// Incremental output, delivered while the response streams in.
@@ -140,6 +174,13 @@ pub trait Provider: Send + Sync {
         cancel: &AtomicBool,
         on_event: &mut dyn FnMut(StreamEvent<'_>),
     ) -> Result<Response, LlmError>;
+
+    /// Cost in USD from this provider's price table, `None` when the model has no known
+    /// price. The default is the Anthropic table; other providers say where their prices
+    /// apply. A cost the provider reports itself is [`Response::reported_cost_usd`].
+    fn price(&self, model: &str, usage: &Usage) -> Option<f64> {
+        cost_usd(model, usage)
+    }
 }
 
 /// (input, output, cache read) in USD per million tokens. `prompt` is the call's prompt size
