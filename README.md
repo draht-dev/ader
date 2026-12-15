@@ -26,6 +26,17 @@ codemode conformance fixtures.
 - Prompt caching by design: byte-stable prefix, append-only history
 - No telemetry
 
+## Install
+
+```sh
+curl -fsSL https://github.com/draht-dev/ader/releases/latest/download/install.sh | sh
+```
+
+The installer verifies the SHA-256 checksum and installs `ader` to `~/.local/bin`
+(`ADER_INSTALL_DIR` changes that; it never uses sudo). Pass a version to pin it:
+`sh install.sh 0.1.0`. Builds: Linux x86_64 and arm64 (static musl) and macOS arm64.
+Details: [docs/release.md](docs/release.md).
+
 ## Develop
 
 ```sh
