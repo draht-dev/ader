@@ -158,7 +158,8 @@ pub struct Sandbox {
 /// without confinement; every other value refuses `exec` when its mechanism does not work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SandboxBackend {
-    /// Landlock + seccomp where the kernel has them, else bubblewrap, else `exec` is refused.
+    /// Bubblewrap with staging where it works, else Landlock + seccomp, else `exec` is refused
+    /// (docs/sandbox.md says why bubblewrap comes first).
     Auto,
     Landlock,
     Bwrap,
