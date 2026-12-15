@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ader_config::Config;
-use ader_engine::{render, Engine, ErrorKind, Limits, Outcome, Store};
+use ader_engine::{render, Engine, ErrorKind, Limits, Outcome, Store, DEFAULT_CONCURRENT_CALLS};
 use ader_hooks::{env_secrets, now_rfc3339, state_dir, BudgetState, Redactor, TokenBudget};
 use ader_llm::{
     cost_usd, LlmError, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage,
@@ -273,6 +273,7 @@ impl Agent {
             spill_dir: PathBuf::new(),
             // What is left of the task's allowance; every run subtracts what it wrote.
             spill_bytes: self.spill_allowance,
+            concurrent_calls: DEFAULT_CONCURRENT_CALLS,
         };
         let budget = TokenBudget::new(config.budget.tokens);
         let mut store = Store::new();

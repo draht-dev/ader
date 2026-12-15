@@ -1,5 +1,5 @@
 // Evaluated inside the VM before the script. Evaluates to a function
-// (native, names, hint) => { show, describe }, where `native` holds the host bridge. The bridge stays in this
+// (native, names, hint) => { show, describe, settle }, where `native` holds the host bridge. The bridge stays in this
 // closure, so the script reaches the host only through the globals defined here.
 (function (native, names, hint) {
 	"use strict";
@@ -57,22 +57,32 @@
 	};
 	globals.api = () => names.slice();
 
-	// Host calls run synchronously when invoked; the promise only carries the outcome.
+	// A host call starts on the host and returns a pending promise. The engine calls `settle`
+	// with the call's id and JSON reply when the answer arrives. A plain object keeps the
+	// waiting calls out of reach of replaced Map methods.
+	const waiting = create(null);
 	function invoke(name, args) {
 		const site = new ErrorCtor().stack;
 		return new PromiseCtor((resolve, reject) => {
 			const json = stringify(args);
-			const reply = parse(call(name, json === undefined ? "null" : json));
-			if (reply.ok) return resolve(reply.value);
-			const error = new ErrorCtor(reply.message);
-			error.name = reply.name;
-			for (const key of keys(reply.fields)) {
-				if (key !== "name" && key !== "message" && key !== "stack") error[key] = reply.fields[key];
-			}
-			// Keeps the line of the call; the rejection itself is raised from a job.
-			error.stack = site;
-			reject(error);
+			const id = call(name, json === undefined ? "null" : json);
+			waiting[id] = { resolve, reject, site };
 		});
+	}
+
+	function settle(id, replyJson) {
+		const entry = waiting[id];
+		delete waiting[id];
+		const reply = parse(replyJson);
+		if (reply.ok) return entry.resolve(reply.value);
+		const error = new ErrorCtor(reply.message);
+		error.name = reply.name;
+		for (const key of keys(reply.fields)) {
+			if (key !== "name" && key !== "message" && key !== "stack") error[key] = reply.fields[key];
+		}
+		// Keeps the line of the call; the rejection itself is raised from a job.
+		error.stack = entry.site;
+		entry.reject(error);
 	}
 
 	const tools = create(null);
@@ -136,5 +146,5 @@
 
 	// The host decides success or failure from the script promise's native state and only asks
 	// these helpers for text, so replacing built-ins can at most turn a success into a failure.
-	return { show, describe: (e) => stringify(describe(e)) };
+	return { show, describe: (e) => stringify(describe(e)), settle };
 })

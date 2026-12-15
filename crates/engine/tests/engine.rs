@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -69,6 +69,7 @@ fn limits() -> Limits {
         output_bytes: 64 << 10,
         spill_dir: spill_dir(),
         spill_bytes: u64::MAX,
+        concurrent_calls: 4,
     }
 }
 
@@ -144,19 +145,6 @@ fn tools_are_nested_and_return_promises() {
             ("fs.write".to_string(), json!({ "path": "b", "content": "x" })),
         ]
     );
-}
-
-#[test]
-fn promise_all_runs_calls_one_after_another() {
-    let (outcome, host) = run_with(
-        "const rs = await Promise.all([tools.fs.read({path:'1'}), tools.fs.read({path:'2'})]);
-         return rs.map(r => r.text);",
-        &limits(),
-        &mut Store::new(),
-    );
-    assert!(outcome.ok, "{outcome:?}");
-    assert_eq!(outcome.output, "[\n  \"contents of 1\",\n  \"contents of 2\"\n]");
-    assert_eq!(host.calls().len(), 2);
 }
 
 #[test]
@@ -1036,4 +1024,268 @@ fn a_complete_spill_file_says_so() {
     assert_eq!((cut.full_output_complete, cut.written_bytes), (true, 8));
     assert!(render(&outcome)
         .ends_with(&format!("Output truncated: 4 bytes omitted. Full output: {}", path.display())));
+}
+
+#[test]
+fn a_bom_only_script_is_empty() {
+    for source in [
+        "\u{feff}",
+        " \u{feff}\n",
+        "// @options: {\"timeout_ms\": 100}\n\u{feff}",
+        "\u{feff}// @options: {}\n \u{feff}",
+    ] {
+        let outcome = run(source);
+        let error = outcome.error.as_ref().unwrap_or_else(|| panic!("{source:?}: {outcome:?}"));
+        assert_eq!(error.kind, ErrorKind::Source, "{source:?}");
+        assert!(
+            error.message.starts_with("Expected JavaScript source text")
+                || error.message.starts_with("The @options line must be followed"),
+            "{source:?}: {}",
+            error.message
+        );
+    }
+}
+
+#[test]
+fn node_imports_get_the_host_function_guidance_wherever_they_stand() {
+    let hint = "`import` is not available: this script is not Node. Use the host functions: tools.fs.read";
+    for source in [
+        "import fs from \"node:fs\";",
+        "import { readFileSync } from \"node:fs\";",
+        "text(\"x\"); import fs from \"node:fs\";",
+        "if (true) { import fs from \"node:fs\"; }",
+        "text(1)\n  import * as fs from 'node:fs'",
+        "const fs = await import(\"node:fs\");",
+        "text(\"x\"); const fs = await import('node:fs');",
+    ] {
+        let error = failure(source);
+        assert!(error.message.contains(hint), "{source}: {error:?}");
+    }
+    let dynamic = failure("const { readFileSync } = await import('node:fs');");
+    assert!(dynamic.message.starts_with("`import` is not available"), "{dynamic:?}");
+}
+
+#[test]
+fn a_syntax_error_that_only_mentions_import_in_text_keeps_its_own_message() {
+    for source in [
+        "text('import x from \"y\"'); let = ;",
+        "// import a from 'b'\nlet = ;",
+        "x.import = ; /* import ( */",
+    ] {
+        let error = failure(source);
+        assert_eq!(error.kind, ErrorKind::Syntax, "{source}");
+        assert!(!error.message.contains("not Node"), "{source}: {error:?}");
+    }
+}
+
+/// Host whose calls report how many ran at the same time and whether any is still running.
+#[derive(Default)]
+struct Gauge {
+    running: AtomicUsize,
+    peak: AtomicUsize,
+    started: AtomicUsize,
+    finished: AtomicUsize,
+    saw_stop: AtomicUsize,
+}
+
+impl Gauge {
+    fn assert_idle(&self) {
+        assert_eq!(self.running.load(Ordering::SeqCst), 0, "a host call is still running");
+        assert_eq!(self.started.load(Ordering::SeqCst), self.finished.load(Ordering::SeqCst));
+    }
+}
+
+impl Host for Gauge {
+    fn functions(&self) -> Vec<String> {
+        ["sleep", "fail", "hang"].map(String::from).to_vec()
+    }
+
+    fn call(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError> {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(now, Ordering::SeqCst);
+        let result = match function {
+            "sleep" => {
+                std::thread::sleep(Duration::from_millis(args["ms"].as_u64().unwrap_or(0)));
+                Ok(json!({ "n": args["n"] }))
+            }
+            // Ignores the deadline on purpose: only the cancel flag ends it.
+            "hang" => {
+                while !ctx.cancel.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                self.saw_stop.fetch_add(1, Ordering::SeqCst);
+                Ok(Value::Null)
+            }
+            _ => {
+                let mut fields = Map::new();
+                fields.insert("n".into(), args["n"].clone());
+                Err(HostError { name: "Violation".into(), message: "denied".into(), fields })
+            }
+        };
+        self.running.fetch_sub(1, Ordering::SeqCst);
+        self.finished.fetch_add(1, Ordering::SeqCst);
+        result
+    }
+}
+
+fn run_gauge(source: &str, limits: &Limits, cancel: &AtomicBool) -> (Outcome, Arc<Gauge>, Duration) {
+    let host = Arc::new(Gauge::default());
+    let started = Instant::now();
+    let outcome = QuickJs.run(source, host.clone(), limits, &mut Store::new(), cancel);
+    (outcome, host, started.elapsed())
+}
+
+#[test]
+fn promise_all_overlaps_host_calls_and_keeps_each_result() {
+    let (outcome, host, took) = run_gauge(
+        "const rs = await Promise.all([tools.sleep({ms: 300, n: 1}), tools.sleep({ms: 300, n: 2})]);
+         return rs.map(r => r.n);",
+        &limits(),
+        &AtomicBool::new(false),
+    );
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.output, "[\n  1,\n  2\n]");
+    assert!(took < Duration::from_millis(500), "calls ran one after another: {took:?}");
+    assert_eq!(host.peak.load(Ordering::SeqCst), 2);
+    host.assert_idle();
+}
+
+#[test]
+fn results_follow_the_promises_not_the_finishing_order() {
+    let (outcome, _, _) = run_gauge(
+        "const slow = tools.sleep({ms: 150, n: 'slow'});
+         const fast = tools.sleep({ms: 0, n: 'fast'});
+         text((await fast).n); text((await slow).n);",
+        &limits(),
+        &AtomicBool::new(false),
+    );
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.output, "fast\nslow");
+}
+
+#[test]
+fn concurrent_calls_never_exceed_the_cap() {
+    for cap in [1usize, 3] {
+        let limits = Limits { concurrent_calls: cap, ..limits() };
+        let (outcome, host, _) = run_gauge(
+            "const rs = await Promise.all(Array.from({length: 9}, (_, n) => tools.sleep({ms: 30, n})));
+             return rs.map(r => r.n).join(',');",
+            &limits,
+            &AtomicBool::new(false),
+        );
+        assert!(outcome.ok, "{outcome:?}");
+        assert_eq!(outcome.output, "0,1,2,3,4,5,6,7,8");
+        assert_eq!(host.peak.load(Ordering::SeqCst), cap, "cap {cap}");
+        host.assert_idle();
+    }
+}
+
+#[test]
+fn a_rejected_call_does_not_disturb_the_others() {
+    let (outcome, host, _) = run_gauge(
+        "const rs = await Promise.allSettled([
+           tools.sleep({ms: 20, n: 1}), tools.fail({n: 2}), tools.sleep({ms: 40, n: 3})]);
+         text(rs.map(r => r.status + ':' + (r.value ? r.value.n : r.reason.name + r.reason.n)).join(' '));
+         try { await Promise.all([tools.sleep({ms: 100, n: 4}), tools.fail({n: 5})]); }
+         catch (e) { text(e.name + ' ' + e.message + ' ' + e.n + ' ' + (e instanceof Error)); }",
+        &limits(),
+        &AtomicBool::new(false),
+    );
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.output, "fulfilled:1 rejected:Violation2 fulfilled:3\nViolation denied 5 true");
+    host.assert_idle();
+}
+
+#[test]
+fn cancel_with_several_calls_in_flight_stops_them_and_joins_the_threads() {
+    let cancel = AtomicBool::new(false);
+    let limits = Limits { time: Duration::from_secs(30), ..limits() };
+    let (outcome, host, took) = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(150));
+            cancel.store(true, Ordering::SeqCst);
+        });
+        run_gauge("await Promise.all([tools.hang({}), tools.hang({}), tools.hang({}), tools.hang({})]); text('after');", &limits, &cancel)
+    });
+    assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Cancelled), "{outcome:?}");
+    assert_eq!(outcome.output, "");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert_eq!(host.saw_stop.load(Ordering::SeqCst), 4);
+    host.assert_idle();
+}
+
+#[test]
+fn the_time_limit_fires_while_calls_are_in_flight() {
+    let limits = Limits { time: Duration::from_millis(200), ..limits() };
+    let (outcome, host, took) = run_gauge(
+        "await Promise.all([tools.hang({}), tools.hang({}), tools.sleep({ms: 5000})]);",
+        &limits,
+        &AtomicBool::new(false),
+    );
+    let error = outcome.error.as_ref().expect("timeout");
+    assert_eq!(error.kind, ErrorKind::Timeout, "{outcome:?}");
+    // The sleeping call ignores the stop flag, so `run` returns when it does; it is joined, not leaked.
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert_eq!(host.saw_stop.load(Ordering::SeqCst), 2);
+    host.assert_idle();
+}
+
+#[test]
+fn the_time_limit_fires_for_calls_hanging_past_the_deadline() {
+    let limits = Limits { time: Duration::from_millis(200), ..limits() };
+    let (outcome, host, took) =
+        run_gauge("await Promise.all([tools.hang({}), tools.hang({})]);", &limits, &AtomicBool::new(false));
+    assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Timeout), "{outcome:?}");
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    host.assert_idle();
+}
+
+#[test]
+fn unawaited_calls_are_waited_for_when_the_script_ends_well() {
+    let (outcome, host, took) = run_gauge(
+        "tools.sleep({ms: 200, n: 1}); tools.fail({n: 2}); text('done');",
+        &limits(),
+        &AtomicBool::new(false),
+    );
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.output, "done");
+    assert!(took >= Duration::from_millis(200), "the script ended before its call: {took:?}");
+    assert_eq!(host.finished.load(Ordering::SeqCst), 2);
+    host.assert_idle();
+}
+
+#[test]
+fn waiting_for_unawaited_calls_still_honours_the_time_limit() {
+    let limits = Limits { time: Duration::from_millis(200), ..limits() };
+    let (outcome, host, took) = run_gauge("tools.hang({}); text('done');", &limits, &AtomicBool::new(false));
+    assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Timeout), "{outcome:?}");
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    host.assert_idle();
+}
+
+#[test]
+fn unawaited_calls_are_told_to_stop_when_the_script_fails() {
+    let (outcome, host, took) = run_gauge(
+        "tools.hang({}); tools.hang({}); throw new Error('nope');",
+        &limits(),
+        &AtomicBool::new(false),
+    );
+    assert_eq!(outcome.error.as_ref().map(|e| e.message.as_str()), Some("nope"), "{outcome:?}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    // A call still queued when the script failed is skipped; every call that started saw the stop.
+    assert_eq!(host.saw_stop.load(Ordering::SeqCst), host.started.load(Ordering::SeqCst));
+    host.assert_idle();
+}
+
+#[test]
+fn a_script_cannot_pile_up_unbounded_pending_calls() {
+    let (outcome, host, _) = run_gauge(
+        "await Promise.all(Array.from({ length: 2000 }, () => tools.hang({})));",
+        &limits(),
+        &AtomicBool::new(false),
+    );
+    let error = outcome.error.as_ref().expect("refused");
+    assert!(error.message.contains("host calls are already waiting"), "{outcome:?}");
+    host.assert_idle();
 }

@@ -2,12 +2,13 @@
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -38,14 +39,20 @@ const MAX_STORE_VALUE_BYTES: usize = 256 * 1024;
 const MAX_STORE_BYTES: usize = 1024 * 1024;
 /// Deadline used when `start + time` is not representable.
 const FALLBACK_DEADLINE: Duration = Duration::from_secs(365 * 24 * 60 * 60);
-/// How often the caller thread looks at the cancel flag.
+/// How often the caller thread looks at the cancel flag, and the script thread at its stop flag.
 const CANCEL_POLL: Duration = Duration::from_millis(5);
+/// Host calls a script may have started and not yet seen answered. The arguments of a call live
+/// in the Rust heap, outside the runtime's memory limit, so the number of waiting calls is capped.
+const MAX_PENDING_CALLS: usize = 1024;
+/// Total serialized arguments of waiting calls; a call is always accepted when none is waiting.
+const MAX_PENDING_ARG_BYTES: usize = 64 * 1024 * 1024;
 
 /// Runs scripts as JavaScript in QuickJS, one fresh runtime on its own thread per run.
 ///
-/// Host calls run synchronously at the moment the script invokes them, so calls under
-/// `Promise.all` execute one after another, not concurrently. Their duration counts toward the
-/// time limit, which is checked again after each call returns.
+/// A host call returns a pending promise at once and runs on a pool of at most
+/// [`Limits::concurrent_calls`] threads, so calls under `Promise.all` overlap. The script thread
+/// resolves each promise as its answer arrives. Calls the script never awaited are waited for
+/// when it ends successfully (within the time limit) and told to stop when it fails.
 pub struct QuickJs;
 
 impl Engine for QuickJs {
@@ -77,7 +84,9 @@ impl Engine for QuickJs {
         // A time limit too large for `Instant` means "no limit worth enforcing".
         let deadline =
             start.checked_add(time).or_else(|| start.checked_add(FALLBACK_DEADLINE)).unwrap_or(start);
+        let max_workers = limits.concurrent_calls.max(1);
         let (calls, requests) = mpsc::channel::<Msg>();
+        let (answers, results) = mpsc::channel::<Reply>();
         let job = Job {
             code: parsed.code,
             deadline,
@@ -90,36 +99,62 @@ impl Engine for QuickJs {
             host: host.clone(),
             calls: calls.clone(),
         };
-        // Quickjs closures must be `'static`, so the worker cannot borrow `cancel`. Host calls
-        // therefore run on this thread, which holds the real flag, and the worker sees the flag
-        // through `relayed`, updated at least every `CANCEL_POLL` and around each host call.
-        let relayed = Arc::new(AtomicBool::new(cancel.load(Ordering::SeqCst)));
+        // Quickjs closures must be `'static`, so the script thread cannot borrow `cancel`. It
+        // sees the flag through `stop`, which this thread updates at least every `CANCEL_POLL`.
+        // Host calls get `stop` as their cancel flag, and it is also set when the script ends, so
+        // calls still running are told to stop.
+        let stop = Arc::new(AtomicBool::new(cancel.load(Ordering::SeqCst)));
+        let (tasks, queue) = mpsc::channel::<Task>();
+        let queue = Mutex::new(queue);
+        let active = AtomicUsize::new(0);
+        let pool = Pool { queue: &queue, active: &active, host: &*host, deadline, stop: &stop, output_cap };
         let joined = thread::scope(|scope| {
-            let relay = relayed.clone();
+            let relay = stop.clone();
             let spawned = thread::Builder::new()
                 .name("ader-quickjs".into())
                 .stack_size(THREAD_STACK_BYTES)
                 .spawn_scoped(scope, move || {
-                    // Tells the loop below that the worker ended, also when it panicked.
+                    // Tells the loop below that the script thread ended, also when it panicked.
                     let _finished = Finished(calls);
-                    execute(job, relay)
+                    execute(job, relay, results)
                 })
                 .map_err(|e| format!("cannot start the script thread: {e}"))?;
+            let mut workers = 0usize;
             loop {
+                if cancel.load(Ordering::SeqCst) {
+                    stop.store(true, Ordering::SeqCst);
+                }
                 match requests.recv_timeout(CANCEL_POLL) {
-                    Ok(Msg::Call { name, args, reply }) => {
-                        let text = serve(&*host, &name, args, deadline, cancel, &relayed, output_cap);
-                        // The worker is gone only if it died, which `join` reports.
-                        let _ = reply.send(text);
+                    Ok(Msg::Call { id, name, args }) => {
+                        active.fetch_add(1, Ordering::SeqCst);
+                        if workers < max_workers && workers < active.load(Ordering::SeqCst) {
+                            let for_worker = answers.clone();
+                            let started = thread::Builder::new()
+                                .name("ader-host-call".into())
+                                .spawn_scoped(scope, move || pool.work(&for_worker));
+                            match started {
+                                Ok(_) => workers += 1,
+                                // Without a single worker nobody would answer this call.
+                                Err(e) if workers == 0 => {
+                                    active.fetch_sub(1, Ordering::SeqCst);
+                                    let text =
+                                        failure_reply(&format!("cannot start a host call thread: {e}"));
+                                    let _ = answers.send(Reply { id, text });
+                                    continue;
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        let _ = tasks.send(Task { id, name, args });
                     }
                     Ok(Msg::Finished) | Err(RecvTimeoutError::Disconnected) => break,
-                    Err(RecvTimeoutError::Timeout) => {
-                        if cancel.load(Ordering::SeqCst) {
-                            relayed.store(true, Ordering::SeqCst);
-                        }
-                    }
+                    Err(RecvTimeoutError::Timeout) => {}
                 }
             }
+            // Calls still running see the flag; closing the queue lets idle workers return, and
+            // the scope joins every one of them before `run` returns.
+            stop.store(true, Ordering::SeqCst);
+            drop(tasks);
             spawned.join().map_err(|p| format!("the script thread died: {}", panic_text(&*p)))
         });
         match joined {
@@ -134,13 +169,26 @@ impl Engine for QuickJs {
     }
 }
 
-/// Worker-to-caller messages: host calls run on the caller's thread, which owns the cancel flag.
+/// Script-thread-to-caller messages: host calls run on the pool the caller thread manages.
 enum Msg {
-    Call { name: String, args: Value, reply: mpsc::Sender<String> },
+    Call { id: u32, name: String, args: Value },
     Finished,
 }
 
-/// Sends [`Msg::Finished`] when dropped, so the caller notices the worker ending, even by a panic.
+/// A host call waiting for a pool worker.
+struct Task {
+    id: u32,
+    name: String,
+    args: Value,
+}
+
+/// The JSON answer to call `id`, sent back to the script thread.
+struct Reply {
+    id: u32,
+    text: String,
+}
+
+/// Sends [`Msg::Finished`] when dropped, so the caller notices the script thread ending, even by a panic.
 struct Finished(mpsc::Sender<Msg>);
 
 impl Drop for Finished {
@@ -149,25 +197,51 @@ impl Drop for Finished {
     }
 }
 
-/// Runs one host call and returns the JSON reply for the prelude. A cancel seen before the call
-/// skips it; the worker then stops the script as it does for a passed deadline.
+/// What a pool worker needs; shared by reference between the workers of one run.
+#[derive(Clone, Copy)]
+struct Pool<'a> {
+    queue: &'a Mutex<mpsc::Receiver<Task>>,
+    /// Calls queued or running.
+    active: &'a AtomicUsize,
+    host: &'a dyn Host,
+    deadline: Instant,
+    stop: &'a AtomicBool,
+    output_cap: usize,
+}
+
+impl Pool<'_> {
+    /// Takes calls off the queue until it is closed.
+    fn work(self, answers: &mpsc::Sender<Reply>) {
+        loop {
+            let task = self.queue.lock().unwrap_or_else(PoisonError::into_inner).recv();
+            let Ok(Task { id, name, args }) = task else { return };
+            let text = serve(self.host, &name, args, self.deadline, self.stop, self.output_cap);
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            // The script thread is gone only when the run is over.
+            let _ = answers.send(Reply { id, text });
+        }
+    }
+}
+
+fn failure_reply(message: &str) -> String {
+    json!({ "ok": false, "name": "Error", "message": message, "fields": {} }).to_string()
+}
+
+/// Runs one host call and returns the JSON reply for the prelude. A stop seen before the call
+/// skips it; the script thread then ends the script as it does for a passed deadline.
 fn serve(
     host: &dyn Host,
     name: &str,
     args: Value,
     deadline: Instant,
-    cancel: &AtomicBool,
-    relayed: &AtomicBool,
+    stop: &AtomicBool,
     error_cap: usize,
 ) -> String {
-    if cancel.load(Ordering::SeqCst) {
-        relayed.store(true, Ordering::SeqCst);
+    if stop.load(Ordering::SeqCst) {
         return "{}".into();
     }
-    let result = catch_unwind(AssertUnwindSafe(|| host.call(name, args, &CallContext { deadline, cancel })));
-    if cancel.load(Ordering::SeqCst) {
-        relayed.store(true, Ordering::SeqCst);
-    }
+    let result =
+        catch_unwind(AssertUnwindSafe(|| host.call(name, args, &CallContext { deadline, cancel: stop })));
     let reply = match result {
         Ok(Ok(value)) => json!({ "ok": true, "value": value }),
         Ok(Err(e)) => {
@@ -265,6 +339,12 @@ struct Shared {
     cancelled: Arc<AtomicBool>,
     deadline: Instant,
     time: Duration,
+    /// Answers from the host call pool.
+    results: mpsc::Receiver<Reply>,
+    /// Calls started and not yet answered, with the bytes of their arguments.
+    pending: RefCell<HashMap<u32, usize>>,
+    pending_bytes: Cell<usize>,
+    next_id: Cell<u32>,
 }
 
 fn entry_bytes(key: &str, value: &Value) -> usize {
@@ -307,6 +387,60 @@ impl Shared {
         }
     }
 
+    /// Registers a call about to be sent; `Err` when the script has too many waiting.
+    fn start_call(&self, bytes: usize) -> Result<u32, String> {
+        let mut pending = self.pending.borrow_mut();
+        let total = self.pending_bytes.get() + bytes;
+        if pending.len() >= MAX_PENDING_CALLS {
+            return Err(format!(
+                "{MAX_PENDING_CALLS} host calls are already waiting for an answer; await some before starting more"
+            ));
+        }
+        if !pending.is_empty() && total > MAX_PENDING_ARG_BYTES {
+            return Err(format!(
+                "the waiting host calls already hold {} bytes of arguments; await some before starting more",
+                self.pending_bytes.get()
+            ));
+        }
+        let id = self.next_id.get();
+        self.next_id.set(id.wrapping_add(1));
+        pending.insert(id, bytes);
+        self.pending_bytes.set(total);
+        Ok(id)
+    }
+
+    /// Forgets a call whose answer arrived (or that could not be sent).
+    fn finish_call(&self, id: u32) {
+        if let Some(bytes) = self.pending.borrow_mut().remove(&id) {
+            self.pending_bytes.set(self.pending_bytes.get() - bytes);
+        }
+    }
+
+    /// Waits for the next answer of the host pool. `Err` is the error that ends the script: a
+    /// stop (cancel or deadline) seen while waiting, or a pool that is gone.
+    fn next_reply(&self) -> Result<Reply, ScriptError> {
+        loop {
+            if self.check_stop() {
+                return Err(self.stopped().unwrap_or_else(|| ScriptError::engine("stopped")));
+            }
+            let wait = self.deadline.saturating_duration_since(Instant::now()).min(CANCEL_POLL);
+            match self.results.recv_timeout(wait) {
+                Ok(reply) => {
+                    self.finish_call(reply.id);
+                    // A call that used up the time or saw a cancel must not let the script go on.
+                    if self.check_stop() {
+                        return Err(self.stopped().unwrap_or_else(|| ScriptError::engine("stopped")));
+                    }
+                    return Ok(reply);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(ScriptError::engine("the host is not available"))
+                }
+            }
+        }
+    }
+
     /// `store(key, value)` from the script; `None` deletes. The values live in the Rust heap,
     /// outside the runtime's memory limit, so the store has caps of its own.
     fn store_set(&self, key: String, json: Option<String>) -> Result<(), String> {
@@ -343,7 +477,7 @@ impl Shared {
     }
 }
 
-fn execute(job: Job, cancelled: Arc<AtomicBool>) -> Done {
+fn execute(job: Job, cancelled: Arc<AtomicBool>, results: mpsc::Receiver<Reply>) -> Done {
     let store_bytes = job.store.iter().map(|(key, value)| entry_bytes(key, value)).sum();
     let shared = Rc::new(Shared {
         sink: RefCell::new(Sink::new(job.output_cap, job.spill_dir.clone(), job.spill_bytes)),
@@ -353,6 +487,10 @@ fn execute(job: Job, cancelled: Arc<AtomicBool>) -> Done {
         cancelled,
         deadline: job.deadline,
         time: job.time,
+        results,
+        pending: RefCell::new(HashMap::new()),
+        pending_bytes: Cell::new(0),
+        next_id: Cell::new(0),
     });
     let error = run_script(&job, &shared).err().map(|error| {
         let mut sink = shared.sink.borrow_mut();
@@ -374,6 +512,8 @@ struct Hooks<'js> {
     show: Function<'js>,
     /// JSON `{ name, message, stack, fields }` for a thrown value.
     describe: Function<'js>,
+    /// Resolves or rejects the promise of a host call from its JSON reply.
+    settle: Function<'js>,
 }
 
 fn run_script(job: &Job, shared: &Rc<Shared>) -> Result<(), ScriptError> {
@@ -414,20 +554,19 @@ fn install<'js>(
         "call",
         Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, name: String, args: String| -> rquickjs::Result<String> {
+            move |ctx: Ctx<'js>, name: String, args: String| -> rquickjs::Result<u32> {
                 if state.check_stop() {
                     return Err(Exception::throw_message(&ctx, state.stop_message()));
                 }
+                let bytes = args.len();
                 let args = serde_json::from_str(&args).unwrap_or(Value::Null);
-                let (reply, answer) = mpsc::channel();
-                let sent = calls.send(Msg::Call { name, args, reply });
-                let text = sent.ok().and_then(|()| answer.recv().ok());
-                // The call may have used up the time or seen a cancel; stop the script instead
-                // of letting it continue.
-                if state.check_stop() {
-                    return Err(Exception::throw_message(&ctx, state.stop_message()));
+                let id =
+                    state.start_call(bytes).map_err(|message| Exception::throw_message(&ctx, &message))?;
+                if calls.send(Msg::Call { id, name, args }).is_err() {
+                    state.finish_call(id);
+                    return Err(Exception::throw_message(&ctx, "the host is not available"));
                 }
-                text.ok_or_else(|| Exception::throw_message(&ctx, "the host is not available"))
+                Ok(id)
             },
         )?,
     )?;
@@ -460,7 +599,11 @@ fn install<'js>(
     let options = eval_options(PRELUDE_FILE);
     let factory: Function = ctx.eval_with_options(PRELUDE, options)?;
     let helpers: Object = factory.call((native, functions.to_vec(), hint))?;
-    Ok(Hooks { show: helpers.get("show")?, describe: helpers.get("describe")? })
+    Ok(Hooks {
+        show: helpers.get("show")?,
+        describe: helpers.get("describe")?,
+        settle: helpers.get("settle")?,
+    })
 }
 
 /// Compiles the script as the body of an async function. The wrapper opens on the script's
@@ -477,7 +620,7 @@ fn compile<'js>(
         let mut error = from_js_error(Some(ctx), &e, shared);
         if error.kind == ErrorKind::Thrown {
             error.kind = ErrorKind::Syntax;
-            if uses_static_import(code) {
+            if uses_import(code) {
                 error.message = format!("`import` is not available: this script is not Node. {hint}");
             }
         }
@@ -485,21 +628,71 @@ fn compile<'js>(
     })
 }
 
-fn uses_static_import(code: &str) -> bool {
-    code.lines().any(|line| {
-        line.trim_start().strip_prefix("import").is_some_and(|rest| {
-            rest.chars().next().is_some_and(|c| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '(' | '.')))
-        })
-    })
+/// Whether the code uses the `import` keyword outside strings and comments: a static import
+/// anywhere a statement can start (also after `;` or `}` on the same line), `import(...)` or
+/// `import.meta`. Only asked after a syntax error, so a rough lexical scan is enough.
+fn uses_import(code: &str) -> bool {
+    let is_ident = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    let chars: Vec<char> = code.chars().collect();
+    let mut previous = '\n';
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        match (c, next) {
+            ('/', Some('/')) => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            ('/', Some('*')) => {
+                i += 2;
+                while i < chars.len() && !(chars[i] == '*' && chars.get(i + 1) == Some(&'/')) {
+                    i += 1;
+                }
+                i += 2;
+                continue;
+            }
+            ('"' | '\'' | '`', _) => {
+                i += 1;
+                while i < chars.len() && chars[i] != c {
+                    i += if chars[i] == '\\' { 2 } else { 1 };
+                }
+                i += 1;
+                previous = c;
+                continue;
+            }
+            _ => {}
+        }
+        let word_start = !is_ident(previous) && previous != '.';
+        if word_start && chars[i..].starts_with(&['i', 'm', 'p', 'o', 'r', 't']) {
+            let rest = &chars[i + 6..];
+            if rest.first().is_none_or(|c| !is_ident(*c)) {
+                let after = rest.iter().find(|c| !c.is_whitespace());
+                if after != Some(&':') {
+                    return true;
+                }
+            }
+        }
+        previous = c;
+        i += 1;
+    }
+    false
 }
 
 /// Runs the script and the job queue until its promise settles, the script is stopped, or
-/// nothing is left to run.
+/// nothing is left to run. While host calls are in flight it waits for their answers and
+/// settles the matching promises, so calls started together overlap.
 ///
 /// The verdict is the promise's own state, read natively: nothing the script can replace
 /// (`Promise.prototype.then`, `JSON`, `Function.prototype.call`, ...) takes part in it. The
 /// prelude's helpers only supply the description of a failure or the text of the return
 /// value, and when they misbehave the outcome stays a failure.
+///
+/// A script that finished well still waits for the calls it never awaited (their answers are
+/// dropped, no script code runs for them); one that failed returns at once and the caller
+/// tells those calls to stop.
 fn drive<'js>(
     ctx: &Ctx<'js>,
     hooks: &Hooks<'js>,
@@ -507,19 +700,40 @@ fn drive<'js>(
     shared: &Shared,
 ) -> Result<(), ScriptError> {
     let promise: Promise = main.call(()).map_err(|e| from_js_error(Some(ctx), &e, shared))?;
-    // The interrupt handler stops a job that runs too long, so draining cannot run past the deadline.
-    let drained = ctx.drain_jobs();
-    if let Some(stopped) = shared.stopped() {
-        return Err(stopped);
+    loop {
+        // The interrupt handler stops a job that runs too long, so draining cannot run past the deadline.
+        let drained = ctx.drain_jobs();
+        if let Some(stopped) = shared.stopped() {
+            return Err(stopped);
+        }
+        if let Err(e) = drained {
+            return Err(match e.into_value(ctx) {
+                Ok(value) => describe_value(&value),
+                Err(e) => from_js_error(Some(ctx), &e, shared),
+            });
+        }
+        if promise.result::<JsValue>().is_some() || shared.pending.borrow().is_empty() {
+            break;
+        }
+        let Reply { id, text } = shared.next_reply()?;
+        if let Err(e) = hooks.settle.call::<_, ()>((id, text)) {
+            return Err(from_js_error(Some(ctx), &e, shared));
+        }
     }
-    if let Err(e) = drained {
-        return Err(match e.into_value(ctx) {
-            Ok(value) => describe_value(&value),
-            Err(e) => from_js_error(Some(ctx), &e, shared),
-        });
+    verdict(ctx, hooks, &promise, shared)?;
+    while !shared.pending.borrow().is_empty() {
+        shared.next_reply()?;
     }
-    let settled = promise.result::<JsValue>();
-    match settled {
+    Ok(())
+}
+
+fn verdict<'js>(
+    ctx: &Ctx<'js>,
+    hooks: &Hooks<'js>,
+    promise: &Promise<'js>,
+    shared: &Shared,
+) -> Result<(), ScriptError> {
+    match promise.result::<JsValue>() {
         Some(Ok(value)) => {
             if value.is_undefined() {
                 return Ok(());

@@ -19,6 +19,9 @@ mod source;
 
 pub use quickjs::QuickJs;
 
+/// A sensible [`Limits::concurrent_calls`].
+pub const DEFAULT_CONCURRENT_CALLS: usize = 4;
+
 /// What scripts can reach. Implemented by the tool host (`ader-tools`).
 pub trait Host: Send + Sync {
     /// Dotted names of the callable functions, e.g. `"fs.read"`, exposed as `tools.fs.read`.
@@ -27,6 +30,7 @@ pub trait Host: Send + Sync {
     /// Runs one host function. `args` is the single argument object the script passed.
     /// A call that can block (a child process, a slow file) must return by `ctx.deadline` and
     /// should return early once `ctx.cancel` is set: the engine cannot interrupt a host call.
+    /// Calls of one script may run on several threads at once, so `call` must be re-entrant.
     fn call(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError>;
 }
 
@@ -34,7 +38,7 @@ pub trait Host: Send + Sync {
 pub struct CallContext<'a> {
     /// When the running script is stopped.
     pub deadline: Instant,
-    /// Set when the user cancels the task.
+    /// Set when the user cancels the task, or when the script ended and no longer needs the call.
     pub cancel: &'a AtomicBool,
 }
 
@@ -70,6 +74,9 @@ pub struct Limits {
     /// The most this run may write to its spill file, output and error text together. At the
     /// limit the file is closed where it is. `0` writes no spill file.
     pub spill_bytes: u64,
+    /// Host calls of one script that may run at the same time (at least 1). Calls past the cap
+    /// wait for a free slot.
+    pub concurrent_calls: usize,
 }
 
 /// JSON values kept between scripts (`store` / `load` in the script).
