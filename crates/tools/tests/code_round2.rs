@@ -646,7 +646,7 @@ fn r3_the_description_says_evidence_and_names_the_blind_spots() {
     let h = host(dir.path(), |_| {});
     let catalog = h.catalog();
     let text = catalog.declarations(usize::MAX);
-    for needle in ["evidence", "tools.search", "alias", "symlink", "Vue", "allow.read", "unreferenced"] {
+    for needle in ["evidence", "text search", "alias", "symlink", "Vue", "allow.read", "unreferenced"] {
         assert!(text.contains(needle), "{needle} is not in the declarations");
     }
     assert!(!text.contains("unused"), "{text}");

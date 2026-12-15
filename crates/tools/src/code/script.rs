@@ -11,7 +11,7 @@
 //! cannot read is not guessed: a regular expression after `}` or `)` is taken for a division, and a
 //! `require` with an argument that is not a plain string is not seen at all.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 const EXTENSIONS: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
 /// Files that may hold JSX: `.ts` cannot (`<T>x` is a type assertion there).
@@ -73,9 +73,8 @@ struct Declared {
     pub name: String,
     pub default: bool,
     line: u32,
+    /// `const`, `let`, `var`, `function`, `class`, `interface`, `type`, `enum` or `namespace`.
     kind: &'static str,
-    /// Whether the token is surely a name that is bound: a name in a destructuring pattern may be a key.
-    exact: bool,
 }
 
 /// A name an `export` declaration binds, as written in the source.
@@ -89,6 +88,17 @@ pub struct DeclaredExport {
 #[derive(Debug, Default)]
 pub struct Source {
     declared: Vec<Declared>,
+    /// Top-level declarations that are not exported by their own statement: what an export clause may name.
+    locals: Vec<Declared>,
+    /// Indexes of `declared`, `locals` and `local_exports` by name, so that a file of tens of thousands of
+    /// declarators is not searched linearly for each of them.
+    declared_by: HashMap<String, Vec<usize>>,
+    local_by: HashMap<String, usize>,
+    clause_by: HashMap<String, Vec<usize>>,
+    /// Tokens up to here belong to the head of an `export` statement or of a declaration read already.
+    claimed_to: usize,
+    /// `export * as ns from "spec"`: the `(spec, line)` of the entries of `whole_module` that re-export.
+    pub star_as: Vec<(String, u32)>,
     /// `export { local as name }` and `export default local`: `(local, exported)`.
     local_exports: Vec<(String, String)>,
     /// `export * as ns from`: the names it exports.
@@ -699,6 +709,15 @@ impl Source {
                 }
             }
         }
+        // A file with `export` or `import` syntax is a module: `module` and `exports` there are names of its own
+        // unless they are used the way CommonJS uses them.
+        let esm = toks.iter().enumerate().any(|(i, t)| {
+            t.depth == 0
+                && t.kind == Kind::Ident
+                && (i == 0 || !toks[i - 1].punct("."))
+                && (t.text == "export"
+                    || t.text == "import" && !toks.get(i + 1).is_some_and(|n| n.punct("(") || n.punct(".")))
+        });
         for (i, tok) in toks.iter().enumerate() {
             if tok.kind != Kind::Ident || (i > 0 && toks[i - 1].punct(".")) {
                 continue;
@@ -726,29 +745,40 @@ impl Source {
                         out.whole_module.push((spec, tok.line));
                     }
                 }
-                "module"
-                    if at(1).is_some_and(|t| t.punct(".")) && at(2).is_some_and(|t| t.word("exports"))
-                        || at(1).is_some_and(|t| t.punct("["))
-                            && at(2).is_some_and(|t| t.kind == Kind::Str && t.text == "exports")
-                        // `Object.assign(module, { exports })`, `Object.defineProperty(module, "exports", ...)`.
-                        || at(1).is_some_and(|t| t.punct(",") || t.punct(")")) =>
+                "const" | "let" | "var" | "function" | "class" | "interface" | "enum" | "type"
+                | "namespace" | "declare" | "abstract" | "async"
+                    if tok.depth == 0 && i >= out.claimed_to =>
                 {
-                    out.commonjs = true;
+                    out.declaration(&toks, i, false);
                 }
-                // At any depth: `if (x) exports.foo = 1` exports conditionally. The object itself handed on
-                // (`Object.assign(exports, ...)`, `const e = exports`) is a shape the scan cannot enumerate either.
-                "exports"
-                    if at(1).is_some_and(|t| t.punct(".") || t.punct("[") || t.punct("="))
-                        || i > 0
-                            && (toks[i - 1].punct("(")
-                                || toks[i - 1].punct(",")
-                                || toks[i - 1].punct("=")) =>
-                {
-                    out.commonjs = true;
+                // At any depth: `if (x) exports.foo = 1` exports conditionally, and `module[key] = x` or a
+                // member of an alias (`const m = module`) is a shape the scan cannot enumerate either.
+                "module" | "exports" => {
+                    let member = at(1).is_some_and(|t| t.punct("["))
+                        || at(1).is_some_and(|t| t.punct("."))
+                            && (tok.text == "exports" || at(2).is_some_and(|t| t.word("exports")));
+                    // `Object.assign(exports, ...)`, `Object.defineProperty(module, "exports", ...)`.
+                    let handed_on = i >= 4
+                        && toks[i - 1].punct("(")
+                        && matches!(
+                            toks[i - 2].text.as_str(),
+                            "assign" | "defineProperty" | "defineProperties"
+                        )
+                        && toks[i - 3].punct(".")
+                        && toks[i - 4].word("Object");
+                    // Elsewhere a bare name is the CommonJS object (or an alias of it) unless the file is a module.
+                    let bare =
+                        !esm && !at(1).is_some_and(|t| {
+                            t.kind == Kind::Str || t.kind == Kind::Ident && t.line == tok.line
+                        }) && !(i > 0 && matches!(toks[i - 1].text.as_str(), "declare" | "namespace"));
+                    if member || handed_on || bare {
+                        out.commonjs = true;
+                    }
                 }
                 _ => {}
             }
         }
+        out.finish();
         // A name before `as` in an import or re-export clause belongs to another module: it binds nothing here.
         let mut foreign: Vec<&str> = Vec::new();
         for import in &out.imports {
@@ -772,9 +802,42 @@ impl Source {
         out
     }
 
-    fn declare(&mut self, name: &Tok, default: bool, kind: &'static str, exact: bool) {
+    fn declare(&mut self, name: &Tok, default: bool, kind: &'static str, exported: bool) {
         if name.kind == Kind::Ident {
-            self.declared.push(Declared { name: name.text.clone(), default, line: name.line, kind, exact });
+            let declared = Declared { name: name.text.clone(), default, line: name.line, kind };
+            if exported {
+                self.declared.push(declared);
+            } else {
+                self.locals.push(declared);
+            }
+        }
+    }
+
+    /// Fills the indexes, and discloses what the clauses name that nothing here declares.
+    fn finish(&mut self) {
+        for (i, declared) in self.declared.iter().enumerate() {
+            self.declared_by.entry(declared.name.clone()).or_default().push(i);
+        }
+        for (i, local) in self.locals.iter().enumerate() {
+            self.local_by.entry(local.name.clone()).or_insert(i);
+        }
+        for (i, (local, _)) in self.local_exports.iter().enumerate() {
+            self.clause_by.entry(local.clone()).or_default().push(i);
+        }
+        let imported: HashSet<&str> = self
+            .imports
+            .iter()
+            .flat_map(|i| {
+                i.default_local.iter().map(String::as_str).chain(i.names.iter().map(|(_, l)| l.as_str()))
+            })
+            .collect();
+        // A name that is not declared in the file and not imported may be anything: the exports are not known.
+        if self.local_exports.iter().any(|(local, _)| {
+            !self.declared_by.contains_key(local)
+                && !self.local_by.contains_key(local)
+                && !imported.contains(local.as_str())
+        }) {
+            self.unparsed = true;
         }
     }
 
@@ -784,7 +847,8 @@ impl Source {
         let mut j = i + 1;
         let Some(first) = toks.get(j) else { return };
         if first.word("default") {
-            self.default_export(toks, j + 1);
+            let to = self.default_export(toks, j + 1);
+            self.claimed_to = self.claimed_to.max(to);
             return;
         }
         if first.punct("=") {
@@ -804,7 +868,8 @@ impl Source {
             }
             if let Some(spec) = from_spec(toks, k) {
                 if namespace {
-                    self.whole_module.push((spec, line));
+                    self.whole_module.push((spec.clone(), line));
+                    self.star_as.push((spec, line));
                     self.namespaces.extend(exported);
                 } else {
                     self.reexports.push(Reexport { line, spec, star: true, names: Vec::new() });
@@ -825,19 +890,20 @@ impl Source {
                 }
             }
         } else {
-            self.declaration(toks, j);
+            let to = self.declaration(toks, j, true);
+            self.claimed_to = self.claimed_to.max(to);
         }
     }
 
-    /// `toks[k]` follows `export default`.
-    fn default_export(&mut self, toks: &[Tok], mut k: usize) {
+    /// `toks[k]` follows `export default`; the index after what was read as the head of a declaration.
+    fn default_export(&mut self, toks: &[Tok], mut k: usize) -> usize {
         while toks.get(k + 1).is_some()
             && toks[k].kind == Kind::Ident
             && matches!(toks[k].text.as_str(), "async" | "abstract" | "declare")
         {
             k += 1;
         }
-        let Some(first) = toks.get(k) else { return };
+        let Some(first) = toks.get(k) else { return k };
         if first.kind == Kind::Ident
             && matches!(first.text.as_str(), "function" | "class" | "interface" | "enum")
         {
@@ -846,8 +912,9 @@ impl Source {
                 n += 1;
             }
             if let Some(name) = toks.get(n).filter(|t| !t.word("extends") && !t.word("implements")) {
-                self.declare(name, true, if first.text == "function" { "function" } else { "symbol" }, true);
+                self.declare(name, true, kind_word(&first.text), true);
             }
+            return k + 1;
         } else if first.kind == Kind::Ident && !DEFAULT_DECLARATION_WORDS.contains(&first.text.as_str()) {
             // `export default name` exports a declaration made elsewhere.
             let ends = toks.get(k + 1).is_none_or(|next| next.punct(";") || next.line > first.line);
@@ -856,70 +923,90 @@ impl Source {
                 self.local_exports.push((first.text.clone(), "default".into()));
             }
         }
+        k
     }
 
-    /// `toks[j]` follows `export`: the names the declaration there exports.
-    fn declaration(&mut self, toks: &[Tok], j: usize) {
+    /// `toks[j]` is the start of a declaration (after `export`, or alone): the names it declares, as exports
+    /// or as locals. Returns the index after its keyword.
+    fn declaration(&mut self, toks: &[Tok], j: usize, exported: bool) -> usize {
         let mut k = j;
         while toks.get(k).is_some_and(|t| {
             t.kind == Kind::Ident && matches!(t.text.as_str(), "declare" | "abstract" | "async")
         }) {
             k += 1;
         }
-        let Some(keyword) = toks.get(k).filter(|t| t.kind == Kind::Ident) else { return };
+        let Some(keyword) = toks.get(k).filter(|t| t.kind == Kind::Ident) else { return k };
         let name_at = |n: usize| toks.get(n);
         match keyword.text.as_str() {
             "function" => {
                 let n = if toks.get(k + 1).is_some_and(|t| t.punct("*")) { k + 2 } else { k + 1 };
                 if let Some(name) = name_at(n) {
-                    self.declare(name, false, "function", true);
+                    self.declare(name, false, "function", exported);
                 }
             }
             "class" | "interface" | "enum" | "namespace" | "module" | "type" => {
                 if let Some(name) = name_at(k + 1) {
-                    self.declare(name, false, "symbol", true);
+                    self.declare(name, false, kind_word(&keyword.text), exported);
                 }
             }
             "const" if toks.get(k + 1).is_some_and(|t| t.word("enum")) => {
                 if let Some(name) = name_at(k + 2) {
-                    self.declare(name, false, "symbol", true);
+                    self.declare(name, false, "enum", exported);
                 }
             }
-            "const" | "let" | "var" => self.bindings(toks, k + 1),
+            "const" | "let" | "var" => {
+                let kind = match keyword.text.as_str() {
+                    "const" => "const",
+                    "let" => "let",
+                    _ => "var",
+                };
+                self.bindings(toks, k + 1, kind, exported);
+            }
             _ => {}
         }
+        k + 1
     }
 
-    /// The names a `const a = 1, { b, c: d } = e` declares, from `toks[k]`. A pattern gives every identifier
-    /// in it, keys included: too many names, never too few.
-    fn bindings(&mut self, toks: &[Tok], mut k: usize) {
+    /// The names a `const a = 1, { b, c: d } = e` declares, from `toks[k]`: the declarators are split at commas
+    /// of the statement's own depth, a pattern gives the names it binds (renames included). What cannot be
+    /// told is not guessed. A pattern that is not understood, or a declarator that holds a `<` and is followed
+    /// by a comma (a generic or a comparison, which the lexer does not tell apart), leaves the names after it
+    /// unknown, and an export that is cut short that way sets `unparsed`.
+    fn bindings(&mut self, toks: &[Tok], mut k: usize, kind: &'static str, exported: bool) {
         let Some(base) = toks.get(k).map(|t| t.depth) else { return };
+        let stop = |this: &mut Self| {
+            if exported {
+                this.unparsed = true;
+            }
+        };
         loop {
             match toks.get(k) {
                 Some(t) if t.kind == Kind::Ident => {
-                    self.declare(t, false, "symbol", true);
+                    self.declare(t, false, kind, exported);
                     k += 1;
                 }
-                Some(t) if t.punct("{") || t.punct("[") => {
-                    let depth = t.depth;
-                    k += 1;
-                    while let Some(u) = toks.get(k) {
-                        k += 1;
-                        if (u.punct("}") || u.punct("]")) && u.depth == depth {
-                            break;
+                Some(t) if t.punct("{") || t.punct("[") => match pattern(toks, k) {
+                    Some((names, next)) => {
+                        for name in names {
+                            self.declare(name, false, kind, exported);
                         }
-                        self.declare(u, false, "symbol", false);
+                        k = next;
                     }
-                }
+                    None => return stop(self),
+                },
                 _ => return,
             }
             // On to the next binding after a comma; a semicolon, or a statement on a later line, ends the list.
             let mut line = toks[k - 1].line;
+            let mut ambiguous = false;
             loop {
                 match toks.get(k) {
                     None => return,
                     Some(t) if t.depth == base && t.punct(";") => return,
                     Some(t) if t.depth == base && t.punct(",") => {
+                        if ambiguous {
+                            return stop(self);
+                        }
                         k += 1;
                         break;
                     }
@@ -932,6 +1019,7 @@ impl Source {
                         return;
                     }
                     Some(t) => {
+                        ambiguous |= t.depth == base && t.punct("<");
                         line = t.line;
                         k += 1;
                     }
@@ -946,7 +1034,19 @@ impl Source {
         let mut j = i + 1;
         let Some(first) = toks.get(j) else { return };
         // `import(...)`, `import.meta` and `import "side-effect"` bind nothing.
-        if first.punct("(") || first.punct(".") || first.kind == Kind::Str {
+        if first.punct("(") || first.punct(".") {
+            return;
+        }
+        // `import "side-effect"` binds nothing, but it is a statement that imports the module.
+        if first.kind == Kind::Str {
+            let names = Vec::new();
+            self.imports.push(Import {
+                line,
+                spec: first.text.clone(),
+                has_default: false,
+                default_local: None,
+                names,
+            });
             return;
         }
         if first.word("type") && toks.get(j + 1).is_some_and(|t| !t.word("from") && !t.punct(",")) {
@@ -983,11 +1083,16 @@ impl Source {
 
     /// The names `export` declarations bind, in source order, one entry each: for the declarations the graph
     /// may lack (kg keeps one declaration per line, and the first binding of `export const a = 1, b = 2`).
-    /// Names inside a destructuring pattern are not listed.
+    /// Also the declarations that an export clause names (`const a = 1, b = 2; export { a, b }`).
     pub fn declared_exports(&self) -> Vec<DeclaredExport> {
         let mut found: Vec<DeclaredExport> = Vec::new();
-        for declared in self.declared.iter().filter(|d| d.exact) {
-            if !found.iter().any(|f| f.name == declared.name) {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let clauses = self
+            .local_exports
+            .iter()
+            .filter_map(|(local, _)| self.local_by.get(local).map(|i| &self.locals[*i]));
+        for declared in self.declared.iter().chain(clauses) {
+            if seen.insert(declared.name.as_str()) {
                 found.push(DeclaredExport {
                     name: declared.name.clone(),
                     line: declared.line,
@@ -998,19 +1103,21 @@ impl Source {
         found
     }
 
+    /// What kind of declaration `name` is, from the keyword that declares it.
+    pub fn kind_of(&self, name: &str) -> Option<&'static str> {
+        let exported = self.declared_by.get(name).and_then(|v| v.first()).map(|i| self.declared[*i].kind);
+        exported.or_else(|| self.local_by.get(name).map(|i| self.locals[*i].kind))
+    }
+
     /// The names the top-level declaration `name` is exported under: its own name, `default`, and aliases
     /// of `export { name as alias }`. Empty when it is not exported.
     pub fn exported_as(&self, name: &str) -> BTreeSet<String> {
         let mut found = BTreeSet::new();
-        for declared in self.declared.iter().filter(|d| d.name == name) {
-            found.insert(if declared.default { "default".to_owned() } else { name.to_owned() });
+        for &i in self.declared_by.get(name).into_iter().flatten() {
+            found.insert(if self.declared[i].default { "default".to_owned() } else { name.to_owned() });
         }
-        found.extend(
-            self.local_exports
-                .iter()
-                .filter(|(local, _)| local == name)
-                .map(|(_, exported)| exported.clone()),
-        );
+        found
+            .extend(self.clause_by.get(name).into_iter().flatten().map(|&i| self.local_exports[i].1.clone()));
         found
     }
 
@@ -1045,8 +1152,96 @@ impl Source {
         (
             self.tokens.get(name).copied().unwrap_or(0),
             self.clause.get(name).copied().unwrap_or(0),
-            self.declared.iter().filter(|d| d.name == name).count() as u32,
+            self.declared_by.get(name).map_or(0, Vec::len) as u32,
         )
+    }
+}
+
+/// The kind a declaration keyword names.
+fn kind_word(word: &str) -> &'static str {
+    match word {
+        "function" => "function",
+        "class" => "class",
+        "interface" => "interface",
+        "enum" => "enum",
+        "type" => "type",
+        _ => "namespace",
+    }
+}
+
+/// The tokens that a destructuring pattern at `toks[open]` binds, and the index after it. `None` when it is
+/// not understood (a computed key, a token that has no place there).
+fn pattern(toks: &[Tok], open: usize) -> Option<(Vec<&Tok>, usize)> {
+    // A binding target: a name or a nested pattern.
+    fn target<'a>(toks: &'a [Tok], k: &mut usize, names: &mut Vec<&'a Tok>) -> Option<()> {
+        let t = toks.get(*k)?;
+        if t.kind == Kind::Ident {
+            names.push(t);
+            *k += 1;
+        } else if t.punct("{") || t.punct("[") {
+            let (inner, next) = pattern(toks, *k)?;
+            names.extend(inner);
+            *k = next;
+        } else {
+            return None;
+        }
+        Some(())
+    }
+    let depth = toks[open].depth;
+    let object = toks[open].punct("{");
+    let close = if object { "}" } else { "]" };
+    let mut names: Vec<&Tok> = Vec::new();
+    let mut k = open + 1;
+    loop {
+        let t = toks.get(k)?;
+        if t.depth == depth && t.punct(close) {
+            return Some((names, k + 1));
+        }
+        if t.depth == depth + 1 && t.punct(",") {
+            // A hole of an array pattern.
+            if object {
+                return None;
+            }
+            k += 1;
+            continue;
+        }
+        if t.punct(".") {
+            while toks.get(k)?.punct(".") {
+                k += 1;
+            }
+            target(toks, &mut k, &mut names)?;
+        } else if object {
+            let key = t;
+            k += 1;
+            if toks.get(k)?.punct(":") {
+                if !matches!(key.kind, Kind::Ident | Kind::Str | Kind::Other) {
+                    return None;
+                }
+                k += 1;
+                target(toks, &mut k, &mut names)?;
+            } else if key.kind == Kind::Ident {
+                names.push(key);
+            } else {
+                return None;
+            }
+        } else {
+            target(toks, &mut k, &mut names)?;
+        }
+        if toks.get(k)?.punct("=") {
+            k += 1;
+            while let Some(t) = toks.get(k) {
+                if (t.depth == depth + 1 && t.punct(",")) || (t.depth == depth && t.punct(close)) {
+                    break;
+                }
+                k += 1;
+            }
+        }
+        let separator = toks.get(k)?;
+        if separator.depth == depth + 1 && separator.punct(",") {
+            k += 1;
+        } else if !(separator.depth == depth && separator.punct(close)) {
+            return None;
+        }
     }
 }
 
@@ -1235,7 +1430,10 @@ mod tests {
         assert_eq!(three.names, [("a".into(), "b".into()), ("default".into(), "c".into())]);
         assert!(src.imports.iter().find(|i| i.spec == "./two").unwrap().has_default);
         assert!(!src.imports.iter().find(|i| i.spec == "./five").unwrap().imports_default());
-        assert!(src.imports.iter().all(|i| i.spec != "./side" && i.spec != "./lazy"));
+        let side = src.imports.iter().find(|i| i.spec == "./side").unwrap();
+        assert!(side.names.is_empty() && !side.imports_default(), "a side-effect import binds nothing");
+        assert_eq!(side.line, 7);
+        assert!(src.imports.iter().all(|i| i.spec != "./lazy"));
         assert_eq!(src.dynamic, [("./lazy".to_owned(), 8)]);
     }
 
@@ -1303,11 +1501,11 @@ mod tests {
         );
         let listed: Vec<(String, u32)> =
             src.declared_exports().into_iter().map(|d| (d.name, d.line)).collect();
-        let expected = [("a", 1), ("b", 1), ("p", 2), ("q", 2), ("make", 4)];
+        let expected = [("a", 1), ("b", 1), ("p", 2), ("q", 2), ("x", 3), ("z", 3), ("make", 4)];
         assert_eq!(
             listed,
             expected.map(|(n, l)| (n.to_owned(), l)),
-            "a pattern lists no name: its keys are not all bindings"
+            "a pattern lists the names it binds, not its keys"
         );
     }
 
@@ -1329,7 +1527,7 @@ mod tests {
         let src = parse("export const items = new Map<string, number>()\n");
         assert_eq!(export_names(&src), ["items"], "no export `number`");
         assert!(src.unparsed);
-        let src = parse("export const f = (a, b) => [a, b], g = { h: 1, i: 2 }, j: Array<number> = []\n");
+        let src = parse("export const f = (a, b) => [a, b], g: Map<string, number> = m, h = 2\n");
         assert_eq!(export_names(&src), ["f", "g"], "stops at the generic it cannot tell from a comparison");
         assert!(src.unparsed);
         let src = parse("export const a = 1, b = [1, 2], c = f(1, 2)\nexport const d = 4\n");

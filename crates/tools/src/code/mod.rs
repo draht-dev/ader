@@ -6,8 +6,9 @@
 //! the graph describes, the set of files `draht-tools kg build` would index now, and the files that decide
 //! how modules resolve (package manifests, tsconfig, ignore files) are what they were when the graph was
 //! written, and fails with a typed error when not. What the graph cannot say is derived here from the
-//! source (see [`script`]) or reported, never guessed: a result is complete, or the call fails, or the part
-//! that is in doubt is listed under `uncertain`, `skipped` or `incomplete`.
+//! source (see [`script`]) or reported. The aim is that a call either fails with a typed error or says where
+//! it is in doubt (`uncertain`, `skipped`, `incomplete`, `coverage`); the analysis is a lexer and a reader of
+//! top-level statements, not a parser, so it is not a guarantee that no doubt goes unseen.
 //!
 //! `unreferenced` is evidence, not proof: no reference to the export was found in the graph and the
 //! sources that were analysed. A static analysis of JavaScript and TypeScript cannot say more. It does not
@@ -21,7 +22,9 @@
 //! The name guard: even then an export is `unreferenced` only if its name is spelled in no other readable
 //! script file that may reach it and nowhere in its own file but at its declaration, and, for a default
 //! export, no file imports the file. The guard runs under the script's deadline: a call that cannot
-//! finish it fails, it does not answer.
+//! finish it fails, it does not answer. Where the exports of a file are not known (a destructuring pattern or
+//! a declarator list that is not understood, an export clause naming nothing the file declares) none of its
+//! exports is `unreferenced`: they are `uncertain`, reason `unparsed_exports`.
 //!
 //! Only files the project's `allow.read` covers exist here. The graph is cut down to them as it is
 //! read, so no result, hint or error can name another path, and a symbol of such a file is unknown.
@@ -46,7 +49,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use ader_config::Config;
 use ader_engine::{CallContext, HostError};
-use ader_hooks::{open_regular, TruncateField};
+use ader_hooks::{open_regular, state_dir, TruncateField};
 use ignore::WalkBuilder;
 use serde_json::{json, Map, Value};
 use unicode_normalization::UnicodeNormalization;
@@ -95,6 +98,9 @@ const KG_IGNORES: [&str; 25] = [
     ".tmp",
 ];
 const MAX_LISTED: usize = 20;
+/// Where ader keeps what its visits saw (see `Seen`), relative to the project root.
+const SEEN: &str = ".ader/code-seen.json";
+const SEEN_MAX: u64 = 64 << 20;
 /// `draht-tools kg build` leaves out, silently, a file of more characters than this.
 const KG_MAX_CHARS: u64 = 2_000_000;
 /// `draht-tools kg build` indexes at most this many files, the first in path order.
@@ -170,7 +176,8 @@ pub fn register(builder: &mut CatalogBuilder) {
                             "namespace_import",
                             "unresolved_import",
                             "name_mentioned",
-                            "coverage_incomplete"
+                            "coverage_incomplete",
+                            "unparsed_exports"
                         ]
                     }
                 },
@@ -200,7 +207,7 @@ pub fn register(builder: &mut CatalogBuilder) {
          Symbols are addressed `file:name`, never by a bare name. TypeScript and JavaScript only for \
          `exported`. Answers cover the readable files only; `coverage.complete: false` says script files \
          are unread or not in the graph, and `unreferenced` is then withheld. `unreferenced` is evidence, \
-         not proof: confirm with tools.search before you delete. A failed call throws \
+         not proof: confirm with a text search before you delete. A failed call throws \
          CodeError with `code` (`graph_missing`, `graph_stale`, `graph_invalid`, `unknown_file`, \
          `unknown_symbol`, `bad_symbol`, `ambiguous_symbol`, `unsupported`, `source_unreadable`) and `hint`. \
          A result over hooks.truncate_kb, or a file over budget.max_file_kb, throws a Violation; its hint says \
@@ -212,7 +219,7 @@ pub fn register(builder: &mut CatalogBuilder) {
                 "Exported TS/JS symbols and whether another file references them. `unreferenced` is \
                  evidence, not proof: nothing was found in the graph and sources read. Blind spots: path \
                  aliases, symlinked/workspace packages, non-literal require/import, Vue/Svelte files, code \
-                 outside allow.read. Confirm with tools.search or grep before deleting. unreferenced: true \
+                 outside allow.read. Confirm with a text search (grep) before deleting. unreferenced: true \
                  lists only those; false only the used ones. `uncertain` (`reason`, `at`) when the file is \
                  imported as a whole or through an import the scan cannot resolve, or `coverage.complete` is \
                  false. `skipped`: files whose exports cannot be derived (other languages, CommonJS).",
@@ -341,7 +348,7 @@ enum Use {
     Import(Import),
     Reexport(Reexport),
     /// `import * as`, `require()`, `export * as`: any export may be used.
-    Whole(u32),
+    Whole(u32, bool),
     /// `import("spec")`.
     Dynamic(u32),
 }
@@ -382,6 +389,8 @@ struct Index {
     unresolved: BTreeSet<String>,
     /// Statements of a package or alias that could be a file of the project: `(file, line)`.
     maybe_project: Vec<(String, u32)>,
+    /// Files with a statement of a package that no manifest or config here names a file of the project by.
+    external: BTreeSet<String>,
     /// Files with a statement that names no file the scan can find (a package that could be a file of the
     /// project, a directory with a manifest, a path that is nowhere, several candidates): it may reach any file.
     linkable: BTreeSet<String>,
@@ -511,6 +520,54 @@ struct Baseline {
     files: BTreeMap<String, Stamp>,
 }
 
+/// A file that changed after the graph was written, by its inode and not by its mtime.
+struct Suspect {
+    rel: String,
+    len: u64,
+    modified: SystemTime,
+    /// The hash of its content, when it was read already.
+    hash: Option<u64>,
+}
+
+/// What a file was when a visit saw it as the graph had seen it: its size, mtime and a hash of its content.
+#[derive(Clone, PartialEq, Eq)]
+struct Seal {
+    len: u64,
+    secs: u64,
+    nanos: u32,
+    hash: u64,
+}
+
+impl Seal {
+    fn new(len: u64, modified: SystemTime, hash: u64) -> Self {
+        let since = modified.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+        Self { len, secs: since.as_secs(), nanos: since.subsec_nanos(), hash }
+    }
+
+    fn is_of(&self, len: u64, modified: SystemTime) -> bool {
+        Self::new(len, modified, self.hash) == *self
+    }
+}
+
+/// The seals of the visits to one graph, kept in `.ader/code-seen.json` so that a change that only touches a
+/// file's metadata (`chmod`, a copy that keeps the time) is told from one of its content, also by a later
+/// process. A graph that kg leaves alone because nothing changed keeps its time, so its time cannot tell.
+#[derive(Default)]
+struct Seen {
+    files: BTreeMap<String, Seal>,
+    dirty: bool,
+}
+
+impl Seen {
+    fn record(&mut self, rel: &str, len: u64, modified: SystemTime, hash: u64) {
+        let seal = Seal::new(len, modified, hash);
+        if self.files.get(rel) != Some(&seal) {
+            self.files.insert(rel.to_owned(), seal);
+            self.dirty = true;
+        }
+    }
+}
+
 /// A parsed graph with the sources read so far. The sources are as old as the graph: the
 /// freshness check fails the call before they would be used otherwise.
 struct Loaded {
@@ -519,6 +576,9 @@ struct Loaded {
     sources: Mutex<HashMap<String, Arc<Script>>>,
     index: Mutex<Option<Arc<Index>>>,
     baseline: Mutex<Option<Baseline>>,
+    seen: Mutex<Seen>,
+    /// The graph files that the last check found as the graph saw them, which a read may seal.
+    clean: Mutex<BTreeSet<String>>,
 }
 
 /// What is not covered by the answers of a call: script files it has not seen.
@@ -694,6 +754,8 @@ impl CodeProvider {
             sources: Mutex::default(),
             index: Mutex::new(None),
             baseline: Mutex::new(None),
+            seen: Mutex::new(self.read_seen((bytes.len() as u64, modified))),
+            clean: Mutex::default(),
         });
         *slot = Some(Arc::clone(&loaded));
         Ok(loaded)
@@ -719,6 +781,58 @@ impl CodeProvider {
         (builder, git)
     }
 
+    /// The seals of an earlier visit to this graph, when the graph is the one they are of.
+    fn read_seen(&self, graph: (u64, SystemTime)) -> Seen {
+        let path = self.sandbox.root().join(SEEN);
+        let Ok(file) = open_regular(OpenOptions::new().read(true), &path) else { return Seen::default() };
+        let mut bytes = Vec::new();
+        if file.take(SEEN_MAX).read_to_end(&mut bytes).is_err() {
+            return Seen::default();
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else { return Seen::default() };
+        let since = graph.1.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+        if value["graph"] != json!([graph.0, since.as_secs(), since.subsec_nanos()]) {
+            return Seen::default();
+        }
+        let mut seen = Seen::default();
+        for (rel, seal) in value["files"].as_object().into_iter().flatten() {
+            let field = |n: usize| seal.get(n).and_then(Value::as_u64);
+            if let (Some(len), Some(secs), Some(nanos), Some(hash)) = (field(0), field(1), field(2), field(3))
+            {
+                let nanos = u32::try_from(nanos).unwrap_or(0);
+                seen.files.insert(rel.clone(), Seal { len, secs, nanos, hash });
+            }
+        }
+        seen
+    }
+
+    /// Writes what the visits saw, if there is something new. A failure is not an error: without the file a
+    /// change of metadata is stale, which is the cautious answer.
+    fn persist(&self, loaded: &Loaded) {
+        let mut seen = loaded.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        if !seen.dirty {
+            return;
+        }
+        let since = loaded.stamp.1.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+        let files: Map<String, Value> = seen
+            .files
+            .iter()
+            .map(|(rel, s)| (rel.clone(), json!([s.len, s.secs, s.nanos, s.hash])))
+            .collect();
+        let document =
+            json!({ "graph": [loaded.stamp.0, since.as_secs(), since.subsec_nanos()], "files": files });
+        let Ok(dir) = state_dir(self.sandbox.root()) else { return };
+        let temporary = dir.join(format!("code-seen.{}.tmp", std::process::id()));
+        let written = serde_json::to_vec(&document).ok().is_some_and(|bytes| {
+            fs::write(&temporary, bytes).is_ok() && fs::rename(&temporary, dir.join("code-seen.json")).is_ok()
+        });
+        if written {
+            seen.dirty = false;
+        } else {
+            let _ = fs::remove_file(&temporary);
+        }
+    }
+
     /// Fails when the project is not what the graph was made from: a file it describes is gone or changed
     /// after the graph was written, a file kg would index now is not in it, or a file that decides how
     /// modules resolve or which files count (manifests, tsconfig, ignore files) changed. A file kg would
@@ -731,12 +845,20 @@ impl CodeProvider {
         let root = self.sandbox.root();
         let mut stale: Vec<String> = Vec::new();
         let mut files: BTreeMap<String, Stamp> = BTreeMap::new();
+        // Files whose inode changed after the graph was written although their mtime did not: a copy that kept
+        // its time, or a change of mode. Their content is compared with what an earlier visit saw.
+        let mut suspects: Vec<Suspect> = Vec::new();
+        let mut clean: BTreeSet<String> = BTreeSet::new();
         for (n, file) in loaded.graph.files.iter().enumerate() {
             alive(ctx, n)?;
-            match fs::metadata(root.join(file)).and_then(|m| Ok((m.len(), m.modified()?))) {
-                Ok((len, modified)) => {
+            match fs::metadata(root.join(file)).and_then(|m| Ok((m.len(), m.modified()?, changed(&m)))) {
+                Ok((len, modified, inode)) => {
                     if modified > written {
                         stale.push(format!("`{file}` changed"));
+                    } else if inode.is_some_and(|c| c > written) {
+                        suspects.push(Suspect { rel: file.clone(), len, modified, hash: None });
+                    } else {
+                        clean.insert(file.clone());
                     }
                     files.insert(file.clone(), Stamp { len, modified, hash: 0 });
                 }
@@ -816,10 +938,25 @@ impl CodeProvider {
                 }
                 // The change time moves with the content whatever mtime was put back to, so an input that
                 // changed after the graph was written is seen even by the first call.
-                if modified.is_some_and(|m| m > written) || changed(&metadata).is_some_and(|c| c > written) {
-                    stale.push(format!("`{rel}` changed"));
-                }
                 if let Some(modified) = modified {
+                    let known = (hash != 0).then_some(hash);
+                    if modified > written {
+                        stale.push(format!("`{rel}` changed"));
+                    } else if changed(&metadata).is_some_and(|c| c > written) {
+                        suspects.push(Suspect {
+                            rel: rel.clone(),
+                            len: metadata.len(),
+                            modified,
+                            hash: known,
+                        });
+                    } else if let Some(hash) = known {
+                        loaded.seen.lock().unwrap_or_else(PoisonError::into_inner).record(
+                            &rel,
+                            metadata.len(),
+                            modified,
+                            hash,
+                        );
+                    }
                     inputs.insert(rel.clone(), Stamp { len: metadata.len(), modified, hash });
                 }
             }
@@ -832,6 +969,43 @@ impl CodeProvider {
         }
         unreadable.extend(walked_unreadable.iter().map(String::as_str));
         coverage.unreadable = unreadable.len();
+        let mut unsealed = false;
+        {
+            let seen = loaded.seen.lock().unwrap_or_else(PoisonError::into_inner);
+            for suspect in suspects {
+                alive(ctx, 0)?;
+                match seen.files.get(&suspect.rel) {
+                    Some(seal) if seal.is_of(suspect.len, suspect.modified) => {
+                        let hash = match suspect.hash {
+                            Some(hash) => Some(hash),
+                            None => self
+                                .read_bounded(&suspect.rel, &|why| HostError::new(why))
+                                .ok()
+                                .map(|(bytes, _)| hash_of(&bytes)),
+                        };
+                        if hash != Some(seal.hash) {
+                            stale.push(format!("`{}` changed", suspect.rel));
+                        }
+                    }
+                    Some(_) => stale.push(format!("`{}` changed", suspect.rel)),
+                    None => {
+                        unsealed = true;
+                        stale.push(format!(
+                            "`{}` changed (only its metadata is newer than the graph, and its content cannot be compared with an earlier visit)",
+                            suspect.rel
+                        ));
+                    }
+                }
+            }
+            // An input that an earlier visit saw is gone.
+            for rel in seen.files.keys() {
+                let name = rel.rsplit('/').next().unwrap_or(rel);
+                if INPUTS.contains(&name) && !inputs.contains_key(rel) {
+                    stale.push(format!("`{rel}` is gone"));
+                }
+            }
+        }
+        *loaded.clean.lock().unwrap_or_else(PoisonError::into_inner) = clean;
         let mut baseline = loaded.baseline.lock().unwrap_or_else(PoisonError::into_inner);
         for (rel, len, modified) in missing {
             let new_to_the_call = baseline.as_ref().is_some_and(|b| !b.walked.contains(&rel));
@@ -885,11 +1059,17 @@ impl CodeProvider {
         if stale.is_empty() {
             return Ok(Observed { coverage, aliases });
         }
+        let hint = if unsealed {
+            "Run `draht-tools kg build` in the project root (exec, if it is allowed), then call again. If \
+             the build leaves the graph file as it was (nothing but a mode or an owner changed), `touch` it."
+        } else {
+            "Run `draht-tools kg build` in the project root (exec, if it is allowed), then call again; \
+             or read the files directly."
+        };
         Err(error(
             "graph_stale",
             format!("the code graph `{}` is out of date: {}", self.graph_path, listed(&stale)),
-            "Run `draht-tools kg build` in the project root (exec, if it is allowed), then call again; \
-             or read the files directly.",
+            hint,
         ))
     }
 
@@ -929,7 +1109,11 @@ impl CodeProvider {
                 "Check that it exists and is readable, or rebuild the graph.",
             )
         };
-        let (bytes, _) = self.read_bounded(file, &unreadable)?;
+        let (bytes, modified) = self.read_bounded(file, &unreadable)?;
+        if loaded.clean.lock().unwrap_or_else(PoisonError::into_inner).contains(file) {
+            let mut seen = loaded.seen.lock().unwrap_or_else(PoisonError::into_inner);
+            seen.record(file, bytes.len() as u64, modified, hash_of(&bytes));
+        }
         let parsed = Arc::new(Script::parse(&String::from_utf8_lossy(&bytes), has_jsx(file)));
         loaded
             .sources
@@ -974,7 +1158,11 @@ impl CodeProvider {
                     Resolution::Ambiguous(targets) => {
                         index.linkable.insert(file.clone());
                         for target in targets {
-                            index.by_target.entry(target).or_default().push((file.clone(), Use::Whole(line)));
+                            index
+                                .by_target
+                                .entry(target)
+                                .or_default()
+                                .push((file.clone(), Use::Whole(line, false)));
                         }
                     }
                     Resolution::Unknown | Resolution::Missing => {
@@ -990,6 +1178,8 @@ impl CodeProvider {
                             if opaque {
                                 index.unresolved.insert(file.clone());
                             }
+                        } else {
+                            index.external.insert(file.clone());
                         }
                     }
                 }
@@ -1001,7 +1191,7 @@ impl CodeProvider {
                 add(&reexport.spec, reexport.line, Use::Reexport(reexport.clone()), true);
             }
             for (spec, line) in &source.whole_module {
-                add(spec, *line, Use::Whole(*line), true);
+                add(spec, *line, Use::Whole(*line, source.star_as.contains(&(spec.clone(), *line))), true);
             }
             for (spec, line) in &source.dynamic {
                 add(spec, *line, Use::Dynamic(*line), true);
@@ -1010,6 +1200,28 @@ impl CodeProvider {
             index.scripts.push((file.clone(), source));
         }
         index.resolved = resolved;
+        // The graph says that a file imports another, and the only statements of the importer that could be that
+        // import name a package that no manifest or config here answers to now: what made the edge is gone.
+        let mut gone: Vec<String> = Vec::new();
+        for (target, edges) in &loaded.graph.file_in {
+            for edge in edges.iter().filter(|e| e.file != *target && index.external.contains(&e.file)) {
+                let explained =
+                    index.by_target.get(target).is_some_and(|uses| uses.iter().any(|(f, _)| *f == edge.file));
+                if !explained {
+                    gone.push(format!("`{}` is imported by `{}` through a name that nothing here resolves now (a manifest or a config may be gone)", target, edge.file));
+                }
+            }
+        }
+        if !gone.is_empty() {
+            gone.sort();
+            gone.dedup();
+            return Err(error(
+                "graph_stale",
+                format!("the code graph `{}` is out of date: {}", self.graph_path, listed(&gone)),
+                "Run `draht-tools kg build` in the project root (exec, if it is allowed), then call again; \
+                 or read the files directly.",
+            ));
+        }
         let index = Arc::new(index);
         *loaded.index.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&index));
         Ok(index)
@@ -1040,7 +1252,7 @@ impl CodeProvider {
             }
             for (importer, usage) in index.uses_of(target) {
                 match usage {
-                    Use::Whole(_) => {
+                    Use::Whole(..) => {
                         found.entry(importer.clone()).or_default().insert("namespace_import");
                     }
                     Use::Dynamic(_) => {
@@ -1105,7 +1317,7 @@ impl CodeProvider {
                             work.push((importer.clone(), passed));
                         }
                     }
-                    Use::Whole(_) | Use::Dynamic(_) => {}
+                    Use::Whole(..) | Use::Dynamic(_) => {}
                 }
             }
         }
@@ -1221,7 +1433,7 @@ impl CodeProvider {
                 let line = match usage {
                     Use::Import(import) => import.line,
                     Use::Reexport(clause) => clause.line,
-                    Use::Whole(line) | Use::Dynamic(line) => *line,
+                    Use::Whole(line, _) | Use::Dynamic(line) => *line,
                 };
                 return Ok(Some(mention(importer, line)));
             }
@@ -1305,7 +1517,9 @@ impl CodeProvider {
             // The graph lacks declarations that kg skips (the later ones of a line, the later bindings of
             // `export const a = 1, b = 2`); the source has them, and they are listed rather than dropped.
             let mut derived: BTreeMap<String, DeclaredExport> = BTreeMap::new();
-            for declared in self.source(loaded, file)?.declared_exports() {
+            let parsed = self.source(loaded, file)?;
+            for (n, declared) in parsed.declared_exports().into_iter().enumerate() {
+                alive(ctx, n)?;
                 if !groups.contains_key(&declared.name) {
                     groups.insert(declared.name.clone(), Vec::new());
                     derived.insert(declared.name.clone(), declared);
@@ -1321,7 +1535,9 @@ impl CodeProvider {
                 }
                 let (kind, line) = match (nodes.first(), derived.get(&name)) {
                     (Some(&first), _) => (
-                        graph.symbols[first].kind.clone(),
+                        parsed
+                            .kind_of(&name)
+                            .map_or_else(|| graph.symbols[first].kind.clone(), str::to_owned),
                         nodes
                             .iter()
                             .map(|n| graph.symbols[*n].line)
@@ -1337,7 +1553,10 @@ impl CodeProvider {
                 } else {
                     let opaque = opaque.get_or_insert_with(|| self.opaque_importers(loaded, index, file));
                     let reasons: BTreeSet<&'static str> = opaque.values().flatten().copied().collect();
-                    if let Some(reason) = reasons.iter().next() {
+                    // The exports of the file are not all known, so none of them is called unreferenced.
+                    if parsed.unparsed {
+                        why = Some(("unparsed_exports", None));
+                    } else if let Some(reason) = reasons.iter().next() {
                         why = Some((*reason, None));
                     } else if !coverage.complete() {
                         why = Some(("coverage_incomplete", None));
@@ -1480,12 +1699,20 @@ impl CodeProvider {
         // CommonJS file says nothing either way.
         let mut exported = None;
         let mut names = BTreeSet::new();
+        let mut unparsed = false;
+        let mut kind = kind;
         if is_script(file) && !self.source(loaded, file)?.commonjs {
+            let parsed = self.source(loaded, file)?;
             names = self.export_names(loaded, file, name)?;
-            exported = Some(!names.is_empty());
+            // A file whose exports are not all known cannot say that this name is not one of them.
+            unparsed = parsed.unparsed;
+            exported = (!unparsed || !names.is_empty()).then_some(!names.is_empty());
+            if let Some(real) = parsed.kind_of(name) {
+                kind = real.to_owned();
+            }
         }
         let references = Self::uses(loaded, index, file, nodes, &names, true);
-        let uncertain: Vec<Value> = if exported == Some(false) {
+        let mut uncertain: Vec<Value> = if exported == Some(false) {
             Vec::new()
         } else {
             self.opaque_importers(loaded, index, file)
@@ -1493,6 +1720,9 @@ impl CodeProvider {
                 .flat_map(|(f, reasons)| reasons.into_iter().map(move |r| json!({ "file": f, "reason": r })))
                 .collect()
         };
+        if unparsed {
+            uncertain.push(json!({ "file": file, "reason": "unparsed_exports" }));
+        }
         // The graph keeps one call, and one instantiation, per calling function.
         let incomplete: &[&str] = if references.iter().any(|r| r.kind == "call" || r.kind == "instantiate") {
             &["repeated_calls"]
@@ -1523,8 +1753,8 @@ impl CodeProvider {
         Ok(result)
     }
 
-    /// The statements of the sources that resolve to `file` (as `exports` resolves them), and for a file that
-    /// has none of a kind the edges of the graph.
+    /// The statements of the sources that resolve to `file` (as `exports` resolves them) and the edges of the
+    /// graph, each statement once.
     fn importers(
         &self,
         loaded: &Loaded,
@@ -1542,18 +1772,14 @@ impl CodeProvider {
             .map(|(importer, usage)| match usage {
                 Use::Import(import) => (importer.clone(), import.line, FileEdgeKind::Import),
                 Use::Reexport(clause) => (importer.clone(), clause.line, FileEdgeKind::ReExport),
-                Use::Whole(line) => (importer.clone(), *line, FileEdgeKind::Import),
+                Use::Whole(line, true) => (importer.clone(), *line, FileEdgeKind::ReExport),
+                Use::Whole(line, false) => (importer.clone(), *line, FileEdgeKind::Import),
                 Use::Dynamic(line) => (importer.clone(), *line, FileEdgeKind::DynamicImport),
             })
             .collect();
-        let by_source: BTreeSet<(String, FileEdgeKind)> =
-            found.iter().map(|(importer, _, kind)| (importer.clone(), *kind)).collect();
+        // A statement is its file, line and kind: the graph's edge for it and the source's are one.
         let edges = graph.file_in.get(file).into_iter().flatten().filter(|e| e.file != file);
-        found.extend(
-            edges
-                .filter(|e| !by_source.contains(&(e.file.clone(), e.kind)))
-                .map(|e| (e.file.clone(), e.line, e.kind)),
-        );
+        found.extend(edges.map(|e| (e.file.clone(), e.line, e.kind)));
         let importers: Vec<Value> = found
             .into_iter()
             .map(|(importer, line, kind)| json!({ "file": importer, "line": line, "kind": kind.name() }))
@@ -1653,12 +1879,27 @@ impl ToolProvider for CodeProvider {
             spec_of(tool).ok_or_else(|| HostError::new(format!("`{}` is not a code function", tool.id())))?;
         let a = Args::parse(spec, args)?;
         let loaded = self.load()?;
-        let seen = self.check_fresh(&loaded, ctx)?;
+        let result = self.answer(spec, &a, &loaded, ctx);
+        self.persist(&loaded);
+        result
+    }
+}
+
+impl CodeProvider {
+    fn answer(
+        &self,
+        spec: &Spec,
+        a: &Args,
+        loaded: &Arc<Loaded>,
+        ctx: &CallContext<'_>,
+    ) -> Result<Value, HostError> {
+        let seen = self.check_fresh(loaded, ctx)?;
+        let loaded = &**loaded;
         match spec.function {
             "code.exports" => {
-                let index = self.index(&loaded, ctx, &seen.aliases)?;
+                let index = self.index(loaded, ctx, &seen.aliases)?;
                 self.exports(
-                    &loaded,
+                    loaded,
                     &index,
                     ctx,
                     &seen.coverage,
@@ -1667,12 +1908,12 @@ impl ToolProvider for CodeProvider {
                 )
             }
             "code.references" => {
-                let index = self.index(&loaded, ctx, &seen.aliases)?;
-                self.references(&loaded, &index, &seen.coverage, &a.string("symbol")?)
+                let index = self.index(loaded, ctx, &seen.aliases)?;
+                self.references(loaded, &index, &seen.coverage, &a.string("symbol")?)
             }
             _ => {
-                let index = self.index(&loaded, ctx, &seen.aliases)?;
-                self.importers(&loaded, &index, &seen.coverage, &a.string("file")?)
+                let index = self.index(loaded, ctx, &seen.aliases)?;
+                self.importers(loaded, &index, &seen.coverage, &a.string("file")?)
             }
         }
     }
