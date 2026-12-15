@@ -917,3 +917,12 @@ fn r4_aliases_of_module_and_computed_members_are_commonjs_and_esm_syntax_is_esm(
         }
     }
 }
+
+#[test]
+fn r4_a_package_of_the_project_beside_an_external_one_is_not_a_deleted_manifest() {
+    let dir = project("f7c");
+    let path = dir.path().join("use.ts");
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("import vitest from \"vitest\"\n{text}")).unwrap();
+    assert!(call(&host(dir.path(), |_| {}), "code.exports", json!({ "file": "a.ts" })).is_ok());
+}

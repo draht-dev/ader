@@ -1202,14 +1202,21 @@ impl CodeProvider {
         index.resolved = resolved;
         // The graph says that a file imports another, and the only statements of the importer that could be that
         // import name a package that no manifest or config here answers to now: what made the edge is gone.
+        // Only an importer none of whose statements names a file of the project is judged so: kg also links files
+        // by guesses of its own, which an importer with statements of the project's files may have.
+        let resolving: BTreeSet<&String> = index.by_target.values().flatten().map(|(f, _)| f).collect();
         let mut gone: Vec<String> = Vec::new();
         for (target, edges) in &loaded.graph.file_in {
-            for edge in edges.iter().filter(|e| e.file != *target && index.external.contains(&e.file)) {
-                let explained =
-                    index.by_target.get(target).is_some_and(|uses| uses.iter().any(|(f, _)| *f == edge.file));
-                if !explained {
-                    gone.push(format!("`{}` is imported by `{}` through a name that nothing here resolves now (a manifest or a config may be gone)", target, edge.file));
-                }
+            for edge in edges.iter().filter(|e| {
+                e.file != *target
+                    && index.external.contains(&e.file)
+                    && !index.linkable.contains(&e.file)
+                    && !resolving.contains(&e.file)
+            }) {
+                gone.push(format!(
+                    "`{target}` is imported by `{}` through a name that nothing here resolves now (a manifest or a config may be gone)",
+                    edge.file
+                ));
             }
         }
         if !gone.is_empty() {
