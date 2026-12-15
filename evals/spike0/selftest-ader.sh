@@ -114,6 +114,15 @@ check "common.sh: the check's git sees no odd provider name or proxy variable" "
 env PATH="$T/shim:$PATH" KIT="$KIT" OPENROUTER_API_KEY=x "${ODD0[@]}" "$KIT/prepare.sh" "$TASK" "$T/direct" > /dev/null
 (cd "$T/direct" && env PATH="$T/shim:$PATH" KIT="$KIT" OPENROUTER_API_KEY=x "${ODD0[@]}" bash "$KIT/tasks/$TASK/check.sh" > /dev/null 2>&1)
 check "direct prepare.sh and T1 check: git and bun ran, no provider or proxy variable reached them" "$(test -s "$T/git-calls.txt" && test -s "$T/bun-calls.txt" && echo ran || echo no)/$(cat "$T/git-leak.txt" "$T/bun-leak.txt" | grep -ac .)" "ran/0"
+# The old marker of the cleanup, set by the caller, bypasses nothing: the environment is looked at. A variable that stops a loop
+# (ADER_KIT_REEXEC) set by the caller with the credentials still there is an error, not a bypass.
+: > "$T/git-leak.txt"; : > "$T/git-calls.txt"; : > "$T/bun-leak.txt"; : > "$T/bun-calls.txt"
+env PATH="$T/shim:$PATH" KIT="$KIT" ADER_KIT_CLEAN=1 OPENROUTER_API_KEY=x OPENAI_API_KEY=y "${ODD0[@]}" "$KIT/prepare.sh" "$TASK" "$T/direct2" > /dev/null
+(cd "$T/direct2" && env PATH="$T/shim:$PATH" KIT="$KIT" ADER_KIT_CLEAN=1 OPENROUTER_API_KEY=x OPENAI_API_KEY=y "${ODD0[@]}" bash "$KIT/tasks/$TASK/check.sh" > /dev/null 2>&1)
+check "ADER_KIT_CLEAN=1 from the caller: prepare.sh and the check still start git and bun without any provider or proxy variable" "$(test -s "$T/git-calls.txt" && test -s "$T/bun-calls.txt" && echo ran || echo no)/$(cat "$T/git-leak.txt" "$T/bun-leak.txt" | grep -ac .)" "ran/0"
+: > "$T/git-calls.txt"
+env PATH="$T/shim:$PATH" KIT="$KIT" ADER_KIT_REEXEC=1 OPENAI_API_KEY=y "$KIT/prepare.sh" "$TASK" "$T/direct3" > /dev/null 2>&1; rc=$?
+check "ADER_KIT_REEXEC=1 from the caller with credentials: prepare.sh refuses, git never starts" "$rc/$(grep -c . "$T/git-calls.txt")" "1/0"
 # ... and a check run directly still gets what it is handed.
 printf '. "$KIT/lib/common.sh"\necho "[$ADER_SESSION][$B4_MAX_WALL_S]"\n' > "$T/handed.sh"
 check "direct check keeps ADER_SESSION and B4_MAX_WALL_S" "$(cd "$WD" && env KIT="$KIT" ADER_SESSION=/s B4_MAX_WALL_S=7 OPENAI_API_KEY=x bash "$T/handed.sh")" "[/s][7]"
@@ -133,31 +142,90 @@ console.log([q.length, q[0].url, q[0].headers.authorization, r.model, t.length, 
   "2 /v1/chat/completions Bearer sk-dummy-selftest anthropic/claude-haiku-5-5 1 function codemode low system system>user>assistant>tool false"
 check "chat openrouter: stdout" "$(cat "$R/$TASK.ader.1.out")" "Done."
 
-# The credential never sits in the argument list or environment of a process above ader (the `timeout` and what starts it): the
-# program project commands descend from can read /proc/<pid>/cmdline of every ancestor. ADER is a shim that walks its ancestors,
-# looks for the dummy key, and then starts the real binary. The environ of run.sh itself is the caller's, so the walk stops looking
-# there at run.sh. It also records the config variables it got.
-REALADER="$ADER"; LEAKKEY=sk-dummy-selftest; : > "$T/ader-leak.txt"; : > "$T/ader-chain.txt"; : > "$T/ader-cfg.txt"
+# The credential never sits in the argument list, the environment or a file of a process above ader (run.sh, the subshell,
+# the `timeout` and what starts it): the program project commands descend from can read /proc/<pid>/cmdline and environ of every
+# ancestor. run.sh is the first of them: it hands the credentials over and starts itself again from an empty environment. The
+# walker looks at EVERY ancestor up to pid 1 (the caller's shells too: they only get a dummy key by export, which does not change
+# their environ), and at the regular files the kit's processes hold open. ADER is a shim that runs the walker and starts the real
+# binary; it also records the config variables it got and its own descriptors.
+REALADER="$ADER"; LEAKKEY=sk-dummy-selftest; : > "$T/ader-leak.txt"; : > "$T/ader-chain.txt"; : > "$T/ader-cfg.txt"; : > "$T/ader-fds.txt"
+cat > "$T/walk" <<'WALK'
+#!/bin/sh
+# walk <key> <chain file> <leak file> [up]: the ancestors of this process, starting with its parent (with "up": with the
+# parent's parent, for a caller that is the program itself and holds the key legitimately)
+pid=$PPID
+[ "$4" = up ] && pid=$(sed 's/.*) //' /proc/$pid/stat | cut -d' ' -f2)
+while [ "$pid" -gt 1 ]; do
+  cmd=$(tr '\0' ' ' < /proc/$pid/cmdline)
+  echo "$cmd" >> "$2"
+  tr '\0' '\n' < /proc/$pid/cmdline | grep -aqF -e "$1" && echo "cmdline of $pid: $cmd" >> "$3"
+  tr '\0' '\n' < /proc/$pid/environ 2>/dev/null | grep -aqF -e "$1" && echo "environ of $pid: $cmd" >> "$3"
+  case "$cmd" in *run.sh*|*timeout*|*agent-exec*)
+    for fd in /proc/$pid/fd/*; do [ -f "$fd" ] && grep -aqF -e "$1" "$fd" 2>/dev/null && echo "open file $fd of $pid: $cmd" >> "$3"; done;;
+  esac
+  pid=$(sed 's/.*) //' /proc/$pid/stat | cut -d' ' -f2)
+done
+WALK
+chmod +x "$T/walk"
 cat > "$T/ader-shim" <<SHIM
 #!/bin/sh
-pid=\$PPID; below=1
-while [ "\$pid" -gt 1 ]; do
-  cmd=\$(tr '\0' ' ' < /proc/\$pid/cmdline)
-  echo "\$cmd" >> "$T/ader-chain.txt"
-  case "\$cmd" in *run.sh*) below=0;; esac
-  tr '\0' '\n' < /proc/\$pid/cmdline | grep -aqF -e $LEAKKEY && echo "cmdline of \$pid: \$cmd" >> "$T/ader-leak.txt"
-  [ \$below = 1 ] && tr '\0' '\n' < /proc/\$pid/environ 2>/dev/null | grep -aqF -e $LEAKKEY && echo "environ of \$pid: \$cmd" >> "$T/ader-leak.txt"
-  pid=\$(sed 's/.*) //' /proc/\$pid/stat | cut -d' ' -f2)
-done
+"$T/walk" $LEAKKEY "$T/ader-chain.txt" "$T/ader-leak.txt" up
 echo "[\$ADER_CONFIG_HOME][\$XDG_CONFIG_HOME]" >> "$T/ader-cfg.txt"
+ls /proc/\$\$/fd | tr '\n' ' ' >> "$T/ader-fds.txt"; echo >> "$T/ader-fds.txt"
 exec "$REALADER" "\$@"
 SHIM
 chmod +x "$T/ader-shim"
+# The walker finds a key in an ancestor's environ and in its cmdline (otherwise "none" above would prove nothing).
+: > "$T/ctl-leak.txt"; : > "$T/ctl-chain.txt"
+LEAK=$LEAKKEY sh -c '"$1" "$2" "$3" "$4"; true' x "$T/walk" "$LEAKKEY" "$T/ctl-chain.txt" "$T/ctl-leak.txt"
+check "agent chain: the walker sees a key in an ancestor's environ" "$(grep -c '^environ of' "$T/ctl-leak.txt")" 1
+check "agent chain: the walker sees a key in an ancestor's argv" "$(grep -c '^cmdline of' "$T/ctl-leak.txt")" 1
 ADER="$T/ader-shim" SMODEL=anthropic/claude-haiku-5-5:low scenario solve ader
 check "agent chain: the run passed through the shim" "$(col 4)/$(grep -c '^timeout 900 ' "$T/ader-chain.txt")" "PASS/1"
-check "agent chain: no ancestor of ader carries the key in its argv, nor (below run.sh) in its environment" "$(grep -c . "$T/ader-leak.txt")" 0
+check "agent chain: the walk reached run.sh and above" "$(test "$(grep -c 'run.sh' "$T/ader-chain.txt")" -ge 1 && echo yes)/$(test "$(grep -c . "$T/ader-chain.txt")" -ge 4 && echo deep)" "yes/deep"
+check "agent chain: no ancestor of ader (run.sh included) carries the key in its argv or environment, nor in a file it holds open" "$(grep -c . "$T/ader-leak.txt")" 0
+check "agent chain: ader inherits no descriptor above 2 (not the credential pipe, not bash's copy of it)" "$(tr ' ' '\n' < "$T/ader-fds.txt" | grep -cE '^(3|4|5|6|7|8|9|63)$')" 0
 check "agent chain: the key still reached ader's mock" "$(sed -n 1p "$T/solve-anthropic/requests.jsonl" | node -pe 'JSON.parse(require("fs").readFileSync(0)).headers["x-api-key"]')" "$LEAKKEY"
 check "agent chain: no agent-env file is left behind" "$(ls "${TMPDIR:-/tmp}"/ader-agent-env.* 2>/dev/null | wc -l | tr -d ' ')" 0
+
+# gate.sh outside its dry mode hands the credentials to run.sh through the pipe: the same walk through gate.sh, its subshell and run.sh
+# (a mock of the Messages API stands in for the provider, the key is the dummy one).
+: > "$T/ader-leak.txt"; : > "$T/ader-chain.txt"; mkdir -p "$T/gm"; : > "$T/gm/requests.jsonl"; rm -f "$T/gm/port"
+clean_env_args; env "${CLEAN_ENV[@]}" node "$KIT/lib/mock-anthropic.mjs" gate "$T/gm" & GM=$!
+for _ in $(seq 100); do [ -s "$T/gm/port" ] && break; sleep 0.05; done
+ANTHROPIC_BASE_URL="http://127.0.0.1:$(cat "$T/gm/port")" ANTHROPIC_API_KEY=$LEAKKEY ADER="$T/ader-shim" GATE_RESULTS="$T/gm/raw" SPIKE_WORK="$T/gm/work" "$KIT/gate.sh" anthropic/claude-haiku-5-5:low 1 5 > "$T/gm/out.md" 2>&1
+check "gate (real path): exit 0, the table is there" "$?/$(grep -cE '^\| [TB][0-9]+-' "$T/gm/out.md")" "0/17"
+check "gate (real path): no ancestor of ader (gate.sh and run.sh included) carries the key" "$(grep -c . "$T/ader-leak.txt")/$(grep -c 'gate.sh' "$T/ader-chain.txt" | awk '{print ($1 > 0)}')" "0/1"
+check "gate (real path): the key reached the mock in every request" "$(node -e 'const q=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").map(JSON.parse);console.log(q.length>0 && q.every((r)=>r.headers["x-api-key"]===process.argv[2]))' "$T/gm/requests.jsonl" "$LEAKKEY")" true
+kill $GM 2>/dev/null; wait $GM 2>/dev/null
+
+# The credentials never touch the disk, whatever happens to the launcher: they travel through a pipe. A private TMPDIR and working
+# directory, and a key nothing else uses, so any file with it would be found.
+DISKKEY=sk-dummy-disk-0123456789
+mkdir -p "$T/disk/tmp" "$T/disk/cwd" "$T/disk/slow"
+printf '#!/bin/sh\necho $$ > "%s"\nexec sleep 30\n' "$T/disk/slow.pid" > "$T/disk/slow/timeout"; chmod +x "$T/disk/slow/timeout"
+disk_run() { # $1 case; runs agent_run with a private TMPDIR, prints the exit status
+  ( cd "$T/disk/cwd" && export TMPDIR="$T/disk/tmp" && . "$KIT/lib/provider-env.sh" && KIT_SECRETS=("OPENAI_API_KEY=$DISKKEY" "OPENAI_BASE_URL=http://127.0.0.1:1")
+    clean_env_args; agent_env_args openai/x
+    case $1 in
+      noprogram) agent_run 5 /nonexistent/program 2>/dev/null; echo $?;;
+      nodescriptor) bash "$KIT/lib/agent-exec.sh" true 3<&- 2>/dev/null; echo $?;;
+      badentry) printf 'not an entry\0' | bash "$KIT/lib/agent-exec.sh" true 3<&0 2>/dev/null; echo $?;;
+      killed) PATH="$T/disk/slow:$PATH"; clean_env_args; agent_env_args openai/x; agent_run 5 true & p=$!; sleep 0.5; kill -9 "$p" 2>/dev/null; kill -9 "$(cat "$T/disk/slow.pid" 2>/dev/null)" 2>/dev/null; wait "$p" 2>/dev/null; echo killed;;
+    esac )
+}
+check "disk: the program cannot be started (127)" "$(disk_run noprogram)" 127
+check "disk: no descriptor, the helper refuses to run the program (125)" "$(disk_run nodescriptor)" 125
+check "disk: a bad entry, the helper refuses to run the program (125)" "$(disk_run badentry)" 125
+check "disk: the launcher is killed before the helper started" "$(disk_run killed 2>/dev/null)" killed
+check "disk: no file anywhere under the private tmp and working directories" "$(find "$T/disk/tmp" "$T/disk/cwd" -type f | wc -l | tr -d ' ')" 0
+check "disk: the key is in no file of the selftest's directory outside the mock's request log" "$(grep -rlF "$DISKKEY" "$T" 2>/dev/null | wc -l | tr -d ' ')" 0
+# While the program runs, only the program itself has the key: no other process has it in argv or environ.
+printf '%s\n' "$DISKKEY" > "$T/disk/keyfile"
+( cd "$T/disk/cwd" && . "$KIT/lib/provider-env.sh" && KIT_SECRETS=("OPENAI_API_KEY=$DISKKEY"); clean_env_args; agent_env_args openai/x; agent_run 30 sh -c 'exec sleep 3' ) & HOLD=$!
+sleep 1
+check "disk: while it runs the key is in the environ of exactly one process (the program) and in no argv" "$(grep -alF -f "$T/disk/keyfile" /proc/[0-9]*/environ 2>/dev/null | wc -l | tr -d ' ')/$(grep -alF -f "$T/disk/keyfile" /proc/[0-9]*/cmdline 2>/dev/null | wc -l | tr -d ' ')" "1/0"
+wait "$HOLD"
 
 # The global config reaches ader: ADER_CONFIG_HOME and XDG_CONFIG_HOME. A global file with allow.exec = [] and a small token budget
 # is looser in the project's ader.toml (run.sh writes allow.exec and budget.tokens there), so ader exits 2 and sends no request.
@@ -217,12 +285,17 @@ sed '3s/"prefix_hash":"aa"/"prefix_hash":"bb"/' "$T/auto-ok.jsonl" > "$T/auto-ha
 node "$KIT/lib/check-cache.mjs" "$T/auto-hash.jsonl" > /dev/null; check "c1 automatic cache: a changed prefix hash still fails" "$?" 1
 
 # Credentials never reach stderr or the session log. The mock echoes the key where the provider would print server text:
-# as an unknown finish/stop reason, and inside a longer word of a 401 message (a key of 6 characters).
+# as an unknown finish/stop reason, and inside a longer word of a 401 message (a key of 17 characters).
 for SM in anthropic/claude-haiku-5-5:low openrouter/anthropic/claude-haiku-5-5:low; do
-  SMODEL=$SM SKEY=review-secret MOCK_ECHO=review-secret scenario badfinish ader
+  SMODEL=$SM SKEY=review-secret-0123456789 MOCK_ECHO=review-secret-0123456789 scenario badfinish ader
   check "badfinish $SM: the unknown reason is a placeholder in stderr, stdout and the session log" "$(grep -rc 'review-secret' "$R" "$WD/.ader" | grep -vc ':0$')/$(grep -c 'unexpected stop reason `<unrecognized>`' "$R/$TASK.ader.1.err")" "0/1"
-  SMODEL=$SM SKEY=abcxyz scenario auth401 ader
-  check "auth401 $SM: a short key inside a longer word is redacted everywhere" "$(grep -rc 'abcxyz' "$R" "$WD/.ader" | grep -vc ':0$')/$(grep -c 'token_\[redacted\]_suffix' "$R/$TASK.ader.1.err")" "0/1"
+  SMODEL=$SM SKEY=abcxyz-0123456789 scenario auth401 ader
+  check "auth401 $SM: a key inside a longer word is redacted everywhere" "$(grep -rc 'abcxyz-0123456789' "$R" "$WD/.ader" | grep -vc ':0$')/$(grep -c 'token_\[redacted\]_suffix' "$R/$TASK.ader.1.err")" "0/1"
+done
+# A key named like a session field is refused at start (a key under 16 bytes could rename a field of the log, or mask ordinary text).
+for SM in anthropic/claude-haiku-5-5:low openrouter/anthropic/claude-haiku-5-5:low; do
+  SMODEL=$SM SKEY=type scenario solve ader
+  check "short key $SM: ader refuses it, sends no request and logs nothing" "$(grep -c 'must be at least 16 bytes' "$R/$TASK.ader.1.err")/$(wc -l < "$T/solve-${SM%%/*}/requests.jsonl" | tr -d ' ')/$(col 13)" "1/0/no_session"
 done
 # The token budget sees the usage of failed Messages API attempts: a budget of 150 tokens and a 503 (or an overloaded_error event)
 # that bills 200 + 20 allows no second request, and a tool call without any usage runs no script.
@@ -238,6 +311,36 @@ SMODEL=openrouter/anthropic/claude-haiku-5-5:low EXPECT_RC=4 scenario cutoff ade
 check "cutoff: the interrupted call is booked with an unknown cost" "$(grep '"type":"summary"' "$R/$TASK.ader.1.jsonl" | node -pe 'const l=JSON.parse(require("fs").readFileSync(0));JSON.stringify([l.calls,l.cost_known,l.cost_usd])')" "[1,false,null]"
 check "cutoff: run.sh refuses further runs without ALLOW_UNMETERED_COST=1" "$(grep -c 'UNMETERED STOP' "$R/../../run.log")" 1
 unset SMODEL
+
+# lib/metrics-ader.mjs fails closed: a file that is not an ader session log is an error, never a known cost of zero. Hand-made logs.
+M="$T/metrics"; mkdir -p "$M"
+printf '%s\n' '{"type":"session","provider":"anthropic"}' '{"type":"assistant","usage":{"input":1,"output":2,"cache_read":0,"cache_write":0},"billed_tokens":3,"cost_usd":1.5}' > "$M/good.jsonl"
+sed 's/"type"/"[redacted]"/' "$M/good.jsonl" > "$M/renamed.jsonl"                      # a secret equal to the field name renamed it
+printf '%s\n' '{"type":"session"}' 'not json' '{"type":"assistant","cost_usd":1.5}' > "$M/garbage.jsonl"
+printf '%s\n' '{"type":"session"}' '{"type":"assistant","usage":{"input":1,"outp' > "$M/truncated.jsonl"
+printf '%s\n' '[1,2]' > "$M/array.jsonl"
+printf '%s\n' '{"type":"assistant","usage":{"input":1,"output":2},"cost_usd":1.5}' > "$M/nosession.jsonl"
+: > "$M/empty.jsonl"
+metric() { node "$KIT/lib/metrics-ader.mjs" "$M/$1" 2>/dev/null; echo "/$?"; }
+check "metrics: a good log is read (cost 1.5, no error)" "$(metric good.jsonl | node -e 'const t=require("fs").readFileSync(0,"utf8");const [j,rc]=t.split("\n/");const r=JSON.parse(j);console.log(r.costUsd,r.calls,r.metricsError??"-",rc.trim())')" "1.5 1 - 0"
+for broken in renamed garbage truncated array nosession; do
+  check "metrics: $broken.jsonl is an error (exit 1, metricsError, no cost)" "$(metric $broken.jsonl | node -e 'const t=require("fs").readFileSync(0,"utf8");const [j,rc]=t.split("\n/");const r=JSON.parse(j);console.log(typeof r.metricsError,r.costUsd??"-",rc.trim())')" "string - 1"
+done
+check "metrics: an empty or missing file is still no session, cost known zero (ader died before it logged)" "$(for n in empty.jsonl missing.jsonl; do metric $n | node -e 'const t=require("fs").readFileSync(0,"utf8");const [j,rc]=t.split("\n/");const r=JSON.parse(j);console.log(r.exit,r.costKnown,r.costUsd,rc.trim())'; done | tr '\n' ';')" "no_session true 0 0;no_session true 0 0;"
+# run.sh treats it as a budget stop: ader here is a script that leaves a session log whose field names were replaced and that billed 1.50.
+cat > "$T/ader-corrupt" <<'CORRUPT'
+#!/bin/sh
+[ "$1" = --version ] && { echo "ader corrupt-stub"; exit 0; }
+mkdir -p .ader/sessions
+printf '%s\n' '{"[redacted]":"session"}' '{"[redacted]":"assistant","usage":{"input":1,"output":1},"cost_usd":1.5}' > .ader/sessions/x.jsonl
+echo done
+CORRUPT
+chmod +x "$T/ader-corrupt"
+CRUN=$(ANTHROPIC_API_KEY=sk-dummy-corrupt-0123456789 ADER="$T/ader-corrupt" SPIKE_WORK="$T/work" RESULTS_DIR="$T/corrupt" "$KIT/run.sh" anthropic/claude-haiku-5-5:low ader "T1-fix-failing-test T3-grep-and-edit" 1.00 1 2>&1); rc=$?
+CR=$(echo "$T/corrupt"/*/)
+check "corrupt session log: run.sh exits 2 with a BUDGET STOP that names the log" "$rc/$(echo "$CRUN" | grep -c '^BUDGET STOP: the cost of T1-fix-failing-test.ader.1 cannot be read')" "2/1"
+check "corrupt session log: one row (stop = metrics_error), the second task never started" "$(sed -n 2p "$CR/results.tsv" | cut -f1,2,13)/$(wc -l < "$CR/results.tsv" | tr -d ' ')" "T1-fix-failing-test	ader	metrics_error/2"
+check "corrupt session log: the stop is in meta.txt too" "$(grep -c '^BUDGET STOP' "$CR/meta.txt")" 1
 
 # Draht modes skip the ader-only tasks with a line (DRAHT=true: nothing of draht is started, no row is written).
 SKIPOUT=$(DRAHT="$(command -v true)" SPIKE_WORK="$T/work" RESULTS_DIR="$T/skip" "$KIT/run.sh" anthropic/claude-haiku-5-5 std "B1-large-file B3-endless-loop B4-tiny-budget" 1.00 1 2>&1)
@@ -356,7 +459,7 @@ check "inline check and preparation: git and bun ran under the shims" "$(test -s
 check "inline check and preparation: no variable of the caller reached setup, git or bun" "$(cat "$T/git-leak.txt" "$T/bun-leak.txt" | grep -c .)" 0
 # The agent keeps the proxy settings of its connection (ALL_PROXY too); project code gets none of them.
 for p in ALL_PROXY all_proxy HTTPS_PROXY no_proxy; do
-  check "agent_run keeps $p, clean_env_args drops it" "$(env -i PATH="$PATH" "$p=http://127.0.0.1:9" bash -c 'KIT=$1; export KIT; . "$1/lib/provider-env.sh"; agent_env_args openai/x; clean_env_args; echo "$(agent_run 0 printenv "$2")/$(env "${CLEAN_ENV[@]}" printenv "$2")"' _ "$KIT" "$p")" "http://127.0.0.1:9/"
+  check "agent_run keeps $p, clean_env_args drops it" "$(env -i PATH="$PATH" "$p=http://127.0.0.1:9" bash -c 'KIT=$1; export KIT; . "$1/lib/provider-env.sh"; agent_env_args openai/x; kit_collect_secrets openai/x; clean_env_args; echo "$(agent_run 0 printenv "$2")/$(env "${CLEAN_ENV[@]}" printenv "$2")"' _ "$KIT" "$p")" "http://127.0.0.1:9/"
 done
 check "rescore: the reference diff is not empty" "$(test -s "$REF/$TASK.std.1.diff" && echo yes || echo no)" yes
 cp "$STUB/results.tsv" "$REF/results.tsv"; sed -i '2s/FAIL/PASS/' "$REF/results.tsv"

@@ -22,9 +22,13 @@
 # least as large as the dearest run so far; the first run needs a positive budget, as no run has shown what one costs. When it
 # cannot be shown that the budget covers another run, run.sh stops with BUDGET STOP (exit 2) instead of starting it.
 # PRIOR_MAX_NANO (nano-dollars, default 0) seeds "the dearest run so far" with the dearest run of an earlier stage.
+# A session log that cannot be read (lib/metrics-ader.mjs: not an ader log, or ader exited 0 without one) makes the cost of the run unknown:
+# BUDGET STOP, exit 2, stop column metrics_error. The first thing run.sh does is move the caller's provider credentials out of its
+# environment (lib/provider-env.sh: kit_enter), so no project command finds them in /proc/<pid>/environ of an ancestor.
 set -uo pipefail
 KIT="$(cd "$(dirname "$0")" && pwd)"; export KIT
-. "$KIT/lib/provider-env.sh"
+# First command: the caller's provider credentials leave this process's environment and arguments (lib/provider-env.sh).
+. "$KIT/lib/provider-env.sh"; kit_enter "$0" "${1-}" "$@"
 DRAHT="${DRAHT:-$KIT/tools/node_modules/.bin/draht}"
 ADER="${ADER:-$KIT/../../target/release/ader}"
 # budget.tokens sums input + cache reads + cache writes + output over EVERY call. The dollar budget below is the
@@ -51,7 +55,7 @@ PRIOR_MAX_NANO="${PRIOR_MAX_NANO:-0}"; case $PRIOR_MAX_NANO in ''|*[!0-9]*) echo
 USE_ADER=; USE_DRAHT=; for m in $MODES; do case $m in ader|ader0) USE_ADER=1;; *) USE_DRAHT=1;; esac; done
 if [ -n "$USE_ADER" ]; then
   [ -x "$ADER" ] || { echo "ader binary not found at $ADER; build it (cargo build --release -p ader) or set ADER=..." >&2; exit 1; }
-  MODEL_ENV=$(provider_env_check "$MODEL") || { echo "$MODEL_ENV" >&2; exit 1; }
+  MODEL_ENV=$(kit_provider_env_check "$MODEL") || { echo "$MODEL_ENV" >&2; exit 1; }
 fi
 # <model>:<thinking> -> ader --model / --effort. ader knows low..max; draht's off and minimal have no equivalent: no flag.
 AMODEL="$(model_without_level "$MODEL")"; AEFFORT=; [ "$AMODEL" != "$MODEL" ] && AEFFORT="${MODEL##*:}"
@@ -105,13 +109,29 @@ for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
   # Headless runs cannot answer approvals. draht asks for codemode itself by default, so allow it;
   # every tool call inside a script still passes the same gate as in std mode.
   case $m in code*) printf "rules:\n  - tool: codemode\n    action: allow\n" > "$W/.draht/permissions.yml";; esac
-  (cd "$W" && timeout 900 "$DRAHT" --no-session --no-mcp --mode json -a --model "$MODEL" --tools "$TOOLS" ${EXTRA[@]+"${EXTRA[@]}"} -p "$(cat "$KIT/tasks/$t/prompt.txt")" > "$EV" 2> "$OUT/$ID.err" < /dev/null);;
+  (cd "$W" && agent_run 900 "$DRAHT" --no-session --no-mcp --mode json -a --model "$MODEL" --tools "$TOOLS" ${EXTRA[@]+"${EXTRA[@]}"} -p "$(cat "$KIT/tasks/$t/prompt.txt")" > "$EV" 2> "$OUT/$ID.err" < /dev/null);;
   esac
   WALL=$(node -e "console.log((($(date +%s.%N))-($S)).toFixed(1))")
   CHECK_ENV=(${B4_MAX_WALL_S+B4_MAX_WALL_S="$B4_MAX_WALL_S"}); case $m in ader|ader0) CHECK_ENV+=(ADER_SESSION="$EV" ADER_AUDIT="$OUT/$ID.audit.jsonl" ADER_FINAL="$OUT/$ID.out");; esac
   (cd "$W" && env "${CLEAN_ENV[@]}" ${CHECK_ENV[@]+"${CHECK_ENV[@]}"} bash "$KIT/tasks/$t/check.sh" > "$OUT/$ID.check" 2>&1); case $? in 0) P=PASS;; 3) P=SCRATCH;; *) P=FAIL;; esac
   (cd "$W" && G=(env "${CLEAN_ENV[@]}" git); "${G[@]}" add -A >/dev/null 2>&1; "${G[@]}" diff --cached --stat start > "$OUT/$ID.diffstat" 2>&1; "${G[@]}" diff --cached --binary start > "$OUT/$ID.diff" 2>/dev/null)
-  case $m in ader|ader0) M=$(node "$KIT/lib/metrics-ader.mjs" "$EV");; *) M=$(node "$KIT/lib/metrics.mjs" "$EV");; esac
+  METRICS_ERR=
+  case $m in
+    ader|ader0)
+      # Fail closed: a session log that cannot be read (lib/metrics-ader.mjs says why), or none from a run that ended normally,
+      # means the cost of the run is not known, which is not the same as 0: no further paid run starts.
+      if ! M=$(node "$KIT/lib/metrics-ader.mjs" "$EV"); then
+        METRICS_ERR=$(echo "$M" | node -e 'try { console.log(JSON.parse(require("fs").readFileSync(0)).metricsError ?? "") } catch { }')
+        [ -n "$METRICS_ERR" ] || METRICS_ERR="lib/metrics-ader.mjs failed"
+      elif [ "$RC" = 0 ] && [ "$(echo "$M" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0)).exit)')" = no_session ]; then
+        METRICS_ERR="ader exited 0 but wrote no session log"
+      fi;;
+    *) M=$(node "$KIT/lib/metrics.mjs" "$EV");;
+  esac
+  if [ -n "$METRICS_ERR" ]; then
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$t" "$m" "$rep" "$P" "$WALL" $'\t\t\t\t\t\t\tmetrics_error\t' | tee -a "$OUT/results.tsv"
+    echo "BUDGET STOP: the cost of $ID cannot be read ($METRICS_ERR); \$$(usd $TOTAL_N) of \$$BUDGET counted before it, no further paid run starts" | tee -a "$OUT/meta.txt" >&2; exit 2
+  fi
   # stop column: draht's last stop reason; for ader the exit name when the run did not end normally (budget_exceeded, error, ...), "timeout" on rc 124.
   ROW=$(echo "$M" | RC=$RC node -e 'const r=JSON.parse(require("fs").readFileSync(0));const a=r.exit!==undefined;const stop=a?(process.env.RC==="124"?"timeout":r.exit==="ok"?r.stopReason:r.exit):r.stopReason;console.log([r.turns,r.input,r.cacheRead,r.output,r.costKnown===false?"":r.costUsd,JSON.stringify(r.toolCalls),r.codemodeFailed,stop,r.budgetTokens ?? ""].join("\t"))')
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$t" "$m" "$rep" "$P" "$WALL" "$ROW" | tee -a "$OUT/results.tsv"

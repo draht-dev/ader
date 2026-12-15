@@ -5,8 +5,10 @@
 # Exits 1 if a strict verdict changes: recorded PASS must stay PASS, recorded FAIL may become FAIL or
 # SCRATCH, recorded SCRATCH must stay SCRATCH.
 set -uo pipefail
-KIT="$(cd "$(dirname "$0")" && pwd)"; export KIT; W="${SPIKE_WORK:-${TMPDIR:-/tmp}/ader-spike0}/rescore"; bad=0
-. "$KIT/lib/provider-env.sh"; clean_env_args   # CLEAN_ENV: the task setup, git apply and the checks run project code, so they get no provider credentials
+KIT="$(cd "$(dirname "$0")" && pwd)"; export KIT
+. "$KIT/lib/provider-env.sh"; kit_enter "$0" "" "$@"   # no model, no credentials: the caller's leave this process's environment
+W="${SPIKE_WORK:-${TMPDIR:-/tmp}/ader-spike0}/rescore"; bad=0
+clean_env_args   # CLEAN_ENV: the task setup, git apply and the checks run project code, so they get no provider credentials
 for R in "$@"; do
   R="$(cd "$R" && pwd)"; IN="$R/results.tsv"; OUTF="$R/results.tsv.rescored"; head -1 "$IN" > "$OUTF"
   while IFS= read -r line; do

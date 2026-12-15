@@ -45,7 +45,7 @@ provider_env_mock() {
 #   clean_env_args                       fills CLEAN_ENV;   env "${CLEAN_ENV[@]}" [NAME=value ...] command ...
 #   check_env_args                       fills CHECK_BASE_ENV:  CLEAN_ENV plus the variables a check is handed (ADER_SESSION, ...)
 #   agent_env_args <model>               fills AGENT_ENV (CLEAN_ENV plus ader's non-secret settings) and AGENT_SECRET_NAMES
-#   agent_run <timeout_s|0> ader ...     starts ader from AGENT_ENV; the credentials reach it through a private file, never argv
+#   agent_run <timeout_s|0> ader ...     starts ader from AGENT_ENV; the credentials reach it through a pipe, never argv, environment or disk
 # Allowlist: PATH HOME USER LOGNAME SHELL TERM TMPDIR TZ LANG LANGUAGE and every LC_* (as far as set), and the kit's own
 # non-secret variables: KIT and SPIKE_WORK (the scripts), BUN_INSTALL and the XDG_* directories (bun's cache and config).
 # Anything else a script needs is passed explicitly after the array (the checks get ADER_SESSION, ADER_AUDIT, ADER_FINAL).
@@ -62,8 +62,9 @@ _pick() { local n; for n in "$@"; do [ -n "${!n+x}" ] && _OUT+=("$n=${!n}"); don
 clean_env_args() { _OUT=(-i); _pick "${CLEAN_NAMES[@]}" ${!LC_@}; CLEAN_ENV=("${_OUT[@]}"); }
 check_env_args() { clean_env_args; _OUT=("${CLEAN_ENV[@]}"); _pick "${CHECK_NAMES[@]}"; CHECK_BASE_ENV=("${_OUT[@]}"); }
 
-# The variables ader reads for a model's provider (crates/llm/src/provider.rs); the other providers' stay out.
-agent_env_args() {
+# The variables ader reads for a model's provider (crates/llm/src/provider.rs); the other providers' stay out. Fills
+# AGENT_SECRET_NAMES: those and the proxy settings.
+agent_secret_names() {
   local own=()
   case "$(provider_of "${1:-none}")" in
     anthropic) own=(ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL);;
@@ -71,18 +72,97 @@ agent_env_args() {
     openrouter) own=(OPENROUTER_API_KEY OPENROUTER_BASE_URL);;
     openai-compat) own=(OPENAI_COMPAT_API_KEY OPENAI_COMPAT_BASE_URL);;
   esac
-  _OUT=(-i); _pick "${CLEAN_NAMES[@]}" ${!LC_@} "${AGENT_PLAIN_NAMES[@]}"; AGENT_ENV=("${_OUT[@]}")
   AGENT_SECRET_NAMES=("${AGENT_NAMES[@]}" ${own[@]+"${own[@]}"})
 }
 
-# Starts ader (or any program) with AGENT_ENV, after `timeout <s>` unless <s> is 0. The credentials are written to a
-# 0600 file that lib/agent-exec.sh reads and deletes before it execs the program, so no process of the chain has one in
-# its argument list (readable by every process of the same user through /proc/<pid>/cmdline) or, as env -i starts
-# every link of it, in its environment: the chain is [timeout] -> ader, both started from an empty environment.
+agent_env_args() {
+  agent_secret_names "$1"
+  _OUT=(-i); _pick "${CLEAN_NAMES[@]}" ${!LC_@} "${AGENT_PLAIN_NAMES[@]}"; AGENT_ENV=("${_OUT[@]}")
+}
+
+# The credentials a runner holds. A runner (run.sh, rescore.sh, gate.sh, selftest.sh) must not carry them in its
+# environment or arguments: every project command it starts descends from it and can read /proc/<pid>/environ and
+# /proc/<pid>/cmdline of its ancestors. So its first command is kit_enter: if the environment is not already the
+# allowlist below, it moves the selected provider variables (the model's, see agent_secret_names) into an inherited pipe
+# and starts the script again from an empty environment plus the allowlist. The new process reads the pipe into the
+# array KIT_SECRETS ("NAME=value" entries, shell memory only: never exported, never on a command line) and closes it.
+# What a runner starts with the credentials is described at agent_run.
+# A runner may be started by another runner (gate.sh starts run.sh) with its environment already clean and the pipe
+# on descriptor 7. Whether the environment is clean is decided by looking at it (/proc/<pid>/environ, so names bash
+# cannot read count too), never by a flag the caller could set. ADER_KIT_REEXEC only stops a loop: it is in the
+# environment of the process that was started again and means "if this is still not clean, give up".
+RUNNER_NAMES=(ADER ADER_TOKENS ADER_EXEC_WANT RESULTS_DIR PRIOR_MAX_NANO ALLOW_UNMETERED_COST DRAHT GATE_DRY GATE_RESULTS MOCK_ECHO MOCK_TURN1_COST C1_THRESHOLD)
+
+# What bash itself puts into the environment of a command it starts (the last command, the directory, the shell level).
+BASH_NAMES=(_ PWD OLDPWD SHLVL)
+
+# Whether every name in this process's initial environment is one of the arguments, BASH_NAMES or LC_*.
+kit_env_within() {
+  local entry name n
+  while IFS= read -r -d '' entry; do
+    name="${entry%%=*}"
+    case $name in LC_*) continue;; esac
+    for n in "$@" "${BASH_NAMES[@]}"; do [ "$name" = "$n" ] && continue 2; done
+    return 1
+  done < "/proc/$$/environ" 2>/dev/null || return 1
+}
+
+# Fills KIT_SECRETS with the variables agent_secret_names lists for $1 that are set in the environment.
+kit_collect_secrets() {
+  local n
+  KIT_SECRETS=()
+  agent_secret_names "$1"
+  for n in "${AGENT_SECRET_NAMES[@]}"; do [ -n "${!n+x}" ] && KIT_SECRETS+=("$n=${!n}"); done
+  return 0
+}
+
+# First command of a runner: kit_enter "$0" "<model or empty>" "$@".
+kit_enter() {
+  local self="$1" model="$2" e; shift 2
+  KIT_SECRETS=()
+  if kit_env_within "${CLEAN_NAMES[@]}" "${RUNNER_NAMES[@]}" "${AGENT_PLAIN_NAMES[@]}" "${CHECK_NAMES[@]}" ADER_KIT_REEXEC; then
+    unset ADER_KIT_REEXEC
+    if { : <&7; } 2>/dev/null; then
+      while IFS= read -r -d '' e <&7; do [ -n "$e" ] && KIT_SECRETS+=("$e"); done
+    fi
+    # Only 0-2 stay: no pipe (this one, or the copy bash makes for the process substitution) goes on to the children.
+    for e in /proc/$$/fd/*; do
+      e="${e##*/}"
+      case $e in 0|1|2|255) ;; *) eval "exec $e<&-" 2>/dev/null;; esac
+    done
+    return 0
+  fi
+  [ -z "${ADER_KIT_REEXEC+x}" ] || { echo "$self: cannot start from a clean environment" >&2; exit 1; }
+  [ -z "$model" ] || kit_collect_secrets "$model"
+  _OUT=(-i); _pick "${CLEAN_NAMES[@]}" ${!LC_@} "${RUNNER_NAMES[@]}" "${AGENT_PLAIN_NAMES[@]}" "${CHECK_NAMES[@]}"
+  exec env "${_OUT[@]}" ADER_KIT_REEXEC=1 bash "$self" "$@" 7< <(printf '%s\0' ${KIT_SECRETS[@]+"${KIT_SECRETS[@]}"})
+}
+
+# provider_env_check on the held credentials, in a subshell: they are exported only there.
+kit_provider_env_check() {
+  ( local e; for e in ${KIT_SECRETS[@]+"${KIT_SECRETS[@]}"}; do export "$e"; done; provider_env_check "$1" )
+}
+
+# Dry runs (gate.sh): KIT_SECRETS become the mock's dummy key and URL ($1 model, $2 URL as for provider_env_mock); the
+# caller's real credentials and proxies are dropped, so nothing real can reach the mock.
+kit_mock_secrets() {
+  local e n
+  KIT_SECRETS=()
+  while IFS= read -r -d '' e; do KIT_SECRETS+=("$e"); done < <(
+    provider_env_mock "$1" "$2"; agent_secret_names "$1"
+    for n in "${AGENT_SECRET_NAMES[@]}"; do [ -n "${!n+x}" ] && printf '%s=%s\0' "$n" "${!n}"; done)
+}
+
+# Starts ader (or any program) from AGENT_ENV, after `timeout <s>` unless <s> is 0. The credentials (KIT_SECRETS) reach
+# the program through descriptor 3, a pipe that lib/agent-exec.sh drains and closes before it execs the program: they are
+# in no argument list (readable by every process of the same user through /proc/<pid>/cmdline), no file, and, as env -i
+# starts every link of the chain, in no environment but the program's own. The chain is [timeout] -> agent-exec.sh -> program.
+# The pipe is filled by a builtin printf of the launching shell, so no program carries them in an argument either.
 agent_run() {
-  local secs="$1" f n; shift
-  f="$(mktemp "${TMPDIR:-/tmp}/ader-agent-env.XXXXXX")" || return 125
-  for n in "${AGENT_SECRET_NAMES[@]}"; do [ -n "${!n+x}" ] && printf 'export %s=%q\n' "$n" "${!n}"; done > "$f"
-  if [ "$secs" = 0 ]; then env "${AGENT_ENV[@]}" bash "$KIT/lib/agent-exec.sh" "$f" "$@"
-  else env "${AGENT_ENV[@]}" timeout "$secs" bash "$KIT/lib/agent-exec.sh" "$f" "$@"; fi
+  local secs="$1"; shift
+  if [ "$secs" = 0 ]; then
+    env "${AGENT_ENV[@]}" bash "$KIT/lib/agent-exec.sh" "$@" 3< <(printf '%s\0' ${KIT_SECRETS[@]+"${KIT_SECRETS[@]}"})
+  else
+    env "${AGENT_ENV[@]}" timeout "$secs" bash "$KIT/lib/agent-exec.sh" "$@" 3< <(printf '%s\0' ${KIT_SECRETS[@]+"${KIT_SECRETS[@]}"})
+  fi
 }

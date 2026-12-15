@@ -12,7 +12,7 @@
 # any stage or run did not happen: a stage stopped, a run is missing from its table, or the B tasks were skipped.
 set -uo pipefail
 KIT="$(cd "$(dirname "$0")" && pwd)"; export KIT
-. "$KIT/lib/provider-env.sh"
+. "$KIT/lib/provider-env.sh"; kit_enter "$0" "${1-}" "$@"   # the caller's credentials leave this process's environment first
 clean_env_args   # CLEAN_ENV: the mock and the task setup get no provider credentials
 MODEL="${1:?model, e.g. anthropic/claude-haiku-5-5:low}"; REPEATS="${2:-3}"; BUDGET="${3:-30}"
 MAIN_TASKS="T1-fix-failing-test T3-grep-and-edit T6-two-module-bug T7-log-analysis T9-dead-exports T10-orders-aggregate T11-service-timeouts"
@@ -27,16 +27,16 @@ if [ -n "${GATE_DRY:-}" ]; then
   env "${CLEAN_ENV[@]}" ${MOCK_ECHO+"MOCK_ECHO=$MOCK_ECHO"} ${MOCK_TURN1_COST+"MOCK_TURN1_COST=$MOCK_TURN1_COST"} node "$KIT/lib/mock-anthropic.mjs" gate "$G/mock" & MOCK=$!
   for _ in $(seq 100); do [ -s "$G/mock/port" ] && break; sleep 0.05; done
   [ -s "$G/mock/port" ] || { echo "mock did not start" >&2; exit 1; }
-  MOCK_KEY=sk-dummy-gate-dry provider_env_mock "$MODEL" "http://127.0.0.1:$(cat "$G/mock/port")"
+  MOCK_KEY=sk-dummy-gate-dry kit_mock_secrets "$MODEL" "http://127.0.0.1:$(cat "$G/mock/port")"
   echo "DRY RUN against the local mock: the numbers below say nothing about a model."
 fi
 NM=$(wc -w <<< "$MAIN_TASKS"); NB=$(wc -w <<< "$B_TASKS")
 echo "gate: model $MODEL, $REPEATS repeat(s): $((NM * 2 * REPEATS)) runs for the main tasks (ader, ader0) + $((NB * REPEATS)) runs for the B tasks (ader) = $((NM * 2 * REPEATS + NB * REPEATS)) runs, budget \$$BUDGET"
-MODEL_ENV=$(provider_env_check "$MODEL") || { echo "gate: $MODEL_ENV; refusing to start without it" >&2; exit 1; }
+MODEL_ENV=$(kit_provider_env_check "$MODEL") || { echo "gate: $MODEL_ENV; refusing to start without it" >&2; exit 1; }
 ADER="${ADER:-$KIT/../../target/release/ader}"; [ -x "$ADER" ] || { echo "gate: ader binary not found at $ADER; build it (cargo build --release -p ader) or set ADER=..." >&2; exit 1; }
 export SPIKE_WORK="${SPIKE_WORK:-$G/work}"
 run() { # $1 modes, $2 tasks, $3 budget, $4 label; prints the results.tsv path (the part is skipped if run.sh made none)
-  RESULTS_DIR="$G/$4" PRIOR_MAX_NANO="${5:-0}" "$KIT/run.sh" "$MODEL" "$1" "$2" "$3" "$REPEATS" > "$G/$4.log" 2>&1; local rc=$?
+  RESULTS_DIR="$G/$4" PRIOR_MAX_NANO="${5:-0}" "$KIT/run.sh" "$MODEL" "$1" "$2" "$3" "$REPEATS" 7< <(printf '%s\0' ${KIT_SECRETS[@]+"${KIT_SECRETS[@]}"}) > "$G/$4.log" 2>&1; local rc=$?
   echo "$rc" > "$G/$4.rc"
   grep -E '^(BUDGET STOP|UNMETERED|cannot)' "$G/$4.log" >&2
   [ "$rc" = 0 ] || echo "gate: run.sh ($4) ended with exit $rc; the table shows what ran" >&2

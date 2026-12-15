@@ -17,7 +17,7 @@
 //   b4-fail  B4: the same usage, but the second call is a final text, so the run ends normally
 //   cutoff   (chat) text, then the connection breaks: no finish_reason, no usage
 //   badfinish  a text turn whose finish/stop reason is $MOCK_ECHO (an unknown reason; selftest sets it to the key)
-//   auth401  HTTP 401 whose message embeds token_abcxyz_suffix (selftest sets the key to abcxyz)
+//   auth401  HTTP 401 whose message embeds token_<the key of the request>_suffix (the key as a longer word, like a server echoing it)
 //   billed503  HTTP 503 whose body reports 200 input + 20 output tokens (Messages API shape)
 //   billedoverload  an `overloaded_error` stream event that reports 200 input + 20 output tokens (Messages API shape)
 // $MOCK_TURN1_COST replaces the cost the OpenRouter shape reports for the first turn: a decimal (e.g. 0.0001704) for every
@@ -133,7 +133,8 @@ const server = createServer((req, res) => {
     const turn = SCENARIOS[name][messages.filter((m) => m.role === "assistant").length];
     if (!turn) { res.writeHead(500, { "content-type": "application/json" }); res.end(chat ? '{"error":{"message":"mock: no more replies","type":"server_error"}}' : '{"type":"error","error":{"type":"api_error","message":"mock: no more replies"}}'); return; }
     const json = (status, o) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(o)); };
-    if (turn.status === 401) return json(401, chat ? { error: { message: "bad token_abcxyz_suffix", type: "invalid_request_error" } } : { type: "error", error: { type: "authentication_error", message: "bad token_abcxyz_suffix" } });
+    const key = req.headers["x-api-key"] ?? String(req.headers.authorization ?? "").replace(/^Bearer /, "");
+    if (turn.status === 401) return json(401, chat ? { error: { message: `bad token_${key}_suffix`, type: "invalid_request_error" } } : { type: "error", error: { type: "authentication_error", message: `bad token_${key}_suffix` } });
     if (turn.status === 503) return json(503, { type: "error", error: { type: "api_error", message: "busy" }, usage: { input_tokens: 200, output_tokens: 20 } });
     res.writeHead(200, { "content-type": "text/event-stream" });
     if (turn.overloadedWithUsage) return res.end(sse([{ type: "error", error: { type: "overloaded_error", message: "Overloaded" }, usage: { input_tokens: 200, output_tokens: 20 } }]));

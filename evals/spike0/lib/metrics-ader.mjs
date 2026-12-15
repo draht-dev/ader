@@ -4,7 +4,10 @@
 // Token definitions match metrics.mjs: `input` is the UNCACHED prompt part only (Anthropic input_tokens,
 // which draht's usage.input also is; for OpenAI-compatible providers ader already subtracted the cached part
 // from prompt_tokens); cacheRead and cacheWrite are separate and not part of `input`.
-// "Prompt tokens" is therefore input + cacheRead + cacheWrite in both. A missing or empty file gives zeros.
+// "Prompt tokens" is therefore input + cacheRead + cacheWrite in both. A missing or empty file gives zeros (ader died before
+// it logged anything). A file that is not an ader session log fails closed: a line that is not a JSON object with a string
+// "type", or a log without a "session" record, is an error, never a known cost of zero: the output is {"metricsError": ...},
+// the exit status 1, and run.sh stops the paid runs (BUDGET STOP) instead of adding up nothing.
 // Unknown is not 0: a count the provider did not report is null in the session log (OpenAI never reports cache
 // writes, a local server may report no usage at all). A field that is null in any turn is null here (input,
 // output, cacheRead, cacheWrite), and cacheHitRate is null unless every turn reported input and cacheRead.
@@ -24,9 +27,13 @@ const file = process.argv[2];
 let unpriced = 0, nano = 0n, summed = 0, summedUnknown = false, summaryTokens = null;
 const FIELDS = [["input", "input"], ["output", "output"], ["cacheRead", "cache_read"], ["cacheWrite", "cache_write"]];
 const unknown = new Set();
-for (const line of existsSync(file) ? readFileSync(file, "utf8").split("\n") : []) {
-  if (!line.startsWith("{")) continue;
-  let e; try { e = JSON.parse(line); } catch { continue; }
+const fail = (message) => { console.log(JSON.stringify({ metricsError: `${file}: ${message}` })); process.exit(1); };
+let records = 0;
+for (const [i, line] of (existsSync(file) ? readFileSync(file, "utf8").split("\n") : []).entries()) {
+  if (line.trim() === "") continue;
+  let e; try { e = JSON.parse(line); } catch { fail(`line ${i + 1} is not JSON, so the cost of the run cannot be read`); }
+  if (e === null || typeof e !== "object" || Array.isArray(e) || typeof e.type !== "string") fail(`line ${i + 1} is not a record with a "type"`);
+  records++;
   if (e.type === "session") r.exit = "no_summary";
   if (e.type === "assistant" || e.type === "failed_call") {
     if (e.type === "assistant") r.turns++;
@@ -42,6 +49,7 @@ for (const line of existsSync(file) ? readFileSync(file, "utf8").split("\n") : [
   if (e.type === "tool_result" && e.is_error) { r.toolErrors++; r.codemodeFailed++; }
   if (e.type === "summary") { r.exit = e.exit ?? r.exit; r.errorMessage = e.error ?? null; if (typeof e.tokens_used === "number") summaryTokens = e.tokens_used; }
 }
+if (records > 0 && r.exit === "no_session") fail(`${records} record(s) but no "session" record: not an ader session log, so the cost of the run cannot be read`);
 const prompt = r.input + r.cacheRead + r.cacheWrite;
 r.cacheHitRate = prompt > 0 && !unknown.has("input") && !unknown.has("cacheRead") ? Math.round((r.cacheRead / prompt) * 1e4) / 1e4 : null;
 for (const key of unknown) r[key] = null;
