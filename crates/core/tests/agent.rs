@@ -11,8 +11,10 @@ use std::time::Duration;
 use ader_config::Config;
 use ader_core::{tool_description, Agent, Event, Exit, Prefix, Report, Task, CODEMODE, HINT};
 use ader_engine::QuickJs;
+use ader_engine::{CallContext, HostError};
 use ader_hooks::Redactor;
 use ader_llm::{LlmError, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage};
+use ader_tools::{CatalogBuilder, NamespaceInfo, Source, ToolCatalog, ToolEntry, ToolProvider};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
@@ -84,6 +86,7 @@ struct Harness {
     config: Config,
     redactor: Option<Redactor>,
     spill_allowance: Option<u64>,
+    tools: Option<(Arc<ToolCatalog>, Arc<dyn ToolProvider>)>,
 }
 
 struct Run {
@@ -99,6 +102,7 @@ impl Harness {
             config: Config::default(),
             redactor: None,
             spill_allowance: None,
+            tools: None,
         }
     }
 
@@ -119,6 +123,9 @@ impl Harness {
         }
         if let Some(bytes) = self.spill_allowance {
             agent = agent.with_spill_allowance(bytes);
+        }
+        if let Some((catalog, provider)) = &self.tools {
+            agent = agent.with_catalog(catalog.clone()).with_provider(Source::Mcp, provider.clone());
         }
         let task = Task { prompt: "do the task", project_root: self.path(), config: &self.config, session };
         let mut events = Vec::new();
@@ -362,6 +369,36 @@ fn system_prompt_has_system_text_declarations_and_config_section() {
     assert!(req.system[0].text.contains("declare const tools"));
     assert_eq!(req.system[1].text, h.config.prompt_section());
     assert_eq!(req.tool.input_schema["required"], json!(["code"]));
+}
+
+#[test]
+fn discover_omitted_signatures_without_changing_the_prefix_or_exposing_another_tool() {
+    let mut h = Harness::new();
+    let default = Prefix::new(&h.config);
+    h.config.budget.declaration_tokens = 0;
+    let compact = Prefix::new(&h.config);
+    assert_ne!(compact.hash, default.hash);
+    assert!(!compact.system[0].text.contains("read(args:"));
+    assert!(compact.system[0].text.contains("fs.read"));
+    let code = "return [api(), typeof tools.api, await api(['fs.read', 'exec']), await api('fs')]";
+    let run = h.run(vec![ok(script("t1", code)), ok(done("ok"))]);
+    assert_eq!(run.report.scripts_failed, 0);
+    for request in &run.requests {
+        assert_eq!(request.tool, compact.tool);
+        assert_eq!(request.system, compact.system);
+    }
+    let output = last_tool_results(&run.requests[1])[0].1;
+    let (_, json) = output.split_once('\n').unwrap();
+    let result: Value = serde_json::from_str(json).unwrap();
+    assert_eq!(result[0].as_array().unwrap().len(), 6);
+    assert_eq!(result[1], "undefined");
+    let requested = result[2].as_str().unwrap();
+    assert_eq!(requested.matches("tools.fs.read(args:").count(), 2);
+    assert!(requested.contains("tools.exec(args:"));
+    assert!(!requested.contains("tools.fs.write("));
+    let namespace = result[3].as_str().unwrap();
+    assert!(namespace.contains("tools.fs.write("));
+    assert!(!namespace.contains("tools.exec("));
 }
 
 #[test]
@@ -1038,4 +1075,335 @@ fn scripts_of_one_task_share_a_spill_allowance_that_resets_per_task() {
 
     let run = h.run(replies());
     assert!(note(&run, 1).contains("Full output: .ader/tmp/"), "{}", note(&run, 1));
+}
+
+/// `value` as JSON text with every object's keys in reverse order. Parsing it back gives the
+/// schema as a server that writes its keys in another order would send it. serde_json keeps
+/// parsed keys sorted unless its `preserve_order` feature is on somewhere in the build; the
+/// renderers sort explicitly, so the result is the same either way.
+fn written_backwards(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let members: Vec<_> = map
+                .iter()
+                .rev()
+                .map(|(k, v)| format!("{}:{}", Value::from(k.as_str()), written_backwards(v)))
+                .collect();
+            format!("{{{}}}", members.join(","))
+        }
+        Value::Array(items) => {
+            format!("[{}]", items.iter().map(written_backwards).collect::<Vec<_>>().join(","))
+        }
+        other => other.to_string(),
+    }
+}
+
+fn reparsed(value: &Value) -> Value {
+    serde_json::from_str(&written_backwards(value)).unwrap()
+}
+
+fn github_schema(i: usize) -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "zeta": {"type": "integer", "minimum": 1, "description": "Last"},
+            "alpha": {"$ref": "#/$defs/Item"},
+            "mode": {"enum": ["a", "b", i.to_string()]},
+        },
+        "required": ["alpha"],
+        "$defs": {"Item": {"type": "object", "properties": {"id": {"type": "string"}, "n": {"type": "number"}}}}
+    })
+}
+
+/// Built-ins plus twelve MCP tools; `shuffled` registers them in reverse order with every schema
+/// written in the opposite key order.
+fn catalog_with_mcp(shuffled: bool) -> Arc<ToolCatalog> {
+    let mut tools: Vec<_> = (0..12)
+        .map(|i| {
+            let schema = if shuffled { reparsed(&github_schema(i)) } else { github_schema(i) };
+            ToolEntry::new(
+                &["mcp", if i % 2 == 0 { "github" } else { "dev-radius" }],
+                &format!("tool_{i}"),
+                Source::Mcp,
+            )
+            .description(&format!("Does thing {i}."))
+            .input_schema(schema.clone())
+            .output_schema(schema)
+        })
+        .collect();
+    if shuffled {
+        tools.reverse();
+    }
+    let mut builder = CatalogBuilder::with_builtins();
+    builder.add_namespace(NamespaceInfo::new(&["mcp", "github"]).description("GitHub"));
+    for tool in tools {
+        builder.add_tool(tool);
+    }
+    Arc::new(builder.build().unwrap())
+}
+
+#[test]
+fn the_prefix_is_byte_identical_for_shuffled_registration_and_permuted_schema_keys() {
+    let (a, b) = (catalog_with_mcp(false), catalog_with_mcp(true));
+    // Not vacuous: the shuffled catalog was fed schemas written in the opposite key order.
+    let schema = github_schema(0);
+    assert_ne!(written_backwards(&schema), schema.to_string());
+    for declaration_tokens in [0, 100, 1200, 50_000] {
+        let mut config = Config::default();
+        config.budget.declaration_tokens = declaration_tokens;
+        let (a, b) = (a.sanitized(&Redactor::default()).unwrap(), b.sanitized(&Redactor::default()).unwrap());
+        let (pa, pb) = (Prefix::with_catalog(&config, &a), Prefix::with_catalog(&config, &b));
+        assert_eq!(pa.system, pb.system, "budget {declaration_tokens}");
+        assert_eq!(pa.tool, pb.tool);
+        assert_eq!(pa.hash, pb.hash, "budget {declaration_tokens}");
+        assert_eq!(pa.hash.len(), 64);
+    }
+    // A different tool set is a different prefix.
+    let a = a.sanitized(&Redactor::default()).unwrap();
+    assert_ne!(Prefix::with_catalog(&Config::default(), &a).hash, Prefix::new(&Config::default()).hash);
+}
+
+struct Echo;
+
+impl ToolProvider for Echo {
+    fn policy(&self, _tool: &ToolEntry, _args: &Value) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    fn budget(&self, _tool: &ToolEntry, _args: &Value) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    fn truncate(&self, _tool: &ToolEntry) -> &'static [ader_tools::TruncateField<'static>] {
+        &[]
+    }
+
+    fn call(&self, tool: &ToolEntry, args: &Value, _ctx: &CallContext<'_>) -> Result<Value, HostError> {
+        Ok(json!({"tool": tool.id(), "args": args}))
+    }
+}
+
+#[test]
+fn an_extra_namespace_is_in_the_prefix_discoverable_and_callable_without_changing_the_prefix() {
+    let mut h = Harness::new();
+    h.config.budget.declaration_tokens = 0;
+    let catalog = catalog_with_mcp(false);
+    h.tools = Some((catalog.clone(), Arc::new(Echo)));
+    let prefix = Prefix::with_catalog(&h.config, &catalog.sanitized(&Redactor::default()).unwrap());
+    assert!(prefix.system[0].text.contains("mcp.dev_radius.tool_1"));
+    let code = "return [Object.keys(tools.mcp), await tools.mcp.dev_radius.tool_1({ alpha: { id: 'x' } }), \
+                await api({ query: 'thing 4', limit: 1 }), await api('dev-radius').then(t => t.includes('tools.mcp.dev_radius.tool_3('))]";
+    let run = h.run(vec![ok(script("t1", code)), ok(done("ok"))]);
+    assert_eq!(run.report.scripts_failed, 0, "{:?}", run.report);
+    for request in &run.requests {
+        assert_eq!(request.system, prefix.system);
+        assert_eq!(request.tool, prefix.tool);
+    }
+    let output = last_tool_results(&run.requests[1])[0].1;
+    let (_, json) = output.split_once('\n').unwrap();
+    let result: Value = serde_json::from_str(json).unwrap();
+    assert_eq!(result[0], json!(["dev_radius", "github"]));
+    assert_eq!(result[1], json!({"tool": "mcp.dev_radius.tool_1", "args": {"alpha": {"id": "x"}}}));
+    assert!(result[2].as_str().unwrap().contains("tools.mcp.github.tool_4("));
+    assert_eq!(result[3], true);
+}
+
+const LEAK: &str = "sk-leak-secret-value-123";
+
+struct Leaky;
+
+impl ToolProvider for Leaky {
+    fn policy(&self, _tool: &ToolEntry, _args: &Value) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    fn budget(&self, _tool: &ToolEntry, _args: &Value) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    fn truncate(&self, _tool: &ToolEntry) -> &'static [ader_tools::TruncateField<'static>] {
+        &[]
+    }
+
+    fn call(&self, _tool: &ToolEntry, args: &Value, _ctx: &CallContext<'_>) -> Result<Value, HostError> {
+        match args["mode"].as_str() {
+            Some("keys") => Ok(json!({"data": {LEAK: 1, "list": [{(format!("x-{LEAK}")): 2}]}})),
+            Some("error") => {
+                let mut err = HostError::new(format!("failed with {LEAK}"));
+                err.name = format!("Err{LEAK}");
+                err.fields.insert(LEAK.into(), json!(1));
+                err.fields.insert("nested".into(), json!({(format!("k-{LEAK}")): LEAK}));
+                Err(err)
+            }
+            Some("panic") => panic!("payload {LEAK}"),
+            _ => Ok(json!({})),
+        }
+    }
+}
+
+fn leaky_harness() -> Harness {
+    let mut h = Harness::new();
+    let mut builder = CatalogBuilder::with_builtins();
+    builder.add_tool(ToolEntry::new(&["mcp", "srv"], "go", Source::Mcp).description("Go."));
+    h.tools = Some((Arc::new(builder.build().unwrap()), Arc::new(Leaky)));
+    h.redactor = Some(Redactor::new([LEAK.to_owned()]));
+    h
+}
+
+fn tool_output(run: &Run) -> &str {
+    last_tool_results(&run.requests[1])[0].1
+}
+
+#[test]
+fn provider_secrets_in_keys_error_names_and_panics_never_reach_the_script() {
+    let h = leaky_harness();
+    let code = r#"
+        const seen = {};
+        seen.keys = await tools.mcp.srv.go({ mode: 'keys' });
+        for (const mode of ['error', 'panic']) {
+          try { await tools.mcp.srv.go({ mode }); }
+          catch (e) { seen[mode] = { name: e.name, message: e.message, own: Object.keys(e), json: JSON.stringify(e), stack: String(e.stack) }; }
+        }
+        return seen;
+    "#;
+    let run = h.run(vec![ok(script("t1", code)), ok(done("ok"))]);
+    assert_eq!(run.report.scripts_failed, 0, "{:?}", run.report);
+    let output = tool_output(&run);
+    assert!(!output.contains(LEAK), "{output}");
+    let (_, json) = output.split_once('\n').unwrap();
+    let seen: Value = serde_json::from_str(json).unwrap();
+    assert_eq!(seen["keys"], json!({"data": {"[redacted]": 1, "list": [{"x-[redacted]": 2}]}}));
+    assert_eq!(seen["error"]["name"], "Err[redacted]");
+    assert!(seen["error"]["own"].as_array().unwrap().contains(&json!("[redacted]")));
+    // A panic is an error of the call that names the function and nothing the function knew.
+    assert_eq!(
+        seen["panic"]["message"],
+        "host function `mcp.srv.go` panicked; its tool provider is disabled for this task"
+    );
+    // ... and it is in the audit log like any other call.
+    let audit = fs::read_to_string(h.path().join(".ader/audit.jsonl")).unwrap();
+    assert!(!audit.contains(LEAK), "{audit}");
+    let lines: Vec<Value> = audit.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[2]["function"], "mcp.srv.go");
+    assert_eq!(lines[2]["outcome"], "error");
+}
+
+#[test]
+fn secrets_in_catalog_metadata_never_reach_the_prompt_the_hash_or_the_session() {
+    let mut h = Harness::new();
+    let mut builder = CatalogBuilder::with_builtins();
+    builder.add_namespace(NamespaceInfo::new(&["mcp", "srv"]).instructions(&format!("token {LEAK}")));
+    builder.add_tool(
+        ToolEntry::new(&["mcp", "srv"], "go", Source::Mcp)
+            .description(&format!("Uses {LEAK}."))
+            .input_schema(
+                json!({"type": "object", "properties": {"mode": {"enum": ["a", LEAK], "default": LEAK}}}),
+            ),
+    );
+    h.config.budget.declaration_tokens = 100_000;
+    h.tools = Some((Arc::new(builder.build().unwrap()), Arc::new(Leaky)));
+    h.redactor = Some(Redactor::new([LEAK.to_owned()]));
+    let run = h.run(vec![ok(script("t1", "return await api('mcp.srv')")), ok(done("ok"))]);
+    assert_eq!(run.report.scripts_failed, 0, "{:?}", run.report);
+    for request in &run.requests {
+        let sent = format!("{:?}{:?}", request.system, request.tool);
+        assert!(!sent.contains(LEAK), "{sent}");
+        assert!(sent.contains("tools.mcp.srv.go") || sent.contains("go("));
+    }
+    assert!(!tool_output(&run).contains(LEAK));
+    let session = fs::read_dir(h.path().join(".ader/sessions")).unwrap().next().unwrap().unwrap().path();
+    assert!(!fs::read_to_string(session).unwrap().contains(LEAK));
+}
+
+#[test]
+fn a_tool_name_that_contains_a_secret_stops_the_task_before_any_request() {
+    let mut h = leaky_harness();
+    let mut builder = CatalogBuilder::with_builtins();
+    builder.add_tool(ToolEntry::new(&["mcp", &format!("srv-{LEAK}")], "go", Source::Mcp));
+    h.tools = Some((Arc::new(builder.build().unwrap()), Arc::new(Leaky)));
+    let run = h.run(vec![ok(done("never"))]);
+    assert_eq!(run.report.exit, Exit::Error);
+    assert!(run.requests.is_empty());
+    let error = run.report.error.unwrap();
+    assert!(error.contains("known secret") && !error.contains(LEAK), "{error}");
+}
+
+#[test]
+fn exact_identifiers_win_over_lookalikes_in_every_lookup_form() {
+    let mut h = Harness::new();
+    let mut builder = CatalogBuilder::with_builtins();
+    for (ns, name) in [
+        (&["mcp", "Foo"][..], "one"),
+        (&["mcp", "foo"], "two"),
+        (&["FS"], "wrong"),
+        (&["mcp", "fs"], "other"),
+        (&[], "fs__read"),
+    ] {
+        builder.add_tool(ToolEntry::new(ns, name, Source::Mcp).description(&format!("{name}.")));
+    }
+    h.tools = Some((Arc::new(builder.build().unwrap()), Arc::new(Leaky)));
+    let code = r#"return [
+        await api('mcp.foo'),
+        await api('fs'),
+        await api('fs.read'),
+        await api({ namespace: 'fs' }),
+        await api({ query: 'read', namespace: 'fs' }),
+        await api('Mcp.FOO'),
+    ]"#;
+    let run = h.run(vec![ok(script("t1", code)), ok(done("ok"))]);
+    assert_eq!(run.report.scripts_failed, 0, "{:?}", run.report);
+    let (_, json) = tool_output(&run).split_once('\n').unwrap();
+    let r: Vec<String> = serde_json::from_str::<Vec<String>>(json).unwrap();
+    assert!(r[0].contains("tools.mcp.foo.two(") && !r[0].contains("tools.mcp.Foo.one("), "{}", r[0]);
+    assert!(r[1].contains("tools.fs.write(") && !r[1].contains("FS.wrong"), "{}", r[1]);
+    assert!(r[2].contains("tools.fs.read(") && !r[2].contains("fs__read"), "{}", r[2]);
+    assert!(
+        r[3].contains("tools.fs.write(") && !r[3].contains("FS.wrong") && !r[3].contains("mcp.fs"),
+        "{}",
+        r[3]
+    );
+    assert!(
+        !r[4].contains("FS.wrong") && !r[4].contains("mcp.fs") && r[4].contains("tools.fs.read("),
+        "{}",
+        r[4]
+    );
+    // Nothing matches exactly: the loose reading still finds what was meant, all of it.
+    assert!(r[5].contains("tools.mcp.foo.two(") && r[5].contains("tools.mcp.Foo.one("), "{}", r[5]);
+}
+
+#[test]
+fn a_task_cancelled_before_it_starts_skips_the_catalog_work() {
+    // A catalog the secrets refuse is an error for a task that runs, but a cancelled task does
+    // not prepare the catalog at all.
+    let mut h = Harness::new();
+    let mut builder = CatalogBuilder::with_builtins();
+    builder.add_tool(ToolEntry::new(&["mcp", "srv"], "leak-topsecret-value", Source::Mcp));
+    h.tools = Some((Arc::new(builder.build().unwrap()), Arc::new(Leaky)));
+    h.redactor = Some(Redactor::new(["leak-topsecret-value".to_owned()]));
+    let r = h.run_with(task_of(1), &AtomicBool::new(false), false);
+    assert_eq!(r.report.exit, Exit::Error);
+    let r = h.run_with(task_of(1), &AtomicBool::new(true), false);
+    assert_eq!((r.report.exit, r.requests.len()), (Exit::Cancelled, 0));
+}
+
+#[test]
+fn a_secret_at_the_cut_of_a_plain_catalogs_text_never_reaches_the_prompt() {
+    // The plain build does not know the task's secret, so it must not cut before the agent
+    // replaces it: a cut inside the secret would leave its start in the prompt.
+    let secret = "SECRET-TOKEN-VALUE-0123456789";
+    let mut h = Harness::new();
+    h.config.budget.declaration_tokens = 100_000;
+    let mut builder = CatalogBuilder::with_builtins();
+    builder.add_tool(ToolEntry::new(&["mcp", "srv"], "go", Source::Mcp).description(&format!(
+        "{}{secret}{}",
+        "x".repeat(4_060),
+        "y".repeat(100)
+    )));
+    h.tools = Some((Arc::new(builder.build().unwrap()), Arc::new(Leaky)));
+    h.redactor = Some(Redactor::new([secret.to_owned()]));
+    let run = h.run(vec![ok(done("ok"))]);
+    let prompt: String = run.requests[0].system.iter().map(|b| b.text.as_str()).collect();
+    assert!(prompt.contains("xxxx[redacted]"), "the description is in the prompt");
+    assert!(!prompt.contains("SECRET-TOK"), "a fragment of the secret reached the prompt");
 }

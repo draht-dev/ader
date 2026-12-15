@@ -1,6 +1,8 @@
 //! ader: minimal coding-agent harness with exactly one tool, `codemode`.
 
 mod args;
+mod events;
+mod rpc;
 mod sanitize;
 
 use std::io::{self, IsTerminal, Read, Write};
@@ -13,13 +15,14 @@ use ader_config::Config;
 use ader_core::{Agent, Event, Report, Task};
 use ader_engine::QuickJs;
 use ader_llm::Anthropic;
+use ader_tools::ToolHost;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::flag;
 
-use args::{Command, Options, USAGE};
+use args::{Command, Mode, Options, USAGE};
 use sanitize::{one_line, sanitize};
 
-/// Exit code of a run that ended on a usage error.
+/// Exit code of a run that ended on a usage error or a project file that loosens the global one.
 const USAGE_ERROR: u8 = 2;
 /// Exit codes of a run stopped by a signal: 128 + SIGINT's number is kept for SIGTERM as well.
 const EXIT_CANCELLED: i32 = 130;
@@ -62,35 +65,54 @@ fn usage_error(message: &str) -> ExitCode {
     ExitCode::from(USAGE_ERROR)
 }
 
-fn fail(message: impl std::fmt::Display) -> ExitCode {
-    say(format_args!("ader: {message}"));
-    ExitCode::from(1)
+/// Ends the process before a task ran: the human line on stderr and, outside text mode, an
+/// `error` event on stdout.
+fn die(mode: Mode, code: u8, line: impl std::fmt::Display, message: impl std::fmt::Display) -> ExitCode {
+    say(line);
+    if mode != Mode::Text {
+        events::write_line(&events::error(&sanitize(&message.to_string()), i32::from(code)));
+    }
+    ExitCode::from(code)
+}
+
+fn fail(mode: Mode, message: impl std::fmt::Display) -> ExitCode {
+    die(mode, 1, format_args!("ader: {message}"), &message)
 }
 
 fn run(options: Options) -> ExitCode {
+    let mode = options.mode;
     let prompt = match options.task {
         Some(task) => task,
+        None if mode == Mode::Rpc => String::new(),
         None => {
             let mut text = String::new();
             if let Err(e) = io::stdin().read_to_string(&mut text) {
-                return fail(format!("cannot read the task from stdin: {e}"));
+                return fail(mode, format!("cannot read the task from stdin: {e}"));
             }
             text
         }
     };
-    if prompt.trim().is_empty() {
-        return usage_error("missing task: the task is empty");
+    if prompt.trim().is_empty() && mode != Mode::Rpc {
+        let message = "missing task: the task is empty";
+        if mode == Mode::Json {
+            events::write_line(&events::error(message, i32::from(USAGE_ERROR)));
+        }
+        return usage_error(message);
     }
 
     let root = options.root.unwrap_or_else(|| PathBuf::from("."));
     let root = std::path::absolute(&root).unwrap_or(root);
-    let mut config = match Config::load(&root) {
+    let global = ader_config::global_config_file(|name| std::env::var_os(name));
+    let mut config = match Config::load_layered(global.as_deref(), &root) {
         Ok(config) => config,
-        Err(e) => {
-            say(e);
-            return ExitCode::from(1);
-        }
+        // A project file that loosens the global one is a usage error; one that cannot be read
+        // or parsed keeps exit 1.
+        Err(e) => return die(mode, if e.loosens { USAGE_ERROR } else { 1 }, &e, &e),
     };
+    // The merge compared names; this compares the paths they resolve to (symlinks).
+    if let Err(message) = ToolHost::check_floor(&root, &config) {
+        return die(mode, USAGE_ERROR, format_args!("ader.toml: {message}"), &message);
+    }
     if let Some(model) = options.model {
         config.model.use_ = model;
     }
@@ -99,14 +121,17 @@ fn run(options: Options) -> ExitCode {
     }
     let provider = config.model.use_.split_once('/').map_or("", |(p, _)| p);
     if provider != "anthropic" {
-        return fail(format!(
-            "unknown provider `{provider}` in `{}`; only `anthropic` is available",
-            config.model.use_
-        ));
+        return fail(
+            mode,
+            format!(
+                "unknown provider `{provider}` in `{}`; only `anthropic` is available",
+                config.model.use_
+            ),
+        );
     }
     let client = match Anthropic::from_env() {
         Ok(client) => client,
-        Err(e) => return fail(e),
+        Err(e) => return fail(mode, e),
     };
 
     // The first signal asks the run to stop (children killed, temp files removed, summary
@@ -118,17 +143,34 @@ fn run(options: Options) -> ExitCode {
         if flag::register_conditional_shutdown(signal, code, cancel.clone()).is_err()
             || flag::register(signal, cancel.clone()).is_err()
         {
-            return fail("cannot install the signal handler");
+            return fail(mode, "cannot install the signal handler");
         }
     }
     if flag::register(SIGHUP, hangup.clone()).is_err() {
-        return fail("cannot install the signal handler");
+        return fail(mode, "cannot install the signal handler");
     }
 
     let agent = Agent::new(Box::new(client), Box::new(QuickJs));
+    if mode == Mode::Rpc {
+        let settings = rpc::Settings {
+            agent: &agent,
+            config: &config,
+            root: &root,
+            session: options.session,
+            signalled: &cancel,
+            hangup: &hangup,
+        };
+        return rpc::serve(&settings);
+    }
     let task = Task { prompt: &prompt, project_root: &root, config: &config, session: options.session };
-    let report = agent.run(&task, &cancel, &mut |event| progress(&event));
-    finish(&report, hangup.load(Ordering::Relaxed))
+    let report = if mode == Mode::Json {
+        events::run(&agent, &task, &cancel, &mut |event| progress(event), &mut |record| {
+            events::write_line(&record);
+        })
+    } else {
+        agent.run(&task, &cancel, &mut |event| progress(&event))
+    };
+    finish(&report, hangup.load(Ordering::Relaxed), mode == Mode::Text)
 }
 
 /// One line on stderr. Whatever it quotes (script errors, provider messages, paths) may carry
@@ -153,14 +195,20 @@ fn progress(event: &Event) {
             say(format_args!("ader: token budget exceeded ({used} of {limit} tokens)"));
         }
         Event::SessionError(message) => say(format_args!("ader: warning: {message}")),
-        Event::TextDelta(_) | Event::ScriptStarted { .. } | Event::Turn { .. } => {}
+        Event::TaskStarted { .. }
+        | Event::TextDelta(_)
+        | Event::ScriptStarted { .. }
+        | Event::HostCall { .. }
+        | Event::HostCallsDropped { .. }
+        | Event::Turn { .. } => {}
     }
 }
 
-fn finish(report: &Report, hangup: bool) -> ExitCode {
+/// `print_answer`: text mode prints the final answer; in json mode it is a `final_answer` event.
+fn finish(report: &Report, hangup: bool, print_answer: bool) -> ExitCode {
     // A closed stdout (broken pipe) must not turn into a panic or change the exit code.
     let mut stdout = io::stdout().lock();
-    if !report.final_text.is_empty() {
+    if print_answer && !report.final_text.is_empty() {
         // A terminal gets text without control sequences; a pipe consumer gets the exact bytes.
         let text = report.final_text.trim_end();
         let _ = if stdout.is_terminal() {

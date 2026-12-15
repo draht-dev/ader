@@ -4,7 +4,7 @@
 
 use ader_config::Config;
 use ader_llm::{SystemBlock, Tool};
-use ader_tools::DECLARATIONS;
+use ader_tools::SanitizedCatalog;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -27,7 +27,7 @@ pub fn tool_description(hint: bool) -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Prefix {
     pub tool: Tool,
-    /// Block 1: static per version and hint setting. Block 2: static per project config.
+    /// Block 1: static per version and declaration budget. Block 2: static per project config.
     /// Both carry a cache breakpoint.
     pub system: Vec<SystemBlock>,
     /// SHA-256 (hex) over the serialized tool and system blocks.
@@ -35,7 +35,13 @@ pub struct Prefix {
 }
 
 impl Prefix {
+    /// The prefix of a task that has the built-in tools only.
     pub fn new(config: &Config) -> Self {
+        Self::with_catalog(config, &SanitizedCatalog::builtin())
+    }
+
+    /// The prefix for `catalog`: byte-identical for the same tools, however they were registered.
+    pub fn with_catalog(config: &Config, catalog: &SanitizedCatalog) -> Self {
         let tool = Tool {
             name: TOOL_NAME.to_owned(),
             description: tool_description(config.hooks.hint),
@@ -51,8 +57,9 @@ impl Prefix {
                 "additionalProperties": false
             }),
         };
+        let types = catalog.declarations(config.budget.declaration_tokens);
         let system = vec![
-            SystemBlock { text: format!("{SYSTEM}\n{DECLARATIONS}"), cache: true },
+            SystemBlock { text: format!("{SYSTEM}\n{types}"), cache: true },
             SystemBlock { text: config.prompt_section(), cache: true },
         ];
         let hash = hash(&tool, &system);

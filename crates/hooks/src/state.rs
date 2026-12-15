@@ -56,16 +56,49 @@ pub fn state_dir(project_root: &Path) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
+/// Bytes all spill files of one task may use together, whoever wrote them (`exec` output,
+/// provider results).
+pub const DEFAULT_SPILL_BUDGET: u64 = 256 << 20;
+
+/// What is left of the disk space a task may use for spilled output.
+#[derive(Debug)]
+pub struct SpillBudget {
+    left: AtomicU64,
+}
+
+impl SpillBudget {
+    pub fn new(bytes: u64) -> Self {
+        Self { left: AtomicU64::new(bytes) }
+    }
+
+    /// Takes `bytes` if that many are left; all or nothing.
+    pub fn reserve(&self, bytes: u64) -> bool {
+        self.left.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(bytes)).is_ok()
+    }
+
+    /// Gives back bytes of a file that no longer exists.
+    pub fn release(&self, bytes: u64) {
+        let _ = self
+            .left
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| Some(left.saturating_add(bytes)));
+    }
+
+    fn set(&self, bytes: u64) {
+        self.left.store(bytes, Ordering::Relaxed);
+    }
+}
+
 /// One directory per task, shared by script, exec and hook output. Independent of session logging.
 #[derive(Debug)]
 pub struct TaskSpills {
     root: PathBuf,
     dir: OnceLock<io::Result<PathBuf>>,
+    budget: SpillBudget,
 }
 
 impl TaskSpills {
     pub fn new(root: &Path) -> Self {
-        Self { root: root.to_owned(), dir: OnceLock::new() }
+        Self { root: root.to_owned(), dir: OnceLock::new(), budget: SpillBudget::new(DEFAULT_SPILL_BUDGET) }
     }
 
     fn create_dir(&self) -> io::Result<PathBuf> {
@@ -115,17 +148,27 @@ impl TaskSpills {
         Ok((file, rel.to_string_lossy().into_owned()))
     }
 
-    /// Whether the file is gone. A file that could not be deleted still takes disk space, so
-    /// the caller must keep its budget reservation.
+    /// Deletes a file of this task; whether it is gone, so a caller refunds its budget only then.
     pub fn remove_file(&self, relative: &str) -> bool {
         let path = self.root.join(relative);
         if self.relative_path(&path).is_none() || self.path().is_err() {
             return false;
         }
+        // A file that is already gone takes no space either.
         match fs::remove_file(path) {
             Ok(()) => true,
             Err(e) => e.kind() == io::ErrorKind::NotFound,
         }
+    }
+
+    /// The space all spill files of this task share.
+    pub fn budget(&self) -> &SpillBudget {
+        &self.budget
+    }
+
+    /// Replaces what is left of the budget (before any file is written).
+    pub fn set_budget(&self, bytes: u64) {
+        self.budget.set(bytes);
     }
 }
 

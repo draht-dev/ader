@@ -55,7 +55,8 @@
 		const json = storeGet(key);
 		return json === undefined ? undefined : parse(json);
 	};
-	globals.api = () => names.slice();
+	// Keep the original synchronous index; detailed lookups use the host's catalog.
+	globals.api = (...args) => args.length ? invoke("@api", { names: args.flat() }) : names.slice();
 
 	// A host call starts on the host and returns a pending promise. The engine calls `settle`
 	// with the call's id and JSON reply when the answer arrives. A plain object keeps the

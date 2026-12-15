@@ -1,6 +1,5 @@
 //! QuickJS backend (via `rquickjs`).
 
-use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -178,7 +177,7 @@ impl Engine for QuickJs {
             // the scope joins every one of them before `run` returns.
             stop.store(true, Ordering::SeqCst);
             drop(tasks);
-            spawned.join().map_err(|p| format!("the script thread died: {}", panic_text(&*p)))
+            spawned.join().map_err(|_| "the script thread died".to_owned())
         });
         match joined {
             Ok(done) => {
@@ -435,10 +434,12 @@ fn serve(
             let e = bound::bound(&e.name, &e.message, &e.fields, error_cap.max(ERROR_FLOOR));
             json!({ "ok": false, "name": e.name, "message": e.message, "fields": e.fields })
         }
-        Err(p) => json!({
+        // The payload is not forwarded: it may hold anything the host function saw. (Rust's default
+        // panic hook still prints it to stderr, the user's terminal.)
+        Err(_) => json!({
             "ok": false,
             "name": "Error",
-            "message": format!("host function `{name}` panicked: {}", panic_text(&*p)),
+            "message": format!("host function `{name}` panicked"),
             "fields": {},
         }),
     };
@@ -478,14 +479,6 @@ fn outcome(start: Instant, output: Collected, error: Option<ScriptError>) -> Out
         written_bytes: output.written_bytes,
     });
     Outcome { ok: error.is_none(), duration: start.elapsed(), output: output.text, truncated, error }
-}
-
-fn panic_text(payload: &(dyn Any + Send)) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(|s| (*s).to_owned())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "unknown panic".into())
 }
 
 impl Collected {

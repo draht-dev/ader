@@ -201,7 +201,9 @@ fn uncaught_host_error_reports_name_message_fields_and_call_line() {
 fn host_panic_becomes_a_script_error() {
     let outcome = run("try { await tools.boom({}); } catch (e) { text(e.message); }");
     assert!(outcome.ok, "{outcome:?}");
-    assert!(outcome.output.contains("panicked: host exploded"), "{}", outcome.output);
+    assert!(outcome.output.contains("host function `boom` panicked"), "{}", outcome.output);
+    // The payload is not forwarded to the script.
+    assert!(!outcome.output.contains("host exploded"), "{}", outcome.output);
 }
 
 #[test]
@@ -540,7 +542,8 @@ fn a_dying_backend_thread_is_a_failed_outcome() {
     assert!(!outcome.ok);
     let error = outcome.error.unwrap();
     assert_eq!(error.kind, ErrorKind::Thrown);
-    assert!(error.message.contains("functions() blew up"), "{error:?}");
+    assert!(error.message.contains("the script thread died"), "{error:?}");
+    assert!(!error.message.contains("functions() blew up"), "{error:?}");
     assert_eq!(store["k"], json!(1));
 }
 
