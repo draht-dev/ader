@@ -131,8 +131,9 @@ impl Engine for QuickJs {
                 .name("ader-quickjs".into())
                 .stack_size(THREAD_STACK_BYTES)
                 .spawn_scoped(scope, move || {
-                    // Tells the loop below that the script thread ended, also when it panicked.
-                    let _finished = Finished(calls);
+                    // Stops the host calls and tells the loop below that the script thread ended, also
+                    // when it panicked.
+                    let _finished = Finished { calls, stop: relay.clone() };
                     execute(job, relay, results)
                 })
                 .map_err(|e| format!("cannot start the script thread: {e}"))?;
@@ -146,7 +147,12 @@ impl Engine for QuickJs {
                         // Messages arrive in the order the script made its calls, so numbering here (before
                         // the pool, where calls race) keeps the script's order. A call that is skipped
                         // or fails below keeps its number: gaps are fine, repeats are not.
-                        let seq = pool.host.call_number();
+                        // Like `host.call`, the numbering is host code: a panic fails this call only.
+                        let Ok(seq) = catch_unwind(AssertUnwindSafe(|| pool.host.call_number())) else {
+                            let message = format!("host function `{name}` panicked");
+                            pool.answer_without_worker(&answers, id, &message, || spawned.is_finished());
+                            continue;
+                        };
                         active.fetch_add(1, Ordering::SeqCst);
                         if workers < max_workers && workers < active.load(Ordering::SeqCst) {
                             let for_worker = answers.clone();
@@ -174,8 +180,12 @@ impl Engine for QuickJs {
                         let _ = tasks.send(Task { id, seq, name, args });
                     }
                     Ok(Msg::Refused { name, message }) => {
-                        let seq = pool.host.call_number();
-                        pool.host.call_refused(&name, seq, &message);
+                        // The script has its error already; a host that panics while reporting loses
+                        // the report, not the run.
+                        let _ = catch_unwind(AssertUnwindSafe(|| {
+                            let seq = pool.host.call_number();
+                            pool.host.call_refused(&name, seq, &message);
+                        }));
                     }
                     Ok(Msg::Finished) | Err(RecvTimeoutError::Disconnected) => break,
                     Err(RecvTimeoutError::Timeout) => {}
@@ -239,12 +249,19 @@ struct Reply {
     text: String,
 }
 
-/// Sends [`Msg::Finished`] when dropped, so the caller notices the script thread ending, even by a panic.
-struct Finished(mpsc::Sender<Msg>);
+/// Ends the script thread's part of the run when dropped, also by a panic. The stop flag is set
+/// here, on the script thread, and not by the caller's loop: that loop may still be busy with
+/// messages queued before [`Msg::Finished`] (refused calls are reported synchronously by the host),
+/// and in that time a running call would still see a live script and start its side effect.
+struct Finished {
+    calls: mpsc::Sender<Msg>,
+    stop: Arc<AtomicBool>,
+}
 
 impl Drop for Finished {
     fn drop(&mut self) {
-        let _ = self.0.send(Msg::Finished);
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.calls.send(Msg::Finished);
     }
 }
 
@@ -856,40 +873,72 @@ fn import_note(hint: &str) -> String {
 
 /// The scan gives up, and no note is added, when fewer than this is left before the deadline.
 const IMPORT_SCAN_MARGIN: Duration = Duration::from_millis(50);
-/// Lexer steps between looks at the clock.
-const IMPORT_SCAN_POLL: u32 = 1024;
+/// Characters between looks at the clock. Counted in characters passed, not lexer steps: a
+/// comment, string or template is one step however long it is.
+const IMPORT_SCAN_POLL: usize = 1024;
+
+/// The clock of one scan. Once it has said "out of time" it says so for good.
+struct ScanClock<'a> {
+    out_of_time: &'a mut dyn FnMut() -> bool,
+    next_look: usize,
+    gave_up: bool,
+}
+
+impl ScanClock<'_> {
+    /// Reads the clock now.
+    fn expired(&mut self) -> bool {
+        self.gave_up = self.gave_up || (self.out_of_time)();
+        self.gave_up
+    }
+
+    /// Reads the clock if the scan has passed `IMPORT_SCAN_POLL` characters since the last look.
+    fn expired_at(&mut self, position: usize) -> bool {
+        if position >= self.next_look && !self.gave_up {
+            self.next_look = position + IMPORT_SCAN_POLL;
+            return self.expired();
+        }
+        self.gave_up
+    }
+}
 
 /// Whether `code` has an `import` keyword that is code: a standalone word, not a property
 /// (`x.import`), followed by what an import starts with (`{`, `*`, a name, a quote or `(`).
 /// A best-effort lexer skips comments, strings and templates; regex literals are not told
-/// apart, which at worst gives a harmless extra note or misses one.
+/// apart, so they are lexed as code, which at worst gives a harmless extra note or misses one.
 fn names_an_import(code: &str, deadline: Instant) -> bool {
     // The note is a courtesy: with the deadline this close, the original error is reported at once.
     let give_up = deadline.checked_sub(IMPORT_SCAN_MARGIN).unwrap_or(deadline);
-    if Instant::now() >= give_up {
+    names_an_import_until(code, &mut || Instant::now() >= give_up)
+}
+
+/// [`names_an_import`] with the clock as a function: `out_of_time` says the scan must give up.
+/// It is read at the start, every `IMPORT_SCAN_POLL` characters (also inside a long comment,
+/// string or template) and once more before a match is reported, so a `true` never comes from a
+/// scan that ran past the margin.
+fn names_an_import_until(code: &str, out_of_time: &mut dyn FnMut() -> bool) -> bool {
+    let mut clock = ScanClock { out_of_time, next_look: IMPORT_SCAN_POLL, gave_up: false };
+    if clock.expired() {
         return false;
     }
     let chars: Vec<char> = code.chars().collect();
-    let mut i = if chars.starts_with(&['#', '!']) { skip_line(&chars, 0) } else { 0 };
+    let mut i = if chars.starts_with(&['#', '!']) { skip_line(&chars, 0, &mut clock) } else { 0 };
     let mut previous = None;
     // Open `{` count of each template substitution being lexed.
     let mut substitutions: Vec<u32> = Vec::new();
-    let mut steps = 0u32;
     while i < chars.len() {
-        steps = steps.wrapping_add(1);
-        if steps.is_multiple_of(IMPORT_SCAN_POLL) && Instant::now() >= give_up {
+        if clock.expired_at(i) {
             return false;
         }
         let c = chars[i];
         match c {
-            '/' if chars.get(i + 1) == Some(&'/') => i = skip_line(&chars, i),
-            '/' if chars.get(i + 1) == Some(&'*') => i = skip_block_comment(&chars, i),
+            '/' if chars.get(i + 1) == Some(&'/') => i = skip_line(&chars, i, &mut clock),
+            '/' if chars.get(i + 1) == Some(&'*') => i = skip_block_comment(&chars, i, &mut clock),
             '\'' | '"' => {
-                i = skip_string(&chars, i);
+                i = skip_string(&chars, i, &mut clock);
                 previous = Some(c);
             }
             '`' => {
-                i = template_text(&chars, i + 1, &mut substitutions);
+                i = template_text(&chars, i + 1, &mut substitutions, &mut clock);
                 previous = Some(c);
             }
             '{' => {
@@ -903,7 +952,7 @@ fn names_an_import(code: &str, deadline: Instant) -> bool {
                 match substitutions.last_mut() {
                     Some(0) => {
                         substitutions.pop();
-                        i = template_text(&chars, i + 1, &mut substitutions);
+                        i = template_text(&chars, i + 1, &mut substitutions, &mut clock);
                         previous = Some('`');
                         continue;
                     }
@@ -917,9 +966,9 @@ fn names_an_import(code: &str, deadline: Instant) -> bool {
                 let end = chars[i..].iter().position(|c| !is_name_part(*c)).map_or(chars.len(), |n| i + n);
                 if previous != Some('.')
                     && chars[i..end].iter().copied().eq("import".chars())
-                    && import_head_follows(&chars, end)
+                    && import_head_follows(&chars, end, &mut clock)
                 {
-                    return true;
+                    return !clock.expired();
                 }
                 previous = Some(chars[end - 1]);
                 i = end;
@@ -947,22 +996,52 @@ fn is_line_end(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
 
+// The skip functions return the end of the text when the clock runs out inside it: the caller's
+// next look at the clock then ends the scan.
+
 /// Index of the line end that closes the comment starting at `from` (or the end).
-fn skip_line(chars: &[char], from: usize) -> usize {
-    chars[from..].iter().position(|c| is_line_end(*c)).map_or(chars.len(), |n| from + n)
+fn skip_line(chars: &[char], from: usize, clock: &mut ScanClock<'_>) -> usize {
+    let mut start = from;
+    while start < chars.len() {
+        let end = chars.len().min(start + IMPORT_SCAN_POLL);
+        if let Some(n) = chars[start..end].iter().position(|c| is_line_end(*c)) {
+            return start + n;
+        }
+        start = end;
+        if clock.expired_at(start) {
+            break;
+        }
+    }
+    chars.len()
 }
 
 /// Index after the block comment starting at `from` (or the end).
-fn skip_block_comment(chars: &[char], from: usize) -> usize {
-    chars[from + 2..].windows(2).position(|w| w == ['*', '/']).map_or(chars.len(), |n| from + n + 4)
+fn skip_block_comment(chars: &[char], from: usize, clock: &mut ScanClock<'_>) -> usize {
+    let mut start = from + 2;
+    while start < chars.len() {
+        // One character past the piece, so a `*/` across the boundary is found.
+        let end = chars.len().min(start + IMPORT_SCAN_POLL);
+        let seen = chars.len().min(end + 1);
+        if let Some(n) = chars[start..seen].windows(2).position(|w| w == ['*', '/']) {
+            return start + n + 2;
+        }
+        start = end;
+        if clock.expired_at(start) {
+            break;
+        }
+    }
+    chars.len()
 }
 
 /// Index after the string opened at `from`; an unescaped line end also closes it, so a stray
 /// quote cannot swallow the rest of the script.
-fn skip_string(chars: &[char], from: usize) -> usize {
+fn skip_string(chars: &[char], from: usize, clock: &mut ScanClock<'_>) -> usize {
     let quote = chars[from];
     let mut i = from + 1;
     while let Some(&c) = chars.get(i) {
+        if clock.expired_at(i) {
+            break;
+        }
         match c {
             '\\' => i += 2,
             _ if c == quote => return i + 1,
@@ -975,9 +1054,17 @@ fn skip_string(chars: &[char], from: usize) -> usize {
 
 /// Index after the template text starting at `from`: past the closing backtick, or past a `${`
 /// (recorded in `substitutions`, the code inside is lexed by the caller).
-fn template_text(chars: &[char], from: usize, substitutions: &mut Vec<u32>) -> usize {
+fn template_text(
+    chars: &[char],
+    from: usize,
+    substitutions: &mut Vec<u32>,
+    clock: &mut ScanClock<'_>,
+) -> usize {
     let mut i = from;
     while let Some(&c) = chars.get(i) {
+        if clock.expired_at(i) {
+            break;
+        }
         match c {
             '\\' => i += 2,
             '`' => return i + 1,
@@ -993,15 +1080,15 @@ fn template_text(chars: &[char], from: usize, substitutions: &mut Vec<u32>) -> u
 
 /// Whether what follows an `import` word at `from` (after whitespace and comments) can start
 /// an import: `{`, `*`, a name, a quote or `(`.
-fn import_head_follows(chars: &[char], from: usize) -> bool {
+fn import_head_follows(chars: &[char], from: usize, clock: &mut ScanClock<'_>) -> bool {
     let mut i = from;
     while let Some(&c) = chars.get(i) {
         if c.is_whitespace() {
             i += 1;
         } else if c == '/' && chars.get(i + 1) == Some(&'/') {
-            i = skip_line(chars, i);
+            i = skip_line(chars, i, clock);
         } else if c == '/' && chars.get(i + 1) == Some(&'*') {
-            i = skip_block_comment(chars, i);
+            i = skip_block_comment(chars, i, clock);
         } else {
             return is_name_start(c) || matches!(c, '{' | '*' | '\'' | '"' | '(');
         }
@@ -1530,5 +1617,171 @@ mod tests {
         let texts: Vec<String> = replies.try_iter().map(|r| r.text).collect();
         assert_eq!(texts, vec!["{}".to_owned(); 16]);
         assert_eq!(outstanding.load(Ordering::SeqCst), 1);
+    }
+
+    /// A clock that says "in time" for the first `calls` readings and "out of time" from then on.
+    fn clock_running_out_after(calls: usize) -> impl FnMut() -> bool {
+        let mut readings = 0;
+        move || {
+            readings += 1;
+            readings > calls
+        }
+    }
+
+    /// Long comments, strings and templates are skipped in one go: the clock must still be read
+    /// while they are, or a scan that starts in time ends past the margin.
+    #[test]
+    fn the_import_scan_reads_the_clock_inside_long_comments_strings_and_templates() {
+        let filler = "a".repeat(1 << 20);
+        let shapes = [
+            format!("/*{filler}*/ import fs from 'fs';"),
+            format!("//{filler}\nimport fs from 'fs';"),
+            format!("'{filler}'; import fs from 'fs';"),
+            format!("\"{filler}\"; import fs from 'fs';"),
+            format!("`{filler}`; import fs from 'fs';"),
+            format!("`${{ 1 }}{filler}`; import fs from 'fs';"),
+            format!("{filler} import fs from 'fs';"),
+        ];
+        for code in &shapes {
+            assert!(names_an_import_until(code, &mut || false), "{}", &code[..12]);
+            // In time at the start, out of time a moment later.
+            assert!(!names_an_import_until(code, &mut clock_running_out_after(1)), "{}", &code[..12]);
+        }
+    }
+
+    #[test]
+    fn the_import_scan_looks_at_the_clock_again_before_it_reports_a_match() {
+        let code = "import fs from 'fs';";
+        assert!(names_an_import_until(code, &mut clock_running_out_after(usize::MAX)));
+        // The only reading after the start is the one before the answer.
+        assert!(!names_an_import_until(code, &mut clock_running_out_after(1)));
+        // A match found by `import_head_follows` past a long comment is checked too.
+        let code = format!("import /*{}*/ fs", "a".repeat(1 << 20));
+        assert!(!names_an_import_until(&code, &mut clock_running_out_after(1)));
+    }
+
+    /// Reports one refused call slowly. The run is over for the script long before the reporting
+    /// ends, and a call still running must already be told to stop.
+    struct SlowRefusal {
+        refusals: AtomicUsize,
+        wrote: AtomicBool,
+    }
+
+    impl Host for SlowRefusal {
+        fn functions(&self) -> Vec<String> {
+            vec!["hold".into(), "read".into()]
+        }
+
+        fn call(
+            &self,
+            function: &str,
+            _args: Value,
+            ctx: &CallContext<'_>,
+        ) -> Result<Value, crate::HostError> {
+            if function == "hold" {
+                // The side effect comes after the wait, like a write behind a lock or a budget check.
+                thread::sleep(Duration::from_millis(100));
+                if ctx.is_cancelled() {
+                    return Err(crate::HostError::new("not started"));
+                }
+                self.wrote.store(true, Ordering::SeqCst);
+            }
+            Ok(Value::Null)
+        }
+
+        fn call_refused(&self, _function: &str, _seq: Option<u64>, _reason: &str) {
+            if self.refusals.fetch_add(1, Ordering::SeqCst) == 0 {
+                thread::sleep(Duration::from_millis(500));
+            }
+        }
+    }
+
+    #[test]
+    fn a_script_error_stops_running_calls_before_the_slow_report_of_a_refused_call_is_over() {
+        let host = Arc::new(SlowRefusal { refusals: AtomicUsize::new(0), wrote: AtomicBool::new(false) });
+        let outcome = QuickJs.run(
+            "tools.hold({});
+             for (let i = 0; i < MAX + 10; i++) { try { tools.read({}); } catch (e) { break; } }
+             throw new Error('boom');"
+                .replace("MAX", &MAX_PENDING_CALLS.to_string())
+                .as_str(),
+            host.clone(),
+            &limits(),
+            &mut Store::new(),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(outcome.error.map(|e| e.kind), Some(ErrorKind::Thrown));
+        assert!(host.refusals.load(Ordering::SeqCst) >= 1, "no call was refused");
+        assert!(!host.wrote.load(Ordering::SeqCst), "a call started its side effect after the script ended");
+    }
+
+    /// Panics in the callbacks that report on calls; `echo` itself is fine.
+    struct PanickingReports {
+        ran: AtomicUsize,
+        reports: AtomicUsize,
+        number: bool,
+    }
+
+    impl Host for PanickingReports {
+        fn functions(&self) -> Vec<String> {
+            vec!["echo".into()]
+        }
+
+        fn call(
+            &self,
+            _function: &str,
+            args: Value,
+            _ctx: &CallContext<'_>,
+        ) -> Result<Value, crate::HostError> {
+            self.ran.fetch_add(1, Ordering::SeqCst);
+            Ok(args)
+        }
+
+        fn call_number(&self) -> Option<u64> {
+            assert!(!self.number, "call_number panics");
+            None
+        }
+
+        fn call_refused(&self, _function: &str, _seq: Option<u64>, _reason: &str) {
+            self.reports.fetch_add(1, Ordering::SeqCst);
+            panic!("call_refused panics");
+        }
+    }
+
+    #[test]
+    fn a_host_that_panics_in_call_number_fails_that_call_and_not_the_run() {
+        let host = Arc::new(PanickingReports {
+            ran: AtomicUsize::new(0),
+            reports: AtomicUsize::new(0),
+            number: true,
+        });
+        let outcome = QuickJs.run(
+            "try { await tools.echo({}); text('accepted'); } catch (e) { text(e.message); }",
+            host.clone(),
+            &limits(),
+            &mut Store::new(),
+            &AtomicBool::new(false),
+        );
+        assert!(outcome.ok, "{outcome:?}");
+        assert_eq!(outcome.output, "host function `echo` panicked");
+        assert_eq!(host.ran.load(Ordering::SeqCst), 0, "a call ran without its number");
+    }
+
+    #[test]
+    fn a_host_that_panics_in_call_refused_does_not_end_the_run() {
+        let host = Arc::new(PanickingReports {
+            ran: AtomicUsize::new(0),
+            reports: AtomicUsize::new(0),
+            number: false,
+        });
+        let code = format!(
+            "for (let i = 0; i < {}; i++) {{ tools.echo({{}}).catch(() => {{}}); }}
+             text('done');",
+            MAX_PENDING_CALLS + 10
+        );
+        let outcome = QuickJs.run(&code, host.clone(), &limits(), &mut Store::new(), &AtomicBool::new(false));
+        assert!(outcome.ok, "{outcome:?}");
+        assert_eq!(outcome.output, "done");
+        assert_eq!(host.reports.load(Ordering::SeqCst), 10, "every refusal was reported to the host");
     }
 }
