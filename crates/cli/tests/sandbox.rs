@@ -167,8 +167,15 @@ fn the_parent_environment_and_its_proc_files_are_out_of_reach() {
 
         // The audit probe: the parent's environment through /proc, by its pid and by every pid.
         let parent = std::process::id();
-        let r =
-            sh(&h, &format!("cat /proc/{parent}/environ; for d in /proc/[0-9]*; do cat $d/environ; done"));
+        // The marker proves the reader ran to the end; a refused read is a valid outcome of `cat`.
+        let r = sh(
+            &h,
+            &format!(
+                "cat /proc/{parent}/environ; for d in /proc/[0-9]*; do cat $d/environ; done; echo reader-finished"
+            ),
+        );
+        assert!(r["stdout"].as_str().is_some_and(|s| s.contains("reader-finished")), "{backend:?}: {r}");
+        assert!(!r["stderr"].as_str().unwrap_or("").contains("not found"), "{backend:?}: no cat: {r}");
         assert!(!r.to_string().contains("token-value-777"), "{backend:?}: {r}");
         assert!(!r.to_string().contains("plain-value-888"), "{backend:?}: {r}");
         let r = sh(&h, &format!("cat /proc/{parent}/mem"));

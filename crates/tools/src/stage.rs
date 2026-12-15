@@ -571,7 +571,9 @@ fn prepare_linked(
     prepare_file(from, to, ticker)
 }
 
-fn move_aside(path: &Path, aside: &Path) -> io::Result<Option<u32>> {
+/// Moves `path` to `aside`. A directory that is not writable is opened up for the move; that
+/// change is journaled before the retry, so that no failure after it can leave the mode behind.
+fn move_aside(path: &Path, aside: &Path, journal: &mut Vec<Undo>) -> io::Result<Option<u32>> {
     match fs::rename(path, aside) {
         Ok(()) => Ok(None),
         // A directory without write permission cannot be moved to another parent.
@@ -582,9 +584,8 @@ fn move_aside(path: &Path, aside: &Path) -> io::Result<Option<u32>> {
             }
             let mode = meta.mode() & ALL_MODE;
             fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700))?;
-            fs::rename(path, aside).inspect_err(|_| {
-                let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
-            })?;
+            journal.push(Undo::Chmod { path: path.to_owned(), mode });
+            fs::rename(path, aside)?;
             Ok(Some(mode))
         }
         Err(e) => Err(e),
@@ -726,14 +727,14 @@ pub fn apply(
                 Kind::Whiteout => {
                     if exists {
                         let aside = home.join(format!("old-{i}"));
-                        let mode = move_aside(&change.path, &aside)?;
+                        let mode = move_aside(&change.path, &aside, &mut journal)?;
                         journal.push(Undo::Moved { from: change.path.clone(), aside, mode });
                     }
                 }
                 Kind::File | Kind::Symlink(_) | Kind::Dir => {
                     if exists {
                         let aside = home.join(format!("old-{i}"));
-                        let mode = move_aside(&change.path, &aside)?;
+                        let mode = move_aside(&change.path, &aside, &mut journal)?;
                         journal.push(Undo::Moved { from: change.path.clone(), aside, mode });
                     }
                     let temp =
@@ -929,6 +930,28 @@ mod tests {
         chmod(&p.root.join("a"), 0o755);
         assert!(error.restored, "{error:?}");
         assert_eq!(moved, 0o2555, "a directory moved aside and back");
+    }
+
+    #[test]
+    fn a_failed_move_aside_of_a_read_only_directory_is_journaled_before_its_mode_is_opened() {
+        if rustix::process::geteuid().is_root() {
+            return eprintln!("SKIPPED: root ignores directory permissions");
+        }
+        let p = project();
+        put(&p.root.join("a/x"), "x");
+        chmod(&p.root.join("a"), 0o2555);
+        fs::create_dir_all(p.root.join("locked")).unwrap();
+        chmod(&p.root.join("locked"), 0o555);
+        let mut journal = Vec::new();
+        let moved = move_aside(&p.root.join("a"), &p.root.join("locked/aside"), &mut journal);
+        // The directory was opened up for the retry; the journal is what puts it back.
+        let failed = roll_back(journal);
+        let mode = mode_of(&p.root.join("a"));
+        chmod(&p.root.join("locked"), 0o755);
+        chmod(&p.root.join("a"), 0o755);
+        assert!(moved.is_err());
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(mode, 0o2555);
     }
 
     #[test]
@@ -1185,10 +1208,11 @@ mod tests {
         if !mark(&p.upper.join("b"), "redirect", b"/a") {
             return eprintln!("SKIPPED: no user xattrs here");
         }
-        mark(&p.upper.join("c"), "metacopy", b"");
+        assert!(mark(&p.upper.join("c"), "metacopy", b""), "xattrs work, but not metacopy");
         let found = collect(&p.root, &p.upper, &alive).unwrap();
         let paths: Vec<_> = found.unsupported.iter().map(|(p, _)| p.clone()).collect();
         assert!(paths.contains(&p.root.join("b")), "{paths:?}");
+        assert!(paths.contains(&p.root.join("c")), "{paths:?}");
     }
 
     #[test]

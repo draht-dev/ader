@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 
 use seccompiler::{
-    apply_filter, BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
-    SeccompRule, TargetArch,
+    apply_filter, sock_filter, BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition,
+    SeccompFilter, SeccompRule, TargetArch,
 };
 
 use crate::spec::Net;
@@ -89,8 +89,37 @@ fn program(rules: Rules, errno: i32) -> Result<BpfProgram, String> {
     let errno = u32::try_from(errno).map_err(|e| e.to_string())?;
     let filter = SeccompFilter::new(rules, SeccompAction::Allow, SeccompAction::Errno(errno), arch)
         .map_err(|e| e.to_string())?;
-    BpfProgram::try_from(filter).map_err(|e| e.to_string())
+    let bpf = BpfProgram::try_from(filter).map_err(|e| e.to_string())?;
+    Ok(deny_x32(bpf, errno))
 }
+
+/// On x86-64 the x32 ABI shares `AUDIT_ARCH_X86_64` with the native one and marks its calls with
+/// bit 30 of the number, so a filter that matches native numbers lets `nr | 0x40000000` fall to
+/// the default (allow). Every number with that bit is answered with the error instead.
+#[cfg(target_arch = "x86_64")]
+fn deny_x32(bpf: BpfProgram, errno: u32) -> BpfProgram {
+    const BPF_LD_W_ABS: u16 = 0x20;
+    const BPF_JGE_K: u16 = 0x35;
+    const BPF_RET_K: u16 = 0x06;
+    const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+    // `seccomp_data.nr` is at offset 0. The jumps of the original program are relative, so
+    // putting instructions in front of it does not disturb them.
+    let mut out = vec![
+        sock_filter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 0 },
+        sock_filter { code: BPF_JGE_K, jt: 0, jf: 1, k: X32_BIT },
+        sock_filter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO | errno },
+    ];
+    out.extend(bpf);
+    out
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn deny_x32(bpf: BpfProgram, _errno: u32) -> BpfProgram {
+    bpf
+}
+
+#[cfg(target_arch = "x86_64")]
+const X32_BIT: u32 = 0x4000_0000;
 
 /// Installs the filters on the calling thread (and so on everything it starts). The caller has
 /// set `no_new_privs`.
@@ -119,4 +148,47 @@ pub fn apply(net: Net) -> Result<(), String> {
         apply_filter(&bpf).map_err(|e| format!("seccomp: {e}"))?;
     }
     Ok(())
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    /// Runs `bpf` for a syscall number the way the kernel does (only what these programs use).
+    fn run(bpf: &[sock_filter], nr: u32, arch: u32) -> u32 {
+        let (mut acc, mut pc) = (0u32, 0usize);
+        loop {
+            let i = &bpf[pc];
+            pc += 1;
+            match i.code {
+                0x20 => {
+                    acc = match i.k {
+                        0 => nr,
+                        4 => arch,
+                        _ => 0,
+                    }
+                }
+                0x15 => pc += usize::from(if acc == i.k { i.jt } else { i.jf }),
+                0x35 => pc += usize::from(if acc >= i.k { i.jt } else { i.jf }),
+                0x05 => pc += i.k as usize,
+                0x06 => return i.k,
+                0x25 => pc += usize::from(if acc > i.k { i.jt } else { i.jf }),
+                other => panic!("unexpected instruction {other:#x}"),
+            }
+        }
+    }
+
+    #[test]
+    fn x32_numbers_of_denied_calls_do_not_fall_through_to_allow() {
+        let mut rules: Rules = BTreeMap::new();
+        rules.insert(libc::SYS_ptrace, Vec::new());
+        let bpf = program(rules, libc::EPERM).unwrap();
+        let errno = 0x0005_0000 | u32::try_from(libc::EPERM).unwrap();
+        let native = u32::try_from(libc::SYS_ptrace).unwrap();
+        let arch = 0xc000_003e; // AUDIT_ARCH_X86_64
+        assert_eq!(run(&bpf, native, arch), errno, "the native call is denied");
+        assert_eq!(run(&bpf, native | 0x4000_0000, arch), errno, "the same call through the x32 ABI");
+        assert_eq!(run(&bpf, 0x4000_0000 | 39, arch), errno, "an x32 call that is not on the list at all");
+        assert_eq!(run(&bpf, u32::try_from(libc::SYS_getpid).unwrap(), arch), 0x7fff_0000, "native getpid");
+    }
 }

@@ -163,7 +163,9 @@ helper with an empty environment, so a secret does not even pass through it.
 `init_module`, `finit_module`, `delete_module`, `kexec_*`; `add_key`, `request_key`, `keyctl`;
 `bpf`, `perf_event_open`, `userfaultfd`; `open_by_handle_at`, `name_to_handle_at`; `swapon`,
 `swapoff`, `reboot`, `acct`, `quotactl`, `vhangup`. Answered with `ENOSYS`: `clone3` (its flags
-cannot be inspected, libraries fall back to `clone`) and `io_uring_*`. Everything else is
+cannot be inspected, libraries fall back to `clone`) and `io_uring_*`. On x86-64 every syscall
+number with bit 30 set (the x32 ABI, which shares the native architecture tag) is answered with
+`EPERM` as well, so a denied call cannot be reached under its x32 number. Everything else is
 allowed, so git, cargo, rg and bun run.
 
 **Network**: none. The job carries `net: "none"`. For the proxy of #14 the job gets a mode with
@@ -183,7 +185,9 @@ configuration names (`gitconfig.rs`).
 
 1. Each write root is mounted as an overlay: lower = the project, upper and work directories in
    a private directory **outside** the project (below `$XDG_CACHE_HOME/ader/stage/`, or
-   `~/.cache/ader/stage`, or the temp directory), mode 0700. Existing protected paths inside the
+   `~/.cache/ader/stage`, or `<temp>/ader-stage-<uid>`), mode 0700. For every backend the
+   directory is created if missing, refused if it is a symbolic link or belongs to another
+   user, and only then set to 0700 through the checked descriptor. Existing protected paths inside the
    write roots are bound read-only over the overlay, so `git status` and friends see them but
    cannot change them. Nothing outside the write roots is mounted again: staging shows no more
    than `allow.read` (a `.git/config` outside the read paths does not exist for the program). A
@@ -238,7 +242,10 @@ system of `$XDG_CACHE_HOME`. A directory of an ader that was killed mid-call is 
 next call (once per process): each job directory holds a `lock` file on which the owner keeps an
 `flock`, so a directory is only removed when its lock is free (a pid alone could be reused). Only
 what ader made is touched: the name must be exactly `call-<pid>-<n>-<nanos>`, the entry a real
-directory of this user, and `lock` a regular file of this user (opened without following links).
+directory of this user, and `lock` a regular file of this user (opened without following links
+and without blocking, so a FIFO named `lock` is no obstacle). A job directory is built as
+`new-<id>`, locked, and only then renamed to `call-<id>`, so another ader never sees an unlocked
+`lock` in a `call-` directory.
 A missing lock or any inspection error means "not proven" and nothing is deleted, however old. `apply-<id>` directories in `.ader/tmp/` are
 never removed automatically: after a crash in the middle of a commit they may hold the only copy
 of an original.
@@ -325,6 +332,8 @@ body, so a host-side edit cannot interleave with staging and its apply step. The
 * Below ABI 9, native lets a program reach pathname UNIX sockets (docker, ssh-agent).
 * Resource limits (CPU, memory, disk, process count) are not part of this change (#16). A
   staged call that writes a lot fills the staging directory's file system.
+* Staged files are copied densely: holes of a sparse file are not preserved, so a sparse file
+  takes its full size in the staging directory and in the project after the apply.
 * The helper is the running executable. Replacing the ader binary during a run can break `exec`.
 * cgroup-based cleanup of the native backend is implemented but **not verified** on any host
   used so far.

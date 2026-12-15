@@ -970,6 +970,10 @@ fn a_fake_git_directory_through_commondir_is_refused() {
             .arg(dir.path().join("src"))
             .args(["rev-parse", "--git-common-dir"])
             .env("GIT_CEILING_DIRECTORIES", dir.path().parent().unwrap())
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
             .output()
             .unwrap();
         let said = String::from_utf8_lossy(&out.stdout);
@@ -1227,6 +1231,9 @@ fn git_accepts(dir: &Path, sub: &str) -> bool {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
         .output()
         .unwrap();
     out.status.success()

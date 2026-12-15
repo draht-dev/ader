@@ -530,3 +530,110 @@ fn a_mode_change_of_the_write_root_itself_is_applied() {
         assert_eq!(fs::metadata(f.root().join("src")).unwrap().permissions().mode() & 0o7777, 0o755);
     });
 }
+
+// ---- review round 4 ----
+
+#[test]
+fn a_write_root_with_a_protected_subtree_below_it_stays_writable_around_it() {
+    each_backend(|backend| {
+        let f = Fixture::new();
+        fs::create_dir_all(f.root().join("work/hooks")).unwrap();
+        let config = format!("[core]\n\thooksPath = {}/work/hooks\n", f.root().display());
+        fs::write(f.root().join(".git/config"), config).unwrap();
+        fs::write(f.root().join("work/f.txt"), "old\n").unwrap();
+        let h = host(f.root(), backend, |c| c.allow.write = vec!["work".into()]);
+        let r = sh(&h, "echo ok > work/f.txt; echo bad > work/hooks/pre-commit");
+        assert_eq!(f.read("work/f.txt"), "ok\n", "{backend:?}: the root was dropped: {r}");
+        assert!(!f.root().join("work/hooks/pre-commit").exists(), "{backend:?}: {r}");
+    });
+}
+
+#[test]
+fn names_planted_in_a_tree_that_outgrew_the_preflight_budget_are_still_removed() {
+    landlock_only(|| {
+        let f = Fixture::new();
+        let h = host(f.root(), SandboxBackend::Landlock, |_| {}).with_scan_entries(40);
+        let script = "mkdir -p src/big src/sub/.git && i=0 && while [ $i -lt 120 ]; do : > src/big/f$i; i=$((i+1)); done";
+        let e = violation(run(&h, script), "protected");
+        assert!(!f.root().join("src/sub/.git").exists(), "{e:?}");
+        assert!(e.message.contains("created protected paths"), "{}", e.message);
+    });
+}
+
+#[test]
+fn a_hard_link_to_a_name_inside_a_head_directory_does_not_count_as_a_link_inside_the_roots() {
+    landlock_only(|| {
+        let f = Fixture::new();
+        fs::create_dir_all(f.root().join("src/bare/objects")).unwrap();
+        fs::write(f.root().join("src/bare/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(f.root().join("src/bare/objects/x"), "object\n").unwrap();
+        fs::hard_link(f.root().join("src/bare/objects/x"), f.root().join("src/f")).unwrap();
+        let h = host(f.root(), SandboxBackend::Landlock, |c| c.allow.write = vec!["src".into()]);
+        let e = violation(run(&h, "echo changed > src/f"), "sandbox");
+        assert!(e.message.contains("hard links"), "{}", e.message);
+        assert_eq!(f.read("src/bare/objects/x"), "object\n");
+    });
+}
+
+#[test]
+fn a_hooks_directory_of_a_nested_repository_is_not_granted_because_a_sibling_came_first() {
+    landlock_only(|| {
+        let f = Fixture::new();
+        // The order of a directory listing is not defined: with many pairs, some hooks
+        // directory is visited before the nested repository that names it.
+        let mut script = String::new();
+        for i in 0..24 {
+            let (hooks, repo) = (format!("src/s{i}/hooks"), format!("src/n{i}/.git"));
+            fs::create_dir_all(f.root().join(&hooks)).unwrap();
+            fs::create_dir_all(f.root().join(&repo)).unwrap();
+            fs::write(f.root().join(&repo).join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            let config = format!("[core]\n\thooksPath = {}/{hooks}\n", f.root().display());
+            fs::write(f.root().join(&repo).join("config"), config).unwrap();
+            script.push_str(&format!("echo bad > {hooks}/pre-commit; "));
+        }
+        fs::write(f.root().join("src/ok.txt"), "old\n").unwrap();
+        let h = host(f.root(), SandboxBackend::Landlock, |c| c.allow.write = vec!["src".into()]);
+        let r = sh(&h, &format!("echo ok > src/ok.txt; {script}"));
+        assert_eq!(f.read("src/ok.txt"), "ok\n", "{r}");
+        for i in 0..24 {
+            let planted = f.root().join(format!("src/s{i}/hooks/pre-commit"));
+            assert!(!planted.exists(), "hooks directory {i} was writable: {r}");
+        }
+    });
+}
+
+#[test]
+fn a_fifo_named_lock_does_not_block_the_reclaim() {
+    each_backend(|backend| {
+        let stage = TempDir::new().unwrap();
+        let job = stage.path().join("call-7-0-0");
+        fs::create_dir_all(&job).unwrap();
+        let made = Command::new("mkfifo").arg(job.join("lock")).status().unwrap();
+        assert!(made.success());
+        let (root, stage_path) = (TempDir::new().unwrap(), stage.path().to_path_buf());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let h = host(root.path(), backend, |_| {}).with_stage_root(stage_path);
+            let _ = tx.send(run(&h, "true").is_ok());
+        });
+        let done = rx.recv_timeout(Duration::from_secs(20));
+        assert_eq!(done, Ok(true), "{backend:?}: the reclaim opened the FIFO and blocked");
+        assert!(job.exists(), "a FIFO is no proof that the directory is ours");
+    });
+}
+
+#[test]
+fn a_staging_root_that_is_a_symbolic_link_is_not_used_and_not_changed() {
+    bwrap_only(|| {
+        let real = TempDir::new().unwrap();
+        fs::set_permissions(real.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let holder = TempDir::new().unwrap();
+        let link = holder.path().join("stage");
+        std::os::unix::fs::symlink(real.path(), &link).unwrap();
+        let f = Fixture::new();
+        let h = host(f.root(), SandboxBackend::Bwrap, |_| {}).with_stage_root(link);
+        violation(run(&h, "true"), "sandbox");
+        let mode = fs::metadata(real.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode, fs::read_dir(real.path()).unwrap().count()), (0o755, 0));
+    });
+}

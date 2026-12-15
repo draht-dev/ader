@@ -356,6 +356,9 @@ fn git_status_and_log_work_in_a_real_repository_under_each_backend() {
                 .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
                 .args(args)
                 .current_dir(p)
+                // Nothing of the caller's git environment (GIT_DIR, GIT_INDEX_FILE, ...) may leak in.
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
                 .env("HOME", home.path())
                 .output()
                 .unwrap()

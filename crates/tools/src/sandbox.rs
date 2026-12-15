@@ -100,8 +100,36 @@ fn default_stage_root(project_root: &Path) -> PathBuf {
     let cache = absolute("XDG_CACHE_HOME").or_else(|| absolute("HOME").map(|h| h.join(".cache")));
     match cache.map(|c| c.join("ader").join("stage")) {
         Some(root) if !root.starts_with(project_root) => root,
-        _ => env::temp_dir().join("ader-stage"),
+        // A shared directory: per user, so that another user's cannot be taken over.
+        _ => env::temp_dir().join(format!("ader-stage-{}", rustix::process::geteuid().as_raw())),
     }
+}
+
+/// Makes sure `root` is a private directory of this user, for both backends: created if missing,
+/// never followed if it is a link, refused if somebody else owns it, then set to 0700 through
+/// the descriptor that was checked.
+fn ensure_stage_root(root: &Path) -> std::io::Result<()> {
+    if let Some(parent) = root.parent() {
+        DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+    }
+    match DirBuilder::new().mode(0o700).create(root) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let flags = rustix::fs::OFlags::RDONLY
+        | rustix::fs::OFlags::DIRECTORY
+        | rustix::fs::OFlags::NOFOLLOW
+        | rustix::fs::OFlags::CLOEXEC;
+    let dir = rustix::fs::openat(rustix::fs::CWD, root, flags, rustix::fs::Mode::empty()).map_err(|e| {
+        std::io::Error::other(format!("{} is not a directory of its own ({e})", root.display()))
+    })?;
+    let stat = rustix::fs::fstat(&dir)?;
+    if stat.st_uid != rustix::process::geteuid().as_raw() {
+        return Err(std::io::Error::other(format!("{} belongs to another user", root.display())));
+    }
+    rustix::fs::fchmod(&dir, rustix::fs::Mode::RWXU)?;
+    Ok(())
 }
 
 impl SandboxRuntime {
@@ -161,9 +189,8 @@ impl SandboxRuntime {
         self.bwrap
             .get_or_init(|| {
                 let path = ader_sandbox::find_bwrap(self.bwrap_path.as_deref(), &self.project_root)?;
-                fs::create_dir_all(&self.stage_root)
-                    .map_err(|e| format!("cannot create {}: {e}", self.stage_root.display()))?;
-                fs::set_permissions(&self.stage_root, fs::Permissions::from_mode(0o700)).ok();
+                ensure_stage_root(&self.stage_root)
+                    .map_err(|e| format!("cannot use {} for staging: {e}", self.stage_root.display()))?;
                 ader_sandbox::detect_bwrap(&self.helper, &path, &self.stage_root)?;
                 Ok(path)
             })
@@ -239,7 +266,8 @@ impl SandboxRuntime {
                 }
                 let lock = OpenOptions::new()
                     .read(true)
-                    .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                    // Not blocking: a FIFO named `lock` must not stop the call.
+                    .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
                     .open(dir.join("lock"));
                 let Ok(lock) = lock else { continue };
                 if !lock.metadata().is_ok_and(|m| m.is_file() && m.uid() == me) {
@@ -260,18 +288,23 @@ impl SandboxRuntime {
                 self.stage_root.display()
             ))
         };
-        DirBuilder::new().recursive(true).mode(0o700).create(&self.stage_root).map_err(fail)?;
+        ensure_stage_root(&self.stage_root).map_err(fail)?;
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
         let n = self.seq.fetch_add(1, Ordering::Relaxed);
-        let dir = self.stage_root.join(format!("call-{}-{n}-{nanos}", std::process::id()));
-        DirBuilder::new().mode(0o700).create(&dir).map_err(fail)?;
+        let id = format!("{}-{n}-{nanos}", std::process::id());
+        // Built under a name that `reclaim_stale` ignores and renamed once the lock is held: an
+        // unlocked `lock` file in a `call-` directory would look dead to another ader.
+        let building = self.stage_root.join(format!("new-{id}"));
+        let dir = self.stage_root.join(format!("call-{id}"));
+        DirBuilder::new().mode(0o700).create(&building).map_err(fail)?;
         let lock = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(dir.join("lock"))
+            .open(building.join("lock"))
             .map_err(fail)?;
         flock(&lock, FlockOperation::NonBlockingLockExclusive).map_err(|e| fail(e.into()))?;
+        fs::rename(&building, &dir).map_err(fail)?;
         Ok((dir, lock))
     }
 
@@ -285,7 +318,6 @@ impl SandboxRuntime {
             _lock: lock,
             command: None,
             plan: Plan::Native { before: BTreeSet::new(), roots: Vec::new() },
-            scan_entries: self.scan_entries,
             finished: false,
             sb: sb.clone(),
         };
@@ -399,13 +431,23 @@ impl SandboxRuntime {
     }
 }
 
+/// Whether `path` is protected itself or lies inside a protected path. What is protected below
+/// it does not count: such a root stays, and only that part stays unwritable.
+fn protected_itself(sb: &Sandbox, path: &Path) -> bool {
+    if sb.protected_by_name(path) {
+        return true;
+    }
+    let git = gitconfig::collect_for(sb, path, &|name| env::var_os(name));
+    git.dirs.iter().any(|d| path.starts_with(d)) || git.files.iter().any(|f| path == f)
+}
+
 /// The write roots a backend works with: those that are not protected themselves, without
 /// roots that lie inside another one.
 fn write_roots(sb: &Sandbox) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = sb
         .write_roots()
         .iter()
-        .filter(|r| sb.root().starts_with(r) || !sb.is_protected(r))
+        .filter(|r| sb.root().starts_with(r) || !protected_itself(sb, r))
         .cloned()
         .collect();
     roots.sort();
@@ -449,7 +491,6 @@ pub struct Job {
     _lock: File,
     command: Option<Command>,
     plan: Plan,
-    scan_entries: usize,
     finished: bool,
     sb: Sandbox,
 }
@@ -489,7 +530,7 @@ impl Job {
                      `target/.keep`) and run again."
                         .to_owned()
                 });
-                let removed = remove_planted(&self.sb, roots, before, self.scan_entries).map_err(|why| {
+                let removed = remove_planted(&self.sb, roots, before).map_err(|why| {
                     HostError::from(violation(
                         format!("the project cannot be searched for protected paths the program may have created ({why})"),
                         "Check the project by hand.",
@@ -517,7 +558,7 @@ impl Drop for Job {
         // what the program planted either.
         if !self.finished {
             if let Plan::Native { before, roots } = &self.plan {
-                let _ = remove_planted(&self.sb, roots, before, self.scan_entries);
+                let _ = remove_planted(&self.sb, roots, before);
             }
         }
         let _ = remove_tree(&self.dir);
@@ -532,10 +573,11 @@ fn remove_planted(
     sb: &Sandbox,
     roots: &[PathBuf],
     before: &BTreeSet<PathBuf>,
-    budget: usize,
 ) -> Result<Vec<(PathBuf, String)>, String> {
-    let closed = reopen::open_up(roots, budget);
-    let result = remove_names(sb, roots, before, budget);
+    // No entry budget here: the budget of the preflight protects against a project too big to
+    // grant, but the program may have grown the tree since, and the cleanup has to finish.
+    let closed = reopen::open_up(roots, usize::MAX);
+    let result = remove_names(sb, roots, before);
     reopen::close_again(closed);
     result
 }
@@ -544,12 +586,8 @@ fn remove_names(
     sb: &Sandbox,
     roots: &[PathBuf],
     before: &BTreeSet<PathBuf>,
-    budget: usize,
 ) -> Result<Vec<(PathBuf, String)>, String> {
-    let after = scan(sb, roots, budget, false);
-    if let Some(why) = after.incomplete {
-        return Err(why);
-    }
+    let after = scan(sb, roots, usize::MAX, false);
     let mut removed = Vec::new();
     for path in after.names.difference(before) {
         let gone = match fs::symlink_metadata(path) {
@@ -559,6 +597,14 @@ fn remove_names(
         };
         removed
             .push((path.clone(), if gone.is_ok() { "removed" } else { "could NOT be removed" }.to_owned()));
+    }
+    // What was found is removed first; an incomplete search is reported as well, with it.
+    if let Some(why) = after.incomplete {
+        return Err(if removed.is_empty() {
+            why
+        } else {
+            format!("{why}; protected paths found and handled before that: {}", stage::list(sb, &removed))
+        });
     }
     Ok(removed)
 }
@@ -692,19 +738,25 @@ fn protected_name(name: &OsStr) -> bool {
 /// that cannot be listed) `incomplete` says why and nothing unexamined is granted.
 pub fn scan(sb: &Sandbox, roots: &[PathBuf], budget: usize, check_links: bool) -> Scan {
     let env = |name: &str| env::var_os(name);
-    let mut walk = Walk {
-        sb,
-        git: gitconfig::collect_for(sb, &sb.root().join(".ader-scan"), &env),
-        budget,
-        out: Scan::default(),
-        links: check_links.then(HashMap::new),
+    let initial = gitconfig::collect_for(sb, &sb.root().join(".ader-scan"), &env);
+    // A nested repository is only found when the walk reaches its `.git`; what was granted
+    // before that (a sibling that its config names as hooks directory) is stale. So the walk is
+    // repeated with everything the first one learned. The second finds nothing new: it looks
+    // at the same directories.
+    let pass = |git: GitPaths| {
+        let mut walk =
+            Walk { sb, git, budget, out: Scan::default(), links: check_links.then(HashMap::new), denied: 0 };
+        for root in roots {
+            let covers_project = sb.root().starts_with(root);
+            let parts = walk.split(root, covers_project);
+            walk.out.grants.extend(parts);
+        }
+        walk
     };
-    for root in roots {
-        let covers_project = sb.root().starts_with(root);
-        let parts = walk.split(root, covers_project);
-        walk.out.grants.extend(parts);
-    }
-    let Walk { git, mut out, links, .. } = walk;
+    let first = pass(initial.clone());
+    let grew = first.git.dirs.iter().any(|d| !initial.dirs.contains(d))
+        || first.git.files.iter().any(|f| !initial.files.contains(f));
+    let Walk { git, mut out, links, .. } = if grew { pass(first.git) } else { first };
     // A file with links that lie outside what was searched can be changed through them, and
     // Landlock cannot tell. Fail closed.
     for (path, nlink, seen) in links.into_iter().flat_map(HashMap::into_values) {
@@ -735,6 +787,9 @@ struct Walk<'a> {
     out: Scan,
     /// (path, link count, links seen) per file identity, when links are checked.
     links: Option<HashMap<(u64, u64), LinkCount>>,
+    /// Above zero while inside a directory that holds a `HEAD`: nothing there is granted, so a
+    /// name there does not satisfy the link count of a file that is.
+    denied: usize,
 }
 
 impl Walk<'_> {
@@ -745,6 +800,9 @@ impl Walk<'_> {
 
     /// Counts one name of a file that has several, for the check that all of them are inside the roots.
     fn count_link(&mut self, path: &Path, meta: &fs::Metadata) {
+        if self.denied > 0 {
+            return;
+        }
         if let (Some(links), true) = (&mut self.links, meta.nlink() > 1) {
             let seen = links.entry((meta.dev(), meta.ino())).or_insert((path.to_owned(), meta.nlink(), 0));
             seen.2 += 1;
@@ -799,7 +857,9 @@ impl Walk<'_> {
                 if protected_name(&entry.file_name()) {
                     self.out.names.insert(entry.path());
                 } else if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    self.denied += 1;
                     let _ = self.split(&entry.path(), false);
+                    self.denied -= 1;
                 }
             }
             return Vec::new();
@@ -902,6 +962,35 @@ mod tests {
             assert!(e.message.contains("NOT applied"), "{e:?}");
         }
         assert!(!root.join("new").exists());
+    }
+
+    #[test]
+    fn cleanup_removes_what_it_found_before_it_reports_an_incomplete_search() {
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("a/.git")).unwrap();
+        fs::create_dir_all(root.join("b")).unwrap();
+        fs::set_permissions(root.join("b"), fs::Permissions::from_mode(0o000)).unwrap();
+        let sb = Sandbox::new(&root, &allow(&["a", "b"])).unwrap();
+        let roots = vec![root.join("a"), root.join("b")];
+        let result = remove_names(&sb, &roots, &BTreeSet::new());
+        fs::set_permissions(root.join("b"), fs::Permissions::from_mode(0o755)).unwrap();
+        let why = result.unwrap_err();
+        assert!(!root.join("a/.git").exists(), "found, but left behind");
+        assert!(why.contains("handled before that"), "{why}");
+    }
+
+    #[test]
+    fn the_shared_fallback_for_the_staging_root_is_private_to_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = default_stage_root(dir.path());
+        if root.starts_with(env::temp_dir()) {
+            let name = root.file_name().unwrap().to_string_lossy().into_owned();
+            assert_eq!(name, format!("ader-stage-{}", rustix::process::geteuid().as_raw()));
+        }
     }
 
     #[test]

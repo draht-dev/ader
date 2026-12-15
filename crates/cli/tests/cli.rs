@@ -279,6 +279,8 @@ fn a_child_process_cannot_read_the_environment_of_ader() {
     let result = bodies[1]["messages"][2]["content"][0]["content"].to_string();
     assert!(!result.contains(MARKER), "a child read ader's environment: {result}");
     if result.contains("UNAVAILABLE") {
+        // Only a host that has no usable sandbox may skip; any other failure is a failure.
+        assert!(result.contains("no OS sandbox can be used here"), "unexpected failure: {result}");
         return eprintln!("SKIPPED: no sandbox available here, the program did not run: {result}");
     }
     assert!(result.contains("end"), "the script did not run: {result}");
