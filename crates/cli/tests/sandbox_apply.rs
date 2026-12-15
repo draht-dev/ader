@@ -194,6 +194,62 @@ fn the_native_backend_refuses_files_that_have_links_outside_the_write_roots() {
     });
 }
 
+/// A grant for exactly one file, which is a hard link to a file outside every write root: the
+/// other name must not be changeable through the granted one. Bubblewrap cannot stage a lone
+/// file, so `auto` lands on the native backend, which has to refuse.
+#[test]
+fn a_single_file_write_grant_cannot_change_another_hard_link_of_the_file() {
+    landlock_only(|| {
+        for backend in [SandboxBackend::Landlock, SandboxBackend::Auto] {
+            for outside_project in [false, true] {
+                let f = Fixture::new();
+                let other = if outside_project { f.outside().join("b") } else { f.root().join("notes.txt") };
+                fs::write(&other, "original\n").unwrap();
+                fs::hard_link(&other, f.root().join("a")).unwrap();
+                let h = host(f.root(), backend, |c| c.allow.write = vec!["a".into()]);
+                let e = violation(run(&h, "echo changed > a"), "sandbox");
+                assert!(e.message.contains("hard links"), "{backend:?}: {}", e.message);
+                assert_eq!(
+                    fs::read_to_string(&other).unwrap(),
+                    "original\n",
+                    "{backend:?} outside={outside_project}"
+                );
+            }
+        }
+        // A lone granted file with no other name is fine.
+        let f = Fixture::new();
+        fs::write(f.root().join("a"), "original\n").unwrap();
+        let h = host(f.root(), SandboxBackend::Landlock, |c| c.allow.write = vec!["a".into()]);
+        let r = run(&h, "echo changed > a").unwrap();
+        assert_eq!(code(&r), 0, "{r}");
+        assert_eq!(f.read("a"), "changed\n");
+    });
+}
+
+/// Committing a staged file replaces the path; the other names of the old inode keep their content.
+#[test]
+fn applying_a_staged_file_replaces_the_path_and_leaves_its_other_hard_links_alone() {
+    bwrap_only(|| {
+        let f = Fixture::new();
+        let outside = f.outside().join("b");
+        fs::write(&outside, "original\n").unwrap();
+        fs::hard_link(&outside, f.root().join("src/a")).unwrap();
+        fs::write(f.root().join("src/c"), "original\n").unwrap();
+        fs::hard_link(f.root().join("src/c"), f.root().join("src/d")).unwrap();
+        let h = host(f.root(), SandboxBackend::Bwrap, |c| c.allow.write = vec!["src".into()]);
+        let r = run(&h, "echo changed > src/a && echo changed > src/c").unwrap();
+        assert_eq!(code(&r), 0, "{r}");
+        assert_eq!(f.read("src/a"), "changed\n");
+        assert_eq!(f.read("src/c"), "changed\n");
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "original\n", "the outside link");
+        assert_eq!(f.read("src/d"), "original\n", "the link inside the root");
+        assert_ne!(
+            fs::metadata(f.root().join("src/a")).unwrap().ino(),
+            fs::metadata(&outside).unwrap().ino()
+        );
+    });
+}
+
 const ALL_NAMES: &str = "mkdir -p sub/.git/hooks sub/.ader && echo x > sub/HEAD && echo x > sub/ader.toml \
                          && echo x > sub/gitdir && echo x > sub/commondir";
 
@@ -228,6 +284,85 @@ fn protected_names_are_removed_when_the_call_ends_by_timeout_or_cancel() {
         let e = run_cancelled(&h, &text, Duration::from_millis(800)).unwrap_err();
         assert!(e.message.contains("cancelled"), "{e:?}");
         assert!(nothing_planted(&f.root().join("src")), "after a cancel");
+    });
+}
+
+/// Plants protected names, then takes the access away from the directory that holds them (or
+/// from a parent): the cleanup has to get them anyway.
+const PERMISSION_CASES: &[(&str, &str)] = &[
+    ("000", "mkdir src/d && echo x > src/d/HEAD && mkdir src/d/.git && chmod 000 src/d"),
+    ("0500", "mkdir src/d && echo x > src/d/HEAD && mkdir src/d/.git && chmod 500 src/d"),
+    ("0444", "mkdir src/d && echo x > src/d/HEAD && mkdir src/d/.git && chmod 444 src/d"),
+    ("0100", "mkdir src/d && echo x > src/d/HEAD && chmod 100 src/d"),
+    (
+        "nested parent 000",
+        "mkdir -p src/p/q/r && echo x > src/p/q/r/HEAD && mkdir src/p/q/.git && chmod 000 src/p/q/r src/p",
+    ),
+    ("protected dir itself 000", "mkdir src/.git && echo x > src/.git/config && chmod 000 src/.git"),
+];
+
+fn planted_anywhere(root: &Path) -> bool {
+    fn walk(dir: &Path, found: &mut bool) {
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        for e in entries.flatten() {
+            if matches!(e.file_name().to_str(), Some("HEAD" | ".git")) {
+                *found = true;
+            }
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                walk(&e.path(), found);
+            }
+        }
+    }
+    let mut found = false;
+    walk(&root.join("src"), &mut found);
+    found
+}
+
+/// Gives a leftover tree its permissions back so that the temporary directory can be deleted.
+fn reopen(dir: &Path) {
+    let Ok(meta) = fs::symlink_metadata(dir) else { return };
+    if meta.is_dir() {
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        if let Ok(entries) = fs::read_dir(dir) {
+            entries.flatten().for_each(|e| reopen(&e.path()));
+        }
+    }
+}
+
+#[test]
+fn protected_names_are_removed_although_the_program_closed_the_directory_that_holds_them() {
+    landlock_only(|| {
+        for (what, script) in PERMISSION_CASES {
+            let f = Fixture::new();
+            let h = host(f.root(), SandboxBackend::Landlock, |_| {});
+            let e = violation(run(&h, script), "protected");
+            let left = planted_anywhere(f.root());
+            reopen(f.root());
+            assert!(!left, "{what}: protected names were left behind: {e:?}");
+            assert!(e.message.contains("created protected paths"), "{what}: {}", e.message);
+            assert!(!e.message.contains("NOT be removed"), "{what}: {}", e.message);
+        }
+    });
+}
+
+#[test]
+fn closed_directories_are_cleaned_when_the_call_ends_by_timeout_or_cancel() {
+    landlock_only(|| {
+        for (what, script) in PERMISSION_CASES {
+            let f = Fixture::new();
+            let h = host(f.root(), SandboxBackend::Landlock, |_| {});
+            let text = format!("{script} ; sleep 30");
+            let r = call(&h, json!({"cmd": "sh", "args": ["-c", text.clone()], "timeout_s": 1}));
+            assert!(r.is_err(), "{what}: {r:?}");
+            let left = planted_anywhere(f.root());
+            reopen(f.root());
+            assert!(!left, "{what}: after a timeout");
+            let e = run_cancelled(&h, &text, Duration::from_millis(800)).unwrap_err();
+            assert!(e.message.contains("cancelled"), "{what}: {e:?}");
+            let left = planted_anywhere(f.root());
+            reopen(f.root());
+            assert!(!left, "{what}: after a cancel");
+        }
     });
 }
 

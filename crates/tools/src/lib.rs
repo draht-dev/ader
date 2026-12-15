@@ -11,6 +11,7 @@ mod fs;
 mod gitconfig;
 mod lock;
 mod paths;
+mod reopen;
 mod sandbox;
 mod stage;
 

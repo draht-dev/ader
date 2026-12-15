@@ -246,10 +246,14 @@ covers it minus the protected ones (`crates/tools/src/sandbox.rs`).
   or a directory cannot be read, the call is **refused** with `Violation` rule `sandbox`; a
   subtree that was not examined is never granted.
 * **Hard links.** Landlock cannot tell a file from its other names, so a regular file inside
-  a write root with more links than the scan finds inside the write roots (a link to a file
+  a write root, or a file that is a write root by itself (`allow.write = ["a"]`), with more links than the scan finds inside the write roots (a link to a file
   outside them, or inside `.git`) would let a program change that other file. The native
   backend **refuses to run** then (a `Violation`, rule `sandbox`, naming the file), also when the
-  scan is incomplete. Bubblewrap staging copies instead of linking and is not affected.
+  scan is incomplete. Links cannot be enumerated cheaply, so the rule is: `nlink > 1` is refused unless
+  the scan found every link inside the write roots. Bubblewrap staging copies instead of linking
+  and is not affected: committing a staged regular file renames a new file over the path, never
+  writing through the old inode, so other names of it keep their content. Bubblewrap cannot stage
+  a lone file, so `auto` uses the native backend for such a write root, and this refusal applies.
 * **Metadata operations are not mediated.** Landlock has no right for `chmod`, `chown` or
   `utime`: a program can change the mode or times of any file of the user that it can reach by
   path, including protected ones outside the write list. The native backend cannot protect
@@ -268,6 +272,14 @@ covers it minus the protected ones (`crates/tools/src/sandbox.rs`).
   silently, as the call returns its own error). Between creation and removal the program itself
   could have used them (a hook that it started in the same call). Use bubblewrap where that
   matters.
+* **Permission changes do not hide planted names.** A program can create protected names and then
+  `chmod 000`, `500` or `444` the directory that holds them, or a parent. Before the inspection ader
+  gives the owner back read, write and search permission on directories inside the write roots that
+  lack it (only directories owned by the running user, through descriptors opened without
+  following symlinks), removes the names, and sets those directories back to the mode the program
+  left, so nothing else changes. If the inspection or removal still cannot complete (a directory
+  of another owner, the entry budget), the call fails with a `Violation` and is never reported as
+  a success. After a cancel the call fails anyway, so a cleanup failure there is not reported.
 * Search cost is paid on every call (see below). Symlinks are not granted; their targets follow
   the rules for the target. The scratch directory is the one writable place below `.ader`.
 

@@ -30,6 +30,7 @@ use rustix::fs::{flock, FlockOperation};
 
 use crate::gitconfig::{self, GitPaths};
 use crate::paths::Sandbox;
+use crate::reopen;
 use crate::stage::{self, remove_tree, Policy, Stop};
 
 /// Directory entries one search of a write root may look at. A tree this big is refused by
@@ -504,8 +505,21 @@ impl Drop for Job {
 
 /// Removes the protected names that exist now and did not before. All of them: the inspection
 /// is exhaustive and does not depend on the grants. The removed paths, or why the search could
-/// not be completed.
+/// not be completed. Directories the program closed with `chmod` are opened for the search and
+/// left as the program set them.
 fn remove_planted(
+    sb: &Sandbox,
+    roots: &[PathBuf],
+    before: &BTreeSet<PathBuf>,
+    budget: usize,
+) -> Result<Vec<(PathBuf, String)>, String> {
+    let closed = reopen::open_up(roots, budget);
+    let result = remove_names(sb, roots, before, budget);
+    reopen::close_again(closed);
+    result
+}
+
+fn remove_names(
     sb: &Sandbox,
     roots: &[PathBuf],
     before: &BTreeSet<PathBuf>,
@@ -691,6 +705,14 @@ impl Walk<'_> {
         Vec::new()
     }
 
+    /// Counts one name of a file that has several, for the check that all of them are inside the roots.
+    fn count_link(&mut self, path: &Path, meta: &fs::Metadata) {
+        if let (Some(links), true) = (&mut self.links, meta.nlink() > 1) {
+            let seen = links.entry((meta.dev(), meta.ino())).or_insert((path.to_owned(), meta.nlink(), 0));
+            seen.2 += 1;
+        }
+    }
+
     fn inside_git(&self, path: &Path) -> bool {
         self.git.dirs.iter().any(|d| path.starts_with(d)) || self.git.files.iter().any(|f| path == f)
     }
@@ -712,11 +734,14 @@ impl Walk<'_> {
             if protected_name(dir.file_name().unwrap_or_default()) {
                 self.out.names.insert(dir.to_owned());
             }
-            return if protected_name(dir.file_name().unwrap_or_default()) || meta.file_type().is_symlink() {
-                Vec::new()
-            } else {
-                vec![dir.to_owned()]
-            };
+            if protected_name(dir.file_name().unwrap_or_default()) || meta.file_type().is_symlink() {
+                return Vec::new();
+            }
+            // A file granted by itself can have other names outside the write roots too.
+            if meta.is_file() {
+                self.count_link(dir, &meta);
+            }
+            return vec![dir.to_owned()];
         }
         let entries = match fs::read_dir(dir).and_then(|e| e.collect::<Result<Vec<_>, _>>()) {
             Ok(entries) => entries,
@@ -769,12 +794,8 @@ impl Walk<'_> {
                     parts.extend(sub);
                 }
             } else if kind.is_file() {
-                if let (Some(links), Ok(meta)) = (&mut self.links, entry.metadata()) {
-                    if meta.nlink() > 1 {
-                        let seen =
-                            links.entry((meta.dev(), meta.ino())).or_insert((path.clone(), meta.nlink(), 0));
-                        seen.2 += 1;
-                    }
+                if let Ok(meta) = entry.metadata() {
+                    self.count_link(&path, &meta);
                 }
                 parts.push(path);
             }
