@@ -207,6 +207,15 @@ impl ToolHost {
         self
     }
 
+    /// Makes the native backend act as if the kernel enforced at most Landlock ABI `abi`. It can
+    /// only restrict further: below ABI 9 programs cannot create UNIX sockets. For tests of what
+    /// older kernels do; this one cannot be downgraded.
+    #[must_use]
+    pub fn with_landlock_abi_cap(mut self, abi: u8) -> Self {
+        self.confinement.set_landlock_abi_cap(abi);
+        self
+    }
+
     /// Set when programs may run but the sandbox is switched off (`[sandbox] backend = "off"`).
     /// The caller should show it to the user.
     pub fn sandbox_warning(&self) -> Option<String> {

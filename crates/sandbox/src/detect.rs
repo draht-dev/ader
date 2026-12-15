@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rustix::process::getuid;
 use rustix::thread::set_no_new_privs;
 
+use crate::seccomp::UnixSockets;
 use crate::spec::{Backend, Net, Os, Overlay, Spec};
 use crate::{bwrap, native, seccomp, PROBE, PROBE_OK};
 
@@ -24,10 +25,13 @@ const BWRAP_LOCATIONS: &[&str] = &[
 /// Applies the restrictions the job description asks for, to the calling process.
 pub fn confine(spec: &Spec) -> Result<(), String> {
     set_no_new_privs(true).map_err(|e| format!("cannot set no_new_privs: {e}"))?;
-    if spec.backend == Backend::Landlock {
-        native::restrict(spec)?;
-    }
-    seccomp::apply(spec.net)
+    let unix = if spec.backend == Backend::Landlock {
+        native::unix_sockets(native::restrict(spec)?)
+    } else {
+        // Inside bubblewrap only what is mounted can be reached.
+        UnixSockets::Allowed
+    };
+    seccomp::apply(spec.net, unix)
 }
 
 /// The probe roles: what the process can do to itself on this machine.
@@ -36,11 +40,11 @@ pub fn probe(kind: &str) -> Result<(), String> {
         "landlock" => {
             native::supported()?;
             set_no_new_privs(true).map_err(|e| e.to_string())?;
-            seccomp::apply(Net::None)
+            seccomp::apply(Net::None, UnixSockets::Allowed)
         }
         "seccomp" => {
             set_no_new_privs(true).map_err(|e| e.to_string())?;
-            seccomp::apply(Net::None)
+            seccomp::apply(Net::None, UnixSockets::Allowed)
         }
         other => Err(format!("unknown probe `{other}`")),
     }
@@ -110,6 +114,7 @@ pub fn detect_bwrap(helper: &Path, bwrap_path: &Path, stage_root: &Path) -> Resu
             read_only: Vec::new(),
             scratch: Os::new(&scratch),
             net: Net::None,
+            landlock_abi_cap: None,
         };
         let mut command = Command::new(bwrap_path);
         command.args(bwrap::args(&spec, helper, None)).arg(helper).arg(PROBE).arg("seccomp");

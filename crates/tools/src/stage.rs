@@ -19,13 +19,13 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, DirBuilder, File, FileTimes, FileType, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{symlink, DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use rustix::fs::{getxattr, mkdirat, openat, unlinkat, AtFlags, Mode, OFlags, CWD};
+use rustix::fs::{lgetxattr, mkdirat, openat, seek, unlinkat, AtFlags, Mode, OFlags, SeekFrom, CWD};
 use rustix::io::Errno;
 
 use crate::gitconfig::{self, GitPaths};
@@ -75,20 +75,51 @@ pub struct Collected {
     pub unsupported: Vec<(PathBuf, String)>,
 }
 
-fn xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
+/// What a failed attribute read says about the marker. A file system that cannot hold `user.*`
+/// attributes cannot hold the overlay's markers either, so `ENOTSUP` means "no marker" like
+/// `ENODATA` does. Every other error (I/O, permission, a stale handle) says nothing about the
+/// marker: taking it for "absent" would merge an opaque directory into what it replaced, or turn
+/// a whiteout into an empty file.
+fn marker_is_absent(e: Errno) -> bool {
+    matches!(e, Errno::NODATA | Errno::NOTSUP)
+}
+
+/// The overlay marker `name` of the entry at `path` itself, never of a symlink's target.
+/// `None` when there is none.
+fn xattr(path: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
     let mut buf = [0u8; 16];
-    match getxattr(path, format!("user.overlay.{name}"), &mut buf) {
-        Ok(n) => Some(buf[..n.min(16)].to_vec()),
+    match lgetxattr(path, format!("user.overlay.{name}"), &mut buf) {
+        Ok(n) => Ok(Some(buf[..n.min(16)].to_vec())),
         // A long value (a redirect path) is still a value.
-        Err(rustix::io::Errno::RANGE) => Some(Vec::new()),
-        Err(_) => None,
+        Err(Errno::RANGE) => Ok(Some(Vec::new())),
+        Err(e) if marker_is_absent(e) => Ok(None),
+        Err(e) => Err(e.into()),
     }
 }
 
-fn is_whiteout(meta: &fs::Metadata, path: &Path) -> bool {
+fn is_whiteout(meta: &fs::Metadata, path: &Path) -> io::Result<bool> {
     let kind = meta.file_type();
-    (kind.is_char_device() && meta.rdev() == 0)
-        || (kind.is_file() && meta.len() == 0 && xattr(path, "whiteout").is_some())
+    if kind.is_char_device() && meta.rdev() == 0 {
+        return Ok(true);
+    }
+    Ok(kind.is_file() && meta.len() == 0 && xattr(path, "whiteout")?.is_some())
+}
+
+/// The entries of `dir` in name order. The clock is looked at while they are read and around the
+/// sort, so that a very wide directory cannot hold up a cancelled call.
+fn read_sorted<E: From<io::Error> + From<Stop>>(
+    dir: &Path,
+    ticker: &Ticker<'_>,
+) -> Result<Vec<fs::DirEntry>, E> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        ticker.tick()?;
+        entries.push(entry?);
+    }
+    ticker.check()?;
+    entries.sort_by_key(|e| e.file_name());
+    ticker.check()?;
+    Ok(entries)
 }
 
 /// Why collecting stopped.
@@ -119,6 +150,10 @@ struct Ticker<'a> {
 impl<'a> Ticker<'a> {
     fn new(alive: &'a dyn Fn() -> Result<(), Stop>) -> Self {
         Self { alive, steps: Cell::new(0) }
+    }
+
+    fn check(&self) -> Result<(), Stop> {
+        (self.alive)()
     }
 
     fn tick(&self) -> Result<(), Stop> {
@@ -164,15 +199,13 @@ fn walk(
     out: &mut Collected,
     ticker: &Ticker<'_>,
 ) -> Result<(), CollectError> {
-    let mut entries: Vec<_> = fs::read_dir(upper.join(rel))?.collect::<Result<_, _>>()?;
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
+    for entry in read_sorted::<CollectError>(&upper.join(rel), ticker)? {
         ticker.tick()?;
         let rel = rel.join(entry.file_name());
         let (path, source) = (dest.join(&rel), upper.join(&rel));
         let meta = fs::symlink_metadata(&source)?;
         let kind = meta.file_type();
-        if xattr(&source, "redirect").is_some() || xattr(&source, "metacopy").is_some() {
+        if xattr(&source, "redirect")?.is_some() || xattr(&source, "metacopy")?.is_some() {
             out.unsupported.push((path, "renamed or copied up by the overlay (redirect or metacopy)".into()));
             continue;
         }
@@ -183,14 +216,14 @@ fn walk(
             replaces,
             inside,
         };
-        if is_whiteout(&meta, &source) {
+        if is_whiteout(&meta, &source)? {
             // Below a replaced directory a whiteout hides nothing.
             if !inside {
                 out.changes.push(change(Kind::Whiteout, false));
             }
         } else if kind.is_dir() {
             let live = fs::symlink_metadata(&path).ok();
-            let opaque = xattr(&source, "opaque").is_some_and(|v| v == b"y");
+            let opaque = xattr(&source, "opaque")?.is_some_and(|v| v == b"y");
             let replaces = opaque || live.as_ref().is_some_and(|m| !m.is_dir());
             let new = live.is_none();
             if !inside && (new || replaces) {
@@ -421,19 +454,40 @@ impl Staging {
         Err(io::Error::other("no directory name"))
     }
 
-    fn remove(&self) {
+    /// Removes the directory and what is left in it. Returns the first thing that could not be
+    /// removed, with the reason; the rest is still tried.
+    fn remove(&self) -> Option<String> {
         let _ = &self.dir;
-        if let Ok(entries) = fs::read_dir(&self.work) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let _ = if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
-                    remove_tree(&path)
-                } else {
-                    fs::remove_file(&path)
-                };
+        let mut first = None;
+        let mut note = |what: &dyn fmt::Display, e: &dyn fmt::Display| {
+            first.get_or_insert_with(|| format!("{what}: {e}"));
+        };
+        match fs::read_dir(&self.work) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let shown = self.real.join(entry.file_name());
+                    #[cfg(test)]
+                    if tests::FAIL_REMOVE.with(Cell::get) {
+                        note(&shown.display(), &"injected removal failure");
+                        continue;
+                    }
+                    let result = if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                        remove_tree(&path)
+                    } else {
+                        fs::remove_file(&path)
+                    };
+                    if let Err(e) = result {
+                        note(&shown.display(), &e);
+                    }
+                }
             }
+            Err(e) => note(&self.real.display(), &e),
         }
-        let _ = unlinkat(&self.parent, &self.name, AtFlags::REMOVEDIR);
+        if let Err(e) = unlinkat(&self.parent, &self.name, AtFlags::REMOVEDIR) {
+            note(&self.real.display(), &io::Error::from(e));
+        }
+        first
     }
 }
 
@@ -497,20 +551,61 @@ fn prepare_file(from: &Path, to: &Path, ticker: &Ticker<'_>) -> Result<(), Prepa
     }
     let mut target =
         OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(nofollow()).open(to)?;
-    let mut buf = vec![0u8; CHUNK];
-    loop {
-        let n = source.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        target.write_all(&buf[..n])?;
-        ticker.tick()?;
-    }
+    // The logical length is set first and only the data extents are written: a 4 GiB image with
+    // one data block must not need 4 GiB of free space to be applied.
+    target.set_len(meta.len())?;
+    copy_data(&mut source, &mut target, meta.len(), from, ticker)?;
     target.set_permissions(fs::Permissions::from_mode(meta.mode() & KEEP_MODE))?;
     // Build tools compare modification times.
     target.set_times(FileTimes::new().set_modified(meta.modified()?))?;
     // A write error that only shows up here would otherwise be applied as a truncated file.
     sync(&target)?;
+    Ok(())
+}
+
+/// Copies the data extents of `source` below `len` to the same offsets of `target`, found with
+/// `SEEK_DATA` and `SEEK_HOLE`; a file system that does not track holes reports one extent.
+fn copy_data(
+    source: &mut File,
+    target: &mut File,
+    len: u64,
+    name: &Path,
+    ticker: &Ticker<'_>,
+) -> Result<(), PrepareError> {
+    let mut buf = vec![0u8; CHUNK];
+    let mut pos = 0;
+    while pos < len {
+        let start = match seek(&*source, SeekFrom::Data(pos)) {
+            Ok(start) => start,
+            // Only a hole is left.
+            Err(Errno::NXIO) => break,
+            Err(e) => return Err(io::Error::from(e).into()),
+        };
+        if start >= len {
+            break;
+        }
+        let end = seek(&*source, SeekFrom::Hole(start)).map_err(io::Error::from)?.min(len);
+        source.seek(io::SeekFrom::Start(start))?;
+        target.seek(io::SeekFrom::Start(start))?;
+        let mut left = end - start;
+        while left > 0 {
+            let want = usize::try_from(left).map_or(CHUNK, |l| l.min(CHUNK));
+            let n = source.read(&mut buf[..want])?;
+            if n == 0 {
+                return Err(io::Error::other(format!(
+                    "{} became shorter while it was copied",
+                    name.display()
+                ))
+                .into());
+            }
+            target.write_all(&buf[..n])?;
+            left -= n as u64;
+            ticker.tick()?;
+        }
+        // One tick per extent too: a file of many small extents has few chunks.
+        ticker.tick()?;
+        pos = end;
+    }
     Ok(())
 }
 
@@ -526,13 +621,11 @@ fn prepare_tree(
     ticker: &Ticker<'_>,
 ) -> Result<(), PrepareError> {
     DirBuilder::new().mode(0o700).create(to)?;
-    let mut entries: Vec<_> = fs::read_dir(from)?.collect::<Result<_, _>>()?;
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
+    for entry in read_sorted::<PrepareError>(from, ticker)? {
         ticker.tick()?;
         let (source, target) = (entry.path(), to.join(entry.file_name()));
         let meta = fs::symlink_metadata(&source)?;
-        if is_whiteout(&meta, &source) {
+        if is_whiteout(&meta, &source)? {
             continue;
         }
         let kind = meta.file_type();
@@ -615,22 +708,38 @@ fn depth(path: &Path) -> usize {
     path.components().count()
 }
 
+/// What [`apply`] did.
+#[derive(Debug)]
+pub struct Applied {
+    /// How many changes were applied.
+    pub count: usize,
+    /// Directories that could not be removed after the commit, with the reason. The changes are
+    /// in the project all the same; these still hold the replaced originals and are the user's to
+    /// delete.
+    pub retained: Vec<(PathBuf, String)>,
+}
+
 /// Applies `changes`, which `Policy` has accepted, to the project. `homes` says, for each write
 /// root, where its new content and the originals that are replaced go; roots that share a
 /// directory share one. `alive` is asked often while content is prepared and before anything in
 /// the project is touched; once the commit has started it is finished or rolled back, never
 /// abandoned.
 ///
-/// Returns how many changes were applied. On an error the project is as before unless
-/// [`ApplyError::restored`] is false.
+/// On an error the project is as before unless [`ApplyError::restored`] is false. A directory
+/// that cannot be removed after a successful commit is no error: it is reported in
+/// [`Applied::retained`].
 pub fn apply(
     changes: &[Change],
     homes: &[Home],
     alive: &dyn Fn() -> Result<(), Stop>,
-) -> Result<usize, ApplyError> {
+) -> Result<Applied, ApplyError> {
     let mut stagings: Vec<Staging> = Vec::new();
     let mut by_root: Vec<(PathBuf, usize)> = Vec::new();
-    let finish = |stagings: &[Staging]| stagings.iter().for_each(Staging::remove);
+    let finish = |stagings: &[Staging]| {
+        for staging in stagings {
+            let _ = staging.remove();
+        }
+    };
     for home in homes {
         if let Some(i) = stagings.iter().position(|s| s.real == home.dir) {
             by_root.push((home.root.clone(), i));
@@ -768,8 +877,10 @@ pub fn apply(
     })();
     match commit {
         Ok(()) => {
-            finish(&stagings);
-            Ok(count)
+            // The commit is done and stays so, whatever the cleanup says.
+            let retained =
+                stagings.iter().filter_map(|s| s.remove().map(|why| (s.real.clone(), why))).collect();
+            Ok(Applied { count, retained })
         }
         Err(e) => {
             let failed = roll_back(journal);
@@ -829,6 +940,7 @@ mod tests {
 
     thread_local! {
         pub(super) static FAIL_SYNC: Cell<bool> = const { Cell::new(false) };
+        pub(super) static FAIL_REMOVE: Cell<bool> = const { Cell::new(false) };
     }
 
     fn alive() -> Result<(), Stop> {
@@ -863,7 +975,7 @@ mod tests {
         fs::write(path, text).unwrap();
     }
 
-    fn apply_all(p: &Project) -> Result<usize, ApplyError> {
+    fn apply_all(p: &Project) -> Result<Applied, ApplyError> {
         let found = collect(&p.root, &p.upper, &alive).unwrap();
         assert!(found.unsupported.is_empty(), "{:?}", found.unsupported);
         apply(&found.changes, &p.homes(), &alive)
@@ -990,7 +1102,7 @@ mod tests {
         for sub in ["src", "out"] {
             changes.extend(collect(&p.root.join(sub), &upper(sub), &alive).unwrap().changes);
         }
-        assert_eq!(apply(&changes, &[home("src"), home("out")], &alive).unwrap(), 2);
+        assert_eq!(apply(&changes, &[home("src"), home("out")], &alive).unwrap().count, 2);
         assert!(p.root.join("src/new").exists() && p.root.join("out/new").exists());
         assert!(!p.apply.exists());
     }
@@ -1027,7 +1139,7 @@ mod tests {
         let mode = mode_of(&p.root);
         chmod(&p.root, 0o755);
         chmod(&p.upper, 0o755);
-        assert_eq!(result.unwrap(), 1);
+        assert_eq!(result.unwrap().count, 1);
         assert_eq!(mode, 0o555);
     }
 
@@ -1058,12 +1170,13 @@ mod tests {
     #[test]
     fn copying_a_large_file_looks_at_the_clock_between_chunks() {
         let p = project();
-        let big = fs::File::create(p.upper.join("big")).unwrap();
-        big.set_len(24 << 20).unwrap();
+        // Real data: the holes of a sparse file are not copied, so there would be no chunks.
+        fs::write(p.upper.join("big"), vec![7u8; 24 << 20]).unwrap();
         let found = collect(&p.root, &p.upper, &alive).unwrap();
         let copied = Cell::new(u64::MAX);
         let stop = || {
-            copied.set(fs::metadata(p.apply.join("new-0")).map_or(0, |m| m.len()));
+            // The length is set at once; what has been written is what is allocated.
+            copied.set(fs::metadata(p.apply.join("new-0")).map_or(0, |m| m.blocks() * 512));
             Err(Stop::CommandTimeout)
         };
         let error = apply(&found.changes, &p.homes(), &stop).unwrap_err();
@@ -1240,5 +1353,128 @@ mod tests {
         let change = &found.changes[0];
         let why = policy.refuse(change).unwrap().expect("refused");
         assert!(why.contains("protected"), "{why}");
+    }
+
+    #[test]
+    fn a_symbolic_link_is_not_judged_by_the_markers_of_its_target() {
+        let p = project();
+        // The link's target carries an overlay marker; the link itself carries none.
+        let target = p.root.parent().unwrap().join("target-file");
+        put(&target, "x");
+        if !mark(&target, "redirect", b"/a") {
+            return eprintln!("SKIPPED: no user xattrs here");
+        }
+        fs::create_dir_all(&p.upper).unwrap();
+        symlink(&target, p.upper.join("link")).unwrap();
+        let found = collect(&p.root, &p.upper, &alive).unwrap();
+        assert!(found.unsupported.is_empty(), "{:?}", found.unsupported);
+        assert_eq!(found.changes.len(), 1);
+        assert_eq!(found.changes[0].kind, Kind::Symlink(target));
+    }
+
+    #[test]
+    fn only_a_missing_attribute_or_missing_support_means_no_marker() {
+        for absent in [Errno::NODATA, Errno::NOTSUP] {
+            assert!(marker_is_absent(absent), "{absent:?}");
+        }
+        for broken in [Errno::IO, Errno::ACCESS, Errno::NOENT, Errno::STALE, Errno::NOMEM] {
+            assert!(!marker_is_absent(broken), "{broken:?}");
+        }
+        let p = project();
+        put(&p.upper.join("plain"), "x");
+        assert_eq!(xattr(&p.upper.join("plain"), "opaque").unwrap(), None);
+    }
+
+    #[test]
+    fn a_marker_that_cannot_be_read_stops_the_collection() {
+        if rustix::process::geteuid().is_root() {
+            return eprintln!("SKIPPED: root can read every attribute");
+        }
+        let p = project();
+        put(&p.upper.join("unreadable"), "x");
+        chmod(&p.upper.join("unreadable"), 0o000);
+        let result = collect(&p.root, &p.upper, &alive);
+        chmod(&p.upper.join("unreadable"), 0o644);
+        assert!(matches!(result, Err(CollectError::Io(_))), "{result:?}");
+    }
+
+    #[test]
+    fn enumerating_a_wide_directory_looks_at_the_clock_before_the_scan_is_over() {
+        let p = project();
+        for i in 0..200 {
+            put(&p.upper.join(format!("f{i:03}")), "x");
+        }
+        let cancelled = || Err(Stop::Cancelled);
+        let ticker = Ticker::new(&cancelled);
+        let mut out = Collected::default();
+        let result = walk(&p.root, &p.upper, Path::new(""), false, &mut out, &ticker);
+        assert!(matches!(result, Err(CollectError::Stop(Stop::Cancelled))), "{result:?}");
+        assert!(out.changes.is_empty(), "{} entries were handled after the whole scan", out.changes.len());
+
+        let copy = p.root.join("copy");
+        let result = prepare_tree(&p.upper, &copy, &mut HashMap::new(), true, &ticker);
+        assert!(matches!(result, Err(PrepareError::Stop(Stop::Cancelled))));
+        assert_eq!(count_files(&copy), 0, "files were copied after the whole scan");
+    }
+
+    #[test]
+    fn a_sparse_file_stays_sparse_with_its_length_and_content() {
+        let p = project();
+        let logical: u64 = 64 << 20;
+        let mut file = fs::File::create(p.upper.join("image")).unwrap();
+        file.set_len(logical).unwrap();
+        for (offset, byte) in [(0u64, 1u8), (logical / 2, 2), (logical - 4096, 3)] {
+            file.seek(io::SeekFrom::Start(offset)).unwrap();
+            file.write_all(&vec![byte; 4096]).unwrap();
+        }
+        drop(file);
+        let source = fs::metadata(p.upper.join("image")).unwrap();
+        if source.blocks() * 512 > logical / 4 {
+            return eprintln!("SKIPPED: this file system does not keep holes");
+        }
+        apply_all(&p).unwrap();
+        let copy = fs::metadata(p.root.join("image")).unwrap();
+        assert_eq!(copy.len(), logical);
+        assert!(copy.blocks() * 512 <= logical / 4, "{} bytes are allocated", copy.blocks() * 512);
+        let (a, b) = (fs::read(p.upper.join("image")).unwrap(), fs::read(p.root.join("image")).unwrap());
+        assert!(a == b, "the content differs");
+    }
+
+    #[test]
+    fn a_file_without_data_is_applied_with_its_length() {
+        let p = project();
+        fs::File::create(p.upper.join("hole")).unwrap().set_len(8 << 20).unwrap();
+        fs::File::create(p.upper.join("empty")).unwrap();
+        apply_all(&p).unwrap();
+        assert_eq!(fs::metadata(p.root.join("hole")).unwrap().len(), 8 << 20);
+        assert_eq!(fs::metadata(p.root.join("empty")).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_commit_whose_cleanup_fails_is_reported_with_the_directory_that_is_left() {
+        let p = project();
+        put(&p.root.join("a"), "old");
+        put(&p.upper.join("a"), "new");
+        FAIL_REMOVE.with(|f| f.set(true));
+        let result = apply_all(&p);
+        FAIL_REMOVE.with(|f| f.set(false));
+        let applied = result.unwrap();
+        assert_eq!(applied.count, 1);
+        // Committed, not rolled back, and the leftover is named with the reason.
+        assert_eq!(fs::read_to_string(p.root.join("a")).unwrap(), "new");
+        let [(dir, why)] = &applied.retained[..] else { panic!("{:?}", applied.retained) };
+        assert_eq!(dir, &p.apply);
+        assert!(why.contains("old-0") && why.contains("injected removal failure"), "{why}");
+        assert_eq!(fs::read_to_string(p.apply.join("old-0")).unwrap(), "old", "the original is still there");
+    }
+
+    #[test]
+    fn a_clean_commit_leaves_nothing_behind_and_reports_nothing() {
+        let p = project();
+        put(&p.root.join("a"), "old");
+        put(&p.upper.join("a"), "new");
+        let applied = apply_all(&p).unwrap();
+        assert!(applied.retained.is_empty(), "{:?}", applied.retained);
+        assert!(!p.apply.exists());
     }
 }

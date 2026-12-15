@@ -70,6 +70,7 @@ pub struct SandboxRuntime {
     /// Absolute `PATH` entries outside the project, for the program's `PATH`.
     path_dirs: Vec<PathBuf>,
     scan_entries: usize,
+    landlock_abi_cap: Option<u8>,
     landlock: OnceLock<Result<(), String>>,
     bwrap: OnceLock<Result<PathBuf, String>>,
     seq: AtomicU64,
@@ -155,6 +156,7 @@ impl SandboxRuntime {
             project_root,
             path_dirs,
             scan_entries: NATIVE_SCAN_ENTRIES,
+            landlock_abi_cap: None,
             landlock: OnceLock::new(),
             bwrap: OnceLock::new(),
             seq: AtomicU64::new(0),
@@ -162,20 +164,37 @@ impl SandboxRuntime {
         }
     }
 
+    // The checks of `landlock_ready` and `bwrap_ready` are cached, so a setter that changes what they
+    // look at must drop the result: it may be a failure of the old setting, or a success of it.
+
     pub fn set_helper(&mut self, helper: PathBuf) {
-        self.helper = helper;
+        if self.helper != helper {
+            self.helper = helper;
+            self.landlock.take();
+            self.bwrap.take();
+        }
     }
 
     pub fn set_bwrap(&mut self, bwrap: PathBuf) {
-        self.bwrap_path = Some(bwrap);
+        if self.bwrap_path.as_ref() != Some(&bwrap) {
+            self.bwrap_path = Some(bwrap);
+            self.bwrap.take();
+        }
     }
 
     pub fn set_stage_root(&mut self, root: PathBuf) {
-        self.stage_root = root;
+        if self.stage_root != root {
+            self.stage_root = root;
+            self.bwrap.take();
+        }
     }
 
     pub fn set_scan_entries(&mut self, entries: usize) {
         self.scan_entries = entries;
+    }
+
+    pub fn set_landlock_abi_cap(&mut self, abi: u8) {
+        self.landlock_abi_cap = Some(abi);
     }
 
     pub fn is_off(&self) -> bool {
@@ -357,10 +376,15 @@ impl SandboxRuntime {
             read_only: Vec::new(),
             scratch: Os::new(&scratch),
             net: Net::None,
+            landlock_abi_cap: self.landlock_abi_cap,
         };
         let roots = write_roots(sb);
         match chosen.backend {
             Backend::Landlock => {
+                // Before the scan: a `.ader` that appears during the call is taken for one the program
+                // planted. The first spill of a host whose state was not set up would be that. A state
+                // directory that cannot be had (a link, a file) is left to the scan, which protects it.
+                let _ = ader_hooks::state_dir(sb.root());
                 let found = scan(sb, &roots, self.scan_entries, true);
                 if let Some(why) = found.incomplete {
                     return Err(violation(
@@ -712,7 +736,11 @@ fn finish_staged(
         })
         .collect();
     match stage::apply(&changes, &homes, alive) {
-        Ok(applied) => Ok(Outcome { applied, ..Outcome::default() }),
+        Ok(applied) => Ok(Outcome {
+            applied: applied.count,
+            hint: retained_hint(&applied.retained),
+            ..Outcome::default()
+        }),
         Err(e) if e.restored => match e.stopped {
             Some(stop) => stopped(stop, top),
             None => Err(not_applied(&e.message)),
@@ -723,6 +751,20 @@ fn finish_staged(
             e.kept.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
         ))),
     }
+}
+
+/// What to tell about leftovers of a commit that went through: the changes are applied, but the
+/// directory with the replaced originals could not be removed.
+fn retained_hint(retained: &[(PathBuf, String)]) -> Option<String> {
+    if retained.is_empty() {
+        return None;
+    }
+    let list: Vec<String> = retained.iter().map(|(dir, why)| format!("{} ({why})", dir.display())).collect();
+    Some(format!(
+        "the program's changes WERE applied, but ader could not remove what it set aside while applying them: {}. \
+         Those directories hold the replaced original files; delete them by hand when you do not need them.",
+        list.join(", ")
+    ))
 }
 
 /// The result of searching write roots for protected paths.
@@ -1048,6 +1090,42 @@ mod tests {
 
     thread_local! {
         pub(super) static FAIL_SETUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn a_setter_drops_the_cached_readiness_only_when_the_probe_input_changes() {
+        let runtime = || {
+            SandboxRuntime::new(
+                SandboxBackend::Auto,
+                PathBuf::from("/nonexistent-project"),
+                PathBuf::from("/nonexistent-helper"),
+                Some(PathBuf::from("/nonexistent-bwrap")),
+                Vec::new(),
+            )
+        };
+        let probed = |r: &SandboxRuntime| (r.landlock.get().is_some(), r.bwrap.get().is_some());
+        let mut r = runtime();
+        let _ = (r.landlock_ready(), r.bwrap_ready());
+        assert_eq!(probed(&r), (true, true));
+
+        // The same value: the results stay.
+        r.set_helper(PathBuf::from("/nonexistent-helper"));
+        r.set_bwrap(PathBuf::from("/nonexistent-bwrap"));
+        let same_root = r.stage_root.clone();
+        r.set_stage_root(same_root);
+        assert_eq!(probed(&r), (true, true));
+
+        // Another bubblewrap or staging root: only its result goes.
+        r.set_bwrap(PathBuf::from("/nonexistent-other-bwrap"));
+        assert_eq!(probed(&r), (true, false));
+        let _ = r.bwrap_ready();
+        r.set_stage_root(PathBuf::from("/nonexistent-stage"));
+        assert_eq!(probed(&r), (true, false));
+
+        // Another helper: both go.
+        let _ = r.bwrap_ready();
+        r.set_helper(PathBuf::from("/nonexistent-other-helper"));
+        assert_eq!(probed(&r), (false, false));
     }
 
     #[test]

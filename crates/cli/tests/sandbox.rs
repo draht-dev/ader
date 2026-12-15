@@ -367,3 +367,51 @@ fn config_and_git_directory_cannot_be_planted_at_the_project_root() {
         assert_eq!(code(&r), 0, "{backend:?}: {r}");
     });
 }
+
+#[test]
+fn native_landlock_refuses_unix_sockets_where_it_cannot_scope_them() {
+    if !on_path("perl") {
+        eprintln!("SKIPPED: `perl` is not on PATH");
+        return;
+    }
+    if let Some(why) = landlock_problem() {
+        eprintln!("SKIPPED landlock backend: {why}");
+        return;
+    }
+    let create = "use Socket; socket(S, PF_UNIX, SOCK_STREAM, 0) or exit 8; exit 0";
+    let pair = "use Socket; socketpair(A, B, PF_UNIX, SOCK_STREAM, 0) or exit 9; exit 0";
+    // ABI 8 is the newest one without `ResolveUnix`; a program there could reach a daemon socket
+    // such as Docker's, so it cannot create one. ABI 9 can scope them, and is left alone.
+    for (cap, creates) in [(3, false), (8, false), (9, true), (10, true)] {
+        let f = Fixture::new();
+        let h = host(f.root(), SandboxBackend::Landlock, |c| c.allow.exec = vec!["perl".into()])
+            .with_landlock_abi_cap(cap);
+        let r = call(&h, json!({"cmd": "perl", "args": ["-e", create]})).unwrap();
+        assert_eq!(code(&r) == 0, creates, "ABI {cap}: socket(AF_UNIX): {r}");
+        if !creates {
+            assert_eq!(code(&r), 8, "ABI {cap}: {r}");
+        }
+        // A pair has no name and reaches nothing outside; build tools use it.
+        let r = call(&h, json!({"cmd": "perl", "args": ["-e", pair]})).unwrap();
+        assert_eq!(code(&r), 0, "ABI {cap}: socketpair(AF_UNIX): {r}");
+        // The network stays closed at every ABI.
+        let inet = "use Socket; socket(S, PF_INET, SOCK_STREAM, 0) or exit 7; exit 0";
+        let r = call(&h, json!({"cmd": "perl", "args": ["-e", inet]})).unwrap();
+        assert_eq!(code(&r), 7, "ABI {cap}: {r}");
+    }
+}
+
+#[test]
+fn a_standalone_host_spills_its_first_output_without_the_cli_preparing_state() {
+    // The CLI creates `.ader/` before the first call; an embedder may not. The first spill
+    // creates it, and the native backend must not take that for a directory the program planted.
+    each_backend(|backend| {
+        let f = Fixture::new();
+        assert!(!f.root().join(".ader").exists());
+        let h = host(f.root(), backend, |_| {});
+        let r = sh(&h, "i=0; while [ $i -lt 20000 ]; do echo line-$i-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; i=$((i+1)); done");
+        assert_eq!(code(&r), 0, "{backend:?}: {r}");
+        assert!(r["full_output"].as_str().is_some(), "{backend:?}: expected a spill file: {}", r["stderr"]);
+        assert!(f.root().join(".ader").is_dir());
+    });
+}

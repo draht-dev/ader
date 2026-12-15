@@ -99,4 +99,9 @@ pub struct Spec {
     /// Readable and writable private directory of this call, outside the project.
     pub scratch: Os,
     pub net: Net,
+    /// Native backend: act as if the kernel enforced at most this Landlock ABI. Only restricts
+    /// further (UNIX sockets are refused below ABI 9); tests use it to take the path older kernels
+    /// take, since a kernel cannot be downgraded.
+    #[serde(default)]
+    pub landlock_abi_cap: Option<u8>,
 }

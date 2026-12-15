@@ -107,6 +107,7 @@ mod tests {
             read_only: vec![Os::new("/work/project/.git")],
             scratch: Os::new("/cache/scratch"),
             net: Net::None,
+            landlock_abi_cap: None,
         };
         let a = args(&spec, Path::new("/opt/ader"), Some(&PathBuf::from("/cache/job.json")));
         let at =

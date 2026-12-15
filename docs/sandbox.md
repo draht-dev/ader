@@ -13,11 +13,17 @@ to stop it from:
 
 * writing anywhere but the `[allow] write` paths, and inside them, the protected paths
   (`.git/`, `.ader/`, `ader.toml`, git hooks directories and included config files, entries named
-  `HEAD`, `commondir`, `gitdir`), also through hard links, symlinks and renames;
+  `HEAD`, `commondir`, `gitdir`), also through hard links, symlinks and renames. The global
+  configuration (the file named in [config.md](config.md) and the directory it lives in) is
+  protected the same way wherever the project is and whatever `allow.write` says, also when the
+  project reaches it through a symlink;
 * reading anything but the `[allow] read` paths and the system files programs need to run
   (this includes other processes' `/proc/<pid>/environ` and `mem`, `~/.ssh`, `~/.config`);
 * seeing ader's environment (API key) or inheriting `PATH` with relative or project entries;
-* using the network (all of it, for now);
+* using the network (all of it, for now), which includes any daemon that is reachable through a
+  UNIX socket (Docker's, an ssh-agent): bubblewrap does not mount those, and native Landlock
+  scopes them from ABI 9 on and, below it, refuses to create UNIX sockets at all (see the table
+  and the known limits);
 * attacking the confinement itself: `ptrace`, `mount`, new namespaces, `bpf`, kernel modules;
 * outliving the call, for example through `setsid`.
 
@@ -80,10 +86,10 @@ not weaken `backend` (no `off` over an enforcing global value, no switch away fr
 | | native (`landlock`) | `bwrap` (staging) |
 |---|---|---|
 | file system | Landlock ruleset, ABI 3 required | empty mount namespace built by bubblewrap; the project is an overlay whose changes land in a staging directory and are applied after the call |
-| network | seccomp (no non-`AF_UNIX` sockets); Landlock TCP (ABI 4+) | `--unshare-net` plus the same seccomp filter |
+| network | seccomp (no non-`AF_UNIX` sockets, and below Landlock ABI 9 no `socket(AF_UNIX)` either); Landlock TCP (ABI 4+) | `--unshare-net` plus the same seccomp filter |
 | processes | not isolated; Landlock signal scope (ABI 6+) | own PID namespace: nothing outside is visible, all die with the first process |
 | `/proc` | only a few harmless files and the program's own `/proc/<pid>` | a private `/proc` of the PID namespace |
-| pathname UNIX sockets | blocked with ABI 9+, reachable below it | not mounted, unreachable |
+| pathname UNIX sockets | Landlock denies `connect` to them with ABI 9+; below it seccomp refuses `socket(AF_UNIX)` (`socketpair` stays allowed) | not mounted, unreachable |
 | protected paths | split write grants, detection after the call | validated before anything is applied |
 | write without read | enforced (write-only grants) | not possible: refused |
 | seccomp | yes | yes (applied by the inner helper) |
@@ -162,7 +168,9 @@ against); `HOME` and `TMPDIR` are the scratch directory; `TERM=dumb`. ader itsel
 helper with an empty environment, so a secret does not even pass through it.
 
 **seccomp** (deny-list, answers `EPERM`): `socket` and `socketpair` for every family but
-`AF_UNIX`; `ptrace`, `process_vm_*`, `pidfd_getfd`, `kcmp`; `mount`, `umount2`, `pivot_root`,
+`AF_UNIX`, and, on the native backend when Landlock enforces an ABI below 9 (it cannot scope
+UNIX sockets there), `socket(AF_UNIX, ...)` as well (`socketpair` stays: it has no name and
+connects nothing outside the program's own processes, and build tools use it); `ptrace`, `process_vm_*`, `pidfd_getfd`, `kcmp`; `mount`, `umount2`, `pivot_root`,
 `chroot` and the new mount API; `unshare`, `setns` and `clone` with a namespace flag;
 `init_module`, `finit_module`, `delete_module`, `kexec_*`; `add_key`, `request_key`, `keyctl`;
 `bpf`, `perf_event_open`, `userfaultfd`; `open_by_handle_at`, `name_to_handle_at`; `swapon`,
@@ -202,7 +210,11 @@ configuration names (`gitconfig.rs`).
    `user.overlay.whiteout`) and opaque directories (`user.overlay.opaque` = `y`). A directory
    that is new or replaces something is one change that brings its **whole subtree** along. A
    batch with a `redirect` or `metacopy` xattr anywhere, a device file, a socket or a pipe is
-   **rejected as a whole**, never guessed.
+   **rejected as a whole**, never guessed. Markers are read from the entry itself (a symlink is
+   not judged by its target). A marker that cannot be read is an error that stops the call: only
+   "no such attribute" and "attributes not supported here" (a file system without `user.*`
+   attributes cannot hold markers) mean no marker. Large directories are listed with the
+   cancel and deadline checks running.
 3. **Every** change is checked against the whole policy: inside a write root, no protected
    name anywhere in the path (also inside a replaced subtree), no touch of git-config-named
    paths, no symlinked parent. Anything an existing directory loses by a removal, a replacement
@@ -219,7 +231,8 @@ configuration names (`gitconfig.rs`).
    same call stay links. *Commit*: only renames. An original that is replaced or removed is
    moved aside into the same directory, not deleted; a journal records each step. Any error
    rolls everything back. Only after the whole batch succeeded are the moved-aside originals
-   deleted. Directory mode changes, including that of a write root itself, are journaled with the complete
+   deleted (failing to do that is reported, see the known limits, and never undoes the commit).
+   Directory mode changes, including that of a write root itself, are journaled with the complete
    original mode (set-id and sticky bits too) and come around the content: a directory that
    ends up read-only is made so after what is inside it is in place (deepest first), one that
    becomes fully accessible before it. New directories get their mode last. If rolling back itself fails, the
@@ -334,11 +347,22 @@ body, so a host-side edit cannot interleave with staging and its apply step. The
   process of ader at the same time cannot. Changes are not visible to the project until the end.
 * Native cannot hide other processes: `/proc` is closed, but a program can signal a process of
   the same user below ABI 6.
-* Below ABI 9, native lets a program reach pathname UNIX sockets (docker, ssh-agent).
+* Below Landlock ABI 9, the
+  native backend cannot scope pathname UNIX sockets, so seccomp refuses to create any UNIX
+  socket: a program cannot reach the Docker daemon or an ssh-agent, which could write outside
+  the allowlist on its behalf. The price: a program that needs a UNIX socket of its own (a build
+  tool that talks to a local daemon it starts) fails there with `EPERM`; use the bubblewrap
+  backend, or a newer kernel. `socketpair` works at every ABI. Above the bar the native backend
+  allows the sockets and Landlock refuses `connect` to paths outside the grants.
 * Resource limits (CPU, memory, disk, process count) are not part of this change (#16). A
   staged call that writes a lot fills the staging directory's file system.
-* Staged files are copied densely: holes of a sparse file are not preserved, so a sparse file
-  takes its full size in the staging directory and in the project after the apply.
+* Staged files keep their holes: apply copies the data extents (`SEEK_DATA`/`SEEK_HOLE`) and
+  sets the logical length, so a sparse file does not grow when it is applied. The overlay's own
+  upper directory is the program's, and a file system that does not track holes reports one
+  extent (the file is then copied whole).
+* If ader cannot remove the directory with the replaced originals after a successful apply,
+  the call still succeeds: the result's `sandbox_hint` says the changes were applied and names
+  the directory that is left.
 * The helper is the running executable. Replacing the ader binary during a run can break `exec`.
 * cgroup-based cleanup of the native backend is implemented but **not verified** on any host
   used so far.

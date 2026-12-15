@@ -7,6 +7,7 @@ use landlock::{
     Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, Scope, ABI,
 };
 
+use crate::seccomp::UnixSockets;
 use crate::spec::Spec;
 use crate::{DEVICE_FILES, PROC_FILES, SYSTEM_READ};
 
@@ -17,15 +18,31 @@ use crate::{DEVICE_FILES, PROC_FILES, SYSTEM_READ};
 /// name). On an older kernel the backend is not weakened but unavailable.
 pub const MIN_ABI: ABI = ABI::V3;
 
+/// The first ABI that can refuse `connect(2)` to a pathname UNIX socket (`ResolveUnix`). Below it a
+/// program could reach the Docker or an ssh-agent socket the user can open, so seccomp refuses to
+/// create UNIX sockets instead (see [`unix_sockets`]).
+const RESOLVE_UNIX_ABI: ABI = ABI::V9;
+
+/// What seccomp must do about UNIX sockets when Landlock enforces `abi`: where Landlock cannot
+/// scope them, they cannot be created.
+pub fn unix_sockets(abi: ABI) -> UnixSockets {
+    if abi >= RESOLVE_UNIX_ABI {
+        UnixSockets::Allowed
+    } else {
+        UnixSockets::Denied
+    }
+}
+
 /// What a write grant gives: everything that changes the tree, but no reading. Reading is the
 /// business of the read list, so that `read` and `write` stay independent.
 fn write_only() -> BitFlags<AccessFs> {
     AccessFs::from_all(MIN_ABI) & !AccessFs::from_read(MIN_ABI)
 }
 
-/// Restricts the calling thread, and everything it starts, to the rules of `spec`. Fails when
-/// the kernel is older than [`MIN_ABI`].
-pub fn restrict(spec: &Spec) -> Result<(), String> {
+/// Restricts the calling thread, and everything it starts, to the rules of `spec`, and returns
+/// the ABI that is enforced (at most the one in `spec.landlock_abi_cap`). Fails when the kernel is
+/// older than [`MIN_ABI`].
+pub fn restrict(spec: &Spec) -> Result<ABI, String> {
     let all = AccessFs::from_all(MIN_ABI);
     // Newer features are used when the kernel has them: pathname UNIX sockets (V9), TCP (V4),
     // signals to and abstract sockets of processes outside the sandbox (V6).
@@ -79,7 +96,8 @@ pub fn restrict(spec: &Spec) -> Result<(), String> {
     if status.ruleset == RulesetStatus::NotEnforced {
         return Err("Landlock is not enforced on this kernel".into());
     }
-    Ok(())
+    let abi = ABI::from(status.landlock);
+    Ok(spec.landlock_abi_cap.map_or(abi, |cap| abi.min(ABI::from(i32::from(cap)))))
 }
 
 /// Whether this kernel can enforce [`MIN_ABI`], decided by creating (not applying) a ruleset.
@@ -90,4 +108,19 @@ pub fn supported() -> Result<(), String> {
         .and_then(|r| r.create())
         .map(drop)
         .map_err(|e| format!("Landlock ABI 3 (Linux 6.2) or newer is required: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unix_sockets_are_refused_below_the_abi_that_can_scope_them() {
+        for abi in [ABI::Unsupported, ABI::V3, ABI::V4, ABI::V5, ABI::V6, ABI::V7, ABI::V8] {
+            assert_eq!(unix_sockets(abi), UnixSockets::Denied, "{abi:?}");
+        }
+        for abi in [ABI::V9, ABI::V10] {
+            assert_eq!(unix_sockets(abi), UnixSockets::Allowed, "{abi:?}");
+        }
+    }
 }
