@@ -419,4 +419,25 @@ mod tests {
         let (calls, dropped) = p.take_calls();
         assert_eq!((calls.len(), dropped), (MAX_PENDING_CALLS, 3));
     }
+
+    #[test]
+    fn reported_calls_equal_the_audit_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = pipeline(dir.path(), 1);
+        let big = Call { function: "t.f", log_args: json!({"text": "a".repeat(5000)}), truncate: &[] };
+        let secret = Call { function: "t.f", log_args: json!({"path": "topsecret-value"}), truncate: &[] };
+        for c in [&big, &secret] {
+            p.run(c, || Ok(()), |()| Ok(()), |()| Ok(json!(1))).unwrap();
+        }
+        let (calls, _) = p.take_calls();
+        let logged = log_lines(dir.path());
+        assert_eq!(calls.len(), logged.len());
+        for (call, line) in calls.iter().zip(&logged) {
+            assert_eq!(call.args, line["args"]);
+            assert_eq!(call.function, line["function"]);
+            assert_eq!(call.duration_ms, line["duration_ms"]);
+        }
+        assert_eq!(calls[0].args, json!({"omitted": "arguments too large to log"}));
+        assert_eq!(calls[1].args, json!({"path": MARKER}));
+    }
 }
