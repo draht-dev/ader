@@ -122,13 +122,25 @@ provably gone: ader keeps the file open, unlinks the name only while it still re
 file, and refunds only when no link is left, so a hard link, a rename or a move keeps the bytes
 charged. The task's spill directory is scratch
 space: whatever is in it is removed when the task ends, and nothing outside it is touched. The
-removal walks from the project root down through `.ader` and `tmp` to the task directory with
-directory descriptors (each opened relative to the one before, never through a link), and removes
-by `unlinkat` relative to them, so a link swapped in for `.ader` or `tmp` while it runs leads
-nowhere, a link anywhere on the way means nothing is removed, and a link inside is removed as a
-link, its target untouched. Directories the user cannot read or write (a program's `chmod 0500`)
-are made accessible to their owner first. What still cannot be removed is recorded as one
-`@cleanup` line in the audit log (on stderr when the log is off); it is never dropped silently.
+guarantee, exactly:
+
+- The project root is opened once when the task begins and that descriptor is held; the removal
+  starts from it and never resolves the project's path again, so renaming the project and putting
+  a link in its place leads nowhere. `.ader`, `tmp` and the task directory are opened relative to
+  it with `O_NOFOLLOW`, and everything is removed by `unlinkat` relative to descriptors.
+- No link is followed: a link on the way means nothing is removed, a link inside is removed as a
+  link and its target is untouched.
+- It stays on one file system, like `rm --one-file-system`: a directory on another device, or
+  one with another mount id (a bind mount; the mount id is read on Linux 5.8 and later, elsewhere
+  only the device is compared and a same-device bind mount cannot be recognized), is neither
+  entered, changed nor removed.
+- Directories nested deeper than 256 levels are left alone.
+- Directories the user cannot read or write (a program's `chmod 0500` or `0000`) are made
+  accessible to their owner first, through a pinned descriptor (Linux only; elsewhere they are
+  reported instead).
+- Whatever is left, for any of these reasons, is reported once, with a path that has the
+  registered secrets redacted, as one `@cleanup` line in the audit log, or on stderr when the log
+  is off, full or unusable; a project root that cannot be opened is reported the same way.
 Numbers that spell a registered secret, in either the
 JSON or the JavaScript rendering, are redacted in results, in the audit log and in the generated
 `omitted_bytes`.

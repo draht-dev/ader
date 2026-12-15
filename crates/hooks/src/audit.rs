@@ -155,21 +155,22 @@ impl AuditLog {
     /// [`AuditLog::record`] with every field of the finished line checked against `redactor`'s
     /// secrets: the strings and the numbers the host generated (`duration_ms`, `result_bytes`)
     /// too, as the last step before the line is written.
-    pub fn record_with(&self, entry: &AuditEntry, redactor: &Redactor) {
-        let Ok(mut line) = serde_json::to_string(&Line::new(entry, redactor)) else { return };
+    /// True when the line reached the log; false when the log is full, off or unusable.
+    pub fn record_with(&self, entry: &AuditEntry, redactor: &Redactor) -> bool {
+        let Ok(mut line) = serde_json::to_string(&Line::new(entry, redactor)) else { return false };
         if line.len() > MAX_ENTRY_BYTES {
             let mut slim = entry.clone();
             slim.args = json!({"omitted": "arguments too large to log"});
-            let Ok(slim_line) = serde_json::to_string(&Line::new(&slim, redactor)) else { return };
+            let Ok(slim_line) = serde_json::to_string(&Line::new(&slim, redactor)) else { return false };
             line = slim_line;
         }
         line.push('\n');
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if state.full || state.disabled.is_some() {
-            return;
+            return false;
         }
         if state_dir(&self.root).is_err() {
-            return;
+            return false;
         }
         let file = open_regular(OpenOptions::new().create(true).append(true).mode(0o600), &self.path);
         let mut file = match file {
@@ -183,7 +184,7 @@ impl AuditLog {
                         self.path.display()
                     ));
                 }
-                return;
+                return false;
             }
         };
         if state.written + line.len() as u64 + FULL_LINE_RESERVE > self.limit {
@@ -194,11 +195,13 @@ impl AuditLog {
             });
             let _ = file.write_all(format!("{closing}\n").as_bytes());
             state.full = true;
-            return;
+            return false;
         }
         if file.write_all(line.as_bytes()).is_ok() {
             state.written += line.len() as u64;
+            return true;
         }
+        false
     }
 }
 

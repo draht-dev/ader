@@ -8,6 +8,8 @@ mod pipeline;
 mod redact;
 mod state;
 mod teardown;
+#[cfg(test)]
+mod teardown_tests;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

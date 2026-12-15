@@ -4,13 +4,14 @@ use std::collections::hash_map::RandomState;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rustix::fs::OFlags;
+use rustix::fs::{openat, Mode, OFlags, CWD};
 
 const STATE_DIR: &str = ".ader";
 
@@ -92,6 +93,9 @@ impl SpillBudget {
 #[derive(Debug)]
 pub struct TaskSpills {
     root: PathBuf,
+    /// The project root, opened when the task began and held until it ends: teardown starts from
+    /// this descriptor, so a rename of the project and a link put in its place lead nowhere.
+    root_fd: io::Result<OwnedFd>,
     dir: OnceLock<io::Result<PathBuf>>,
     cleaned: AtomicBool,
     budget: SpillBudget,
@@ -101,6 +105,8 @@ impl TaskSpills {
     pub fn new(root: &Path) -> Self {
         Self {
             root: root.to_owned(),
+            root_fd: openat(CWD, root, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
+                .map_err(io::Error::from),
             dir: OnceLock::new(),
             cleaned: AtomicBool::new(false),
             budget: SpillBudget::new(DEFAULT_SPILL_BUDGET),
@@ -193,12 +199,17 @@ impl TaskSpills {
     /// links. Directories without owner access are made accessible first. What still could not be
     /// removed is returned, one line each, for the caller to report.
     pub fn cleanup(&self) -> Vec<String> {
+        // Not initialized for a task that never used it: nothing is done, and a later call, after
+        // the first file, still removes it.
+        let Some(Ok(dir)) = self.dir.get() else { return Vec::new() };
         if self.cleaned.swap(true, Ordering::SeqCst) {
             return Vec::new();
         }
-        // Not initialized for a task that never used it.
-        let Some(Ok(dir)) = self.dir.get() else { return Vec::new() };
-        crate::teardown::remove_task_dir(&self.root, dir)
+        let Some(name) = dir.file_name() else { return Vec::new() };
+        match &self.root_fd {
+            Ok(root) => crate::teardown::remove_task_dir(root, name),
+            Err(e) => vec![format!("cannot open the project root {}: {e}", self.root.display())],
+        }
     }
 }
 

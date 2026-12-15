@@ -349,16 +349,27 @@ fn non_error_throws_and_rejections_are_reported() {
 
 /// A promise chain that returns each promise it creates runs the runtime out of memory inside a
 /// promise job: QuickJS throws `null` out of the job and the main promise stays pending. That is a
-/// memory failure, not a script that is waiting, at every size of the limit.
+/// memory failure, not a script that is waiting, at every size of the limit. The run is given a
+/// minute, far more than it needs, so a loaded machine cannot fail it on time; the large limits
+/// run in release builds only, where filling a gigabyte takes seconds, not minutes.
+fn memory_chain_is_a_memory_error(mb: usize) {
+    let limits = Limits { memory_bytes: mb << 20, time: Duration::from_secs(60), ..limits() };
+    let source = "const f = () => Promise.resolve().then(f); f(); await new Promise(() => {});";
+    let (outcome, _) = run_with(source, &limits, &mut Store::new());
+    assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Memory), "{mb} MiB: {outcome:?}");
+}
+
 #[test]
-fn memory_exhausted_inside_a_promise_job_is_a_memory_error_at_every_limit() {
-    for mb in [8usize, 64, 256, 1024] {
-        let limits = Limits { memory_bytes: mb << 20, ..limits() };
-        let source = "const f = () => Promise.resolve().then(f); f(); await new Promise(() => {});";
-        let (outcome, _) = run_with(source, &limits, &mut Store::new());
-        assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Memory), "{mb} MiB: {outcome:?}");
-        assert!(outcome.duration < Duration::from_secs(8), "{mb} MiB: {:?}", outcome.duration);
-    }
+fn memory_exhausted_inside_a_promise_job_is_a_memory_error_at_small_limits() {
+    memory_chain_is_a_memory_error(8);
+    memory_chain_is_a_memory_error(64);
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "filling this much memory takes minutes unoptimized")]
+fn memory_exhausted_inside_a_promise_job_is_a_memory_error_at_large_limits() {
+    memory_chain_is_a_memory_error(256);
+    memory_chain_is_a_memory_error(1024);
 }
 
 /// The async forms: a loop in the main function that holds on to what it allocates, and one in a

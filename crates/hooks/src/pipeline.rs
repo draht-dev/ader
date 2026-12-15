@@ -408,26 +408,30 @@ impl Pipeline {
 
 impl Drop for Pipeline {
     /// Removes the task's output directory; what could not be removed goes to the audit log as one
-    /// `@cleanup` line each (to stderr when the log is off), so a file left behind is never silent.
+    /// `@cleanup` line each, and to stderr when there is no log or it cannot take the line, so a
+    /// file left behind is never silent. Secrets are redacted on both paths.
     fn drop(&mut self) {
-        for problem in self.spills.cleanup() {
-            let Some(log) = &self.log else {
+        let first = self.last_seq.load(Ordering::SeqCst) + 1;
+        for (offset, problem) in self.spills.cleanup().into_iter().enumerate() {
+            let problem = self.redactor.redact_str(&problem).into_owned();
+            let written = self.log.as_ref().is_some_and(|log| {
+                log.record_with(
+                    &AuditEntry {
+                        time: now_rfc3339(),
+                        seq: first + offset as u64,
+                        function: "@cleanup".into(),
+                        args: json!({ "error": problem }),
+                        outcome: Outcome::Error,
+                        rule: None,
+                        duration_ms: 0,
+                        result_bytes: 0,
+                    },
+                    &self.redactor,
+                )
+            });
+            if !written {
                 eprintln!("ader: cleaning up the task's output files: {problem}");
-                continue;
-            };
-            log.record_with(
-                &AuditEntry {
-                    time: now_rfc3339(),
-                    seq: self.last_seq.load(Ordering::SeqCst) + 1,
-                    function: "@cleanup".into(),
-                    args: json!({ "error": problem }),
-                    outcome: Outcome::Error,
-                    rule: None,
-                    duration_ms: 0,
-                    result_bytes: 0,
-                },
-                &self.redactor,
-            );
+            }
         }
     }
 }
