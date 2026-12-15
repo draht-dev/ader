@@ -6,7 +6,7 @@ const rows = [];
 for (const f of process.argv.slice(2)) {
   const model = (readFileSync(f.replace(/results\.tsv$/, "meta.txt"), "utf8").match(/model=(\S+)/) ?? [])[1] ?? "?";
   const src = existsSync(f + ".rescored") ? f + ".rescored" : f;
-  const [head, ...lines] = readFileSync(src, "utf8").trim().split("\n");
+  const [head, ...lines] = readFileSync(src, "utf8").replace(/\n+$/, "").split("\n");
   const cols = head.split("\t");
   for (const l of lines) {
     const v = l.split("\t"); if (v.length < cols.length) continue;
@@ -36,7 +36,7 @@ const cache = [];
 for (const f of process.argv.slice(2)) {
   const c = f.replace(/results\.tsv$/, "cache.tsv"); if (!existsSync(c)) continue;
   const model = rows.find((r) => r.src === f)?.model ?? "?";
-  const [head, ...lines] = readFileSync(c, "utf8").trim().split("\n"); const cols = head.split("\t");
+  const [head, ...lines] = readFileSync(c, "utf8").replace(/\n+$/, "").split("\n"); const cols = head.split("\t");
   for (const l of lines) { const v = l.split("\t"); if (v.length >= 4) cache.push({ ...Object.fromEntries(cols.map((k, i) => [k, v[i]])), model }); }
 }
 if (cache.length) {

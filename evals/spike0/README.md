@@ -96,7 +96,8 @@ mode a mock replaces an inherited key. `selftest-ader.sh` asserts it with a `bun
 
 **Dollar guard.** A model whose cost is unknown (not in ader's price table, none reported by the provider) adds 0 to the
 running total, so the budget cannot stop anything. `run.sh` then prints `UNMETERED: ...` at once and exits 4 after the first
-such run; `gate.sh` stops there too (exit 2, table of what ran). `ALLOW_UNMETERED_COST=1` runs on (`ADER_TOKENS` still limits each run).
+such run; `gate.sh` stops there too (exit 2, table of what ran). `ALLOW_UNMETERED_COST=1` (exactly 1) runs on (`ADER_TOKENS` still limits each run).
+Either gate stage that ends on a stop (dollar budget, unknown cost) makes `gate.sh` exit 2 ("INCOMPLETE"); after a main-stage stop or with no money left the B stage is not started, and `run.sh` never starts a run once the budget is used up. Task setup, checks and the mock run without provider credentials. Failed attempts that were retried and billed are logged as `failed_call` lines and counted in the totals and in `budget.tokens`.
 
 **Columns.** `results.tsv` has a last column `budget_tokens`: what ader counted against `budget.tokens` (the summary's
 `tokens_used`: cache writes and provider totals included, billed failed calls included). The gate table uses it.

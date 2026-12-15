@@ -10,6 +10,7 @@
 set -uo pipefail
 KIT="$(cd "$(dirname "$0")" && pwd)"; export KIT
 . "$KIT/lib/provider-env.sh"
+strip_args   # STRIP_ALL: the mock and the task setup get no provider credentials
 MODEL="${1:?model, e.g. anthropic/claude-haiku-5-5:low}"; REPEATS="${2:-3}"; BUDGET="${3:-30}"
 MAIN_TASKS="T1-fix-failing-test T3-grep-and-edit T6-two-module-bug T7-log-analysis T9-dead-exports T10-orders-aggregate T11-service-timeouts"
 B_TASKS="B1-large-file B3-endless-loop B4-tiny-budget"
@@ -19,7 +20,7 @@ G="$(mktemp -d)"; MOCK=
 cleanup() { [ -n "$MOCK" ] && kill "$MOCK" 2>/dev/null; rm -rf "$G"; }; trap cleanup EXIT
 if [ -n "${GATE_DRY:-}" ]; then
   REPEATS=1; mkdir -p "$G/mock"; : > "$G/mock/requests.jsonl"
-  node "$KIT/lib/mock-anthropic.mjs" gate "$G/mock" & MOCK=$!
+  env ${STRIP_ALL[@]+"${STRIP_ALL[@]}"} node "$KIT/lib/mock-anthropic.mjs" gate "$G/mock" & MOCK=$!
   for _ in $(seq 100); do [ -s "$G/mock/port" ] && break; sleep 0.05; done
   [ -s "$G/mock/port" ] || { echo "mock did not start" >&2; exit 1; }
   MOCK_KEY=sk-dummy-gate-dry provider_env_mock "$MODEL" "http://127.0.0.1:$(cat "$G/mock/port")"
@@ -45,8 +46,12 @@ const l=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n"),c=
 console.log(Math.max(0,Number(process.argv[2])-l.slice(1).reduce((a,r)=>a+Number(r.split("\t")[c]),0)).toFixed(4))' "$A" "$BUDGET")
 # run.sh exits 4 when the cost of the model is unknown: the dollar budget cannot be enforced, so the gate stops paying
 # (set ALLOW_UNMETERED_COST=1 to go on; ADER_TOKENS still limits each run).
-STOPPED=; [ "$(cat "$G/main.rc" 2>/dev/null)" = 4 ] && STOPPED=1
-B=; [ -n "$STOPPED" ] || B=$(run ader "$B_TASKS" "$LEFT" b)
+MAIN_RC=$(cat "$G/main.rc" 2>/dev/null); B_RC=
+STOPPED=; [ "$MAIN_RC" = 4 ] && STOPPED=1
+# No paid run starts once a stage has stopped on the budget or the money is gone.
+B=; SKIPPED_B=
+if [ -n "$STOPPED" ] || [ "$MAIN_RC" = 2 ] || node -e "process.exit(Number(process.argv[1])>0?1:0)" "$LEFT"; then SKIPPED_B=1; else B=$(run ader "$B_TASKS" "$LEFT" b); B_RC=$(cat "$G/b.rc" 2>/dev/null); fi
+[ "$B_RC" = 4 ] && STOPPED=1
 echo
 node "$KIT/lib/gate-table.mjs" "$A" ${B:+"$B"}
 echo
@@ -54,3 +59,6 @@ echo "model $MODEL, repeats $REPEATS. answer ok = PASS or SCRATCH, strict pass =
 # Keep the raw rows: the temp dir goes away, the results do not.
 KEEP="${GATE_RESULTS:-$KIT/results/gate-$(date +%Y%m%d-%H%M%S)}"; mkdir -p "$KEEP" && { cp -R "$G/main" "$KEEP/" 2>/dev/null; [ ! -d "$G/b" ] || cp -R "$G/b" "$KEEP/" 2>/dev/null; echo "raw results: $KEEP"; }
 [ -z "$STOPPED" ] || { echo "gate: STOPPED after the first paid run: the cost of $MODEL is unknown, so the dollar budget of \$$BUDGET cannot be enforced (ALLOW_UNMETERED_COST=1 runs on without it)" >&2; exit 2; }
+[ -z "$SKIPPED_B" ] || echo "gate: the B tasks were not run: the budget is used up (\$$LEFT left)" >&2
+# A stage that ended on a stop (budget, error) leaves the gate incomplete; the exit code says so.
+for rc in "$MAIN_RC" "$B_RC"; do case $rc in ""|0) ;; *) echo "gate: INCOMPLETE: a stage ended with exit $rc; the table shows only what ran" >&2; exit 2;; esac; done

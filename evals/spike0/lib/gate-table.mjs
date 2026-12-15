@@ -3,7 +3,7 @@
 // n/N, medians of turns, Spike 0 tokens, budget tokens, cost and cache-read share (turn 2 on),
 // and the C1 verdicts. A row that did not run (budget stop) is simply missing.
 import { existsSync, readFileSync } from "node:fs";
-const read = (f) => { const [h, ...ls] = readFileSync(f, "utf8").trim().split("\n"); const c = h.split("\t"); return ls.map((l) => Object.fromEntries(l.split("\t").map((v, i) => [c[i], v]))); };
+const read = (f) => { const [h, ...ls] = readFileSync(f, "utf8").replace(/\n+$/, "").split("\n"); const c = h.split("\t"); return ls.map((l) => Object.fromEntries(l.split("\t").map((v, i) => [c[i], v]))); };
 const groups = new Map();
 for (const f of process.argv.slice(2)) {
   const cf = f.replace(/results\.tsv$/, "cache.tsv"), cache = new Map((existsSync(cf) ? read(cf) : []).map((r) => [`${r.task} ${r.mode} ${r.rep}`, r]));

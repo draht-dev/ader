@@ -67,7 +67,7 @@ else if (automatic) {
     verdict = low.length ? "FAIL" : "PASS";
     if (low.length) notes.push(`turn ${low.map((r) => r.k).join(", ")}: share below ${threshold}`);
     if (counted.every((r) => r.read === 0)) notes.push("no cache read on any turn from 2 on: prompt below the provider's cache minimum (OpenAI: 1024 tokens) or no automatic caching");
-    notes.push(`automatic cache (${head.provider}): cache writes are not reported, the hash is constant, the share is the measurement`);
+    notes.push(`automatic cache (${head.provider}): ${turns.some((t) => t.write !== null) ? "cache writes are reported but not required" : "cache writes are not reported"}, the hash is constant, the share is the measurement`);
   }
 }
 else if (counted.length === 0) { verdict = "NA"; notes.push(`prompt below the minimum cacheable size of ${min} tokens for ${model} (largest earlier prompt ${Math.max(...turns.slice(0, -1).map((t) => t.prompt ?? 0))}), no cache read can occur`); }

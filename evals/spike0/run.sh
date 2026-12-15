@@ -60,7 +60,10 @@ printf 'task\tmode\trep\tpass\twall_s\tturns\tinput\tcache_read\toutput\tcost_us
 [ -n "$USE_ADER" ] && printf 'task\tmode\trep\tc1\tshare\tcache_write\tshares\tnote\n' > "$OUT/cache.tsv"
 for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
   case $m in ader|ader0) ;; *) [ -e "$KIT/tasks/$t/ader-only" ] && { echo "skip $t in mode $m: ader-only task" | tee -a "$OUT/skipped.txt"; continue; };; esac
-  W="$WORK/$t-$m"; "$KIT/prepare.sh" "$t" "$W" >/dev/null
+  # Never start a paid run once the budget is used up (the check after a run only sees the cost of that run).
+  node -e "process.exit(($TOTAL)>=($BUDGET)?1:0)" || { echo "BUDGET STOP: \$$TOTAL >= \$$BUDGET before $t.$m.$rep" | tee -a "$OUT/meta.txt"; exit 2; }
+  # The task setup runs project code (git hooks and filters of the base repo): no provider credentials.
+  W="$WORK/$t-$m"; env ${STRIP_ALL[@]+"${STRIP_ALL[@]}"} "$KIT/prepare.sh" "$t" "$W" >/dev/null
   ID="$t.$m.$rep"; EV="$OUT/$ID.jsonl"; S=$(date +%s.%N); RC=0
   case $m in
   ader|ader0)
@@ -107,7 +110,7 @@ for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
   # budget below could never stop anything: say so at once and stop the paid runs unless the caller accepts that.
   case $m in ader|ader0) if [ "$(echo "$M" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0)).costKnown===false?"unknown":"")')" = unknown ]; then
     if [ -z "$UNMETERED_WARNED" ]; then UNMETERED_WARNED=1; echo "UNMETERED: the cost of $MODEL is unknown (not in ader's price table, none reported by the provider), so the dollar budget of \$$BUDGET cannot be enforced; ADER_TOKENS ($ADER_TOKENS) still limits each run" | tee -a "$OUT/meta.txt" >&2; fi
-    [ -n "${ALLOW_UNMETERED_COST:-}" ] || { echo "UNMETERED STOP: no further paid runs; set ALLOW_UNMETERED_COST=1 to run on without a dollar budget" | tee -a "$OUT/meta.txt" >&2; exit 4; }
+    [ "${ALLOW_UNMETERED_COST:-}" = 1 ] || { echo "UNMETERED STOP: no further paid runs; set ALLOW_UNMETERED_COST=1 (exactly 1) to run on without a dollar budget" | tee -a "$OUT/meta.txt" >&2; exit 4; }
   fi;; esac
   TOTAL=$(echo "$M" | node -e "console.log(($TOTAL)+JSON.parse(require('fs').readFileSync(0)).costUsd)")
   node -e "process.exit(($TOTAL)>($BUDGET)?1:0)" || { echo "BUDGET STOP: \$$TOTAL > \$$BUDGET" | tee -a "$OUT/meta.txt"; exit 2; }
