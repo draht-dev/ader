@@ -1,6 +1,7 @@
 //! Argument parsing: every function takes one JSON object, and mistakes name the argument.
 
 use ader_engine::HostError;
+use ader_hooks::Redactor;
 use serde_json::{Map, Value};
 
 /// Name and expected shape of a function's argument object.
@@ -92,11 +93,13 @@ fn error(spec: &Spec, message: String) -> HostError {
 /// Compact arguments for the audit log. Runs before validation, so it keeps only the keys
 /// the function knows; contents are replaced by their byte count, strings are cut and arrays
 /// keep their first items with the real length in `<key>_count`. Nested values are dropped.
-pub fn log_args(spec: &Spec, args: &Value) -> Value {
+pub fn log_args(spec: &Spec, args: &Value, redactor: &Redactor) -> Value {
     const MAX_CHARS: usize = 200;
     const MAX_ITEMS: usize = 8;
     let Some(map) = args.as_object() else { return Value::Null };
-    let cut = |s: &str| s.chars().take(MAX_CHARS).collect::<String>();
+    // Redact first: a secret that straddles the cutoff would otherwise be cut into a fragment the
+    // redactor no longer recognizes.
+    let cut = |s: &str| redactor.redact_str(s).chars().take(MAX_CHARS).collect::<String>();
     let mut out = Map::new();
     for key in spec.known {
         let Some(value) = map.get(*key) else { continue };

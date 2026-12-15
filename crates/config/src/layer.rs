@@ -7,7 +7,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use crate::{Config, ConfigError, Layer};
+use crate::{Config, ConfigError, Floor, Layer};
 
 const FILE_NAME: &str = "ader.toml";
 
@@ -71,6 +71,14 @@ pub(crate) fn narrow(
     }
     if let Some(v) = m.pick("hooks.hint", |c| &c.hooks.hint, |_, _| None)? {
         out.hooks.hint = v;
+    }
+    let (read, write) = (global.set.contains_key("allow.read"), global.set.contains_key("allow.write"));
+    if read || write {
+        out.floor = Some(Floor {
+            file: global_path.to_path_buf(),
+            read: read.then(|| global.config.allow.read.clone()),
+            write: write.then(|| global.config.allow.write.clone()),
+        });
     }
     Ok(out)
 }
