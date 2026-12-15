@@ -161,8 +161,11 @@ fn f01_allow_read_covers_importers_hints_and_symbols() {
     let all = call(&h, "code.exports", json!({})).unwrap();
     assert!(!all.to_string().contains("internal"), "{all}");
     assert_eq!(all["skipped"], json!([{ "reason": "language", "files": 1, "examples": ["public/g.go"] }]));
-    // `ok` is called by an unreadable file only; for the readable ones it is unused.
-    assert_eq!(status_of(&all, "public/ok.ts:ok"), "unused");
+    // `ok` is called by an unreadable file only: the caller cannot tell that it is used, and must not be
+    // told that it is unused. The answer says so, and that the coverage is partial, without naming a path.
+    assert_eq!(status_of(&all, "public/ok.ts:ok"), "uncertain");
+    assert_eq!(all["coverage"]["complete"], false, "{all}");
+    assert!(all["exports"].as_array().unwrap().iter().all(|e| e["status"] != "unused"), "{all}");
 }
 
 #[test]

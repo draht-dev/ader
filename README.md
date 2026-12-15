@@ -129,9 +129,13 @@ to a build without the feature (tested).
 
 | Call | Returns |
 | --- | --- |
-| `code.exports({ unused?, file? })` | `{ exports: [{ symbol, kind, line, status }], uncertain, skipped }`. `status` is `used`, `unused` or `uncertain`; `unused: true` keeps `unused`, `false` keeps `used`. `file` is one file or a directory. |
+| `code.exports({ unused?, file? })` | `{ exports: [{ symbol, kind, line, status, reason?, at? }], uncertain, skipped, coverage }`. `status` is `used`, `unused` or `uncertain` (with a `reason`, and `at`: `file:line` of a mention); `unused: true` keeps `unused`, `false` keeps `used`. `file` is one file or a directory. |
 | `code.references({ symbol })` | every import (default imports too), call, instantiation, subclass and re-export of one symbol (barrels followed), plus `uncertain` importers and `incomplete`: `["repeated_calls"]` when the graph's one-call-per-function rule means further calls may be missing, else `[]` |
 | `code.importers({ file })` | the files that import, re-export or `import()` one file |
+
+Every result carries `coverage`: `{ complete: true }`, or `{ complete: false, reasons: [{ reason, files }] }` with `unreadable_files` (script files of the project outside `allow.read`) and `unindexed_files` (readable script files the graph lacks: `draht-tools kg build` silently leaves out a file of more than 2,000,000 characters and one whose normalized path is another's). Files are counted, never named. Answers cover the readable files only.
+
+**`unused` is guarded.** The analysis of TypeScript and JavaScript here is a lexer and a reader of top-level statements on top of a lossy graph, and every review of it found more syntax it gets wrong. So a mistake of it may only make an answer less confident: an export is `unused` only when `coverage.complete` is true (otherwise `uncertain`, reason `coverage_incomplete`), and only when its name is spelled in no readable script file that may reach its file, and in its own file only at its declaration or in an export clause (otherwise `uncertain`, reason `name_mentioned`, `at` the first mention); for a default export also when no other file imports its file by a graph edge or a specifier that could be it. A file may reach another when it is an importer of it or of a barrel of it, has a statement naming a package, alias or path the scan cannot place, or spells the words of its name; a spelling that its file binds itself (a declaration, or an import from another module) does not count. Words are found in the raw text, so a lexer that loses its place does not hide them.
 
 Symbols are always `file:name` (`src/gen/m007.ts:parseRow`), never a bare name: the graph has
 several nodes for many names (112 of 257 in the T9 measurement). A bare or unknown name throws
@@ -149,13 +153,13 @@ A code result is never cut. The graph and every source file it reads count again
 read, so no result, hint or error names another path and a symbol of such a file is `unknown_symbol`. ader only reads it, it never runs `draht-tools`: build
 it before the task, or from a script with `exec` if `draht-tools` is in `allow.exec`.
 `code.*` is registered when that file exists. **Staleness:** every call compares the graph's
-modification time with every file it describes and with the project's indexed source files (TS/JS, Go, Rust,
-Python), found by the rules of `draht-tools kg build`: in a git checkout (a `.git` in the root) the files git does not
+modification time with every file it describes, the project's indexed source files (TS/JS, Go, Rust,
+Python) and the files that decide how modules resolve and which files count (`package.json`, `tsconfig.json`, `jsconfig.json`, `.gitignore`, `.ignore`), and later calls also compare what the first call saw (size, modification time, and a hash of those files), found by the rules of `draht-tools kg build`: in a git checkout (a `.git` in the root) the files git does not
 ignore, hidden directories and `dist` included, `.ignore` files not honoured; elsewhere every directory except hidden
 ones and `node_modules`, `dist`, `build`, `out`, `target`, `vendor`, `tmp` and the like, no ignore file honoured. A changed or
-missing file, or a new one, throws `CodeError` with `code: "graph_stale"` that names the files. A graph that cannot be read
+missing file, a new one, or a readable indexed file that is not in the graph although it is older than it (a copy or a move; a file kg is known to leave out is `unindexed_files` instead), throws `CodeError` with `code: "graph_stale"` that names the files. A graph that cannot be read
 or is not whole (malformed, an edge to a node that is not there, a node without an id) is `graph_invalid`, none at all `graph_missing`.
-(mtime, not a hash: a rebuild is the cure, so the cost of a false alarm is one build.)
+(A rebuild is the cure, so the cost of a false alarm is one build.) A graph whose nodes or edges do not hold together is `graph_invalid`: that includes an edge between the wrong kinds of node and a definition without a source file. Its message never carries a node id or a path.
 
 **What the graph lacks, and what ader does about it**
 
@@ -163,14 +167,14 @@ or is not whole (malformed, an edge to a node that is not there, a node without 
 | --- | --- |
 | No "exported" attribute | Closed for TS/JS in the adapter: read from the source with a lexer that skips comments, strings, templates and regular expressions (`export` declarations, `export { a as b }`, `export default name`). Other languages and CommonJS files are not derived: listed under `skipped` (counts and examples), or `CodeError` `unsupported` when `file` names one. |
 | Re-exports are file-to-file edges, one per pair of files | Closed: every `export ... from` statement of every barrel is read, so named and aliased re-exports count as use and are followed through chains and cycles of barrels in `code.references`. `export *` passes named exports only, never the default export and never a private declaration. |
-| A default import has no symbol edge | Closed: the `import x from` statements are read from the importing files. |
+| A default import has no symbol edge, and named imports are missed in some spellings | Closed: the `import` statements are read from the importing files, each statement on its own line, and a specifier is resolved to one file in the order of Node and TypeScript (the exact path, then extensions, then `index`; a `.js` import also means its `.ts`), never by stripping extensions. Several candidates, or a directory with a manifest, are `uncertain`. |
 | Dynamic imports, `import * as`, `import x, * as`, `require` are file-to-file edges | Reported, not guessed: the exports of such a file (or of one a barrel re-exports) that nothing else references are `uncertain`, not `unused`, and the importer is named in `uncertain` with `dynamic_import`, `namespace_import` or `unresolved_import` (the graph links the files but the importer only names a package or an alias, so the statement cannot be tied to the file). |
 | Repeated calls are one edge per calling function | Reported: `code.references` says `incomplete: ["repeated_calls"]` when it lists a call. |
 | Name lookup picks one node silently (112 of 257 names have several) | Closed: addresses are `file:name`. A name declared twice in one TS/JS file (overloads, merged declarations) is one symbol; elsewhere it is `ambiguous_symbol`. |
 
 Limits: exportedness comes from a lexer and a reader of top-level statements, not a parser: a regular expression
-after `}` is read as a division, and a `require` or `import()` with an argument that is not a string literal
-is not seen. A force-added file that git ignores is not noticed as new. The graph's own limits apply too (no
+after `}` or `)` is read as a division, JSX is read only in `.tsx`, `.jsx` and JavaScript files, and a `require` or `import()` with an argument that is not a string literal
+is not seen. CommonJS files say nothing about `exported`. A force-added file that git ignores is not noticed as new. The graph's own limits apply too (no
 tsconfig path aliases; a method is not an export). `code.exports` and `code.references` read every script file
 of the graph once (cached per graph), so one source over `budget.max_file_kb` makes them throw the budget
 `Violation`. The rule for `unused` is the one that reproduces T9 36/36: no

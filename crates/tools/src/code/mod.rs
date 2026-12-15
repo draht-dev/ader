@@ -2,14 +2,24 @@
 //! (draht-dev/ader#22). The first backend is the `graph.json` that `draht-tools kg build` writes; a
 //! language server can later answer the same three functions.
 //!
-//! The graph is read, never built: ader does not start `draht-tools`. Each call checks that no
-//! file the graph describes has changed since the graph was written and fails with a typed error
-//! when one has. What the graph cannot say is derived here from the source (see [`script`]) or
-//! reported, never guessed: a result is complete, or the call fails, or the part that is in doubt is
-//! listed under `uncertain`, `skipped` or `incomplete`.
+//! The graph is read, never built: ader does not start `draht-tools`. Each call checks that the files
+//! the graph describes, the set of files `draht-tools kg build` would index now, and the files that decide
+//! how modules resolve (package manifests, tsconfig, ignore files) are what they were when the graph was
+//! written, and fails with a typed error when not. What the graph cannot say is derived here from the
+//! source (see [`script`]) or reported, never guessed: a result is complete, or the call fails, or the part
+//! that is in doubt is listed under `uncertain`, `skipped` or `incomplete`.
+//!
+//! The analysis of JavaScript and TypeScript is not exact, and `unused` is the answer a mistake would
+//! turn into a false one, so it is guarded twice. The coverage gate: `unused` is only given when every
+//! script file of the project is read and in the graph (`coverage.complete`); otherwise a would-be unused
+//! export is `uncertain`. The name guard: even then an export is `unused` only if its name is spelled in
+//! no other readable script file and nowhere in its own file but at its declaration, and, for a default
+//! export, no file imports the file. A mistake of the reader can then make an answer less confident, not
+//! falsely `unused`.
 //!
 //! Only files the project's `allow.read` covers exist here. The graph is cut down to them as it is
 //! read, so no result, hint or error can name another path, and a symbol of such a file is unknown.
+//! Files that are not readable are counted, never named, in `coverage`.
 //! The limits are those of the other host functions: `budget.max_file_kb` for every file read, and
 //! `hooks.truncate_kb` for the final, redacted result, which is refused, never cut.
 
@@ -18,6 +28,7 @@ mod script;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
+use std::hash::{DefaultHasher, Hasher};
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -29,9 +40,10 @@ use ader_engine::{CallContext, HostError};
 use ader_hooks::{open_regular, TruncateField};
 use ignore::WalkBuilder;
 use serde_json::{json, Map, Value};
+use unicode_normalization::UnicodeNormalization;
 
 use self::graph::{address, FileEdgeKind, Graph, Reference, Symbol};
-use self::script::{file_key, is_script, module_key, Import, Reexport, Source as Script};
+use self::script::{has_jsx, is_script, resolve, Import, Probe, Reexport, Resolution, Source as Script};
 use crate::args::{Args, Spec};
 use crate::fs::{ignore_files_are_safe, FileLimit};
 use crate::paths::Sandbox;
@@ -72,6 +84,13 @@ const KG_IGNORES: [&str; 25] = [
     ".tmp",
 ];
 const MAX_LISTED: usize = 20;
+/// `draht-tools kg build` leaves out, silently, a file of more characters than this.
+const KG_MAX_CHARS: u64 = 2_000_000;
+/// `draht-tools kg build` indexes at most this many files, the first in path order.
+const KG_MAX_FILES: usize = 20_000;
+/// Files whose content decides how modules resolve or which files kg indexes: a change of one is a change
+/// of the graph's basis.
+const INPUTS: [&str; 5] = ["package.json", "tsconfig.json", "jsconfig.json", ".gitignore", ".ignore"];
 
 const EXPORTS: Spec = Spec {
     function: "code.exports",
@@ -134,17 +153,42 @@ pub fn register(builder: &mut CatalogBuilder) {
                 "file": { "type": "string" },
                 "reasons": {
                     "type": "array",
-                    "items": { "enum": ["dynamic_import", "namespace_import", "unresolved_import"] }
+                    "items": {
+                        "enum": [
+                            "dynamic_import",
+                            "namespace_import",
+                            "unresolved_import",
+                            "name_mentioned",
+                            "coverage_incomplete"
+                        ]
+                    }
                 },
                 "symbols": { "type": "number" }
             },
             "required": ["file", "reasons", "symbols"]
         }
     });
+    let coverage = json!({
+        "properties": {
+            "complete": { "type": "boolean" },
+            "reasons": {
+                "type": "array",
+                "items": {
+                    "properties": {
+                        "reason": { "enum": ["unreadable_files", "unindexed_files"] },
+                        "files": { "type": "number" }
+                    },
+                    "required": ["reason", "files"]
+                }
+            }
+        },
+        "required": ["complete"]
+    });
     builder.add_namespace(NamespaceInfo::new(&["code"]).description("Code-graph questions.").instructions(
         "Answers come from the project's code graph (`draht-tools kg build`), one call per whole list. \
          Symbols are addressed `file:name`, never by a bare name. TypeScript and JavaScript only for \
-         `exported`. Only files under the readable paths exist for these functions. A failed call throws \
+         `exported`. Answers cover the readable files only; `coverage.complete: false` says script files \
+         are unread or not in the graph, and `unused` is then withheld. A failed call throws \
          CodeError with `code` (`graph_missing`, `graph_stale`, `graph_invalid`, `unknown_file`, \
          `unknown_symbol`, `bad_symbol`, `ambiguous_symbol`, `unsupported`, `source_unreadable`) and `hint`. \
          A result over hooks.truncate_kb, or a file over budget.max_file_kb, throws a Violation; its hint says \
@@ -154,10 +198,12 @@ pub fn register(builder: &mut CatalogBuilder) {
         ToolEntry::new(&["code"], "exports", Source::Code)
             .description(
                 "Exported symbols of TS/JS files with whether another file uses them. unused: true lists \
-                 only those no other file imports, calls or re-exports; false only the used ones. \
-                 `uncertain` names files imported as a whole module (`import * as`, require, import()) or \
-                 through an import the scan cannot resolve: their unreferenced exports are not listed as unused. `skipped` counts files whose \
-                 exports cannot be derived (other languages, CommonJS).",
+                 only those no other file imports, calls or re-exports; false only the used ones. An export \
+                 is `uncertain`, with a `reason`, not `unused`, when its file is imported as a whole \
+                 module or through an import the scan cannot resolve, its name is spelled in another file \
+                 (`at`), or `coverage.complete` is false: some script files are outside the readable paths \
+                 or not in the graph. `skipped` counts files whose exports cannot be derived (other \
+                 languages, CommonJS).",
             )
             .input_schema(json!({
                 "properties": {
@@ -174,12 +220,15 @@ pub fn register(builder: &mut CatalogBuilder) {
                                 "symbol": symbol,
                                 "kind": { "type": "string" },
                                 "line": { "type": "number" },
-                                "status": { "enum": ["used", "unused", "uncertain"] }
+                                "status": { "enum": ["used", "unused", "uncertain"] },
+                                "reason": { "type": "string", "description": "why it is uncertain" },
+                                "at": { "type": "string", "description": "file:line of the mention" }
                             },
                             "required": ["symbol", "kind", "line", "status"]
                         }
                     },
                     "uncertain": uncertain,
+                    "coverage": coverage,
                     "skipped": {
                         "type": "array",
                         "items": {
@@ -192,7 +241,7 @@ pub fn register(builder: &mut CatalogBuilder) {
                         }
                     }
                 },
-                "required": ["exports", "uncertain", "skipped"]
+                "required": ["exports", "uncertain", "skipped", "coverage"]
             })),
     );
     builder.add_tool(
@@ -212,7 +261,7 @@ pub fn register(builder: &mut CatalogBuilder) {
                     "symbol": { "type": "string" },
                     "kind": { "type": "string" },
                     "line": { "type": "number" },
-                    "exported": { "type": "boolean" },
+                    "exported": { "type": "boolean", "description": "absent for CommonJS files" },
                     "references": { "type": "array", "items": reference },
                     "incomplete": {
                         "type": "array",
@@ -225,9 +274,10 @@ pub fn register(builder: &mut CatalogBuilder) {
                             "properties": { "file": { "type": "string" }, "reason": { "type": "string" } },
                             "required": ["file", "reason"]
                         }
-                    }
+                    },
+                    "coverage": coverage
                 },
-                "required": ["symbol", "kind", "line", "references", "incomplete", "uncertain"]
+                "required": ["symbol", "kind", "line", "references", "incomplete", "uncertain", "coverage"]
             })),
     );
     builder.add_tool(
@@ -250,9 +300,10 @@ pub fn register(builder: &mut CatalogBuilder) {
                             },
                             "required": ["file", "line", "kind"]
                         }
-                    }
+                    },
+                    "coverage": coverage
                 },
-                "required": ["file", "importers"]
+                "required": ["file", "importers", "coverage"]
             })),
     );
 }
@@ -277,25 +328,60 @@ enum Use {
     Reexport(Reexport),
     /// `import * as`, `require()`, `export * as`: any export may be used.
     Whole,
+    /// `import("spec")`.
+    Dynamic,
 }
 
-/// What the sources of all files say about who imports whom, by the key of the imported module (see
-/// [`module_key`]). The graph keeps one edge per pair of files and none for default bindings, so
+/// Which bare module names may be a file of this project: the package names of its manifests, and any
+/// name at all when a tsconfig maps or roots names (`paths`, `baseUrl`, `extends`) or a manifest cannot
+/// be read.
+#[derive(Default)]
+struct Aliases {
+    names: BTreeSet<String>,
+    any: bool,
+}
+
+impl Aliases {
+    fn could_be_a_file(&self, spec: &str) -> bool {
+        if self.any || spec.starts_with('#') {
+            return true;
+        }
+        let mut parts = spec.split('/');
+        let first = parts.next().unwrap_or(spec);
+        let package = if first.starts_with('@') {
+            format!("{first}/{}", parts.next().unwrap_or(""))
+        } else {
+            first.to_owned()
+        };
+        self.names.contains(&package)
+    }
+}
+
+/// What the sources of all files say about who imports whom, by the file each statement resolves to
+/// (see [`resolve`]). The graph keeps one edge per pair of files and none for default bindings, so
 /// this is where those are found.
 #[derive(Default)]
 struct Index {
     by_target: BTreeMap<String, Vec<(String, Use)>>,
-    /// Files with a statement naming a package or alias, which cannot be tied to a file.
+    /// Files with a default import, re-export or whole-module use of a package, alias or directory the scan
+    /// cannot tie to a file, which kg may have.
     unresolved: BTreeSet<String>,
+    /// Statements of a package or alias that could be a file of the project: `(file, line)`.
+    maybe_project: Vec<(String, u32)>,
+    /// Files with a statement that names no file the scan can find (a package that could be a file of the
+    /// project, a directory with a manifest, a path that is nowhere, several candidates): it may reach any file.
+    linkable: BTreeSet<String>,
+    /// The names each file exports of its own, which an `export *` of it does not override.
+    explicit: BTreeMap<String, BTreeSet<String>>,
+    /// Every readable script file of the graph, sorted: where a name is looked for.
+    scripts: Vec<(String, Arc<Script>)>,
+    /// What each module specifier of a directory resolves to, as the statements of its files used them.
+    resolved: HashMap<(String, String), Resolution>,
 }
 
 impl Index {
     fn uses_of<'a>(&'a self, file: &'a str) -> impl Iterator<Item = &'a (String, Use)> {
-        self.by_target
-            .get(&file_key(file))
-            .into_iter()
-            .flatten()
-            .filter(move |(importer, _)| importer != file)
+        self.by_target.get(file).into_iter().flatten().filter(move |(importer, _)| importer != file)
     }
 
     /// Files that re-export something of `file`, directly or through other barrels.
@@ -313,6 +399,92 @@ impl Index {
     }
 }
 
+/// Who may reach a file (see `CodeProvider::reach`).
+struct Reach {
+    /// The file and the barrels that re-export it.
+    files: BTreeSet<String>,
+    /// Files that import, re-export or dynamically import the file or a barrel that re-exports it.
+    importers: BTreeSet<String>,
+    /// For the file and each such barrel, the words of its name (and of its directory, for an `index`), as
+    /// they would be spelled in a module specifier.
+    stems: Vec<Vec<String>>,
+}
+
+impl Reach {
+    /// Whether every spelling of `name` in `file` is its own, not a use of the exports of the file this
+    /// reach is of: `file` binds the name itself, by a declaration or by an import of a module outside the
+    /// reach, and no statement of it takes the name from a module inside it or from one the scan cannot
+    /// place. A name that `file` also uses as a property or a string is not told apart: this errs towards
+    /// calling it a use of the file only where the scan sees nothing that clears it.
+    fn clears(&self, graph: &Graph, index: &Index, file: &str, source: &Script, name: &str) -> bool {
+        let dir = file.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
+        let elsewhere = |spec: &str| matches!(index.resolved.get(&(dir.clone(), spec.to_owned())), Some(Resolution::File(t)) if !self.files.contains(t));
+        let mut bound = !graph.lookup(&address(file, name)).is_empty();
+        for import in &source.imports {
+            let named_here = import.names.iter().any(|(imported, _)| imported == name);
+            if named_here && !elsewhere(&import.spec) {
+                return false;
+            }
+            let binds = import.default_local.as_deref() == Some(name)
+                || import.names.iter().any(|(_, local)| local == name);
+            bound |= binds && elsewhere(&import.spec);
+        }
+        for reexport in &source.reexports {
+            if reexport.names.iter().any(|(imported, _)| imported == name) && !elsewhere(&reexport.spec) {
+                return false;
+            }
+        }
+        bound
+    }
+
+    /// Whether `other` could name the file: it is an importer, or has a statement that names no file the
+    /// scan can find, or a string that is only dots and slashes, or spells the words of the file's name.
+    fn may_be_reached_by(&self, index: &Index, other: &str, source: &Script) -> bool {
+        self.importers.contains(other)
+            || index.linkable.contains(other)
+            || source.has_dotted_specifier()
+            || self.stems.iter().any(|words| words.iter().all(|w| source.first_mention(w).is_some()))
+    }
+}
+
+/// The words of the name of `file` without its extension, as a module specifier spells them: `lib.ts` is
+/// `lib`, and `a/index.ts` is `index` and `a`.
+fn stem_words(file: &str) -> Vec<Vec<String>> {
+    let words = |text: &str| -> Vec<String> {
+        text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let mut parts = file.rsplit('/');
+    let base = parts.next().unwrap_or(file);
+    let stem = base.rsplit_once('.').map_or(base, |(stem, _)| stem);
+    let mut found = vec![words(stem)];
+    if stem == "index" {
+        if let Some(dir) = parts.next() {
+            found.push(words(dir));
+        }
+    }
+    found
+}
+
+/// A file or input as it was seen: for comparing one call with the next.
+#[derive(Clone, PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: SystemTime,
+    /// A cheap hash of the content of an input file the caller may read; 0 for the others.
+    hash: u64,
+}
+
+/// The project as the first call saw it. The graph was written before that, so this is not proof about the
+/// graph, but a later call that sees something else knows the project moved under it.
+struct Baseline {
+    walked: BTreeSet<String>,
+    inputs: BTreeMap<String, Stamp>,
+    files: BTreeMap<String, Stamp>,
+}
+
 /// A parsed graph with the sources read so far. The sources are as old as the graph: the
 /// freshness check fails the call before they would be used otherwise.
 struct Loaded {
@@ -320,6 +492,45 @@ struct Loaded {
     graph: Graph,
     sources: Mutex<HashMap<String, Arc<Script>>>,
     index: Mutex<Option<Arc<Index>>>,
+    baseline: Mutex<Option<Baseline>>,
+}
+
+/// What is not covered by the answers of a call: script files it has not seen.
+#[derive(Default, Clone)]
+struct Coverage {
+    /// Script files kg would index that the caller may not read.
+    unreadable: usize,
+    /// Readable script files kg would index that the graph lacks (it leaves out files over 2,000,000
+    /// characters and files whose normalized path is that of another).
+    unindexed: usize,
+}
+
+impl Coverage {
+    fn complete(&self) -> bool {
+        self.unreadable == 0 && self.unindexed == 0
+    }
+
+    fn json(&self) -> Value {
+        let mut reasons = Vec::new();
+        if self.unreadable > 0 {
+            reasons.push(json!({ "reason": "unreadable_files", "files": self.unreadable }));
+        }
+        if self.unindexed > 0 {
+            reasons.push(json!({ "reason": "unindexed_files", "files": self.unindexed }));
+        }
+        // The common answer stays short: reasons only say why it is not complete.
+        if reasons.is_empty() {
+            json!({ "complete": true })
+        } else {
+            json!({ "complete": false, "reasons": reasons })
+        }
+    }
+}
+
+/// What a freshness check saw.
+struct Observed {
+    coverage: Coverage,
+    aliases: Aliases,
 }
 
 pub struct CodeProvider {
@@ -338,6 +549,33 @@ fn alive(ctx: &CallContext<'_>, n: usize) -> Result<(), HostError> {
         return Err(stopped());
     }
     Ok(())
+}
+
+/// The id `draht-tools kg build` gives the file node of `rel` (`makeId(fileStem(rel))` in `draht-kg.cjs`).
+fn kg_id(rel: &str) -> String {
+    let stem = match rel.rfind('.') {
+        Some(dot) if !rel[dot..].contains('/') && dot + 1 < rel.len() => &rel[..dot],
+        _ => rel,
+    };
+    let text: String = stem.trim_matches(|c| c == '_' || c == '.').nfkc().collect();
+    let mut id = String::new();
+    for c in text.chars() {
+        let c = if c.is_alphanumeric() || c == '_' { c } else { '_' };
+        if c != '_' || !id.ends_with('_') {
+            id.push(c);
+        }
+    }
+    id.trim_matches('_').to_lowercase()
+}
+
+fn hash_of(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hasher.write(bytes);
+    hasher.finish()
+}
+
+fn mention(file: &str, line: u32) -> String {
+    format!("{file}:{line}")
 }
 
 impl CodeProvider {
@@ -418,6 +656,7 @@ impl CodeProvider {
             graph,
             sources: Mutex::default(),
             index: Mutex::new(None),
+            baseline: Mutex::new(None),
         });
         *slot = Some(Arc::clone(&loaded));
         Ok(loaded)
@@ -443,17 +682,27 @@ impl CodeProvider {
         (builder, git)
     }
 
-    /// Fails when a file the graph describes is gone or changed after the graph was written, or a
-    /// source file of a kind the graph indexes was added after it. Only files the call may see count.
-    fn check_fresh(&self, loaded: &Loaded, ctx: &CallContext<'_>) -> Result<(), HostError> {
+    /// Fails when the project is not what the graph was made from: a file it describes is gone or changed
+    /// after the graph was written, a file kg would index now is not in it, or a file that decides how
+    /// modules resolve or which files count (manifests, tsconfig, ignore files) changed. A file kg would
+    /// index that the graph lacks, though it is older than the graph, is a left-out file when kg's own
+    /// rules explain it (see [`Coverage`]) and a stale graph when they do not: a copy or a move keeps its
+    /// mtime. Only files the call may read count, and none is named otherwise. Later calls also compare
+    /// with what the first call saw, which catches a change that keeps its mtime.
+    fn check_fresh(&self, loaded: &Loaded, ctx: &CallContext<'_>) -> Result<Observed, HostError> {
         let written = loaded.stamp.1;
         let root = self.sandbox.root();
         let mut stale: Vec<String> = Vec::new();
+        let mut files: BTreeMap<String, Stamp> = BTreeMap::new();
         for (n, file) in loaded.graph.files.iter().enumerate() {
             alive(ctx, n)?;
-            match fs::metadata(root.join(file)).and_then(|m| m.modified()) {
-                Ok(modified) if modified <= written => {}
-                Ok(_) => stale.push(format!("`{file}` changed")),
+            match fs::metadata(root.join(file)).and_then(|m| Ok((m.len(), m.modified()?))) {
+                Ok((len, modified)) => {
+                    if modified > written {
+                        stale.push(format!("`{file}` changed"));
+                    }
+                    files.insert(file.clone(), Stamp { len, modified, hash: 0 });
+                }
                 Err(_) => stale.push(format!("`{file}` is gone")),
             }
         }
@@ -485,28 +734,96 @@ impl CodeProvider {
             // The root's own ignore files cannot be applied safely, so none are: more files count as new.
             builder.git_ignore(false).git_exclude(false);
         }
+        let mut coverage = Coverage::default();
+        let mut aliases = Aliases::default();
+        let mut walked: BTreeSet<String> = BTreeSet::new();
+        let mut inputs: BTreeMap<String, Stamp> = BTreeMap::new();
+        let mut missing: Vec<(String, u64, SystemTime)> = Vec::new();
         for (n, entry) in builder.build().flatten().enumerate() {
             alive(ctx, n)?;
             let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            let is_input = INPUTS.contains(&name);
             let indexed = path
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| INDEXED.contains(&e.to_ascii_lowercase().as_str()));
-            if !indexed {
+            if !indexed && !is_input {
                 continue;
             }
             // Git lists a link to a file as a file; the plain walk does not.
             let metadata = if git { fs::metadata(path).ok() } else { entry.metadata().ok() };
             let Some(metadata) = metadata.filter(|m| m.is_file()) else { continue };
             let Ok(rel) = path.strip_prefix(root) else { continue };
-            let rel = rel.to_string_lossy();
-            if !loaded.graph.files.contains(&*rel)
-                && metadata.modified().is_ok_and(|m| m > written)
-                && self.sandbox.check_read(&rel).is_ok()
-            {
-                stale.push(format!("`{rel}` was added"));
+            let rel = rel.to_string_lossy().into_owned();
+            let readable = self.sandbox.check_read(&rel).is_ok();
+            if !readable {
+                if indexed && is_script(&rel) {
+                    coverage.unreadable += 1;
+                }
+                continue;
+            }
+            let modified = metadata.modified().ok();
+            if is_input {
+                let mut hash = 0;
+                if metadata.len() <= self.limit.bytes() {
+                    if let Ok((bytes, _)) = self.read_bounded(&rel, &|why| HostError::new(why)) {
+                        hash = hash_of(&bytes);
+                        Self::learn(&mut aliases, name, &bytes);
+                    }
+                }
+                if let Some(modified) = modified {
+                    if modified > written {
+                        stale.push(format!("`{rel}` changed"));
+                    }
+                    inputs.insert(rel.clone(), Stamp { len: metadata.len(), modified, hash });
+                }
+            }
+            if indexed {
+                walked.insert(rel.clone());
+                if !loaded.graph.files.contains(&rel) {
+                    missing.push((rel, metadata.len(), modified.unwrap_or(SystemTime::UNIX_EPOCH)));
+                }
             }
         }
+        let mut baseline = loaded.baseline.lock().unwrap_or_else(PoisonError::into_inner);
+        for (rel, len, modified) in missing {
+            let new_to_the_call = baseline.as_ref().is_some_and(|b| !b.walked.contains(&rel));
+            if modified > written || new_to_the_call {
+                stale.push(format!("`{rel}` was added"));
+            } else if len > KG_MAX_CHARS
+                || loaded.graph.files.len() >= KG_MAX_FILES
+                || !rel.is_ascii()
+                || loaded.graph.file_ids.contains(&kg_id(&rel))
+            {
+                if is_script(&rel) {
+                    coverage.unindexed += 1;
+                }
+            } else {
+                stale.push(format!("`{rel}` is not in the graph"));
+            }
+        }
+        match baseline.as_ref() {
+            Some(before) => {
+                for (rel, now) in &inputs {
+                    match before.inputs.get(rel) {
+                        Some(then) if then == now => {}
+                        Some(_) => stale.push(format!("`{rel}` changed")),
+                        None => stale.push(format!("`{rel}` was added")),
+                    }
+                }
+                for rel in before.inputs.keys().filter(|r| !inputs.contains_key(*r)) {
+                    stale.push(format!("`{rel}` is gone"));
+                }
+                for (rel, now) in &files {
+                    if before.files.get(rel).is_some_and(|then| then != now) {
+                        stale.push(format!("`{rel}` changed"));
+                    }
+                }
+            }
+            None => *baseline = Some(Baseline { walked, inputs, files }),
+        }
+        drop(baseline);
         let skipped = unsafe_dirs.lock().map(|d| d.clone()).unwrap_or_default();
         for dir in skipped {
             if let Some(rel) = dir.strip_prefix(root).ok().map(|r| r.to_string_lossy().into_owned()) {
@@ -517,8 +834,10 @@ impl CodeProvider {
                 }
             }
         }
+        stale.sort();
+        stale.dedup();
         if stale.is_empty() {
-            return Ok(());
+            return Ok(Observed { coverage, aliases });
         }
         Err(error(
             "graph_stale",
@@ -526,6 +845,31 @@ impl CodeProvider {
             "Run `draht-tools kg build` in the project root (exec, if it is allowed), then call again; \
              or read the files directly.",
         ))
+    }
+
+    /// What the manifests and tsconfigs say about names that are not paths.
+    fn learn(aliases: &mut Aliases, name: &str, bytes: &[u8]) {
+        match name {
+            "package.json" => match serde_json::from_slice::<Value>(bytes) {
+                Ok(manifest) => {
+                    if let Some(package) = manifest.get("name").and_then(Value::as_str) {
+                        aliases.names.insert(package.to_owned());
+                    }
+                }
+                Err(_) => aliases.any = true,
+            },
+            "tsconfig.json" | "jsconfig.json" => {
+                // JSON with comments: look at the text.
+                let text = String::from_utf8_lossy(bytes);
+                if ["\"paths\"", "\"baseUrl\"", "\"extends\"", "\"rootDirs\""]
+                    .iter()
+                    .any(|k| text.contains(k))
+                {
+                    aliases.any = true;
+                }
+            }
+            _ => {}
+        }
     }
 
     fn source(&self, loaded: &Loaded, file: &str) -> Result<Arc<Script>, HostError> {
@@ -540,7 +884,7 @@ impl CodeProvider {
             )
         };
         let (bytes, _) = self.read_bounded(file, &unreadable)?;
-        let parsed = Arc::new(Script::parse(&String::from_utf8_lossy(&bytes)));
+        let parsed = Arc::new(Script::parse(&String::from_utf8_lossy(&bytes), has_jsx(file)));
         loaded
             .sources
             .lock()
@@ -550,32 +894,76 @@ impl CodeProvider {
     }
 
     /// The index over every script file of the graph, built once per graph.
-    fn index(&self, loaded: &Loaded, ctx: &CallContext<'_>) -> Result<Arc<Index>, HostError> {
+    fn index(
+        &self,
+        loaded: &Loaded,
+        ctx: &CallContext<'_>,
+        aliases: &Aliases,
+    ) -> Result<Arc<Index>, HostError> {
         if let Some(index) = loaded.index.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
             return Ok(Arc::clone(index));
         }
+        let root = self.sandbox.root();
+        let mut probe = |path: &str| match fs::metadata(root.join(path)) {
+            Ok(m) if m.is_file() => Probe::File,
+            Ok(m) if m.is_dir() => Probe::Dir,
+            _ => Probe::Missing,
+        };
+        let mut resolved: HashMap<(String, String), Resolution> = HashMap::new();
         let mut index = Index::default();
         for (n, file) in loaded.graph.files.iter().filter(|f| is_script(f)).enumerate() {
             alive(ctx, n)?;
             let source = self.source(loaded, file)?;
-            let mut add = |spec: &str, usage: Use| {
-                if let Some(key) = module_key(file, spec) {
-                    index.by_target.entry(key).or_default().push((file.clone(), usage));
+            let dir = file.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
+            // `opaque`: a statement that can take the default export or any export of a module.
+            let mut add = |spec: &str, line: u32, usage: Use, opaque: bool| {
+                let found = resolved
+                    .entry((dir.clone(), spec.to_owned()))
+                    .or_insert_with(|| resolve(file, spec, &mut probe))
+                    .clone();
+                match found {
+                    Resolution::File(target) => {
+                        index.by_target.entry(target).or_default().push((file.clone(), usage))
+                    }
+                    Resolution::Ambiguous(targets) => {
+                        index.linkable.insert(file.clone());
+                        for target in targets {
+                            index.by_target.entry(target).or_default().push((file.clone(), Use::Whole));
+                        }
+                    }
+                    Resolution::Unknown | Resolution::Missing => {
+                        index.linkable.insert(file.clone());
+                        if opaque {
+                            index.unresolved.insert(file.clone());
+                        }
+                    }
+                    Resolution::Bare => {
+                        if aliases.could_be_a_file(spec) {
+                            index.linkable.insert(file.clone());
+                            index.maybe_project.push((file.clone(), line));
+                            if opaque {
+                                index.unresolved.insert(file.clone());
+                            }
+                        }
+                    }
                 }
             };
             for import in &source.imports {
-                add(&import.spec, Use::Import(import.clone()));
+                add(&import.spec, import.line, Use::Import(import.clone()), import.imports_default());
             }
             for reexport in &source.reexports {
-                add(&reexport.spec, Use::Reexport(reexport.clone()));
+                add(&reexport.spec, reexport.line, Use::Reexport(reexport.clone()), true);
             }
-            for spec in &source.whole_module {
-                add(spec, Use::Whole);
+            for (spec, line) in &source.whole_module {
+                add(spec, *line, Use::Whole, true);
             }
-            if source.unresolvable_specifiers() {
-                index.unresolved.insert(file.clone());
+            for (spec, line) in &source.dynamic {
+                add(spec, *line, Use::Dynamic, true);
             }
+            index.explicit.insert(file.clone(), source.explicit_exports());
+            index.scripts.push((file.clone(), source));
         }
+        index.resolved = resolved;
         let index = Arc::new(index);
         *loaded.index.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&index));
         Ok(index)
@@ -597,39 +985,34 @@ impl CodeProvider {
             for edge in edges {
                 if edge.kind == FileEdgeKind::DynamicImport {
                     found.entry(edge.file.clone()).or_default().insert("dynamic_import");
-                } else if index.unresolved.contains(&edge.file)
-                    && !index.uses_of(target).any(|(importer, _)| *importer == edge.file)
-                {
-                    // The graph says this file imports the target; no statement of it names the target
-                    // by a path, so one that names a package or alias may be the one.
+                } else if index.unresolved.contains(&edge.file) {
+                    // The graph says this file imports the target. A statement of it that names a package,
+                    // an alias or a directory the scan cannot read may be the one that does, whatever its
+                    // other statements say.
                     found.entry(edge.file.clone()).or_default().insert("unresolved_import");
                 }
             }
             for (importer, usage) in index.uses_of(target) {
-                if matches!(usage, Use::Whole) {
-                    found.entry(importer.clone()).or_default().insert("namespace_import");
+                match usage {
+                    Use::Whole => {
+                        found.entry(importer.clone()).or_default().insert("namespace_import");
+                    }
+                    Use::Dynamic => {
+                        found.entry(importer.clone()).or_default().insert("dynamic_import");
+                    }
+                    _ => {}
                 }
             }
         }
         found
     }
 
-    /// Imports of the default export of `file`: the graph has no edge for a default binding.
-    fn default_imports(&self, index: &Index, file: &str) -> Vec<Reference> {
-        index
-            .uses_of(file)
-            .filter_map(|(importer, usage)| match usage {
-                Use::Import(import) if import.imports_default() => {
-                    Some(Reference { file: importer.clone(), line: import.line, kind: "import", from: None })
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// The re-exports of `names` of `file`, followed through barrels. A barrel is followed once for
-    /// each set of names it receives, so a cycle of aliases ends but each way round it is walked.
-    fn reexports(index: &Index, file: &str, names: &BTreeSet<String>) -> Vec<Reference> {
+    /// Imports and re-exports of the exports `names` of `file`, followed through barrels, by the parsed
+    /// statements: a default import, a named import under any local name, every statement on its own line.
+    /// A barrel is followed once for each set of names it receives, so a cycle of aliases ends but each
+    /// way round it is walked. `export *` passes named exports only, and not a name the barrel exports
+    /// explicitly itself, which then comes from there.
+    fn flow(index: &Index, file: &str, names: &BTreeSet<String>) -> Vec<Reference> {
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
         let mut work = vec![(file.to_owned(), names.clone())];
@@ -637,27 +1020,46 @@ impl CodeProvider {
             if names.is_empty() || !seen.insert((current.clone(), names.clone())) {
                 continue;
             }
-            for (barrel, usage) in index.uses_of(&current) {
-                let Use::Reexport(clause) = usage else { continue };
-                let passed: BTreeSet<String> = if clause.star {
-                    // `export *` never passes the default export.
-                    names.iter().filter(|n| *n != "default").cloned().collect()
-                } else {
-                    clause
-                        .names
-                        .iter()
-                        .filter(|(imported, _)| names.contains(imported))
-                        .map(|(_, exported)| exported.clone())
-                        .collect()
-                };
-                if !passed.is_empty() {
-                    out.push(Reference {
-                        file: barrel.clone(),
-                        line: clause.line,
-                        kind: "re_export",
-                        from: None,
-                    });
-                    work.push((barrel.clone(), passed));
+            for (importer, usage) in index.uses_of(&current) {
+                match usage {
+                    Use::Import(import) => {
+                        let default = import.has_default && names.contains("default");
+                        if default || import.names.iter().any(|(imported, _)| names.contains(imported)) {
+                            out.push(Reference {
+                                file: importer.clone(),
+                                line: import.line,
+                                kind: "import",
+                                from: None,
+                            });
+                        }
+                    }
+                    Use::Reexport(clause) => {
+                        let passed: BTreeSet<String> = if clause.star {
+                            let own = index.explicit.get(importer);
+                            names
+                                .iter()
+                                .filter(|n| *n != "default" && !own.is_some_and(|own| own.contains(*n)))
+                                .cloned()
+                                .collect()
+                        } else {
+                            clause
+                                .names
+                                .iter()
+                                .filter(|(imported, _)| names.contains(imported))
+                                .map(|(_, exported)| exported.clone())
+                                .collect()
+                        };
+                        if !passed.is_empty() {
+                            out.push(Reference {
+                                file: importer.clone(),
+                                line: clause.line,
+                                kind: "re_export",
+                                from: None,
+                            });
+                            work.push((importer.clone(), passed));
+                        }
+                    }
+                    Use::Whole | Use::Dynamic => {}
                 }
             }
         }
@@ -671,41 +1073,152 @@ impl CodeProvider {
         let mut names = BTreeSet::new();
         for &at in nodes {
             let symbol = &loaded.graph.symbols[at];
-            let source = self.source(loaded, &symbol.file)?;
-            if source.is_default_line(symbol.line) {
-                names.insert("default".to_owned());
-            } else if source.exports_line(symbol.line) {
-                names.insert(symbol.name.clone());
-            }
-            names.extend(source.local_aliases(&symbol.name).map(str::to_owned));
+            names.extend(self.source(loaded, &symbol.file)?.exported_as(&symbol.name));
         }
         Ok(names)
     }
 
-    /// Every use of the symbol at `nodes` outside its file that the graph and the sources show.
+    /// Every use of the symbol at `nodes` that the graph and the sources show. The statements the sources
+    /// show replace the graph's `imports` edges from the same file: kg keeps one edge per symbol and file
+    /// however many statements there are, and misses some forms.
     fn uses(
-        &self,
         loaded: &Loaded,
         index: &Index,
         file: &str,
         nodes: &[usize],
         names: &BTreeSet<String>,
+        own_file: bool,
     ) -> Vec<Reference> {
+        let flowed = Self::flow(index, file, names);
+        let parsed: BTreeSet<&str> =
+            flowed.iter().filter(|r| r.kind == "import").map(|r| r.file.as_str()).collect();
         let mut found: Vec<Reference> = nodes
             .iter()
-            .flat_map(|n| loaded.graph.incoming[*n].iter().filter(|r| r.file != file).cloned())
+            .flat_map(|n| loaded.graph.incoming[*n].iter())
+            .filter(|r| {
+                (own_file || r.file != file) && !(r.kind == "import" && parsed.contains(r.file.as_str()))
+            })
+            .cloned()
             .collect();
-        if names.contains("default") {
-            found.extend(self.default_imports(index, file));
-        }
-        found.extend(Self::reexports(index, file, names));
+        found.extend(flowed);
+        found.sort();
+        found.dedup();
         found
+    }
+
+    /// Who may reach `file`: the files that import it or a barrel of it, by the graph or by the sources, and
+    /// the words that name it or a barrel in a module specifier.
+    fn reach(loaded: &Loaded, index: &Index, file: &str) -> Reach {
+        let mut files = BTreeSet::from([file.to_owned()]);
+        let mut work = vec![file.to_owned()];
+        while let Some(current) = work.pop() {
+            let by_graph = loaded
+                .graph
+                .file_in
+                .get(&current)
+                .into_iter()
+                .flatten()
+                .filter(|e| e.kind == FileEdgeKind::ReExport)
+                .map(|e| e.file.clone());
+            let by_source = index
+                .uses_of(&current)
+                .filter(|(_, usage)| matches!(usage, Use::Reexport(_)))
+                .map(|(barrel, _)| barrel.clone());
+            for barrel in by_graph.chain(by_source) {
+                if files.insert(barrel.clone()) {
+                    work.push(barrel);
+                }
+            }
+        }
+        let mut importers = BTreeSet::new();
+        let mut stems = Vec::new();
+        for target in &files {
+            let by_graph = loaded.graph.file_in.get(target).into_iter().flatten().map(|e| e.file.clone());
+            importers.extend(by_graph.chain(index.uses_of(target).map(|(importer, _)| importer.clone())));
+            stems.extend(stem_words(target));
+        }
+        importers.remove(file);
+        Reach { files, importers, stems }
+    }
+
+    /// Why an export that nothing is seen to use may still be used: where its name is spelled, as
+    /// `file:line`. The name guard (see the module docs). The readers above can be wrong; a spelling cannot
+    /// be missed by them, since it is found in the raw text. Only a file that may reach `file` counts (see
+    /// [`Reach`]): a name that generated or common code spells in a thousand modules would otherwise
+    /// make every export uncertain.
+    fn spelled(
+        &self,
+        loaded: &Loaded,
+        index: &Index,
+        reach: &Reach,
+        file: &str,
+        nodes: &[usize],
+        names: &BTreeSet<String>,
+    ) -> Option<String> {
+        let graph = &loaded.graph;
+        let local = &graph.symbols[nodes[0]].name;
+        let mut checked: BTreeSet<&str> =
+            names.iter().map(String::as_str).filter(|n| *n != "default").collect();
+        if names.contains("default") {
+            // A default export has no name of its own to look for; any import of its file may bind it.
+            checked.insert(local);
+            // An edge of kg that is only a re-export, from a file whose own statements about this one are all
+            // `export *`, cannot bind a default: `export *` never passes it.
+            let only_star = |importer: &str| {
+                let mut uses = index.uses_of(file).filter(|(f, _)| f == importer).peekable();
+                uses.peek().is_some() && uses.all(|(_, usage)| matches!(usage, Use::Reexport(c) if c.star))
+            };
+            let edges = graph
+                .file_in
+                .get(file)
+                .into_iter()
+                .flatten()
+                .filter(|e| e.file != file && !(e.kind == FileEdgeKind::ReExport && only_star(&e.file)));
+            if let Some(edge) = edges.min() {
+                return Some(mention(&edge.file, edge.line));
+            }
+            let binding = index.uses_of(file).find(|(_, usage)| !matches!(usage, Use::Reexport(c) if c.star));
+            if let Some((importer, usage)) = binding {
+                let line = match usage {
+                    Use::Import(import) => import.line,
+                    Use::Reexport(clause) => clause.line,
+                    Use::Whole | Use::Dynamic => 1,
+                };
+                return Some(mention(importer, line));
+            }
+            if let Some((other, line)) = index.maybe_project.iter().find(|(f, _)| f != file) {
+                return Some(mention(other, *line));
+            }
+        }
+        for name in &checked {
+            for (other, source) in index.scripts.iter().filter(|(f, _)| f != file) {
+                if !reach.may_be_reached_by(index, other, source) {
+                    continue;
+                }
+                if let Some(line) = source.first_mention(name) {
+                    if !reach.clears(graph, index, other, source, name) {
+                        return Some(mention(other, line));
+                    }
+                }
+            }
+        }
+        let own = index.scripts.iter().find(|(f, _)| f == file).map(|(_, s)| s)?;
+        checked.insert(local);
+        for name in checked {
+            let (count, in_clauses, declared) = own.own_mentions(name);
+            // The declarations, and the export clauses, are the only places the name may be read.
+            if count > (nodes.len() as u32).max(declared) + in_clauses {
+                return Some(mention(file, own.first_mention(name).unwrap_or(1)));
+            }
+        }
+        None
     }
 
     fn exports(
         &self,
         loaded: &Loaded,
         index: &Index,
+        coverage: &Coverage,
         unused: Option<bool>,
         file: Option<String>,
     ) -> Result<Value, HostError> {
@@ -746,6 +1259,7 @@ impl CodeProvider {
                 groups.entry(graph.symbols[at].name.as_str()).or_default().push(at);
             }
             let mut opaque: Option<BTreeMap<String, BTreeSet<&'static str>>> = None;
+            let mut reach: Option<Reach> = None;
             for (name, nodes) in groups {
                 let names = self.export_names(loaded, &nodes)?;
                 if names.is_empty() {
@@ -753,18 +1267,30 @@ impl CodeProvider {
                 }
                 let first = &graph.symbols[nodes[0]];
                 let line = nodes.iter().map(|n| graph.symbols[*n].line).min().unwrap_or(first.line);
-                let status = if !self.uses(loaded, index, file, &nodes, &names).is_empty() {
+                let mut why: Option<(&'static str, Option<String>)> = None;
+                let status = if !Self::uses(loaded, index, file, &nodes, &names, false).is_empty() {
                     "used"
                 } else {
                     let opaque = opaque.get_or_insert_with(|| self.opaque_importers(loaded, index, file));
                     let reasons: BTreeSet<&'static str> = opaque.values().flatten().copied().collect();
-                    if reasons.is_empty() {
-                        "unused"
-                    } else {
+                    if let Some(reason) = reasons.iter().next() {
+                        why = Some((*reason, None));
+                    } else if !coverage.complete() {
+                        why = Some(("coverage_incomplete", None));
+                    } else if let Some(at) = {
+                        let reach = reach.get_or_insert_with(|| Self::reach(loaded, index, file));
+                        self.spelled(loaded, index, reach, file, &nodes, &names)
+                    } {
+                        why = Some(("name_mentioned", Some(at)));
+                    }
+                    if let Some((reason, _)) = &why {
                         let slot = uncertain.entry(file.clone()).or_default();
                         slot.0.extend(reasons);
+                        slot.0.insert(reason);
                         slot.1 += 1;
                         "uncertain"
+                    } else {
+                        "unused"
                     }
                 };
                 let wanted = match unused {
@@ -773,11 +1299,14 @@ impl CodeProvider {
                     None => true,
                 };
                 if wanted {
-                    entries.push((
-                        file.clone(),
-                        line,
-                        json!({ "symbol": address(file, name), "kind": first.kind, "line": line, "status": status }),
-                    ));
+                    let mut item = json!({ "symbol": address(file, name), "kind": first.kind, "line": line, "status": status });
+                    if let Some((reason, at)) = why {
+                        item["reason"] = reason.into();
+                        if let Some(at) = at {
+                            item["at"] = at.into();
+                        }
+                    }
+                    entries.push((file.clone(), line, item));
                 }
             }
         }
@@ -796,6 +1325,7 @@ impl CodeProvider {
                     "examples": files.iter().take(3).collect::<Vec<_>>(),
                 }))
                 .collect::<Vec<_>>(),
+            "coverage": coverage.json(),
         }))
     }
 
@@ -815,7 +1345,13 @@ impl CodeProvider {
         }
     }
 
-    fn references(&self, loaded: &Loaded, index: &Index, raw: &str) -> Result<Value, HostError> {
+    fn references(
+        &self,
+        loaded: &Loaded,
+        index: &Index,
+        coverage: &Coverage,
+        raw: &str,
+    ) -> Result<Value, HostError> {
         let graph = &loaded.graph;
         let Some((file, name)) = raw.rsplit_once(':').filter(|(f, n)| !f.is_empty() && !n.is_empty()) else {
             return Err(match graph.named(raw).as_slice() {
@@ -862,19 +1398,15 @@ impl CodeProvider {
                 "The graph cannot tell them apart by address; read the file.",
             ));
         }
-        let mut references: Vec<Reference> =
-            nodes.iter().flat_map(|n| graph.incoming[*n].iter().cloned()).collect();
+        // Whether it is exported is known for a module file; CommonJS exports cannot be listed, so a
+        // CommonJS file says nothing either way.
         let mut exported = None;
-        if is_script(file) {
-            let names = self.export_names(loaded, nodes)?;
+        let mut names = BTreeSet::new();
+        if is_script(file) && !self.source(loaded, file)?.commonjs {
+            names = self.export_names(loaded, nodes)?;
             exported = Some(!names.is_empty());
-            if names.contains("default") {
-                references.extend(self.default_imports(index, file));
-            }
-            references.extend(Self::reexports(index, file, &names));
         }
-        references.sort();
-        references.dedup();
+        let references = Self::uses(loaded, index, file, nodes, &names, true);
         let uncertain: Vec<Value> = if exported == Some(false) {
             Vec::new()
         } else {
@@ -905,6 +1437,7 @@ impl CodeProvider {
                 .collect::<Vec<_>>(),
             "incomplete": incomplete,
             "uncertain": uncertain,
+            "coverage": coverage.json(),
         });
         if let Some(exported) = exported {
             result["exported"] = exported.into();
@@ -912,7 +1445,7 @@ impl CodeProvider {
         Ok(result)
     }
 
-    fn importers(&self, loaded: &Loaded, raw: &str) -> Result<Value, HostError> {
+    fn importers(&self, loaded: &Loaded, coverage: &Coverage, raw: &str) -> Result<Value, HostError> {
         let graph = &loaded.graph;
         let file = raw.trim_start_matches("./");
         if !graph.files.contains(file) {
@@ -926,7 +1459,7 @@ impl CodeProvider {
             .filter(|e| e.file != file)
             .map(|e| json!({ "file": e.file, "line": e.line, "kind": e.kind.name() }))
             .collect();
-        Ok(json!({ "file": file, "importers": importers }))
+        Ok(json!({ "file": file, "importers": importers, "coverage": coverage.json() }))
     }
 }
 
@@ -1021,17 +1554,17 @@ impl ToolProvider for CodeProvider {
             spec_of(tool).ok_or_else(|| HostError::new(format!("`{}` is not a code function", tool.id())))?;
         let a = Args::parse(spec, args)?;
         let loaded = self.load()?;
-        self.check_fresh(&loaded, ctx)?;
+        let seen = self.check_fresh(&loaded, ctx)?;
         match spec.function {
             "code.exports" => {
-                let index = self.index(&loaded, ctx)?;
-                self.exports(&loaded, &index, a.opt_bool("unused")?, a.opt_string("file")?)
+                let index = self.index(&loaded, ctx, &seen.aliases)?;
+                self.exports(&loaded, &index, &seen.coverage, a.opt_bool("unused")?, a.opt_string("file")?)
             }
             "code.references" => {
-                let index = self.index(&loaded, ctx)?;
-                self.references(&loaded, &index, &a.string("symbol")?)
+                let index = self.index(&loaded, ctx, &seen.aliases)?;
+                self.references(&loaded, &index, &seen.coverage, &a.string("symbol")?)
             }
-            _ => self.importers(&loaded, &a.string("file")?),
+            _ => self.importers(&loaded, &seen.coverage, &a.string("file")?),
         }
     }
 }

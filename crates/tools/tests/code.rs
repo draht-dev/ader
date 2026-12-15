@@ -165,8 +165,15 @@ fn derived_exportedness_and_re_exports() {
     assert_eq!(status_of(&all, "src/lib.ts:used"), "used");
     assert_eq!(status_of(&all, "src/lib.ts:Foo"), "used");
     assert_eq!(status_of(&all, "src/lib.ts:unusedFn"), "unused");
-    // `export { hidden as shown }`: exported under an alias, used inside the file only.
-    assert_eq!(status_of(&all, "src/lib.ts:hidden"), "unused");
+    // `export { hidden as shown }`: exported under an alias, and read inside the file: its name is spelled
+    // outside its declaration, so it is not called unused (the name guard).
+    assert_eq!(status_of(&all, "src/lib.ts:hidden"), "uncertain");
+    let item =
+        all["exports"].as_array().unwrap().iter().find(|e| e["symbol"] == "src/lib.ts:hidden").unwrap();
+    assert_eq!(
+        (item["reason"].as_str(), item["at"].as_str()),
+        (Some("name_mentioned"), Some("src/lib.ts:7"))
+    );
     // Re-exports count as use, named (also under another name) and star; a sibling that is not re-exported does not.
     assert_eq!(status_of(&all, "src/impl.ts:onlyReexported"), "used");
     assert_eq!(status_of(&all, "src/impl.ts:notBarrel"), "unused");
@@ -209,6 +216,8 @@ fn whole_module_imports_make_a_file_uncertain_not_unused() {
         all["uncertain"],
         json!([
             { "file": "src/lazy.ts", "reasons": ["dynamic_import"], "symbols": 1 },
+            // `hidden` is read inside its file: spelled outside its declaration.
+            { "file": "src/lib.ts", "reasons": ["name_mentioned"], "symbols": 1 },
             { "file": "src/nsTarget.ts", "reasons": ["namespace_import"], "symbols": 1 },
         ])
     );

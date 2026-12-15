@@ -6,10 +6,13 @@
 //! what a file node `defines` or `contains`.
 //!
 //! A graph that is not whole is refused, not answered from: a node without an id or a label, an id
-//! twice, an edge to a node that is not there, an edge the answers rest on without a line. Files the
-//! caller cannot see are left out while the graph is read, so nothing built from it can name them.
+//! twice, an edge to a node that is not there, an edge between the wrong kinds of node, a definition
+//! without a source file, an edge the answers rest on without a line. These checks run over the whole
+//! graph whatever the caller may read, and their messages never carry a node id or a path (they say which
+//! node or edge, by position), so a refusal cannot name what the caller may not see. Files the caller
+//! cannot see are left out while the graph is read, so nothing built from it can name them.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::Deserialize;
 
@@ -98,6 +101,9 @@ pub struct FileEdge {
 #[derive(Debug, Default)]
 pub struct Graph {
     pub files: BTreeSet<String>,
+    /// The ids of all file nodes, readable or not: kg gives two files of one normalized path one id, and
+    /// the second is then missing from the graph. Only ever compared, never shown.
+    pub file_ids: HashSet<String>,
     pub symbols: Vec<Symbol>,
     /// Per symbol, same index: what refers to it.
     pub incoming: Vec<Vec<Reference>>,
@@ -142,18 +148,33 @@ impl Graph {
             if n.id.is_empty() || n.label.is_empty() {
                 return Err(format!("node {i} has no {}", if n.id.is_empty() { "id" } else { "label" }));
             }
-            if index.insert(n.id.as_str(), i).is_some() {
-                return Err(format!("node id `{}` is there twice", n.id));
+            if let Some(first) = index.insert(n.id.as_str(), i) {
+                return Err(format!("nodes {first} and {i} have one id"));
             }
         }
-        for e in &raw.edges {
-            for end in [&e.source, &e.target] {
-                if !index.contains_key(end.as_str()) {
-                    return Err(format!(
-                        "the `{}` edge from `{}` to `{}` names `{end}`, which is not a node",
-                        e.relation, e.source, e.target
-                    ));
+        let is_file = |n: &RawNode| {
+            !n.source_file.is_empty() && n.source_file.rsplit('/').next() == Some(n.label.as_str())
+        };
+        for (i, e) in raw.edges.iter().enumerate() {
+            let (Some(from), Some(to)) = (index.get(e.source.as_str()), index.get(e.target.as_str())) else {
+                return Err(format!("the `{}` edge {i} joins a node that is not there", e.relation));
+            };
+            let (from, to) = (&raw.nodes[*from], &raw.nodes[*to]);
+            let wrong = if file_edge_kind(&e.relation).is_some() {
+                // A file edge runs between files; the end may also be a module outside the project.
+                !is_file(from) || !(is_file(to) || to.source_file.is_empty())
+            } else if use_kind(&e.relation).is_some() {
+                is_file(to)
+            } else if e.relation == "defines" || e.relation == "contains" {
+                if to.source_file.is_empty() {
+                    return Err(format!("the `{}` edge {i} defines a node with no source file", e.relation));
                 }
+                false
+            } else {
+                false
+            };
+            if wrong {
+                return Err(format!("the `{}` edge {i} joins the wrong kinds of node", e.relation));
             }
         }
         let mut seen: HashMap<String, bool> = HashMap::new();
@@ -167,8 +188,9 @@ impl Graph {
         };
         let node = |id: &str| index.get(id).map(|i| &raw.nodes[*i]);
         let mut graph = Graph::default();
-        for n in &raw.nodes {
-            if visible(&n.source_file) && n.source_file.rsplit('/').next() == Some(n.label.as_str()) {
+        for n in raw.nodes.iter().filter(|n| is_file(n)) {
+            graph.file_ids.insert(n.id.clone());
+            if visible(&n.source_file) {
                 graph.files.insert(n.source_file.clone());
             }
         }
@@ -179,9 +201,7 @@ impl Graph {
             if !visible(&target.source_file) || owner.source_file != target.source_file {
                 continue;
             }
-            let line = line_of(&target.source_location).ok_or_else(|| {
-                format!("symbol `{}` has no line (`{}`)", target.id, target.source_location)
-            })?;
+            let line = line_of(&target.source_location).ok_or_else(|| "a symbol has no line".to_owned())?;
             graph.files.insert(owner.source_file.clone());
             let name = target.label.strip_suffix("()").unwrap_or(&target.label).to_owned();
             let kind =
@@ -204,12 +224,8 @@ impl Graph {
             if (uses.is_none() && file_kind.is_none()) || !visible(file) {
                 continue;
             }
-            let line = line_of(&edge.source_location).ok_or_else(|| {
-                format!(
-                    "the `{}` edge from `{}` to `{}` has no line (`{}`)",
-                    edge.relation, edge.source, edge.target, edge.source_location
-                )
-            })?;
+            let line = line_of(&edge.source_location)
+                .ok_or_else(|| format!("a `{}` edge has no line", edge.relation))?;
             if let (Some(kind), Some(at)) = (uses, symbol_of.get(edge.target.as_str())) {
                 let from = symbol_of.get(edge.source.as_str()).map(|i| graph.symbols[*i].address());
                 graph.incoming[*at].push(Reference { file: file.clone(), line, kind, from });
