@@ -15,7 +15,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 pub use audit::{now_rfc3339, AuditEntry, AuditLog, Outcome};
-pub use pipeline::{truncate_field, Call, Pipeline, TruncateField};
+pub use pipeline::{truncate_field, Call, HostCall, Pipeline, TruncateField, MAX_PENDING_CALLS};
 pub use redact::{env_secrets, is_secret_name, Redactor, MARKER};
 pub use state::{open_nonblocking, open_regular, spill_dir, state_dir, TaskSpills};
 
