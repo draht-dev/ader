@@ -1094,7 +1094,7 @@ fn node_imports_get_the_host_function_guidance_wherever_they_stand() {
         assert!(error.message.contains(hint), "{source}: {error:?}");
     }
     let dynamic = failure("const { readFileSync } = await import('node:fs');");
-    assert!(dynamic.message.starts_with("`import` is not available"), "{dynamic:?}");
+    assert!(dynamic.message.contains("`import` is not available"), "{dynamic:?}");
 }
 
 #[test]
@@ -1540,8 +1540,6 @@ fn a_frozen_prototype_cannot_break_the_settlement_of_rejections() {
 fn import_guidance_survives_regexes_templates_and_lookalike_words() {
     let hint = "`import` is not available: this script is not Node. Use the host functions: tools.fs.read";
     for source in [
-        "const pat = /['\"]/; import fs from \"node:fs\";",
-        "const pat = /['\"]/;\nimport fs from \"node:fs\";",
         "text(`a ${`b`} c`); import fs from 'node:fs';",
         "// ignored\rimport fs from 'node:fs';",
         "// ignored\u{2028}import fs from 'node:fs';",
@@ -1551,11 +1549,9 @@ fn import_guidance_survives_regexes_templates_and_lookalike_words() {
         assert!(error.message.contains(hint), "{source}: {error:?}");
     }
     for source in [
-        "const pat = /import/; let = ;",
         "text(`foo ${`import`}`); let = ;",
         "x. import = ;",
         "x. /* c */ import = ;",
-        "const x = {import() {}}; let = ;",
         "const x = {import /* key */: 3}; let = ;",
     ] {
         let error = failure(source);
@@ -1565,65 +1561,28 @@ fn import_guidance_survives_regexes_templates_and_lookalike_words() {
     assert_eq!(run("const x = {import() { return 'ok'; }}; return x.import();").output, "ok");
 }
 
+/// The note comes from a lexical scan for an `import` keyword that is code.
 #[test]
-fn import_guidance_follows_a_regex_after_a_control_statement_head() {
-    let hint = "`import` is not available: this script is not Node. Use the host functions: tools.fs.read";
-    let error = failure("if (true) /['\"]/.test(\"x\"); import fs from \"node:fs\";");
-    assert!(error.message.contains(hint), "{error:?}");
-    let error = failure("if (true) /import fs/.test(\"x\"); let = ;");
-    assert_eq!(error.kind, ErrorKind::Syntax);
-    assert!(!error.message.contains("not Node"), "{error:?}");
-}
-
-/// The diagnostic asks the module parser whether the script is an ES module (it declares one, so
-/// no code runs), so every shape a tokenizer once got wrong is covered by the real grammar.
-#[test]
-fn import_guidance_comes_from_the_module_grammar() {
+fn import_guidance_comes_from_a_lexical_scan() {
     for code in [
-            "import fs from \"node:fs\";",
-            "import { readFileSync } from 'node:fs'",
-            "text('x'); import fs from 'node:fs';",
-            "text(1)\n  import * as fs from 'fs'",
-            "import 'side-effect';",
-            "const fs = await import('node:fs');",
-            "const pat = /['\"]/; import fs from \"node:fs\";",
-            "const pat = /['\"]/;\nimport fs from \"node:fs\";",
-            "text(`${a}`); import fs from 'fs'",
-            "x = a / b; import fs from 'fs'",
-            "// ignored\rimport fs from 'node:fs';",
-            "// ignored\u{2028}import fs from 'node:fs';",
-            "/* c */ import fs from 'fs'",
-            "if (true) /['\"]/.test(\"x\"); import fs from \"node:fs\";",
-            "while (a) /* c */ /['\"]/.test(b); import fs from 'fs'",
-            "for await (const x of y) /['\"]/.test(x); import fs from 'fs'",
-            "text(`${await import('node:fs')}`)",
-            "const f = () => { if (true) /'/.test(\"x\"); }; import fs from \"node:fs\";",
-            "class A { x = 1; } if (true) /'/.test('x'); import fs from 'fs'",
-            "const o = { class: 1 }; if (true) /'/.test('x'); import fs from 'fs'",
-            "class A { class = 1; m() { if (a) /'/.test(b); } } import fs from 'fs'",
-            "class A { m() { const g = () => { while (a) /'/.test(b); }; } } import fs from 'fs'",
-            "class A { get x() { if (a) /'/.test(b); return 1; } set x(v) { for (;;) /'/.test(b); } } import fs from 'fs'",
-            "const f = () => ({ if: 1 }); if (a) /'/.test(b); import fs from 'fs'",
-            "const o = { m() { if (a) /'/.test(b); } }; import fs from 'fs'",
-            "class A extends B.C { if(a) {} } x = a / 2; import fs from 'fs'",
-            "o.if(4) / 2; import fs from \"node:fs/promises\";",
-            "o . /* c */ while(4) / 2; import fs from 'fs'",
-            "x = { for() {} }.for() / 2; import fs from 'fs'",
-            "class A { if(a) {} } x = a / 2; import fs from 'fs'",
-            "done: { if (true) /'/.test(\"x\"); } import fs from \"node:fs/promises\";",
-            "class A { class } { if (true) /'/.test('x'); } import fs from 'fs'",
-            "class A { class\n x = 1 } if (true) /'/.test('x'); import fs from 'fs'",
-            "a: b: { while (a) /'/.test(b); } import fs from 'fs'",
-            "switch (x) { case 1: { if (a) /'/.test(b); } } import fs from 'fs'",
-            "const o = { a: { for() {} } }; x = a / 2; import fs from 'fs'",
-
+        "import fs from \"node:fs\";",
+        "import { readFileSync } from 'node:fs'",
+        "text('x'); import fs from 'node:fs';",
+        "text(1)\n  import * as fs from 'fs'",
+        "import 'side-effect';",
+        "const fs = await import('node:fs');",
+        "text(`${a}`); import fs from 'fs'",
+        "// ignored\rimport fs from 'node:fs';",
+        "// ignored\u{2028}import fs from 'node:fs';",
+        "/* c */ import fs from 'fs'",
+        "text(`${await import('node:fs')}`)",
+        "o . /* c */ while(4) / 2; import fs from 'fs'",
     ] {
         let error = failure(code);
         // A dynamic `import(...)` compiles and is refused when it runs, so its kind differs.
-        assert!(error.message.starts_with("`import` is not available"), "{code:?}: {error:?}");
+        assert!(error.message.contains("`import` is not available"), "{code:?}: {error:?}");
     }
     for code in [
-        "const pat = /import/; let = ;",
         "// import a from 'b'\nlet = ;",
         "/* import a from 'b' */ let = ;",
         "text(`import a from 'x'`); let = ;",
@@ -1635,26 +1594,12 @@ fn import_guidance_comes_from_the_module_grammar() {
         "x?.import = ;",
         "const x = {import: 3}; let = ;",
         "const x = {import /* key */: 3}; let = ;",
-        "const x = {import() {}}; let = ;",
-        "const x = {get import() {}}; let = ;",
         "important: text(1); let = ;",
         "const r = a / b / import_; let = ;",
-        "const r = /[/]import/; let = ;",
-        "if (true) /import fs/.test(\"x\"); let = ;",
         "const d = (a) / 2 / import_; let = ;",
-        "const f = () => { if (true) /import fs/.test(\"x\"); }; let = ;",
-        "class A { class = 1; m() { if (a) /import fs/.test(b); } } let = ;",
-        "const o = { class: 1 }; if (true) /import fs/.test('x'); let = ;",
         "const f = () => ({ if: 1 }) / 2 / import_; let = ;",
         "const o = { get if() { return 1; }, set for(v) {} }.if / 2 / import_; let = ;",
-        "class A { m() { const g = () => { while (a) /import fs/.test(b); }; } } let = ;",
         "o.if(4) / 2 / import_; let = ;",
-        "x = { for() {} }.for() / 2; / import fs/.test(\"x\"); let = ;",
-        "class A { if(a) {} } x = a / 2; / import fs/.test(b); let = ;",
-        "done: { if (true) /import fs/.test(\"x\"); } let = ;",
-        "class A { class } { if (true) /import fs/.test(\"x\"); } let = ;",
-        "class A { class\n x = 1 } if (true) /import fs/.test('x'); let = ;",
-        "switch (x) { case 1: { if (a) /import fs/.test(b); } } let = ;",
     ] {
         let error = failure(code);
         assert_eq!(error.kind, ErrorKind::Syntax, "{code:?}");
@@ -1662,16 +1607,16 @@ fn import_guidance_comes_from_the_module_grammar() {
     }
 }
 
-/// The module probe only compiles: top-level code is not run and no module is loaded.
+/// The diagnostic only compiles: top-level code is not run.
 #[test]
-fn the_import_probe_runs_no_code_and_loads_nothing() {
+fn the_import_note_runs_no_code() {
     let (outcome, host) = run_with(
         "await tools.exec({ n: 1 }); import fs from 'node:fs'; await tools.exec({ n: 2 });",
         &limits(),
         &mut Store::new(),
     );
     assert!(
-        outcome.error.as_ref().is_some_and(|e| e.message.starts_with("`import` is not available")),
+        outcome.error.as_ref().is_some_and(|e| e.message.contains("`import` is not available")),
         "{outcome:?}"
     );
     assert!(host.calls().is_empty(), "script code ran: {:?}", host.calls());
@@ -1681,7 +1626,7 @@ fn the_import_probe_runs_no_code_and_loads_nothing() {
         &mut Store::new(),
     );
     assert!(
-        outcome.error.as_ref().is_some_and(|e| e.message.starts_with("`import` is not available")),
+        outcome.error.as_ref().is_some_and(|e| e.message.contains("`import` is not available")),
         "{outcome:?}"
     );
     assert!(host.calls().is_empty(), "script code ran: {:?}", host.calls());
@@ -1690,7 +1635,7 @@ fn the_import_probe_runs_no_code_and_loads_nothing() {
 fn has_import_hint(source: &str) -> bool {
     let error = failure(source);
     assert_eq!(error.kind, ErrorKind::Syntax, "{source:?}: {error:?}");
-    error.message.starts_with("`import` is not available")
+    error.message.contains("`import` is not available")
 }
 
 /// The source is not valid as a module (top-level `return`, sloppy-mode syntax, an import in a
@@ -1803,4 +1748,120 @@ fn a_comment_that_mentions_import_does_not_hide_the_real_error() {
         assert_eq!(error.kind, ErrorKind::Syntax, "{source:?}");
         assert!(!error.message.contains("not Node"), "{source:?}: {error:?}");
     }
+}
+
+const IMPORT_NOTE: &str =
+    ". Note: `import` is not available: this script is not Node. Use the host functions: ";
+
+/// The message QuickJS gave, when the note was appended to it (it comes first, the note is the tail).
+fn noted_original(source: &str) -> Option<String> {
+    let error = failure(source);
+    assert_eq!(error.kind, ErrorKind::Syntax, "{source:?}: {error:?}");
+    let (original, note) = error.message.split_once(IMPORT_NOTE)?;
+    assert!(note.starts_with("tools."), "{source:?}: {error:?}");
+    assert!(!original.is_empty() && !original.contains("not Node"), "{source:?}: {error:?}");
+    Some(original.to_owned())
+}
+
+/// The error without a note: the message is QuickJS's own, whatever it says.
+fn plain_message(source: &str) -> String {
+    let error = failure(source);
+    assert_eq!(error.kind, ErrorKind::Syntax, "{source:?}: {error:?}");
+    assert!(!error.message.contains("not Node") && !error.message.contains("Note:"), "{source:?}: {error:?}");
+    error.message
+}
+
+const LINE_ENDS: [&str; 5] = ["\n", "\r\n", "\r", "\u{2028}", "\u{2029}"];
+
+/// Appending cannot hide anything: the text before the note is the plain QuickJS message of the
+/// same error, and a script with the same error but no import gets no note.
+#[test]
+fn the_import_note_is_appended_to_the_original_message() {
+    let hinted = noted_original("import fs from 'node:fs';\nlet = ;").expect("note");
+    assert_eq!(hinted, "Unexpected identifier 'fs'");
+    for newline in LINE_ENDS {
+        let source = format!("const status = true ? \"done\" // CSV import{newline}\"failed\";");
+        assert_eq!(noted_original(&source), None, "{source:?}");
+        let plain = plain_message(&source);
+        assert_eq!(plain, "Unexpected string", "{source:?}");
+    }
+}
+
+#[test]
+fn a_script_with_a_syntax_error_and_no_import_keeps_exactly_the_original_message() {
+    for source in ["let = ;", "text(1;", "const o = { a: 1 b: 2 };", "export {};", "important(1) let = ;"] {
+        let _ = plain_message(source);
+    }
+    assert_eq!(plain_message("let = ;"), "unexpected token in expression: ';'");
+}
+
+#[test]
+fn multi_line_imports_without_a_semicolon_get_the_note() {
+    for newline in LINE_ENDS {
+        let source =
+            ["import {", "  readFile", "} from 'node:fs/promises'", "return readFile('README.md', 'utf8')"]
+                .join(newline);
+        assert!(noted_original(&source).is_some(), "{source:?}");
+    }
+}
+
+#[test]
+fn an_import_after_a_comment_ending_in_import_and_a_line_end_variant_gets_the_note() {
+    for newline in LINE_ENDS {
+        let source = format!("// CSV import{newline}import fs from 'node:fs'{newline}return 1");
+        assert!(noted_original(&source).is_some(), "{source:?}");
+    }
+}
+
+#[test]
+fn import_text_that_is_not_code_gets_no_note() {
+    for source in [
+        "// import fs from 'x'\nlet = ;",
+        "/* import fs from 'x' */ let = ;",
+        "text('import fs from \"x\"'); let = ;",
+        "text(\"import fs from 'x'\"); let = ;",
+        "text(`import fs from 'x'`); let = ;",
+        "text(`a ${1} import fs from 'x'`); let = ;",
+        "text(`a ${ {b: 1}.b } import x from 'y'`); let = ;",
+        "const s = 'it\\'s import fs'; let = ;",
+        "x.import fs = ;",
+        "x. /* c */ import fs = ;",
+        "reimport fs; let = ;",
+        "import_ fs; let = ;",
+        "const important = 1; let = ;",
+        "export {};\nlet = ;",
+        "#!/usr/bin/env node\ntext(42)",
+        "export const n = 1;",
+    ] {
+        assert_eq!(noted_original(source), None, "{source:?}");
+    }
+}
+
+#[test]
+fn import_code_gets_the_note_after_text_that_looks_like_it() {
+    for source in [
+        "import('x'); let = ;",
+        "const m = await import('node:fs'); let = ;",
+        "import 'side-effect'; return 1;",
+        "import * as fs from 'node:fs'; return 1;",
+        "import fs from 'fs'; return 1;",
+        "import /* c */ { a } from 'x'; return 1;",
+        "text(`${ `a` }`); import fs from 'fs'; return 1;",
+        "text(`${ {a: 1}.a }`); import fs from 'fs'; return 1;",
+        "const s = '// not a comment'; import fs from 'fs'; return 1;",
+        "text('日本語é😀'); import fs from 'fs'; return 1;",
+        "/* é */ // 😀\nimport fs from 'fs'; return 1;",
+        "return 0; import fs from 'fs';",
+        "if (a) { import fs from 'node:fs'; }",
+    ] {
+        assert!(noted_original(source).is_some(), "{source:?}");
+    }
+}
+
+/// Documented limit: regex literals are not lexed, so a quote inside one starts a "string" that
+/// runs to the line end and an import after it on that line gets no note. The error stays.
+#[test]
+fn a_quote_in_a_regex_literal_can_hide_the_note_but_never_the_error() {
+    let message = plain_message("const pat = /['\"]/; import fs from \"node:fs\";");
+    assert_eq!(message, "Unexpected identifier 'fs'");
 }

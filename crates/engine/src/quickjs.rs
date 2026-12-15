@@ -725,17 +725,13 @@ fn run_script(job: &Job, shared: &Rc<Shared>) -> Result<(), ScriptError> {
     runtime.set_max_stack_size(JS_STACK_BYTES);
     let flag = shared.clone();
     runtime.set_interrupt_handler(Some(Box::new(move || flag.check_stop())));
-    let denied = NoModules {
-        message: format!("`import` is not available: this script is not Node. {hint}"),
-        asked: Arc::default(),
-        loads: Arc::default(),
-    };
+    let denied = NoModules { message: import_note(&hint) };
     runtime.set_loader(denied.clone(), denied.clone());
     let context = Context::full(&runtime).map_err(|e| from_js_error(None, &e, shared))?;
     context.with(|ctx| {
         let hooks = install(&ctx, &job.calls, shared, &functions, &hint)
             .map_err(|e| from_js_error(Some(&ctx), &e, shared))?;
-        let main = compile(&ctx, &job.code, &hint, &denied, shared)?;
+        let main = compile(&ctx, &job.code, &hint, shared)?;
         drive(&ctx, &hooks, main, shared)
     })
 }
@@ -813,18 +809,12 @@ fn compile<'js>(
     ctx: &Ctx<'js>,
     code: &str,
     hint: &str,
-    modules: &NoModules,
     shared: &Shared,
 ) -> Result<Function<'js>, ScriptError> {
     let options = eval_options(SCRIPT_FILE);
     let wrapped = format!("(async () => {{{code}\n}})");
     ctx.eval_with_options(wrapped, options).map_err(|e| {
         let caught = matches!(e, JsError::Exception).then(|| ctx.catch());
-        let stack = caught
-            .as_ref()
-            .and_then(JsValue::as_object)
-            .and_then(|o| o.get::<_, Option<String>>("stack").ok().flatten())
-            .unwrap_or_default();
         let mut error = match (shared.stopped(), &caught) {
             (Some(stopped), _) => stopped,
             (None, Some(value)) => describe_value(value),
@@ -832,124 +822,157 @@ fn compile<'js>(
         };
         if error.kind == ErrorKind::Thrown {
             error.kind = ErrorKind::Syntax;
-            if probe_affordable(code.len(), shared.deadline.saturating_duration_since(Instant::now()))
-                && names_an_import(ctx, code, &stack, modules)
-            {
-                error.message = format!("`import` is not available: this script is not Node. {hint}");
+            if names_an_import(code) {
+                // Appended, never substituted: a wrong guess then hides nothing.
+                error.message = format!("{}. Note: {}", error.message, import_note(hint));
             }
         }
         error
     })
 }
 
-/// Sources above this size are not probed: parsing them a second time costs time the script's
-/// deadline may not have.
-const PROBE_MAX_SOURCE_BYTES: usize = 256 * 1024;
-/// The probe is skipped when less than this is left of the deadline.
-const PROBE_MIN_TIME_LEFT: Duration = Duration::from_millis(100);
-
-fn probe_affordable(source_bytes: usize, time_left: Duration) -> bool {
-    source_bytes <= PROBE_MAX_SOURCE_BYTES && time_left >= PROBE_MIN_TIME_LEFT
+fn import_note(hint: &str) -> String {
+    format!("`import` is not available: this script is not Node. {hint}")
 }
 
-/// Whether the script that failed to compile (with `stack` as the error's trace) contains an
-/// `import`. Either the source is a module that imports something, which the real parser shows
-/// by asking the resolver, or it is not valid as a module for another reason (a top-level
-/// `return`, sloppy-mode syntax), the script-mode error sits right after an `import` word, and
-/// that statement on its own is a real import declaration.
-/// `export` alone or a hashbang line is not an import.
-///
-/// Modules are only declared: compiled, never evaluated, so no code runs and nothing is loaded.
-fn names_an_import(ctx: &Ctx<'_>, code: &str, stack: &str, modules: &NoModules) -> bool {
-    let (asked, declared) = declares_import(ctx, code, modules);
-    if asked {
-        return true;
-    }
-    if declared {
-        return false;
-    }
-    let Some(start) = import_before_error(code, stack) else { return false };
-    // A word in a comment or string is not an import: the statement alone has to be one.
-    let rest = &code[start..];
-    let line_end = rest.find(['\n', '\r', '\u{2028}', '\u{2029}']).unwrap_or(rest.len());
-    let semicolon = rest.find(';').map_or(rest.len(), |at| at + 1);
-    [line_end, semicolon].into_iter().any(|end| {
-        let mut end = end.min(PROBE_MAX_STATEMENT_BYTES.min(rest.len()));
-        while !rest.is_char_boundary(end) {
-            end -= 1;
+/// Whether `code` has an `import` keyword that is code: a standalone word, not a property
+/// (`x.import`), followed by what an import starts with (`{`, `*`, a name, a quote or `(`).
+/// A best-effort lexer skips comments, strings and templates; regex literals are not told
+/// apart, which at worst gives a harmless extra note or misses one.
+fn names_an_import(code: &str) -> bool {
+    let chars: Vec<char> = code.chars().collect();
+    let mut i = if chars.starts_with(&['#', '!']) { skip_line(&chars, 0) } else { 0 };
+    let mut previous = None;
+    // Open `{` count of each template substitution being lexed.
+    let mut substitutions: Vec<u32> = Vec::new();
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '/' if chars.get(i + 1) == Some(&'/') => i = skip_line(&chars, i),
+            '/' if chars.get(i + 1) == Some(&'*') => i = skip_block_comment(&chars, i),
+            '\'' | '"' => {
+                i = skip_string(&chars, i);
+                previous = Some(c);
+            }
+            '`' => {
+                i = template_text(&chars, i + 1, &mut substitutions);
+                previous = Some(c);
+            }
+            '{' => {
+                if let Some(open) = substitutions.last_mut() {
+                    *open += 1;
+                }
+                previous = Some(c);
+                i += 1;
+            }
+            '}' => {
+                match substitutions.last_mut() {
+                    Some(0) => {
+                        substitutions.pop();
+                        i = template_text(&chars, i + 1, &mut substitutions);
+                        previous = Some('`');
+                        continue;
+                    }
+                    Some(open) => *open -= 1,
+                    None => {}
+                }
+                previous = Some(c);
+                i += 1;
+            }
+            _ if is_name_start(c) => {
+                let end = chars[i..].iter().position(|c| !is_name_part(*c)).map_or(chars.len(), |n| i + n);
+                if previous != Some('.')
+                    && chars[i..end].iter().copied().eq("import".chars())
+                    && import_head_follows(&chars, end)
+                {
+                    return true;
+                }
+                previous = Some(chars[end - 1]);
+                i = end;
+            }
+            _ => {
+                if !c.is_whitespace() {
+                    previous = Some(c);
+                }
+                i += 1;
+            }
         }
-        declares_import(ctx, &rest[..end], modules).0
-    })
+    }
+    false
 }
 
-/// The longest statement tried as an import declaration.
-const PROBE_MAX_STATEMENT_BYTES: usize = 4096;
-
-/// Declares `code` as a module. Returns whether the resolver was asked (it holds an import) and
-/// whether the module parsed at all.
-fn declares_import(ctx: &Ctx<'_>, code: &str, modules: &NoModules) -> (bool, bool) {
-    modules.asked.store(false, Ordering::SeqCst);
-    let declared = Module::declare(ctx.clone(), "import-probe", code).is_ok();
-    // A failed compile leaves its exception pending.
-    drop(ctx.catch());
-    // Declaring resolves the module's imports after parsing it, and the resolver refuses.
-    (modules.asked.load(Ordering::SeqCst), declared)
+fn is_name_start(c: char) -> bool {
+    c.is_alphabetic() || matches!(c, '_' | '$')
 }
 
-/// Byte offset of the standalone `import` word that the error at the position in `stack` follows
-/// directly: the error is on an identifier, `{`, `*` or a string. QuickJS counts columns in bytes.
-fn import_before_error(code: &str, stack: &str) -> Option<usize> {
-    let (line, column) = position_from_stack(stack)?;
-    // The script sits behind `(async () => {` on its first line.
-    let column = if line == 1 { column.checked_sub(WRAPPER_PREFIX_BYTES)? } else { column };
-    let column = usize::try_from(column.checked_sub(1)?).ok()?;
-    let bytes = code.as_bytes();
-    let mut line_start = 0;
-    let mut current = 1;
-    let mut at = 0;
-    while current < line {
-        match bytes.get(at)? {
-            b'\r' if bytes.get(at + 1) == Some(&b'\n') => {
-                at += 2;
-                current += 1;
-            }
-            b'\n' | b'\r' => {
-                at += 1;
-                current += 1;
-            }
-            // U+2028 and U+2029 are `E2 80 A8` and `E2 80 A9`.
-            0xe2 if bytes.get(at + 1) == Some(&0x80) && matches!(bytes.get(at + 2), Some(0xa8 | 0xa9)) => {
-                at += 3;
-                current += 1;
-            }
-            _ => at += 1,
+fn is_name_part(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '$')
+}
+
+fn is_line_end(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+/// Index of the line end that closes the comment starting at `from` (or the end).
+fn skip_line(chars: &[char], from: usize) -> usize {
+    chars[from..].iter().position(|c| is_line_end(*c)).map_or(chars.len(), |n| from + n)
+}
+
+/// Index after the block comment starting at `from` (or the end).
+fn skip_block_comment(chars: &[char], from: usize) -> usize {
+    chars[from + 2..].windows(2).position(|w| w == ['*', '/']).map_or(chars.len(), |n| from + n + 4)
+}
+
+/// Index after the string opened at `from`; an unescaped line end also closes it, so a stray
+/// quote cannot swallow the rest of the script.
+fn skip_string(chars: &[char], from: usize) -> usize {
+    let quote = chars[from];
+    let mut i = from + 1;
+    while let Some(&c) = chars.get(i) {
+        match c {
+            '\\' => i += 2,
+            _ if c == quote => return i + 1,
+            _ if is_line_end(c) => return i,
+            _ => i += 1,
         }
-        line_start = at;
     }
-    let at = line_start.checked_add(column)?;
-    let token = code.get(at..)?.chars().next()?;
-    if !(token.is_alphabetic() || matches!(token, '_' | '$' | '{' | '*' | '"' | '\'')) {
-        return None;
-    }
-    let before = code[..at].trim_end();
-    let head = before.strip_suffix("import")?;
-    let standalone =
-        !head.chars().next_back().is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'));
-    standalone.then_some(head.len())
+    chars.len()
 }
 
-/// `(async () => {`, which the script is wrapped in.
-const WRAPPER_PREFIX_BYTES: u32 = 14;
+/// Index after the template text starting at `from`: past the closing backtick, or past a `${`
+/// (recorded in `substitutions`, the code inside is lexed by the caller).
+fn template_text(chars: &[char], from: usize, substitutions: &mut Vec<u32>) -> usize {
+    let mut i = from;
+    while let Some(&c) = chars.get(i) {
+        match c {
+            '\\' => i += 2,
+            '`' => return i + 1,
+            '$' if chars.get(i + 1) == Some(&'{') => {
+                substitutions.push(0);
+                return i + 2;
+            }
+            _ => i += 1,
+        }
+    }
+    chars.len()
+}
 
-/// Line and column (both 1-based) of the first script frame in a QuickJS stack.
-fn position_from_stack(stack: &str) -> Option<(u32, u32)> {
-    let marker = format!("{SCRIPT_FILE}:");
-    stack.lines().find_map(|frame| {
-        let after = &frame[frame.find(&marker)? + marker.len()..];
-        let (line, column) = after.split_once(':')?;
-        let column: String = column.chars().take_while(char::is_ascii_digit).collect();
-        Some((line.parse().ok()?, column.parse().ok()?))
-    })
+/// Whether what follows an `import` word at `from` (after whitespace and comments) can start
+/// an import: `{`, `*`, a name, a quote or `(`.
+fn import_head_follows(chars: &[char], from: usize) -> bool {
+    let mut i = from;
+    while let Some(&c) = chars.get(i) {
+        if c.is_whitespace() {
+            i += 1;
+        } else if c == '/' && chars.get(i + 1) == Some(&'/') {
+            i = skip_line(chars, i);
+        } else if c == '/' && chars.get(i + 1) == Some(&'*') {
+            i = skip_block_comment(chars, i);
+        } else {
+            return is_name_start(c) || matches!(c, '{' | '*' | '\'' | '"' | '(');
+        }
+    }
+    false
 }
 
 /// Runs the script and the job queue until its promise settles, the script is stopped, or
@@ -1116,10 +1139,6 @@ fn format_duration(duration: Duration) -> String {
 #[derive(Clone)]
 struct NoModules {
     message: String,
-    /// Set when the resolver was asked for a module.
-    asked: Arc<AtomicBool>,
-    /// Modules the loader was asked to load.
-    loads: Arc<AtomicUsize>,
 }
 
 impl rquickjs::loader::Resolver for NoModules {
@@ -1130,7 +1149,6 @@ impl rquickjs::loader::Resolver for NoModules {
         _name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<String> {
-        self.asked.store(true, Ordering::SeqCst);
         Err(Exception::throw_message(ctx, &self.message))
     }
 }
@@ -1142,7 +1160,6 @@ impl rquickjs::loader::Loader for NoModules {
         _name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<Module<'js, Declared>> {
-        self.loads.fetch_add(1, Ordering::SeqCst);
         Err(Exception::throw_message(ctx, &self.message))
     }
 }
@@ -1462,50 +1479,5 @@ mod tests {
         let texts: Vec<String> = replies.try_iter().map(|r| r.text).collect();
         assert_eq!(texts, vec!["{}".to_owned(); 16]);
         assert_eq!(outstanding.load(Ordering::SeqCst), 1);
-    }
-
-    /// Declaring the module for the diagnostic runs none of its code and loads nothing: the
-    /// resolver is asked once and refuses.
-    #[test]
-    fn the_module_probe_compiles_only() {
-        let denied = NoModules { message: "no".into(), asked: Arc::default(), loads: Arc::default() };
-        let runtime = Runtime::new().unwrap();
-        runtime.set_loader(denied.clone(), denied.clone());
-        let context = Context::full(&runtime).unwrap();
-        context.with(|ctx| {
-            ctx.globals().set("ran", false).unwrap();
-            assert!(names_an_import(&ctx, "globalThis.ran = true; import fs from 'node:fs';", "", &denied));
-            assert!(!ctx.globals().get::<_, bool>("ran").unwrap(), "module code ran");
-            assert!(denied.asked.load(Ordering::SeqCst));
-            assert_eq!(denied.loads.load(Ordering::SeqCst), 0);
-            assert!(!names_an_import(&ctx, "let = ;", "", &denied));
-            assert!(!names_an_import(&ctx, "import fs from 'x'; let = ;", "", &denied));
-            assert!(!denied.asked.load(Ordering::SeqCst), "a module that does not parse is never resolved");
-        });
-    }
-    #[test]
-    fn the_probe_is_skipped_for_big_sources_and_short_deadlines() {
-        let long = Duration::from_secs(10);
-        assert!(probe_affordable(PROBE_MAX_SOURCE_BYTES, long));
-        assert!(!probe_affordable(PROBE_MAX_SOURCE_BYTES + 1, long));
-        assert!(!probe_affordable(10, PROBE_MIN_TIME_LEFT - Duration::from_millis(1)));
-        assert!(probe_affordable(10, PROBE_MIN_TIME_LEFT));
-    }
-
-    #[test]
-    fn the_error_position_rule_needs_a_standalone_import_before_the_token() {
-        // Columns are bytes: `é` is two.
-        let at = |line: u32, column: u32| format!("    at script:{line}:{column}\n");
-        assert!(import_before_error("text('é'); import fs from 'a'; return 1", &at(1, 34)).is_some());
-        assert!(import_before_error("text('é'); import fs from 'a'; return 1", &at(1, 33)).is_none());
-        assert!(import_before_error("a\u{2028}text('😀');import fs from 'a'", &at(2, 21)).is_some());
-        // Line 1 is shifted by the wrapper; later lines are not.
-        assert!(import_before_error("import fs from 'a'; return 1", &at(1, 22)).is_some());
-        assert!(import_before_error("x;\n  import {a} from 'a'", &at(2, 10)).is_some());
-        assert!(import_before_error("x;\r\nimport 'a'", &at(2, 8)).is_some());
-        assert!(import_before_error("x.import fs", &at(1, 22)).is_none());
-        assert!(import_before_error("reimport fs", &at(1, 21)).is_none());
-        assert!(import_before_error("import fs", "").is_none());
-        assert!(import_before_error("let = ;", &at(1, 20)).is_none());
     }
 }
