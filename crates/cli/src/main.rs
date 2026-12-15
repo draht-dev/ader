@@ -15,6 +15,7 @@ use ader_config::Config;
 use ader_core::{Agent, Event, Report, Task};
 use ader_engine::QuickJs;
 use ader_llm::Anthropic;
+use ader_tools::ToolHost;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::flag;
 
@@ -108,6 +109,10 @@ fn run(options: Options) -> ExitCode {
         // or parsed keeps exit 1.
         Err(e) => return die(mode, if e.loosens { USAGE_ERROR } else { 1 }, &e, &e),
     };
+    // The merge compared names; this compares the paths they resolve to (symlinks).
+    if let Err(message) = ToolHost::check_floor(&root, &config) {
+        return die(mode, USAGE_ERROR, format_args!("ader.toml: {message}"), &message);
+    }
     if let Some(model) = options.model {
         config.model.use_ = model;
     }

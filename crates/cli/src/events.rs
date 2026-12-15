@@ -47,7 +47,7 @@ pub fn run(
         observe(&event);
         emit(of_event(&event));
     });
-    if !report.final_text.is_empty() {
+    if !report.final_text.trim().is_empty() {
         emit(line("final_answer", json!({"text": report.final_text.trim_end()})));
     }
     if let Some(message) = &report.error {
@@ -123,7 +123,8 @@ fn task_end(report: &Report) -> Value {
             "usage": usage_json(&report.usage),
             "cost_usd": report.cost_usd,
             "cache_hit_rate": report.cache_hit_rate,
-            "session": report.session_path,
+            // Lossy for a path that is not UTF-8: a JSON string cannot hold those bytes.
+            "session": report.session_path.as_deref().map(|p| p.to_string_lossy()),
             "error": report.error,
         }),
     )

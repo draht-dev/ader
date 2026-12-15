@@ -60,6 +60,9 @@ impl ToolHost {
         search_path: &OsStr,
     ) -> io::Result<Self> {
         let sandbox = Sandbox::new(&project_root, &config.allow)?;
+        if let Some(floor) = &config.floor {
+            sandbox.check_floor(floor).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        }
         let pipeline = Pipeline::from_config(sandbox.root(), &config.hooks, redactor);
         let programs = exec::resolve_programs(&config.allow.exec, search_path, sandbox.root());
         Ok(Self {
@@ -69,6 +72,15 @@ impl ToolHost {
             programs,
             spill: SpillBudget::new(DEFAULT_SPILL_BUDGET),
         })
+    }
+
+    /// Checks `config.floor` against the resolved `allow` roots, as [`ToolHost::new`] does for
+    /// every task. For callers that want to refuse a run up front. `Ok` without a floor.
+    pub fn check_floor(project_root: &std::path::Path, config: &Config) -> Result<(), String> {
+        let Some(floor) = &config.floor else { return Ok(()) };
+        // A project that cannot be resolved at all is reported when the host is built.
+        let Ok(sandbox) = Sandbox::new(project_root, &config.allow) else { return Ok(()) };
+        sandbox.check_floor(floor)
     }
 
     /// Replaces the disk budget for spilled `exec` output (default 256 MiB for the whole task).
@@ -102,7 +114,11 @@ impl Host for ToolHost {
     fn call(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError> {
         let sb = &self.sandbox;
         let limit = self.limit;
-        let call = |spec: &Spec, truncate| Call { function, log_args: args::log_args(spec, &args), truncate };
+        let call = |spec: &Spec, truncate| Call {
+            function,
+            log_args: args::log_args(spec, &args, self.pipeline.redactor()),
+            truncate,
+        };
         match function {
             "fs.read" => self.pipeline.run(
                 &call(&fs::READ, &[]),

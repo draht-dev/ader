@@ -570,13 +570,14 @@ struct Rpc {
 
 impl Rpc {
     fn start(dir: &Path, api: &Mock) -> Rpc {
-        let mut child = with_mock(dir, api)
-            .args(["--mode", "rpc", "--no-session"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut cmd = with_mock(dir, api);
+        cmd.args(["--mode", "rpc", "--no-session"]);
+        Rpc::spawn(cmd)
+    }
+
+    fn spawn(mut cmd: Command) -> Rpc {
+        let mut child =
+            cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let stdout = child.stdout.take().unwrap();
         let (tx, lines) = std::sync::mpsc::channel();
         thread::spawn(move || {
@@ -749,4 +750,180 @@ fn rpc_stops_a_running_task_on_sigterm_and_exits_130() {
     assert_eq!(end["exit"], "cancelled");
     let out = rpc.finish();
     assert_eq!(out.status.code(), Some(130), "{}", stderr(&out));
+}
+
+fn rpc_with(dir: &Path, api: &Mock, args: &[&std::ffi::OsStr]) -> Rpc {
+    let mut cmd = with_mock(dir, api);
+    cmd.args(["--mode", "rpc"]).args(args);
+    Rpc::spawn(cmd)
+}
+
+#[test]
+fn a_project_symlink_cannot_widen_a_global_allowlist() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::create_dir_all(dir.path().join("other")).unwrap();
+    fs::write(dir.path().join("other/secret.txt"), "hidden").unwrap();
+    std::os::unix::fs::symlink("../other", dir.path().join("src/link")).unwrap();
+    fs::write(home.path().join("ader.toml"), "[allow]\nread = [\"src\"]\nwrite = [\"src\"]\n").unwrap();
+    for field in ["read", "write"] {
+        fs::write(dir.path().join("ader.toml"), format!("[allow]\n{field} = [\"src/link\"]\n")).unwrap();
+        let out =
+            ader(dir.path()).env("ADER_CONFIG_HOME", home.path()).args(["-p", "task"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{field}: {}", stderr(&out));
+        let err = stderr(&out);
+        assert!(err.contains(&format!("allow.{field}")) && err.contains("src/link"), "{err}");
+        assert!(err.contains(&home.path().display().to_string()), "{err}");
+    }
+}
+
+#[test]
+fn swapping_a_directory_for_a_symlink_between_prompts_does_not_widen_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("src/sub")).unwrap();
+    fs::create_dir_all(dir.path().join("other")).unwrap();
+    fs::write(dir.path().join("other/secret.txt"), "hidden").unwrap();
+    fs::write(home.path().join("ader.toml"), "[allow]\nread = [\"src\"]\n").unwrap();
+    fs::write(dir.path().join("ader.toml"), "[allow]\nread = [\"src/sub\"]\n").unwrap();
+    let api = mock(vec![text_reply("fine", 10)]);
+    let mut cmd = with_mock(dir.path(), &api);
+    cmd.env("ADER_CONFIG_HOME", home.path()).args(["--mode", "rpc", "--no-session"]);
+    let mut rpc = Rpc::spawn(cmd);
+
+    rpc.send(r#"{"id":"p1","type":"prompt","message":"one"}"#);
+    let end = rpc.until("task_end", |v| v["type"] == "task_end");
+    assert_eq!(end["exit"], "ok");
+
+    fs::remove_dir(dir.path().join("src/sub")).unwrap();
+    std::os::unix::fs::symlink("../other", dir.path().join("src/sub")).unwrap();
+    rpc.send(r#"{"id":"p2","type":"prompt","message":"two"}"#);
+    let end = rpc.until("second task_end", |v| v["type"] == "task_end" && v["id"] == "p2");
+    assert_eq!(end["exit"], "error", "{end}");
+    assert!(end["error"].as_str().unwrap().contains("allow.read"), "{end}");
+    assert_eq!(api.bodies.lock().unwrap().len(), 1, "the second task reached the model");
+    let _ = rpc.finish();
+}
+
+#[test]
+fn a_non_utf8_project_path_does_not_break_the_event_streams() {
+    use std::os::unix::ffi::OsStrExt;
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join(std::ffi::OsStr::from_bytes(b"proj-\xff"));
+    fs::create_dir(&root).unwrap();
+    let api = mock(vec![text_reply("hi", 10), text_reply("again", 10)]);
+    let out =
+        with_mock(parent.path(), &api).args(["--mode", "json", "-p", "t", "-C"]).arg(&root).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let all = events(&out);
+    assert_eq!(all.last().unwrap()["type"], "task_end", "{all:?}");
+
+    let mut rpc = rpc_with(parent.path(), &api, &[std::ffi::OsStr::new("-C"), root.as_os_str()]);
+    rpc.send(r#"{"id":"s","type":"get_state"}"#);
+    assert!(rpc.response("s")["data"]["projectRoot"].as_str().unwrap().contains("proj-"));
+    rpc.send(r#"{"id":"p","type":"prompt","message":"x"}"#);
+    rpc.until("task_end", |v| v["type"] == "task_end");
+    let out = rpc.finish();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+}
+
+#[test]
+fn a_task_end_is_never_published_before_the_task_is_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let big = "x".repeat(256 * 1024);
+    let rounds = 8u64;
+    let api = mock((0..rounds).map(|_| text_reply(&big, 10)).collect());
+    let mut rpc = Rpc::start(dir.path(), &api);
+    for round in 0..rounds {
+        rpc.send(&format!(r#"{{"id":"p{round}","type":"prompt","message":"go"}}"#));
+        rpc.until("task_end", |v| v["type"] == "task_end");
+        rpc.send(r#"{"id":"s","type":"get_state"}"#);
+        rpc.send(r#"{"id":"a","type":"abort"}"#);
+        let state = rpc.response("s");
+        assert_eq!(state["data"]["isStreaming"], false, "round {round}: {state}");
+        assert_eq!(state["data"]["tasksRun"], round + 1, "round {round}: {state}");
+        let abort = rpc.response("a");
+        assert_eq!(abort["data"]["aborted"], false, "round {round}: {abort}");
+    }
+    let _ = rpc.finish();
+}
+
+#[test]
+fn a_multiline_secret_does_not_reach_script_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = mock(vec![
+        script_reply(r"throw new Error('aaaaaaaa-first\nsecond-bbbbbbbb')", 10),
+        text_reply("done", 10),
+    ]);
+    let out = with_mock(dir.path(), &api)
+        .env("ADER_TEST_TOKEN", "aaaaaaaa-first\nsecond-bbbbbbbb")
+        .args(["--mode", "json", "-p", "t"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(!stdout(&out).contains("aaaaaaaa-first"), "{}", stdout(&out));
+    assert!(!stderr(&out).contains("aaaaaaaa-first"), "{}", stderr(&out));
+}
+
+#[test]
+fn an_oversized_rpc_line_is_dropped_with_one_error_and_the_next_command_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = mock(vec![]);
+    let mut rpc = Rpc::start(dir.path(), &api);
+    let stdin = rpc.stdin.as_mut().unwrap();
+    for _ in 0..4 {
+        stdin.write_all(&vec![b'x'; 1024 * 1024]).unwrap();
+    }
+    stdin.write_all(b"\n").unwrap();
+    rpc.send(r#"{"id":"s","type":"get_state"}"#);
+    let error = rpc.until("a parse response", |v| v["command"] == "parse");
+    assert_eq!((error["success"].as_bool(), error["code"].as_str()), (Some(false), Some("line_too_long")));
+    assert_eq!(rpc.response("s")["success"], true);
+    assert_eq!(rpc.seen.iter().filter(|v| v["command"] == "parse").count(), 1);
+    let _ = rpc.finish();
+}
+
+#[test]
+fn every_shutdown_request_is_answered() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = mock(vec![script_reply("while (true) {}", 50)]);
+    let mut rpc = Rpc::start(dir.path(), &api);
+    rpc.send(r#"{"id":"p","type":"prompt","message":"spin"}"#);
+    rpc.until("script_start", |v| v["type"] == "script_start");
+    rpc.send(r#"{"id":"s1","type":"shutdown"}"#);
+    rpc.send(r#"{"id":"s2","type":"shutdown"}"#);
+    assert_eq!(rpc.response("s1")["success"], true);
+    assert_eq!(rpc.response("s2")["success"], true);
+    let out = rpc.finish();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+}
+
+#[test]
+fn invalid_ids_are_parse_errors_and_blank_lines_are_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = mock(vec![]);
+    let mut rpc = Rpc::start(dir.path(), &api);
+    rpc.send("");
+    rpc.send("   ");
+    for bad in [r#"{"id":null,"type":"prompt","message":"x"}"#, r#"{"id":7,"type":"get_state"}"#] {
+        rpc.send(bad);
+        let parse = rpc.until("a parse response", |v| v["command"] == "parse");
+        assert_eq!(parse["code"], "parse_error", "{bad}");
+    }
+    rpc.send(r#"{"id":"s","type":"get_state"}"#);
+    rpc.response("s");
+    // Two bad records, and nothing for the blank lines.
+    assert_eq!(rpc.seen.iter().filter(|v| v["command"] == "parse").count(), 2, "{:?}", rpc.seen);
+    assert!(api.bodies.lock().unwrap().is_empty());
+    let _ = rpc.finish();
+}
+
+#[test]
+fn a_whitespace_only_answer_sends_no_final_answer_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = mock(vec![text_reply(" \n\t", 10)]);
+    let out = with_mock(dir.path(), &api).args(["--mode", "json", "-p", "t"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(!types(&events(&out)).contains(&"final_answer"));
 }

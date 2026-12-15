@@ -566,7 +566,9 @@ impl Agent {
         }
         // The script's own output is not redacted by the host calls; the model, the session log
         // and the front end must not get a secret a script printed.
-        let error_line = self.redactor.redact_str(&first_error_line(&outcome)).into_owned();
+        // Redact before taking the first line: a secret that spans lines must not be cut into pieces
+        // that no longer match.
+        let error_line = first_line(&self.redactor.redact_str(&error_text(&outcome)));
         on_event(Event::ScriptFinished {
             index,
             ok: outcome.ok,
@@ -614,11 +616,14 @@ fn name_time_limit(outcome: &mut Outcome, script_s: u64) {
     );
 }
 
-fn first_error_line(outcome: &Outcome) -> String {
-    let text = match &outcome.error {
+fn error_text(outcome: &Outcome) -> String {
+    match &outcome.error {
         Some(e) => format!("{}: {}", e.name, e.message),
         None => "script failed".to_owned(),
-    };
+    }
+}
+
+fn first_line(text: &str) -> String {
     text.lines().next().unwrap_or_default().to_owned()
 }
 
