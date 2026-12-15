@@ -586,7 +586,7 @@ fn a_grant_inside_a_traversal_only_directory_survives_an_enclosing_grant() {
                 "mkdir area/transit/newdir",
                 "rmdir area/transit/out",
                 "mv area/transit/out area/transit/moved",
-                "rm -r area/transit/out/o.txt && rmdir area/transit/out area/transit",
+                "rm -r area/transit/out/review.txt && rmdir area/transit/out area/transit",
                 "mv area/transit area/moved",
                 "rm area/cfg",
                 "echo x > area/store/ader.toml",
@@ -620,6 +620,8 @@ fn traversal_fixture(p: &Path, hooks: &Path) {
     fs::write(p.join("area/vendor/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
     fs::write(p.join("area/vendor/.git/config"), format!("[core]\n\thooksPath = {}\n", hooks.display()))
         .unwrap();
+    fs::create_dir_all(p.join("area/transit/out/inner/.git")).unwrap();
+    fs::write(p.join("area/transit/out/inner/.git/config"), "[core]\n").unwrap();
     std::os::unix::fs::symlink("transit/../store", p.join("area/cfg")).unwrap();
 }
 
@@ -644,6 +646,14 @@ fn a_git_protection_beats_a_nested_grant_inside_a_traversal_only_directory() {
                 assert_eq!(
                     f.read("area/transit/out/review.txt"),
                     "original\n",
+                    "{hooks} {grants:?} {backend:?}"
+                );
+                // What the first scan found below the dropped root stays protected.
+                let r = sh(&h, "echo x > area/transit/out/inner/.git/config");
+                assert_ne!(code(&r), 0, "hooksPath {hooks} {grants:?} {backend:?}: {r}");
+                assert_eq!(
+                    f.read("area/transit/out/inner/.git/config"),
+                    "[core]\n",
                     "{hooks} {grants:?} {backend:?}"
                 );
                 // Protection elsewhere does not end the writing around it.

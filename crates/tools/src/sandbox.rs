@@ -519,7 +519,7 @@ fn settled_scan(sb: &Sandbox, roots: &mut Vec<PathBuf>, budget: usize, check_lin
         return found;
     }
     roots.retain(|r| !overridden(r));
-    scan(sb, roots, budget, check_links)
+    scan_after(sb, roots, budget, check_links, Some(&found))
 }
 
 /// The program of one call.
@@ -808,6 +808,8 @@ pub struct Scan {
     /// global lookup walks through it. The git paths are all of them, also those outside the roots.
     pub independent: Vec<PathBuf>,
     /// Entries that carry a protected name (not the directories around a `HEAD`).
+    /// Everything git configuration names, also outside the roots; a rescan starts from it.
+    pub git: GitPaths,
     pub names: BTreeSet<PathBuf>,
     /// Why the search is not complete; then `grants` must not be used.
     pub incomplete: Option<String>,
@@ -826,8 +828,25 @@ fn protected_name(name: &OsStr) -> bool {
 /// The search has no depth limit. If it cannot finish (more than `budget` entries, a directory
 /// that cannot be listed) `incomplete` says why and nothing unexamined is granted.
 pub fn scan(sb: &Sandbox, roots: &[PathBuf], budget: usize, check_links: bool) -> Scan {
+    scan_after(sb, roots, budget, check_links, None)
+}
+
+/// [`scan`], continuing from `before`, the result of a scan over more roots: what it found (git paths,
+/// protected names, protections, a failure to complete) stays found when a root is left out now, and the
+/// grants are computed against all of it. A protection is only ever added, never forgotten.
+fn scan_after(
+    sb: &Sandbox,
+    roots: &[PathBuf],
+    budget: usize,
+    check_links: bool,
+    before: Option<&Scan>,
+) -> Scan {
     let env = |name: &str| env::var_os(name);
     let mut initial = gitconfig::collect_for(sb, &sb.root().join(".ader-scan"), &env);
+    if let Some(before) = before {
+        initial.dirs.extend(before.git.dirs.iter().cloned());
+        initial.files.extend(before.git.files.iter().cloned());
+    }
     // What git says about a write root includes the repositories above it, between the project
     // root and the root itself (their hooks directories, included configs).
     for root in roots {
@@ -886,9 +905,20 @@ pub fn scan(sb: &Sandbox, roots: &[PathBuf], budget: usize, check_links: bool) -
     out.protected.extend(
         sb.config_dir().filter(|d| roots.iter().any(|r| d.starts_with(r)) && d.is_dir()).map(Path::to_owned),
     );
+    out.git = git.clone();
     out.independent = out.protected.iter().chain(&git.dirs).chain(&git.files).cloned().collect();
+    if let Some(before) = before {
+        out.independent.extend(before.independent.iter().cloned());
+    }
     out.independent.sort();
     out.independent.dedup();
+    if let Some(before) = before {
+        out.names.extend(before.names.iter().cloned());
+        out.protected.extend(before.protected.iter().cloned());
+        if out.incomplete.is_none() {
+            out.incomplete = before.incomplete.clone();
+        }
+    }
     // So do the real directories the lookup of the global file walks through (also those it only
     // enters to leave again through `..`). Not a write root itself: that would end all writing in it.
     out.protected.extend(
@@ -1277,6 +1307,42 @@ mod tests {
                 [root.join("README.md"), root.join("cfg/other"), root.join("cfg/sibling.txt")],
                 "file present: {file_present}"
             );
+        }
+    }
+
+    #[test]
+    fn what_the_first_scan_found_stays_found_when_a_nested_root_is_dropped() {
+        for hooks in ["area/transit", "area/vendor/hooks"] {
+            for check_links in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path().canonicalize().unwrap();
+                for d in ["area/transit/out/inner/.git", "area/store", "area/vendor/.git"] {
+                    fs::create_dir_all(root.join(d)).unwrap();
+                }
+                fs::write(root.join("area/transit/out/inner/.git/config"), "[core]\n").unwrap();
+                fs::write(root.join("area/store/ader.toml"), "[budget]\n").unwrap();
+                fs::write(root.join("area/vendor/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+                fs::write(
+                    root.join("area/vendor/.git/config"),
+                    format!("[core]\n\thooksPath = {}\n", root.join(hooks).display()),
+                )
+                .unwrap();
+                std::os::unix::fs::symlink("transit/../store", root.join("area/cfg")).unwrap();
+                let mut sb = Sandbox::new(&root, &allow(&["area", "area/transit/out"])).unwrap();
+                sb.protect_global_config(&root.join("area/cfg/ader.toml")).unwrap();
+                let mut roots = write_roots(&sb);
+                assert!(roots.contains(&root.join("area/transit/out")), "{roots:?}");
+                let found = settled_scan(&sb, &mut roots, 1000, check_links);
+                // The nested root is dropped when the hooks directory is at or above it; the rest stays.
+                let dropped = !roots.contains(&root.join("area/transit/out"));
+                assert_eq!(dropped, hooks == "area/transit", "{hooks} {check_links}: {roots:?}");
+                let inner = root.join("area/transit/out/inner/.git");
+                assert!(found.names.contains(&inner), "{hooks} {check_links}: {:?}", found.names);
+                assert!(found.protected.contains(&inner), "{hooks} {check_links}");
+                assert!(found.independent.contains(&inner), "{hooks} {check_links}");
+                assert!(found.git.dirs.contains(&root.join(hooks)), "{hooks} {check_links}: {:?}", found.git);
+                assert!(found.incomplete.is_none(), "{:?}", found.incomplete);
+            }
         }
     }
 

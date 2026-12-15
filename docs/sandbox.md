@@ -16,7 +16,9 @@ to stop it from:
   `HEAD`, `commondir`, `gitdir`), also through hard links, symlinks and renames. The global
   configuration (the file named in [config.md](config.md) and the directory it lives in) is
   protected the same way wherever the project is and whatever `allow.write` says, also when the
-  project reaches it through a symlink;
+  project reaches it through a symlink. The git settings of repositories outside every write root
+  are not read (a sibling repository's `hooksPath` into a write root protects nothing; see
+  [Known limits](#known-limits));
 * reading anything but the `[allow] read` paths and the system files programs need to run
   (this includes other processes' `/proc/<pid>/environ` and `mem`, `~/.ssh`, `~/.config`);
 * seeing ader's environment (API key) or inheriting `PATH` with relative or project entries;
@@ -344,6 +346,11 @@ body, so a host-side edit cannot interleave with staging and its apply step. The
 ## Known limits
 
 * Network is all-or-nothing until #14.
+* **Git settings of repositories outside every write root are not read.** The scan and the check of
+  staged changes use the git configuration of the repositories at or above a write root and inside
+  it. A sibling repository outside all write roots whose `core.hooksPath` points into a write root
+  (a repository `area/vendor` naming `area/transit/out` while only `area/transit/out` is granted) does
+  not protect that directory. Known limit, to be followed up.
 * Staging applies after the call: a program that needs to see its own outputs through another
   process of ader at the same time cannot. Changes are not visible to the project until the end.
 * Native cannot hide other processes: `/proc` is closed, but a program can signal a process of
