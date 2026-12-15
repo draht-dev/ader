@@ -13,13 +13,15 @@
 // budgetTokens is what ader counted against budget.tokens (the summary line's tokens_used; without a summary the sum
 // of the calls' billed_tokens, null when one is unknown): it includes cache writes, and provider totals when the parts
 // were missing, so it is the number to compare with the budget. Spike 0 tokens (input + cacheRead + output) stay separate.
-// Cost: costUsd is the sum over the turns that have a cost (ader's price table, else the provider's own figure
-// such as OpenRouter's usage.cost) and stays a number, because run.sh's dollar budget adds it up. costKnown is
-// false when any turn has none: then costUsd is understated, and run.sh leaves the cost cell empty.
+// Cost: the sum over the calls that have a cost (ader's price table, else the provider's own figure such as OpenRouter's
+// usage.cost). Each call's charge is rounded UP to a nano-dollar and summed as integers (lib/dollars.mjs): costNano (a string)
+// is what run.sh's dollar budget adds up, costUsd the same exact amount as a number, never rounded to a display precision.
+// costKnown is false when any call has none: then the cost is understated, and run.sh leaves the cost cell empty.
 import { existsSync, readFileSync } from "node:fs";
-const r = { turns: 0, calls: 0, budgetTokens: null, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0, costKnown: true, toolCalls: {}, toolErrors: 0, codemodeFailed: 0, stopReason: null, errorMessage: null, exit: "no_session", cacheHitRate: null };
+import { chargeNano, formatNano } from "./dollars.mjs";
+const r = { turns: 0, calls: 0, budgetTokens: null, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0, costNano: "0", costKnown: true, toolCalls: {}, toolErrors: 0, codemodeFailed: 0, stopReason: null, errorMessage: null, exit: "no_session", cacheHitRate: null };
 const file = process.argv[2];
-let unpriced = 0, summed = 0, summedUnknown = false, summaryTokens = null;
+let unpriced = 0, nano = 0n, summed = 0, summedUnknown = false, summaryTokens = null;
 const FIELDS = [["input", "input"], ["output", "output"], ["cacheRead", "cache_read"], ["cacheWrite", "cache_write"]];
 const unknown = new Set();
 for (const line of existsSync(file) ? readFileSync(file, "utf8").split("\n") : []) {
@@ -32,7 +34,7 @@ for (const line of existsSync(file) ? readFileSync(file, "utf8").split("\n") : [
     if (typeof e.billed_tokens === "number") summed += e.billed_tokens; else summedUnknown = true;
     const u = e.usage ?? {};
     for (const [key, name] of FIELDS) { if (typeof u[name] === "number") r[key] += u[name]; else unknown.add(key); }
-    if (typeof e.cost_usd === "number") r.costUsd += e.cost_usd; else unpriced++;
+    try { nano += chargeNano(e.cost_usd); } catch { unpriced++; }
     if (e.type === "assistant") r.stopReason = e.stop_reason ?? r.stopReason;
     for (const b of e.blocks ?? []) if (b.type === "tool_use") r.toolCalls[b.name] = (r.toolCalls[b.name] ?? 0) + 1;
   }
@@ -43,7 +45,7 @@ for (const line of existsSync(file) ? readFileSync(file, "utf8").split("\n") : [
 const prompt = r.input + r.cacheRead + r.cacheWrite;
 r.cacheHitRate = prompt > 0 && !unknown.has("input") && !unknown.has("cacheRead") ? Math.round((r.cacheRead / prompt) * 1e4) / 1e4 : null;
 for (const key of unknown) r[key] = null;
-r.costUsd = Math.round(r.costUsd * 1e6) / 1e6;
+r.costNano = String(nano); r.costUsd = Number(formatNano(nano));
 r.costKnown = unpriced === 0;
 r.budgetTokens = summaryTokens ?? (r.calls > 0 && !summedUnknown ? summed : r.calls === 0 ? 0 : null);
 // An unpriced turn counts as $0 in costUsd and would silently defeat run.sh's dollar budget stop; ADER_TOKENS still applies.

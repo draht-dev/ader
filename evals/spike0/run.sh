@@ -17,6 +17,10 @@
 # `ader.toml` fragment is merged over the default config (lib/merge-toml.mjs). Checks of ader rows get ADER_SESSION
 # (session log copy), ADER_AUDIT (audit log copy, may be missing) and ADER_FINAL (ader's stdout). Every ader row
 # also adds a line to cache.tsv, the C1 verdict of lib/check-cache.mjs.
+# Dollar budget: exact. Costs are summed as integer nano-dollars, each charge rounded UP and the budget rounded DOWN
+# (lib/dollars.mjs), so display rounding never decides anything. A run starts only while the budget left is positive and at
+# least as large as the dearest run so far; the first run needs a positive budget, as no run has shown what one costs. When it
+# cannot be shown that the budget covers another run, run.sh stops with BUDGET STOP (exit 2) instead of starting it.
 set -uo pipefail
 KIT="$(cd "$(dirname "$0")" && pwd)"; export KIT
 . "$KIT/lib/provider-env.sh"
@@ -38,6 +42,8 @@ ADER_EXEC=()
 for p in ${ADER_EXEC_WANT:-bun git grep rg}; do command -v "$p" >/dev/null 2>&1 && ADER_EXEC+=("\"$p\""); done
 EXEC_TOML=$(IFS=,; echo "${ADER_EXEC[*]-}"); EXEC_TOML="${EXEC_TOML//,/, }"
 MODEL="${1:?model, e.g. anthropic/claude-haiku-5-5:low}"; MODES="${2:-std code}"; TASKS="${3:-all}"; BUDGET="${4:-3.00}"; REPEATS="${5:-1}"
+BUDGET_N=$(node "$KIT/lib/dollars.mjs" budget "$BUDGET") || { echo "budget_usd must be a plain decimal number of dollars such as 3.00, not '$BUDGET'" >&2; exit 1; }
+usd() { node "$KIT/lib/dollars.mjs" format "$1"; }
 [ -f "$KIT/lib/codemode-hint.txt" ] || { echo "missing lib/codemode-hint.txt" >&2; exit 1; }
 USE_ADER=; USE_DRAHT=; for m in $MODES; do case $m in ader|ader0) USE_ADER=1;; *) USE_DRAHT=1;; esac; done
 if [ -n "$USE_ADER" ]; then
@@ -51,7 +57,7 @@ strip_args "$AMODEL"   # STRIP_ALL / STRIP_OTHERS, see lib/provider-env.sh
 UNMETERED_WARNED=
 [ "$TASKS" = all ] && TASKS="$(ls "$KIT/tasks")"
 WORK="${SPIKE_WORK:-${TMPDIR:-/tmp}/ader-spike0}"
-OUT="${RESULTS_DIR:-$KIT/results}/$(date +%Y%m%d-%H%M%S)-${MODEL//[\/:]/_}"; mkdir -p "$OUT"; TOTAL=0
+OUT="${RESULTS_DIR:-$KIT/results}/$(date +%Y%m%d-%H%M%S)-${MODEL//[\/:]/_}"; mkdir -p "$OUT"; TOTAL_N=0; MAX_RUN_N=0
 { echo "model=$MODEL modes=$MODES repeats=$REPEATS budget=$BUDGET"
   [ -n "$USE_DRAHT" ] && echo "draht=$("$DRAHT" --version)"
   [ -n "$USE_ADER" ] && echo "ader=$("$ADER" --version) tokens=$ADER_TOKENS exec=[$EXEC_TOML] effort=${AEFFORT:-none}"
@@ -60,8 +66,9 @@ printf 'task\tmode\trep\tpass\twall_s\tturns\tinput\tcache_read\toutput\tcost_us
 [ -n "$USE_ADER" ] && printf 'task\tmode\trep\tc1\tshare\tcache_write\tshares\tnote\n' > "$OUT/cache.tsv"
 for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
   case $m in ader|ader0) ;; *) [ -e "$KIT/tasks/$t/ader-only" ] && { echo "skip $t in mode $m: ader-only task" | tee -a "$OUT/skipped.txt"; continue; };; esac
-  # Never start a paid run once the budget is used up (the check after a run only sees the cost of that run).
-  node -e "process.exit(($TOTAL)>=($BUDGET)?1:0)" || { echo "BUDGET STOP: \$$TOTAL >= \$$BUDGET before $t.$m.$rep" | tee -a "$OUT/meta.txt"; exit 2; }
+  # Never start a paid run unless the budget left covers it: positive, and at least the dearest run so far (see the header).
+  LEFT_N=$((BUDGET_N - TOTAL_N))
+  if (( LEFT_N <= 0 || LEFT_N < MAX_RUN_N )); then echo "BUDGET STOP: \$$(usd $TOTAL_N) spent, \$$(usd $(( LEFT_N > 0 ? LEFT_N : 0 ))) left of \$$BUDGET, not enough for another run (the dearest so far cost \$$(usd $MAX_RUN_N)), before $t.$m.$rep" | tee -a "$OUT/meta.txt"; exit 2; fi
   # The task setup runs project code (git hooks and filters of the base repo): no provider credentials.
   W="$WORK/$t-$m"; env ${STRIP_ALL[@]+"${STRIP_ALL[@]}"} "$KIT/prepare.sh" "$t" "$W" >/dev/null
   ID="$t.$m.$rep"; EV="$OUT/$ID.jsonl"; S=$(date +%s.%N); RC=0
@@ -112,7 +119,8 @@ for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
     if [ -z "$UNMETERED_WARNED" ]; then UNMETERED_WARNED=1; echo "UNMETERED: the cost of $MODEL is unknown (not in ader's price table, none reported by the provider), so the dollar budget of \$$BUDGET cannot be enforced; ADER_TOKENS ($ADER_TOKENS) still limits each run" | tee -a "$OUT/meta.txt" >&2; fi
     [ "${ALLOW_UNMETERED_COST:-}" = 1 ] || { echo "UNMETERED STOP: no further paid runs; set ALLOW_UNMETERED_COST=1 (exactly 1) to run on without a dollar budget" | tee -a "$OUT/meta.txt" >&2; exit 4; }
   fi;; esac
-  TOTAL=$(echo "$M" | node -e "console.log(($TOTAL)+JSON.parse(require('fs').readFileSync(0)).costUsd)")
-  node -e "process.exit(($TOTAL)>($BUDGET)?1:0)" || { echo "BUDGET STOP: \$$TOTAL > \$$BUDGET" | tee -a "$OUT/meta.txt"; exit 2; }
+  RUN_N=$(echo "$M" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0)).costNano)')
+  TOTAL_N=$((TOTAL_N + RUN_N)); (( RUN_N > MAX_RUN_N )) && MAX_RUN_N=$RUN_N
+  (( TOTAL_N > BUDGET_N )) && { echo "BUDGET STOP: \$$(usd $TOTAL_N) > \$$BUDGET" | tee -a "$OUT/meta.txt"; exit 2; }
 done; done; done
-echo "total cost \$$TOTAL" | tee -a "$OUT/meta.txt"; echo "results: $OUT/results.tsv"
+echo "total cost \$$(usd $TOTAL_N)" | tee -a "$OUT/meta.txt"; echo "results: $OUT/results.tsv"

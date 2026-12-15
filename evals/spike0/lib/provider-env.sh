@@ -40,7 +40,12 @@ provider_env_mock() {
 
 # Provider credentials and endpoints in this environment: every ANTHROPIC_*, OPENAI_* (incl. OPENAI_COMPAT_*) and
 # OPENROUTER_* variable.
-credential_vars() { compgen -e | grep -E '^(ANTHROPIC|OPENAI|OPENROUTER)_' || true; }
+# Not `compgen -e`: a bash built without readline (the one nix develop provides) has no compgen, and the stripping would
+# silently do nothing.
+credential_vars() {
+  local kv
+  while IFS= read -r -d '' kv; do case "${kv%%=*}" in ANTHROPIC_*|OPENAI_*|OPENROUTER_*) echo "${kv%%=*}";; esac; done < <(env -0)
+}
 
 # Fill STRIP_ALL (env -u arguments removing every one of them) and, with a model, STRIP_OTHERS (all except the variables
 # that model's own provider reads). The task's checks and every other command that runs project code (git in the

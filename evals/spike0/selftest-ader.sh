@@ -25,7 +25,7 @@ scenario() {
   [ -s "$d/port" ] || { echo "BAD  mock did not start" >&2; exit 1; }
   tr "\0" "\n" < "/proc/$MOCK/environ" | grep -E "^(ANTHROPIC|OPENAI|OPENROUTER)_" >> "$T/mock-leak.txt" || true
   # A dummy key and the mock's URL: nothing can reach a real API.
-  ( MOCK_KEY=sk-dummy-selftest provider_env_mock "${SMODEL:-anthropic/claude-haiku-5-5:low}" "http://127.0.0.1:$(cat "$d/port")"
+  ( MOCK_KEY=${SKEY:-sk-dummy-selftest} provider_env_mock "${SMODEL:-anthropic/claude-haiku-5-5:low}" "http://127.0.0.1:$(cat "$d/port")"
     SPIKE_WORK="$T/work" RESULTS_DIR="$d/results" "$KIT/run.sh" "${SMODEL:-anthropic/claude-haiku-5-5:low}" "${2:-ader}" "${3:-$TASK}" ${SBUDGET:-1.00} 1 > "$d/run.log" 2>&1 )
   local rc=$?
   check "$1: run.sh exit" "$rc" "${EXPECT_RC:-0}"
@@ -165,6 +165,29 @@ node "$KIT/lib/check-cache.mjs" "$T/auto-noread.jsonl" > /dev/null; check "c1 au
 sed '3s/"prefix_hash":"aa"/"prefix_hash":"bb"/' "$T/auto-ok.jsonl" > "$T/auto-hash.jsonl"
 node "$KIT/lib/check-cache.mjs" "$T/auto-hash.jsonl" > /dev/null; check "c1 automatic cache: a changed prefix hash still fails" "$?" 1
 
+# Credentials never reach stderr or the session log. The mock echoes the key where the provider would print server text:
+# as an unknown finish/stop reason, and inside a longer word of a 401 message (a key of 6 characters).
+for SM in anthropic/claude-haiku-5-5:low openrouter/anthropic/claude-haiku-5-5:low; do
+  SMODEL=$SM SKEY=review-secret MOCK_ECHO=review-secret scenario badfinish ader
+  check "badfinish $SM: the unknown reason is a placeholder in stderr, stdout and the session log" "$(grep -rc 'review-secret' "$R" "$WD/.ader" | grep -vc ':0$')/$(grep -c 'unexpected stop reason `<unrecognized>`' "$R/$TASK.ader.1.err")" "0/1"
+  SMODEL=$SM SKEY=abcxyz scenario auth401 ader
+  check "auth401 $SM: a short key inside a longer word is redacted everywhere" "$(grep -rc 'abcxyz' "$R" "$WD/.ader" | grep -vc ':0$')/$(grep -c 'token_\[redacted\]_suffix' "$R/$TASK.ader.1.err")" "0/1"
+done
+# The token budget sees the usage of failed Messages API attempts: a budget of 150 tokens and a 503 (or an overloaded_error event)
+# that bills 200 + 20 allows no second request, and a tool call without any usage runs no script.
+for SC in billed503 billedoverload; do
+  ADER_TOKENS=150 EXPECT_RC=0 SMODEL=anthropic/claude-haiku-5-5:low scenario $SC ader
+  check "$SC: one request only, ended as budget_exceeded" "$(wc -l < "$T/$SC-anthropic/requests.jsonl" | tr -d ' ')/$(col 13)" "1/budget_exceeded"
+  check "$SC: the failed attempt is booked" "$(grep '"type":"failed_call"' "$R/$TASK.ader.1.jsonl" | node -pe 'const l=JSON.parse(require("fs").readFileSync(0));l.billed_tokens')" 220
+done
+SMODEL=anthropic/claude-haiku-5-5:low EXPECT_RC=4 scenario nousage ader
+check "anthropic nousage: the tool call runs no script and the run stops closed" "$(grep '"type":"summary"' "$R/$TASK.ader.1.jsonl" | node -pe 'const l=JSON.parse(require("fs").readFileSync(0));[l.scripts,l.exit,l.unmetered_calls].join(" ")')" "0 budget_exceeded 1"
+# A stream that breaks after output and before usage is billed in an unknown amount: the dollar guard stops the paid runs.
+SMODEL=openrouter/anthropic/claude-haiku-5-5:low EXPECT_RC=4 scenario cutoff ader
+check "cutoff: the interrupted call is booked with an unknown cost" "$(grep '"type":"summary"' "$R/$TASK.ader.1.jsonl" | node -pe 'const l=JSON.parse(require("fs").readFileSync(0));JSON.stringify([l.calls,l.cost_known,l.cost_usd])')" "[1,false,null]"
+check "cutoff: run.sh refuses further runs without ALLOW_UNMETERED_COST=1" "$(grep -c 'UNMETERED STOP' "$R/../../run.log")" 1
+unset SMODEL
+
 # Draht modes skip the ader-only tasks with a line (DRAHT=true: nothing of draht is started, no row is written).
 SKIPOUT=$(DRAHT="$(command -v true)" SPIKE_WORK="$T/work" RESULTS_DIR="$T/skip" "$KIT/run.sh" anthropic/claude-haiku-5-5 std "B1-large-file B3-endless-loop B4-tiny-budget" 1.00 1 2>&1)
 check "skip: lines" "$(echo "$SKIPOUT" | grep -c '^skip B[134]-.* in mode std: ader-only task')" 3
@@ -223,6 +246,26 @@ check "gate-table keeps it" "$(node "$KIT/lib/gate-table.mjs" "$STUB/results.tsv
 SPIKE_WORK="$T/work" "$KIT/rescore.sh" "$STUB" > "$T/rescore.out" 2>&1; check "rescore: exit" "$?" 0
 check "rescore keeps the empty trailing cell (14 fields)" "$(sed -n 2p "$STUB/results.tsv.rescored" | awk -F'\t' '{print NF}')" 14
 
+# rescore.sh replays a passing, nonempty T1 reference diff to PASS, and no provider credential reaches the task setup,
+# git apply or the check (the shims of the check-env tests above record the environment of every bun and git start).
+REF="$T/ref/20000101-000000-ref"; mkdir -p "$REF"
+"$KIT/prepare.sh" "$TASK" "$T/refwork" > /dev/null
+(cd "$T/refwork" && bash "$KIT/tasks/$TASK/solution.sh" && git add -A && git diff --cached --binary start > "$REF/$TASK.std.1.diff")
+check "rescore: the reference diff is not empty" "$(test -s "$REF/$TASK.std.1.diff" && echo yes || echo no)" yes
+cp "$STUB/results.tsv" "$REF/results.tsv"; sed -i '2s/FAIL/PASS/' "$REF/results.tsv"
+: > "$T/git-leak.txt"; : > "$T/git-calls.txt"; : > "$T/bun-leak.txt"; : > "$T/bun-calls.txt"
+PATH="$T/shim:$PATH" OPENAI_API_KEY=leak-openai ANTHROPIC_API_KEY=leak-anthropic OPENROUTER_API_KEY=leak-or OPENAI_COMPAT_API_KEY=leak-compat OPENAI_BASE_URL=http://leak.invalid SPIKE_WORK="$T/work" "$KIT/rescore.sh" "$REF" > "$T/rescore-ref.out" 2>&1
+check "rescore: exit" "$?" 0
+check "rescore: the passing T1 reference diff scores PASS" "$(sed -n 2p "$REF/results.tsv.rescored" | cut -f4)" PASS
+check "rescore: git and bun ran under the shims" "$(test -s "$T/git-calls.txt" && test -s "$T/bun-calls.txt" && echo yes || echo no)" yes
+check "rescore: no provider variable reached git (setup, apply, check) or bun" "$(cat "$T/git-leak.txt" "$T/bun-leak.txt" | grep -c .)" 0
+# selftest.sh runs the same project code (setup, reference solutions, checks): no credential there either.
+: > "$T/git-leak.txt"; : > "$T/git-calls.txt"; : > "$T/bun-leak.txt"; : > "$T/bun-calls.txt"
+PATH="$T/shim:$PATH" OPENAI_API_KEY=leak-openai ANTHROPIC_API_KEY=leak-anthropic OPENROUTER_API_KEY=leak-or SPIKE_WORK="$T/work" "$KIT/selftest.sh" > "$T/selftest.out" 2>&1
+check "selftest.sh: exit" "$?" 0
+check "selftest.sh: git and bun ran under the shims" "$(test -s "$T/git-calls.txt" && test -s "$T/bun-calls.txt" && echo yes || echo no)" yes
+check "selftest.sh: no provider variable reached git or bun" "$(cat "$T/git-leak.txt" "$T/bun-leak.txt" | grep -c .)" 0
+
 # The dollar guard. ALLOW_UNMETERED_COST must be exactly 1: 0 or "false" is no consent.
 SMODEL=openai/gpt-4o-mini:low
 ALLOW_UNMETERED_COST=0 EXPECT_RC=4 scenario solve ader
@@ -261,10 +304,24 @@ ALLOW_UNMETERED_COST=1 GATE_DRY=1 GATE_RESULTS="$T/gate/raw-oa2" "$KIT/gate.sh" 
 check "gate unmetered with the override: all 17 runs, cost shown as -" "$(grep -E '^\| [TB][0-9]+-' "$T/gate/out-oa2.md" | cut -d'|' -f9 | tr -d ' ' | sort -u | tr '\n' ',')/$(grep -cE '^\| [TB][0-9]+-' "$T/gate/out-oa2.md")" "-,/17"
 
 # A gate that runs out of money is incomplete, in either stage, and starts no paid run after that.
-GATE_DRY=1 GATE_RESULTS="$T/gate/raw-b1" "$KIT/gate.sh" anthropic/claude-haiku-5-5:low 1 0.0031 > "$T/gate/out-b1.md" 2>&1; check "gate budget stop in the B stage: exit 2" "$?" 2
+GATE_DRY=1 GATE_RESULTS="$T/gate/raw-b1" "$KIT/gate.sh" anthropic/claude-haiku-5-5:low 1 0.0033 > "$T/gate/out-b1.md" 2>&1; check "gate budget stop in the B stage: exit 2" "$?" 2
 check "gate budget stop in the B stage: one B row, then INCOMPLETE" "$(grep -cE '^\| B[0-9]+-' "$T/gate/out-b1.md")/$(grep -c '^gate: INCOMPLETE' "$T/gate/out-b1.md")" "1/1"
 GATE_DRY=1 GATE_RESULTS="$T/gate/raw-b2" "$KIT/gate.sh" anthropic/claude-haiku-5-5:low 1 0.0005 > "$T/gate/out-b2.md" 2>&1; check "gate budget stop in the main stage: exit 2" "$?" 2
 check "gate budget stop in the main stage: no B stage is started" "$(grep -cE '^\| B[0-9]+-' "$T/gate/out-b2.md")/$(grep -c '^gate: the B tasks were not run' "$T/gate/out-b2.md")" "0/1"
+
+# Exact dollars. Every dry run of the main tasks costs 0.000215 (OpenRouter shape), so 7 of them use up 0.001505 and 14 use up 0.00301.
+# A run starts only while the remaining budget is positive and at least the dearest run so far (lib/dollars.mjs, README).
+GATE_DRY=1 GATE_RESULTS="$T/gate/raw-e1" "$KIT/gate.sh" openrouter/x/y 1 0.001505 > "$T/gate/out-e1.md" 2>&1; check "gate budget 0.001505: exit 2" "$?" 2
+check "gate budget 0.001505: 7 runs, then INCOMPLETE" "$(grep -c . "$T"/gate/raw-e1/main/*/results.tsv)/$(grep -c '^gate: INCOMPLETE' "$T/gate/out-e1.md")" "8/1"
+GATE_DRY=1 GATE_RESULTS="$T/gate/raw-e2" "$KIT/gate.sh" openrouter/x/y 1 0.00301 > "$T/gate/out-e2.md" 2>&1; check "gate budget 0.00301: all main runs used it up, the B tasks are skipped, exit 2" "$?" 2
+check "gate budget 0.00301: 14 main rows, no B row, INCOMPLETE says so" "$(grep -c . "$T"/gate/raw-e2/main/*/results.tsv)/$(grep -cE '^\| B[0-9]+-' "$T/gate/out-e2.md")/$(grep -c '^gate: INCOMPLETE.*B tasks' "$T/gate/out-e2.md")" "15/0/1"
+# The first charge is 0.0002154: a metrics rounding of it to 0.000215 would leave room for a second run.
+SMODEL=openrouter/anthropic/claude-haiku-5-5:low
+MOCK_TURN1_COST=0.0001704 SBUDGET=0.0002154 EXPECT_RC=2 scenario solve "ader ader0"
+check "budget: a charge is never rounded down (0.0002154 against 0.0002154)" "$(grep -c "$TASK" "$R/results.tsv")/$(col 10)" "1/0.0002154"
+unset SMODEL
+check "dollars: budgets are exact decimals, charges round up to the nano-dollar" "$(node "$KIT/lib/dollars.mjs" budget 0.001505)/$(node "$KIT/lib/dollars.mjs" charge 2.154e-4)/$(node "$KIT/lib/dollars.mjs" charge 0.00010750000000000001)/$(node "$KIT/lib/dollars.mjs" charge 1e-10)" "1505000/215400/107500/1"
+node "$KIT/lib/dollars.mjs" budget 1,5 > /dev/null 2>&1; check "dollars: a malformed budget is refused" "$?" 1
 
 NOKEY=$(env -u OPENROUTER_API_KEY "$KIT/gate.sh" openrouter/vendor/model:free:low 3 2>&1); rc=$?
 check "gate openrouter without key: exit" "$rc" 1

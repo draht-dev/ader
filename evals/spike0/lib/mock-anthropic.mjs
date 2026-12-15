@@ -15,13 +15,19 @@
 //   b3-fail  B3: the endless script twice, easy task not done
 //   b4-pass  B4: two calls that cross budget.tokens = 4000 at the second; its tool call must not run
 //   b4-fail  B4: the same usage, but the second call is a final text, so the run ends normally
+//   cutoff   (chat) text, then the connection breaks: no finish_reason, no usage
+//   badfinish  a text turn whose finish/stop reason is $MOCK_ECHO (an unknown reason; selftest sets it to the key)
+//   auth401  HTTP 401 whose message embeds token_abcxyz_suffix (selftest sets the key to abcxyz)
+//   billed503  HTTP 503 whose body reports 200 input + 20 output tokens (Messages API shape)
+//   billedoverload  an `overloaded_error` stream event that reports 200 input + 20 output tokens (Messages API shape)
+// $MOCK_TURN1_COST replaces the cost the OpenRouter shape reports for the first turn (a decimal, e.g. 0.0001704).
 //   gate     routes by the task prompt (T1 solve, B1 b1-pass, B3 b3-pass, B4 b4-pass, anything else noop)
 // The Chat Completions side serves the same scenarios (the same scripts and usage numbers) in OpenAI's streaming format:
 // tool call arguments in two fragments, a usage chunk after finish_reason, [DONE]. The usage shape follows the model
 // of the request: an id with a "/" (openrouter/<vendor>/<id>) gets OpenRouter's shape, prompt_tokens including
 // cached_tokens and cache_write_tokens and a cost (the Haiku 5.5 price below, so the numbers equal the Anthropic ones);
 // a bare id (openai/<id>, openai-compat/<id>) gets OpenAI's: prompt_tokens (input + write + read, as OpenAI has no
-// writes) with cached_tokens, no cache_write_tokens and no cost. Scenario "nousage" (chat only) sends no usage.
+// writes) with cached_tokens, no cache_write_tokens and no cost. Scenario "nousage" sends no usage (either API).
 // The usage numbers are fixed here and asserted by selftest-ader.sh. Model claude-haiku-5-5 is priced by ader
 // (0.10 / 0.50 USD per M, cache write 1.25x, cache read 0.1x), so the cost is exact in micro-dollars:
 //   solve turn 1: 1000*0.10 + 400*0.125 + 40*0.50 = 170   turn 2: 200*0.10 + 2000*0.01 + 10*0.50 = 45   total 0.000215
@@ -67,30 +73,36 @@ const SCENARIOS = {
   "b4-pass": [{ script: NOOP, ...u(1500, 500, 0, 50) }, { script: LATE, ...u(200, 0, 2000, 60) }],
   nousage: [{ script: NOOP, ...u(1000, 0, 0, 40), noUsage: true }, { ...done(), ...u(1200, 0, 0, 10), noUsage: true }],
   "b4-fail": [{ script: NOOP, ...u(1500, 500, 0, 50) }, { ...done(), ...u(200, 0, 2000, 60) }],
+  cutoff: [{ cut: true, text: "partial", ...u(1000, 0, 0, 40) }],
+  badfinish: [{ text: "x", badFinish: true, ...u(1000, 0, 0, 40) }],
+  auth401: [{ status: 401 }],
+  billed503: [{ status: 503 }],
+  billedoverload: [{ overloadedWithUsage: true }],
 };
 // Every marker is a phrase of exactly one task prompt.
 const ROUTES = [["transfers.log", "b1-pass"], ["while (true) {}", "b3-pass"], ["after each change", "b4-pass"], ["bun test` in this repo fails", "solve"]];
 if (!(scenario in SCENARIOS) && scenario !== "gate" || !dir) { console.error(`usage: mock-anthropic.mjs <${[...Object.keys(SCENARIOS), "gate"].join("|")}> <dir>`); process.exit(2); }
 
 const sse = (events) => events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join("");
-const start = (usage) => ({ type: "message_start", message: { id: "msg_mock", type: "message", role: "assistant", model: "claude-haiku-5-5", content: [], usage } });
-const stop = (reason, out) => [{ type: "message_delta", delta: { stop_reason: reason }, usage: { output_tokens: out } }, { type: "message_stop" }];
+// A turn with noUsage reports no usage at all.
+const start = (usage) => ({ type: "message_start", message: { id: "msg_mock", type: "message", role: "assistant", model: "claude-haiku-5-5", content: [], ...(usage ? { usage } : {}) } });
+const stop = (reason, out, metered = true) => [{ type: "message_delta", delta: { stop_reason: reason }, ...(metered ? { usage: { output_tokens: out } } : {}) }, { type: "message_stop" }];
 const reply = (t) => t.script !== undefined
-  ? sse([start(t.usage),
+  ? sse([start(t.noUsage ? undefined : t.usage),
     { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_mock1", name: "codemode", input: {} } },
     { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify({ code: t.script }) } },
-    { type: "content_block_stop", index: 0 }, ...stop("tool_use", t.out)])
-  : sse([start(t.usage),
+    { type: "content_block_stop", index: 0 }, ...stop("tool_use", t.out, !t.noUsage)])
+  : sse([start(t.noUsage ? undefined : t.usage),
     { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
     { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: t.text } },
-    { type: "content_block_stop", index: 0 }, ...stop("end_turn", t.out)]);
+    { type: "content_block_stop", index: 0 }, ...stop(t.badFinish ? process.env.MOCK_ECHO : "end_turn", t.out, !t.noUsage)]);
 // Chat Completions flavour of a turn. `model` is the id of the request (see the header for the usage shape).
 const data = (events) => events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("") + "data: [DONE]\n\n";
 const cchunk = (delta, finish = null) => ({ id: "chatcmpl-mock", object: "chat.completion.chunk", model: "mock-model", choices: [{ index: 0, delta, finish_reason: finish }] });
 const chatUsage = (t, model) => {
   const [input, write, read, out] = [t.usage.input_tokens, t.usage.cache_creation_input_tokens, t.usage.cache_read_input_tokens, t.out];
   if (!String(model).includes("/")) return { prompt_tokens: input + write + read, completion_tokens: out, total_tokens: input + write + read + out, prompt_tokens_details: { cached_tokens: read } };
-  const cost = Math.round((input * 0.10 + write * 0.125 + read * 0.01 + out * 0.50) * 1e3) / 1e9;
+  const cost = t.first && process.env.MOCK_TURN1_COST ? Number(process.env.MOCK_TURN1_COST) : Math.round((input * 0.10 + write * 0.125 + read * 0.01 + out * 0.50) * 1e3) / 1e9;
   return { prompt_tokens: input + write + read, completion_tokens: out, total_tokens: input + write + read + out, cost, prompt_tokens_details: { cached_tokens: read, cache_write_tokens: write } };
 };
 const chatReply = (t, model) => {
@@ -100,7 +112,7 @@ const chatReply = (t, model) => {
     ? [cchunk({ role: "assistant", content: null }),
       call({ id: "call_mock1", type: "function" }, { name: "codemode", arguments: args.slice(0, cut) }),
       call({}, { arguments: args.slice(cut) }), cchunk({}, "tool_calls")]
-    : [cchunk({ role: "assistant", content: "" }), cchunk({ content: t.text }), cchunk({}, "stop")];
+    : [cchunk({ role: "assistant", content: "" }), cchunk({ content: t.text }), cchunk({}, t.badFinish ? process.env.MOCK_ECHO : "stop")];
   if (!t.noUsage) body.push({ id: "chatcmpl-mock", object: "chat.completion.chunk", model: "mock-model", choices: [], usage: chatUsage(t, model) });
   return data(body);
 };
@@ -114,8 +126,14 @@ const server = createServer((req, res) => {
     const name = scenario === "gate" ? (ROUTES.find(([m]) => JSON.stringify(first).includes(JSON.stringify(m).slice(1, -1)))?.[1] ?? "noop") : scenario;
     const turn = SCENARIOS[name][messages.filter((m) => m.role === "assistant").length];
     if (!turn) { res.writeHead(500, { "content-type": "application/json" }); res.end(chat ? '{"error":{"message":"mock: no more replies","type":"server_error"}}' : '{"type":"error","error":{"type":"api_error","message":"mock: no more replies"}}'); return; }
+    const json = (status, o) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(o)); };
+    if (turn.status === 401) return json(401, chat ? { error: { message: "bad token_abcxyz_suffix", type: "invalid_request_error" } } : { type: "error", error: { type: "authentication_error", message: "bad token_abcxyz_suffix" } });
+    if (turn.status === 503) return json(503, { type: "error", error: { type: "api_error", message: "busy" }, usage: { input_tokens: 200, output_tokens: 20 } });
     res.writeHead(200, { "content-type": "text/event-stream" });
-    res.end(chat ? chatReply(turn, body?.model) : reply(turn));
+    if (turn.overloadedWithUsage) return res.end(sse([{ type: "error", error: { type: "overloaded_error", message: "Overloaded" }, usage: { input_tokens: 200, output_tokens: 20 } }]));
+    if (turn.cut) { res.write(data([cchunk({ role: "assistant", content: "" }), cchunk({ content: turn.text })]).replace("data: [DONE]\n\n", "")); return setTimeout(() => res.destroy(), 100); }
+    // The first turn of a conversation is the one MOCK_TURN1_COST prices.
+    res.end(chat ? chatReply({ ...turn, first: messages.every((m) => m.role !== "assistant") }, body?.model) : reply(turn));
   });
 });
 server.listen(0, "127.0.0.1", () => writeFileSync(`${dir}/port`, String(server.address().port)));

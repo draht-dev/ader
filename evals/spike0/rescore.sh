@@ -4,7 +4,9 @@
 # Writes <id>.recheck and results.tsv.rescored (pass column = PASS | SCRATCH | FAIL | NOAPPLY | NODIFF).
 # Exits 1 if a strict verdict changes: recorded PASS must stay PASS, recorded FAIL may become FAIL or
 # SCRATCH, recorded SCRATCH must stay SCRATCH.
-$1. "$KIT/lib/provider-env.sh"; strip_args
+set -uo pipefail
+KIT="$(cd "$(dirname "$0")" && pwd)"; export KIT; W="${SPIKE_WORK:-${TMPDIR:-/tmp}/ader-spike0}/rescore"; bad=0
+. "$KIT/lib/provider-env.sh"; strip_args   # STRIP_ALL: the task setup, git apply and the checks run project code, so no provider credentials
 for R in "$@"; do
   R="$(cd "$R" && pwd)"; IN="$R/results.tsv"; OUTF="$R/results.tsv.rescored"; head -1 "$IN" > "$OUTF"
   while IFS= read -r line; do
@@ -14,8 +16,8 @@ for R in "$@"; do
     if [ ! -e "$R/$ID.diff" ]; then P=NODIFF
     else
       env ${STRIP_ALL[@]+"${STRIP_ALL[@]}"} "$KIT/prepare.sh" "$task" "$W" >/dev/null </dev/null
-      if [ -s "$R/$ID.diff" ] && ! (cd "$W" && git apply --whitespace=nowarn "$R/$ID.diff" </dev/null 2>"$R/$ID.recheck"); then P=NOAPPLY
-      else (cd "$W" && env ADER_SESSION="$R/$ID.jsonl" ADER_AUDIT="$R/$ID.audit.jsonl" ADER_FINAL="$R/$ID.out" bash "$KIT/tasks/$task/check.sh" > "$R/$ID.recheck" 2>&1 </dev/null); case $? in 0) P=PASS;; 3) P=SCRATCH;; *) P=FAIL;; esac
+      if [ -s "$R/$ID.diff" ] && ! (cd "$W" && env ${STRIP_ALL[@]+"${STRIP_ALL[@]}"} git apply --whitespace=nowarn "$R/$ID.diff" </dev/null 2>"$R/$ID.recheck"); then P=NOAPPLY
+      else (cd "$W" && env ${STRIP_ALL[@]+"${STRIP_ALL[@]}"} ADER_SESSION="$R/$ID.jsonl" ADER_AUDIT="$R/$ID.audit.jsonl" ADER_FINAL="$R/$ID.out" bash "$KIT/tasks/$task/check.sh" > "$R/$ID.recheck" 2>&1 </dev/null); case $? in 0) P=PASS;; 3) P=SCRATCH;; *) P=FAIL;; esac
       fi
     fi
     case "$pass/$P" in PASS/PASS|FAIL/FAIL|FAIL/SCRATCH|SCRATCH/SCRATCH) ;; *) echo "MISMATCH $R $ID: recorded $pass, rescored $P" >&2; bad=1;; esac
