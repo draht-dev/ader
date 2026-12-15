@@ -15,6 +15,7 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Write;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -108,7 +109,7 @@ fn default_stage_root(project_root: &Path) -> PathBuf {
 /// Makes sure `root` is a private directory of this user, for both backends: created if missing,
 /// never followed if it is a link, refused if somebody else owns it, then set to 0700 through
 /// the descriptor that was checked.
-fn ensure_stage_root(root: &Path) -> std::io::Result<()> {
+fn ensure_stage_root(root: &Path) -> std::io::Result<OwnedFd> {
     if let Some(parent) = root.parent() {
         DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
     }
@@ -129,7 +130,7 @@ fn ensure_stage_root(root: &Path) -> std::io::Result<()> {
         return Err(std::io::Error::other(format!("{} belongs to another user", root.display())));
     }
     rustix::fs::fchmod(&dir, rustix::fs::Mode::RWXU)?;
-    Ok(())
+    Ok(dir)
 }
 
 impl SandboxRuntime {
@@ -190,6 +191,7 @@ impl SandboxRuntime {
             .get_or_init(|| {
                 let path = ader_sandbox::find_bwrap(self.bwrap_path.as_deref(), &self.project_root)?;
                 ensure_stage_root(&self.stage_root)
+                    .map(drop)
                     .map_err(|e| format!("cannot use {} for staging: {e}", self.stage_root.display()))?;
                 ader_sandbox::detect_bwrap(&self.helper, &path, &self.stage_root)?;
                 Ok(path)
@@ -288,7 +290,7 @@ impl SandboxRuntime {
             ))
         };
         // Checked before anything is read from it, let alone deleted.
-        ensure_stage_root(&self.stage_root).map_err(fail)?;
+        let root = ensure_stage_root(&self.stage_root).map_err(fail)?;
         self.reclaim_stale();
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
         let n = self.seq.fetch_add(1, Ordering::Relaxed);
@@ -298,15 +300,26 @@ impl SandboxRuntime {
         let building = self.stage_root.join(format!("new-{id}"));
         let dir = self.stage_root.join(format!("call-{id}"));
         DirBuilder::new().mode(0o700).create(&building).map_err(fail)?;
-        let lock = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(building.join("lock"))
-            .map_err(fail)?;
-        flock(&lock, FlockOperation::NonBlockingLockExclusive).map_err(|e| fail(e.into()))?;
-        fs::rename(&building, &dir).map_err(fail)?;
-        Ok((dir, lock))
+        let made = (|| -> std::io::Result<File> {
+            let lock =
+                OpenOptions::new().write(true).create_new(true).mode(0o600).open(building.join("lock"))?;
+            flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
+            #[cfg(test)]
+            if tests::FAIL_SETUP.with(std::cell::Cell::get) {
+                return Err(std::io::Error::other("injected setup failure"));
+            }
+            fs::rename(&building, &dir)?;
+            Ok(lock)
+        })();
+        match made {
+            Ok(lock) => Ok((dir, lock)),
+            Err(e) => {
+                // Only the directory just made, through the checked stage-root descriptor.
+                let _ = rustix::fs::unlinkat(&root, format!("new-{id}/lock"), rustix::fs::AtFlags::empty());
+                let _ = rustix::fs::unlinkat(&root, format!("new-{id}"), rustix::fs::AtFlags::REMOVEDIR);
+                Err(fail(e))
+            }
+        }
     }
 
     /// Creates the call's private directory, with the job description and the scratch
@@ -853,6 +866,10 @@ impl Walk<'_> {
         // A write root that is itself a protected path (an empty hooks directory that another
         // root's repository names) is not granted. Below a root this is checked per entry.
         if self.denied == 0 && self.inside_git(dir) {
+            // Not granted, but searched for planted protected names like any protected path.
+            self.denied += 1;
+            let _ = self.split(dir, false);
+            self.denied -= 1;
             return Vec::new();
         }
         if !meta.is_dir() {
@@ -1027,6 +1044,35 @@ mod tests {
             let name = root.file_name().unwrap().to_string_lossy().into_owned();
             assert_eq!(name, format!("ader-stage-{}", rustix::process::geteuid().as_raw()));
         }
+    }
+
+    thread_local! {
+        pub(super) static FAIL_SETUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn a_failed_job_setup_leaves_no_directory_behind() {
+        let stage = tempfile::tempdir().unwrap();
+        let runtime = SandboxRuntime::new(
+            SandboxBackend::Landlock,
+            stage.path().to_path_buf(),
+            PathBuf::from("/nonexistent-helper"),
+            None,
+            Vec::new(),
+        );
+        let mut runtime = runtime;
+        runtime.set_stage_root(stage.path().join("stage"));
+        FAIL_SETUP.with(|f| f.set(true));
+        let failed = runtime.call_dir();
+        FAIL_SETUP.with(|f| f.set(false));
+        assert!(failed.is_err());
+        assert_eq!(
+            fs::read_dir(stage.path().join("stage")).unwrap().count(),
+            0,
+            "a new-<id> directory was left"
+        );
+        // And the next call works.
+        assert!(runtime.call_dir().is_ok());
     }
 
     #[test]

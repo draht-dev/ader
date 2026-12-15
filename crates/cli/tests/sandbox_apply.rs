@@ -736,3 +736,34 @@ fn protected_names_planted_in_a_hooks_directory_that_a_planted_repository_names_
         assert!(siblings_clean(f.root(), n), "after a cancel");
     });
 }
+
+#[test]
+fn names_planted_in_a_protected_write_root_of_its_own_are_removed() {
+    landlock_only(|| {
+        let f = Fixture::new();
+        fs::create_dir_all(f.root().join("src/hooks")).unwrap();
+        fs::create_dir_all(f.root().join("src/vendor")).unwrap();
+        let h = host(f.root(), SandboxBackend::Landlock, |c| {
+            c.allow.write = vec!["src/hooks".into(), "src/vendor".into()];
+        });
+        // The new repository names the sibling root as its hooks directory, and the program
+        // plants every protected name there as well.
+        let script = "P=$(pwd); mkdir -p src/vendor/.git && echo x > src/vendor/.git/HEAD && \
+                      printf '[core]\\n\\thooksPath = ../hooks\\n' > src/vendor/.git/config; \
+                      mkdir -p src/hooks/.git src/hooks/.ader && echo x > src/hooks/ader.toml; ";
+        let clean = || {
+            ["src/hooks/.git", "src/hooks/.ader", "src/hooks/ader.toml", "src/vendor/.git"]
+                .iter()
+                .all(|p| !f.root().join(p).exists())
+        };
+        let e = violation(run(&h, script), "protected");
+        assert!(clean(), "after an exit: {e:?}");
+        let text = format!("{script} sleep 30");
+        let r = call(&h, json!({"cmd": "sh", "args": ["-c", text.clone()], "timeout_s": 2}));
+        assert!(r.is_err(), "{r:?}");
+        assert!(clean(), "after a timeout");
+        let e = run_cancelled(&h, &text, Duration::from_millis(1500)).unwrap_err();
+        assert!(e.message.contains("cancelled"), "{e:?}");
+        assert!(clean(), "after a cancel");
+    });
+}
