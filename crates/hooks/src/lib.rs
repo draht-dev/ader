@@ -293,6 +293,46 @@ mod tests {
         assert!(spills.budget().reserve(size as u64), "the reservation was given back");
     }
 
+    /// A missing pathname does not prove the bytes are gone: the file may live on under another name.
+    #[test]
+    fn a_renamed_spill_file_keeps_its_reservation_when_the_spill_is_stopped() {
+        use std::cell::Cell;
+
+        let dir = tempfile::tempdir().unwrap();
+        let spills = TaskSpills::new(dir.path());
+        let budget = 4u64 << 20;
+        let size = 2usize << 20;
+        spills.set_budget(budget);
+        let mut v = json!({"s": "z".repeat(size)});
+        let polls = Cell::new(0);
+        let stop = || {
+            polls.set(polls.get() + 1);
+            if polls.get() == 3 {
+                let file = fs::read_dir(spills.path().unwrap()).unwrap().next().unwrap().unwrap().path();
+                fs::rename(&file, file.with_file_name("kept.txt")).unwrap();
+            }
+            polls.get() > 3
+        };
+        let err = truncate_field_until(&mut v, "s", "", 1024, &spills, &stop).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(
+            fs::read_dir(spills.path().unwrap()).unwrap().count(),
+            1,
+            "the renamed file is still there"
+        );
+        assert!(!spills.budget().reserve(budget - size as u64 + 1), "the renamed file's bytes were refunded");
+        assert!(spills.budget().reserve(budget - size as u64));
+    }
+
+    #[test]
+    fn remove_file_does_not_count_a_missing_name_as_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let spills = TaskSpills::new(dir.path());
+        let (_file, rel) = spills.create_file().unwrap();
+        assert!(spills.remove_file(&rel));
+        assert!(!spills.remove_file(&rel));
+    }
+
     #[test]
     fn a_result_is_cut_without_a_file_once_the_task_spill_budget_is_spent() {
         let dir = tempfile::tempdir().unwrap();
@@ -418,6 +458,40 @@ mod tests {
         }
         let (calls, dropped) = p.take_calls();
         assert_eq!((calls.len(), dropped), (MAX_PENDING_CALLS, 3));
+    }
+
+    /// The call that started first finishes last: both streams list it last, with the lower `seq`.
+    #[test]
+    fn both_streams_list_calls_in_completion_order_with_the_same_seq() {
+        use std::sync::mpsc::channel;
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = pipeline(dir.path(), 1);
+        let (started, first_started) = channel::<()>();
+        let (finish, first_may_finish) = channel::<()>();
+        let first_may_finish = std::sync::Mutex::new(first_may_finish);
+        std::thread::scope(|scope| {
+            let slow = scope.spawn(|| {
+                p.run(
+                    &call(&[]),
+                    || Ok(()),
+                    |()| Ok(()),
+                    |()| {
+                        started.send(()).unwrap();
+                        first_may_finish.lock().unwrap().recv().unwrap();
+                        Ok(json!(1))
+                    },
+                )
+            });
+            first_started.recv().unwrap();
+            p.run(&call(&[]), || Ok(()), |()| Ok(()), |()| Ok(json!(2))).unwrap();
+            finish.send(()).unwrap();
+            slow.join().unwrap().unwrap();
+        });
+        let (calls, _) = p.take_calls();
+        let logged = log_lines(dir.path());
+        assert_eq!(calls.iter().map(|c| c.seq.clone()).collect::<Vec<_>>(), [json!(2), json!(1)]);
+        assert_eq!(logged.iter().map(|l| l["seq"].clone()).collect::<Vec<_>>(), [json!(2), json!(1)]);
     }
 
     #[test]

@@ -1215,3 +1215,68 @@ fn a_last_command_without_a_line_end_is_answered_when_stdin_is_already_closed() 
         assert_eq!((acked(&lines), code), (vec!["s1", "s2"], Some(0)), "round {round}");
     }
 }
+
+fn audit_records(dir: &Path) -> Vec<Value> {
+    let text = fs::read_to_string(dir.join(".ader/audit.jsonl")).unwrap();
+    text.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+
+#[test]
+fn events_come_in_completion_order_and_seq_is_the_invocation_order() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("ader.toml"), "[allow]\nexec = [\"sleep\"]\n").unwrap();
+    // `seq` numbers calls as they reach the host, so the second call starts only once the first has.
+    let code = "const slow = tools.exec({cmd: 'sleep', args: ['0.18']}); \
+         const t = Date.now(); while (Date.now() - t < 100) {} \
+         const fast = api('fs.read'); await Promise.all([slow, fast]); return 'ok'";
+    let api = mock(vec![script_reply(code, 120), text_reply("done", 150)]);
+    let out = with_mock(dir.path(), &api).args(["--mode", "json", "-p", "go"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let all = events(&out);
+    let calls: Vec<&Value> = all.iter().filter(|e| e["type"] == "host_call").collect();
+    let order: Vec<_> = calls.iter().map(|c| c["function"].as_str().unwrap()).collect();
+    assert_eq!(order, ["@api", "exec"], "the quick call finishes first");
+    assert_eq!((calls[1]["seq"].as_u64(), calls[0]["seq"].as_u64()), (Some(1), Some(2)), "{calls:?}");
+    let audit = audit_records(dir.path());
+    assert_eq!(audit.iter().map(|l| l["seq"].clone()).collect::<Vec<_>>(), [json!(2), json!(1)]);
+}
+
+/// Eight batches of 256 parallel reads: the n-th event is the n-th audit record.
+const PROBE: &str = "for (let b = 0; b < 8; b++) { \
+    await Promise.all(Array.from({length: 256}, () => tools.fs.read({path: 'a.txt'}))); } return 'ok'";
+
+fn assert_streams_agree(calls: &[&Value], audit: &[Value]) {
+    assert_eq!((calls.len(), audit.len()), (2048, 2048));
+    let mismatches = calls.iter().zip(audit).filter(|(c, a)| c["seq"] != a["seq"]).count();
+    assert_eq!(mismatches, 0, "events and audit records differ in position");
+    let mut seqs: Vec<u64> = audit.iter().map(|a| a["seq"].as_u64().unwrap()).collect();
+    seqs.sort_unstable();
+    assert_eq!(seqs, (1..=2048).collect::<Vec<u64>>());
+}
+
+#[test]
+fn json_events_and_audit_records_agree_in_position_under_parallel_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "x").unwrap();
+    let api = mock(vec![script_reply(PROBE, 120), text_reply("done", 150)]);
+    let out = with_mock(dir.path(), &api).args(["--mode", "json", "-p", "go"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let all = events(&out);
+    let calls: Vec<&Value> = all.iter().filter(|e| e["type"] == "host_call").collect();
+    assert_streams_agree(&calls, &audit_records(dir.path()));
+}
+
+#[test]
+fn rpc_events_and_audit_records_agree_in_position_under_parallel_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "x").unwrap();
+    let api = mock(vec![script_reply(PROBE, 120), text_reply("done", 150)]);
+    let mut rpc = Rpc::start(dir.path(), &api);
+    rpc.send(r#"{"id":"p1","type":"prompt","message":"go"}"#);
+    rpc.until("task_end", |v| v["type"] == "task_end");
+    let calls: Vec<&Value> = rpc.seen.iter().filter(|v| v["type"] == "host_call").collect();
+    assert_streams_agree(&calls, &audit_records(dir.path()));
+    rpc.send(r#"{"id":"bye","type":"shutdown"}"#);
+    rpc.response("bye");
+    rpc.finish();
+}

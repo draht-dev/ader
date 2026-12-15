@@ -815,7 +815,7 @@ fn compile<'js>(
         };
         if error.kind == ErrorKind::Thrown {
             error.kind = ErrorKind::Syntax;
-            if names_an_import(code) {
+            if names_an_import(code, shared.deadline) {
                 // Appended, never substituted: a wrong guess then hides nothing.
                 error.message = format!("{}. Note: {}", error.message, import_note(hint));
             }
@@ -828,17 +828,32 @@ fn import_note(hint: &str) -> String {
     format!("`import` is not available: this script is not Node. {hint}")
 }
 
+/// The scan gives up, and no note is added, when fewer than this is left before the deadline.
+const IMPORT_SCAN_MARGIN: Duration = Duration::from_millis(50);
+/// Lexer steps between looks at the clock.
+const IMPORT_SCAN_POLL: u32 = 1024;
+
 /// Whether `code` has an `import` keyword that is code: a standalone word, not a property
 /// (`x.import`), followed by what an import starts with (`{`, `*`, a name, a quote or `(`).
 /// A best-effort lexer skips comments, strings and templates; regex literals are not told
 /// apart, which at worst gives a harmless extra note or misses one.
-fn names_an_import(code: &str) -> bool {
+fn names_an_import(code: &str, deadline: Instant) -> bool {
+    // The note is a courtesy: with the deadline this close, the original error is reported at once.
+    let give_up = deadline.checked_sub(IMPORT_SCAN_MARGIN).unwrap_or(deadline);
+    if Instant::now() >= give_up {
+        return false;
+    }
     let chars: Vec<char> = code.chars().collect();
     let mut i = if chars.starts_with(&['#', '!']) { skip_line(&chars, 0) } else { 0 };
     let mut previous = None;
     // Open `{` count of each template substitution being lexed.
     let mut substitutions: Vec<u32> = Vec::new();
+    let mut steps = 0u32;
     while i < chars.len() {
+        steps = steps.wrapping_add(1);
+        if steps.is_multiple_of(IMPORT_SCAN_POLL) && Instant::now() >= give_up {
+            return false;
+        }
         let c = chars[i];
         match c {
             '/' if chars.get(i + 1) == Some(&'/') => i = skip_line(&chars, i),
@@ -1168,6 +1183,22 @@ fn eval_options(filename: &str) -> EvalOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_import_scan_gives_up_when_the_deadline_is_near() {
+        let code = "import fs from 'fs';";
+        let far = Instant::now() + Duration::from_secs(60);
+        assert!(names_an_import(code, far));
+        assert!(!names_an_import(code, Instant::now()));
+        assert!(!names_an_import(code, Instant::now() + Duration::from_millis(20)));
+        // A long script is abandoned part way, not scanned to the end.
+        let long = format!("{}import fs from 'fs';", "x;".repeat(1 << 20));
+        let near = Instant::now() + IMPORT_SCAN_MARGIN + Duration::from_millis(30);
+        let began = Instant::now();
+        while Instant::now() < near - IMPORT_SCAN_MARGIN {}
+        assert!(!names_an_import(&long, near));
+        assert!(began.elapsed() < Duration::from_secs(1));
+    }
 
     struct Plain;
 

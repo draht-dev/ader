@@ -1193,6 +1193,30 @@ fn exec_spill_files_share_one_byte_budget_per_host() {
     assert_eq!(small["stdout"], "hi\n");
 }
 
+/// A program that renames its own live spill file must not get its reservation back when the
+/// spill is later dropped: the bytes are still on disk under the new name.
+#[test]
+fn a_renamed_exec_spill_file_keeps_its_share_of_the_spill_budget() {
+    let dir = TempDir::new().unwrap();
+    let h = host_with(dir.path(), |c| {
+        c.allow.exec = strings(&["sh"]);
+        c.hooks.truncate_kb = 1;
+    })
+    .with_spill_budget(4096);
+    let run = |script: &str| {
+        h.invoke("exec", json!({"cmd": "sh", "args": ["-c", script], "timeout_s": 30})).unwrap()
+    };
+    let first = run("head -c 2048 /dev/zero | tr '\\0' 'a'; sleep 0.5; \
+         for f in .ader/tmp/run-*/out-*.txt; do mv \"$f\" \"${f%/*}/kept\"; done; \
+         head -c 4096 /dev/zero | tr '\\0' 'b'");
+    assert_eq!(first["output_cap_hit"], true, "{first}");
+    let second = run("head -c 4096 /dev/zero | tr '\\0' 'c'");
+    assert!(second.get("full_output").is_none(), "{second}");
+    let on_disk: u64 =
+        fs::read_dir(h.spills().path().unwrap()).unwrap().map(|e| e.unwrap().metadata().unwrap().len()).sum();
+    assert!(on_disk <= 4096, "{on_disk} bytes of spill files against a budget of 4096");
+}
+
 // Review and audit round 4
 
 fn rename_ok(h: &ToolHost, from: &str, to: &str) -> Result<Value, HostError> {

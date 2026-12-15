@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::io::{self, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -62,6 +63,8 @@ pub const MAX_PENDING_CALLS: usize = 10_000;
 /// redacted exactly like the audit log's.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct HostCall {
+    /// Invocation number of the call, from 1, as in the audit record; events are in completion order.
+    pub seq: Value,
     pub function: String,
     pub args: Value,
     pub outcome: Outcome,
@@ -89,6 +92,8 @@ pub struct Pipeline {
     log: Option<AuditLog>,
     truncate_bytes: usize,
     pending: Mutex<Pending>,
+    /// Last invocation number handed out.
+    last_seq: AtomicU64,
 }
 
 impl Pipeline {
@@ -101,6 +106,7 @@ impl Pipeline {
             log,
             truncate_bytes,
             pending: Mutex::default(),
+            last_seq: AtomicU64::new(0),
         }
     }
 
@@ -203,6 +209,8 @@ impl Pipeline {
         how: Origin<'_>,
     ) -> Result<Value, HostError> {
         let Origin { stop, host_made } = how;
+        // Numbered when the call is dispatched, before anything that can make it wait.
+        let seq = self.last_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let started = Instant::now();
         let mut prepared = None;
         // A panic is an error of this call, logged like any other; its payload may hold anything the
@@ -232,7 +240,7 @@ impl Pipeline {
             Err(err) => Err(self.redact_error(err)),
         };
         let log_args = prepared.map_or(Value::Null, |p| p.log_args);
-        self.log_call(function, log_args, &outcome, started);
+        self.log_call(seq, function, log_args, &outcome, started);
         outcome
     }
 
@@ -314,6 +322,7 @@ impl Pipeline {
 
     fn log_call(
         &self,
+        seq: u64,
         function: &str,
         log_args: Value,
         outcome: &Result<Value, HostError>,
@@ -330,6 +339,7 @@ impl Pipeline {
         let args = sanitize_args(&log_args, &self.redactor);
         let entry = AuditEntry {
             time: now_rfc3339(),
+            seq,
             // The name is a catalog identifier, which a catalog never builds from a secret; this
             // does not rely on that.
             function: self.safe(function).into_owned(),
@@ -339,12 +349,16 @@ impl Pipeline {
             duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             result_bytes,
         };
+        let recorded = recorded(&entry, &self.redactor);
+        // One lock for both streams: parallel calls finish in any order, and the event and the audit
+        // line of a call must take the same place in both.
+        let mut pending = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         // The front end gets the call as the audit log records it, after the last redaction,
         // whether or not the log is on.
-        if let Some(recorded) = recorded(&entry, &self.redactor) {
-            let mut pending = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(recorded) = recorded {
             if pending.calls.len() < MAX_PENDING_CALLS {
                 pending.calls.push(HostCall {
+                    seq: recorded["seq"].clone(),
                     function: recorded["function"].as_str().unwrap_or_default().to_owned(),
                     args: recorded["args"].clone(),
                     outcome: kind,

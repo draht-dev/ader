@@ -121,6 +121,14 @@ deadline passes or the task is cancelled. Numbers that spell a registered secret
 JSON or the JavaScript rendering, are redacted in results, in the audit log and in the generated
 `omitted_bytes`.
 
+A provider declares how its tools touch the project (`ToolProvider::project_access`): `None`
+(pure metadata such as discovery; no lock), `Read` (the shared project lock, like `fs.read`) or
+`Write` (the exclusive lock, like `fs.write` and `exec`). The host holds that lock from before the
+provider's policy check until the call is complete, so a writing provider waits for a running
+`exec` and built-in writes wait for it. A provider that declares less than it does is not protected.
+The lock is process-local: another `ader` process or an editor on the same tree is not excluded.
+No provider body starts once the deadline has passed, the task is cancelled or the script has ended.
+
 ## Develop
 
 ```sh

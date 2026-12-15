@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use ader_config::Config;
 use ader_engine::{CallContext, Host, HostError};
 use ader_hooks::Redactor;
+use ader_tools::ProjectAccess;
 use ader_tools::{
     CatalogBuilder, CatalogError, NamespaceInfo, Source, ToolCatalog, ToolEntry, ToolHost, ToolProvider,
 };
@@ -245,6 +246,10 @@ fn a_changed_schema_changes_the_declarations() {
 struct Echo;
 
 impl ToolProvider for Echo {
+    fn project_access(&self, _tool: &ToolEntry) -> ProjectAccess {
+        ProjectAccess::None
+    }
+
     fn policy(&self, _tool: &ToolEntry, _args: &Value) -> Result<(), HostError> {
         Ok(())
     }

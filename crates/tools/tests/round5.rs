@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use ader_config::Config;
 use ader_engine::{CallContext, Host, HostError};
 use ader_hooks::Redactor;
+use ader_tools::ProjectAccess;
 use ader_tools::{
     schema_to_type, CatalogBuilder, NamespaceInfo, SanitizedCatalog, Source, ToolCatalog, ToolEntry,
     ToolHost, ToolProvider, TruncateField, MAX_CATALOG_TEXT_BYTES, MAX_DESCRIPTION_BYTES,
@@ -141,6 +142,10 @@ fn secrets_are_redacted_before_a_text_is_cut() {
 struct Fixed(Value);
 
 impl ToolProvider for Fixed {
+    fn project_access(&self, _tool: &ToolEntry) -> ProjectAccess {
+        ProjectAccess::None
+    }
+
     fn policy(&self, _: &ToolEntry, _: &Value) -> Result<(), HostError> {
         Ok(())
     }
@@ -246,9 +251,10 @@ fn a_provider_result_is_dropped_without_a_file_after_the_deadline_or_a_cancel() 
     let (_dir, host) = provider_host(&Redactor::default(), result, 1, 64 << 20);
     let past = Instant::now();
     let err = call_with(&host, "m.t", json!({}), past, false).unwrap_err();
-    assert!(err.message.contains("deadline passed or the task was cancelled"), "{}", err.message);
+    // The body does not even start once the deadline has passed or the task is cancelled.
+    assert!(err.message.contains("was not started"), "{}", err.message);
     let err = call_with(&host, "m.t", json!({}), Instant::now() + Duration::from_secs(60), true).unwrap_err();
-    assert!(err.message.contains("cancelled"), "{}", err.message);
+    assert!(err.message.contains("was not started") && err.message.contains("cancelled"), "{}", err.message);
     assert_eq!(spill_files(&host), 0);
     // Not stopped: the same result is cut and saved.
     assert!(call(&host, "m.t", json!({})).unwrap().get("full_output").is_some());
@@ -408,6 +414,10 @@ fn host_generated_audit_numbers_that_spell_a_secret_are_not_written() {
 struct TwoFields(Value);
 
 impl ToolProvider for TwoFields {
+    fn project_access(&self, _tool: &ToolEntry) -> ProjectAccess {
+        ProjectAccess::None
+    }
+
     fn policy(&self, _: &ToolEntry, _: &Value) -> Result<(), HostError> {
         Ok(())
     }

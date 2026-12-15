@@ -14,6 +14,7 @@ use ader_engine::QuickJs;
 use ader_engine::{CallContext, HostError};
 use ader_hooks::Redactor;
 use ader_llm::{LlmError, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage};
+use ader_tools::ProjectAccess;
 use ader_tools::{CatalogBuilder, NamespaceInfo, Source, ToolCatalog, ToolEntry, ToolProvider};
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -1166,6 +1167,10 @@ fn the_prefix_is_byte_identical_for_shuffled_registration_and_permuted_schema_ke
 struct Echo;
 
 impl ToolProvider for Echo {
+    fn project_access(&self, _tool: &ToolEntry) -> ProjectAccess {
+        ProjectAccess::None
+    }
+
     fn policy(&self, _tool: &ToolEntry, _args: &Value) -> Result<(), HostError> {
         Ok(())
     }
@@ -1213,6 +1218,10 @@ const LEAK: &str = "sk-leak-secret-value-123";
 struct Leaky;
 
 impl ToolProvider for Leaky {
+    fn project_access(&self, _tool: &ToolEntry) -> ProjectAccess {
+        ProjectAccess::None
+    }
+
     fn policy(&self, _tool: &ToolEntry, _args: &Value) -> Result<(), HostError> {
         Ok(())
     }

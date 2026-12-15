@@ -19,7 +19,7 @@ mod ranking;
 mod render;
 mod schema;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io;
@@ -50,6 +50,18 @@ pub use catalog::{
 pub use ranking::{rank_documents, tokenize, tool_search_text, SearchDocument};
 pub use schema::{schema_to_type, schema_work, schema_work_until};
 
+/// How a provider's tool touches the project's files; see [`ToolProvider::project_access`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectAccess {
+    /// Neither reads nor writes project files (pure metadata such as discovery). No lock is held.
+    None,
+    /// Reads project files and changes nothing: the shared lock, like `fs.read`.
+    Read,
+    /// Creates, changes or removes project files, or runs programs: the exclusive lock, like
+    /// `fs.write` and `exec`.
+    Write,
+}
+
 /// Runs the tools of one [`Source`] that is not built in. Registered with [`ToolHost::with_provider`]
 /// next to the entries it serves in the catalog.
 ///
@@ -64,7 +76,18 @@ pub use schema::{schema_to_type, schema_work, schema_work_until};
 /// every later call of its tools fails at once with `ProviderDisabled`, also audited. Rust's
 /// default panic hook still prints the payload to stderr (the user's terminal, not the model).
 /// `log_args` and `truncate` run inside the same boundary as `policy`, `budget` and `call`.
+///
+/// Locking contract: a provider declares in [`ToolProvider::project_access`] how its tools touch the
+/// project's files. The host holds the project lock in that mode from before `policy` until the
+/// call is complete (`budget`, `call`, redaction and truncation included), exactly as for the
+/// built-in tools, so a provider that writes waits for a running `exec` or `fs.write` and
+/// is waited for by them. A provider that declares less than it does gets no protection and may
+/// race with other host calls.
 pub trait ToolProvider: Send + Sync {
+    /// How the tool touches the project's files, which picks the project lock the host holds around
+    /// the call. There is no default: a provider says what it does.
+    fn project_access(&self, tool: &ToolEntry) -> ProjectAccess;
+
     /// Hard limits and argument checks; return a `Violation` to refuse. The host has already
     /// checked that `args` is an object. There is no default: a provider says what it allows.
     fn policy(&self, tool: &ToolEntry, args: &Value) -> Result<(), HostError>;
@@ -212,6 +235,19 @@ impl ToolHost {
         &self.lock
     }
 
+    /// The project lock in the mode `access` needs, waiting until the deadline, a cancel or a stop.
+    fn hold(&self, access: ProjectAccess, ctx: &CallContext<'_>) -> Result<Held<'_>, LockError> {
+        Ok(match access {
+            ProjectAccess::None => (None, None),
+            ProjectAccess::Read => {
+                (Some(self.lock.shared_until_or(ctx.deadline, ctx.cancel, ctx.stop)?), None)
+            }
+            ProjectAccess::Write => {
+                (None, Some(self.lock.exclusive_until_or(ctx.deadline, ctx.cancel, ctx.stop)?))
+            }
+        })
+    }
+
     /// Runs `run` holding the project lock in the mode `function` needs; gives up when the
     /// deadline passes or the task is cancelled while waiting. An unknown function takes no lock.
     fn locked(
@@ -220,17 +256,12 @@ impl ToolHost {
         ctx: &CallContext<'_>,
         run: impl FnOnce() -> Result<Value, HostError>,
     ) -> Result<Value, HostError> {
-        // Only held for their `Drop`.
-        let waited = match function {
-            "fs.read" | "fs.list" => {
-                self.lock.shared_until_or(ctx.deadline, ctx.cancel, ctx.stop).map(|g| (Some(g), None))
-            }
-            "fs.write" | "fs.remove" | "fs.rename" | "exec" => {
-                self.lock.exclusive_until_or(ctx.deadline, ctx.cancel, ctx.stop).map(|g| (None, Some(g)))
-            }
-            _ => Ok((None, None)),
+        let access = match function {
+            "fs.read" | "fs.list" => ProjectAccess::Read,
+            "fs.write" | "fs.remove" | "fs.rename" | "exec" => ProjectAccess::Write,
+            _ => ProjectAccess::None,
         };
-        let _held = waited.map_err(|why| refusal(function, why))?;
+        let _held = self.hold(access, ctx).map_err(|why| refusal(function, why))?;
         // The wait may have used up the time: a body must not start after the deadline or a cancel.
         if let Some(why) = lock_refusal(ctx) {
             return Err(refusal(function, why));
@@ -244,6 +275,9 @@ impl ToolHost {
     }
 }
 
+/// A project lock hold, kept only for its `Drop`.
+type Held<'a> = (Option<SharedGuard<'a>>, Option<ExclusiveGuard<'a>>);
+
 fn lock_refusal(ctx: &CallContext<'_>) -> Option<LockError> {
     if ctx.is_cancelled() {
         Some(LockError::Cancelled)
@@ -252,6 +286,14 @@ fn lock_refusal(ctx: &CallContext<'_>) -> Option<LockError> {
     } else {
         None
     }
+}
+
+fn not_started(function: &str, why: LockError) -> HostError {
+    let why = match why {
+        LockError::Deadline => "the time limit passed before it could act",
+        LockError::Cancelled => "the task was cancelled before it could act",
+    };
+    HostError::new(format!("`{function}` was not started: {why}"))
 }
 
 fn refusal(function: &str, why: LockError) -> HostError {
@@ -314,6 +356,9 @@ impl Host for ToolHost {
         // Everything that runs provider code, including the audit arguments and the truncation
         // fields, is inside the pipeline's boundary, so a failure there is an audited error.
         let stop = || ctx.is_cancelled() || Instant::now() >= ctx.deadline;
+        // Taken in the policy step, so the declaration is read inside the failure boundary, and
+        // kept until the result has been processed.
+        let held = RefCell::new(None);
         self.pipeline.run_prepared_until(
             function,
             || {
@@ -326,10 +371,18 @@ impl Host for ToolHost {
                 if !args.is_object() {
                     return Err(HostError::new(format!("`{function}` takes one argument object")));
                 }
+                let access = self.guard(&entry.source, function, || provider.project_access(entry))?;
+                *held.borrow_mut() = Some(self.hold(access, ctx).map_err(|why| refusal(function, why))?);
                 self.guard(&entry.source, function, || provider.policy(entry, &args))?
             },
             |()| self.guard(&entry.source, function, || provider.budget(entry, &args))?,
-            |()| self.guard(&entry.source, function, || provider.call(entry, &args, ctx))?,
+            |()| {
+                // Budget may have taken long enough for a cancel or the deadline to come.
+                if let Some(why) = lock_refusal(ctx) {
+                    return Err(not_started(function, why));
+                }
+                self.guard(&entry.source, function, || provider.call(entry, &args, ctx))?
+            },
             &stop,
         )
     }
@@ -388,11 +441,7 @@ impl ToolHost {
             },
             |p| {
                 if let Some(why) = lock_refusal(ctx) {
-                    let why = match why {
-                        LockError::Deadline => "the time limit passed before it could act",
-                        LockError::Cancelled => "the task was cancelled before it could act",
-                    };
-                    return Err(HostError::new(format!("`{function}` was not started: {why}")));
+                    return Err(not_started(function, why));
                 }
                 body(p)
             },

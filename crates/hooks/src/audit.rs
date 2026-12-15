@@ -19,6 +19,9 @@ use crate::state::{open_regular, state_dir};
 pub struct AuditEntry {
     /// RFC 3339, UTC.
     pub time: String,
+    /// Invocation number of the call within the run, from 1: the order the calls were dispatched in.
+    /// Lines appear in completion order, so under parallel calls `seq` is not increasing.
+    pub seq: u64,
     pub function: String,
     /// Compact arguments without file contents.
     pub args: Value,
@@ -43,6 +46,7 @@ pub enum Outcome {
 #[derive(Serialize)]
 struct Line<'a> {
     time: Cow<'a, str>,
+    seq: Value,
     function: Cow<'a, str>,
     args: &'a Value,
     outcome: Outcome,
@@ -64,6 +68,7 @@ impl<'a> Line<'a> {
         };
         Self {
             time: redactor.redact_str(&entry.time),
+            seq: number(entry.seq),
             function: redactor.redact_str(&entry.function),
             args: &entry.args,
             outcome: entry.outcome,
@@ -284,6 +289,7 @@ mod tests {
         for i in 0..2 {
             log.record(&AuditEntry {
                 time: now_rfc3339(),
+                seq: 1,
                 function: "fs.read".into(),
                 args: json!({"path": "a"}),
                 outcome: Outcome::Ok,
@@ -302,6 +308,7 @@ mod tests {
         fs::write(dir.path().join(".ader"), "a file, not a directory").unwrap();
         AuditLog::new(dir.path()).record(&AuditEntry {
             time: now_rfc3339(),
+            seq: 1,
             function: "f".into(),
             args: json!({}),
             outcome: Outcome::Error,
@@ -314,6 +321,7 @@ mod tests {
     fn entry(args: Value) -> AuditEntry {
         AuditEntry {
             time: now_rfc3339(),
+            seq: 1,
             function: "fs.read".into(),
             args,
             outcome: Outcome::Ok,

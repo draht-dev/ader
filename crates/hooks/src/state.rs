@@ -154,11 +154,9 @@ impl TaskSpills {
         if self.relative_path(&path).is_none() || self.path().is_err() {
             return false;
         }
-        // A file that is already gone takes no space either.
-        match fs::remove_file(path) {
-            Ok(()) => true,
-            Err(e) => e.kind() == io::ErrorKind::NotFound,
-        }
+        // A missing name proves nothing about the bytes: the file may live on under another name
+        // (a program renamed it), so only a deletion that happened here counts.
+        fs::remove_file(path).is_ok()
     }
 
     /// The space all spill files of this task share.

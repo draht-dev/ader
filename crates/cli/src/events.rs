@@ -84,6 +84,7 @@ fn of_event(event: &Event) -> Value {
             "host_call",
             json!({
                 "script": index,
+                "seq": call.seq,
                 "function": call.function,
                 "args": call.args,
                 "outcome": call.outcome,
