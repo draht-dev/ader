@@ -40,6 +40,15 @@ provider_env_mock() {
   esac
 }
 
+# The selftests (and only they) must never reach a public API: every provider's base URL points at a closed loopback port
+# unless a scenario sets its own mock (provider_env_mock exports the mock's URL over it). A selftest path that forgot a mock
+# then fails with "Connection refused" instead of calling api.openai.com with a dummy key. The names are the base URLs of HANDOVER_NAMES.
+LOOPBACK_GUARD_URL=http://127.0.0.1:1
+kit_loopback_guard() {
+  local n
+  for n in "${HANDOVER_NAMES[@]}"; do case $n in *_BASE_URL) export "$n=$LOOPBACK_GUARD_URL";; esac; done
+}
+
 # Project code (the task setup, reference solutions, git in the workdir, git apply, the checks) must not see a provider
 # credential: the model can edit that code, and a key in its environment is a key it can read. So it never runs with the
 # caller's environment minus the names we know of (a denylist misses names bash cannot even read: `-`, `.`, raw non-UTF-8

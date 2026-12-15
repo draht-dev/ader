@@ -7,6 +7,7 @@ set -uo pipefail
 KIT="$(cd "$(dirname "$0")" && pwd)"; export KIT
 export ADER="${ADER:-$KIT/../../target/release/ader}"
 . "$KIT/lib/provider-env.sh"
+kit_loopback_guard   # no selftest path can reach a public API: a scenario that wants a server sets its own mock URL
 TASK=T1-fix-failing-test; bad=0
 T="$(mktemp -d)"; MOCK=
 # shellcheck disable=SC2329
@@ -176,7 +177,9 @@ cat > "$T/ader-shim" <<SHIM
 echo "[\$ADER_CONFIG_HOME][\$XDG_CONFIG_HOME]" >> "$T/ader-cfg.txt"
 # What the program got in its own environment: the descriptor number and no credential name at all.
 tr '\0' '\n' < /proc/\$\$/environ | grep -E '^(ADER_CREDENTIALS_FD|[A-Za-z_]*(API_KEY|AUTH_TOKEN|BASE_URL|PROXY|proxy))' | cut -d= -f1 | sort | tr '\n' ' ' >> "$T/ader-env-names.txt"; echo >> "$T/ader-env-names.txt"
-ls /proc/\$\$/fd | tr '\n' ' ' >> "$T/ader-fds.txt"; echo >> "$T/ader-fds.txt"
+# Builtins only: the pipeline of `ls | tr` has descriptors of its own, which a listing taken at the wrong moment shows. The
+# listing shows the directory it reads as well (the lowest free number, 4 while 3 is the credential pipe).
+for f in /proc/\$\$/fd/*; do printf '%s ' "\${f##*/}"; done >> "$T/ader-fds.txt"; echo >> "$T/ader-fds.txt"
 exec "$REALADER" "\$@"
 SHIM
 chmod +x "$T/ader-shim"
@@ -189,7 +192,7 @@ ADER="$T/ader-shim" SMODEL=anthropic/claude-haiku-5-5:low scenario solve ader
 check "agent chain: the run passed through the shim" "$(col 4)/$(grep -c '^timeout 900 ' "$T/ader-chain.txt")" "PASS/1"
 check "agent chain: the walk reached run.sh and above" "$(test "$(grep -c 'run.sh' "$T/ader-chain.txt")" -ge 1 && echo yes)/$(test "$(grep -c . "$T/ader-chain.txt")" -ge 4 && echo deep)" "yes/deep"
 check "agent chain: no ancestor of ader (run.sh included) carries the key in its argv or environment, nor in a file it holds open" "$(grep -c . "$T/ader-leak.txt")" 0
-check "agent chain: ader inherits the credential pipe (3) and no other descriptor above 2 (not bash's copy of it)" "$(grep -vcw 3 "$T/ader-fds.txt")/$(tr ' ' '\n' < "$T/ader-fds.txt" | grep -cE '^(4|5|6|7|8|9|63)$')" "0/0"
+check "agent chain: ader inherits the credential pipe (3) and no other descriptor above 2 (not bash's copy of it)" "$(grep -vcw 3 "$T/ader-fds.txt")/$(tr ' ' '\n' < "$T/ader-fds.txt" | grep -cE '^(5|6|7|8|9|63)$')" "0/0"
 check "agent chain: ader's own environment holds ADER_CREDENTIALS_FD and no credential, base URL or proxy variable" "$(sort -u "$T/ader-env-names.txt" | grep -c .)/$(sort -u "$T/ader-env-names.txt" | head -1 | tr -d ' \n')" "1/ADER_CREDENTIALS_FD"
 check "agent chain: the key still reached ader's mock" "$(sed -n 1p "$T/solve-anthropic/requests.jsonl" | node -pe 'JSON.parse(require("fs").readFileSync(0)).headers["x-api-key"]')" "$(hdr "$LEAKKEY")"
 check "agent chain: no agent-env file is left behind" "$(ls "${TMPDIR:-/tmp}"/ader-agent-env.* 2>/dev/null | wc -l | tr -d ' ')" 0
@@ -219,8 +222,14 @@ disk_run() { # $1 case; runs agent_run with a private TMPDIR, prints the exit st
       badentry) printf 'not an entry\0' | bash "$KIT/lib/agent-exec.sh" env true 3<&0 2>/dev/null; echo $?;;
       # A last entry without its NUL, alone or behind a valid one, is a partial handover: the program is not started.
       unterminated) printf 'OPENAI_API_KEY=%s' "$DISKKEY" | bash "$KIT/lib/agent-exec.sh" env touch "$T/disk/started" 3<&0 2>/dev/null; echo $?;;
-      validthenunterminated) printf 'A_B=1\0OPENAI_API_KEY=%s' "$DISKKEY" | bash "$KIT/lib/agent-exec.sh" env touch "$T/disk/started" 3<&0 2>/dev/null; echo $?;;
-      complete) printf 'A_B=1\0' | bash "$KIT/lib/agent-exec.sh" env touch "$T/disk/started" 3<&0 2>/dev/null; echo $?;;
+      validthenunterminated) printf 'OPENAI_BASE_URL=http://127.0.0.1:1\0OPENAI_API_KEY=%s' "$DISKKEY" | bash "$KIT/lib/agent-exec.sh" env touch "$T/disk/started" 3<&0 2>/dev/null; echo $?;;
+      # One handover is one validated map: a name given twice, a name outside the allowlist and text that is not UTF-8 are as
+      # refused as a cut-off entry; an empty handover is no credentials and starts the program.
+      duplicate) printf 'OPENAI_API_KEY=%s\0OPENAI_API_KEY=%s\0' "$DISKKEY" "$DISKKEY" | bash "$KIT/lib/agent-exec.sh" env touch "$T/disk/started" 3<&0 2>/dev/null; echo $?;;
+      foreign) printf 'LD_PRELOAD=/x\0' | bash "$KIT/lib/agent-exec.sh" env touch "$T/disk/started" 3<&0 2>/dev/null; echo $?;;
+      badutf8) printf 'OPENAI_API_KEY=sk-\377\376-0123456789\0' | bash "$KIT/lib/agent-exec.sh" env touch "$T/disk/started" 3<&0 2>/dev/null; echo $?;;
+      empty) printf '' | bash "$KIT/lib/agent-exec.sh" env touch "$T/disk/started" 3<&0 2>/dev/null; echo $?;;
+      complete) printf 'OPENAI_BASE_URL=http://127.0.0.1:1\0' | bash "$KIT/lib/agent-exec.sh" env touch "$T/disk/started" 3<&0 2>/dev/null; echo $?;;
       killed) PATH="$T/disk/slow:$PATH"; clean_env_args; agent_env_args openai/x; agent_run 5 true & p=$!; sleep 0.5; kill -9 "$p" 2>/dev/null; kill -9 "$(cat "$T/disk/slow.pid" 2>/dev/null)" 2>/dev/null; wait "$p" 2>/dev/null; echo killed;;
     esac )
 }
@@ -229,6 +238,11 @@ check "disk: no descriptor, the helper refuses to run the program (125)" "$(disk
 check "disk: a bad entry, the helper refuses to run the program (125)" "$(disk_run badentry)" 125
 check "disk: an unterminated last entry: exit 125, the program never started" "$(disk_run unterminated)/$(test -e "$T/disk/started" && echo started || echo no)" "125/no"
 check "disk: a valid entry then an unterminated one: exit 125, the program never started" "$(disk_run validthenunterminated)/$(test -e "$T/disk/started" && echo started || echo no)" "125/no"
+for c in duplicate foreign badutf8; do
+  check "disk: $c handover: exit 125, the program never started" "$(disk_run $c)/$(test -e "$T/disk/started" && echo started || echo no)" "125/no"
+done
+check "disk: an empty handover is no credentials and starts the program" "$(disk_run empty)/$(test -e "$T/disk/started" && echo started || echo no)" "0/started"
+rm -f "$T/disk/started"
 check "disk: a complete handover starts the program" "$(disk_run complete)/$(test -e "$T/disk/started" && echo started || echo no)" "0/started"
 rm -f "$T/disk/started"
 check "disk: the launcher is killed before the helper started" "$(disk_run killed 2>/dev/null)" killed
@@ -345,7 +359,9 @@ printf '%s\n' '{"type":"assistant","usage":{"input":1,"output":2},"billed_tokens
 : > "$M/empty.jsonl"
 metric() { node "$KIT/lib/metrics-ader.mjs" "$M/$1" 2>/dev/null; echo "/$?"; }
 check "metrics: a good log is read (cost 1.5, no error)" "$(metric good.jsonl | node -e 'const t=require("fs").readFileSync(0,"utf8");const [j,rc]=t.split("\n/");const r=JSON.parse(j);console.log(r.costUsd,r.calls,r.metricsError??"-",rc.trim())')" "1.5 1 - 0"
-for broken in renamed garbage truncated array nosession summaryonly assistant-summary; do
+# A summary that bills something, a session and no call record: the call records were lost, so the cost is unknown, not zero.
+printf '%s\n' '{"type":"session","provider":"anthropic"}' '{"type":"summary","exit":"ok","tokens_used":5,"cost_usd":1.5}' > "$M/nocalls.jsonl"
+for broken in renamed garbage truncated array nosession summaryonly assistant-summary nocalls; do
   check "metrics: $broken.jsonl is an error (exit 1, metricsError, no cost)" "$(metric $broken.jsonl | node -e 'const t=require("fs").readFileSync(0,"utf8");const [j,rc]=t.split("\n/");const r=JSON.parse(j);console.log(typeof r.metricsError,r.costUsd??"-",rc.trim())')" "string - 1"
 done
 check "metrics: an empty or missing file is still no session, cost known zero (ader died before it logged)" "$(for n in empty.jsonl missing.jsonl; do metric $n | node -e 'const t=require("fs").readFileSync(0,"utf8");const [j,rc]=t.split("\n/");const r=JSON.parse(j);console.log(r.exit,r.costKnown,r.costUsd,rc.trim())'; done | tr '\n' ';')" "no_session true 0 0;no_session true 0 0;"
@@ -578,14 +594,38 @@ check "runners: the dirname shim logs a call made with the key in the environmen
 : > "$T/dirname-calls.txt"
 for runner in run.sh gate.sh rescore.sh selftest.sh; do
   # A relative and a bare invocation as well as the absolute one: the directory comes from $0 by builtins in each.
-  ( cd "$KIT" && PATH="$T/nodirname:$PATH" OPENAI_API_KEY=sk-dummy-selftest-0123 ANTHROPIC_API_KEY=sk-dummy-selftest-0123 timeout 3 bash "./$runner" openai/x:low 1 > /dev/null 2>&1 < /dev/null )
+  ( cd "$KIT" && GATE_DRY=1 PATH="$T/nodirname:$PATH" OPENAI_API_KEY=sk-dummy-selftest-0123 ANTHROPIC_API_KEY=sk-dummy-selftest-0123 timeout 3 bash "./$runner" openai/x:low 1 > /dev/null 2>&1 < /dev/null )
 done
 check "runners: no external program (dirname) ran while the caller's key was still in the environment" "$(grep -c . "$T/dirname-calls.txt")" 0
 
 # A credential handover cut off half way is no smaller handover: kit_enter stops (125) before it starts anything.
 for cut in 'OPENAI_API_KEY=sk-dummy-selftest-0123' 'OPENAI_BASE_URL=http://127.0.0.1:9\0OPENAI_API_KEY=sk-dummy-selftest-0123'; do
   out=$(cd "$KIT" && env -i PATH="$PATH" ADER_KIT_REEXEC=1 bash ./run.sh openai/x:low ader 1 7< <(printf "$cut") 2>&1); rc=$?
-  check "kit_enter: a handover ending in the middle of an entry stops the runner (125)" "$rc/$(echo "$out" | grep -c 'middle of an entry')" "125/1"
+  check "kit_enter: a handover ending in the middle of an entry stops the runner (125)" "$rc/$(echo "$out" | grep -c 'unterminated')" "125/1"
+done
+# Strict here as well: a name twice, a name outside the allowlist and bytes that are not UTF-8 stop kit_enter (125).
+for case in 'OPENAI_API_KEY=sk-dummy-selftest-0123\0OPENAI_API_KEY=sk-dummy-selftest-0123\0:given twice' 'LD_PRELOAD=/x\0:not a variable' 'OPENAI_API_KEY=sk-\377\376-0123456789\0:not UTF-8'; do
+  out=$(cd "$KIT" && env -i PATH="$PATH" ADER_KIT_REEXEC=1 bash ./run.sh openai/x:low ader 1 7< <(printf "${case%:*}") 2>&1); rc=$?
+  check "kit_enter: a handover that is $(echo "${case#*:}") stops the runner (125)" "$rc/$(echo "$out" | grep -c "${case#*:}")" "125/1"
+done
+out=$(cd "$KIT" && env -i PATH="$PATH" ADER_KIT_REEXEC=1 bash ./run.sh openai/x:low ader 1 7< <(printf '') 2>&1 | grep -c 'handover is refused')
+check "kit_enter: an empty handover is no credentials, not a refusal" "$out" 0
+
+# The credentials of the caller are not in the environment of the process kit_enter starts to clean up: a shim named env logs
+# its own environ (exec env, which inherited everything exported, was the old way and shows the key here).
+mkdir -p "$T/envshim"; REALENV=$(command -v env); REALTR=$(command -v tr)
+printf '#!/bin/sh\necho ran >> "%s/envshim.log"\n"%s" "\\0" "\\n" < /proc/$$/environ >> "%s/envshim.log"\nexec "%s" "$@"\n' "$T" "$REALTR" "$T" "$REALENV" > "$T/envshim/env"; chmod +x "$T/envshim/env"
+: > "$T/envshim.log"
+( cd "$KIT" && PATH="$T/envshim:$PATH" OPENAI_API_KEY=sk-dummy-envshim-0123456789 GATE_DRY=1 timeout 5 bash ./gate.sh openai/x:low 1 > /dev/null 2>&1 < /dev/null )
+check "kit_enter: the env process it starts has an empty environment (no credential, nothing exported)" "$(grep -c '^ran$' "$T/envshim.log" | awk '{print ($1 > 0)}')/$(grep -c 'sk-dummy-envshim' "$T/envshim.log")" "1/0"
+
+# No selftest path can reach a public API: every base URL of the handover is a closed loopback port (kit_loopback_guard), and
+# ader started with a dummy key for each provider ends in "Connection refused" instead of a call to the provider's default endpoint.
+check "loopback guard: every provider base URL is the unroutable loopback one" "$(for n in "${HANDOVER_NAMES[@]}"; do case $n in *_BASE_URL) echo "${!n}";; esac; done | sort | uniq -c | tr -s ' ' | tr '\n' ';')" " 4 http://127.0.0.1:1;"
+for m in anthropic/x openai/x openrouter/a/b openai-compat/x; do
+  mkdir -p "$T/guard"
+  out=$( ( . "$KIT/lib/provider-env.sh"; export ANTHROPIC_API_KEY=sk-dummy-guard-0123456789 OPENAI_API_KEY=sk-dummy-guard-0123456789 OPENROUTER_API_KEY=sk-dummy-guard-0123456789 OPENAI_COMPAT_API_KEY=sk-dummy-guard-0123456789; kit_loopback_guard; kit_collect_secrets "$m"; clean_env_args; agent_env_args "$m"; agent_run 20 "$REALADER" -C "$T/guard" --no-session --model "$m" -p hello 2>&1 < /dev/null ) )
+  check "loopback guard: $m has no mock here and never reaches a public endpoint" "$(echo "$out" | grep -c 'Connection refused')" 1
 done
 [ "$bad" = 0 ] && echo "selftest-ader: all ok" || echo "selftest-ader: FAILED"
 exit $bad

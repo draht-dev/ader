@@ -4,6 +4,7 @@ set -uo pipefail
 # Builtins only: nothing external may run before kit_enter has taken the credentials out of the environment.
 case $0 in */*) KIT="${0%/*}";; *) KIT=.;; esac; KIT="$(cd "$KIT" && pwd)"; export KIT
 . "$KIT/lib/provider-env.sh"; kit_enter "$0" "" "$@"   # no credentials: the caller's leave this process's environment
+kit_loopback_guard   # whatever this script starts can only reach a closed loopback port, never a public API
 W="${SPIKE_WORK:-${TMPDIR:-/tmp}/ader-spike0}/selftest"; bad=0
 clean_env_args   # CLEAN_ENV: setup, solutions and checks run project code, so they get no provider credentials
 run() { env "${CLEAN_ENV[@]}" "$@"; }

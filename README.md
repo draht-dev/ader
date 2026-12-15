@@ -58,20 +58,31 @@ request bodies to the provider (the task text and the replayed script), tool res
 the json and rpc events (`text_delta`, `final_answer`, `script_start`/`script_end`, errors), stdout and stderr. A key
 that streams in pieces is masked too: ader holds back the last bytes of the streamed text until it is clear they do
 not start a key, and flushes them at the end. Provider error texts have the active key removed before they are built,
-and a base URL with userinfo, a query or a fragment is refused (and never quoted). Masking applies to string values,
-never to field names or other structure of a record. Masking happens once, where text leaves the process: the cli writes
+and a base URL with userinfo, a query or a fragment is refused (and never quoted). Masking applies to every string of a record,
+object keys included (a credential used as a tool-input property name is masked), and to numbers that spell a secret.
+One rule covers provider credentials and secret-looking environment variables (`*KEY*`, `*TOKEN*`, ...): a value is
+masked only if it is at least 16 bytes (shorter heuristic secrets are not masked, by design) and is not one of ader's
+protocol words (a fixed list of identifiers of 16 bytes or more, such as `reasoning_details` or
+`invalid_request_error`, kept in `ader-credentials`; a test fails if a longer identifier in the sources is missing from
+it). A provider credential equal to a protocol word is refused at start; a heuristic secret equal to one is not masked, so
+provider replay, tool-call pairing and RPC error codes keep their names. Masking happens once, where text leaves the process: the cli writes
 stdout and stderr only through one sink (a test reads the sources for a write that bypasses it), the agent masks the
-whole outbound request (so a tool-call id is masked the same way in the call and in its result), the session and audit
-logs mask on write. Credentials that overlap or touch are one `[redacted]`. A key must be at least 16 bytes: any
+whole outbound request (model, system prompt, tool declarations and every message, so a credential in a model id or an allowed path reaches no request or mock log) (so a tool-call id is masked the same way in the call and in its result), the session and audit
+logs mask on write, and so do the spill files of long `tools.exec` and script output (streamed, so a secret split across two chunks is masked). Credentials that overlap or touch are one `[redacted]`. A key must be at least 16 bytes: any
 configured credential variable shorter than that, of any provider, active or not, is refused at start with the variable's
 name (for a keyless local server leave it unset; unset the variable of a provider you do not use), because it would mask
 ordinary text or even a word of ader's own records. The public constructors of the providers refuse a short key too.
 A launcher can hand the credentials over without putting them into ader's environment: with `ADER_CREDENTIALS_FD=<n>`
-ader reads NUL-terminated `NAME=value` entries from that inherited descriptor (the evals kit does). An entry that is
-cut off, or not `NAME=value`, ends the run with exit 1 before anything is sent. ader makes itself non-dumpable as the
+ader reads NUL-terminated `NAME=value` entries from that inherited descriptor (the evals kit does). The descriptor must
+be a pipe or FIFO and is read to EOF: a regular file (which a child could open again and read) is refused. The handover is
+one validated map: an entry that is cut off, not `NAME=value`, repeated, outside the allowlist (the five credential
+variables, the four `*_BASE_URL` and the proxy variables) or not UTF-8 ends the run with exit 1 before anything is sent
+(the kit's shell parsers exit 125); an empty pipe means no credentials. The same map feeds the masking list and the
+provider lookup. `--help` and `--version` skip the validation: the startup rule covers the commands that run a task. ader makes itself non-dumpable as the
 first thing it does, before it reads any argument. Limit: safe Rust cannot close a descriptor by number, so the drained
-pipe stays open in ader and is inherited by what ader starts (it holds nothing; `tools.exec` children get no
-credential in their environment either). Other secret-looking variables are masked from 8 bytes. Programs started by `tools.exec` do not inherit any `*KEY*`/`*TOKEN*`/`*SECRET*`/
+pipe stays open in ader and is inherited by what ader starts (it holds nothing once drained; `tools.exec` children get no
+credential in their environment either, and not `ADER_CREDENTIALS_FD`). Documented limits: the output of the panic hook
+and the stderr of the sandbox helper are not run through the masking sink. Programs started by `tools.exec` do not inherit any `*KEY*`/`*TOKEN*`/`*SECRET*`/
 `*PASSWORD*` variable, nor `ANTHROPIC_*`, `OPENAI_*`, `OPENROUTER_*` or the proxy variables (`ALL_PROXY`,
 `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, either case). `OpenAi`'s `Debug` omits the key.
 
