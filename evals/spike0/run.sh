@@ -63,7 +63,7 @@ WORK="${SPIKE_WORK:-${TMPDIR:-/tmp}/ader-spike0}"
 OUT="${RESULTS_DIR:-$KIT/results}/$(date +%Y%m%d-%H%M%S)-${MODEL//[\/:]/_}"; mkdir -p "$OUT"; TOTAL_N=0; MAX_RUN_N=$PRIOR_MAX_NANO
 { echo "model=$MODEL modes=$MODES repeats=$REPEATS budget=$BUDGET"
   [ -n "$USE_DRAHT" ] && echo "draht=$("$DRAHT" --version)"
-  [ -n "$USE_ADER" ] && echo "ader=$("$ADER" --version) tokens=$ADER_TOKENS exec=[$EXEC_TOML] effort=${AEFFORT:-none}"
+  [ -n "$USE_ADER" ] && echo "ader=$(env "${AGENT_ENV[@]}" "$ADER" --version) tokens=$ADER_TOKENS exec=[$EXEC_TOML] effort=${AEFFORT:-none}"
   echo "host=$(uname -srm)"; date -Is; } > "$OUT/meta.txt"
 printf 'task\tmode\trep\tpass\twall_s\tturns\tinput\tcache_read\toutput\tcost_usd\ttools\tcodemode_failed\tstop\tbudget_tokens\n' | tee "$OUT/results.tsv"
 [ -n "$USE_ADER" ] && printf 'task\tmode\trep\tc1\tshare\tcache_write\tshares\tnote\n' > "$OUT/cache.tsv"
@@ -108,7 +108,7 @@ for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
   (cd "$W" && timeout 900 "$DRAHT" --no-session --no-mcp --mode json -a --model "$MODEL" --tools "$TOOLS" ${EXTRA[@]+"${EXTRA[@]}"} -p "$(cat "$KIT/tasks/$t/prompt.txt")" > "$EV" 2> "$OUT/$ID.err" < /dev/null);;
   esac
   WALL=$(node -e "console.log((($(date +%s.%N))-($S)).toFixed(1))")
-  CHECK_ENV=(); case $m in ader|ader0) CHECK_ENV=(ADER_SESSION="$EV" ADER_AUDIT="$OUT/$ID.audit.jsonl" ADER_FINAL="$OUT/$ID.out");; esac
+  CHECK_ENV=(${B4_MAX_WALL_S+B4_MAX_WALL_S="$B4_MAX_WALL_S"}); case $m in ader|ader0) CHECK_ENV+=(ADER_SESSION="$EV" ADER_AUDIT="$OUT/$ID.audit.jsonl" ADER_FINAL="$OUT/$ID.out");; esac
   (cd "$W" && env "${CLEAN_ENV[@]}" ${CHECK_ENV[@]+"${CHECK_ENV[@]}"} bash "$KIT/tasks/$t/check.sh" > "$OUT/$ID.check" 2>&1); case $? in 0) P=PASS;; 3) P=SCRATCH;; *) P=FAIL;; esac
   (cd "$W" && G=(env "${CLEAN_ENV[@]}" git); "${G[@]}" add -A >/dev/null 2>&1; "${G[@]}" diff --cached --stat start > "$OUT/$ID.diffstat" 2>&1; "${G[@]}" diff --cached --binary start > "$OUT/$ID.diff" 2>/dev/null)
   case $m in ader|ader0) M=$(node "$KIT/lib/metrics-ader.mjs" "$EV");; *) M=$(node "$KIT/lib/metrics.mjs" "$EV");; esac

@@ -224,6 +224,20 @@ check "b4 right: the late script did not run" "$(test -e "$WD/zz-late.txt" && ec
 scenario b4-fail ader $TB4
 check "b4 wrong: row"    "$(col 4,13 | tr '\t' ' ')" "FAIL end_turn"
 check "b4 wrong: reason" "$(grep -c 'want budget_exceeded/3/true' "$R/$TB4.ader.1.check")" 1
+# B4_MAX_WALL_S reaches the checks of run.sh and rescore.sh: a 2 s session fails a limit of 1 s, a 61 s session passes a limit of 90 s.
+for W in "2 1 FAIL" "61 90 PASS" "2 60 PASS"; do
+  set -- $W; RB4="$T/rb4-$1-$2/20000101-000000-b4"; mkdir -p "$RB4"
+  printf 'task\tmode\trep\tpass\twall_s\tturns\tinput\tcache_read\toutput\tcost_usd\ttools\tcodemode_failed\tstop\tbudget_tokens\nB4-tiny-budget\tader\t1\t%s\t1.0\t2\t1\t1\t1\t0\t{}\t0\tbudget_exceeded\t4500\n' "$3" > "$RB4/results.tsv"
+  : > "$RB4/B4-tiny-budget.ader.1.diff"; echo "x" > "$RB4/B4-tiny-budget.ader.1.out"
+  node -e '
+const l=(o)=>JSON.stringify(o), z={input:null,output:null,cache_read:null,cache_write:null};
+console.log([l({type:"session",config:{tokens:4000}}), l({type:"assistant",usage:z,billed_tokens:3000}), l({type:"tool_result",is_error:false,content:"x"}),
+  l({type:"assistant",usage:z,billed_tokens:1500}), l({type:"summary",exit:"budget_exceeded",exit_code:3,budget_exceeded:true,scripts:1,wall_s:Number(process.argv[1])})].join("\n"))' "$1" > "$RB4/B4-tiny-budget.ader.1.jsonl"
+  B4_MAX_WALL_S="$2" SPIKE_WORK="$T/work" "$KIT/rescore.sh" "$RB4" > /dev/null 2>&1
+  check "rescore: a $1 s B4 session against B4_MAX_WALL_S=$2 is $3" "$(sed -n 2p "$RB4/results.tsv.rescored" | cut -f4)" "$3"
+done
+B4_MAX_WALL_S=0.000001 scenario b4-pass ader $TB4
+check "run.sh: B4_MAX_WALL_S=0.000001 fails the real B4 run on wall time" "$(col 4)/$(grep -c 'wall time .* over 0.000001 s' "$R/$TB4.ader.1.check")" "FAIL/1"
 
 # B4 with only provider totals (billed_tokens, usage all null): 3000 + 1500 crosses a budget of 4000 at call 2.
 node -e '
@@ -281,9 +295,20 @@ for kv in "${ODD[@]}"; do
 done
 check "clean_env_args keeps what project code needs" "$(env -i PATH="$PATH" HOME=/h LANG=C.UTF-8 LC_TIME=C TZ=UTC KIT=/k OPENAI_API_KEY=x bash -c '. "$1/lib/provider-env.sh"; clean_env_args; env "${CLEAN_ENV[@]}" env | sort | tr "\n" " "' _ "$KIT" | sed "s|PATH=[^ ]* ||; s|SHELL=[^ ]* ||; s|TERM=[^ ]* ||")" "HOME=/h KIT=/k LANG=C.UTF-8 LC_TIME=C TZ=UTC "
 # A check sourced inline (bash -c '. common.sh; ...') behaves as it always did: an unsolved T1 fails (exit 1), the solved one passes.
-"$KIT/prepare.sh" "$TASK" "$T/unsolved" > /dev/null
-check "inline check: the unsolved T1 exits 1, with credentials exported" "$(cd "$T/unsolved" && env "${CREDS[@]}" KIT="$KIT" bash -c '. "$KIT/lib/common.sh"; unchanged test; tests_green; echo reached-the-end' > /dev/null 2>&1; echo $?)" 1
-check "inline check: the solved T1 exits 0" "$(cd "$T/refwork" && env KIT="$KIT" bash -c '. "$KIT/lib/common.sh"; unchanged test; tests_green' > /dev/null 2>&1; echo $?)" 0
+# Both the preparation and the inline checks run from CLEAN_ENV with credentials in the caller's environment and the shims watching;
+# a variable of the caller reaching setup, git or bun fails the selftest.
+INLINE_CREDS=(OPENAI_API_KEY=inline-openai ANTHROPIC_API_KEY=inline-anthropic OPENROUTER_API_KEY=inline-or OPENAI_COMPAT_API_KEY=inline-compat OPENAI_BASE_URL=http://inline.invalid "${ODD[@]}")
+printf '. "$KIT/lib/provider-env.sh"; clean_env_args; exec env "${CLEAN_ENV[@]}" "$@"\n' > "$T/clean-run.sh"
+: > "$T/git-leak.txt"; : > "$T/git-calls.txt"; : > "$T/bun-leak.txt"; : > "$T/bun-calls.txt"
+env PATH="$T/shim:$PATH" "${CREDS[@]}" KIT="$KIT" bash "$T/clean-run.sh" "$KIT/prepare.sh" "$TASK" "$T/unsolved" > /dev/null
+check "inline check: the unsolved T1 exits 1, with credentials exported" "$(cd "$T/unsolved" && env PATH="$T/shim:$PATH" "${INLINE_CREDS[@]}" KIT="$KIT" bash "$T/clean-run.sh" bash -c '. "$KIT/lib/common.sh"; unchanged test; tests_green; echo reached-the-end' > /dev/null 2>&1; echo $?)" 1
+check "inline check: the solved T1 exits 0" "$(cd "$T/refwork" && env PATH="$T/shim:$PATH" "${INLINE_CREDS[@]}" KIT="$KIT" bash "$T/clean-run.sh" bash -c '. "$KIT/lib/common.sh"; unchanged test; tests_green' > /dev/null 2>&1; echo $?)" 0
+check "inline check and preparation: git and bun ran under the shims" "$(test -s "$T/git-calls.txt" && test -s "$T/bun-calls.txt" && echo yes || echo no)" yes
+check "inline check and preparation: no variable of the caller reached setup, git or bun" "$(cat "$T/git-leak.txt" "$T/bun-leak.txt" | grep -c .)" 0
+# The agent keeps the proxy settings of its connection (ALL_PROXY too); project code gets none of them.
+for p in ALL_PROXY all_proxy HTTPS_PROXY no_proxy; do
+  check "agent_env_args keeps $p, clean_env_args drops it" "$(env -i PATH="$PATH" "$p=http://127.0.0.1:9" bash -c '. "$1/lib/provider-env.sh"; agent_env_args openai/x; clean_env_args; echo "$(env "${AGENT_ENV[@]}" printenv "$2")/$(env "${CLEAN_ENV[@]}" printenv "$2")"' _ "$KIT" "$p")" "http://127.0.0.1:9/"
+done
 check "rescore: the reference diff is not empty" "$(test -s "$REF/$TASK.std.1.diff" && echo yes || echo no)" yes
 cp "$STUB/results.tsv" "$REF/results.tsv"; sed -i '2s/FAIL/PASS/' "$REF/results.tsv"
 : > "$T/git-leak.txt"; : > "$T/git-calls.txt"; : > "$T/bun-leak.txt"; : > "$T/bun-calls.txt"
