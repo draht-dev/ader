@@ -28,6 +28,18 @@ codemode conformance fixtures.
 
 ## Install
 
+The repository is private for now, so releases need authentication. With the
+[GitHub CLI](https://cli.github.com) logged in:
+
+```sh
+set -e
+gh release download v0.1.0 -R draht-dev/ader -p 'ader-*' -p SHA256SUMS -D ader-dl
+ADER_RELEASE_BASE_URL=file://$PWD/ader-dl sh install.sh 0.1.0   # install.sh from a checkout
+```
+
+Once the repository is public, one line does it (`-f` makes a 404 fail instead of running an
+error page; the installer only ever downloads over HTTPS):
+
 ```sh
 curl -fsSL https://github.com/draht-dev/ader/releases/latest/download/install.sh | sh
 ```

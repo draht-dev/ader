@@ -45,7 +45,7 @@ if out=$(ADER_INSTALL_DIR="$h/bin" run_install "$h" v9.9.9 2>&1) && [ -x "$h/bin
 else bad "pinned install: $out"; fi
 
 # 3. Reinstall over an existing binary.
-if out=$(ADER_INSTALL_DIR="$h/bin" run_install "$h" 2>&1) && [ ! -e "$h/bin/.ader.$$" ]; then
+if out=$(ADER_INSTALL_DIR="$h/bin" run_install "$h" 2>&1) && [ "$(ls -A "$h/bin")" = "ader" ]; then
     pass "reinstall replaces the binary"
 else bad "reinstall: $out"; fi
 
@@ -116,6 +116,141 @@ n=ader-9.9.9-aarch64-apple-darwin
 if [ "$(echo "$listing" | wc -l | tr -d " ")" -eq 4 ] && for f in ader LICENSE README.md; do echo "$listing" | grep -qx "$n/$f" || exit 1; done; then
     pass "archive layout"
 else bad "archive layout"; fi
+
+# Everything below runs as Linux x86_64.
+fake_uname Linux x86_64
+sums_name=ader-9.9.9-x86_64-unknown-linux-musl.tar.gz
+real_hash=$(awk -v n="$sums_name" '$2 == n { print $1 }' "$release/SHA256SUMS")
+fail_install() { # fail_install <description> <expected error fragment> <base dir> [args...]
+    desc=$1 want=$2 dir=$3
+    shift 3
+    if out=$(PATH="$fake:$PATH" ADER_INSTALL_DIR="$work/hx/bin" ADER_RELEASE_BASE_URL="file://$dir" HOME="$work/hx" sh "$root/install.sh" "$@" 2>&1); then
+        bad "$desc: was accepted"
+    else
+        case "$out" in *"$want"*) pass "$desc" ;; *) bad "$desc: wrong error: $out" ;; esac
+    fi
+}
+
+# 9. Malformed version arguments.
+for v in ../x 1.0 '1.0.0/../x' 1.0.0+build 'a b'; do
+    fail_install "version '$v' rejected" "invalid version" "$release" "$v"
+done
+
+# 10. Malformed manifest entries never name a path or get downloaded.
+cp "$release/ader-9.9.9-x86_64-unknown-linux-musl.tar.gz" "$work/evil.tar.gz"
+evil_hash=$(awk -v n="$sums_name" '$2 == n { print $1 }' "$release/SHA256SUMS")
+mal="$work/mal"
+mkdir -p "$mal"
+cp "$release"/*.tar.gz "$mal/"
+printf '%s  ../evil.tar.gz\n%s  ader-9.9.9-x86_64-unknown-linux-musl.tar.gz/../x\n' "$evil_hash" "$evil_hash" > "$mal/SHA256SUMS"
+fail_install "path-like manifest entries ignored" "no build for" "$mal"
+printf '%s  %s\n' "$(echo "$real_hash" | cut -c1-63)" "$sums_name" > "$mal/SHA256SUMS"
+fail_install "short checksum ignored" "no build for" "$mal"
+printf '%s  %s\n' "$(echo "$real_hash" | tr a-f A-F)" "$sums_name" > "$mal/SHA256SUMS"
+fail_install "uppercase checksum ignored" "no build for" "$mal"
+printf '%s  %s\n%s  %s\n' "$real_hash" "$sums_name" "$(printf '%064d' 0)" "$sums_name" > "$mal/SHA256SUMS"
+fail_install "duplicate entries rejected" "exactly one" "$mal"
+printf '%s  %s\n%s  ader-9.9.8-x86_64-unknown-linux-musl.tar.gz\n' "$real_hash" "$sums_name" "$(printf '%064d' 0)" > "$mal/SHA256SUMS"
+fail_install "two versions make latest ambiguous" "exactly one" "$mal"
+if out=$(PATH="$fake:$PATH" ADER_INSTALL_DIR="$work/hy/bin" ADER_RELEASE_BASE_URL="file://$mal" HOME="$work/hy" sh "$root/install.sh" 9.9.9 2>&1); then
+    pass "pinned version selects its own entry"
+else bad "pinned among two versions: $out"; fi
+
+# 11. Only https:// and file:// bases; curl is told to stay on HTTPS across redirects.
+for url in http://example.invalid/r ftp://example.invalid/r example.invalid/r; do
+    if out=$(PATH="$fake:$PATH" ADER_RELEASE_BASE_URL=$url HOME="$work/hx" sh "$root/install.sh" 2>&1); then
+        bad "$url accepted"
+    else
+        case "$out" in *"only https:// and file://"*) pass "$url refused" ;; *) bad "$url: $out" ;; esac
+    fi
+done
+spy="$work/spy"
+mkdir -p "$spy"
+{
+    echo "#!/bin/sh"
+    echo "echo \"\$*\" >> \"$work/curl.log\""
+    echo "exit 1"
+} > "$spy/curl"
+chmod 755 "$spy/curl"
+PATH="$spy:$fake:$PATH" ADER_RELEASE_BASE_URL=https://example.invalid/r HOME="$work/hx" sh "$root/install.sh" >/dev/null 2>&1 || true
+if grep -q -e "--proto =https" "$work/curl.log" && grep -q -e "--proto-redir =https" "$work/curl.log" && grep -q -e "--tlsv1.2" "$work/curl.log"; then
+    pass "curl restricted to https and tls 1.2"
+else bad "curl flags: $(cat "$work/curl.log" 2>/dev/null)"; fi
+
+# 12. A binary that does not run must not replace a working one; staging files are cleaned up.
+broken="$work/broken"
+mkdir -p "$broken/src"
+printf '#!/bin/sh\nexit 1\n' > "$broken/src/ader"
+DIST_DIR="$broken" "$root/scripts/package.sh" x86_64-unknown-linux-musl 9.9.9 "$broken/src/ader" >/dev/null
+(
+    cd "$broken"
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum ./*.tar.gz; else shasum -a 256 ./*.tar.gz; fi | sed 's| \./| |' > SHA256SUMS
+)
+bin="$work/hz/bin"
+mkdir -p "$bin"
+printf '#!/bin/sh\necho "ader old"\n' > "$bin/ader"
+chmod 755 "$bin/ader"
+if PATH="$fake:$PATH" ADER_INSTALL_DIR="$bin" ADER_RELEASE_BASE_URL="file://$broken" HOME="$work/hz" sh "$root/install.sh" >/dev/null 2>&1; then
+    bad "non-running binary accepted"
+elif [ "$("$bin/ader")" = "ader old" ] && [ "$(ls -A "$bin")" = "ader" ]; then
+    pass "failing binary leaves the old one and no staging files"
+else bad "old binary replaced or staging left: $(ls -A "$bin")"; fi
+
+# 13. An existing directory at the destination is an error, and a good install leaves no staging files.
+mkdir -p "$work/hx/bin/ader"
+fail_install "directory at destination rejected" "is a directory" "$release"
+if out=$(PATH="$fake:$PATH" ADER_INSTALL_DIR="$work/hs/bin" ADER_RELEASE_BASE_URL="$base" HOME="$work/hs" sh "$root/install.sh" 2>&1) && [ "$(ls -A "$work/hs/bin")" = "ader" ]; then
+    pass "no staging files after install"
+else bad "staging files: $(ls -A "$work/hs/bin")"; fi
+
+# 14. Archives are reproducible regardless of source mtimes and build directory.
+mkdir -p "$work/r1" "$work/r2"
+cp "$stub" "$work/r1/a"
+cp "$stub" "$work/r2/a"
+touch -t 202001010000 "$work/r1/a"
+DIST_DIR="$work/r1" "$root/scripts/package.sh" t 1.0.0 "$work/r1/a" >/dev/null
+sleep 1
+touch "$work/r2/a"
+DIST_DIR="$work/r2" "$root/scripts/package.sh" t 1.0.0 "$work/r2/a" >/dev/null
+if cmp -s "$work/r1/ader-1.0.0-t.tar.gz" "$work/r2/ader-1.0.0-t.tar.gz"; then pass "reproducible archive"; else bad "archives differ"; fi
+
+# 15. verify-binary.sh fails closed (file and otool are faked).
+vb="$root/scripts/verify-binary.sh"
+vfake="$work/vfake"
+mkdir -p "$vfake"
+fake_tool() { # fake_tool <name> <stdout> <exit status>
+    {
+        echo "#!/bin/sh"
+        echo "echo '$2'"
+        echo "exit $3"
+    } > "$vfake/$1"
+    chmod 755 "$vfake/$1"
+}
+expect_verify() { # expect_verify <ok|fail> <description> <target>
+    if PATH="$vfake:$PATH" sh "$vb" "$3" "$stub" >/dev/null 2>&1; then got=ok; else got=fail; fi
+    if [ "$got" = "$1" ]; then pass "verify: $2"; else bad "verify: $2 (got $got)"; fi
+}
+fake_tool file "x: ELF 64-bit LSB executable, x86-64, statically linked, stripped" 0
+expect_verify ok "x86_64 static stripped" x86_64-unknown-linux-musl
+expect_verify fail "x86_64 binary rejected for aarch64 target" aarch64-unknown-linux-musl
+fake_tool file "x: ELF 64-bit LSB pie executable, x86-64, dynamically linked, stripped" 0
+expect_verify fail "dynamic binary rejected" x86_64-unknown-linux-musl
+fake_tool file "x: ELF 64-bit LSB executable, x86-64, statically linked, not stripped" 0
+expect_verify fail "unstripped binary rejected" x86_64-unknown-linux-musl
+fake_tool file "x: ELF 64-bit LSB executable, ARM aarch64, statically linked, stripped" 0
+expect_verify ok "aarch64 static stripped" aarch64-unknown-linux-musl
+fake_tool file "x: Mach-O 64-bit executable arm64" 0
+fake_tool otool "ignored header
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)
+	/System/Library/Frameworks/Security.framework/Security (compatibility version 1.0.0)" 0
+expect_verify ok "macOS system libraries only" aarch64-apple-darwin
+fake_tool otool "ignored header
+	/opt/homebrew/lib/libfoo.dylib (compatibility version 1.0.0)" 0
+expect_verify fail "macOS non-system library rejected" aarch64-apple-darwin
+fake_tool otool "" 1
+expect_verify fail "failing otool rejected" aarch64-apple-darwin
+fake_tool otool "ignored header" 0
+expect_verify fail "empty otool listing rejected" aarch64-apple-darwin
 
 [ "$failures" -eq 0 ] || { echo "$failures failure(s)" >&2; exit 1; }
 echo "all install tests passed"

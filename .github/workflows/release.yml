@@ -17,11 +17,11 @@ jobs:
         include:
           # Both musl targets are cross-built on x86_64 runners with cargo-zigbuild: ring and
           # QuickJS contain C code, and zig cc is a complete musl cross C toolchain, so no
-          # per-arch sysroot or Docker image is needed. The arm64 binary is checked statically
-          # only; it cannot run here.
+          # per-arch sysroot or Docker image is needed. The arm64 binary cannot run here; the
+          # verify-arm64 job runs it on a native arm64 runner.
           - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, zigbuild: true, native: true }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, zigbuild: true, native: false }
-          - { target: aarch64-apple-darwin, os: macos-14, zigbuild: false, native: true }
+          - { target: aarch64-apple-darwin, os: macos-15, zigbuild: false, native: true }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,7 +39,11 @@ jobs:
       - name: Determine version
         id: version
         run: |
-          version=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "ader"))')
+          # --locked fails when Cargo.lock is out of sync with Cargo.toml.
+          version=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "ader"))')
+          case "$version" in
+            *+*) echo "version $version has build metadata; release file names do not allow it" >&2; exit 1 ;;
+          esac
           if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
             echo "tag $GITHUB_REF_NAME does not match crate version $version" >&2
             exit 1
@@ -68,8 +72,29 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
-  checksums:
+  verify-arm64:
+    # Runs the cross-built arm64 musl binary natively: linkage, --version and startup time.
     needs: build
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ader-aarch64-unknown-linux-musl
+          path: dist
+
+      - name: Verify packaged binary
+        run: |
+          set -eu
+          mkdir unpacked
+          tar -xzf dist/*.tar.gz -C unpacked
+          scripts/verify-binary.sh aarch64-unknown-linux-musl unpacked/*/ader --run
+
+  checksums:
+    needs: [build, verify-arm64]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -93,7 +118,7 @@ jobs:
 
   release:
     # Only tag pushes publish; workflow_dispatch runs stop at the artifacts.
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: checksums
     runs-on: ubuntu-latest
     permissions:
