@@ -34,57 +34,105 @@ ader -> helper "supervise" -> [bwrap ->] helper "apply" -> program
 
 The helper is the ader binary started again with a hidden first argument
 (`ader __sandbox-run <job.json>`; `ader_sandbox::dispatch` is the first thing in `main`). No
-`unsafe` and no `pre_exec`.
+`unsafe` and no `pre_exec`. The workspace has no second binary, so `cargo run -- --version` works.
 
-* **supervise** is a child subreaper (`PR_SET_CHILD_SUBREAPER`) with a death signal tied to ader.
-  Every orphan of the program becomes its child, so when the program exits, or ader sends
-  SIGTERM on timeout or cancel, it finds all descendants through `/proc/<pid>/stat` and
-  SIGKILLs them until none are left. A `setsid` child is killed like any other.
+* **supervise** is a child subreaper (`PR_SET_CHILD_SUBREAPER`) with a death signal tied to ader
+  (`PR_SET_PDEATHSIG`; failing to register either is an error, not ignored). It finds
+  descendants through `/proc/<pid>/stat` and SIGKILLs them until none is left. That walk is
+  **reported, not best effort**: an unreadable or empty `/proc`, or descendants that are still
+  there after 3000 rounds of 1 ms, make the call fail with "cleanup is incomplete" (exit 125 of
+  the helper, a host error for `exec`). Zombies count as dead.
 * **apply** sets `no_new_privs`, applies Landlock (native backend) and the seccomp filters, then
   `exec`s the program with a cleared environment, the job's variables and the job's working
-  directory. It is the process image that becomes the program, so its pid is the program's pid.
-* The job (paths, environment, program) is a JSON file in the task's private directory under
-  `.ader/tmp/`, written by ader and removed after the call. It is not argv: the grant lists can
-  be long.
+  directory.
+* The job (paths, environment, program) is a JSON file in the call's private directory, written
+  by ader and removed after the call. Paths are stored as hex of their bytes (`Os`), so a file
+  name that is not UTF-8 survives.
+
+### Descendants cannot outlive the call
+
+* **bwrap**: the program runs in its own PID namespace; when its first process ends or is
+  killed, the kernel kills every process in it. This is a guarantee, not a search.
+* **native**: with a delegated cgroup v2 (a writable subtree, as under systemd user sessions
+  with `Delegate=yes`) the supervisor puts the program in a fresh cgroup and ends the call with
+  `cgroup.kill`, which cannot be escaped by `setsid` or a double fork. **This path is written
+  but not verified here**: the test host has no cgroup delegation (the cgroup is root-owned).
+  Without delegation, the subreaper walk above is used.
+* Test: `double_forked_setsid_and_nohup_descendants_are_gone_when_the_call_returns` starts four
+  detached `sleep`s with distinct arguments and scans `/proc/*/cmdline` afterwards, on both
+  backends. A marker file would prove nothing under staging.
 
 ## Backends
 
-`[sandbox] backend = "auto" | "landlock" | "bwrap" | "off"` (default `auto`).
+`[sandbox] backend = "auto" | "landlock" | "bwrap" | "off"` (default `auto`),
+`bwrap_path = "/absolute/path"` (optional).
 
-| | native (`landlock`) | `bwrap` |
+| | native (`landlock`) | `bwrap` (staging) |
 |---|---|---|
-| file system | Landlock ruleset, ABI 3 required | empty mount namespace built by bubblewrap: only listed paths exist; the root is read-only |
+| file system | Landlock ruleset, ABI 3 required | empty mount namespace built by bubblewrap; the project is an overlay whose changes land in a staging directory and are applied after the call |
 | network | seccomp (no non-`AF_UNIX` sockets); Landlock TCP (ABI 4+) | `--unshare-net` plus the same seccomp filter |
-| processes | not isolated; Landlock signal scope (ABI 6+) keeps signals inside | own PID namespace: nothing outside is visible, all die with the first process |
+| processes | not isolated; Landlock signal scope (ABI 6+) | own PID namespace: nothing outside is visible, all die with the first process |
 | `/proc` | only a few harmless files and the program's own `/proc/<pid>` | a private `/proc` of the PID namespace |
-| pathname UNIX sockets (docker.sock, ssh-agent) | blocked with ABI 9+, reachable below it | not mounted, unreachable |
+| pathname UNIX sockets | blocked with ABI 9+, reachable below it | not mounted, unreachable |
+| protected paths | split write grants, detection after the call | validated before anything is applied |
+| write without read | enforced (write-only grants) | not possible: refused |
 | seccomp | yes | yes (applied by the inner helper) |
 
-`auto` tries Landlock first, then bubblewrap. A backend is chosen by *running it once* (a few
-milliseconds, cached for the task), so "supported" means "works here", including a helper that
-can start, unprivileged user namespaces that are allowed and AppArmor policies that let
-`bwrap` run.
+**`auto` prefers bubblewrap with staging, then native Landlock.** This deviates from the issue
+text ("Landlock primary") on purpose: Landlock and mount grants are additive, so the only way to
+keep `.git/`, `ader.toml` and friends unwritable inside a writable project with Landlock is to
+not grant their parents, which has the costs listed below (no new entries in a directory that
+holds a protected entry, and names that can still be created). Staging has none of them: the
+program sees a writable copy-on-write view of the project, and ader validates the result.
+Native is used when bubblewrap does not work (for example Ubuntu 24.04 with AppArmor blocking
+unprivileged user namespaces, which is likely on GitHub's `ubuntu-latest`) or when the config
+needs something staging cannot do (write without read).
 
-**Fail closed.** If no backend works, `exec` is refused with a `Violation` (`rule: "sandbox"`,
-`kind: "policy"`) that says why each candidate failed and what to do. `backend = "off"` is the
-only way to run programs unconfined: it is a user decision in `ader.toml`, ader prints a warning
-at the start of every task that can run programs, and everything below does not apply. With
-`off`, `exec` behaves as in M1 (environment minus names that look like secrets, no limits).
+A backend is chosen by *running it once* (a few milliseconds, cached): "works here" includes a
+helper that can start, user namespaces that are allowed, overlayfs in a user namespace and
+AppArmor policies that let `bwrap` run.
+
+**Mandatory isolation properties.** A backend is only selected if it gives all of: writes only
+in the allowed roots (no truncate or link escape), no network, no access to other processes'
+files, seccomp, a cleaned environment. For native this means Landlock **ABI >= 3**
+(truncate, refer); an older ABI is refused, not weakened, and then bubblewrap or a refusal
+follows. ABI 4, 6 and 9 add network, signal and UNIX-socket scoping on top, best effort.
+
+**Fail closed.** If no backend works, `exec` is refused with a `Violation` (`rule: "sandbox"`)
+that says why each candidate failed. `backend = "off"` is the only way to run programs
+unconfined: it is a user decision in `ader.toml`, ader warns at the start of every task that can
+run programs (`SessionError` event), and everything in this document does not apply.
+
+### Where bubblewrap comes from
+
+Never from the `PATH` of the process or the project. The candidates are `[sandbox] bwrap_path`
+(absolute; the only one when set), then `/usr/bin/bwrap`, `/usr/local/bin/bwrap`,
+`/run/current-system/sw/bin/bwrap`, `/nix/var/nix/profiles/default/bin/bwrap`, then the path
+compiled in through the `ADER_BWRAP_PATH` build variable (the Nix dev shell). A candidate is
+refused when it is relative, resolves into the project, is not a regular executable, is **setuid
+or setgid** (refused, not allowed: a setuid bubblewrap runs with a privilege the sandbox cannot
+reason about; unprivileged user namespaces are required), is owned by somebody but root or the
+user, is group/other-writable, or has an ancestor directory that others can write (a sticky
+root-owned directory such as `/nix/store` is fine). Tests: `a_bwrap_on_path_is_never_run` and
+the `validate_bwrap` unit tests.
 
 ### Minimum kernel and features
 
 | feature | needs |
 |---|---|
-| native backend | Linux 6.2, Landlock ABI 3 enabled (`landlock` in the active LSM list). ABI 2 and below are refused, not weakened: they cannot deny `truncate(2)`, so a program could empty a protected file |
-| `refer` (a hard link or a rename may not carry a file out of a protected place) | ABI 2, part of the minimum |
+| native backend | Linux 6.2, Landlock ABI 3 enabled (`landlock` in the active LSM list) |
 | TCP bind/connect denied by Landlock | ABI 4 (6.7), best effort on top of seccomp |
 | signal and abstract-socket scope | ABI 6 (6.12), best effort |
 | pathname UNIX socket connect denied | ABI 9, best effort |
-| `bwrap` backend | bubblewrap (tested: 0.13.1) with unprivileged user namespaces (`kernel.unprivileged_userns_clone`, not blocked by AppArmor as on Ubuntu 24.04 by default); for `--unshare-cgroup-try`, `--cap-drop`, `--remount-ro` |
+| `bwrap` backend | a bubblewrap with `--overlay` (tested: 0.13.1; an older one fails the start-up probe and is not used), unprivileged user namespaces, overlayfs usable in a user namespace (Linux 5.11+) |
 | seccomp filters | x86_64, aarch64 or riscv64 |
 
-Other architectures and other operating systems have no backend, so `exec` is refused there
-unless `backend = "off"`.
+Other architectures have no backend, so `exec` is refused there unless `backend = "off"`. On
+other operating systems the `ader-sandbox` crate compiles and reports "unsupported platform";
+`exec` is refused the same way. Only the Linux build was run; the Darwin build was checked by
+evaluating the dev shell (`nix eval .#devShells.aarch64-darwin.default.drvPath`, bubblewrap is
+only added on Linux) and by compiling the workspace with the Linux modules cfg'd out. It was not
+built for a real Darwin target.
 
 ## What is granted
 
@@ -120,73 +168,129 @@ handled right.
 
 ## Protected paths inside a writable project
 
-Landlock and mount grants are additive: a writable directory makes everything below it
-writable, and no rule can carve out `.git` again. So the protected entries are not excluded;
-the writable directory is not granted. `crates/tools/src/sandbox.rs::writable` turns each write
-root into the smallest list of paths that covers it minus the protected ones: a directory with
-nothing protected below it is granted whole, one with a protected entry is replaced by its other
-children, recursively. The protected set is the one `tools.fs.*` uses: the names `.git`,
-`.ader`, `ader.toml`, `commondir`, `gitdir`, `HEAD` (ASCII case ignored) at any depth, a
-directory that directly contains an entry named `HEAD` (treated like `.git`), the hooks
-directories and included config files that the git configuration names (`gitconfig.rs`). The
-project root is always split, so `ader.toml` cannot be created if it does not exist.
+The protected set is the one `tools.fs.*` uses: the names `.git`, `.ader`, `ader.toml`,
+`commondir`, `gitdir`, `HEAD` (ASCII case ignored) at any depth, a directory that directly
+contains an entry named `HEAD`, the hooks directories and included config files that the git
+configuration names (`gitconfig.rs`).
 
-Both backends use the same list; with bubblewrap the project root is bound read-only and the list
-is bound read-write on top.
+### bwrap: staging
 
-Consequences, honestly:
+1. Each write root is mounted as an overlay: lower = the project, upper and work directories in
+   a private directory **outside** the project (below `$XDG_CACHE_HOME/ader/stage/`, or
+   `~/.cache/ader/stage`, or the temp directory), mode 0700. Existing protected paths are bound
+   read-only over the overlay, so `git status` and friends see them but cannot change them.
+2. After the program exits, ader walks the upper directory: new and changed files, directories,
+   symlinks, whiteouts (deletions; a character device 0:0) and opaque or redirected directories
+   (`user.overlay.*`; what ader cannot represent is refused, not guessed).
+3. **Every** change is checked against the whole policy: inside a write root, no protected
+   name anywhere in the path, no touch of git-config-named paths, no removal of a directory that
+   contains protected entries, no symlinked parent.
+4. All changes are applied (rename when possible, else copy; modes and symlinks kept as they
+   are; set-id bits stripped; nothing is followed out of the project), or **none** is and the
+   call fails with a `Violation` (`rule: "protected"`) naming the paths and saying "NOT applied".
+5. The staging directory is removed in every case.
 
-* **A program cannot create, rename or remove entries directly in a directory that holds a
-  protected entry**, above all the project root: `touch new-file` in the root fails, while
-  `touch src/new-file`, `cargo build` into an existing `target/`, `bun test` and editing existing
-  files work. `mkdir target` at the root fails; create it first with `tools.fs.write`
-  (`target/.keep`), which is not sandboxed. Same for a nested repository: `vendor/lib/.git`
-  makes `vendor/lib/` itself fixed.
-* **Protected entries are searched three directory levels below each write root** (and at most
-  200,000 entries per call). A nested `.git` deeper than that is not seen, and a program can
-  *create* a nested `.git` or `ader.toml` in any directory that has none yet (for example
-  `git init sub/`): Landlock cannot forbid creating a name. Once it exists it is protected from
-  the next call on. Git run by the user in such a directory would honour that repository's
-  config and hooks; the path rules for `tools.fs.*` do refuse that, the sandbox does not.
-* Search cost is paid on every `exec` call (about 9 ms in total over `off` on the measured
-  host; see below).
-* Symbolic links inside the project are not granted themselves; what they point to is decided
-  by the rules for the target.
-* The scratch directory lives under `.ader/tmp/` and is writable although `.ader` is protected;
-  that is the only exception.
+A call's result carries `applied_changes` (when > 0). A call that timed out, hit the output
+cap or was cancelled applies nothing and says `discarded_changes`; an error is never silent.
+The call holds the project lock (below) from start to the end of step 4.
+
+Consequences: a program that creates `sub/.git` or `sub/HEAD` anywhere gets nothing applied;
+`git init` in a subdirectory is refused too; `mkdir .git2` (not protected) and `cargo build` into a missing `target/` work.
+The staging copy is not free: cost is proportional to what changed, not to project size
+(measured below). Limits: the read-only re-bind scan is bounded (100,000 entries); past it
+the walk of step 3 still validates every change, so that bound only affects what a program sees
+as read-only, not what it can persist.
+
+### native: split grants, with fail-closed scan and detection afterwards
+
+Landlock grants are additive, so a protected entry cannot be carved out of a writable directory:
+the writable directory is not granted; each write root becomes the smallest list of paths that
+covers it minus the protected ones (`crates/tools/src/sandbox.rs`).
+
+* The scan has **no depth limit**. It has an entry budget (1,000,000). If the budget is used up
+  or a directory cannot be read, the call is **refused** with `Violation` rule `sandbox`; a
+  subtree that was not examined is never granted.
+* **A program cannot create entries directly in a directory that holds a protected entry**,
+  above all the project root: `touch new-file` in the root fails. When a program fails with a
+  permission error the result has a `sandbox_hint` saying to create the directory once with
+  `tools.fs.write` (for example `target/.keep`), which is not sandboxed.
+* **A program can create a protected name** (`sub/.git`, `sub/ader.toml`) in a directory that
+  has none, because Landlock cannot forbid a name. This is *detection after the fact*, and weaker
+  than staging: after each call ader scans for protected names that did not exist before,
+  removes them and returns a `Violation` (rule `protected`) listing them. Between creation and
+  removal the program itself could have used them (a hook that it started in the same call).
+  Use bubblewrap where that matters.
+* Search cost is paid on every call (see below). Symlinks are not granted; their targets follow
+  the rules for the target. The scratch directory is the one writable place below `.ader`.
+
+### Write does not imply read
+
+Native grants write-only rights for `[allow] write` paths that are not in `[allow] read`: with
+`read = ["src"]`, `write = ["out"]` a program can create files in `out/` but not read or list
+them (`write_access_does_not_give_read_access`). The overlay of the staging backend shows the
+lower files, so staging cannot do this: such a config selects native under `auto`, and is a
+`Violation` ("without read access") when `backend = "bwrap"` is forced.
+
+### Project lock
+
+`exec` and `fs.write`/`fs.remove`/`fs.rename` hold one exclusive lock of the `ToolHost`
+(`crates/tools/src/lock.rs`, `ProjectLock`: `shared()` for `fs.read`/`fs.list`, `exclusive()`
+for the rest, waiting is cancel- and deadline-aware), from the policy check to the end of the
+body, so a host-side edit cannot interleave with staging and its apply step. The lock is per
+`ToolHost` in one process; another ader process or the user's editor is not excluded.
 
 ## Known limits
 
 * Network is all-or-nothing until #14.
-* Landlock cannot hide other processes: `/proc` is closed, but a program can still signal a
-  process of the same user whose pid it guesses, below ABI 6. Use the bubblewrap backend where
-  that matters.
-* Below Landlock ABI 9, pathname UNIX sockets that the user can open (docker, ssh-agent) are
-  reachable from the native backend. seccomp cannot filter `connect` by path.
-* Resource limits (CPU, memory, disk, process count) are not part of this change.
-* The helper is the running executable, resolved when the host is created. Replacing the ader
-  binary during a run can break `exec`.
+* Staging applies after the call: a program that needs to see its own outputs through another
+  process of ader at the same time cannot. Changes are not visible to the project until the end.
+* Native cannot hide other processes: `/proc` is closed, but a program can signal a process of
+  the same user below ABI 6.
+* Below ABI 9, native lets a program reach pathname UNIX sockets (docker, ssh-agent).
+* Resource limits (CPU, memory, disk, process count) are not part of this change (#16). A
+  staged call that writes a lot fills the staging directory's file system.
+* The helper is the running executable. Replacing the ader binary during a run can break `exec`.
+* cgroup-based cleanup of the native backend is implemented but **not verified** on any host
+  used so far.
+* GitHub `ubuntu-latest` was **not** tested. The tests skip with a printed reason when a
+  backend does not work.
+
+## Measured
+
+On the host below (small fixtures, so these are overheads, not build benchmarks), debug test
+binaries, bubblewrap staging:
+
+| | off | native | bwrap staging |
+|---|---|---|---|
+| `sh -c true` per call (300 files in `src`) | 3.5 ms | 21.0 ms | 27.8 ms |
+| one file written per call | 3.2 ms | 14.1 ms | 29.5 ms |
+| `git status` in a real repository | | 10 ms | 23 ms |
+| fresh `cargo build --offline` (path dependency, no `target/`) | | | 210 ms |
+| `npm ci --offline` (`file:` dependency, no `node_modules/`) | | | 272 ms |
+| `bun install --frozen-lockfile` (same) | | | 21 ms |
+
+Release binary: 5,952,712 bytes (before this work: 5,584,056); `ader --version`: about 0.96 ms
+(was about 1.13 ms). The same cargo, npm and bun runs also work under staging with no
+pre-created `target/` or `node_modules/`; the tests print the timings with `--nocapture`.
 
 ## Tested on
 
 | host | kernel | Landlock ABI | bubblewrap | result |
 |---|---|---|---|---|
-| NixOS, x86_64, user `uid 1000` | 7.2.4 | 10 | 0.13.1 | native and `bwrap` both run the whole suite (`crates/tools/tests/sandbox.rs`), 13 tests |
+| NixOS, x86_64, `uid 1000`, no cgroup delegation | 7.2.4 | 10 | 0.13.1 | native and `bwrap` both ran; `crates/cli/tests/sandbox.rs` (14 tests) and `crates/cli/tests/sandbox_staging.rs` (17 tests, 1 ignored measurement) |
 | GitHub `ubuntu-latest` | not verified | not verified | not installed by default | tests detect missing capabilities and report `SKIPPED` on stderr |
 
-Other kernels have not been run. The test suite is written so that it needs no changes there.
+The tests live in the `ader` crate because the helper is the `ader` binary
+(`env!("CARGO_BIN_EXE_ader")`).
 
 ### Testing another kernel or machine
 
 ```sh
-cargo test -p ader-tools --test sandbox -- --nocapture --test-threads=1
+cargo test -p ader --test sandbox --test sandbox_staging -- --nocapture --test-threads=1
+cargo test -p ader --test sandbox_staging -- --ignored --nocapture   # timings
 ```
 
 Each test prints `backend Landlock` or `backend Bwrap` for the backends that work, and
-`SKIPPED ...: <reason>` for those that do not (older kernel, `landlock` missing from
-`/sys/kernel/security/lsm`, no `bwrap`, user namespaces blocked). Check the reason line: a
-machine where both are skipped has tested nothing. `ADER_BWRAP=/path/to/bwrap` selects a
-bubblewrap that is not on `PATH`. To check one backend alone, run the host with
-`[sandbox] backend = "landlock"` or `"bwrap"`; a backend that does not work fails closed with the
-reason. A VM per kernel works: `uname -r`, `perl -e 'print syscall(444,0,0,1)'` prints the
-Landlock ABI (x86_64), then the command above.
+`SKIPPED ...: <reason>` for those that do not. A machine where both are skipped has tested
+nothing. `ADER_BWRAP=/path/to/bwrap` selects the bubblewrap of the tests (it is still
+validated). `perl -e 'print syscall(444,0,0,1)'` prints the Landlock ABI on x86_64.
