@@ -4,7 +4,7 @@
 
 use ader_config::Config;
 use ader_llm::{SystemBlock, Tool};
-use ader_tools::declarations;
+use ader_tools::ToolCatalog;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -35,7 +35,13 @@ pub struct Prefix {
 }
 
 impl Prefix {
+    /// The prefix of a task that has the built-in tools only.
     pub fn new(config: &Config) -> Self {
+        Self::with_catalog(config, &ToolCatalog::builtin())
+    }
+
+    /// The prefix for `catalog`: byte-identical for the same tools, however they were registered.
+    pub fn with_catalog(config: &Config, catalog: &ToolCatalog) -> Self {
         let tool = Tool {
             name: TOOL_NAME.to_owned(),
             description: tool_description(config.hooks.hint),
@@ -51,7 +57,7 @@ impl Prefix {
                 "additionalProperties": false
             }),
         };
-        let types = declarations(config.budget.declaration_tokens);
+        let types = catalog.declarations(config.budget.declaration_tokens);
         let system = vec![
             SystemBlock { text: format!("{SYSTEM}\n{types}"), cache: true },
             SystemBlock { text: config.prompt_section(), cache: true },
