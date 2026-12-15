@@ -1,0 +1,64 @@
+# Configuration layering
+
+ader reads two files, in this order:
+
+1. The global file: `$ADER_CONFIG_HOME/ader.toml` if `ADER_CONFIG_HOME` is set (for tests and
+   containers), else `$XDG_CONFIG_HOME/ader/ader.toml` (an absolute path), else
+   `~/.config/ader/ader.toml`. A missing file is fine.
+2. The project file `<project>/ader.toml`.
+
+Both use the same keys. The global file sets rules for every project; **the project file may
+only narrow them**. A project value that loosens a global one is a configuration error naming
+the field, the project file and line, and the global file and line, and ader exits with code 2
+before any model call. Nothing is clamped silently. (A file that cannot be read or parsed is
+still exit 1.) Example:
+
+```
+ader.toml:3: budget.tokens: loosens the global rule: 5000 is above the global limit 1000 (set in /home/u/.config/ader/ader.toml:2); a project file may only narrow the global one
+```
+
+Only fields the global file sets are constrained. A field it leaves out is free in the project
+file, and one that neither file sets keeps its default. Defaults are not rules.
+
+## Field by field
+
+"Narrower" is what the project may do; anything else is an error.
+
+| Field | Rule | Project may |
+|---|---|---|
+| `allow.read` | allowlist | list only paths inside one of the global entries (`.` covers all; `src` covers `src` and `src/a`, not `src2`); `[]` is always allowed |
+| `allow.write` | allowlist | same as `allow.read` |
+| `allow.exec` | allowlist | list only programs the global list has; `[]` is always allowed |
+| `budget.max_file_kb` | limit | set a value at most the global one (the minimum wins) |
+| `budget.script_s` | limit | at most the global value |
+| `budget.tokens` | limit | at most the global value |
+| `model.max_tokens` | limit | at most the global value |
+| `hooks.truncate_kb` | limit | at most the global value |
+| `hooks.log` | safeguard (audit log) | not turn it off when the global file turns it on; may turn it on |
+| `model.use` | free | any model (not a security setting; ader's provider check still applies) |
+| `model.effort` | free | any level |
+| `hooks.hint` | free | either (it only changes the prompt text) |
+| `code.graph` | free | name another graph file; the project value wins over the global one. It names a file, not a permission: reading it is checked against the layered `allow.read` |
+
+The effective value of a field both files set is the project's, which is known to be at least as
+strict as the global one. For lists this is the intersection in effect: the project list is a
+subset of the global one.
+
+The name comparison above cannot see symbolic links. A project entry `src/link` under the global `src` passes it even when `link` points outside. So the resolved paths are compared too, the way the tool host resolves every path (symlinks followed, also through parts that do not exist yet): every resolved project `allow.read` and `allow.write` root must lie inside a resolved global root, otherwise ader exits 2 at start, naming the field, the entry, where it resolves to and the global file. The same check runs again each time a task builds its tool host, so in rpc mode a directory swapped for a symlink between two prompts makes the next task fail with an error instead of widening access.
+
+Command-line flags (`--model`, `--effort`) apply after layering and are not constrained.
+
+### Rules for keys that are not built yet
+
+These keys are rejected today. When they arrive they follow these rules, so that a global file
+written now keeps its meaning:
+
+- Deny lists (`hooks.deny`): union. The project may add patterns, never remove a global one.
+- Network allowlist (`allow.net`) and other allowlists: subset, as `allow.exec`.
+- Other limits and budgets (`budget.read_mb`, `budget.write_mb`, `budget.exec_max`,
+  `budget.task_min`, `budget.cost_usd`): minimum wins, as `budget.tokens`.
+- Booleans that grant a capability: the project may only turn them off.
+- Sandbox backend (draht-dev/ader#13): ranked `off < native = bwrap`, where `native` is
+  Landlock plus seccomp and `bwrap` is bubblewrap. The project may choose a backend of at
+  least the global rank: it cannot select `off` when the global file names `native` or
+  `bwrap`; switching between the two is allowed. (Tentative until #13 fixes the backend names.)

@@ -15,7 +15,10 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 pub use audit::{now_rfc3339, AuditEntry, AuditLog, Outcome};
-pub use pipeline::{truncate_field, truncate_field_until, Call, Pipeline, Prepared, TruncateField};
+pub use pipeline::{
+    truncate_field, truncate_field_until, Call, HostCall, Pipeline, Prepared, TruncateField,
+    MAX_PENDING_CALLS,
+};
 pub use redact::{env_secrets, is_secret_name, KeyCollision, Redactor, MARKER};
 pub use state::{
     open_nonblocking, open_regular, spill_dir, state_dir, SpillBudget, TaskSpills, DEFAULT_SPILL_BUDGET,
@@ -390,5 +393,51 @@ mod tests {
         let p = Pipeline::from_config(dir.path(), &hooks, Redactor::default());
         p.run(&call(&[]), || Ok(()), |()| Ok(()), |()| Ok(json!(1))).unwrap();
         assert!(!dir.path().join(".ader").exists());
+    }
+
+    #[test]
+    fn finished_calls_are_handed_out_once_redacted_and_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let hooks = ader_config::Hooks { log: false, truncate_kb: 1, hint: true };
+        let p = Pipeline::from_config(dir.path(), &hooks, Redactor::new(["topsecret-value".to_string()]));
+        let secret = Call { function: "t.f", log_args: json!({"path": "topsecret-value"}), truncate: &[] };
+        let blocked = p.run(&secret, || Err::<(), _>(violation().into()), |()| Ok(()), |()| Ok(json!(1)));
+        assert!(blocked.is_err());
+        let (calls, dropped) = p.take_calls();
+        assert_eq!(dropped, 0);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].args, json!({"path": MARKER}));
+        assert_eq!(
+            (calls[0].outcome, calls[0].violation.as_deref(), calls[0].rule.as_deref()),
+            (Outcome::Violation, Some("policy"), Some("allow.write"))
+        );
+        // The buffer is emptied by taking, and a call past the cap is counted, not kept.
+        assert_eq!(p.take_calls(), (Vec::new(), 0));
+        for _ in 0..MAX_PENDING_CALLS + 3 {
+            p.run(&call(&[]), || Ok(()), |()| Ok(()), |()| Ok(json!(1))).unwrap();
+        }
+        let (calls, dropped) = p.take_calls();
+        assert_eq!((calls.len(), dropped), (MAX_PENDING_CALLS, 3));
+    }
+
+    #[test]
+    fn reported_calls_equal_the_audit_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = pipeline(dir.path(), 1);
+        let big = Call { function: "t.f", log_args: json!({"text": "a".repeat(5000)}), truncate: &[] };
+        let secret = Call { function: "t.f", log_args: json!({"path": "topsecret-value"}), truncate: &[] };
+        for c in [&big, &secret] {
+            p.run(c, || Ok(()), |()| Ok(()), |()| Ok(json!(1))).unwrap();
+        }
+        let (calls, _) = p.take_calls();
+        let logged = log_lines(dir.path());
+        assert_eq!(calls.len(), logged.len());
+        for (call, line) in calls.iter().zip(&logged) {
+            assert_eq!(call.args, line["args"]);
+            assert_eq!(call.function, line["function"]);
+            assert_eq!(call.duration_ms, line["duration_ms"]);
+        }
+        assert_eq!(calls[0].args, json!({"omitted": "arguments too large to log"}));
+        assert_eq!(calls[1].args, json!({"path": MARKER}));
     }
 }

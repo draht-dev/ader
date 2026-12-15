@@ -32,7 +32,7 @@ use std::time::Instant;
 use ader_config::Config;
 use ader_engine::{CallContext, Host, HostError};
 pub use ader_hooks::TruncateField;
-use ader_hooks::{Call, Pipeline, Prepared, Redactor, TaskSpills};
+use ader_hooks::{Call, HostCall, Pipeline, Prepared, Redactor, TaskSpills};
 use serde_json::Value;
 
 use crate::args::Spec;
@@ -88,6 +88,13 @@ pub trait ToolProvider: Send + Sync {
     /// Return `&[]` only for a tool whose result is small by construction.
     fn truncate(&self, tool: &ToolEntry) -> &'static [TruncateField<'static>];
 
+    /// For a tool whose result must be whole or refused: the hint of the `Violation` raised when the
+    /// redacted, serialized result is over `hooks.truncate_kb`. `None`: results are cut as
+    /// `truncate` says.
+    fn refuse_over_limit(&self, _tool: &ToolEntry) -> Option<&'static str> {
+        None
+    }
+
     fn call(&self, tool: &ToolEntry, args: &Value, ctx: &CallContext<'_>) -> Result<Value, HostError>;
 }
 
@@ -129,6 +136,9 @@ impl ToolHost {
         search_path: &OsStr,
     ) -> io::Result<Self> {
         let sandbox = Sandbox::new(&project_root, &config.allow)?;
+        if let Some(floor) = &config.floor {
+            sandbox.check_floor(floor).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        }
         let pipeline = Pipeline::from_config(sandbox.root(), &config.hooks, redactor);
         let programs = exec::resolve_programs(&config.allow.exec, search_path, sandbox.root());
         let catalog = if *pipeline.redactor() == Redactor::default() {
@@ -145,6 +155,15 @@ impl ToolHost {
             disabled: Mutex::new(BTreeSet::new()),
             providers: BTreeMap::new(),
         })
+    }
+
+    /// Checks `config.floor` against the resolved `allow` roots, as [`ToolHost::new`] does for
+    /// every task. For callers that want to refuse a run up front. `Ok` without a floor.
+    pub fn check_floor(project_root: &std::path::Path, config: &Config) -> Result<(), String> {
+        let Some(floor) = &config.floor else { return Ok(()) };
+        // A project that cannot be resolved at all is reported when the host is built.
+        let Ok(sandbox) = Sandbox::new(project_root, &config.allow) else { return Ok(()) };
+        sandbox.check_floor(floor)
     }
 
     /// Replaces the disk budget for spilled output, `exec` and provider results alike (default
@@ -184,6 +203,11 @@ impl ToolHost {
         self.pipeline.audit_error()
     }
 
+    /// The host calls finished since the last call, and how many more were not kept.
+    pub fn take_calls(&self) -> (Vec<HostCall>, u64) {
+        self.pipeline.take_calls()
+    }
+
     /// Script output uses the same task directory as host output.
     pub fn spills(&self) -> &TaskSpills {
         self.pipeline.spills()
@@ -206,7 +230,7 @@ impl Host for ToolHost {
             let stop = || ctx.cancel.load(Ordering::Relaxed) || Instant::now() >= ctx.deadline;
             let answered = self.pipeline.run_prepared_until(
                 DISCOVERY,
-                || Ok(Prepared { log_args: Value::Null, truncate: &[] }),
+                || Ok(Prepared { log_args: Value::Null, truncate: &[], refuse_over_limit: None }),
                 || Ok(()),
                 |()| Ok(()),
                 |()| {
@@ -248,6 +272,7 @@ impl Host for ToolHost {
                 self.guard(&entry.source, function, || Prepared {
                     log_args: provider.log_args(entry, &args),
                     truncate: provider.truncate(entry),
+                    refuse_over_limit: provider.refuse_over_limit(entry),
                 })
             },
             || {
@@ -294,7 +319,11 @@ impl ToolHost {
     fn call_builtin(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError> {
         let sb = &self.sandbox;
         let limit = self.limit;
-        let call = |spec: &Spec, truncate| Call { function, log_args: args::log_args(spec, &args), truncate };
+        let call = |spec: &Spec, truncate| Call {
+            function,
+            log_args: args::log_args(spec, &args, self.pipeline.redactor()),
+            truncate,
+        };
         match function {
             "fs.read" => self.pipeline.run(
                 &call(&fs::READ, &[]),

@@ -1,5 +1,8 @@
 //! `ader.toml`. Every key has a default, so ader runs without a file. See draht-dev/ader#1.
 
+mod layer;
+
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read};
@@ -10,6 +13,8 @@ use std::path::{Component, Path, PathBuf};
 use rustix::fs::OFlags;
 use rustix::io::Errno;
 use toml_edit::{Document, Item, TableLike};
+
+pub use layer::global_config_file;
 
 /// Name of the config file inside the project root.
 const FILE_NAME: &str = "ader.toml";
@@ -51,6 +56,9 @@ pub struct ConfigError {
     /// Dotted key, e.g. `budget.max_file_kb`.
     pub field: Option<String>,
     pub message: String,
+    /// The file is valid, but a project value loosens a global rule (see [`Config::load_layered`]). Callers
+    /// report this with a different exit code than a file that cannot be parsed.
+    pub loosens: bool,
 }
 
 impl fmt::Display for ConfigError {
@@ -76,6 +84,20 @@ pub struct Config {
     pub budget: Budget,
     pub hooks: Hooks,
     pub code: Code,
+    /// Set when a project file was layered over a global one that limits paths. The path check
+    /// of the merge is lexical; whoever resolves paths (symlinks) must check the resolved
+    /// `allow` roots against this again each time it builds its host.
+    pub floor: Option<Floor>,
+}
+
+/// The path rules of the global file, as written there.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Floor {
+    /// The global file, for messages.
+    pub file: PathBuf,
+    /// `None` when the global file does not set the field.
+    pub read: Option<Vec<String>>,
+    pub write: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -137,6 +159,7 @@ impl Default for Config {
             budget: Budget { max_file_kb: 1024, script_s: 60, tokens: 200_000, declaration_tokens: 1200 },
             hooks: Hooks { log: true, truncate_kb: 256, hint: true },
             code: Code::default(),
+            floor: None,
         }
     }
 }
@@ -144,84 +167,39 @@ impl Default for Config {
 impl Config {
     /// Reads `<project_root>/ader.toml`; a missing file yields the defaults. Only a regular file
     /// of at most 1 MiB is read: a FIFO or device would block or never end, and a symbolic link
-    /// could point anywhere.
+    /// could point anywhere. This ignores the global file; see [`Config::load_layered`].
     pub fn load(project_root: &Path) -> Result<Config, ConfigError> {
-        let display_path = Path::new(FILE_NAME);
-        let unreadable = |message: String| ConfigError {
-            path: display_path.to_path_buf(),
-            line: None,
-            field: None,
-            message: format!("cannot read file: {message}"),
-        };
-        // `O_NONBLOCK` keeps the open of a FIFO from waiting for a writer; the type is checked
-        // on the descriptor, so nothing can change between the check and the read.
-        let opened = OpenOptions::new()
-            .read(true)
-            .custom_flags((OFlags::NONBLOCK | OFlags::NOFOLLOW).bits() as i32)
-            .open(project_root.join(FILE_NAME));
-        let file = match opened {
-            Ok(file) => file,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Config::default()),
-            Err(e) if e.raw_os_error() == Some(Errno::LOOP.raw_os_error()) => {
-                return Err(unreadable(format!("{FILE_NAME} is a symbolic link; refusing to follow it")))
-            }
-            Err(e) => return Err(unreadable(e.to_string())),
-        };
-        let kind = file.metadata().map_err(|e| unreadable(e.to_string()))?.file_type();
-        if !kind.is_file() {
-            let what = if kind.is_dir() {
-                "a directory"
-            } else if kind.is_fifo() {
-                "a FIFO"
-            } else {
-                "not a file"
-            };
-            return Err(unreadable(format!("{FILE_NAME} is not a regular file (it is {what})")));
+        let label = Path::new(FILE_NAME);
+        match read_file(&project_root.join(FILE_NAME), label)? {
+            Some(text) => Config::parse(&text, label),
+            None => Ok(Config::default()),
         }
-        let mut text = String::new();
-        // One byte more than the limit tells a file at the limit from one above it, even if
-        // the file grows while it is read.
-        file.take(MAX_FILE_BYTES + 1).read_to_string(&mut text).map_err(|e| unreadable(e.to_string()))?;
-        if text.len() as u64 > MAX_FILE_BYTES {
-            return Err(unreadable(format!("{FILE_NAME} is larger than 1 MiB")));
-        }
-        Config::parse(&text, display_path)
     }
 
     /// Parses `text`; `path` is only used to label errors. Absent keys keep their defaults.
     pub fn parse(text: &str, path: &Path) -> Result<Config, ConfigError> {
-        let src = Source { text, path };
-        let doc = Document::parse(text).map_err(|e| {
-            let field = e.span().and_then(|span| src.field_at(span.start));
-            src.error(e.span(), field.as_deref(), e.message())
-        })?;
-        let mut config = Config::default();
+        Layer::parse(text, path).map(|layer| layer.config)
+    }
 
-        for (name, item) in doc.as_table().iter() {
-            let span = section_span(&doc, name, item);
-            if name == "mcp" {
-                return Err(src.error(span, Some(name), "[mcp.*] is planned but not built yet; remove it"));
+    /// Like [`Config::load`], but `global_file` (see [`global_config_file`]) is read first and
+    /// the project file may only narrow it. A missing file is a layer with no opinion.
+    pub fn load_layered(global_file: Option<&Path>, project_root: &Path) -> Result<Config, ConfigError> {
+        let project_label = Path::new(FILE_NAME);
+        let project = read_file(&project_root.join(FILE_NAME), project_label)?
+            .map(|text| Layer::parse(&text, project_label))
+            .transpose()?;
+        let global = match global_file {
+            Some(file) => read_file(file, file)?.map(|text| Layer::parse(&text, file)).transpose()?,
+            None => None,
+        };
+        match (global, project) {
+            (Some(global), Some(project)) => {
+                let global_label = global_file.unwrap_or(project_label);
+                layer::narrow(&global, global_label, &project, project_label)
             }
-            if !SECTIONS.contains(&name) {
-                return Err(src.error(
-                    span,
-                    Some(name),
-                    format!("unknown section; valid sections: {}", SECTIONS.join(", ")),
-                ));
-            }
-            let Some(table) = item.as_table_like() else {
-                return Err(src.error(span, Some(name), format!("expected a table, got {}", describe(item))));
-            };
-            src.check_keys(table, name, valid_keys(name))?;
-            match name {
-                "model" => src.model(table, &mut config.model)?,
-                "allow" => src.allow(table, &mut config.allow)?,
-                "budget" => src.budget(table, &mut config.budget)?,
-                "code" => src.code(table, &mut config.code)?,
-                _ => src.hooks(table, &mut config.hooks)?,
-            }
+            (Some(only), None) | (None, Some(only)) => Ok(only.config),
+            (None, None) => Ok(Config::default()),
         }
-        Ok(config)
     }
 
     /// Text for the system prompt describing what scripts may do. It is part of the cached
@@ -257,6 +235,111 @@ impl Config {
     }
 }
 
+/// `label` names the file in messages. `None` when it does not exist.
+fn read_file(path: &Path, label: &Path) -> Result<Option<String>, ConfigError> {
+    let name = label.display();
+    let unreadable = |message: String| ConfigError {
+        path: label.to_path_buf(),
+        line: None,
+        field: None,
+        message: format!("cannot read file: {message}"),
+        loosens: false,
+    };
+    // `O_NONBLOCK` keeps the open of a FIFO from waiting for a writer; the type is checked
+    // on the descriptor, so nothing can change between the check and the read.
+    let opened = OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlags::NONBLOCK | OFlags::NOFOLLOW).bits() as i32)
+        .open(path);
+    let file = match opened {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.raw_os_error() == Some(Errno::LOOP.raw_os_error()) => {
+            return Err(unreadable(format!("{name} is a symbolic link; refusing to follow it")))
+        }
+        Err(e) => return Err(unreadable(e.to_string())),
+    };
+    let kind = file.metadata().map_err(|e| unreadable(e.to_string()))?.file_type();
+    if !kind.is_file() {
+        let what = if kind.is_dir() {
+            "a directory"
+        } else if kind.is_fifo() {
+            "a FIFO"
+        } else {
+            "not a file"
+        };
+        return Err(unreadable(format!("{name} is not a regular file (it is {what})")));
+    }
+    let mut text = String::new();
+    // One byte more than the limit tells a file at the limit from one above it, even if
+    // the file grows while it is read.
+    file.take(MAX_FILE_BYTES + 1).read_to_string(&mut text).map_err(|e| unreadable(e.to_string()))?;
+    if text.len() as u64 > MAX_FILE_BYTES {
+        return Err(unreadable(format!("{name} is larger than 1 MiB")));
+    }
+    Ok(Some(text))
+}
+
+/// One parsed file: the values (defaults where the file is silent) and which keys it set.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Layer {
+    pub config: Config,
+    /// Dotted key (`budget.tokens`) to the 1-based line it is set on.
+    pub set: BTreeMap<String, Option<usize>>,
+}
+
+impl Layer {
+    /// Parses `text`; `path` is only used to label errors.
+    pub fn parse(text: &str, path: &Path) -> Result<Layer, ConfigError> {
+        let src = Source { text, path };
+        let doc = Document::parse(text).map_err(|e| {
+            let field = e.span().and_then(|span| src.field_at(span.start));
+            src.error(e.span(), field.as_deref(), e.message())
+        })?;
+        let mut config = Config::default();
+        let mut set = BTreeMap::new();
+
+        for (name, item) in doc.as_table().iter() {
+            let span = section_span(&doc, name, item);
+            if name == "mcp" {
+                return Err(src.error(span, Some(name), "[mcp.*] is planned but not built yet; remove it"));
+            }
+            if !SECTIONS.contains(&name) {
+                return Err(src.error(
+                    span,
+                    Some(name),
+                    format!("unknown section; valid sections: {}", SECTIONS.join(", ")),
+                ));
+            }
+            let Some(table) = item.as_table_like() else {
+                return Err(src.error(span, Some(name), format!("expected a table, got {}", describe(item))));
+            };
+            src.check_keys(table, name, valid_keys(name))?;
+            match name {
+                "model" => src.model(table, &mut config.model)?,
+                "allow" => src.allow(table, &mut config.allow)?,
+                "budget" => src.budget(table, &mut config.budget)?,
+                "code" => src.code(table, &mut config.code)?,
+                _ => src.hooks(table, &mut config.hooks)?,
+            }
+            for (key, item) in table.iter() {
+                let key_span = table.get_key_value(key).and_then(|(k, _)| k.span()).or_else(|| item.span());
+                set.insert(format!("{name}.{key}"), src.error(key_span, None, "").line);
+            }
+        }
+        Ok(Layer { config, set })
+    }
+}
+
+/// Every key the parser accepts, as `section.key`. The layering tests walk this list, so a key
+/// added to the parser cannot escape them.
+pub fn known_fields() -> Vec<String> {
+    SECTIONS
+        .iter()
+        .flat_map(|section| valid_keys(section).iter().map(move |key| format!("{section}.{key}")))
+        .collect()
+}
+
 fn valid_keys(section: &str) -> &'static [&'static str] {
     match section {
         "model" => MODEL_KEYS,
@@ -286,6 +369,7 @@ impl Source<'_> {
             line,
             field: field.map(str::to_string),
             message: message.into(),
+            loosens: false,
         }
     }
 

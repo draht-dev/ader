@@ -739,7 +739,7 @@ impl ToolProvider for CodeProvider {
     }
 
     fn log_args(&self, tool: &ToolEntry, args: &Value) -> Value {
-        spec_of(tool).map_or(Value::Null, |spec| log_args(spec, args))
+        spec_of(tool).map_or(Value::Null, |spec| log_args(spec, args, &ader_hooks::Redactor::default()))
     }
 
     // A result that does not fit is an error, so no field is ever cut.

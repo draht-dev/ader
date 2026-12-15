@@ -1,0 +1,126 @@
+# Event stream and RPC protocol
+
+`ader --mode json` and `ader --mode rpc` write JSON Lines to stdout: one JSON object per line,
+terminated by LF. Human-readable logs (progress lines, warnings, the summary) go to stderr only,
+and stdout carries nothing but these records. Read stdout by splitting on LF only; do not use a
+reader that also splits on U+2028 or U+2029, which may occur inside JSON strings.
+
+Schema version: every record has `"v": 1`. The version changes only for incompatible changes.
+New event types and new fields are not incompatible, so readers must ignore what they do not
+know.
+
+## Events
+
+Every event has `v`, `type` and `time` (RFC 3339 UTC, milliseconds). In rpc mode, events of a
+task also carry `id`, the request id of its `prompt` (omitted when the prompt had none).
+
+Order within one task: `task_start`, then per model turn a `turn` (and `text_delta` while the
+answer streams), per script a `script_start`, its `host_call`s, a `script_end`, and at the end
+`final_answer`, `error` (only if the task failed) and `task_end`. `warning` and
+`budget_exceeded` can appear anywhere in between.
+
+| `type` | Fields | Meaning |
+|---|---|---|
+| `task_start` | `ader_version`, `model` (bare id), `effort` (or null), `max_tokens`, `budget` `{tokens, script_s}` | The task begins; the limits it runs under (after global and project config and command-line overrides). |
+| `text_delta` | `text` | A piece of the model's text, as it streams. |
+| `turn` | `turn` (from 1), `usage` `{input, output, cache_read, cache_write}`, `cache_hit_rate` (or null), `cost_usd` (or null: unknown price) | One model response was received. Usage and cost are for this response. |
+| `script_start` | `index` (from 1) | A codemode script starts. A malformed tool call from the model also counts as a script and fails at once. |
+| `host_call` | `script`, `function` (`fs.read`, `exec`, ...), `args`, `outcome` (`ok`, `violation`, `error`), `violation` (`policy`, `budget`, `deny`, or null), `rule` (e.g. `allow.write`, or null), `duration_ms` | A host call of script `script` finished. `args` is the audit log's compact form: no file contents, long arrays cut, secrets replaced by `[redacted]`. |
+| `host_calls_dropped` | `script`, `count` | The script made more than 10000 calls; this many were not reported (they are still enforced and in the audit log). |
+| `script_end` | `index`, `ok`, `duration_ms`, `error` (first line, redacted, or null) | The script ended. |
+| `budget_exceeded` | `used`, `limit` | The token budget is used up; the task ends with exit code 3. |
+| `warning` | `message` | A problem that does not stop the task (session log or audit log cannot be written). |
+| `final_answer` | `text` | The model's final answer (also for tasks that end in an error, if there is partial text). Not sent when empty or only whitespace. |
+| `error` | `message`, `exit_code` | The task failed (`exit_code` is the task's), or, in json mode, ader could not start (config error, missing credential, unknown provider, empty task) and `exit_code` is the process exit code. |
+| `task_end` | `exit` (`ok`, `error`, `budget_exceeded`, `cancelled`), `exit_code`, `turns`, `scripts`, `scripts_failed`, `usage` (totals), `cost_usd`, `cache_hit_rate`, `session` (path or null), `error` | Last event of a task. |
+
+Notes:
+
+- `host_call` events of a script are written when the script ends, just before its
+  `script_end`, in call order. They are not live: a long `exec` shows up after the script.
+- Redaction. `host_call.args` and script errors use the same redaction as the audit log and the
+  session log. `text_delta`, `final_answer` and provider error messages are the model's and the
+  provider's own text; as in text mode, they are not filtered.
+- `time` is when the record was written, not when the call began.
+- Paths in records (`task_end.session`, `get_state.projectRoot`) are JSON strings; bytes that are not valid UTF-8 are replaced by U+FFFD.
+
+## `--mode json`
+
+`ader --mode json -p "<task>"` runs one task like text mode, with the same flags and exit codes
+(0 done, 1 error, 2 usage or a project file that loosens the global one, 3 token budget
+exceeded, 129 hangup, 130 cancelled), and writes the events above. stdout holds only events; the
+final answer is the `final_answer` event, not a bare text line.
+
+## `--mode rpc`
+
+`ader --mode rpc` takes no `-p`. It reads commands from stdin, one JSON object per line, and
+writes responses and events to stdout. Other flags (`-C`, `--model`, `--effort`, `--no-session`)
+apply. Config (global and project) is read once at start.
+
+One task runs at a time. Each `prompt` is an independent task with a fresh conversation (there
+is no session continuation yet), with its own session log unless `--no-session`.
+
+### Commands
+
+Every command is `{"id": "<optional string>", "type": "<command>", ...}`. A response repeats
+the `id`. Responses and events can interleave; correlate by `id`.
+
+| Command | Fields | Response `data` | Behaviour |
+|---|---|---|---|
+| `prompt` | `message` (string, non-empty) | `{"disposition": "started"}` | Starts a task. The response means accepted; the task's events follow, tagged with this `id`, ending with `task_end`. |
+| `abort` | none | `{"aborted": true}` when the task ended cancelled, else `{"aborted": false}` (no task running, or the task finished before the abort took effect) | Cancels the running task only, not the process. If a task runs, the response is sent after its `task_end`. |
+| `get_state` | none | `{"model", "effort", "isStreaming", "promptId", "tasksRun", "projectRoot"}` | `model` is `provider/id`; `isStreaming` is true while a task runs, `promptId` its request id (or null). |
+| `shutdown` | none | `{}` | Cancels a running task, waits for its `task_end`, answers, and exits 0. Every `shutdown` request received before exit is answered. |
+
+Response:
+
+```json
+{"v":1,"id":"req-1","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}
+{"v":1,"id":"req-2","type":"response","command":"prompt","success":false,"error":"a task is already running; abort it or wait for its task_end","code":"busy"}
+```
+
+A failed response has `success: false`, a human `error` and a stable `code`:
+
+| `code` | When |
+|---|---|
+| `parse_error` | The line is not JSON, has no string `type`, or `id` is present but not a string (`null` included) or longer than 1024 bytes. Sent with `command: "parse"` and no `id`. |
+| `line_too_long` | A line is over 1 MiB (1048576 bytes; CR and LF are not counted). It is discarded through its LF (or EOF) and answered once, with `command: "parse"`. |
+| `unsupported` | Unknown command (including draht commands ader does not have). |
+| `invalid_request` | `prompt` without a string `message`, or an empty one. |
+| `busy` | `prompt` while a task runs. |
+| `shutting_down` | `prompt` after `shutdown` or a signal. |
+
+Blank lines (empty or only whitespace) are ignored and get no response. Commands are read at most 16 ahead of the one being handled; beyond that ader stops reading stdin, so a client that does not read stdout is held back instead of growing ader's memory. The same holds for `abort` and `shutdown` requests waiting for an answer: at 64 of them ader stops reading until the task ends and answers them (request ids are limited to 1024 bytes for this reason).
+
+A `task_end` is published only after the process is idle again: a command sent after reading it never sees `busy`, a stale `get_state` or a wrong `abort` answer.
+
+Leaving (`shutdown`, a signal or EOF): once no task runs, ader still handles every command it had already read from stdin: `shutdown` is answered, `prompt` gets `shutting_down`, `abort` and `get_state` their normal answer. Lines that arrive later are not read.
+End every command with LF. A last line without LF counts as read only if stdin had already
+reached EOF when ader read it; if the client closes stdin after that read, the unterminated
+line may go unanswered.
+
+Closing stdin is an orderly shutdown: a running task finishes first, then ader exits 0.
+SIGINT and SIGTERM cancel the running task, write its `task_end` and exit 130; SIGHUP exits
+129; a second signal ends the process at once.
+
+### Compatibility with draht
+
+Framing, `id` correlation, the `response` record (`command`, `success`, `data`, `error`), the
+`parse` failure response and the command names `prompt`, `abort` and `get_state` follow draht's
+`--mode rpc` (docs `rpc.md` and `rpc-commands.md` of draht-dev/draht). Deviations:
+
+- Every record carries `"v": 1`; draht has no version field.
+- Events are ader's, not draht's (`agent_start`, `message_update`, `tool_execution_end`, ...).
+  They carry the `id` of the `prompt`; draht's events have no id.
+- `prompt` while a task runs fails with code `busy`. draht queues it (`streamingBehavior`);
+  ader has no queue. `images`, `streamingBehavior` and other `prompt` fields are ignored.
+- Failed responses add `code`.
+- `shutdown` is ader's; draht shuts down on stdin EOF only (ader does that too).
+- Not implemented, answered with `unsupported`: `steer`, `follow_up`, `clear_queue`,
+  `new_session`, `get_messages`, model and thinking commands, queue modes, `compact`, retry,
+  `bash` and the extension UI records.
+- `get_state` has its own field set (draht's `model` is an object; ader's is a string).
+- `abort` answers `{"aborted": ...}` data; draht answers without data.
+- A prompt is an independent task; draht continues the session.
+
+If a task thread fails unexpectedly, the client gets an `error` event and a `task_end` with exit `error`, all counters zero and `usage` zeros.

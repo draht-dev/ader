@@ -18,7 +18,13 @@ fn a_result_is_not_returned_as_a_success_after_the_stop_signal_fired_during_reda
     };
     let result = pipeline.run_prepared_until(
         "m.t",
-        || Ok(ader_hooks::Prepared { log_args: call.log_args.clone(), truncate: call.truncate }),
+        || {
+            Ok(ader_hooks::Prepared {
+                log_args: call.log_args.clone(),
+                truncate: call.truncate,
+                refuse_over_limit: None,
+            })
+        },
         || Ok(()),
         |()| Ok(()),
         |()| Ok(json!({"text": "abcdefgh".repeat(1000)})),
