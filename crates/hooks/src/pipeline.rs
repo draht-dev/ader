@@ -201,6 +201,23 @@ impl Pipeline {
         fields: &[TruncateField<'_>],
         stop: &dyn Fn() -> bool,
     ) -> Result<(), HostError> {
+        // When any field is cut, the metadata the host reports is the host's alone: every reserved
+        // key a provider supplied, of every field, goes, and the cuts below set what is true.
+        let cuts = |value: &Value| {
+            fields.iter().any(|f| {
+                let field = self.redactor.redact_str(f.field);
+                value.get(&*field).and_then(Value::as_str).is_some_and(|t| t.len() > self.truncate_bytes)
+            })
+        };
+        if cuts(value) {
+            if let Some(map) = value.as_object_mut() {
+                map.remove("truncated");
+                for f in fields {
+                    map.remove(&format!("{}omitted_bytes", f.prefix));
+                    map.remove(&format!("{}full_output", f.prefix));
+                }
+            }
+        }
         for f in fields {
             // Redaction has already renamed result keys that held a secret, so find the field under
             // the name it has now; looking for the raw name would leave it uncut.
