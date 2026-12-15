@@ -153,7 +153,12 @@ fn progress(event: &Event) {
             say(format_args!("ader: token budget exceeded ({used} of {limit} tokens)"));
         }
         Event::SessionError(message) => say(format_args!("ader: warning: {message}")),
-        Event::TextDelta(_) | Event::ScriptStarted { .. } | Event::Turn { .. } => {}
+        Event::TaskStarted { .. }
+        | Event::TextDelta(_)
+        | Event::ScriptStarted { .. }
+        | Event::HostCall { .. }
+        | Event::HostCallsDropped { .. }
+        | Event::Turn { .. } => {}
     }
 }
 

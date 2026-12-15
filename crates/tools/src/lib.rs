@@ -31,7 +31,7 @@ use std::time::Instant;
 use ader_config::Config;
 use ader_engine::{CallContext, Host, HostError};
 pub use ader_hooks::TruncateField;
-use ader_hooks::{Call, Pipeline, Prepared, Redactor, TaskSpills};
+use ader_hooks::{Call, HostCall, Pipeline, Prepared, Redactor, TaskSpills};
 use serde_json::Value;
 
 use crate::args::Spec;
@@ -177,6 +177,11 @@ impl ToolHost {
     /// Why the audit log is off for this run, if it is. The caller can report it once.
     pub fn audit_error(&self) -> Option<String> {
         self.pipeline.audit_error()
+    }
+
+    /// The host calls finished since the last call, and how many more were not kept.
+    pub fn take_calls(&self) -> (Vec<HostCall>, u64) {
+        self.pipeline.take_calls()
     }
 
     /// Script output uses the same task directory as host output.
