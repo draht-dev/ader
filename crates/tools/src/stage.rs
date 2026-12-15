@@ -308,14 +308,22 @@ impl fmt::Display for Stop {
 pub struct Policy<'a> {
     sb: &'a Sandbox,
     write_roots: &'a [PathBuf],
+    /// What the scan before the call found protected, wherever it is: a hooks directory that a
+    /// repository beside the change names is not among the git configs of the change's own ancestors.
+    protected: &'a [PathBuf],
     git: RefCell<HashMap<PathBuf, Rc<GitPaths>>>,
     alive: &'a dyn Fn() -> Result<(), Stop>,
     steps: Cell<usize>,
 }
 
 impl<'a> Policy<'a> {
-    pub fn new(sb: &'a Sandbox, write_roots: &'a [PathBuf], alive: &'a dyn Fn() -> Result<(), Stop>) -> Self {
-        Self { sb, write_roots, git: RefCell::new(HashMap::new()), alive, steps: Cell::new(0) }
+    pub fn new(
+        sb: &'a Sandbox,
+        write_roots: &'a [PathBuf],
+        protected: &'a [PathBuf],
+        alive: &'a dyn Fn() -> Result<(), Stop>,
+    ) -> Self {
+        Self { sb, write_roots, protected, git: RefCell::new(HashMap::new()), alive, steps: Cell::new(0) }
     }
 
     fn git_paths(&self, path: &Path) -> Rc<GitPaths> {
@@ -343,7 +351,10 @@ impl<'a> Policy<'a> {
         if !self.write_roots.iter().any(|root| path.starts_with(root)) {
             return Ok(Some("outside allow.write".into()));
         }
-        if self.sb.protected_by_name(path) || self.git_paths(path).touches(path) {
+        if self.sb.protected_by_name(path)
+            || self.protected.iter().any(|p| path.starts_with(p))
+            || self.git_paths(path).touches(path)
+        {
             return Ok(Some("protected".into()));
         }
         if change.inside {
@@ -358,6 +369,9 @@ impl<'a> Policy<'a> {
             Kind::Mode(_) => false,
         };
         if destroys && live_dir {
+            if let Some(inner) = self.protected.iter().find(|p| p.starts_with(path) && *p != path) {
+                return Ok(Some(format!("it would remove the protected {}", self.sb.display(inner))));
+            }
             if let Some(inner) = self.protected_inside(path)? {
                 return Ok(Some(format!("it would remove the protected {}", self.sb.display(&inner))));
             }
@@ -1369,12 +1383,30 @@ mod tests {
             Sandbox::new(&p.root, &Allow { read: vec![".".into()], write: vec![".".into()], exec: vec![] })
                 .unwrap();
         let roots = vec![sb.root().to_owned()];
-        let policy = Policy::new(&sb, &roots, &alive);
+        let policy = Policy::new(&sb, &roots, &[], &alive);
         let found = collect(sb.root(), &p.upper, &alive).unwrap();
         // The collection sees a file where a directory is.
         let change = &found.changes[0];
         let why = policy.refuse(change).unwrap().expect("refused");
         assert!(why.contains("protected"), "{why}");
+    }
+
+    #[test]
+    fn a_change_below_a_path_the_scan_found_protected_is_refused_wherever_it_lies() {
+        let p = project();
+        // Nothing in the change's own ancestors says so; the scan of the whole root did.
+        put(&p.root.join("area/out/review.txt"), "original");
+        put(&p.upper.join("area/out/review.txt"), "changed");
+        let sb =
+            Sandbox::new(&p.root, &Allow { read: vec![".".into()], write: vec![".".into()], exec: vec![] })
+                .unwrap();
+        let roots = vec![sb.root().to_owned()];
+        let found = collect(sb.root(), &p.upper, &alive).unwrap();
+        let change = found.changes.iter().find(|c| c.path.ends_with("review.txt")).unwrap();
+        assert_eq!(Policy::new(&sb, &roots, &[], &alive).refuse(change).unwrap(), None);
+        let protected = [sb.root().join("area/out")];
+        let why = Policy::new(&sb, &roots, &protected, &alive).refuse(change).unwrap();
+        assert_eq!(why.as_deref(), Some("protected"));
     }
 
     #[test]
@@ -1421,7 +1453,7 @@ mod tests {
         .unwrap();
         sb.protect_global_config(&p.root.join("settings/ader/ader.toml")).unwrap();
         let roots = vec![sb.root().join("settings")];
-        let policy = Policy::new(&sb, &roots, &alive);
+        let policy = Policy::new(&sb, &roots, &[], &alive);
         let found = collect(&roots[0], &p.upper.join("settings"), &alive).unwrap();
         let verdict = |name: &str| {
             let change = found.changes.iter().find(|c| c.path.ends_with(name)).expect(name);

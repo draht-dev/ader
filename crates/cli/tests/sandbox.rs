@@ -578,7 +578,7 @@ fn a_grant_inside_a_traversal_only_directory_survives_an_enclosing_grant() {
                 c.allow.write = grants.iter().map(|g| (*g).to_owned()).collect();
                 c.global_file = Some(global.clone());
             });
-            let r = sh(&h, "echo built > area/transit/out/o.txt");
+            let r = sh(&h, "echo built > area/transit/out/review.txt");
             assert_eq!(code(&r), 0, "{grants:?} {backend:?}: {r}");
             // The chain entries themselves stay unwritable.
             for script in [
@@ -605,4 +605,118 @@ fn a_grant_inside_a_traversal_only_directory_survives_an_enclosing_grant() {
             );
         });
     }
+}
+
+/// `area/cfg -> transit/../store` makes `area/transit` a traversal-only directory, with a write root
+/// of its own below it (`out`); `area/vendor` is a git repository whose `core.hooksPath` is `hooks`.
+fn traversal_fixture(p: &Path, hooks: &Path) {
+    fs::create_dir_all(p.join("area/transit/out/hooks")).unwrap();
+    fs::create_dir_all(p.join("area/store")).unwrap();
+    fs::create_dir_all(p.join("area/free")).unwrap();
+    fs::create_dir_all(p.join("area/vendor/.git")).unwrap();
+    fs::write(p.join("area/store/ader.toml"), "[budget]\ntokens = 555\n").unwrap();
+    fs::write(p.join("area/transit/out/review.txt"), "original\n").unwrap();
+    fs::write(p.join("area/transit/out/hooks/h"), "original\n").unwrap();
+    fs::write(p.join("area/vendor/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(p.join("area/vendor/.git/config"), format!("[core]\n\thooksPath = {}\n", hooks.display()))
+        .unwrap();
+    std::os::unix::fs::symlink("transit/../store", p.join("area/cfg")).unwrap();
+}
+
+const GRANT_SHAPES: [&[&str]; 3] =
+    [&["area", "area/transit/out"], &[".", "area/transit/out"], &["area/transit/out"]];
+
+#[test]
+fn a_git_protection_beats_a_nested_grant_inside_a_traversal_only_directory() {
+    // Without an enclosing grant the sibling repository is outside every write root and not looked at.
+    for hooks in ["area/transit", "area/transit/out"] {
+        for grants in &GRANT_SHAPES[..2] {
+            each_backend(|backend| {
+                let f = Fixture::new();
+                let p = f.root().canonicalize().unwrap();
+                traversal_fixture(&p, &p.join(hooks));
+                let h = host(&p, backend, |c| {
+                    c.allow.write = grants.iter().map(|g| (*g).to_owned()).collect();
+                    c.global_file = Some(p.join("area/cfg/ader.toml"));
+                });
+                let r = sh(&h, "echo changed > area/transit/out/review.txt");
+                assert_ne!(code(&r), 0, "hooksPath {hooks} {grants:?} {backend:?}: {r}");
+                assert_eq!(
+                    f.read("area/transit/out/review.txt"),
+                    "original\n",
+                    "{hooks} {grants:?} {backend:?}"
+                );
+                // Protection elsewhere does not end the writing around it.
+                {
+                    let r = sh(&h, "echo x > area/free/ok.txt");
+                    assert_eq!(code(&r), 0, "hooksPath {hooks} {grants:?} {backend:?}: {r}");
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn a_protected_path_below_a_kept_nested_root_stays_protected() {
+    for grants in GRANT_SHAPES {
+        each_backend(|backend| {
+            let f = Fixture::new();
+            let p = f.root().canonicalize().unwrap();
+            traversal_fixture(&p, &p.join("area/transit/out/hooks"));
+            fs::create_dir_all(p.join("area/transit/out/inner/.git")).unwrap();
+            fs::write(p.join("area/transit/out/inner/.git/config"), "[core]\n").unwrap();
+            let h = host(&p, backend, |c| {
+                c.allow.write = grants.iter().map(|g| (*g).to_owned()).collect();
+                c.global_file = Some(p.join("area/cfg/ader.toml"));
+            });
+            let r = sh(&h, "echo built > area/transit/out/review.txt");
+            assert_eq!(code(&r), 0, "{grants:?} {backend:?}: {r}");
+            // A repository outside every write root (the sibling `vendor`) is not looked at.
+            let sees_vendor = grants.len() > 1;
+            let hooks = ["echo x > area/transit/out/hooks/h", "echo x > area/transit/out/hooks/new"];
+            let scripts =
+                hooks.iter().filter(|_| sees_vendor).chain(&["echo x > area/transit/out/inner/.git/config"]);
+            for script in scripts {
+                let r = sh(&h, script);
+                assert_ne!(code(&r), 0, "{grants:?} {backend:?}: `{script}` worked: {r}");
+            }
+            if sees_vendor {
+                assert_eq!(f.read("area/transit/out/hooks/h"), "original\n", "{grants:?} {backend:?}");
+            }
+            assert_eq!(f.read("area/transit/out/review.txt"), "built\n", "{grants:?} {backend:?}");
+            assert_eq!(f.read("area/transit/out/inner/.git/config"), "[core]\n", "{grants:?} {backend:?}");
+            assert!(!sees_vendor || !p.join("area/transit/out/hooks/new").exists(), "{grants:?} {backend:?}");
+        });
+    }
+}
+
+#[test]
+fn a_batch_across_both_write_roots_with_one_protected_change_is_refused_as_the_backend_does() {
+    each_backend(|backend| {
+        let f = Fixture::new();
+        let p = f.root().canonicalize().unwrap();
+        traversal_fixture(&p, &p.join("area/vendor/hooks"));
+        fs::remove_dir_all(p.join("area/transit/out/hooks")).unwrap();
+        let h = host(&p, backend, |c| {
+            c.allow.write = vec!["area".into(), "area/transit/out".into()];
+            c.global_file = Some(p.join("area/cfg/ader.toml"));
+        });
+        // A protected name that nothing mounts read-only: bubblewrap sees it only when it checks the
+        // staged changes, Landlock after the call.
+        let r = sh(
+            &h,
+            "echo a > area/free/a.txt && echo b > area/transit/out/review.txt && echo c > area/transit/out/ader.toml",
+        );
+        assert_ne!(code(&r), 0, "{backend:?}: {r}");
+        assert!(!p.join("area/transit/out/ader.toml").exists(), "{backend:?}");
+        // Staged (bubblewrap): all or none, so the allowed changes are not applied either.
+        // Native (Landlock): the program ran in place; only the protected name is removed.
+        let kept = backend == SandboxBackend::Landlock;
+        assert_eq!(p.join("area/free/a.txt").exists(), kept, "{backend:?}: {r}");
+        assert_eq!(
+            f.read("area/transit/out/review.txt"),
+            if kept { "b\n" } else { "original\n" },
+            "{backend:?}"
+        );
+    });
 }

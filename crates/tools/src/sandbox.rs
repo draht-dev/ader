@@ -378,14 +378,14 @@ impl SandboxRuntime {
             net: Net::None,
             landlock_abi_cap: self.landlock_abi_cap,
         };
-        let roots = write_roots(sb);
+        let mut roots = write_roots(sb);
         match chosen.backend {
             Backend::Landlock => {
                 // Before the scan: a `.ader` that appears during the call is taken for one the program
                 // planted. The first spill of a host whose state was not set up would be that. A state
                 // directory that cannot be had (a link, a file) is left to the scan, which protects it.
                 let _ = ader_hooks::state_dir(sb.root());
-                let found = scan(sb, &roots, self.scan_entries, true);
+                let found = settled_scan(sb, &mut roots, self.scan_entries, true);
                 if let Some(why) = found.incomplete {
                     return Err(violation(
                         format!("exec is refused: the native sandbox cannot be used for this project ({why})"),
@@ -405,7 +405,7 @@ impl SandboxRuntime {
                         fs::create_dir_all(root).map_err(|e| fail("write root", &e))?;
                     }
                 }
-                let found = scan(sb, &roots, STAGED_SCAN_ENTRIES, false);
+                let found = settled_scan(sb, &mut roots, STAGED_SCAN_ENTRIES, false);
                 // Only what lies in a write root is mounted again, read-only, over its overlay: that
                 // is readable already. Anything else would widen what the program may read.
                 spec.read_only = found
@@ -433,7 +433,7 @@ impl SandboxRuntime {
                     });
                     staged.push((dest.clone(), upper));
                 }
-                job.plan = Plan::Staged { overlays: staged };
+                job.plan = Plan::Staged { overlays: staged, protected: found.independent };
             }
         }
         let spec_file = job.dir.join("job.json");
@@ -503,6 +503,25 @@ fn write_roots(sb: &Sandbox) -> Vec<PathBuf> {
     roots
 }
 
+/// Scans `roots`, then drops the nested roots that a protection overrides and scans again. A nested
+/// root is kept by [`write_roots`] only because the directory above it is protected for the global
+/// lookup alone. Where something else is protected at the nested root, above it, or between it and
+/// the root that encloses it (a git hooks directory, say), that protection wins: the grant of the
+/// enclosing root never reached into it, so the nested root would be the only way to write there.
+fn settled_scan(sb: &Sandbox, roots: &mut Vec<PathBuf>, budget: usize, check_links: bool) -> Scan {
+    let found = scan(sb, roots, budget, check_links);
+    let all = roots.clone();
+    let overridden = |r: &PathBuf| {
+        all.iter().any(|outer| outer != r && r.starts_with(outer))
+            && found.independent.iter().any(|p| r.starts_with(p))
+    };
+    if !roots.iter().any(overridden) {
+        return found;
+    }
+    roots.retain(|r| !overridden(r));
+    scan(sb, roots, budget, check_links)
+}
+
 /// The program of one call.
 pub struct Run<'a> {
     pub program: &'a Path,
@@ -512,7 +531,7 @@ pub struct Run<'a> {
 }
 
 enum Plan {
-    Staged { overlays: Vec<(PathBuf, PathBuf)> },
+    Staged { overlays: Vec<(PathBuf, PathBuf)>, protected: Vec<PathBuf> },
     Native { before: BTreeSet<PathBuf>, roots: Vec<PathBuf> },
 }
 
@@ -567,7 +586,9 @@ impl Job {
     ) -> Result<Outcome, HostError> {
         self.finished = true;
         match &self.plan {
-            Plan::Staged { overlays } => finish_staged(&self.sb, overlays, &self.dir, apply, alive),
+            Plan::Staged { overlays, protected } => {
+                finish_staged(&self.sb, overlays, protected, &self.dir, apply, alive)
+            }
             Plan::Native { before, roots } => {
                 let hint = (code != Some(0) && DENIAL_WORDS.iter().any(|w| contains(stderr, w.as_bytes()))).then(|| {
                     "The program was refused somewhere. Under the native sandbox a program cannot create, rename or \
@@ -674,6 +695,7 @@ fn protected_violation(message: String, hint: &str) -> HostError {
 fn finish_staged(
     sb: &Sandbox,
     overlays: &[(PathBuf, PathBuf)],
+    protected: &[PathBuf],
     job_dir: &Path,
     apply: bool,
     alive: &dyn Fn() -> Result<(), Stop>,
@@ -710,7 +732,7 @@ fn finish_staged(
         return Ok(Outcome { discarded: top + refused.len(), ..Outcome::default() });
     }
     let roots: Vec<PathBuf> = overlays.iter().map(|(d, _)| d.clone()).collect();
-    let policy = Policy::new(sb, &roots, alive);
+    let policy = Policy::new(sb, &roots, protected, alive);
     for change in &changes {
         match policy.refuse(change) {
             Ok(Some(why)) => refused.push((change.path.clone(), why)),
@@ -782,6 +804,9 @@ pub struct Scan {
     pub grants: Vec<PathBuf>,
     /// Existing protected paths: names, directories that hold a `HEAD`, what git config names.
     pub protected: Vec<PathBuf>,
+    /// What is protected on its own account (names, git, the global config file), not only because the
+    /// global lookup walks through it. The git paths are all of them, also those outside the roots.
+    pub independent: Vec<PathBuf>,
     /// Entries that carry a protected name (not the directories around a `HEAD`).
     pub names: BTreeSet<PathBuf>,
     /// Why the search is not complete; then `grants` must not be used.
@@ -861,6 +886,9 @@ pub fn scan(sb: &Sandbox, roots: &[PathBuf], budget: usize, check_links: bool) -
     out.protected.extend(
         sb.config_dir().filter(|d| roots.iter().any(|r| d.starts_with(r)) && d.is_dir()).map(Path::to_owned),
     );
+    out.independent = out.protected.iter().chain(&git.dirs).chain(&git.files).cloned().collect();
+    out.independent.sort();
+    out.independent.dedup();
     // So do the real directories the lookup of the global file walks through (also those it only
     // enters to leave again through `..`). Not a write root itself: that would end all writing in it.
     out.protected.extend(
@@ -1072,10 +1100,10 @@ mod tests {
         fs::write(upper.join("new"), "x").unwrap();
         let sb = Sandbox::new(&root, &allow(&["."])).unwrap();
         let overlays = vec![(root.clone(), upper)];
-        let outcome = finish_staged(&sb, &overlays, &job, true, &|| Err(Stop::CommandTimeout)).unwrap();
+        let outcome = finish_staged(&sb, &overlays, &[], &job, true, &|| Err(Stop::CommandTimeout)).unwrap();
         assert!(outcome.timed_out && outcome.applied == 0, "{outcome:?}");
         for stop in [Stop::Cancelled, Stop::ScriptDeadline] {
-            let e = finish_staged(&sb, &overlays, &job, true, &|| Err(stop)).unwrap_err();
+            let e = finish_staged(&sb, &overlays, &[], &job, true, &|| Err(stop)).unwrap_err();
             assert!(e.message.contains("NOT applied"), "{e:?}");
         }
         assert!(!root.join("new").exists());
