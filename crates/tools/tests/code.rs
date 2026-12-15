@@ -188,8 +188,9 @@ fn colliding_names_are_addressed_by_file() {
         1
     );
     let err = call(&host, "code.references", json!({ "symbol": "dup" })).unwrap_err();
-    assert_eq!(code_of(&err), "bad_symbol");
+    assert_eq!(code_of(&err), "ambiguous_symbol");
     assert!(err.fields["hint"].as_str().unwrap().contains("src/lib.ts:dup, src/other.ts:dup"), "{err:?}");
+    assert!(err.message.contains("src/lib.ts:dup, src/other.ts:dup"), "{err:?}");
     let err = call(&host, "code.references", json!({ "symbol": "src/main.ts:dup" })).unwrap_err();
     assert_eq!(code_of(&err), "unknown_symbol");
     assert!(err.fields["hint"].as_str().unwrap().contains("src/lib.ts:dup"), "{err:?}");
