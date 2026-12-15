@@ -393,8 +393,7 @@ impl Gate {
 /// wait for the receiver, and the gate is open again by then.
 fn read_commands(tx: &SyncSender<Msg>, gate: &Gate) {
     let stdin = rustix::stdio::stdin();
-    let mut line = Vec::new();
-    let mut too_long = false;
+    let mut lines = Lines::default();
     let mut ready: Vec<Msg> = Vec::new();
     let mut buf = vec![0u8; CHUNK];
     loop {
@@ -404,53 +403,37 @@ fn read_commands(tx: &SyncSender<Msg>, gate: &Gate) {
             Err(Errno::INTR) => continue,
             Err(_) => break,
         }
+        // The writer is gone: what is in the pipe is all there will ever be, so reads cannot
+        // block and the round may take all of it, including an unterminated last line.
+        let closed = fds[0].revents().contains(PollFlags::HUP);
         if !gate.begin() {
             return;
         }
-        let available = ioctl_fionread(stdin).unwrap_or(0);
-        let want = usize::try_from(available).unwrap_or(CHUNK).clamp(1, CHUNK);
-        let n = match read(stdin, &mut buf[..want]) {
-            Ok(n) => n,
-            Err(Errno::INTR | Errno::AGAIN) => {
-                gate.end(0);
-                continue;
+        let mut eof = false;
+        loop {
+            let available = ioctl_fionread(stdin).unwrap_or(0);
+            let want = usize::try_from(available).unwrap_or(CHUNK).clamp(1, CHUNK);
+            match read(stdin, &mut buf[..want]) {
+                Ok(0) => eof = true,
+                Ok(n) => lines.split(&buf[..n], &mut ready),
+                Err(Errno::INTR) => continue,
+                Err(Errno::AGAIN) => {}
+                // Anything else ends the input like EOF.
+                Err(_) => eof = true,
             }
-            // Anything else ends the input like EOF.
-            Err(_) => 0,
-        };
-        if n == 0 {
-            // An unterminated last line still counts.
-            if !line.is_empty() || too_long {
-                ready.extend(finish(&mut line, &mut too_long));
+            if eof || !closed {
+                break;
             }
-            gate.end(ready.len() as u64);
-            for msg in ready {
-                if tx.send(msg).is_err() {
-                    return;
-                }
+            // With the writer gone, nothing left in the pipe means EOF: finish the round here, so
+            // that the cut-off cannot come between the bytes taken and their last line.
+            if matches!(ioctl_fionread(stdin), Ok(0)) {
+                eof = true;
+                break;
             }
-            break;
         }
-        let mut rest = &buf[..n];
-        while !rest.is_empty() {
-            let end = rest.iter().position(|b| *b == b'\n');
-            let part = &rest[..end.unwrap_or(rest.len())];
-            if !too_long {
-                // One byte of slack for a CR that is not part of the payload.
-                if line.len() + part.len() > MAX_LINE_BYTES + 1 {
-                    too_long = true;
-                    line = Vec::new();
-                } else {
-                    line.extend_from_slice(part);
-                }
-            }
-            match end {
-                Some(i) => {
-                    ready.extend(finish(&mut line, &mut too_long));
-                    rest = &rest[i + 1..];
-                }
-                None => rest = &[],
-            }
+        if eof {
+            // An unterminated last line still counts.
+            lines.finish_open(&mut ready);
         }
         gate.end(ready.len() as u64);
         for msg in ready.drain(..) {
@@ -458,8 +441,51 @@ fn read_commands(tx: &SyncSender<Msg>, gate: &Gate) {
                 return;
             }
         }
+        if eof {
+            break;
+        }
     }
     let _ = tx.send(Msg::Eof);
+}
+
+/// The line being read, across rounds.
+#[derive(Default)]
+struct Lines {
+    line: Vec<u8>,
+    too_long: bool,
+}
+
+impl Lines {
+    /// Appends the complete lines of `bytes` to `ready`; a trailing partial line is kept.
+    fn split(&mut self, bytes: &[u8], ready: &mut Vec<Msg>) {
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let end = rest.iter().position(|b| *b == b'\n');
+            let part = &rest[..end.unwrap_or(rest.len())];
+            if !self.too_long {
+                // One byte of slack for a CR that is not part of the payload.
+                if self.line.len() + part.len() > MAX_LINE_BYTES + 1 {
+                    self.too_long = true;
+                    self.line = Vec::new();
+                } else {
+                    self.line.extend_from_slice(part);
+                }
+            }
+            match end {
+                Some(i) => {
+                    ready.extend(finish(&mut self.line, &mut self.too_long));
+                    rest = &rest[i + 1..];
+                }
+                None => rest = &[],
+            }
+        }
+    }
+
+    fn finish_open(&mut self, ready: &mut Vec<Msg>) {
+        if !self.line.is_empty() || self.too_long {
+            ready.extend(finish(&mut self.line, &mut self.too_long));
+        }
+    }
 }
 
 /// The message for a finished line, if any: blank lines vanish. Resets the line state.

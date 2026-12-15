@@ -1163,3 +1163,44 @@ fn a_shutdown_behind_thousands_of_blank_lines_in_the_next_buffer_is_never_lost()
         assert_eq!((acked(&lines), code), (vec!["s1", "s2"], Some(0)), "round {round}");
     }
 }
+
+#[test]
+fn a_last_command_without_a_line_end_is_answered_when_stdin_is_already_closed() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = deep_root(parent.path());
+    let api = mock(vec![]);
+    for round in 0..10 {
+        // The writer is gone before ader starts, so its first poll reports POLLHUP.
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let mut input = String::new();
+        for n in 0..20 {
+            input.push_str(&format!("{{\"id\":\"g{n}\",\"type\":\"get_state\"}}\n"));
+        }
+        input.push_str("{\"id\":\"s1\",\"type\":\"shutdown\"}\n");
+        for n in 0..24 {
+            input.push_str(&format!("{{\"id\":\"h{n}\",\"type\":\"get_state\"}}\n"));
+        }
+        input.push_str("{\"id\":\"s2\",\"type\":\"shutdown\"}");
+        writer.write_all(input.as_bytes()).unwrap();
+        drop(writer);
+        let mut child = with_mock(parent.path(), &api)
+            .args(["--mode", "rpc", "--no-session", "-C"])
+            .arg(&root)
+            .stdin(Stdio::from(reader))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // Nobody reads stdout yet, so ader blocks on a full pipe with everything read.
+        thread::sleep(std::time::Duration::from_millis(300));
+        let (lines, code) = {
+            use std::io::BufRead;
+            let lines: Vec<Value> = std::io::BufReader::new(child.stdout.take().unwrap())
+                .lines()
+                .map(|l| serde_json::from_str(&l.unwrap()).unwrap())
+                .collect();
+            (lines, child.wait().unwrap().code())
+        };
+        assert_eq!((acked(&lines), code), (vec!["s1", "s2"], Some(0)), "round {round}");
+    }
+}
