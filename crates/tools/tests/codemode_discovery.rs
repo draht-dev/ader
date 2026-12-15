@@ -48,7 +48,10 @@ fn a_small_namespace_is_shown_whole_under_its_header_in_any_spelling() {
         text.contains("tools.mcp.github.get_release(args: {\n  // Repository, e.g. octo/cat.\n  repo: string;\n}): Promise<{"),
         "{text}"
     );
-    assert!(text.contains("tools.mcp.github.list_issues(args: { repo?: string; state?: \"open\" | \"closed\"; }): Promise<unknown>;"));
+    assert!(text.contains(concat!(
+        "tools.mcp.github.list_issues(args: { repo?: string; state?: \"open\" | \"closed\"; }): ",
+        "Promise<{ content: Array<{ text?: string; type: \"text\" | \"image\"; }>; structuredContent?: unknown; }>;"
+    )), "{text}");
     assert!(api(&catalog, &[json!("money")]).contains("tools.billing.list_invoices("));
     // The server's own name finds it, without the `mcp` namespace.
     assert!(api(&catalog, &[json!("github.list_issues")]).starts_with("// mcp.github\n"));
@@ -194,7 +197,7 @@ fn bad_arguments_are_errors_and_the_number_of_names_is_bounded() {
     let catalog = fixture();
     assert!(catalog.api(&[json!(true)]).is_err());
     assert!(catalog.api(&[json!("   ")]).is_err());
-    assert!(catalog.api(&[json!("x".repeat(257))]).is_err());
+    assert!(catalog.api(&[json!("x".repeat(1025))]).is_err());
     assert!(catalog.api(&vec![json!("read"); 33]).is_err());
     assert_eq!(catalog.api(&[]).unwrap(), "");
 }

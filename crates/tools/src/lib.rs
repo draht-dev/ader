@@ -22,11 +22,14 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Instant;
 
 use ader_config::Config;
 use ader_engine::{CallContext, Host, HostError};
-use ader_hooks::{Call, Pipeline, Redactor, TaskSpills, TruncateField};
+pub use ader_hooks::TruncateField;
+use ader_hooks::{Call, Pipeline, Redactor, TaskSpills};
 use serde_json::Value;
 
 use crate::args::Spec;
@@ -36,16 +39,50 @@ use crate::paths::Sandbox;
 
 pub use catalog::{
     CatalogBuilder, CatalogError, Namespace, NamespaceInfo, Signature, Source, ToolCatalog, ToolEntry,
+    MAX_NAMESPACE_DEPTH,
 };
 pub use ranking::{rank_documents, tokenize, tool_search_text, SearchDocument};
 pub use schema::schema_to_type;
 
 /// Runs the tools of one [`Source`] that is not built in. Registered with [`ToolHost::with_provider`]
-/// next to the entries it serves in the catalog. A provider is called directly, not through the
-/// hook pipeline: it owns its policy, redaction and audit.
+/// next to the entries it serves in the catalog.
+///
+/// The host runs every provider call through the same pipeline as a built-in one: `policy`,
+/// then `budget`, then `call`; the result or error is redacted, the fields named by `truncate`
+/// are cut, and the call is written to the audit log with `log_args`. A provider only decides
+/// what is refused (return a `Violation`, see `ader_hooks::Violation`) and what the call does.
 pub trait ToolProvider: Send + Sync {
-    fn call(&self, tool: &ToolEntry, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError>;
+    /// Hard limits and argument checks. An `Err` ends the call; the default allows everything.
+    fn policy(&self, _tool: &ToolEntry, _args: &Value) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    /// Budget checks, after `policy`.
+    fn budget(&self, _tool: &ToolEntry, _args: &Value) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    /// What the audit log records of the arguments. Must not contain file contents or secrets;
+    /// the default records only the argument names.
+    fn log_args(&self, _tool: &ToolEntry, args: &Value) -> Value {
+        match args.as_object() {
+            Some(map) => Value::Array(map.keys().cloned().map(Value::String).collect()),
+            None => Value::Null,
+        }
+    }
+
+    /// Result fields cut at `hooks.truncate_kb`, the full text going to a file; default none.
+    fn truncate(&self, _tool: &ToolEntry) -> &'static [TruncateField<'static>] {
+        &[]
+    }
+
+    fn call(&self, tool: &ToolEntry, args: &Value, ctx: &CallContext<'_>) -> Result<Value, HostError>;
 }
+
+/// The function name the engine's `api()` calls the host with. Not an identifier, so no tool has it.
+const DISCOVERY: &str = "@api";
+/// Names an "unknown host function" error lists.
+const MAX_LISTED: usize = 20;
 
 /// `stdout` and `stderr` are cut separately; stderr's keys carry a `stderr_` prefix.
 const EXEC_TRUNCATE: [TruncateField<'static>; 2] =
@@ -134,32 +171,43 @@ impl Host for ToolHost {
     }
 
     fn call(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError> {
-        // A discovery global, not another callable under `tools` or a provider tool.
-        if function == "api" {
+        // The discovery global, under a name no tool identifier can have, so a tool called `api`
+        // is just another tool.
+        if function == DISCOVERY {
             return self.pipeline.run(
-                &Call { function, log_args: Value::Null, truncate: &[] },
+                &Call { function: "api", log_args: Value::Null, truncate: &[] },
                 || Ok(()),
                 |_| Ok(()),
                 |()| {
                     let names =
                         args["names"].as_array().ok_or_else(|| HostError::new("api() expects names"))?;
-                    self.catalog.api(names).map(Value::String)
+                    let stop = || ctx.cancel.load(Ordering::Relaxed) || Instant::now() >= ctx.deadline;
+                    self.catalog.api_until(names, &stop).map(Value::String)
                 },
             );
         }
         let Some(entry) = self.catalog.get(function) else {
+            let ids = self.catalog.ids();
+            let shown: Vec<_> = ids.iter().take(MAX_LISTED).map(String::as_str).collect();
+            let more = if ids.len() > MAX_LISTED { ", ..." } else { "" };
             return Err(HostError::new(format!(
-                "unknown host function `{function}`. Available: {}",
-                self.catalog.ids().join(", ")
+                "unknown host function `{function}`. Available: {}{more}",
+                shown.join(", ")
             )));
         };
-        if entry.source != Source::Builtin {
-            return match self.providers.get(&entry.source) {
-                Some(provider) => provider.call(entry, args, ctx),
-                None => Err(HostError::new(format!("no provider is registered for `{function}`"))),
-            };
+        if entry.source == Source::Builtin {
+            // Keyed by the name the source gave it, which a catalog never renames for a built-in.
+            return self.call_builtin(&entry.key(), args, ctx);
         }
-        self.call_builtin(function, args, ctx)
+        let Some(provider) = self.providers.get(&entry.source) else {
+            return Err(HostError::new(format!("no provider is registered for `{function}`")));
+        };
+        self.pipeline.run(
+            &Call { function, log_args: provider.log_args(entry, &args), truncate: provider.truncate(entry) },
+            || provider.policy(entry, &args),
+            |()| provider.budget(entry, &args),
+            |()| provider.call(entry, &args, ctx),
+        )
     }
 }
 

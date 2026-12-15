@@ -1,6 +1,8 @@
-/** List callable names, or look up full signatures by tool or namespace. */
+/** List callable names, or look up full signatures by tool or namespace, or search. */
 declare function api(): string[];
-declare function api(...names: (string | string[])[]): Promise<string>;
+declare function api(
+  ...queries: (string | string[] | { query: string; namespace?: string; limit?: number } | { namespace: string })[]
+): Promise<string>;
 
 /** Thrown by a refused host call. */
 interface Violation extends Error {

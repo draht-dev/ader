@@ -8,12 +8,15 @@ use serde_json::Value;
 
 const MAX_REFS: usize = 32;
 const MAX_DEPTH: usize = 64;
+/// Schema nodes visited per rendering; with the output cap this bounds the work for any schema.
+const MAX_NODES: usize = 20_000;
 
 pub fn schema_to_type(schema: &Value, max_chars: usize) -> String {
     for tags in [true, false] {
-        let mut renderer = Renderer { root: schema, resolving: Vec::new(), refs: 0, tags };
+        let mut renderer =
+            Renderer { root: schema, resolving: Vec::new(), refs: 0, tags, nodes: 0, max_chars, over: false };
         let text = renderer.render(schema, 0);
-        if text.encode_utf16().count() <= max_chars {
+        if !renderer.over && text.encode_utf16().count() <= max_chars {
             return text;
         }
     }
@@ -71,10 +74,29 @@ struct Renderer<'a> {
     resolving: Vec<&'a str>,
     refs: usize,
     tags: bool,
+    nodes: usize,
+    max_chars: usize,
+    /// Set when the work or output limit is hit: the rest renders as `unknown` and the whole type
+    /// is given up, so a huge or branching schema costs a bounded amount, not its full expansion.
+    over: bool,
 }
 
 impl<'a> Renderer<'a> {
     fn render(&mut self, schema: &'a Value, depth: usize) -> String {
+        self.nodes += 1;
+        if self.over || self.nodes > MAX_NODES {
+            self.over = true;
+            return "unknown".into();
+        }
+        let text = self.render_node(schema, depth);
+        if text.len() > self.max_chars && text.encode_utf16().count() > self.max_chars {
+            self.over = true;
+            return "unknown".into();
+        }
+        text
+    }
+
+    fn render_node(&mut self, schema: &'a Value, depth: usize) -> String {
         if depth >= MAX_DEPTH {
             return "unknown".into();
         }
@@ -93,10 +115,10 @@ impl<'a> Renderer<'a> {
             return "never".into();
         }
         if let Some(value) = schema.get("const") {
-            return value.to_string();
+            return literal(value);
         }
         if let Some(values) = schema["enum"].as_array() {
-            return union(values.iter().map(Value::to_string));
+            return union(values.iter().map(literal));
         }
         if let Some(variants) = schema["anyOf"].as_array().or_else(|| schema["oneOf"].as_array()) {
             return union(variants.iter().map(|v| self.render(v, depth + 1)));
@@ -111,6 +133,11 @@ impl<'a> Renderer<'a> {
             return if types.is_empty() { "unknown".into() } else { types.join(" & ") };
         }
         if let Some(types) = schema["type"].as_array() {
+            // A member that is not a type name makes the whole list unusable; rendering the schema
+            // once per member would repeat the walk at every level.
+            if types.iter().any(|t| !t.is_string()) {
+                return "unknown".into();
+            }
             // Deduplicate before walking object properties or array items again.
             let mut seen = BTreeSet::new();
             return union(
@@ -252,7 +279,7 @@ fn constraints(prop: &Value) -> String {
         tags.push("@uniqueItems".into());
     }
     if !prop["default"].is_null() {
-        tags.push(format!("@default {}", prop["default"]));
+        tags.push(format!("@default {}", literal(&prop["default"])));
     }
     if prop["deprecated"] == true {
         tags.push("@deprecated".into());
@@ -263,4 +290,22 @@ fn constraints(prop: &Value) -> String {
         .replace('\r', "\\u000d")
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029")
+}
+
+/// A JSON value as TypeScript literal text with object keys sorted, so the text does not
+/// depend on the order a server happened to write them in.
+fn literal(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut members: Vec<_> = map.iter().collect();
+            members.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+            let parts: Vec<_> = members
+                .into_iter()
+                .map(|(k, v)| format!("{}:{}", Value::from(k.as_str()), literal(v)))
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        Value::Array(items) => format!("[{}]", items.iter().map(literal).collect::<Vec<_>>().join(",")),
+        other => other.to_string(),
+    }
 }
