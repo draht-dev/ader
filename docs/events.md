@@ -23,7 +23,7 @@ answer streams), per script a `script_start`, its `host_call`s, a `script_end`, 
 |---|---|---|
 | `task_start` | `ader_version`, `model` (bare id), `effort` (or null), `max_tokens`, `budget` `{tokens, script_s}` | The task begins; the limits it runs under (after global and project config and command-line overrides). |
 | `text_delta` | `text` | A piece of the model's text, as it streams. |
-| `turn` | `turn` (from 1), `usage` `{input, output, cache_read, cache_write}`, `cache_hit_rate` (or null), `cost_usd` (or null: unknown price) | One model response was received. Usage and cost are for this response. |
+| `turn` | `turn` (from 1), `usage` `{input, output, cache_read, cache_write}` (a field the provider did not report is `null`), `cache_hit_rate` (or null), `cost_usd` (or null: unknown price) | One model response was received. Usage and cost are for this response. |
 | `script_start` | `index` (from 1) | A codemode script starts. A malformed tool call from the model also counts as a script and fails at once. |
 | `host_call` | `script`, `function` (`fs.read`, `exec`, ...), `args`, `outcome` (`ok`, `violation`, `error`), `violation` (`policy`, `budget`, `deny`, or null), `rule` (e.g. `allow.write`, or null), `duration_ms` | A host call of script `script` finished. `args` is the audit log's compact form: no file contents, long arrays cut, secrets replaced by `[redacted]`. |
 | `host_calls_dropped` | `script`, `count` | The script made more than 10000 calls; this many were not reported (they are still enforced and in the audit log). |
@@ -32,7 +32,7 @@ answer streams), per script a `script_start`, its `host_call`s, a `script_end`, 
 | `warning` | `message` | A problem that does not stop the task (session log or audit log cannot be written). |
 | `final_answer` | `text` | The model's final answer (also for tasks that end in an error, if there is partial text). Not sent when empty or only whitespace. |
 | `error` | `message`, `exit_code` | The task failed (`exit_code` is the task's), or, in json mode, ader could not start (config error, missing credential, unknown provider, empty task) and `exit_code` is the process exit code. |
-| `task_end` | `exit` (`ok`, `error`, `budget_exceeded`, `cancelled`), `exit_code`, `turns`, `scripts`, `scripts_failed`, `usage` (totals), `cost_usd`, `cache_hit_rate`, `session` (path or null), `error` | Last event of a task. |
+| `task_end` | `exit` (`ok`, `error`, `budget_exceeded`, `cancelled`), `exit_code`, `turns`, `scripts`, `scripts_failed`, `usage` (totals; a field is `null` when any response left it unknown), `cost_usd`, `cache_hit_rate`, `session` (path or null), `error` | Last event of a task. |
 
 Notes:
 
@@ -41,6 +41,15 @@ Notes:
 - Redaction. `host_call.args` and script errors use the same redaction as the audit log and the
   session log. `text_delta`, `final_answer` and provider error messages are the model's and the
   provider's own text; as in text mode, they are not filtered.
+- Usage. Unknown is not 0: a count the provider did not report is `null` in `turn.usage` and
+  `task_end.usage`, as in the session log (OpenAI reports no cache writes, so `cache_write` is `null`;
+  a server without usage gives four `null`; a call with only a total gives four `null`). A measured zero stays `0`.
+  A total is `null` as soon as one response of the task left that field unknown. A task that ran no model call
+  (a startup failure inside rpc) reports zeros: nothing was left unmeasured.
+- Provider errors. `error.message`, `script_end.error` and the session log have the configured provider
+  credentials (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`,
+  `OPENAI_COMPAT_API_KEY`, as set and trimmed) replaced by `[redacted]`, wherever they occur and whatever
+  their length (at least 4 bytes; ader refuses to start with a shorter key for the active provider).
 - `time` is when the record was written, not when the call began.
 - Paths in records (`task_end.session`, `get_state.projectRoot`) are JSON strings; bytes that are not valid UTF-8 are replaced by U+FFFD.
 

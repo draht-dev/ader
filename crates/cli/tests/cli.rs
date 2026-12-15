@@ -1405,3 +1405,97 @@ fn a_last_command_without_a_line_end_is_answered_when_stdin_is_already_closed() 
         assert_eq!((acked(&lines), code), (vec!["s1", "s2"], Some(0)), "round {round}");
     }
 }
+
+/// Runs one text turn against an openai-compat mock whose final chunk carries `usage` (none when
+/// null) and returns the `turn` and `task_end` usage of `--mode json` plus the session's usage.
+fn usage_of_a_compat_run(usage: Value) -> (Value, Value, Value) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut chunks = vec![chat_chunk(json!({"content": "hi"}), None), chat_chunk(json!({}), Some("stop"))];
+    if !usage.is_null() {
+        chunks.push(json!({"id": "chatcmpl-1", "choices": [], "usage": usage}));
+    }
+    let api = mock(vec![chat(&chunks)]);
+    let out = ader(dir.path())
+        .env("OPENAI_COMPAT_BASE_URL", &api.url)
+        .args(["--mode", "json", "-p", "go", "--model", "openai-compat/local"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let all = events(&out);
+    let turn = all.iter().find(|e| e["type"] == "turn").unwrap()["usage"].clone();
+    let end = all.iter().find(|e| e["type"] == "task_end").unwrap()["usage"].clone();
+    let logged =
+        session_lines(dir.path()).into_iter().find(|l| l["type"] == "assistant").unwrap()["usage"].clone();
+    (turn, end, logged)
+}
+
+#[test]
+fn json_events_keep_unknown_usage_null_and_measured_zero_zero() {
+    // OpenAI shape: no cache writes are reported, the cached count is measured (0).
+    let (turn, end, logged) = usage_of_a_compat_run(
+        json!({"prompt_tokens": 100, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 0}}),
+    );
+    let want = json!({"input": 100, "output": 5, "cache_read": 0, "cache_write": null});
+    assert_eq!((&turn, &end, &logged), (&want, &want, &want));
+
+    // No usage at all, and a total without the split: nothing is known.
+    let none = json!({"input": null, "output": null, "cache_read": null, "cache_write": null});
+    for usage in [Value::Null, json!({"total_tokens": 120})] {
+        let (turn, end, logged) = usage_of_a_compat_run(usage.clone());
+        assert_eq!((&turn, &end, &logged), (&none, &none, &none), "{usage}");
+    }
+}
+
+#[test]
+fn a_four_byte_key_is_masked_everywhere_and_a_shorter_one_is_refused() {
+    const SHORT: &str = "zq7!";
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("note.txt"), format!("the key is {SHORT} ok")).unwrap();
+    let code =
+        "const t = await tools.fs.read({ path: 'note.txt' }); throw new Error('boom ' + JSON.stringify(t))";
+    let api = mock(vec![chat_script(&json!({"code": code}).to_string(), 50), chat_text("done", 60, 0)]);
+    let out = with_openrouter(dir.path(), &api)
+        .env("OPENROUTER_API_KEY", SHORT)
+        .args(["--mode", "json", "-p", "go", "--model", "openrouter/vendor/m"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let mut everything =
+        stdout(&out) + &stderr(&out) + &serde_json::to_string(&*api.bodies.lock().unwrap()).unwrap();
+    for entry in fs::read_dir(dir.path().join(".ader/sessions")).unwrap() {
+        everything += &fs::read_to_string(entry.unwrap().path()).unwrap();
+    }
+    assert!(!everything.contains(SHORT), "{everything}");
+    let second = api.bodies.lock().unwrap()[1].to_string();
+    assert!(second.contains("the key is [redacted] ok"), "{second}");
+    let end = events(&out).into_iter().find(|e| e["type"] == "script_end").unwrap();
+    assert!(end["error"].to_string().contains("[redacted]"), "{end}");
+
+    let api = mock(vec![]);
+    let out = with_openrouter(dir.path(), &api)
+        .env("OPENROUTER_API_KEY", "abc")
+        .args(["-p", "go", "--model", "openrouter/a/b"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("OPENROUTER_API_KEY must be at least 4 bytes"), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("abc"), "{}", stderr(&out));
+}
+
+#[test]
+fn an_unrelated_provider_key_is_masked_too() {
+    const OTHER: &str = "oai-k9";
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("note.txt"), format!("x {OTHER} y")).unwrap();
+    let code = "return await tools.fs.read({ path: 'note.txt' })";
+    let api = mock(vec![chat_script(&json!({"code": code}).to_string(), 50), chat_text("done", 60, 0)]);
+    let out = ader(dir.path())
+        .env("OPENAI_COMPAT_BASE_URL", &api.url)
+        .env("OPENAI_API_KEY", OTHER)
+        .args(["-p", "go", "--model", "openai-compat/local"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let second = api.bodies.lock().unwrap()[1].to_string();
+    assert!(second.contains("x [redacted] y") && !second.contains(OTHER), "{second}");
+}

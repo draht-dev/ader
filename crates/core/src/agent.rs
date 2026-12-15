@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use ader_config::Config;
 use ader_engine::{render, Engine, ErrorKind, Limits, Outcome, Store};
-use ader_hooks::{env_secrets, now_rfc3339, state_dir, BudgetState, HostCall, Redactor, TokenBudget};
+use ader_hooks::{
+    env_credentials, env_secrets, now_rfc3339, state_dir, BudgetState, HostCall, Redactor, TokenBudget,
+};
 use ader_llm::{
     Billing, LlmError, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage,
     UsageKnown,
@@ -76,6 +78,8 @@ pub enum Event {
     Turn {
         turn: u32,
         usage: Usage,
+        /// Which fields of `usage` the provider reported; the others are 0 there but unknown.
+        usage_known: UsageKnown,
         cache_hit_rate: Option<f64>,
         cost_usd: Option<f64>,
     },
@@ -205,7 +209,7 @@ impl Agent {
         Self {
             provider,
             engine,
-            redactor: Redactor::new(env_secrets()),
+            redactor: Redactor::with_credentials(env_secrets(), env_credentials()),
             spill_allowance: SPILL_ALLOWANCE,
             catalog: ToolCatalog::builtin(),
             providers: Vec::new(),
@@ -542,6 +546,7 @@ impl Agent {
             on_event(Event::Turn {
                 turn: stats.turns,
                 usage: response.usage,
+                usage_known: response.known,
                 cache_hit_rate: hit_rate,
                 cost_usd: cost,
             });

@@ -12,7 +12,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use ader_engine::{CallContext, HostError};
-use ader_hooks::{is_secret_name, Redactor, SpillBudget, TaskSpills, Violation, ViolationKind};
+use ader_hooks::{is_private_env_name, Redactor, SpillBudget, TaskSpills, Violation, ViolationKind};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
 use rustix::process::{kill_process_group, waitid, Pid, Signal, WaitId, WaitIdOptions};
@@ -164,8 +164,9 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
+    // Lossy: a name that is not UTF-8 (`OPENAI_\xff`) keeps its prefix and is still removed.
     for (name, _) in std::env::vars_os() {
-        if name.to_str().is_some_and(is_secret_name) {
+        if is_private_env_name(&name.to_string_lossy()) {
             command.env_remove(name);
         }
     }

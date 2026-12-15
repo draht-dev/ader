@@ -19,7 +19,10 @@ pub use pipeline::{
     truncate_field, truncate_field_until, Call, HostCall, Pipeline, Prepared, TruncateField,
     MAX_PENDING_CALLS,
 };
-pub use redact::{env_secrets, is_secret_name, KeyCollision, Redactor, MARKER};
+pub use redact::{
+    credential_values, env_credentials, env_secrets, is_private_env_name, is_secret_name, KeyCollision,
+    Redactor, CREDENTIAL_VARS, MARKER, MIN_CREDENTIAL_BYTES,
+};
 pub use state::{
     open_nonblocking, open_regular, spill_dir, state_dir, SpillBudget, TaskSpills, DEFAULT_SPILL_BUDGET,
 };

@@ -19,6 +19,10 @@ use crate::http::checked_base;
 use crate::openai::{OpenAi, OpenAiFlavor, OPENAI_BASE_URL, OPENROUTER_BASE_URL};
 use crate::Provider;
 
+/// The shortest key ader accepts. It must equal `ader_hooks::MIN_CREDENTIAL_BYTES`, the shortest
+/// key the redactor masks (the cli tests run a key of exactly this length through both).
+const MIN_KEY_BYTES: usize = 4;
+
 /// The provider for `model_use` (`provider/model`), configured from the process environment.
 pub fn from_env(model_use: &str) -> Result<Box<dyn Provider>, LlmError> {
     select(model_use, |k| std::env::var(k).ok())
@@ -29,6 +33,20 @@ fn select(model_use: &str, get: impl Fn(&str) -> Option<String>) -> Result<Box<d
     let var = |k: &str| get(k).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     // The key as the environment holds it: the provider also redacts its untrimmed form.
     let raw = |k: &str| get(k).filter(|v| !v.trim().is_empty());
+    let short = match provider {
+        "anthropic" => &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"][..],
+        "openai" => &["OPENAI_API_KEY"][..],
+        "openrouter" => &["OPENROUTER_API_KEY"][..],
+        "openai-compat" => &["OPENAI_COMPAT_API_KEY"][..],
+        _ => &[][..],
+    };
+    for name in short {
+        if get(name).is_some_and(|v| !v.trim().is_empty() && v.trim().len() < MIN_KEY_BYTES) {
+            return Err(LlmError::Setup(format!(
+                "{name} must be at least {MIN_KEY_BYTES} bytes: ader masks the key in tool results and logs, and a shorter one would mask ordinary text"
+            )));
+        }
+    }
     let need = |k: &str| var(k).ok_or_else(|| LlmError::Setup(format!("no credentials: set {k}")));
     Ok(match provider {
         "anthropic" => {
@@ -88,20 +106,42 @@ mod tests {
 
     #[test]
     fn each_provider_needs_its_own_variables() {
-        assert!(err("openai/gpt-4o", &[("OPENROUTER_API_KEY", "k")]).contains("OPENAI_API_KEY"));
-        assert!(err("openrouter/a/b", &[("OPENAI_API_KEY", "k")]).contains("OPENROUTER_API_KEY"));
-        assert!(err("openai-compat/m", &[("OPENAI_API_KEY", "k")]).contains("OPENAI_COMPAT_BASE_URL"));
-        assert!(err("anthropic/m", &[("OPENAI_API_KEY", "k")]).contains("ANTHROPIC_API_KEY"));
+        assert!(err("openai/gpt-4o", &[("OPENROUTER_API_KEY", "key-1234")]).contains("OPENAI_API_KEY"));
+        assert!(err("openrouter/a/b", &[("OPENAI_API_KEY", "key-1234")]).contains("OPENROUTER_API_KEY"));
+        assert!(err("openai-compat/m", &[("OPENAI_API_KEY", "key-1234")]).contains("OPENAI_COMPAT_BASE_URL"));
+        assert!(err("anthropic/m", &[("OPENAI_API_KEY", "key-1234")]).contains("ANTHROPIC_API_KEY"));
         assert!(err("bogus/m", &[]).contains("unknown provider `bogus`"));
+    }
+
+    #[test]
+    fn a_key_the_redactor_could_not_mask_is_refused_for_the_active_provider_only() {
+        for (model, var) in [
+            ("anthropic/m", "ANTHROPIC_API_KEY"),
+            ("anthropic/m", "ANTHROPIC_AUTH_TOKEN"),
+            ("openai/m", "OPENAI_API_KEY"),
+            ("openrouter/a/b", "OPENROUTER_API_KEY"),
+            ("openai-compat/m", "OPENAI_COMPAT_API_KEY"),
+        ] {
+            let base = ("OPENAI_COMPAT_BASE_URL", "http://127.0.0.1:1/v1");
+            let mut pairs = vec![("ANTHROPIC_API_KEY", "key-1234"), ("OPENROUTER_API_KEY", "key-1234"), base];
+            pairs.retain(|(n, _)| *n != var);
+            pairs.push((var, " abc\n"));
+            let e = err(model, &pairs);
+            assert!(e.contains(var) && e.contains("at least 4"), "{model} {var}: {e}");
+            assert!(!e.contains("abc"), "{e}");
+        }
+        // Another provider's short key is not this run's concern; four characters are enough.
+        let ok = [("OPENAI_API_KEY", "ab"), ("ANTHROPIC_API_KEY", "abcd")];
+        assert!(select("anthropic/m", env(&ok)).is_ok());
     }
 
     #[test]
     fn selects_each_provider() {
         for (model, pairs) in [
-            ("anthropic/claude-haiku-5-5", &[("ANTHROPIC_API_KEY", "k")][..]),
-            ("openai/gpt-4o", &[("OPENAI_API_KEY", "k")][..]),
+            ("anthropic/claude-haiku-5-5", &[("ANTHROPIC_API_KEY", "key-1234")][..]),
+            ("openai/gpt-4o", &[("OPENAI_API_KEY", "key-1234")][..]),
             ("openai/local", &[("OPENAI_BASE_URL", "http://127.0.0.1:8080/v1")][..]),
-            ("openrouter/vendor/model", &[("OPENROUTER_API_KEY", "k")][..]),
+            ("openrouter/vendor/model", &[("OPENROUTER_API_KEY", "key-1234")][..]),
             ("openai-compat/m", &[("OPENAI_COMPAT_BASE_URL", "http://127.0.0.1:1/v1")][..]),
         ] {
             assert!(select(model, env(pairs)).is_ok(), "{model}");
@@ -117,7 +157,10 @@ mod tests {
             "http://a@b",
         ] {
             for (model, var) in [("openai/m", "OPENAI_BASE_URL"), ("anthropic/m", "ANTHROPIC_BASE_URL")] {
-                let e = err(model, &[("OPENAI_API_KEY", "k"), ("ANTHROPIC_API_KEY", "k"), (var, bad)]);
+                let e = err(
+                    model,
+                    &[("OPENAI_API_KEY", "key-1234"), ("ANTHROPIC_API_KEY", "key-1234"), (var, bad)],
+                );
                 assert!(e.contains("must not contain credentials"), "{bad}: {e}");
                 assert!(!e.contains("s3cret"), "{e}");
             }
@@ -127,7 +170,7 @@ mod tests {
     #[test]
     fn a_base_url_must_be_http_or_https() {
         for bad in ["ftp://x/v1", "127.0.0.1:8080", "http://", "http://a b/v1", "file:///etc"] {
-            let e = err("openai/m", &[("OPENAI_API_KEY", "k"), ("OPENAI_BASE_URL", bad)]);
+            let e = err("openai/m", &[("OPENAI_API_KEY", "key-1234"), ("OPENAI_BASE_URL", bad)]);
             assert!(e.contains("OPENAI_BASE_URL must be"), "{bad}: {e}");
         }
     }

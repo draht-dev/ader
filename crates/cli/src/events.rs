@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicBool;
 
 use ader_core::{Agent, Event, Report, Task};
 use ader_hooks::now_rfc3339;
-use ader_llm::Usage;
+use ader_llm::{Usage, UsageKnown};
 use serde_json::{json, Value};
 
 /// Schema version, in every line as `"v"`. It changes only for incompatible changes; new
@@ -70,11 +70,11 @@ fn of_event(event: &Event) -> Value {
             }),
         ),
         Event::TextDelta(text) => line("text_delta", json!({"text": text})),
-        Event::Turn { turn, usage, cache_hit_rate, cost_usd } => line(
+        Event::Turn { turn, usage, usage_known, cache_hit_rate, cost_usd } => line(
             "turn",
             json!({
                 "turn": turn,
-                "usage": usage_json(usage),
+                "usage": usage_json(usage, *usage_known),
                 "cache_hit_rate": cache_hit_rate,
                 "cost_usd": cost_usd,
             }),
@@ -120,7 +120,7 @@ fn task_end(report: &Report) -> Value {
             "turns": report.turns,
             "scripts": report.scripts,
             "scripts_failed": report.scripts_failed,
-            "usage": usage_json(&report.usage),
+            "usage": usage_json(&report.usage, report.usage_known),
             "cost_usd": report.cost_usd,
             "cache_hit_rate": report.cache_hit_rate,
             // Lossy for a path that is not UTF-8: a JSON string cannot hold those bytes.
@@ -130,11 +130,13 @@ fn task_end(report: &Report) -> Value {
     )
 }
 
-fn usage_json(usage: &Usage) -> Value {
+/// A field the provider did not report is null, not 0 (as in the session log).
+fn usage_json(usage: &Usage, known: UsageKnown) -> Value {
+    let field = |known: bool, n: u64| if known { json!(n) } else { Value::Null };
     json!({
-        "input": usage.input,
-        "output": usage.output,
-        "cache_read": usage.cache_read,
-        "cache_write": usage.cache_write,
+        "input": field(known.input, usage.input),
+        "output": field(known.output, usage.output),
+        "cache_read": field(known.cache_read, usage.cache_read),
+        "cache_write": field(known.cache_write, usage.cache_write),
     })
 }

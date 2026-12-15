@@ -53,7 +53,13 @@ models, only at api.openai.com), else from the cost the provider reports (OpenRo
 
 Credentials in errors: every error text of the OpenAI-compatible and Anthropic providers has the key (as set and
 whitespace-trimmed) replaced by `[redacted]` before it is built, the session redactor also knows trimmed forms, and
-a base URL with userinfo, a query or a fragment is refused (and never quoted). `OpenAi`'s `Debug` omits the key.
+a base URL with userinfo, a query or a fragment is refused (and never quoted). The session redactor also masks the
+credentials of all providers ader reads (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`,
+`OPENROUTER_API_KEY`, `OPENAI_COMPAT_API_KEY`) in tool results, requests, the session log and events whatever their
+length, from 4 bytes; other secret-looking variables are masked from 8 bytes. A key of the active provider shorter
+than 4 bytes is refused at start. Programs started by `tools.exec` do not inherit any `*KEY*`/`*TOKEN*`/`*SECRET*`/
+`*PASSWORD*` variable, nor `ANTHROPIC_*`, `OPENAI_*`, `OPENROUTER_*` or the proxy variables (`ALL_PROXY`,
+`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, either case). `OpenAi`'s `Debug` omits the key.
 
 Accounting is per call: every provider call (each response, and each failed or cut-off call that reported usage) gets
 its own record in the session log (`assistant` or `failed_call`, with usage, `cost_usd` and `billed_tokens`). The task

@@ -10,7 +10,23 @@ use serde_json::{Number, Value};
 pub const MARKER: &str = "[redacted]";
 
 /// Secrets shorter than this are ignored: redacting short strings would mangle ordinary text.
+/// This holds for the heuristic secrets (any variable named like a key); a provider credential
+/// has its own, lower minimum.
 const MIN_SECRET_BYTES: usize = 8;
+
+/// A provider credential of at least this many bytes is masked exactly, whatever its length.
+/// Shorter values would mask common text; ader refuses to start with such a key for the active
+/// provider (see `ader_llm`), so this limit never lets one through.
+pub const MIN_CREDENTIAL_BYTES: usize = 4;
+
+/// The variables the providers read their credential from (`crates/llm/src/provider.rs`).
+pub const CREDENTIAL_VARS: [&str; 5] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "OPENAI_COMPAT_API_KEY",
+];
 
 /// The longest text a JSON number is written as.
 const MAX_NUMBER_TEXT: usize = 32;
@@ -41,7 +57,20 @@ pub struct KeyCollision;
 
 impl Redactor {
     pub fn new(secrets: impl IntoIterator<Item = String>) -> Self {
-        let mut secrets: Vec<String> = secrets.into_iter().filter(|s| s.len() >= MIN_SECRET_BYTES).collect();
+        Self::with_credentials(secrets, [])
+    }
+
+    /// `secrets` need [`MIN_SECRET_BYTES`]; `credentials` (provider keys, exact values) only
+    /// [`MIN_CREDENTIAL_BYTES`].
+    pub fn with_credentials(
+        secrets: impl IntoIterator<Item = String>,
+        credentials: impl IntoIterator<Item = String>,
+    ) -> Self {
+        let mut secrets: Vec<String> = secrets
+            .into_iter()
+            .filter(|s| s.len() >= MIN_SECRET_BYTES)
+            .chain(credentials.into_iter().filter(|s| s.len() >= MIN_CREDENTIAL_BYTES))
+            .collect();
         secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         secrets.dedup();
         let numeric = secrets.iter().any(|s| {
@@ -193,6 +222,16 @@ fn js_number_text(value: f64) -> String {
     format!("{sign}{body}")
 }
 
+/// Whether a child process must not inherit the variable: it looks like a secret, or it is a
+/// provider endpoint or credential (the `ANTHROPIC_`, `OPENAI_` and `OPENROUTER_` families) or a
+/// proxy setting that ader's own connection uses.
+pub fn is_private_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    is_secret_name(name)
+        || ["ANTHROPIC_", "OPENAI_", "OPENROUTER_"].iter().any(|p| upper.starts_with(p))
+        || ["ALL_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"].contains(&upper.as_str())
+}
+
 /// Whether an environment variable name looks like it holds a secret
 /// (contains `KEY`, `TOKEN`, `SECRET` or `PASSWORD`, case-insensitive).
 pub fn is_secret_name(name: &str) -> bool {
@@ -215,6 +254,26 @@ fn secret_values(vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsStr
         out.push(value);
     }
     out
+}
+
+/// The values of the provider credential variables among `vars`, each also trimmed.
+pub fn credential_values(
+    vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for (name, value) in vars {
+        let (Some(name), Ok(value)) = (name.to_str(), value.into_string()) else { continue };
+        if CREDENTIAL_VARS.contains(&name) {
+            out.push(value.trim().to_owned());
+            out.push(value);
+        }
+    }
+    out
+}
+
+/// The provider credentials of this process, for [`Redactor::with_credentials`].
+pub fn env_credentials() -> Vec<String> {
+    credential_values(std::env::vars_os())
 }
 
 /// Values of the secret-looking variables of this process.
@@ -398,6 +457,67 @@ mod number_tests {
             (0.5, "0.5"),
         ] {
             assert_eq!(js_number_text(value), text, "{value}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_configured_credential_is_masked_whatever_its_length() {
+        let r = Redactor::with_credentials([], ["abcd".to_owned(), "abcxyz".to_owned()]);
+        let mut v = json!({"a": "x abcxyz y abcd", "n": 5});
+        r.redact_value(&mut v);
+        assert_eq!(v, json!({"a": "x [redacted] y [redacted]", "n": 5}));
+        assert_eq!(r.redact_part(b"..abcxyz..", 0..10).unwrap(), b"..[redacted]..");
+    }
+
+    #[test]
+    fn a_credential_under_the_minimum_is_not_masked_and_heuristic_secrets_keep_theirs() {
+        let r = Redactor::with_credentials(["short".to_owned()], ["abc".to_owned()]);
+        assert_eq!(r.redact_str("abc short"), "abc short");
+        assert_eq!(MIN_CREDENTIAL_BYTES, 4);
+    }
+
+    #[test]
+    fn credentials_come_from_the_provider_variables_with_their_trimmed_form() {
+        let vars = [
+            ("OPENAI_API_KEY", " abcxyz\n"),
+            ("OPENAI_COMPAT_API_KEY", "xy"),
+            ("OPENROUTER_BASE_URL", "http://127.0.0.1:1/v1"),
+            ("PATH", "/bin"),
+        ]
+        .map(|(k, v)| (k.into(), v.into()));
+        let r = Redactor::with_credentials([], credential_values(vars.into_iter()));
+        assert_eq!(
+            r.redact_str("a abcxyz b xy http://127.0.0.1:1/v1"),
+            "a [redacted] b xy http://127.0.0.1:1/v1"
+        );
+    }
+
+    #[test]
+    fn names_a_child_must_not_inherit() {
+        for name in [
+            "OPENAI_BASE_URL",
+            "openai_base_url",
+            "OPENROUTER_BASE_URL",
+            "OPENAI_COMPAT_BASE_URL",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_FUTURE_SETTING",
+            "ALL_PROXY",
+            "all_proxy",
+            "Https_Proxy",
+            "no_proxy",
+            "API_KEY",
+        ] {
+            assert!(is_private_env_name(name), "{name}");
+        }
+        for name in ["PATH", "HOME", "OPENAIX", "PROXY", "ADER_TEST_KEEP"] {
+            assert!(!is_private_env_name(name), "{name}");
         }
     }
 }
