@@ -90,8 +90,7 @@ api.openai.com), else from the provider's own figure (OpenRouter `usage.cost`), 
 dollar budget of `run.sh` cannot stop the run: it stops after that run (see "Dollar guard").
 
 **Credentials and the kit.** The checks (`bun test` runs code the model may have edited), the `git` calls in the workdir and
-`lib/common.sh` run with every `ANTHROPIC_*`, `OPENAI_*` and `OPENROUTER_*` variable removed; the ader invocation keeps only
-its own provider's (`lib/provider-env.sh`: `strip_args`). The draht modes are unchanged (they use draht's own login). In dry
+task setup, reference solutions, `git apply` and the rescoring run from an empty environment plus an allowlist (`lib/provider-env.sh`: `clean_env_args`: PATH, HOME, locale, TZ, TMPDIR, the kit's KIT and SPIKE_WORK, bun's cache variables), not from the caller's environment minus known names, so a variable whose name has a `-`, a `.` or a non-UTF-8 byte cannot get through either. The ader invocation gets that plus its own provider's variables and proxy settings (`agent_env_args`). The draht modes are unchanged (they use draht's own login). In dry
 mode a mock replaces an inherited key. `selftest-ader.sh` asserts it with a `bun` shim.
 
 **Dollar guard.** A model whose cost is unknown (not in ader's price table, none reported by the provider) adds 0 to the

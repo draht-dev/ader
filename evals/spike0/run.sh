@@ -56,7 +56,7 @@ fi
 # <model>:<thinking> -> ader --model / --effort. ader knows low..max; draht's off and minimal have no equivalent: no flag.
 AMODEL="$(model_without_level "$MODEL")"; AEFFORT=; [ "$AMODEL" != "$MODEL" ] && AEFFORT="${MODEL##*:}"
 case $AEFFORT in low|medium|high|xhigh|max) ;; *) AEFFORT=;; esac
-strip_args "$AMODEL"   # STRIP_ALL / STRIP_OTHERS, see lib/provider-env.sh
+clean_env_args; agent_env_args "$AMODEL"   # CLEAN_ENV for project code, AGENT_ENV for ader: see lib/provider-env.sh
 UNMETERED_WARNED=
 [ "$TASKS" = all ] && TASKS="$(ls "$KIT/tasks")"
 WORK="${SPIKE_WORK:-${TMPDIR:-/tmp}/ader-spike0}"
@@ -73,7 +73,7 @@ for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
   LEFT_N=$((BUDGET_N - TOTAL_N))
   if (( LEFT_N <= 0 || LEFT_N < MAX_RUN_N )); then echo "BUDGET STOP: \$$(usd $TOTAL_N) spent, \$$(usd $(( LEFT_N > 0 ? LEFT_N : 0 ))) left of \$$BUDGET, not enough for another run (the dearest so far cost \$$(usd $MAX_RUN_N)), before $t.$m.$rep" | tee -a "$OUT/meta.txt"; exit 2; fi
   # The task setup runs project code (git hooks and filters of the base repo): no provider credentials.
-  W="$WORK/$t-$m"; env ${STRIP_ALL[@]+"${STRIP_ALL[@]}"} "$KIT/prepare.sh" "$t" "$W" >/dev/null
+  W="$WORK/$t-$m"; env "${CLEAN_ENV[@]}" "$KIT/prepare.sh" "$t" "$W" >/dev/null
   ID="$t.$m.$rep"; EV="$OUT/$ID.jsonl"; S=$(date +%s.%N); RC=0
   case $m in
   ader|ader0)
@@ -89,7 +89,7 @@ for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
       node "$KIT/lib/merge-toml.mjs" "$W/ader.toml" "$KIT/tasks/$t/ader.toml" > "$W/ader.toml.merged" || { echo "cannot merge tasks/$t/ader.toml" >&2; exit 1; }
       mv "$W/ader.toml.merged" "$W/ader.toml"
     fi
-    (cd "$W" && timeout 900 env ${STRIP_OTHERS[@]+"${STRIP_OTHERS[@]}"} "$ADER" -p "$(cat "$KIT/tasks/$t/prompt.txt")" -C "$W" --model "$AMODEL" ${AEFFORT:+--effort "$AEFFORT"} > "$OUT/$ID.out" 2> "$OUT/$ID.err" < /dev/null); RC=$?
+    (cd "$W" && timeout 900 env "${AGENT_ENV[@]}" "$ADER" -p "$(cat "$KIT/tasks/$t/prompt.txt")" -C "$W" --model "$AMODEL" ${AEFFORT:+--effort "$AEFFORT"} > "$OUT/$ID.out" 2> "$OUT/$ID.err" < /dev/null); RC=$?
     # One run per fresh workdir, so there is exactly one session file; an empty copy means ader died before logging.
     cat "$W"/.ader/sessions/*.jsonl > "$EV" 2>/dev/null || : > "$EV"
     [ -f "$W/.ader/audit.jsonl" ] && cp "$W/.ader/audit.jsonl" "$OUT/$ID.audit.jsonl";;
@@ -109,8 +109,8 @@ for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
   esac
   WALL=$(node -e "console.log((($(date +%s.%N))-($S)).toFixed(1))")
   CHECK_ENV=(); case $m in ader|ader0) CHECK_ENV=(ADER_SESSION="$EV" ADER_AUDIT="$OUT/$ID.audit.jsonl" ADER_FINAL="$OUT/$ID.out");; esac
-  (cd "$W" && env ${STRIP_ALL[@]+"${STRIP_ALL[@]}"} ${CHECK_ENV[@]+"${CHECK_ENV[@]}"} bash "$KIT/tasks/$t/check.sh" > "$OUT/$ID.check" 2>&1); case $? in 0) P=PASS;; 3) P=SCRATCH;; *) P=FAIL;; esac
-  (cd "$W" && G=(env ${STRIP_ALL[@]+"${STRIP_ALL[@]}"} git); "${G[@]}" add -A >/dev/null 2>&1; "${G[@]}" diff --cached --stat start > "$OUT/$ID.diffstat" 2>&1; "${G[@]}" diff --cached --binary start > "$OUT/$ID.diff" 2>/dev/null)
+  (cd "$W" && env "${CLEAN_ENV[@]}" ${CHECK_ENV[@]+"${CHECK_ENV[@]}"} bash "$KIT/tasks/$t/check.sh" > "$OUT/$ID.check" 2>&1); case $? in 0) P=PASS;; 3) P=SCRATCH;; *) P=FAIL;; esac
+  (cd "$W" && G=(env "${CLEAN_ENV[@]}" git); "${G[@]}" add -A >/dev/null 2>&1; "${G[@]}" diff --cached --stat start > "$OUT/$ID.diffstat" 2>&1; "${G[@]}" diff --cached --binary start > "$OUT/$ID.diff" 2>/dev/null)
   case $m in ader|ader0) M=$(node "$KIT/lib/metrics-ader.mjs" "$EV");; *) M=$(node "$KIT/lib/metrics.mjs" "$EV");; esac
   # stop column: draht's last stop reason; for ader the exit name when the run did not end normally (budget_exceeded, error, ...), "timeout" on rc 124.
   ROW=$(echo "$M" | RC=$RC node -e 'const r=JSON.parse(require("fs").readFileSync(0));const a=r.exit!==undefined;const stop=a?(process.env.RC==="124"?"timeout":r.exit==="ok"?r.stopReason:r.exit):r.stopReason;console.log([r.turns,r.input,r.cacheRead,r.output,r.costKnown===false?"":r.costUsd,JSON.stringify(r.toolCalls),r.codemodeFailed,stop,r.budgetTokens ?? ""].join("\t"))')

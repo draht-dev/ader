@@ -38,36 +38,31 @@ provider_env_mock() {
   esac
 }
 
-# Provider credentials and endpoints in this environment: every ANTHROPIC_*, OPENAI_* (incl. OPENAI_COMPAT_*) and
-# OPENROUTER_* variable.
-# Read from the real environment by node (a kit dependency): bash can neither list nor unset a name with a `-` or a `.`, and
-# neither `compgen` (missing in the bash of nix develop) nor `env -0` (not every env has it) is needed. NUL-separated names,
-# then the marker END, which no name can equal: without it the listing failed. OPENAI_ also covers OPENAI_COMPAT_.
-CRED_JS='const k = Object.keys(process.env).filter((n) => /^(ANTHROPIC|OPENAI|OPENROUTER)_/.test(n)); process.stdout.write(k.map((n) => n + "\0").join("") + "END\0")'
-credential_vars() { node -e "$CRED_JS"; }
+# Project code (the task setup, reference solutions, git in the workdir, git apply, the checks) must not see a provider
+# credential: the model can edit that code, and a key in its environment is a key it can read. So it never runs with the
+# caller's environment minus the names we know of (a denylist misses names bash cannot even read: `-`, `.`, raw non-UTF-8
+# bytes), but from an EMPTY environment plus the allowlist below. Usage after sourcing this file:
+#   clean_env_args                       fills CLEAN_ENV;   env "${CLEAN_ENV[@]}" [NAME=value ...] command ...
+#   agent_env_args <model>               fills AGENT_ENV: CLEAN_ENV plus that model's own provider variables, for ader itself
+# Allowlist: PATH HOME USER LOGNAME SHELL TERM TMPDIR TZ LANG LANGUAGE and every LC_* (as far as set), and the kit's own
+# non-secret variables: KIT and SPIKE_WORK (the scripts), BUN_INSTALL and the XDG_* directories (bun's cache and config).
+# Anything else a script needs is passed explicitly after the array (the checks get ADER_SESSION, ADER_AUDIT, ADER_FINAL).
+CLEAN_NAMES=(PATH HOME USER LOGNAME SHELL TERM TMPDIR TZ LANG LANGUAGE KIT SPIKE_WORK BUN_INSTALL XDG_CACHE_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME)
+# What ader (not project code) may also see: the proxy and certificate settings of its connection.
+AGENT_NAMES=(http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY SSL_CERT_FILE SSL_CERT_DIR)
 
-# Fill STRIP_ALL (env -u arguments removing every one of them) and, with a model, STRIP_OTHERS (all except the variables
-# that model's own provider reads). The task's checks and every other command that runs project code (git in the
-# workdir can run a configured filter or fsmonitor) get STRIP_ALL: the model can edit that code, and a key in its
-# environment is a key it can read. Only the ader invocation gets its provider's variables, via STRIP_OTHERS.
-strip_args() {
-  local keep v left listed
+# Appends NAME=value for each NAME that is set; the names are ours, all valid identifiers.
+_pick() { local n; for n in "$@"; do [ -n "${!n+x}" ] && _OUT+=("$n=${!n}"); done; return 0; }
+clean_env_args() { _OUT=(-i); _pick "${CLEAN_NAMES[@]}" ${!LC_@}; CLEAN_ENV=("${_OUT[@]}"); }
+
+# The variables ader reads for a model's provider (crates/llm/src/provider.rs); the other providers' stay out.
+agent_env_args() {
+  local own=()
   case "$(provider_of "${1:-none}")" in
-    anthropic) keep=" ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL ";;
-    openai) keep=" OPENAI_API_KEY OPENAI_BASE_URL ";;
-    openrouter) keep=" OPENROUTER_API_KEY OPENROUTER_BASE_URL ";;
-    openai-compat) keep=" OPENAI_COMPAT_API_KEY OPENAI_COMPAT_BASE_URL ";;
-    *) keep=" ";;
+    anthropic) own=(ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL);;
+    openai) own=(OPENAI_API_KEY OPENAI_BASE_URL);;
+    openrouter) own=(OPENROUTER_API_KEY OPENROUTER_BASE_URL);;
+    openai-compat) own=(OPENAI_COMPAT_API_KEY OPENAI_COMPAT_BASE_URL);;
   esac
-  STRIP_ALL=(); STRIP_OTHERS=(); listed=
-  while IFS= read -r -d '' v; do
-    [ "$v" = END ] && { listed=1; continue; }
-    STRIP_ALL+=(-u "$v")
-    case "$keep" in *" $v "*) ;; *) STRIP_OTHERS+=(-u "$v");; esac
-  done < <(credential_vars)
-  [ -n "$listed" ] || { echo "provider-env: cannot list the provider credentials in the environment; refusing to go on" >&2; exit 1; }
-  # Fail closed: a child started with STRIP_ALL must see none of them. If it does (or cannot be asked), nothing that runs
-  # project code may go on.
-  left=$(env ${STRIP_ALL[@]+"${STRIP_ALL[@]}"} node -e 'process.stdout.write(String(Object.keys(process.env).filter((n) => /^(ANTHROPIC|OPENAI|OPENROUTER)_/.test(n)).length))' 2>/dev/null) || left=failed
-  [ "$left" = 0 ] || { echo "provider-env: cannot remove the provider credentials from the environment of project code; refusing to go on" >&2; exit 1; }
+  _OUT=(-i); _pick "${CLEAN_NAMES[@]}" ${!LC_@} "${AGENT_NAMES[@]}" ${own[@]+"${own[@]}"}; AGENT_ENV=("${_OUT[@]}")
 }

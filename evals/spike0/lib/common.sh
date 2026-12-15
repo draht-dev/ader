@@ -1,16 +1,9 @@
 # Sourced by check.sh scripts. Runs inside the task workdir; START is the initial commit.
 # A check runs the project's code (bun test), which the model may have edited: no provider credential or endpoint may be
 # in its environment, whatever the caller exported.
-# bash cannot unset a name with a `-` or a `.`, so the names are read by node and the check is started again without them.
-_js='const k = Object.keys(process.env).filter((n) => /^(ANTHROPIC|OPENAI|OPENROUTER)_/.test(n)); process.stdout.write(k.map((n) => n + "\0").join("") + "END\0")'
-_strip=(); _listed=
-while IFS= read -r -d '' _v; do [ "$_v" = END ] && { _listed=1; continue; }; _strip+=(-u "$_v"); done < <(node -e "$_js")
-[ -n "$_listed" ] || { echo "FAIL: cannot list the provider credentials in the check's environment"; exit 1; }
-if [ ${#_strip[@]} -gt 0 ]; then
-  [ -z "${SPIKE_STRIPPED:-}" ] || { echo "FAIL: a provider credential could not be removed from the check's environment"; exit 1; }
-  exec env "${_strip[@]}" SPIKE_STRIPPED=1 bash "${BASH_SOURCE[${#BASH_SOURCE[@]}-1]}" "$@"
-fi
-unset _js _strip _listed _v
+# The runners start a check from a clean environment (lib/provider-env.sh: clean_env_args). This only covers a check started
+# some other way, for the names bash can unset; it never exits, so an inline `bash -c '. common.sh; ...'` behaves as before.
+for v in "${!ANTHROPIC_@}" "${!OPENAI_@}" "${!OPENROUTER_@}"; do unset "$v"; done; unset v
 START=start
 fail() { echo "FAIL: $*"; exit 1; }
 ok() { echo "ok: $*"; }

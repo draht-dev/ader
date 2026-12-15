@@ -13,7 +13,7 @@
 set -uo pipefail
 KIT="$(cd "$(dirname "$0")" && pwd)"; export KIT
 . "$KIT/lib/provider-env.sh"
-strip_args   # STRIP_ALL: the mock and the task setup get no provider credentials
+clean_env_args   # CLEAN_ENV: the mock and the task setup get no provider credentials
 MODEL="${1:?model, e.g. anthropic/claude-haiku-5-5:low}"; REPEATS="${2:-3}"; BUDGET="${3:-30}"
 MAIN_TASKS="T1-fix-failing-test T3-grep-and-edit T6-two-module-bug T7-log-analysis T9-dead-exports T10-orders-aggregate T11-service-timeouts"
 B_TASKS="B1-large-file B3-endless-loop B4-tiny-budget"
@@ -24,7 +24,7 @@ G="$(mktemp -d)"; MOCK=
 cleanup() { [ -n "$MOCK" ] && kill "$MOCK" 2>/dev/null; rm -rf "$G"; }; trap cleanup EXIT
 if [ -n "${GATE_DRY:-}" ]; then
   REPEATS=1; mkdir -p "$G/mock"; : > "$G/mock/requests.jsonl"
-  env ${STRIP_ALL[@]+"${STRIP_ALL[@]}"} node "$KIT/lib/mock-anthropic.mjs" gate "$G/mock" & MOCK=$!
+  env "${CLEAN_ENV[@]}" ${MOCK_ECHO+"MOCK_ECHO=$MOCK_ECHO"} ${MOCK_TURN1_COST+"MOCK_TURN1_COST=$MOCK_TURN1_COST"} node "$KIT/lib/mock-anthropic.mjs" gate "$G/mock" & MOCK=$!
   for _ in $(seq 100); do [ -s "$G/mock/port" ] && break; sleep 0.05; done
   [ -s "$G/mock/port" ] || { echo "mock did not start" >&2; exit 1; }
   MOCK_KEY=sk-dummy-gate-dry provider_env_mock "$MODEL" "http://127.0.0.1:$(cat "$G/mock/port")"

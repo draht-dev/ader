@@ -19,8 +19,8 @@ check() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "BAD  $1: have '$2'
 scenario() {
   local d="$T/$1${SMODEL:+-${SMODEL%%/*}}"; rm -rf "$d/results" "$d/port"; mkdir -p "$d"; : > "$d/requests.jsonl"
   # The mock is started like a check would be: with no provider credential, whatever the caller exports.
-  strip_args
-  env ${STRIP_ALL[@]+"${STRIP_ALL[@]}"} node "$KIT/lib/mock-anthropic.mjs" "$1" "$d" & MOCK=$!
+  clean_env_args
+  env "${CLEAN_ENV[@]}" ${MOCK_ECHO+"MOCK_ECHO=$MOCK_ECHO"} ${MOCK_TURN1_COST+"MOCK_TURN1_COST=$MOCK_TURN1_COST"} node "$KIT/lib/mock-anthropic.mjs" "$1" "$d" & MOCK=$!
   for _ in $(seq 100); do [ -s "$d/port" ] && break; sleep 0.05; done
   [ -s "$d/port" ] || { echo "BAD  mock did not start" >&2; exit 1; }
   tr "\0" "\n" < "/proc/$MOCK/environ" | grep -E "^(ANTHROPIC|OPENAI|OPENROUTER)_" >> "$T/mock-leak.txt" || true
@@ -259,26 +259,31 @@ REALENV="$(command -v env)"; mkdir -p "$T/shim-noenv0" "$T/shim-ignoreu"
 chmod +x "$T/shim-noenv0/env" "$T/shim-ignoreu/env"
 CREDS=(OPENAI_API_KEY=leak-openai ANTHROPIC_API_KEY=leak-anthropic OPENROUTER_API_KEY=leak-or OPENAI_COMPAT_API_KEY=leak-compat OPENAI_BASE_URL=http://leak.invalid)
 # Names that bash cannot read as variables (a `-` or a `.`), one per provider prefix: the environment still carries them.
-ODD=(ANTHROPIC_X-KEY=odd1 OPENAI_Y.KEY=odd2 OPENROUTER_Z-KEY=odd3 OPENAI_COMPAT_W.KEY=odd4)
+# Names bash cannot read as variables: a `-`, a `.`, a raw non-UTF-8 byte, under every prefix. Project code runs from an empty
+# environment plus an allowlist (clean_env_args), so none of them can get through, whatever they look like.
+ODD=(ANTHROPIC_X-KEY=odd1 OPENAI_Y.KEY=odd2 OPENROUTER_Z-KEY=odd3 OPENAI_COMPAT_W.KEY=odd4
+  $'ANTHROPIC_A\xffKEY=odd5' $'OPENAI_B\xffKEY=odd6' $'OPENROUTER_C\xffKEY=odd7' $'OPENAI_COMPAT_D\xffKEY=odd8')
 CREDS+=("${ODD[@]}")
-# The reference diff is prepared, solved and diffed with the credentials exported and the shims watching, stripped like the kit does.
-for V in "" "$T/shim-noenv0:"; do
+# The reference diff is prepared, solved and diffed with the credentials exported and the shims watching, from a clean environment;
+# also under an env that rejects -0 and one that ignores -u.
+for V in "" "$T/shim-noenv0:" "$T/shim-ignoreu:"; do
   : > "$T/git-leak.txt"; : > "$T/git-calls.txt"; : > "$T/bun-leak.txt"; : > "$T/bun-calls.txt"; : > "$T/env-leak.txt"
-  env PATH="$V$T/shim:$PATH" "${CREDS[@]}" bash -c '. "$1/lib/provider-env.sh"; strip_args
-    run() { env ${STRIP_ALL[@]+"${STRIP_ALL[@]}"} "$@"; }
+  env PATH="$V$T/shim:$PATH" "${CREDS[@]}" bash -c '. "$1/lib/provider-env.sh"; clean_env_args
+    run() { env "${CLEAN_ENV[@]}" "$@"; }
     run "$1/prepare.sh" "$2" "$3/refwork" > /dev/null
     cd "$3/refwork" && run bash "$1/tasks/$2/solution.sh" && run git add -A && run git diff --cached --binary start > "$4"' _ "$KIT" "$TASK" "$T" "$REF/$TASK.std.1.diff"
-  check "reference prep${V:+ (env -0 fails)}: git ran under the shim" "$(test -s "$T/git-calls.txt" && echo yes || echo no)" yes
-  check "reference prep${V:+ (env -0 fails)}: no provider variable reached git" "$(grep -c . "$T/git-leak.txt")" 0
+  check "reference prep${V:+ ($(basename "${V%:}"))}: git ran under the shim" "$(test -s "$T/git-calls.txt" && echo yes || echo no)" yes
+  check "reference prep${V:+ ($(basename "${V%:}"))}: no provider variable reached git" "$(grep -c . "$T/git-leak.txt")" 0
 done
-( export PATH="$T/shim-ignoreu:$PATH" OPENAI_API_KEY=leak-openai; strip_args ) > /dev/null 2> "$T/ignoreu.err"; check "strip_args refuses to go on when -u does not remove a credential" "$?/$(grep -c 'cannot remove' "$T/ignoreu.err")" "1/1"
-# strip_args and a check see names with `-` and `.` in every prefix: each one is removed or the run is refused.
 for kv in "${ODD[@]}"; do
   n="${kv%%=*}"
-  check "strip_args removes $n from a child" "$(env -i PATH="$PATH" "$kv" bash -c '. "$1/lib/provider-env.sh"; strip_args; env "${STRIP_ALL[@]}" printenv "$2"; echo "rc=$?"' _ "$KIT" "$n" 2>&1)" "rc=1"
-  printf '. "$KIT/lib/common.sh"\nprintenv "%s"; echo "rc=$?"\n' "$n" > "$T/odd-check.sh"
-  check "common.sh removes $n from a check" "$(cd "$WD" && env "$kv" KIT="$KIT" bash "$T/odd-check.sh" 2>&1)" "rc=1"
+  check "clean_env_args: ${n//[^[:print:]]/?} does not reach a child" "$(env -i PATH="$PATH" "$kv" bash -c '. "$1/lib/provider-env.sh"; clean_env_args; env "${CLEAN_ENV[@]}" printenv "$2"; echo "rc=$?"' _ "$KIT" "$n" 2>&1)" "rc=1"
 done
+check "clean_env_args keeps what project code needs" "$(env -i PATH="$PATH" HOME=/h LANG=C.UTF-8 LC_TIME=C TZ=UTC KIT=/k OPENAI_API_KEY=x bash -c '. "$1/lib/provider-env.sh"; clean_env_args; env "${CLEAN_ENV[@]}" env | sort | tr "\n" " "' _ "$KIT" | sed "s|PATH=[^ ]* ||; s|SHELL=[^ ]* ||; s|TERM=[^ ]* ||")" "HOME=/h KIT=/k LANG=C.UTF-8 LC_TIME=C TZ=UTC "
+# A check sourced inline (bash -c '. common.sh; ...') behaves as it always did: an unsolved T1 fails (exit 1), the solved one passes.
+"$KIT/prepare.sh" "$TASK" "$T/unsolved" > /dev/null
+check "inline check: the unsolved T1 exits 1, with credentials exported" "$(cd "$T/unsolved" && env "${CREDS[@]}" KIT="$KIT" bash -c '. "$KIT/lib/common.sh"; unchanged test; tests_green; echo reached-the-end' > /dev/null 2>&1; echo $?)" 1
+check "inline check: the solved T1 exits 0" "$(cd "$T/refwork" && env KIT="$KIT" bash -c '. "$KIT/lib/common.sh"; unchanged test; tests_green' > /dev/null 2>&1; echo $?)" 0
 check "rescore: the reference diff is not empty" "$(test -s "$REF/$TASK.std.1.diff" && echo yes || echo no)" yes
 cp "$STUB/results.tsv" "$REF/results.tsv"; sed -i '2s/FAIL/PASS/' "$REF/results.tsv"
 : > "$T/git-leak.txt"; : > "$T/git-calls.txt"; : > "$T/bun-leak.txt"; : > "$T/bun-calls.txt"
