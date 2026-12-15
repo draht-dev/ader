@@ -197,18 +197,21 @@ impl Host for ToolHost {
             // The pipeline redacts the answer, and only then is it held to the size limit and given
             // its truncation marker: nothing redacts or cuts after that.
             let truncated = Cell::new(false);
-            let answered = self.pipeline.run(
-                &Call { function: DISCOVERY, log_args: Value::Null, truncate: &[] },
+            // Deadline and cancel are checked after the redaction too, as for a provider's call.
+            let stop = || ctx.cancel.load(Ordering::Relaxed) || Instant::now() >= ctx.deadline;
+            let answered = self.pipeline.run_prepared_until(
+                DISCOVERY,
+                || Ok(Prepared { log_args: Value::Null, truncate: &[] }),
                 || Ok(()),
-                |_| Ok(()),
+                |()| Ok(()),
                 |()| {
                     let names =
                         args["names"].as_array().ok_or_else(|| HostError::new("api() expects names"))?;
-                    let stop = || ctx.cancel.load(Ordering::Relaxed) || Instant::now() >= ctx.deadline;
                     let (body, cut) = self.catalog.api_parts_until(names, &stop)?;
                     truncated.set(cut);
                     Ok(Value::String(body))
                 },
+                &stop,
             );
             return answered.map(|answer| match answer {
                 Value::String(text) => Value::String(fit_answer(&text, truncated.get())),
