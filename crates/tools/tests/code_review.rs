@@ -282,7 +282,11 @@ fn f06_star_re_exports_pass_only_named_exports() {
     let h = host(dir.path(), |_| {});
     let all = call(&h, "code.exports", json!({ "file": "f6/lib.ts" })).unwrap();
     assert_eq!(status_of(&all, "f6/lib.ts:named"), "used");
-    assert_eq!(status_of(&all, "f6/lib.ts:dflt"), "unreferenced", "`export *` does not pass the default export");
+    assert_eq!(
+        status_of(&all, "f6/lib.ts:dflt"),
+        "unreferenced",
+        "`export *` does not pass the default export"
+    );
     assert_eq!(symbols(&all), ["f6/lib.ts:dflt", "f6/lib.ts:keep", "f6/lib.ts:named"]);
     let dflt = call(&h, "code.references", json!({ "symbol": "f6/lib.ts:dflt" })).unwrap();
     assert_eq!(dflt["references"], json!([]));

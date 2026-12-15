@@ -6,5 +6,4 @@ export function DUMMYKEYDUMMYKEYDUMMYKEY5() { return 1 }
 export function DUMMYKEYDUMMYKEYDUMMYKEY6() { return 1 }
 export function DUMMYKEYDUMMYKEYDUMMYKEY7() { return 1 }
 export function DUMMYKEYDUMMYKEYDUMMYKEY8() { return 1 }
-export function DUMMYKEYDUMMYKEYDUMMYKEY9() { return 1 }
-export function pad1() { return 1 }
+export function padpadpadpad1() { return 1 }

@@ -72,6 +72,10 @@ impl Import {
 struct Declared {
     pub name: String,
     pub default: bool,
+    line: u32,
+    kind: &'static str,
+    /// Whether the token is surely a name that is bound: a name in a destructuring pattern may be a key.
+    exact: bool,
 }
 
 /// A name an `export` declaration binds, as written in the source.
@@ -79,6 +83,7 @@ struct Declared {
 pub struct DeclaredExport {
     pub name: String,
     pub line: u32,
+    pub kind: &'static str,
 }
 
 #[derive(Debug, Default)]
@@ -721,12 +726,23 @@ impl Source {
                 "module"
                     if at(1).is_some_and(|t| t.punct(".")) && at(2).is_some_and(|t| t.word("exports"))
                         || at(1).is_some_and(|t| t.punct("["))
-                            && at(2).is_some_and(|t| t.kind == Kind::Str && t.text == "exports") =>
+                            && at(2).is_some_and(|t| t.kind == Kind::Str && t.text == "exports")
+                        // `Object.assign(module, { exports })`, `Object.defineProperty(module, "exports", ...)`.
+                        || at(1).is_some_and(|t| t.punct(",") || t.punct(")")) =>
                 {
                     out.commonjs = true;
                 }
-                // At any depth: `if (x) exports.foo = 1` exports conditionally.
-                "exports" if at(1).is_some_and(|t| t.punct(".") || t.punct("[")) => out.commonjs = true,
+                // At any depth: `if (x) exports.foo = 1` exports conditionally. The object itself handed on
+                // (`Object.assign(exports, ...)`, `const e = exports`) is a shape the scan cannot enumerate either.
+                "exports"
+                    if at(1).is_some_and(|t| t.punct(".") || t.punct("[") || t.punct("="))
+                        || i > 0
+                            && (toks[i - 1].punct("(")
+                                || toks[i - 1].punct(",")
+                                || toks[i - 1].punct("=")) =>
+                {
+                    out.commonjs = true;
+                }
                 _ => {}
             }
         }
@@ -753,9 +769,9 @@ impl Source {
         out
     }
 
-    fn declare(&mut self, name: &Tok, default: bool) {
+    fn declare(&mut self, name: &Tok, default: bool, kind: &'static str, exact: bool) {
         if name.kind == Kind::Ident {
-            self.declared.push(Declared { name: name.text.clone(), default });
+            self.declared.push(Declared { name: name.text.clone(), default, line: name.line, kind, exact });
         }
     }
 
@@ -827,7 +843,7 @@ impl Source {
                 n += 1;
             }
             if let Some(name) = toks.get(n).filter(|t| !t.word("extends") && !t.word("implements")) {
-                self.declare(name, true);
+                self.declare(name, true, if first.text == "function" { "function" } else { "symbol" }, true);
             }
         } else if first.kind == Kind::Ident && !DEFAULT_DECLARATION_WORDS.contains(&first.text.as_str()) {
             // `export default name` exports a declaration made elsewhere.
@@ -853,17 +869,17 @@ impl Source {
             "function" => {
                 let n = if toks.get(k + 1).is_some_and(|t| t.punct("*")) { k + 2 } else { k + 1 };
                 if let Some(name) = name_at(n) {
-                    self.declare(name, false);
+                    self.declare(name, false, "function", true);
                 }
             }
             "class" | "interface" | "enum" | "namespace" | "module" | "type" => {
                 if let Some(name) = name_at(k + 1) {
-                    self.declare(name, false);
+                    self.declare(name, false, "symbol", true);
                 }
             }
             "const" if toks.get(k + 1).is_some_and(|t| t.word("enum")) => {
                 if let Some(name) = name_at(k + 2) {
-                    self.declare(name, false);
+                    self.declare(name, false, "symbol", true);
                 }
             }
             "const" | "let" | "var" => self.bindings(toks, k + 1),
@@ -878,7 +894,7 @@ impl Source {
         loop {
             match toks.get(k) {
                 Some(t) if t.kind == Kind::Ident => {
-                    self.declare(t, false);
+                    self.declare(t, false, "symbol", true);
                     k += 1;
                 }
                 Some(t) if t.punct("{") || t.punct("[") => {
@@ -889,7 +905,7 @@ impl Source {
                         if (u.punct("}") || u.punct("]")) && u.depth == depth {
                             break;
                         }
-                        self.declare(u, false);
+                        self.declare(u, false, "symbol", false);
                     }
                 }
                 _ => return,
@@ -962,8 +978,21 @@ impl Source {
         self.imports.push(Import { line, spec, has_default, default_local, names });
     }
 
+    /// The names `export` declarations bind, in source order, one entry each: for the declarations the graph
+    /// may lack (kg keeps one declaration per line, and the first binding of `export const a = 1, b = 2`).
+    /// Names inside a destructuring pattern are not listed.
     pub fn declared_exports(&self) -> Vec<DeclaredExport> {
-        Vec::new()
+        let mut found: Vec<DeclaredExport> = Vec::new();
+        for declared in self.declared.iter().filter(|d| d.exact) {
+            if !found.iter().any(|f| f.name == declared.name) {
+                found.push(DeclaredExport {
+                    name: declared.name.clone(),
+                    line: declared.line,
+                    kind: declared.kind,
+                });
+            }
+        }
+        found
     }
 
     /// The names the top-level declaration `name` is exported under: its own name, `default`, and aliases
@@ -1269,9 +1298,14 @@ mod tests {
         let src = parse(
             "export const a=1, b=41\nexport function p() {} export function q() {}\nexport const { x, y: z } = o\nexport default function make() {}\n",
         );
-        let listed: Vec<(String, u32)> = src.declared_exports().into_iter().map(|d| (d.name, d.line)).collect();
+        let listed: Vec<(String, u32)> =
+            src.declared_exports().into_iter().map(|d| (d.name, d.line)).collect();
         let expected = [("a", 1), ("b", 1), ("p", 2), ("q", 2), ("make", 4)];
-        assert_eq!(listed, expected.map(|(n, l)| (n.to_owned(), l)), "a pattern lists no name: its keys are not all bindings");
+        assert_eq!(
+            listed,
+            expected.map(|(n, l)| (n.to_owned(), l)),
+            "a pattern lists no name: its keys are not all bindings"
+        );
     }
 
     #[test]

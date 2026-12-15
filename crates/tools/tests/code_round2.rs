@@ -189,7 +189,8 @@ fn r01_a_partial_view_never_answers_unused() {
     assert_eq!(status_of(&one, "public/ok.ts:ok"), "uncertain", "{one}");
     assert_eq!(one["coverage"]["complete"], false);
     assert!(coverage_reasons(&one).contains(&"unreadable_files".to_owned()), "{one}");
-    let only_unused = call(&h, "code.exports", json!({ "file": "public/ok.ts", "unreferenced": true })).unwrap();
+    let only_unused =
+        call(&h, "code.exports", json!({ "file": "public/ok.ts", "unreferenced": true })).unwrap();
     assert_eq!(only_unused["exports"], json!([]), "{only_unused}");
     let refs = references(&h, "public/ok.ts:ok");
     assert_eq!(refs["coverage"]["complete"], false, "{refs}");
@@ -271,7 +272,8 @@ fn r05_dynamic_import_and_require_variants_make_the_module_uncertain() {
         let result = exports(&h, "lib.ts");
         assert_eq!(status_of(&result, "lib.ts:foo"), "uncertain", "{name}: {result}");
         assert_eq!(result["uncertain"][0]["reasons"], json!([reason]), "{name}");
-        let unused = call(&h, "code.exports", json!({ "unreferenced": true })).unwrap();
+        // `use.ts:lazy`, a declaration kg left out, is listed too; the question is about `lib.ts`.
+        let unused = call(&h, "code.exports", json!({ "unreferenced": true, "file": "lib.ts" })).unwrap();
         assert_eq!(unused["exports"], json!([]), "{name}");
         let refs = references(&h, "lib.ts:foo");
         assert_eq!(refs["uncertain"], json!([{ "file": user, "reason": reason }]), "{name}");

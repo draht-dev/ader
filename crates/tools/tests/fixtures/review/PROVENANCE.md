@@ -8,3 +8,6 @@ twice, `f11` names that a redactor lengthens.
 
 `graph.json` is `draht-tools kg build` run in a directory holding exactly these directories,
 unchanged (it is written to `.planning/codebase/graph.json`; the tests copy it there).
+
+`f11/names.ts` has eight names that a redactor lengthens and one padding name, and its graph was rebuilt
+for that (the status `unreferenced` is longer than the old one, which pushed the result over 1 KB).

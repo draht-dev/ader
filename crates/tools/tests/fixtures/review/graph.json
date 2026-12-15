@@ -8,8 +8,8 @@
    {
     "id": 0,
     "name": "names.ts",
-    "size": 11,
-    "cohesion": 0.1818
+    "size": 10,
+    "cohesion": 0.2
    },
    {
     "id": 1,
@@ -196,8 +196,8 @@
    "file_type": "code",
    "source_file": "f11/names.ts",
    "source_location": "L1",
-   "terms": "dummykeydummykeydummykey:9 return:10 function:10 pad:1 export:10",
-   "tokens": 40,
+   "terms": "dummykeydummykeydummykey:8 return:9 function:9 padpadpadpad:1 export:9",
+   "tokens": 36,
    "community": 0,
    "community_name": "names.ts",
    "norm_label": "names ts"
@@ -283,24 +283,14 @@
    "norm_label": "dummykeydummykeydummykey8"
   },
   {
-   "id": "f11_names_dummykeydummykeydummykey9",
-   "label": "DUMMYKEYDUMMYKEYDUMMYKEY9()",
+   "id": "f11_names_padpadpadpad1",
+   "label": "padpadpadpad1()",
    "file_type": "code",
    "source_file": "f11/names.ts",
    "source_location": "L9",
    "community": 0,
    "community_name": "names.ts",
-   "norm_label": "dummykeydummykeydummykey9"
-  },
-  {
-   "id": "f11_names_pad1",
-   "label": "pad1()",
-   "file_type": "code",
-   "source_file": "f11/names.ts",
-   "source_location": "L10",
-   "community": 0,
-   "community_name": "names.ts",
-   "norm_label": "pad1"
+   "norm_label": "padpadpadpad1"
   },
   {
    "id": "f2_cls",
@@ -1270,22 +1260,12 @@
   },
   {
    "source": "f11_names",
-   "target": "f11_names_dummykeydummykeydummykey9",
+   "target": "f11_names_padpadpadpad1",
    "relation": "defines",
    "confidence": "EXTRACTED",
    "confidence_score": 1,
    "source_file": "f11/names.ts",
    "source_location": "L9",
-   "weight": 1
-  },
-  {
-   "source": "f11_names",
-   "target": "f11_names_pad1",
-   "relation": "defines",
-   "confidence": "EXTRACTED",
-   "confidence_score": 1,
-   "source_file": "f11/names.ts",
-   "source_location": "L10",
    "weight": 1
   },
   {

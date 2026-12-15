@@ -104,6 +104,9 @@ pub struct Graph {
     /// The ids of all file nodes, readable or not: kg gives two files of one normalized path one id, and
     /// the second is then missing from the graph. Only ever compared, never shown.
     pub file_ids: HashSet<String>,
+    /// The source files of file nodes that the caller may not read, only ever counted, never shown: kg indexed
+    /// them, so a script file among them is one the answers do not cover.
+    pub hidden: BTreeSet<String>,
     pub symbols: Vec<Symbol>,
     /// Per symbol, same index: what refers to it.
     pub incoming: Vec<Vec<Reference>>,
@@ -192,6 +195,8 @@ impl Graph {
             graph.file_ids.insert(n.id.clone());
             if visible(&n.source_file) {
                 graph.files.insert(n.source_file.clone());
+            } else {
+                graph.hidden.insert(n.source_file.clone());
             }
         }
         let mut symbol_of: HashMap<&str, usize> = HashMap::new();
