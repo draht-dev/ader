@@ -1166,8 +1166,8 @@ impl CodeProvider {
         };
         let mut resolved: HashMap<(String, String), Resolution> = HashMap::new();
         let mut index = Index::default();
-        for (n, file) in loaded.graph.files.iter().filter(|f| is_script(f)).enumerate() {
-            alive(ctx, n)?;
+        for file in loaded.graph.files.iter().filter(|f| is_script(f)) {
+            due(ctx)?;
             let source = self.source(loaded, file)?;
             let dir = file.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
             // `opaque`: a statement that can take the default export or any export of a module.

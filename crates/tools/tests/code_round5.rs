@@ -420,3 +420,19 @@ fn r5_the_description_names_the_search_that_exists() {
     let text = h.catalog().declarations(usize::MAX);
     assert!(text.contains("exec") || text.contains("fs.read"), "{text}");
 }
+
+#[test]
+fn r5_the_deadline_and_cancellation_are_kept_between_files_that_each_take_a_while_to_read() {
+    let body: Vec<String> = (0..12_000).map(|i| format!("a{i} = {i}")).collect();
+    let text = format!("export const {}\n", body.join(", "));
+    let names: Vec<String> = (0..300).map(|i| format!("f{i}.ts")).collect();
+    let files: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), text.as_str())).collect();
+    let dir = inline(&files, &[]);
+    let h = host(dir.path(), |c| c.hooks.truncate_kb = 64 * 1024);
+    let cancel = AtomicBool::new(false);
+    let started = Instant::now();
+    let ctx = CallContext { deadline: Instant::now() + Duration::from_millis(500), cancel: &cancel };
+    let result = h.call("code.exports", json!({}), &ctx);
+    assert!(result.is_err(), "a call that cannot finish in time does not answer");
+    assert!(started.elapsed() < Duration::from_secs(5), "stopped after {:?}", started.elapsed());
+}
