@@ -521,3 +521,88 @@ fn a_program_cannot_remove_a_directory_the_global_config_link_walks_through() {
         assert_eq!(code(&r), 0, "{backend:?}: {r}");
     });
 }
+
+#[test]
+fn nothing_can_create_the_absent_entry_the_global_lookup_would_then_walk_through() {
+    each_backend(|backend| {
+        let f = Fixture::new();
+        let p = f.root().canonicalize().unwrap();
+        fs::create_dir_all(p.join("store")).unwrap();
+        fs::write(p.join("store/ader.toml"), "[budget]\ntokens = 123456\n").unwrap();
+        fs::write(p.join("ordinary.txt"), "x\n").unwrap();
+        // `missing` is absent: creating it (or anything below it, which creates it) would make the
+        // next run find `store/ader.toml`.
+        let global = p.join("missing/../store/ader.toml");
+        let h = host(&p, backend, |c| c.global_file = Some(global.clone()));
+        for (tool, args) in [
+            ("fs.write", json!({"path": "missing/note", "content": "x"})),
+            ("fs.write", json!({"path": "missing/a/b/note", "content": "x"})),
+            ("fs.rename", json!({"from": "ordinary.txt", "to": "missing/x"})),
+            ("fs.rename", json!({"from": "ordinary.txt", "to": "missing/a/x"})),
+        ] {
+            let r = call_tool(&h, tool, args.clone());
+            assert!(r.is_err(), "{backend:?}: {tool} {args} worked: {r:?}");
+            assert!(!p.join("missing").exists(), "{backend:?}: {tool} {args} created `missing`");
+        }
+        for script in [
+            "mkdir missing",
+            "mkdir -p missing/a",
+            "echo x > missing/a",
+            "mkdir -p missing/a/b && echo x > missing/a/b/c",
+            "echo x > ordinary2.txt && mv ordinary2.txt missing",
+        ] {
+            let r = sh(&h, script);
+            assert_ne!(code(&r), 0, "{backend:?}: `{script}` worked: {r}");
+            assert!(!p.join("missing").exists(), "{backend:?}: `{script}` created `missing`");
+        }
+        assert_eq!(f.read("ordinary.txt"), "x\n");
+        // The rest of the project stays writable.
+        let r = sh(&h, "echo built > src/out.txt");
+        assert_eq!(code(&r), 0, "{backend:?}: {r}");
+    });
+}
+
+#[test]
+fn a_grant_inside_a_traversal_only_directory_survives_an_enclosing_grant() {
+    for grants in [&["area", "area/transit/out"][..], &[".", "area/transit/out"], &["area/transit/out"]] {
+        each_backend(|backend| {
+            let f = Fixture::new();
+            let p = f.root().canonicalize().unwrap();
+            fs::create_dir_all(p.join("area/transit/out")).unwrap();
+            fs::create_dir_all(p.join("area/store")).unwrap();
+            fs::create_dir_all(p.join("area/free")).unwrap();
+            fs::write(p.join("area/store/ader.toml"), "[budget]\ntokens = 555\n").unwrap();
+            std::os::unix::fs::symlink("transit/../store", p.join("area/cfg")).unwrap();
+            let global = p.join("area/cfg/ader.toml");
+            let h = host(&p, backend, |c| {
+                c.allow.write = grants.iter().map(|g| (*g).to_owned()).collect();
+                c.global_file = Some(global.clone());
+            });
+            let r = sh(&h, "echo built > area/transit/out/o.txt");
+            assert_eq!(code(&r), 0, "{grants:?} {backend:?}: {r}");
+            // The chain entries themselves stay unwritable.
+            for script in [
+                "echo x > area/transit/new",
+                "mkdir area/transit/newdir",
+                "rmdir area/transit/out",
+                "mv area/transit/out area/transit/moved",
+                "rm -r area/transit/out/o.txt && rmdir area/transit/out area/transit",
+                "mv area/transit area/moved",
+                "rm area/cfg",
+                "echo x > area/store/ader.toml",
+            ] {
+                let r = sh(&h, script);
+                assert_ne!(code(&r), 0, "{grants:?} {backend:?}: `{script}` worked: {r}");
+            }
+            assert!(p.join("area/transit/out").is_dir(), "{grants:?} {backend:?}");
+            assert!(
+                p.join("area/transit").is_dir() && p.join("area/cfg").is_symlink(),
+                "{grants:?} {backend:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(p.join("area/store/ader.toml")).unwrap(),
+                "[budget]\ntokens = 555\n"
+            );
+        });
+    }
+}

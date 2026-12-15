@@ -27,6 +27,9 @@ pub struct Sandbox {
     /// hop of every symlink and every directory entered on the way, also one left again through
     /// `..`. Named as `resolve(.., false)` names an entry (the directory above it resolved).
     lookup: Vec<PathBuf>,
+    /// The first lookup entry that does not exist (not named by a symlink). Creating it, or anything
+    /// below it (which creates it), would make the global file appear, so the whole subtree is protected.
+    absent: Option<PathBuf>,
 }
 
 impl Sandbox {
@@ -39,6 +42,7 @@ impl Sandbox {
             write_names: allow.write.clone(),
             global_dir: None,
             lookup: Vec::new(),
+            absent: None,
         };
         let resolve_all = |names: &[String]| -> io::Result<Vec<PathBuf>> {
             names
@@ -74,14 +78,16 @@ impl Sandbox {
             }
         };
         let (lookup, absent) = lookup_chain(file)?;
+        let stopped = absent.is_some();
         // Past a plain absence `dir` need not resolve (`missing/../store`); the absent entry in the chain
         // already keeps it from being created.
         self.global_dir = match canonical(dir, true) {
             Ok(dir) => Some(dir),
-            Err(_) if absent => None,
+            Err(_) if stopped => None,
             Err(e) => return Err(e),
         };
         self.lookup = lookup;
+        self.absent = absent;
         Ok(())
     }
 
@@ -100,6 +106,7 @@ impl Sandbox {
     pub(crate) fn in_config(&self, path: &Path) -> bool {
         self.global_dir.as_deref().is_some_and(|dir| path.starts_with(dir))
             || self.lookup.iter().any(|e| e == path)
+            || self.absent.as_deref().is_some_and(|a| path.starts_with(a))
     }
 
     /// `path` is a directory above part of the global config: moving or removing it carries that
@@ -354,8 +361,8 @@ fn canonical(path: &Path, follow_last: bool) -> io::Result<PathBuf> {
 /// directory entered while resolving a link target, also one that only leads to a `..`. A part that
 /// does not exist yet counts too, but the walk stops there: a plainly absent entry (not named by a
 /// link) means there is no file, as for the config loader, and what lies beyond it is not looked at.
-/// The flag says the walk stopped at such an absence.
-fn lookup_chain(file: &Path) -> io::Result<(Vec<PathBuf>, bool)> {
+/// The second value is that absent entry.
+fn lookup_chain(file: &Path) -> io::Result<(Vec<PathBuf>, Option<PathBuf>)> {
     const MAX_LINKS: usize = 40;
     let names = |path: &Path, from_link: bool| -> VecDeque<(OsString, bool)> {
         path.components()
@@ -365,7 +372,7 @@ fn lookup_chain(file: &Path) -> io::Result<(Vec<PathBuf>, bool)> {
     };
     let (mut resolved, mut todo, mut links) = (PathBuf::from("/"), names(file, false), 0);
     let mut chain = Vec::new();
-    let mut absent = false;
+    let mut absent = None;
     while let Some((name, from_link)) = todo.pop_front() {
         if name == ".." {
             resolved.pop();
@@ -393,7 +400,7 @@ fn lookup_chain(file: &Path) -> io::Result<(Vec<PathBuf>, bool)> {
             }
             Ok(_) => resolved = entry,
             Err(e) if e.kind() == io::ErrorKind::NotFound && !from_link => {
-                absent = true;
+                absent = Some(entry);
                 break;
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => resolved = entry,

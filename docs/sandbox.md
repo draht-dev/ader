@@ -304,7 +304,7 @@ covers it minus the protected ones (`crates/tools/src/sandbox.rs`).
   permission error the result has a `sandbox_hint` saying to create the directory once with
   `tools.fs.write` (for example `target/.keep`), which is not sandboxed.
 * **Protected paths are searched too.** The scan starts from what git says about every write root, including repositories *above* it (a nested repo at `packages/app` with `core.hooksPath` inside a root `packages/app/work`), and a write root that is itself a protected path is not granted. The walk descends into git-configured directories only to find planted protected names (nothing there is granted), and the repeated walk keeps the names of the first.
-* **Protected entries beside new ones (global config lookup).** Landlock refuses creating new entries directly in a directory next to protected entries (the lookup chain of the global config file): it can only deny a right for a whole directory. An explicitly granted descendant of a directory that is protected only for traversal stays writable on both backends; lookup integrity does not depend on it. With bubblewrap, a `mv` of a protected source can fail after the copy to a permitted destination was made (a move across the overlay is copy then remove); the source stays intact and a copy may be left at the destination.
+* **Protected entries beside new ones (global config lookup).** Landlock refuses creating new entries directly in a directory next to protected entries (the lookup chain of the global config file): it can only deny a right for a whole directory. An explicitly granted descendant of a directory that is protected only for traversal stays writable on both backends; lookup integrity does not depend on it. This holds also when a larger grant encloses it (`["area", "area/transit/out"]`): the nested root is kept. With bubblewrap, a `mv` of a protected source can fail after the copy to a permitted destination was made (a move across the overlay is copy then remove); the source stays intact and a copy may be left at the destination.
 * **A program can create a protected name** (`sub/.git`, `sub/ader.toml`) in a directory that
   has none, because Landlock cannot forbid a name. This is *detection after the fact*, and weaker
   than staging: after the call ader inspects the write roots exhaustively (not the grants: every
@@ -393,7 +393,7 @@ pre-created `target/` or `node_modules/`; the tests print the timings with `--no
 
 | host | kernel | Landlock ABI | bubblewrap | result |
 |---|---|---|---|---|
-| NixOS, x86_64, `uid 1000`, no cgroup delegation | 7.2.4 | 10 | 0.13.1 | native and `bwrap` both ran; `crates/cli/tests/sandbox.rs` (14 tests), `sandbox_staging.rs` (17 tests, 1 ignored measurement), `sandbox_apply.rs` (12 tests) and the unit tests of `crates/tools/src/stage.rs`, `sandbox.rs`, `crates/sandbox` |
+| NixOS, x86_64, `uid 1000`, no cgroup delegation | 7.2.4 | 10 | 0.13.1 | native and `bwrap` both ran; `crates/cli/tests/sandbox.rs`, `sandbox_staging.rs` (with one ignored measurement), `sandbox_apply.rs` and the unit tests of `crates/tools/src/stage.rs`, `sandbox.rs`, `crates/sandbox` |
 | GitHub `ubuntu-latest` | not verified | not verified | not installed by default | tests detect missing capabilities and report `SKIPPED` on stderr |
 
 The tests live in the `ader` crate because the helper is the `ader` binary

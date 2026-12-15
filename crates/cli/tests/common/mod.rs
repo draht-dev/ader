@@ -156,8 +156,12 @@ pub fn host(dir: &Path, backend: SandboxBackend, tweak: impl FnOnce(&mut Config)
 }
 
 pub fn call(h: &ToolHost, args: Value) -> Result<Value, HostError> {
+    call_tool(h, "exec", args)
+}
+
+pub fn call_tool(h: &ToolHost, tool: &str, args: Value) -> Result<Value, HostError> {
     let cancel = AtomicBool::new(false);
-    h.call("exec", args, &CallContext { deadline: Instant::now() + Duration::from_secs(60), cancel: &cancel })
+    h.call(tool, args, &CallContext { deadline: Instant::now() + Duration::from_secs(60), cancel: &cancel })
 }
 
 /// `sh -c script`; the result object. A refused call (a violation) is shown as code -2 with the

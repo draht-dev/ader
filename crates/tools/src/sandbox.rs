@@ -480,7 +480,9 @@ fn protected_itself(sb: &Sandbox, path: &Path) -> bool {
 }
 
 /// The write roots a backend works with: those that are not protected themselves, without
-/// roots that lie inside another one.
+/// roots that lie inside another one. A root inside a directory that the global lookup only walks
+/// through stays: the enclosing grant does not reach into that directory (it is not entered), so
+/// the nested one is the only way to write there.
 fn write_roots(sb: &Sandbox) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = sb
         .write_roots()
@@ -491,7 +493,13 @@ fn write_roots(sb: &Sandbox) -> Vec<PathBuf> {
     roots.sort();
     roots.dedup();
     let all = roots.clone();
-    roots.retain(|r| !all.iter().any(|other| other != r && r.starts_with(other)));
+    let transit: Vec<&Path> = sb.lookup_dirs().collect();
+    let reached_only_through = |r: &PathBuf, other: &PathBuf| {
+        transit.iter().any(|d| *d != other.as_path() && d.starts_with(other) && r.starts_with(d))
+    };
+    roots.retain(|r| {
+        !all.iter().any(|other| other != r && r.starts_with(other) && !reached_only_through(r, other))
+    });
     roots
 }
 

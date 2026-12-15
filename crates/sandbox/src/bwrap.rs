@@ -1,9 +1,9 @@
 //! The bubblewrap command line. The mount table starts empty: only what is listed exists.
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crate::spec::Spec;
+use crate::spec::{Overlay, Spec};
 use crate::SYSTEM_READ;
 
 /// Arguments for bwrap up to and including `--`; `inner` follows. Paths are mounted at their
@@ -35,38 +35,33 @@ pub fn args(spec: &Spec, helper: &Path, spec_file: Option<&Path>) -> Vec<OsStrin
         ]
         .map(OsString::from),
     );
-    let mut mount = |flag: &str, path: &Path| {
-        a.push(flag.into());
-        a.push(path.into());
-        a.push(path.into());
-    };
     for path in
         SYSTEM_READ.iter().map(Path::new).map(Path::to_path_buf).chain(spec.read.iter().map(|p| p.to_path()))
     {
-        mount("--ro-bind-try", &path);
+        mount(&mut a, "--ro-bind-try", &path);
     }
-    for overlay in &spec.overlays {
-        let dest = overlay.dest.to_path();
-        a.push("--overlay-src".into());
-        a.push(dest.clone().into());
-        a.push("--overlay".into());
-        a.push(overlay.upper.to_path().into());
-        a.push(overlay.work.to_path().into());
-        a.push(dest.into());
+    let read_only: Vec<PathBuf> = spec.read_only.iter().map(|p| p.to_path()).collect();
+    // A write root inside a read-only path (a directory the global lookup only walks through, with a
+    // grant of its own below it) is mounted after the read-only mounts, or they would cover it.
+    let below_read_only = |dest: &Path| read_only.iter().any(|p| dest.starts_with(p) && dest != p.as_path());
+    for o in spec.overlays.iter().filter(|o| !below_read_only(&o.dest.to_path())) {
+        mount_overlay(&mut a, o);
     }
-    let mut mount = |flag: &str, path: &Path| {
-        a.push(flag.into());
-        a.push(path.into());
-        a.push(path.into());
-    };
     // Over the overlays: what the policy protects cannot even be changed inside the call.
-    for path in &spec.read_only {
-        mount("--ro-bind-try", &path.to_path());
+    for path in &read_only {
+        mount(&mut a, "--ro-bind-try", path);
     }
-    mount("--bind", &spec.scratch.to_path());
-    mount("--ro-bind", helper);
+    for o in spec.overlays.iter().filter(|o| below_read_only(&o.dest.to_path())) {
+        mount_overlay(&mut a, o);
+        // What is protected inside such a root has to cover its overlay again.
+        for path in read_only.iter().filter(|p| p.starts_with(o.dest.to_path()) && **p != o.dest.to_path()) {
+            mount(&mut a, "--ro-bind-try", path);
+        }
+    }
+    mount(&mut a, "--bind", &spec.scratch.to_path());
+    mount(&mut a, "--ro-bind", helper);
     if let Some(file) = spec_file {
-        mount("--ro-bind", file);
+        mount(&mut a, "--ro-bind", file);
     }
     // Last: what is not listed is read-only instead of a scratch file system that is lost at exit.
     a.extend(["--remount-ro", "/"].map(OsString::from));
@@ -76,12 +71,28 @@ pub fn args(spec: &Spec, helper: &Path, spec_file: Option<&Path>) -> Vec<OsStrin
     a
 }
 
+fn mount(a: &mut Vec<OsString>, flag: &str, path: &Path) {
+    a.push(flag.into());
+    a.push(path.into());
+    a.push(path.into());
+}
+
+fn mount_overlay(a: &mut Vec<OsString>, overlay: &Overlay) {
+    let dest = overlay.dest.to_path();
+    a.push("--overlay-src".into());
+    a.push(dest.clone().into());
+    a.push("--overlay".into());
+    a.push(overlay.upper.to_path().into());
+    a.push(overlay.work.to_path().into());
+    a.push(dest.into());
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::spec::{Backend, Net, Os, Overlay};
+    use crate::spec::{Backend, Net, Os};
 
     fn position(args: &[OsString], flag: &str, path: &str) -> Option<usize> {
         args.windows(2).position(|w| w[0] == flag && w[1] == path)
@@ -120,6 +131,38 @@ mod tests {
         assert_eq!(a.last().unwrap(), "--");
         let remount = a.iter().position(|x| x == "--remount-ro").unwrap();
         assert!(remount > at("--bind", "/cache/scratch"));
+    }
+
+    #[test]
+    fn a_write_root_below_a_read_only_path_is_mounted_after_it() {
+        let root = |s: &str| Os::new(s);
+        let spec = Spec {
+            backend: Backend::Bwrap,
+            bwrap: None,
+            program: root("/bin/true"),
+            argv0: "true".into(),
+            args: Vec::new(),
+            cwd: root("/p"),
+            env: Vec::new(),
+            read: vec![root("/p")],
+            write: Vec::new(),
+            overlays: ["/p/area", "/p/area/transit/out"]
+                .map(|d| Overlay {
+                    dest: root(d),
+                    upper: root(&format!("/c/up{d}")),
+                    work: root(&format!("/c/work{d}")),
+                })
+                .into(),
+            read_only: vec![root("/p/area/transit")],
+            scratch: root("/c/scratch"),
+            net: Net::None,
+            landlock_abi_cap: None,
+        };
+        let a = args(&spec, Path::new("/opt/ader"), None);
+        let overlay_at =
+            |dest: &str| a.windows(2).position(|w| w[0] == "--overlay-src" && w[1] == dest).unwrap();
+        let read_only = position(&a, "--ro-bind-try", "/p/area/transit").unwrap();
+        assert!(overlay_at("/p/area") < read_only && read_only < overlay_at("/p/area/transit/out"));
     }
 
     #[test]
