@@ -11,7 +11,7 @@ use std::time::Duration;
 use ureq::tls::TlsConfig;
 
 use crate::error::LlmError;
-use crate::{Response, StreamEvent};
+use crate::{Billing, Response, StreamEvent};
 
 pub(crate) const MAX_RETRIES: u32 = 2;
 pub(crate) const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
@@ -77,6 +77,9 @@ enum Item {
 /// timeout fires or the server closes the connection, and drops the socket then. Until
 /// then it can hold one connection open and, if the server answers late, read a response
 /// into a channel nobody reads: at most one such thread per cancelled request.
+/// Turns an HTTP error status, its raw body and a Retry-After into an error.
+pub(crate) type Classify<'a> = dyn Fn(u16, &[u8], Option<Duration>) -> LlmError + 'a;
+
 pub(crate) struct Chunks {
     rx: Receiver<Item>,
 }
@@ -84,11 +87,7 @@ pub(crate) struct Chunks {
 impl Chunks {
     /// Sends the request and returns the body of a successful response. An HTTP error status
     /// becomes a [`Failure`] through `classify` (status, raw body, retry-after).
-    pub(crate) fn open(
-        call: Call,
-        cancel: &AtomicBool,
-        classify: fn(u16, &[u8], Option<Duration>) -> LlmError,
-    ) -> Result<Self, Failure> {
+    pub(crate) fn open(call: Call, cancel: &AtomicBool, classify: &Classify) -> Result<Self, Failure> {
         let chunks = Self::spawn(call)?;
         let head = chunks.head(cancel)?;
         if head.status < 300 {
@@ -190,28 +189,53 @@ impl Chunks {
 
 /// Runs `attempt` until it succeeds, fails for good, or the retries are used up. Once the
 /// caller has seen output, a retry would duplicate it, so that ends the retrying too.
+///
+/// A failed attempt can have been billed (usage in an error event or body). Each such attempt is
+/// kept and handed back with the result (`Response::earlier_attempts`, `LlmError::Retried`), so the
+/// caller books every attempt. Before a retry the billed tokens of the attempts so far are checked
+/// against `allowance`; an attempt whose tokens are unknown ends the retrying too, because the
+/// allowance could not be enforced.
 pub(crate) fn with_retries(
     backoff: Duration,
     cancel: &AtomicBool,
     sink: &mut Sink<'_>,
+    allowance: Option<u64>,
     mut attempt: impl FnMut(&mut Sink<'_>) -> Result<Response, Failure>,
 ) -> Result<Response, LlmError> {
     let mut tries = 0;
+    let mut earlier: Vec<Billing> = Vec::new();
     loop {
         if cancel.load(Ordering::Relaxed) {
-            return Err(LlmError::Cancelled);
+            return Err(LlmError::Cancelled.with_earlier(earlier));
         }
         match attempt(sink) {
-            Ok(r) => return Ok(r),
+            Ok(mut r) => {
+                r.earlier_attempts = earlier;
+                return Ok(r);
+            }
             Err(f) if sink.count == 0 && f.error.is_retryable() && tries < MAX_RETRIES => {
+                let own = f.error.billing();
+                let spent = earlier
+                    .iter()
+                    .chain(own.iter())
+                    .try_fold(0u64, |a, b| b.budget_tokens().map(|n| a.saturating_add(n)));
+                let affordable = match (allowance, spent) {
+                    (Some(limit), Some(spent)) => spent < limit,
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                };
+                if !affordable {
+                    return Err(f.error.with_earlier(earlier));
+                }
+                earlier.extend(own);
                 let wait = match f.retry_after {
                     Some(d) => d.min(MAX_RETRY_WAIT),
                     None => backoff.saturating_mul(1 << tries),
                 };
                 tries += 1;
-                sleep(wait, cancel)?;
+                sleep(wait, cancel).map_err(|e| e.with_earlier(std::mem::take(&mut earlier)))?;
             }
-            Err(f) => return Err(f.error),
+            Err(f) => return Err(f.error.with_earlier(earlier)),
         }
     }
 }
@@ -251,6 +275,10 @@ impl Sink<'_> {
 
 /// `text` with every secret (and its whitespace-trimmed form) replaced by `[redacted]`. Error
 /// bodies come from the server, which can echo request headers back.
+/// Secrets shorter than this are replaced only as whole words, so that prose which happens to contain
+/// the same letters is not mangled; the configured key itself is always removed.
+const WORD_ONLY_BELOW: usize = 8;
+
 pub(crate) fn redact_secrets(text: &str, secrets: &[String]) -> String {
     let mut forms: Vec<&str> =
         secrets.iter().flat_map(|s| [s.as_str(), s.trim()]).filter(|s| !s.is_empty()).collect();
@@ -258,12 +286,75 @@ pub(crate) fn redact_secrets(text: &str, secrets: &[String]) -> String {
     forms.dedup();
     let mut out = text.to_owned();
     for s in forms {
-        out = out.replace(s, "[redacted]");
+        out = if s.len() < WORD_ONLY_BELOW { replace_word(&out, s) } else { out.replace(s, "[redacted]") };
     }
+    out
+}
+
+fn replace_word(text: &str, word: &str) -> String {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(word) {
+        let before = rest[..at].chars().next_back();
+        let after = rest[at + word.len()..].chars().next();
+        let standalone = !before.is_some_and(is_word) && !after.is_some_and(is_word);
+        out.push_str(&rest[..at]);
+        out.push_str(if standalone { "[redacted]" } else { word });
+        rest = &rest[at + word.len()..];
+    }
+    out.push_str(rest);
     out
 }
 
 /// The values to remove from errors for a credential as the environment held it.
 pub(crate) fn secret_forms(raw: &str) -> Vec<String> {
     vec![raw.to_owned(), raw.trim().to_owned()]
+}
+
+/// A base URL is `http(s)://host[:port][/path]`. Userinfo, a query or a fragment could carry a
+/// credential into logs and error texts, so they are refused (the message does not quote the URL).
+pub(crate) fn checked_base(name: &str, url: &str) -> Result<String, LlmError> {
+    let authority = url.split_once("://").map_or("", |(_, rest)| rest.split('/').next().unwrap_or(""));
+    if url.contains('?') || url.contains('#') || authority.contains('@') {
+        return Err(LlmError::Setup(format!("{name} must not contain credentials, a query or a fragment")));
+    }
+    let ok = (url.starts_with("http://") || url.starts_with("https://"))
+        && !url.contains(char::is_whitespace)
+        && !authority.is_empty();
+    if ok {
+        Ok(url.trim_end_matches('/').to_owned())
+    } else {
+        Err(LlmError::Setup(format!("{name} must be an http:// or https:// URL")))
+    }
+}
+
+/// The URL without userinfo, query and fragment, for `Debug` output.
+pub(crate) fn safe_url(url: &str) -> String {
+    let url = url.split(['?', '#']).next().unwrap_or("");
+    match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let (authority, path) = rest.split_once('/').map_or((rest, ""), |(a, p)| (a, p));
+            let host = authority.rsplit('@').next().unwrap_or("");
+            if path.is_empty() {
+                format!("{scheme}://{host}")
+            } else {
+                format!("{scheme}://{host}/{path}")
+            }
+        }
+        None => "<url>".to_owned(),
+    }
+}
+
+/// A provider-supplied word (a finish or stop reason) that is safe to print and to log: short
+/// lowercase words and underscores only. Anything else, which could be anything a server chose
+/// to send, becomes `<unrecognized>`.
+pub(crate) fn plain_word(s: &str) -> String {
+    let ok =
+        !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_' || b == b'-');
+    if ok {
+        s.to_owned()
+    } else {
+        "<unrecognized>".to_owned()
+    }
 }

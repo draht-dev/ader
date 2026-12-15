@@ -210,6 +210,7 @@ fn request() -> Request {
         messages: vec![Message::User { text: "hi".into(), cache: false }],
         max_tokens: 1024,
         effort: None,
+        token_allowance: None,
     }
 }
 
@@ -1110,4 +1111,65 @@ fn credentials_echoed_in_an_error_are_redacted() {
             assert!(text.contains("[redacted]"), "{status}: {text}");
         }
     }
+}
+
+fn billed_overload() -> Reply {
+    let ev = vec![
+        message_start(json!({"input_tokens": 1000, "output_tokens": 110})),
+        json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}),
+    ];
+    Reply::sse(vec![sse(&ev)])
+}
+
+#[test]
+fn a_retried_attempt_that_was_billed_is_reported_with_the_success() {
+    let mock = Mock::start(vec![billed_overload(), Reply::sse(vec![sse(&text_stream(&["ok"]))])]);
+    let r = run(&mock.client(api_key()), &request()).0.unwrap();
+    assert_eq!(r.earlier_attempts.len(), 1);
+    assert_eq!(r.earlier_attempts[0].usage.input, 1000);
+    assert_eq!(r.earlier_attempts[0].usage.output, 110);
+}
+
+#[test]
+fn every_billed_attempt_of_a_failing_call_is_reported() {
+    let mock = Mock::start(vec![billed_overload(), billed_overload(), billed_overload()]);
+    let e = run(&mock.client(api_key()), &request()).0.unwrap_err();
+    assert_eq!(mock.requests(), 3);
+    assert_eq!(e.billings().len(), 3, "{e}");
+}
+
+#[test]
+fn billed_attempts_stop_the_retries_at_the_token_allowance() {
+    let mock = Mock::start(vec![billed_overload(), billed_overload(), billed_overload()]);
+    let mut req = request();
+    req.token_allowance = Some(1000);
+    let e = run(&mock.client(api_key()), &req).0.unwrap_err();
+    assert_eq!(mock.requests(), 1, "{e}");
+    assert_eq!(e.billings().len(), 1);
+}
+
+#[test]
+fn a_plaintext_error_body_is_redacted_before_it_is_cut() {
+    let body = format!("{}{KEY} tail", "x".repeat(495));
+    let mock = Mock::start(vec![Reply {
+        status: 400,
+        headers: vec![("content-type", "text/plain".into())],
+        chunks: vec![body.into_bytes()],
+        stall: Duration::ZERO,
+    }]);
+    let e = run(&mock.client(api_key()), &request()).0.unwrap_err();
+    let text = format!("{e} | {e:?}");
+    assert!(!text.contains("sk-ant") && !text.contains("SECRET"), "{text}");
+}
+
+#[test]
+fn an_unknown_stop_reason_is_never_echoed() {
+    let leak = format!("stop-{KEY}");
+    let mut ev = text_stream(&["x"]);
+    let at = ev.iter().position(|e| e["type"] == "message_delta").unwrap();
+    ev[at]["delta"]["stop_reason"] = json!(leak);
+    let mock = Mock::start(vec![Reply::sse(vec![sse(&ev)])]);
+    let r = run(&mock.client(api_key()), &request()).0;
+    let text = format!("{r:?}");
+    assert!(!text.contains("SECRET"), "{text}");
 }

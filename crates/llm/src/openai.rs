@@ -8,14 +8,18 @@
 //! (OpenAI-style caching matches prefixes automatically; there are no breakpoints to place and
 //! nothing is padded to reach a cache threshold).
 
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
 use crate::error::LlmError;
-use crate::http::{new_agent, redact_secrets, secret_forms, with_retries, Call, Chunks, Failure, Sink};
+use crate::http::{
+    new_agent, plain_word, redact_secrets, safe_url, secret_forms, with_retries, Call, Chunks, Failure, Sink,
+};
 use crate::sse::SseParser;
 use crate::{
     Billing, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage, UsageKnown,
@@ -47,15 +51,38 @@ pub struct OpenAi {
     /// The price table applies only to the real OpenAI API; a local server may serve any model.
     priced: bool,
     backoff: Duration,
-    /// Numbers the ids ader makes up for calls a server sent without one, so that no two
-    /// calls of a conversation share an id.
-    next_id: AtomicU64,
+    /// Ids of the conversation (those the server sent and those ader made up), so that a made-up
+    /// id never repeats one.
+    ids: IdBook,
+}
+
+/// Hands out `call_ader_N` ids that no call of the conversation has yet.
+struct IdBook {
+    next: AtomicU64,
+    seen: Mutex<HashSet<String>>,
+}
+
+impl IdBook {
+    fn note(&self, id: &str) {
+        if let Ok(mut seen) = self.seen.lock() {
+            seen.insert(id.to_owned());
+        }
+    }
+
+    fn fresh(&self) -> String {
+        loop {
+            let id = format!("call_ader_{}", self.next.fetch_add(1, Ordering::Relaxed));
+            if self.seen.lock().map_or(true, |mut seen| seen.insert(id.clone())) {
+                return id;
+            }
+        }
+    }
 }
 
 impl fmt::Debug for OpenAi {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OpenAi")
-            .field("url", &self.url)
+            .field("url", &safe_url(&self.url))
             .field("flavor", &self.flavor)
             .field("key", &self.key.as_ref().map(|_| "<redacted>"))
             .finish_non_exhaustive()
@@ -75,7 +102,7 @@ impl OpenAi {
             flavor,
             priced: flavor == OpenAiFlavor::OpenAi && base == OPENAI_BASE_URL,
             backoff: Duration::from_millis(500),
-            next_id: AtomicU64::new(1),
+            ids: IdBook { next: AtomicU64::new(1), seen: Mutex::default() },
         }
     }
 
@@ -92,8 +119,10 @@ impl OpenAi {
             headers.push(("authorization", format!("Bearer {key}")));
         }
         let call = Call { agent: self.agent.clone(), url: self.url.clone(), headers, body: body.to_vec() };
-        let chunks = Chunks::open(call, cancel, http_error)?;
-        read_stream(&chunks, cancel, sink, &self.next_id).map_err(Failure::from)
+        let chunks = Chunks::open(call, cancel, &|status, raw, retry_after| {
+            http_error(status, raw, retry_after, &self.secrets)
+        })?;
+        read_stream(&chunks, cancel, sink, &self.ids).map_err(Failure::from)
     }
 }
 
@@ -105,10 +134,19 @@ impl Provider for OpenAi {
         on_event: &mut dyn FnMut(StreamEvent<'_>),
     ) -> Result<Response, LlmError> {
         let body = build_body(req, self.flavor);
+        for message in &req.messages {
+            if let Message::Assistant { blocks } = message {
+                for id in blocks.iter().filter_map(|b| b.get("id").and_then(Value::as_str)) {
+                    self.ids.note(id);
+                }
+            }
+        }
         let mut sink = Sink { f: on_event, count: 0 };
         // A server can echo the request headers in an error body or an error event.
-        with_retries(self.backoff, cancel, &mut sink, |sink| self.attempt(&body, cancel, sink))
-            .map_err(|e| e.redact(&|text| redact_secrets(text, &self.secrets)))
+        with_retries(self.backoff, cancel, &mut sink, req.token_allowance, |sink| {
+            self.attempt(&body, cancel, sink)
+        })
+        .map_err(|e| e.redact(&|text| redact_secrets(text, &self.secrets)))
     }
 
     fn price(&self, model: &str, usage: &Usage) -> Option<f64> {
@@ -159,7 +197,10 @@ pub fn openai_cost_usd(model: &str, usage: &Usage) -> Option<f64> {
     Some(total / 1_000_000.0)
 }
 
-fn http_error(status: u16, raw: &[u8], retry_after: Option<Duration>) -> LlmError {
+/// The server can echo the request headers in an error body, so the credential is removed before
+/// the text is cut to its length limit (a cut could leave all but a few characters of a key). A body
+/// that carries `usage` was billed: the error says so.
+fn http_error(status: u16, raw: &[u8], retry_after: Option<Duration>, secrets: &[String]) -> LlmError {
     let parsed: Option<Value> = serde_json::from_slice(raw).ok();
     let err = parsed.as_ref().and_then(|v| v.get("error"));
     let message = match err {
@@ -168,14 +209,18 @@ fn http_error(status: u16, raw: &[u8], retry_after: Option<Duration>) -> LlmErro
         None => String::new(),
     };
     let message = if !message.is_empty() {
-        message
+        redact_secrets(&message, secrets)
     } else if raw.is_empty() {
         format!("HTTP {status}")
     } else {
-        String::from_utf8_lossy(raw).chars().take(500).collect()
+        redact_secrets(&String::from_utf8_lossy(raw), secrets).chars().take(500).collect()
     };
     let (kind, code) = error_kind_and_code(err);
-    classify(status, &kind, code.as_deref(), message, retry_after)
+    let error = classify(status, &kind, code.as_deref(), message, retry_after);
+    match parsed.as_ref().and_then(|v| v.get("usage")).filter(|u| u.is_object()) {
+        Some(u) => error.with_billing(normalize_usage(u).billing()),
+        None => error,
+    }
 }
 
 /// `error.type` and `error.code`; the code is a string for OpenAI and a number for OpenRouter.
@@ -213,7 +258,7 @@ fn read_stream(
     chunks: &Chunks,
     cancel: &AtomicBool,
     sink: &mut Sink<'_>,
-    ids: &AtomicU64,
+    ids: &IdBook,
 ) -> Result<Response, LlmError> {
     let mut parser = SseParser::default();
     let mut acc = Accumulator::default();
@@ -290,17 +335,18 @@ impl Accumulator {
         }
         let chunk: Value = serde_json::from_str(data)
             .map_err(|e| LlmError::Stream(format!("malformed stream chunk (invalid JSON): {e}")))?;
-        if let Some(err) = chunk.get("error").filter(|e| !e.is_null()) {
-            return Err(self.stream_error(err, sink));
-        }
         if let Some(id) = chunk.get("id").and_then(Value::as_str).filter(|_| self.id.is_empty()) {
             self.id = id.to_owned();
         }
         if let Some(model) = chunk.get("model").and_then(Value::as_str).filter(|_| self.model.is_empty()) {
             self.model = model.to_owned();
         }
+        // Before the error: a chunk can carry both, and the usage was billed.
         if let Some(u) = chunk.get("usage").filter(|u| u.is_object()) {
             self.usage = Some(u.clone());
+        }
+        if let Some(err) = chunk.get("error").filter(|e| !e.is_null()) {
+            return Err(self.stream_error(err, sink));
         }
         let choices = match chunk.get("choices") {
             None | Some(Value::Null) => return Ok(false),
@@ -347,7 +393,9 @@ impl Accumulator {
             match &self.finish {
                 Some(first) if first != reason => {
                     return Err(LlmError::Stream(format!(
-                        "conflicting finish_reason: `{first}`, then `{reason}`"
+                        "conflicting finish_reason: `{}`, then `{}`",
+                        plain_word(first),
+                        plain_word(reason)
                     )))
                 }
                 _ => self.finish = Some(reason.to_owned()),
@@ -397,7 +445,7 @@ impl Accumulator {
         let last = self.calls.len().checked_sub(1)?;
         let c = &self.calls[last];
         let finished = !c.name.is_empty() && !c.args.trim().is_empty() && parse_input(&c.args).is_ok();
-        let opens_new = whole || (name.is_some() && finished);
+        let opens_new = finished && (whole || name.is_some());
         (!opens_new).then_some(last)
     }
 
@@ -456,14 +504,20 @@ impl Accumulator {
         }
     }
 
-    fn finish(mut self, ids: &AtomicU64) -> Result<Response, LlmError> {
+    fn finish(mut self, ids: &IdBook) -> Result<Response, LlmError> {
         self.build(ids).map_err(|e| self.fail(e))
     }
 
-    fn build(&mut self, ids: &AtomicU64) -> Result<Response, LlmError> {
+    fn build(&mut self, ids: &IdBook) -> Result<Response, LlmError> {
         let Some(finish) = self.finish.clone() else {
             return Err(LlmError::Stream("stream ended without finish_reason".into()));
         };
+        // Supplied ids first, so that a made-up id cannot repeat one that comes later.
+        for call in &self.calls {
+            if !call.id.is_empty() {
+                ids.note(&call.id);
+            }
+        }
         let stop_reason = match finish.as_str() {
             "stop" => StopReason::EndTurn,
             "tool_calls" | "function_call" => StopReason::ToolUse,
@@ -475,10 +529,11 @@ impl Accumulator {
             }
             _ if !self.calls.is_empty() => {
                 return Err(LlmError::Stream(format!(
-                    "unknown finish_reason `{finish}` in a turn with tool calls"
+                    "unknown finish_reason `{}` in a turn with tool calls",
+                    plain_word(&finish)
                 )))
             }
-            other => StopReason::Other(other.to_owned()),
+            other => StopReason::Other(plain_word(other)),
         };
         let stop_reason = if self.refusal.is_empty() { stop_reason } else { StopReason::Refusal };
         let refused = stop_reason == StopReason::Refusal;
@@ -493,11 +548,7 @@ impl Accumulator {
         let mut tool_uses = Vec::new();
         // A refusal can cut a call off mid-input and the partial output is to be discarded.
         for call in self.calls.iter().filter(|_| !refused) {
-            let id = if call.id.is_empty() {
-                format!("call_ader_{}", ids.fetch_add(1, Ordering::Relaxed))
-            } else {
-                call.id.clone()
-            };
+            let id = if call.id.is_empty() { ids.fresh() } else { call.id.clone() };
             let (input, invalid) = match parse_input(&call.args) {
                 Ok(v) => (v, None),
                 // The block is replayed in the next request, so it needs a valid input.
@@ -531,6 +582,7 @@ impl Accumulator {
             known: billing.known,
             reported_cost_usd: billing.reported_cost_usd,
             total_tokens: billing.total_tokens,
+            earlier_attempts: Vec::new(),
         })
     }
 }
@@ -816,6 +868,7 @@ mod tests {
             messages: vec![],
             max_tokens,
             effort: effort.map(Into::into),
+            token_allowance: None,
         }
     }
 

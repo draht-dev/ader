@@ -189,6 +189,7 @@ fn request() -> Request {
         messages: vec![Message::User { text: "hi".into(), cache: false }],
         max_tokens: 1024,
         effort: None,
+        token_allowance: None,
     }
 }
 
@@ -1020,4 +1021,129 @@ fn credentials_echoed_by_the_server_are_redacted_from_every_error() {
     // Debug of the client.
     let client = OpenAi::new(OpenAiFlavor::OpenAi, "http://127.0.0.1:1/v1".into(), Some(spaced));
     assert!(!format!("{client:?}").contains("SECRET"));
+}
+
+fn billed_overload() -> Reply {
+    Reply::sse(vec![data(&[
+        usage_chunk(json!({"prompt_tokens": 1000, "completion_tokens": 110, "cost": 0.75})),
+        json!({"error": {"message": "overloaded", "code": 503}}),
+    ])])
+}
+
+#[test]
+fn a_retried_attempt_that_was_billed_is_reported_with_the_success() {
+    let mock = Mock::start(vec![billed_overload(), Reply::sse(vec![data(&text_stream(&["ok"]))])]);
+    let r = run(&mock.client(), &request()).0.unwrap();
+    assert_eq!(mock.requests(), 2);
+    assert_eq!(r.earlier_attempts.len(), 1);
+    let b = &r.earlier_attempts[0];
+    assert_eq!(b.usage.input + b.usage.output, 1110);
+    assert_eq!(b.reported_cost_usd, Some(0.75));
+}
+
+#[test]
+fn every_billed_attempt_of_a_failing_call_is_reported() {
+    let mock = Mock::start(vec![billed_overload(), billed_overload(), billed_overload()]);
+    let e = run(&mock.client(), &request()).0.unwrap_err();
+    assert_eq!(mock.requests(), 3);
+    let all = e.billings();
+    assert_eq!(all.len(), 3, "{e}");
+    assert!(all.iter().all(|b| b.reported_cost_usd == Some(0.75)));
+}
+
+#[test]
+fn billed_attempts_stop_the_retries_at_the_token_allowance() {
+    let mock = Mock::start(vec![billed_overload(), billed_overload(), billed_overload()]);
+    let mut req = request();
+    req.token_allowance = Some(1000);
+    let e = run(&mock.client(), &req).0.unwrap_err();
+    assert_eq!(mock.requests(), 1, "{e}");
+    assert_eq!(e.billings().len(), 1);
+}
+
+#[test]
+fn a_chunk_with_error_and_usage_keeps_the_usage() {
+    let mut chunk = usage_chunk(json!({"prompt_tokens": 1000, "completion_tokens": 110, "cost": 0.75}));
+    chunk["error"] = json!({"message": "died", "code": 400});
+    let e = run(&one_stream(vec![chunk]).client(), &request()).0.unwrap_err();
+    let b = e.billing().expect("billed");
+    assert_eq!(b.usage.input + b.usage.output, 1110);
+    assert_eq!(b.reported_cost_usd, Some(0.75));
+}
+
+#[test]
+fn an_http_error_body_with_usage_keeps_the_usage() {
+    let body = json!({"error": {"message": "bad"}, "usage": {"prompt_tokens": 5, "completion_tokens": 1}});
+    let mock = Mock::start(vec![Reply::error(400, body)]);
+    let e = run(&mock.client(), &request()).0.unwrap_err();
+    assert_eq!(e.billing().expect("billed").usage.input, 5);
+}
+
+#[test]
+fn a_plaintext_error_body_is_redacted_before_it_is_cut() {
+    // The key starts a few characters before the 500 character limit.
+    let body = format!("{}{SECRET} tail", "x".repeat(495));
+    let mock = Mock::start(vec![Reply {
+        status: 400,
+        headers: vec![("content-type", "text/plain".into())],
+        chunks: vec![body.into_bytes()],
+        stall: Duration::ZERO,
+    }]);
+    let client = OpenAi::new(OpenAiFlavor::OpenAi, mock.url.clone(), Some(SECRET.into()));
+    let e = run(&client, &request()).0.unwrap_err();
+    let text = format!("{e} | {e:?}");
+    assert!(!text.contains("sk-SEC") && !text.contains("SECRET-never"), "{text}");
+}
+
+#[test]
+fn an_unknown_finish_reason_is_never_echoed() {
+    let leak = format!("stop-{SECRET}");
+    for with_calls in [false, true] {
+        let mut ev = vec![];
+        if with_calls {
+            ev.push(chunk(call_fragment(0, Some("c1"), Some("codemode"), "{}"), None));
+        }
+        ev.push(chunk(json!({}), Some(&leak)));
+        let client = OpenAi::new(OpenAiFlavor::OpenAi, one_stream(ev).url.clone(), Some(SECRET.into()));
+        match run(&client, &request()).0 {
+            Err(e) => assert_no_secret(&e),
+            Ok(r) => assert_eq!(r.stop_reason, StopReason::Other("<unrecognized>".into())),
+        }
+    }
+}
+
+#[test]
+fn a_name_only_fragment_and_its_object_arguments_are_one_call() {
+    let ev = vec![
+        json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"function": {"name": "codemode"}}]}}]}),
+        json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"function": {"arguments": {"code": "1"}}}]}}]}),
+        chunk(json!({}), Some("tool_calls")),
+    ];
+    let r = run(&one_stream(ev).client(), &request()).0.unwrap();
+    assert_eq!(r.tool_uses.len(), 1);
+    assert_eq!(r.tool_uses[0].input, json!({"code": "1"}));
+}
+
+#[test]
+fn a_made_up_id_never_repeats_one_in_the_conversation() {
+    let ev = vec![
+        chunk(call_fragment(0, Some("call_ader_1"), Some("codemode"), "{}"), None),
+        json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"function": {"name": "codemode", "arguments": {}}}]}}]}),
+        chunk(json!({}), Some("tool_calls")),
+    ];
+    let r = run(&one_stream(ev).client(), &request()).0.unwrap();
+    assert_eq!(r.tool_uses.len(), 2);
+    assert_ne!(r.tool_uses[0].id, r.tool_uses[1].id);
+
+    // An id of an earlier turn counts too.
+    let mut req = request();
+    req.messages.push(Message::Assistant {
+        blocks: vec![json!({"type": "tool_use", "id": "call_ader_1", "name": "codemode", "input": {}})],
+    });
+    let ev = vec![
+        json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"function": {"name": "codemode", "arguments": {}}}]}}]}),
+        chunk(json!({}), Some("tool_calls")),
+    ];
+    let r = run(&one_stream(ev).client(), &req).0.unwrap();
+    assert_ne!(r.tool_uses[0].id, "call_ader_1");
 }

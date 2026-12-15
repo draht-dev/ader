@@ -66,6 +66,9 @@ pub struct Request {
     pub max_tokens: u32,
     /// Sent as `output_config.effort` when set; otherwise the model default applies.
     pub effort: Option<String>,
+    /// Tokens the caller can still afford. Retried attempts that were billed count against it; once they
+    /// reach it the provider stops retrying and returns the error. `None`: no limit.
+    pub token_allowance: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -182,6 +185,8 @@ pub struct Response {
     pub reported_cost_usd: Option<f64>,
     /// The provider's own total, for when the parts are missing.
     pub total_tokens: Option<u64>,
+    /// Earlier attempts of this call that failed and were retried, but were billed.
+    pub earlier_attempts: Vec<Billing>,
 }
 
 impl Response {

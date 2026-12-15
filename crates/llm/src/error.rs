@@ -39,6 +39,9 @@ pub enum LlmError {
     /// As [`LlmError::WithUsage`], for providers that also report which counts they sent and
     /// what the call cost (a billed call is accounted for even though it failed).
     Billed { error: Box<LlmError>, billing: Billing },
+    /// The call succeeded or failed only after earlier attempts of it (retries) that were billed too:
+    /// `earlier` lists them, oldest first, the failure of the last attempt is `error`.
+    Retried { error: Box<LlmError>, earlier: Vec<Billing> },
     /// Wraps any error that happened after `message_start`, with the usage seen up to
     /// then: the API bills those tokens. Match on [`LlmError::kind`] to classify.
     /// Errors before `message_start` (HTTP errors, connection failures) are never wrapped.
@@ -65,7 +68,9 @@ impl fmt::Display for LlmError {
             Self::Stream(m) => write!(f, "stream error: {m}"),
             Self::ToolInput(m) => write!(f, "bad tool input: {m}"),
             Self::Cancelled => f.write_str("cancelled"),
-            Self::WithUsage { error, .. } | Self::Billed { error, .. } => error.fmt(f),
+            Self::WithUsage { error, .. } | Self::Billed { error, .. } | Self::Retried { error, .. } => {
+                error.fmt(f)
+            }
         }
     }
 }
@@ -78,6 +83,7 @@ impl LlmError {
         match self {
             Self::WithUsage { usage, .. } => Some(usage),
             Self::Billed { billing, .. } => Some(&billing.usage),
+            Self::Retried { error, .. } => error.usage(),
             _ => None,
         }
     }
@@ -85,7 +91,9 @@ impl LlmError {
     /// The underlying error with any usage wrapper removed.
     pub fn kind(&self) -> &LlmError {
         match self {
-            Self::WithUsage { error, .. } | Self::Billed { error, .. } => error.kind(),
+            Self::WithUsage { error, .. } | Self::Billed { error, .. } | Self::Retried { error, .. } => {
+                error.kind()
+            }
             other => other,
         }
     }
@@ -96,13 +104,30 @@ impl LlmError {
         match self {
             Self::Billed { billing, .. } => Some(*billing),
             Self::WithUsage { usage, .. } => Some(Billing::anthropic(*usage)),
+            Self::Retried { error, .. } => error.billing(),
             _ => None,
+        }
+    }
+
+    /// Every billed attempt of the call that failed: the earlier retried ones, then the last.
+    pub fn billings(&self) -> Vec<Billing> {
+        match self {
+            Self::Retried { error, earlier } => earlier.iter().copied().chain(error.billing()).collect(),
+            other => other.billing().into_iter().collect(),
+        }
+    }
+
+    pub fn with_earlier(self, earlier: Vec<Billing>) -> Self {
+        if earlier.is_empty() {
+            self
+        } else {
+            Self::Retried { error: Box::new(self), earlier }
         }
     }
 
     pub(crate) fn with_billing(self, billing: Billing) -> Self {
         match self {
-            Self::WithUsage { .. } | Self::Billed { .. } => self,
+            Self::WithUsage { .. } | Self::Billed { .. } | Self::Retried { .. } => self,
             error => Self::Billed { error: Box::new(error), billing },
         }
     }
@@ -120,6 +145,7 @@ impl LlmError {
             Self::Setup(m) => Self::Setup(f(&m)),
             Self::WithUsage { error, usage } => Self::WithUsage { error: Box::new(error.redact(f)), usage },
             Self::Billed { error, billing } => Self::Billed { error: Box::new(error.redact(f)), billing },
+            Self::Retried { error, earlier } => Self::Retried { error: Box::new(error.redact(f)), earlier },
             other => other,
         }
     }
@@ -132,7 +158,7 @@ impl LlmError {
     }
 
     /// Worth another attempt, provided nothing was delivered to the caller yet.
-    pub(crate) fn is_retryable(&self) -> bool {
+    pub fn is_retryable(&self) -> bool {
         match self.kind() {
             Self::RateLimited { .. } | Self::Overloaded | Self::Network(_) => true,
             Self::Api { status, .. } => *status >= 500,

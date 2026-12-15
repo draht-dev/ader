@@ -67,6 +67,7 @@ fn response(text: &str, tool_uses: Vec<ToolUse>, stop: StopReason, usage: Usage)
         known: ader_llm::UsageKnown::ALL,
         reported_cost_usd: None,
         total_tokens: None,
+        earlier_attempts: Vec::new(),
     }
 }
 
@@ -1267,4 +1268,50 @@ fn a_provider_total_counts_against_the_budget_when_the_parts_are_missing() {
     first.total_tokens = Some(150);
     let run = h.run(vec![unknown(first, ader_llm::UsageKnown::NONE, None), ok(done("x"))]);
     assert_eq!((run.report.exit, run.report.scripts), (Exit::Ok, 1));
+}
+
+#[test]
+fn billed_attempts_that_were_retried_are_booked_with_the_call() {
+    let h = Harness::new();
+    let mut answered = done("fine");
+    answered.earlier_attempts = vec![ader_llm::Billing::anthropic(usage(1000, 110)); 2];
+    let run = h.run(vec![ok(answered)]);
+    let lines = session_lines(&run.report);
+    assert_eq!(lines.iter().filter(|l| l["type"] == "failed_call").count(), 2);
+    let summary = lines.iter().find(|l| l["type"] == "summary").unwrap();
+    assert_eq!(summary["calls"], 3);
+    assert_eq!(summary["tokens_used"], 2220 + usage_total(&answered_usage()));
+    assert_eq!(run.report.usage.input, 2000 + answered_usage().input);
+}
+
+fn answered_usage() -> Usage {
+    done("x").usage
+}
+
+fn usage_total(u: &Usage) -> u64 {
+    u.input + u.output + u.cache_read + u.cache_write
+}
+
+#[test]
+fn billed_attempts_of_a_retryable_failure_that_use_up_the_budget_end_the_task_as_budget_exceeded() {
+    let mut h = Harness::new();
+    h.config.budget.tokens = 1500;
+    let attempt = ader_llm::Billing::anthropic(usage(1000, 110));
+    let failed = LlmError::Overloaded.with_earlier(vec![attempt, attempt]);
+    let run = h.run(vec![Err(failed)]);
+    assert_eq!(run.report.exit, Exit::BudgetExceeded);
+    let lines = session_lines(&run.report);
+    assert_eq!(lines.iter().filter(|l| l["type"] == "failed_call").count(), 2);
+    let summary = lines.iter().find(|l| l["type"] == "summary").unwrap();
+    assert_eq!(summary["tokens_used"], 2220);
+}
+
+#[test]
+fn the_request_tells_the_provider_what_budget_is_left() {
+    let mut h = Harness::new();
+    h.config.budget.tokens = 5000;
+    let run = h.run(vec![ok(script("t1", "return 1")), ok(done("x"))]);
+    assert_eq!(run.requests[0].token_allowance, Some(5000));
+    let used = usage_total(&script("t1", "return 1").usage);
+    assert_eq!(run.requests[1].token_allowance, Some(5000 - used));
 }

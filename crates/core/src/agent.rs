@@ -219,6 +219,31 @@ impl Agent {
         cost
     }
 
+    /// Books one billed call that failed. Returns its `failed_call` log line and whether it used
+    /// up the token budget.
+    fn book_failed(
+        &self,
+        stats: &mut Stats,
+        model: &str,
+        budget: &TokenBudget,
+        billed: &Billing,
+        error: &str,
+    ) -> (Value, bool) {
+        let cost = self.account(stats, model, billed);
+        let counted = billed.budget_tokens();
+        let over = counted.is_some_and(|n| budget.add(n) == BudgetState::Exceeded);
+        let line = json!({
+            "type": "failed_call",
+            "time": now_rfc3339(),
+            "error": error,
+            "usage": usage_json(&billed.usage, billed.known),
+            "total_tokens": billed.total_tokens,
+            "billed_tokens": counted,
+            "cost_usd": cost,
+        });
+        (line, over)
+    }
+
     /// Runs the task to its end. Every failure ends up in the [`Report`]; nothing panics on
     /// provider or script behaviour.
     pub fn run(&self, task: &Task, cancel: &AtomicBool, on_event: &mut dyn FnMut(Event)) -> Report {
@@ -356,6 +381,8 @@ impl Agent {
                 messages: with_cache_flags(&history, previous_last),
                 max_tokens: config.model.max_tokens,
                 effort: config.model.effort.clone(),
+                // What the budget still allows, so the provider stops retrying billed attempts at it.
+                token_allowance: Some(budget.limit().saturating_sub(budget.used())),
             };
             previous_last = Some(history.len() - 1);
 
@@ -371,23 +398,25 @@ impl Agent {
                     // The failure is the reason the task stopped (exit 1), so crossing the budget
                     // here raises no `BudgetExceeded` event; the error text carries it as a note.
                     let mut over_budget = false;
-                    if let Some(billed) = e.billing() {
-                        let cost = self.account(stats, model, &billed);
-                        let counted = billed.budget_tokens();
-                        over_budget = counted.is_some_and(|n| budget.add(n) == BudgetState::Exceeded);
-                        log(
-                            session,
-                            on_event,
-                            json!({
-                                "type": "failed_call",
-                                "time": now_rfc3339(),
-                                "error": e.to_string(),
-                                "usage": usage_json(&billed.usage, billed.known),
-                                "total_tokens": billed.total_tokens,
-                                "billed_tokens": counted,
-                                "cost_usd": cost,
-                            }),
-                        );
+                    let failure = e.to_string();
+                    for billed in e.billings() {
+                        let (line, over) = self.book_failed(stats, model, &budget, &billed, &failure);
+                        log(session, on_event, line);
+                        over_budget |= over;
+                    }
+                    // A retryable failure that used up the budget was one attempt of several: the
+                    // budget, not the error, is why the task stops.
+                    if over_budget && e.is_retryable() {
+                        on_event(Event::BudgetExceeded { used: budget.used(), limit: budget.limit() });
+                        return Finish {
+                            exit: Exit::BudgetExceeded,
+                            final_text: format!(
+                                "The token budget of {} tokens was used up by failed attempts ({} tokens used), so the task was stopped.",
+                                budget.limit(),
+                                budget.used()
+                            ),
+                            error: Some(format!("token budget of {} tokens used up ({failure})", budget.limit())),
+                        };
                     }
                     let mut finish = match e.kind() {
                         LlmError::Cancelled => return Finish::cancelled(),
@@ -419,6 +448,16 @@ impl Agent {
                 }
             };
 
+            for earlier in &response.earlier_attempts {
+                let (line, _) = self.book_failed(
+                    stats,
+                    model,
+                    &budget,
+                    earlier,
+                    "an earlier attempt of this call failed and was retried",
+                );
+                log(session, on_event, line);
+            }
             stats.turns += 1;
             let billing = response.billing();
             let cost = self.account(stats, model, &billing);
@@ -457,7 +496,7 @@ impl Agent {
                 }
                 return Finish {
                     exit: Exit::BudgetExceeded,
-                    final_text: budget_text(&budget, stats, &response),
+                    final_text: budget_text(&budget, stats, &response, false),
                     error: Some(format!(
                         "token usage is unknown: the provider reported no token counts for this call, so the \
                          token budget of {} tokens cannot be enforced; stopped before running anything more",
@@ -469,7 +508,7 @@ impl Agent {
                 on_event(Event::BudgetExceeded { used: budget.used(), limit: budget.limit() });
                 return Finish {
                     exit: Exit::BudgetExceeded,
-                    final_text: budget_text(&budget, stats, &response),
+                    final_text: budget_text(&budget, stats, &response, true),
                     error: Some(format!("token budget of {} tokens used up", budget.limit())),
                 };
             }
@@ -698,13 +737,21 @@ fn with_cache_flags(history: &[Message], previous_last: Option<usize>) -> Vec<Me
     messages
 }
 
-fn budget_text(budget: &TokenBudget, stats: &Stats, last: &Response) -> String {
-    let mut text = format!(
-        "The token budget of {} tokens was used up after {} turns ({} tokens used), so the task was stopped.",
-        budget.limit(),
-        stats.turns,
-        budget.used()
-    );
+fn budget_text(budget: &TokenBudget, stats: &Stats, last: &Response, metered: bool) -> String {
+    let mut text = if metered {
+        format!(
+            "The token budget of {} tokens was used up after {} turns ({} tokens used), so the task was stopped.",
+            budget.limit(),
+            stats.turns,
+            budget.used()
+        )
+    } else {
+        format!(
+            "The provider reported no token counts for the last call, so the token budget of {} tokens could not be enforced and the task was stopped after {} turns.",
+            budget.limit(),
+            stats.turns
+        )
+    };
     if stats.scripts == 0 {
         text.push_str(" No script had run yet, so the project is unchanged.");
     } else {

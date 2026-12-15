@@ -15,6 +15,7 @@
 
 use crate::anthropic::Anthropic;
 use crate::error::LlmError;
+use crate::http::checked_base;
 use crate::openai::{OpenAi, OpenAiFlavor, OPENAI_BASE_URL, OPENROUTER_BASE_URL};
 use crate::Provider;
 
@@ -71,23 +72,6 @@ fn select(model_use: &str, get: impl Fn(&str) -> Option<String>) -> Result<Box<d
             )))
         }
     })
-}
-
-/// A base URL is `http(s)://host[:port][/path]`. Userinfo, a query or a fragment could carry
-/// a credential into logs and error texts, so they are refused (the message does not quote the URL).
-fn checked_base(name: &str, url: &str) -> Result<String, LlmError> {
-    let authority = url.split_once("://").map_or("", |(_, rest)| rest.split('/').next().unwrap_or(""));
-    if url.contains('?') || url.contains('#') || authority.contains('@') {
-        return Err(LlmError::Setup(format!("{name} must not contain credentials, a query or a fragment")));
-    }
-    let ok = (url.starts_with("http://") || url.starts_with("https://"))
-        && !url.contains(char::is_whitespace)
-        && !authority.is_empty();
-    if ok {
-        Ok(url.trim_end_matches('/').to_owned())
-    } else {
-        Err(LlmError::Setup(format!("{name} must be an http:// or https:// URL")))
-    }
 }
 
 #[cfg(test)]

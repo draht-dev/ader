@@ -7,7 +7,10 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 
 use crate::error::LlmError;
-use crate::http::{new_agent, redact_secrets, secret_forms, with_retries, Call, Chunks, Failure, Sink};
+use crate::http::{
+    checked_base, new_agent, plain_word, redact_secrets, safe_url, secret_forms, with_retries, Call, Chunks,
+    Failure, Sink,
+};
 #[cfg(test)]
 use crate::http::{parse_retry_after, MAX_RETRY_AFTER_SECS};
 use crate::sse::SseParser;
@@ -46,7 +49,10 @@ pub struct Anthropic {
 
 impl fmt::Debug for Anthropic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Anthropic").field("url", &self.url).field("auth", &self.auth).finish_non_exhaustive()
+        f.debug_struct("Anthropic")
+            .field("url", &safe_url(&self.url))
+            .field("auth", &self.auth)
+            .finish_non_exhaustive()
     }
 }
 
@@ -65,6 +71,7 @@ impl Anthropic {
             (None, None) => return Err(LlmError::MissingCredentials),
         };
         let base = non_empty("ANTHROPIC_BASE_URL").unwrap_or_else(|| DEFAULT_BASE_URL.to_owned());
+        let base = checked_base("ANTHROPIC_BASE_URL", base.trim())?;
         Ok(Self::new(base, auth))
     }
 
@@ -85,6 +92,12 @@ impl Anthropic {
         self
     }
 
+    fn secrets(&self) -> Vec<String> {
+        match &self.auth {
+            Auth::ApiKey(k) | Auth::BearerToken(k) => secret_forms(k),
+        }
+    }
+
     fn attempt(&self, body: &[u8], cancel: &AtomicBool, sink: &mut Sink<'_>) -> Result<Response, Failure> {
         let credential = match &self.auth {
             Auth::ApiKey(k) => ("x-api-key", k.clone()),
@@ -101,7 +114,10 @@ impl Anthropic {
             ],
             body: body.to_vec(),
         };
-        let chunks = Chunks::open(call, cancel, http_error)?;
+        let secrets = self.secrets();
+        let chunks = Chunks::open(call, cancel, &|status, raw, retry_after| {
+            http_error(status, raw, retry_after, &secrets)
+        })?;
         read_stream(&chunks, cancel, sink).map_err(Failure::from)
     }
 }
@@ -117,11 +133,11 @@ impl Provider for Anthropic {
         let body = serde_json::to_vec(&build_body(req, self.eager))
             .map_err(|e| LlmError::InvalidRequest(e.to_string()))?;
         let mut sink = Sink { f: on_event, count: 0 };
-        let secrets = match &self.auth {
-            Auth::ApiKey(k) | Auth::BearerToken(k) => secret_forms(k),
-        };
-        with_retries(self.backoff, cancel, &mut sink, |sink| self.attempt(&body, cancel, sink))
-            .map_err(|e| e.redact(&|text| redact_secrets(text, &secrets)))
+        let secrets = self.secrets();
+        with_retries(self.backoff, cancel, &mut sink, req.token_allowance, |sink| {
+            self.attempt(&body, cancel, sink)
+        })
+        .map_err(|e| e.redact(&|text| redact_secrets(text, &secrets)))
     }
 }
 
@@ -148,16 +164,18 @@ fn validate(req: &Request) -> Result<(), LlmError> {
     Ok(())
 }
 
-fn http_error(status: u16, raw: &[u8], retry_after: Option<Duration>) -> LlmError {
+/// The server can echo the request headers in an error body, so the credential is removed before
+/// the text is cut to its length limit (a cut could leave all but a few characters of a key).
+fn http_error(status: u16, raw: &[u8], retry_after: Option<Duration>, secrets: &[String]) -> LlmError {
     let parsed: Option<Value> = serde_json::from_slice(raw).ok();
     let err = parsed.as_ref().and_then(|v| v.get("error"));
     let field = |name: &str| err.and_then(|e| e.get(name)).and_then(Value::as_str);
     let kind = field("type").unwrap_or("unknown");
     let code = err.and_then(|e| e.pointer("/details/error_code")).and_then(Value::as_str);
     let message = match field("message") {
-        Some(m) => m.to_owned(),
+        Some(m) => redact_secrets(m, secrets),
         None if raw.is_empty() => format!("HTTP {status}"),
-        None => String::from_utf8_lossy(raw).chars().take(500).collect(),
+        None => redact_secrets(&String::from_utf8_lossy(raw), secrets).chars().take(500).collect(),
     };
     LlmError::from_api(status, kind, code, message, retry_after)
 }
@@ -383,7 +401,7 @@ impl Accumulator {
             Some("max_tokens") => StopReason::MaxTokens,
             Some("refusal") => StopReason::Refusal,
             Some("pause_turn") => StopReason::PauseTurn,
-            Some(other) => StopReason::Other(other.to_owned()),
+            Some(other) => StopReason::Other(plain_word(other)),
         };
         let mut text = String::new();
         let mut tool_uses = Vec::new();
@@ -417,6 +435,7 @@ impl Accumulator {
             known: UsageKnown::ALL,
             reported_cost_usd: None,
             total_tokens: None,
+            earlier_attempts: Vec::new(),
         })
     }
 }
@@ -573,8 +592,29 @@ mod tests {
             messages: vec![],
             max_tokens: 10,
             effort: None,
+            token_allowance: None,
         };
         assert_eq!(build_body(&req, true)["tools"][0]["eager_input_streaming"], true);
         assert!(build_body(&req, false)["tools"][0].get("eager_input_streaming").is_none());
+    }
+}
+
+#[cfg(test)]
+mod base_url_tests {
+    use super::*;
+
+    #[test]
+    fn a_base_url_with_a_credential_is_refused_and_never_printed() {
+        let get = |k: &str| match k {
+            "ANTHROPIC_API_KEY" => Some("k".to_owned()),
+            "ANTHROPIC_BASE_URL" => Some("https://proxy.local/v1?key=QUERYSECRET".to_owned()),
+            _ => None,
+        };
+        let e = Anthropic::from_lookup(get).expect_err("refused");
+        assert!(!format!("{e} {e:?}").contains("QUERYSECRET"));
+        let client =
+            Anthropic::new("https://u:USERSECRET@proxy.local/v1?key=QS".into(), Auth::ApiKey("k".into()));
+        let shown = format!("{client:?}");
+        assert!(!shown.contains("USERSECRET") && !shown.contains("QS"), "{shown}");
     }
 }
