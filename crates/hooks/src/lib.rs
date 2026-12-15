@@ -384,44 +384,67 @@ mod tests {
     }
 
     #[test]
-    fn teardown_keeps_a_foreign_file_at_the_old_path_of_a_renamed_spill() {
-        let dir = tempfile::tempdir().unwrap();
-        let spills = TaskSpills::new(dir.path());
-        let (_file, rel) = spills.create_file().unwrap();
-        let path = dir.path().join(&rel);
-        fs::rename(&path, path.with_file_name("kept.txt")).unwrap();
-        fs::write(&path, "not ours").unwrap();
-        drop(spills);
-        assert_eq!(fs::read_to_string(&path).unwrap(), "not ours");
-    }
-
-    #[test]
-    fn teardown_keeps_the_contents_of_a_directory_that_replaced_the_task_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let spills = TaskSpills::new(dir.path());
-        let (_file, rel) = spills.create_file().unwrap();
-        let path = dir.path().join(&rel);
-        let task_dir = path.parent().unwrap().to_owned();
-        fs::rename(&task_dir, task_dir.with_file_name("moved")).unwrap();
-        fs::create_dir(&task_dir).unwrap();
-        fs::write(task_dir.join("foreign.txt"), "not ours").unwrap();
-        // A file of that name is not ours either, whatever it is called.
-        fs::write(&path, "not ours").unwrap();
-        drop(spills);
-        assert_eq!(fs::read_to_string(task_dir.join("foreign.txt")).unwrap(), "not ours");
-        assert_eq!(fs::read_to_string(&path).unwrap(), "not ours");
-    }
-
-    #[test]
-    fn teardown_keeps_a_directory_that_still_holds_a_foreign_file() {
+    fn teardown_removes_the_whole_task_directory_whatever_a_script_put_in_it() {
         let dir = tempfile::tempdir().unwrap();
         let spills = TaskSpills::new(dir.path());
         let (_file, rel) = spills.create_file().unwrap();
         let task_dir = dir.path().join(&rel).parent().unwrap().to_owned();
-        fs::write(task_dir.join("foreign.txt"), "not ours").unwrap();
+        fs::write(task_dir.join("script.txt"), "x").unwrap();
+        fs::create_dir(task_dir.join("sub")).unwrap();
+        fs::write(task_dir.join("sub/deep.txt"), "x").unwrap();
         drop(spills);
-        assert_eq!(fs::read_to_string(task_dir.join("foreign.txt")).unwrap(), "not ours");
-        assert!(!dir.path().join(&rel).exists(), "ader's own file is still deleted");
+        assert!(!task_dir.exists());
+    }
+
+    #[test]
+    fn teardown_does_not_follow_a_symlink_at_the_task_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        fs::write(elsewhere.path().join("precious.txt"), "keep").unwrap();
+        let spills = TaskSpills::new(dir.path());
+        let (_file, rel) = spills.create_file().unwrap();
+        let task_dir = dir.path().join(&rel).parent().unwrap().to_owned();
+        fs::rename(&task_dir, task_dir.with_file_name("moved")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), &task_dir).unwrap();
+        drop(spills);
+        assert_eq!(fs::read_to_string(elsewhere.path().join("precious.txt")).unwrap(), "keep");
+    }
+
+    #[test]
+    fn teardown_does_not_follow_a_symlink_in_the_spill_root_chain() {
+        for link_at in [".ader", ".ader/tmp"] {
+            let dir = tempfile::tempdir().unwrap();
+            let elsewhere = tempfile::tempdir().unwrap();
+            let spills = TaskSpills::new(dir.path());
+            let (_file, rel) = spills.create_file().unwrap();
+            let task_dir = dir.path().join(&rel).parent().unwrap().to_owned();
+            // The directory the link points to holds a copy of the whole chain, with a victim in it.
+            let moved = elsewhere.path().join("moved");
+            fs::rename(dir.path().join(link_at), &moved).unwrap();
+            std::os::unix::fs::symlink(&moved, dir.path().join(link_at)).unwrap();
+            fs::write(moved.join("precious.txt"), "keep").unwrap();
+            let victim = if link_at == ".ader" { moved.join("tmp") } else { moved.clone() };
+            let victim = victim.join(task_dir.file_name().unwrap());
+            drop(spills);
+            assert!(victim.exists(), "{link_at}: deleted through the link");
+            assert_eq!(fs::read_to_string(moved.join("precious.txt")).unwrap(), "keep");
+        }
+    }
+
+    #[test]
+    fn teardown_removes_a_symlink_inside_the_task_directory_as_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        fs::write(elsewhere.path().join("precious.txt"), "keep").unwrap();
+        let spills = TaskSpills::new(dir.path());
+        let (_file, rel) = spills.create_file().unwrap();
+        let task_dir = dir.path().join(&rel).parent().unwrap().to_owned();
+        std::os::unix::fs::symlink(elsewhere.path(), task_dir.join("link")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path().join("precious.txt"), task_dir.join("file-link"))
+            .unwrap();
+        drop(spills);
+        assert!(!task_dir.exists());
+        assert_eq!(fs::read_to_string(elsewhere.path().join("precious.txt")).unwrap(), "keep");
     }
 
     #[test]

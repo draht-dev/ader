@@ -612,10 +612,6 @@ impl Agent {
         // The engine counts what it wrote; the file itself could have been changed by the script.
         if let Some(cut) = &mut outcome.truncated {
             limits.spill_bytes = limits.spill_bytes.saturating_sub(cut.written_bytes);
-            if let Some(path) = &cut.full_output {
-                // The engine wrote it in the task directory; teardown deletes only files ader owns.
-                host.spills().adopt(path);
-            }
             cut.full_output = cut.full_output.as_deref().and_then(|path| host.spills().relative_path(path));
         }
         let (calls, dropped) = host.take_calls();

@@ -15,7 +15,8 @@ use rquickjs::context::EvalOptions;
 use rquickjs::loader::ImportAttributes;
 use rquickjs::module::Declared;
 use rquickjs::{
-    Context, Ctx, Error as JsError, Exception, Function, Module, Object, Promise, Runtime, Value as JsValue,
+    ArrayBuffer, Context, Ctx, Error as JsError, Exception, Function, Module, Object, Promise, Runtime,
+    Value as JsValue,
 };
 use serde_json::{json, Map, Value};
 
@@ -595,6 +596,8 @@ struct Shared {
     next_id: Cell<u32>,
     /// Set when the runtime failed to allocate inside a promise job; see `track_rejections`.
     memory_exhausted: Cell<bool>,
+    /// Size of the allocation the probe tries: a sixteenth of the memory limit (at most 16 MiB).
+    probe_bytes: usize,
 }
 
 fn entry_bytes(key: &str, value: &Value) -> usize {
@@ -740,6 +743,7 @@ fn execute(job: Job, cancelled: Arc<AtomicBool>, results: mpsc::Receiver<Reply>)
         pending_bytes: Cell::new(0),
         next_id: Cell::new(0),
         memory_exhausted: Cell::new(false),
+        probe_bytes: (job.memory_bytes / 16).clamp(1, MEMORY_PROBE.len()),
     });
     let error = run_script(&job, &shared).err().map(|error| {
         let mut sink = shared.sink.borrow_mut();
@@ -789,19 +793,23 @@ fn run_script(job: &Job, shared: &Rc<Shared>) -> Result<(), ScriptError> {
     match result {
         // The memory is freed again by the time the script is over, so the failure is only
         // visible while it happens; see `track_rejections`.
-        // Both are how a failure without a reason looks: a pending main promise, or a job that
-        // threw `null`.
-        Err(e)
-            if shared.memory_exhausted.get() && (e.message == NEVER_FINISHED || e.message == NON_ERROR) =>
-        {
-            Err(memory_error())
-        }
+        // These are how a failure without a reason looks: a pending main promise, or a script or
+        // job that threw `null` (the driver's wording, or the prelude's for the main promise).
+        Err(e) if shared.memory_exhausted.get() && is_reasonless(&e.message) => Err(memory_error()),
         result => result,
     }
 }
 
-/// Bytes the probe in [`track_rejections`] asks for.
-const MEMORY_PROBE_BYTES: usize = 64 << 10;
+/// What the probe in [`track_rejections`] copies into a new buffer (a prefix of it): zeros in
+/// the binary's zero-initialized data, so that the probe allocates nothing of its own.
+static MEMORY_PROBE: [u8; 16 << 20] = [0; 16 << 20];
+
+fn is_reasonless(message: &str) -> bool {
+    matches!(
+        message,
+        NEVER_FINISHED | NON_ERROR | "threw non-Error value: null" | "threw non-Error value: undefined"
+    )
+}
 
 /// Notes when the runtime ran out of memory inside a promise job. A failed allocation normally
 /// becomes an `InternalError` the driver recognizes, but when the error object cannot be built
@@ -810,17 +818,26 @@ const MEMORY_PROBE_BYTES: usize = 64 << 10;
 /// so the only reliable moment to tell is the rejection itself: a promise rejected with
 /// `null` or `undefined` is a failed allocation only if a small allocation fails right then.
 /// A script that really rejects with `null` finds room, and is not mistaken for one.
+///
+/// Best effort: if the memory was freed before the probe, the old error stays (a pending promise,
+/// or a thrown non-Error); and a script that rejects with `null` on purpose while it is near its
+/// limit can be reported as a memory error. The probe uses the engine's own buffer type, not the
+/// script-visible `ArrayBuffer` global, so a script cannot run code in it.
 fn track_rejections(runtime: &Runtime, shared: &Rc<Shared>) {
     let shared = shared.clone();
     runtime.set_host_promise_rejection_tracker(Some(Box::new(move |ctx, _promise, reason, handled| {
-        if handled || !(reason.is_null() || reason.is_undefined()) {
-            return;
-        }
-        if ctx.eval::<JsValue, _>(format!("new ArrayBuffer({MEMORY_PROBE_BYTES})")).is_err() {
-            let _ = ctx.catch();
-            shared.memory_exhausted.set(true);
+        if !handled && (reason.is_null() || reason.is_undefined()) {
+            probe_memory(&ctx, &shared);
         }
     })));
+}
+
+/// Tries an allocation of a sixteenth of the limit; a failure sets `memory_exhausted`.
+fn probe_memory(ctx: &Ctx<'_>, shared: &Shared) {
+    if ArrayBuffer::new_copy(ctx.clone(), &MEMORY_PROBE[..shared.probe_bytes]).is_err() {
+        let _ = ctx.catch();
+        shared.memory_exhausted.set(true);
+    }
 }
 
 /// Builds the host bridge and evaluates the prelude; returns the prelude's helpers.
@@ -973,16 +990,27 @@ fn names_an_import_until(code: &str, out_of_time: &mut dyn FnMut() -> bool) -> b
     if clock.expired() {
         return false;
     }
+    let Some(chars) = collect_chars(code, &mut clock) else { return false };
+    names_an_import_in(&chars, &mut clock)
+}
+
+/// The characters of `code`, reading the clock as it goes; `None` when it ran out.
+fn collect_chars(code: &str, clock: &mut ScanClock<'_>) -> Option<Vec<char>> {
     let mut chars = Vec::new();
     for (n, c) in code.chars().enumerate() {
         if clock.expired_at(n) {
-            return false;
+            return None;
         }
         chars.push(c);
     }
     // Positions in the text count from the start again.
     clock.next_look = IMPORT_SCAN_POLL;
-    let mut i = if chars.starts_with(&['#', '!']) { skip_line(&chars, 0, &mut clock) } else { 0 };
+    Some(chars)
+}
+
+/// The lexical scan proper, over characters that are already collected.
+fn names_an_import_in(chars: &[char], clock: &mut ScanClock<'_>) -> bool {
+    let mut i = if chars.starts_with(&['#', '!']) { skip_line(chars, 0, clock) } else { 0 };
     let mut previous = None;
     // Open `{` count of each template substitution being lexed.
     let mut substitutions: Vec<u32> = Vec::new();
@@ -992,14 +1020,14 @@ fn names_an_import_until(code: &str, out_of_time: &mut dyn FnMut() -> bool) -> b
         }
         let c = chars[i];
         match c {
-            '/' if chars.get(i + 1) == Some(&'/') => i = skip_line(&chars, i, &mut clock),
-            '/' if chars.get(i + 1) == Some(&'*') => i = skip_block_comment(&chars, i, &mut clock),
+            '/' if chars.get(i + 1) == Some(&'/') => i = skip_line(chars, i, clock),
+            '/' if chars.get(i + 1) == Some(&'*') => i = skip_block_comment(chars, i, clock),
             '\'' | '"' => {
-                i = skip_string(&chars, i, &mut clock);
+                i = skip_string(chars, i, clock);
                 previous = Some(c);
             }
             '`' => {
-                i = template_text(&chars, i + 1, &mut substitutions, &mut clock);
+                i = template_text(chars, i + 1, &mut substitutions, clock);
                 previous = Some(c);
             }
             '{' => {
@@ -1013,7 +1041,7 @@ fn names_an_import_until(code: &str, out_of_time: &mut dyn FnMut() -> bool) -> b
                 match substitutions.last_mut() {
                     Some(0) => {
                         substitutions.pop();
-                        i = template_text(&chars, i + 1, &mut substitutions, &mut clock);
+                        i = template_text(chars, i + 1, &mut substitutions, clock);
                         previous = Some('`');
                         continue;
                     }
@@ -1024,10 +1052,10 @@ fn names_an_import_until(code: &str, out_of_time: &mut dyn FnMut() -> bool) -> b
                 i += 1;
             }
             _ if is_name_start(c) => {
-                let end = name_end(&chars, i, &mut clock);
+                let end = name_end(chars, i, clock);
                 if previous != Some('.')
                     && chars[i..end].iter().copied().eq("import".chars())
-                    && import_head_follows(&chars, end, &mut clock)
+                    && import_head_follows(chars, end, clock)
                 {
                     return !clock.expired();
                 }
@@ -1203,7 +1231,13 @@ fn drive<'js>(
         }
         if let Err(e) = drained {
             return Err(match e.into_value(ctx) {
-                Ok(value) => describe_value(&value),
+                Ok(value) => {
+                    // A job that threw `null` may have failed to allocate; see `track_rejections`.
+                    if value.is_null() || value.is_undefined() {
+                        probe_memory(ctx, shared);
+                    }
+                    describe_value(&value)
+                }
                 Err(e) => from_js_error(Some(ctx), &e, shared),
             });
         }
@@ -1244,7 +1278,7 @@ fn verdict<'js>(
         }
         Some(Err(_)) => {
             let thrown = ctx.catch();
-            let error = describe_thrown(hooks, &thrown);
+            let error = describe_thrown(ctx, hooks, &thrown, shared);
             Err(shared.stopped().unwrap_or(error))
         }
         None => Err(ScriptError::new(ErrorKind::Thrown, "Error", NEVER_FINISHED)),
@@ -1253,7 +1287,12 @@ fn verdict<'js>(
 
 /// Describes what the script threw through the prelude, falling back to reading the value
 /// directly when the prelude's answer is unusable.
-fn describe_thrown<'js>(hooks: &Hooks<'js>, thrown: &JsValue<'js>) -> ScriptError {
+fn describe_thrown<'js>(
+    ctx: &Ctx<'js>,
+    hooks: &Hooks<'js>,
+    thrown: &JsValue<'js>,
+    shared: &Shared,
+) -> ScriptError {
     let described = hooks
         .describe
         .call::<_, String>((thrown.clone(),))
@@ -1262,7 +1301,13 @@ fn describe_thrown<'js>(hooks: &Hooks<'js>, thrown: &JsValue<'js>) -> ScriptErro
         .filter(|error| error.get("name").is_some_and(Value::is_string) && error.get("message").is_some());
     match described {
         Some(error) => script_error(&error),
-        None => describe_value(thrown),
+        None => {
+            // The prelude failing to describe a `null` can be a failed allocation; see `track_rejections`.
+            if thrown.is_null() || thrown.is_undefined() {
+                probe_memory(ctx, shared);
+            }
+            describe_value(thrown)
+        }
     }
 }
 
@@ -1322,7 +1367,13 @@ fn from_js_error(ctx: Option<&Ctx<'_>>, error: &JsError, shared: &Shared) -> Scr
     match error {
         JsError::Allocation => memory_error(),
         JsError::Exception => match ctx {
-            Some(ctx) => describe_value(&ctx.catch()),
+            Some(ctx) => {
+                let thrown = ctx.catch();
+                if thrown.is_null() || thrown.is_undefined() {
+                    probe_memory(ctx, shared);
+                }
+                describe_value(&thrown)
+            }
             None => ScriptError::engine("the script engine failed to start"),
         },
         other => ScriptError::engine(other.to_string()),
@@ -1738,18 +1789,37 @@ mod tests {
         }
     }
 
-    /// A clock that never runs out, counting its readings.
-    fn readings_of(code: &str) -> usize {
-        let mut readings = 0;
-        names_an_import_until(code, &mut || {
-            readings += 1;
-            false
-        });
-        readings
+    /// Readings of a clock that never runs out: of collecting the characters, and of the lexical
+    /// scan over them, counted apart so that one cannot make up for the other.
+    fn readings_of(code: &str) -> (usize, usize) {
+        let (mut collecting, mut scanning) = (0, 0);
+        let mut collected = None;
+        {
+            let mut clock = ScanClock {
+                out_of_time: &mut || {
+                    collecting += 1;
+                    false
+                },
+                next_look: IMPORT_SCAN_POLL,
+                gave_up: false,
+            };
+            collected = collected.or(collect_chars(code, &mut clock));
+        }
+        let chars = collected.expect("a clock that never runs out");
+        let mut clock = ScanClock {
+            out_of_time: &mut || {
+                scanning += 1;
+                false
+            },
+            next_look: IMPORT_SCAN_POLL,
+            gave_up: false,
+        };
+        names_an_import_in(&chars, &mut clock);
+        (collecting, scanning)
     }
 
-    /// One long name, one long run of white space and plain long text: none of them may go
-    /// unpolled, whatever the lexer does in a step.
+    /// One long name, one long run of white space and plain long text: the collection and the
+    /// lexical scan each read the clock about once per `IMPORT_SCAN_POLL` characters.
     #[test]
     fn the_import_scan_reads_the_clock_through_long_names_and_white_space() {
         let polls = (1usize << 20) / IMPORT_SCAN_POLL;
@@ -1759,8 +1829,9 @@ mod tests {
             format!("import{}x", "\n".repeat(1 << 20)),
             " ".repeat(1 << 20),
         ] {
-            let readings = readings_of(&code);
-            assert!(readings >= polls, "{} readings for {} bytes", readings, code.len());
+            let (collecting, scanning) = readings_of(&code);
+            assert!(collecting >= polls - 1, "{collecting} readings collecting {} bytes", code.len());
+            assert!(scanning >= polls - 1, "{scanning} readings scanning {} bytes", code.len());
         }
     }
 

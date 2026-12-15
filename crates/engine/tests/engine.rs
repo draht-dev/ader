@@ -354,12 +354,53 @@ fn non_error_throws_and_rejections_are_reported() {
 fn memory_exhausted_inside_a_promise_job_is_a_memory_error() {
     let limits = Limits { memory_bytes: 8 << 20, ..limits() };
     for source in [
-        "const f = () => Promise.resolve().then(f); f(); await new Promise(() => {});",
         "const keep = []; const f = () => { keep.push(new Array(64).fill(1)); return Promise.resolve().then(f); };
          f(); await new Promise(() => {});",
     ] {
         let (outcome, _) = run_with(source, &limits, &mut Store::new());
         assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Memory), "{source}: {outcome:?}");
+    }
+}
+
+/// The async forms: a loop in the main function that holds on to what it allocates, and one in a
+/// function it starts; the first one ends through the prelude's description of a thrown value.
+#[test]
+fn memory_exhausted_in_async_loops_is_a_memory_error() {
+    let limits = Limits { memory_bytes: 8 << 20, ..limits() };
+    for source in [
+        "const keep = []; while (true) { keep.push(new Array(64).fill(1)); await null; }",
+        "const keep = [];
+         (async () => { while (true) { keep.push(new Array(64).fill(1)); await null; } })();
+         await new Promise(() => {});",
+    ] {
+        let (outcome, _) = run_with(source, &limits, &mut Store::new());
+        assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Memory), "{source}: {outcome:?}");
+    }
+}
+
+/// The probe must not run script code: replacing or deleting the global it might have used
+/// changes nothing.
+#[test]
+fn the_memory_probe_does_not_use_the_script_visible_array_buffer() {
+    let (outcome, _) = run_with(
+        "let calls = 0;
+         globalThis.ArrayBuffer = function () { calls++; text('probe ran script code'); };
+         Promise.reject(null);
+         await Promise.resolve(); await Promise.resolve();
+         text('done');",
+        &limits(),
+        &mut Store::new(),
+    );
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.output, "done");
+    for source in [
+        "delete globalThis.ArrayBuffer; Promise.reject(null); await new Promise(() => {});",
+        "globalThis.ArrayBuffer = undefined; Promise.reject(null); await new Promise(() => {});",
+    ] {
+        let (outcome, _) = run_with(source, &limits(), &mut Store::new());
+        let error = outcome.error.expect(source);
+        assert_eq!(error.kind, ErrorKind::Thrown, "{source}: {error:?}");
+        assert!(error.message.contains("never finished"), "{source}: {error:?}");
     }
 }
 

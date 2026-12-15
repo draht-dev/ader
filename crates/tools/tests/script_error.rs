@@ -3,10 +3,10 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ader_config::Config;
 use ader_engine::{CallContext, Engine, ErrorKind, Host, HostError, Limits, QuickJs, Store};
@@ -47,12 +47,44 @@ impl ToolProvider for Holding {
     }
 }
 
-/// The real host, except that the report of one refused call (`gate.done`) first lets `release`
-/// go and then takes 150 ms: the script thread has long ended while the engine is still busy
-/// reporting, which is exactly where a stop flag set by the engine's own message loop comes too late.
+/// The real host, except for two things.
+///
+/// The report of one refused call (`gate.done`) takes 400 ms: the script thread has long ended
+/// while the engine is still busy reporting, which is where a stop flag set by the engine's own
+/// message loop comes too late.
+///
+/// A held call (`held`) is let go by a watcher as soon as the engine's stop flag is observably
+/// set, or, if it never is, 100 ms after that report began. A correct engine therefore always has
+/// the stop flag set before the held call can look at it, so the body must not run; an engine that
+/// sets the flag late lets the call go first and the body runs.
 struct SlowReport {
     inner: Arc<ToolHost>,
+    held: &'static str,
     release: Mutex<Option<Sender<()>>>,
+    report_began: Mutex<Option<Instant>>,
+}
+
+impl SlowReport {
+    fn new(inner: Arc<ToolHost>, held: &'static str, release: Sender<()>) -> Self {
+        Self { inner, held, release: Mutex::new(Some(release)), report_began: Mutex::new(None) }
+    }
+
+    fn watch(&self, ctx: &CallContext<'_>) {
+        let stopped = || ctx.stop.is_some_and(|flag| flag.load(Ordering::SeqCst));
+        let overdue = || {
+            self.report_began
+                .lock()
+                .unwrap()
+                .is_some_and(|began| began.elapsed() > Duration::from_millis(100))
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !stopped() && !overdue() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if let Some(release) = self.release.lock().unwrap().take() {
+            let _ = release.send(());
+        }
+    }
 }
 
 impl Host for SlowReport {
@@ -62,7 +94,13 @@ impl Host for SlowReport {
         names
     }
     fn call(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError> {
-        self.inner.call(function, args, ctx)
+        if function != self.held {
+            return self.inner.call(function, args, ctx);
+        }
+        std::thread::scope(|scope| {
+            scope.spawn(|| self.watch(ctx));
+            self.inner.call(function, args, ctx)
+        })
     }
     fn call_number(&self) -> Option<u64> {
         self.inner.call_number()
@@ -71,10 +109,8 @@ impl Host for SlowReport {
         if function != "gate.done" {
             return self.inner.call_refused(function, seq, reason);
         }
-        if let Some(release) = self.release.lock().unwrap().take() {
-            let _ = release.send(());
-        }
-        std::thread::sleep(Duration::from_millis(150));
+        *self.report_began.lock().unwrap() = Some(Instant::now());
+        std::thread::sleep(Duration::from_millis(400));
     }
 }
 
@@ -133,7 +169,7 @@ fn a_provider_held_in_its_budget_does_not_write_after_the_script_threw() {
         .with_catalog(Arc::new(catalog.sanitized(&Redactor::default()).unwrap()))
         .unwrap()
         .with_provider(Source::Code, Arc::new(provider));
-    let host = Arc::new(SlowReport { inner: Arc::new(inner), release: Mutex::new(Some(release)) });
+    let host = Arc::new(SlowReport::new(Arc::new(inner), "code.touch", release));
     // The held call must be in `budget` before the script goes on.
     let waiter = std::thread::spawn(move || entered.recv_timeout(Duration::from_secs(30)).unwrap());
     run(host, &script("tools.code.touch({});"));
@@ -148,7 +184,7 @@ fn an_fs_write_waiting_for_the_project_does_not_land_after_the_script_threw() {
         Arc::new(ToolHost::new(dir.path().to_path_buf(), &Config::default(), Redactor::default()).unwrap());
     let (release, release_rx) = channel::<()>();
     let (held, held_rx) = channel::<()>();
-    let host = Arc::new(SlowReport { inner: inner.clone(), release: Mutex::new(Some(release)) });
+    let host = Arc::new(SlowReport::new(inner.clone(), "fs.write", release));
     std::thread::scope(|scope| {
         let project = &*inner;
         scope.spawn(move || {

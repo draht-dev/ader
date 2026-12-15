@@ -118,16 +118,22 @@ At run time, a provider result is cut to `hooks.truncate_kb`; its full text goes
 only while the task's spill budget (256 MiB, shared with `exec` output) has room, else it is cut
 without `full_output`. A result is dropped, and a partial spill file deleted, when the script's
 deadline passes or the task is cancelled. A spill's budget is given back only when its bytes are
-provably gone: ader keeps the file's identity (device and inode), unlinks the name only while it
-still refers to that file, and refunds only when no link is left, so a hard link, a rename or a
-move keeps the bytes charged. At the end of the task ader deletes only the files it made, each by
-that same check, and removes the task directory only if it is empty and still the one ader
-created; a file or directory a program put there stays. The check and the unlink are two steps,
-so a process of the same user that swaps a name between them can still get its file deleted: ader
-does not isolate itself from other processes of the same user with access to the project.
+provably gone: ader keeps the file open, unlinks the name only while it still refers to that
+file, and refunds only when no link is left, so a hard link, a rename or a move keeps the bytes
+charged. The task's spill directory is scratch space: whatever is in it is removed when the task
+ends, and nothing outside it is touched. Links are never followed, neither in the path to the
+directory (a link there means nothing is removed) nor inside it (a link is removed as a link).
 Numbers that spell a registered secret, in either the
 JSON or the JavaScript rendering, are redacted in results, in the audit log and in the generated
 `omitted_bytes`.
+
+A script that runs out of memory is reported as `Memory` (`MemoryLimit`) when the runtime raises
+its out-of-memory error. Inside a promise job the runtime can instead fail with no reason at all
+and leave the script's main promise pending. ader then tries one allocation at the moment of the
+failure (a sixteenth of the limit) and reports `Memory` if it fails. This is best effort: if the
+memory was already freed the older error stays (`never finished` or `threw a non-Error value`),
+and a script that rejects with `null` on purpose while it is close to its limit can be reported
+as `Memory`.
 
 A provider declares how its tools touch the project (`ToolProvider::project_access`): `None`
 (pure metadata such as discovery; no lock), `Read` (the shared project lock, like `fs.read`) or

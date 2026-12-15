@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustix::fs::OFlags;
@@ -93,33 +93,12 @@ impl SpillBudget {
 pub struct TaskSpills {
     root: PathBuf,
     dir: OnceLock<io::Result<PathBuf>>,
-    /// (device, inode) of the directory this task created.
-    dir_id: OnceLock<(u64, u64)>,
-    /// Every file ader made in the directory and has not deleted: the only ones teardown deletes.
-    owned: Mutex<Vec<Owned>>,
     budget: SpillBudget,
-}
-
-/// A file ader made, by name and identity: a name alone can be taken over by a program.
-#[derive(Debug)]
-struct Owned {
-    path: PathBuf,
-    id: (u64, u64),
-}
-
-fn identity(meta: &fs::Metadata) -> (u64, u64) {
-    (meta.dev(), meta.ino())
 }
 
 impl TaskSpills {
     pub fn new(root: &Path) -> Self {
-        Self {
-            root: root.to_owned(),
-            dir: OnceLock::new(),
-            dir_id: OnceLock::new(),
-            owned: Mutex::new(Vec::new()),
-            budget: SpillBudget::new(DEFAULT_SPILL_BUDGET),
-        }
+        Self { root: root.to_owned(), dir: OnceLock::new(), budget: SpillBudget::new(DEFAULT_SPILL_BUDGET) }
     }
 
     fn create_dir(&self) -> io::Result<PathBuf> {
@@ -136,7 +115,6 @@ impl TaskSpills {
             Err(e) if e.kind() == io::ErrorKind::NotFound => create()?,
             result => result?,
         }
-        let _ = self.dir_id.set(identity(&fs::symlink_metadata(&dir)?));
         Ok(dir)
     }
 
@@ -167,27 +145,7 @@ impl TaskSpills {
         let path = self.path()?.join(format!("out-{}.txt", unpredictable_token()));
         let file = open_regular(OpenOptions::new().write(true).create_new(true).mode(0o600), &path)?;
         let rel = self.relative_path(&path).ok_or_else(|| io::Error::other("invalid spill file path"))?;
-        self.own(path, identity(&file.metadata()?));
         Ok((file, rel.to_string_lossy().into_owned()))
-    }
-
-    fn own(&self, path: PathBuf, id: (u64, u64)) {
-        self.owned.lock().unwrap_or_else(PoisonError::into_inner).push(Owned { path, id });
-    }
-
-    /// Takes over a file a trusted writer of this task (the engine's output spill) just made in the
-    /// task directory, so teardown deletes it. Anything else at `path` is not adopted. The name is
-    /// read once: a program that swapped it in the instant between the write and this call is
-    /// outside what ader can tell apart.
-    pub fn adopt(&self, path: &Path) {
-        if self.relative_path(path).is_none() {
-            return;
-        }
-        if let Ok(meta) = fs::symlink_metadata(path) {
-            if meta.is_file() {
-                self.own(path.to_owned(), identity(&meta));
-            }
-        }
     }
 
     /// Deletes the spill `file` (opened by `create_file`) that `relative` named; true only when its
@@ -207,12 +165,7 @@ impl TaskSpills {
             Ok(named) if named.dev() == ours.dev() && named.ino() == ours.ino() => {}
             _ => return false,
         }
-        let gone = fs::remove_file(&path).is_ok() && file.metadata().is_ok_and(|after| after.nlink() == 0);
-        if gone {
-            let id = identity(&ours);
-            self.owned.lock().unwrap_or_else(PoisonError::into_inner).retain(|o| o.id != id);
-        }
-        gone
+        fs::remove_file(&path).is_ok() && file.metadata().is_ok_and(|after| after.nlink() == 0)
     }
 
     /// The space all spill files of this task share.
@@ -227,35 +180,17 @@ impl TaskSpills {
 }
 
 impl Drop for TaskSpills {
-    /// Deletes only what ader made: each owned file whose name still refers to it, then the task
-    /// directory if it is empty and still the one ader created. A file a program put in the
-    /// directory, or a directory it put in its place, stays.
-    ///
-    /// The identity check and the unlink are two steps; a same-user process that swaps the name
-    /// between them can still have its file deleted. ader does not isolate itself from processes of
-    /// the same user with access to the project.
+    /// The task directory is scratch space: all of it is removed, whatever a script put in it.
+    /// Nothing outside it is touched. It is removed only if its path (and the two parents above)
+    /// is still a real directory, not a link, and `remove_dir_all` does not follow links inside
+    /// it: a link is removed as a link. (Since Rust 1.58 `remove_dir_all` is safe against
+    /// links swapped in during the removal on Linux.)
     fn drop(&mut self) {
         // Don't initialize the directory for a task that never used it.
         let Some(Ok(dir)) = self.dir.get() else { return };
-        let Some(dir_id) = self.dir_id.get() else { return };
-        let owned = std::mem::take(&mut *self.owned.lock().unwrap_or_else(PoisonError::into_inner));
-        // Neither the directory nor its two parents may have been swapped for a link: the names
-        // would lead somewhere else.
-        let same_dir = || {
-            dir.ancestors().take(3).all(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()))
-                && fs::symlink_metadata(dir).is_ok_and(|m| identity(&m) == *dir_id)
-        };
-        if !same_dir() {
-            return;
-        }
-        for file in owned {
-            if fs::symlink_metadata(&file.path).is_ok_and(|m| identity(&m) == file.id) {
-                let _ = fs::remove_file(&file.path);
-            }
-        }
-        // Non-recursive: fails while anything else is in the directory.
-        if same_dir() && fs::remove_dir(dir).is_ok() {
-            // Likewise: succeeds only when no other task or unrelated file remains.
+        if self.path().is_ok() {
+            let _ = fs::remove_dir_all(dir);
+            // Non-recursive: succeeds only when no other task or unrelated file remains.
             let _ = fs::remove_dir(spill_dir(&self.root));
         }
     }
