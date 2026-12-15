@@ -9,14 +9,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ader_config::Config;
-use ader_engine::{render, Engine, ErrorKind, Limits, Outcome, Store};
+use ader_engine::{render, Engine, ErrorKind, Limits, Outcome, SpillMask, SpillMaskFactory, Store};
 use ader_hooks::{
     env_credentials, env_secrets, now_rfc3339, state_dir, BudgetState, HostCall, Redactor, StreamMasker,
     TokenBudget,
 };
 use ader_llm::{
-    Billing, LlmError, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage,
-    UsageKnown,
+    Billing, LlmError, Message, Provider, Request, Response, StopReason, StreamEvent, SystemBlock, Tool,
+    ToolUse, Usage, UsageKnown,
 };
 use ader_tools::{SanitizedCatalog, Source, ToolCatalog, ToolHost, ToolProvider};
 use serde_json::{json, Value};
@@ -243,26 +243,25 @@ impl Agent {
         self
     }
 
-    /// The request sink: `request` with every credential masked in every string of the conversation,
-    /// the ids that pair a call with its result included, so that they stay equal. The system text and
-    /// the tool were masked when the catalog was built, and must keep the bytes their hash covers.
+    /// The request sink: `request` with every credential masked in every string it carries and in
+    /// every object key: the model id, the system text, the tool (its schema keys too), the effort,
+    /// the whole conversation. The ids that pair a call with its result are masked the same way, so
+    /// they stay equal. Anything not masked here would be sent as it is.
     fn mask_request(&self, request: &Request) -> Request {
         let mask = |text: &str| self.redactor.redact_str(text).into_owned();
+        let value = |v: &Value| {
+            let mut v = v.clone();
+            self.redactor.redact_value(&mut v);
+            v
+        };
         let messages = request
             .messages
             .iter()
             .map(|message| match message {
                 Message::User { text, cache } => Message::User { text: mask(text), cache: *cache },
-                Message::Assistant { blocks } => Message::Assistant {
-                    blocks: blocks
-                        .iter()
-                        .cloned()
-                        .map(|mut block| {
-                            self.redactor.redact_strings(&mut block);
-                            block
-                        })
-                        .collect(),
-                },
+                Message::Assistant { blocks } => {
+                    Message::Assistant { blocks: blocks.iter().map(value).collect() }
+                }
                 Message::ToolResult { tool_use_id, content, is_error, cache } => Message::ToolResult {
                     tool_use_id: mask(tool_use_id),
                     content: mask(content),
@@ -271,7 +270,22 @@ impl Agent {
                 },
             })
             .collect();
-        Request { messages, ..request.clone() }
+        Request {
+            model: mask(&request.model),
+            system: request
+                .system
+                .iter()
+                .map(|b| SystemBlock { text: mask(&b.text), cache: b.cache })
+                .collect(),
+            tool: Tool {
+                name: mask(&request.tool.name),
+                description: mask(&request.tool.description),
+                input_schema: value(&request.tool.input_schema),
+            },
+            messages,
+            effort: request.effort.as_deref().map(mask),
+            ..request.clone()
+        }
     }
 
     /// `event` with every configured credential replaced. Text deltas are masked on their way in
@@ -512,6 +526,10 @@ impl Agent {
             spill_dir: PathBuf::new(),
             // What is left of the task's allowance; every run subtracts what it wrote.
             spill_bytes: self.spill_allowance,
+            spill_mask: {
+                let redactor = self.redactor.clone();
+                Some(SpillMaskFactory::new(move || Box::new(SpillMasker(StreamMasker::new(&redactor)))))
+            },
         };
         let budget = TokenBudget::new(config.budget.tokens);
         let mut store = Store::new();
@@ -981,6 +999,19 @@ fn stop_reason_name(reason: &StopReason) -> String {
         StopReason::Refusal => "refusal".into(),
         StopReason::PauseTurn => "pause_turn".into(),
         StopReason::Other(other) => other.clone(),
+    }
+}
+
+/// The engine's spill file, masked as it is written (a key can straddle two pieces).
+struct SpillMasker(StreamMasker);
+
+impl SpillMask for SpillMasker {
+    fn push(&mut self, text: &str) -> String {
+        self.0.push(text)
+    }
+
+    fn finish(&mut self) -> String {
+        self.0.finish()
     }
 }
 

@@ -20,8 +20,8 @@ pub use pipeline::{
     MAX_PENDING_CALLS,
 };
 pub use redact::{
-    credential_values, env_credentials, env_secrets, is_private_env_name, is_secret_name, KeyCollision,
-    Redactor, StreamMasker, CREDENTIAL_VARS, MARKER, MIN_CREDENTIAL_BYTES,
+    credential_values, env_credentials, env_secrets, is_private_env_name, is_secret_name, ByteMasker,
+    KeyCollision, Redactor, StreamMasker, CREDENTIAL_VARS, MARKER, MIN_CREDENTIAL_BYTES,
 };
 pub use state::{
     open_nonblocking, open_regular, spill_dir, state_dir, SpillBudget, TaskSpills, DEFAULT_SPILL_BUDGET,
@@ -147,7 +147,7 @@ mod tests {
     fn pipeline(dir: &std::path::Path, truncate_kb: u64) -> Pipeline {
         Pipeline::new(
             dir,
-            Redactor::new(["topsecret-value".to_string()]),
+            Redactor::new(["topsecret-value-0123456789".to_string()]),
             Some(AuditLog::new(dir)),
             truncate_kb,
         )
@@ -213,7 +213,7 @@ mod tests {
     fn runs_in_order_and_redacts_before_truncating_and_logging() {
         let dir = tempfile::tempdir().unwrap();
         let steps = RefCell::new(Vec::new());
-        let text = format!("{}topsecret-value{}", "a".repeat(1020), "b".repeat(3000));
+        let text = format!("{}topsecret-value-0123456789{}", "a".repeat(1020), "b".repeat(3000));
         let fields = [TruncateField { field: "out", prefix: "" }];
         let pipeline = pipeline(dir.path(), 1);
         let result = pipeline
@@ -241,7 +241,7 @@ mod tests {
         let full_path = dir.path().join(result["full_output"].as_str().unwrap());
         assert!(result["full_output"].as_str().unwrap().starts_with(".ader/tmp/"));
         let full = fs::read_to_string(&full_path).unwrap();
-        assert!(!full.contains("topsecret-value"));
+        assert!(!full.contains("topsecret-value-0123456789"));
         assert!(full.contains("[redacted]"));
         assert_eq!(result["omitted_bytes"].as_u64().unwrap() as usize, full.len() - kept.len());
         assert_eq!(log_lines(dir.path())[0]["outcome"], "ok");
@@ -252,8 +252,8 @@ mod tests {
     #[test]
     fn errors_are_redacted() {
         let dir = tempfile::tempdir().unwrap();
-        let mut e = HostError::new("failed with topsecret-value");
-        e.fields.insert("detail".into(), json!("topsecret-value"));
+        let mut e = HostError::new("failed with topsecret-value-0123456789");
+        e.fields.insert("detail".into(), json!("topsecret-value-0123456789"));
         let err = pipeline(dir.path(), 1)
             .run(&call(&[]), || Ok(()), |()| Ok(()), |()| Err::<Value, _>(e))
             .unwrap_err();
@@ -315,10 +315,10 @@ mod tests {
     #[test]
     fn the_audit_function_field_is_redacted_on_its_own() {
         let dir = tempfile::tempdir().unwrap();
-        let c = Call { function: "mcp.topsecret-value.go", log_args: Value::Null, truncate: &[] };
+        let c = Call { function: "mcp.topsecret-value-0123456789.go", log_args: Value::Null, truncate: &[] };
         let _ = pipeline(dir.path(), 1).run(&c, || Ok(()), |()| Ok(()), |()| Ok(json!(1)));
         let raw = fs::read_to_string(dir.path().join(".ader/audit.jsonl")).unwrap();
-        assert!(!raw.contains("topsecret-value") && raw.contains("mcp.[redacted].go"), "{raw}");
+        assert!(!raw.contains("topsecret-value-0123456789") && raw.contains("mcp.[redacted].go"), "{raw}");
     }
 
     #[test]
@@ -327,13 +327,13 @@ mod tests {
         // A secret made of key characters passes the character check and must fail the key check.
         let p = Pipeline::new(
             dir.path(),
-            Redactor::new(["abcdefgh".to_string()]),
+            Redactor::new(["abcdefgh-0123456789".to_string()]),
             Some(AuditLog::new(dir.path())),
             1,
         );
         let ran = RefCell::new(false);
         for fields in [
-            [TruncateField { field: "out", prefix: "abcdefgh" }],
+            [TruncateField { field: "out", prefix: "abcdefgh-0123456789" }],
             [TruncateField { field: "out", prefix: "bad-prefix" }],
             [TruncateField { field: "", prefix: "" }],
         ] {
@@ -357,13 +357,13 @@ mod tests {
     #[test]
     fn a_truncation_field_named_after_a_secret_is_still_cut() {
         let dir = tempfile::tempdir().unwrap();
-        let name = "key-topsecret-value";
+        let name = "key-topsecret-value-0123456789";
         let fields = [TruncateField { field: name, prefix: "" }];
         let result = pipeline(dir.path(), 1)
             .run(&call(&fields), || Ok(()), |()| Ok(()), |()| Ok(json!({ name: "z".repeat(222_222) })))
             .unwrap();
         let text = result.to_string();
-        assert!(!text.contains("topsecret-value") && text.len() < 4096, "{} bytes", text.len());
+        assert!(!text.contains("topsecret-value-0123456789") && text.len() < 4096, "{} bytes", text.len());
         assert_eq!(result["truncated"], true);
         assert_eq!(result["key-[redacted]"].as_str().unwrap().len(), 1024);
     }
@@ -375,7 +375,7 @@ mod tests {
         let err = pipeline(dir.path(), 1)
             .run_prepared::<()>(
                 "t.f",
-                || panic!("payload topsecret-value"),
+                || panic!("payload topsecret-value-0123456789"),
                 || {
                     *ran.borrow_mut() = true;
                     Ok(())
@@ -402,8 +402,13 @@ mod tests {
     fn finished_calls_are_handed_out_once_redacted_and_capped() {
         let dir = tempfile::tempdir().unwrap();
         let hooks = ader_config::Hooks { log: false, truncate_kb: 1, hint: true };
-        let p = Pipeline::from_config(dir.path(), &hooks, Redactor::new(["topsecret-value".to_string()]));
-        let secret = Call { function: "t.f", log_args: json!({"path": "topsecret-value"}), truncate: &[] };
+        let p = Pipeline::from_config(
+            dir.path(),
+            &hooks,
+            Redactor::new(["topsecret-value-0123456789".to_string()]),
+        );
+        let secret =
+            Call { function: "t.f", log_args: json!({"path": "topsecret-value-0123456789"}), truncate: &[] };
         let blocked = p.run(&secret, || Err::<(), _>(violation().into()), |()| Ok(()), |()| Ok(json!(1)));
         assert!(blocked.is_err());
         let (calls, dropped) = p.take_calls();
@@ -428,7 +433,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = pipeline(dir.path(), 1);
         let big = Call { function: "t.f", log_args: json!({"text": "a".repeat(5000)}), truncate: &[] };
-        let secret = Call { function: "t.f", log_args: json!({"path": "topsecret-value"}), truncate: &[] };
+        let secret =
+            Call { function: "t.f", log_args: json!({"path": "topsecret-value-0123456789"}), truncate: &[] };
         for c in [&big, &secret] {
             p.run(c, || Ok(()), |()| Ok(()), |()| Ok(json!(1))).unwrap();
         }

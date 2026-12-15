@@ -1853,3 +1853,90 @@ fn script_events_and_the_budget_text_are_masked() {
     let all = everything(&run, &h);
     assert!(!all.contains(KEY_OTHER), "{all}");
 }
+
+// ---- round 3: one rule at the sinks ----
+
+#[test]
+fn a_credential_in_the_model_id_or_an_allowed_path_reaches_no_request() {
+    let mut h = two_keys();
+    h.config.model.use_ = format!("anthropic/claude-{KEY_OTHER}");
+    h.config.allow.read = vec![format!("docs-{KEY_ACTIVE}")];
+    let run = h.run(vec![ok(done("fine"))]);
+    let sent = format!("{:?}", run.requests);
+    assert!(!sent.contains(KEY_ACTIVE) && !sent.contains(KEY_OTHER), "{sent}");
+    assert!(sent.contains("docs-[redacted]"), "the allowed path is still described: {sent}");
+    let all = everything(&run, &h);
+    assert!(!all.contains(KEY_ACTIVE) && !all.contains(KEY_OTHER), "{all}");
+}
+
+#[test]
+fn a_credential_used_as_a_tool_input_property_name_is_masked_in_the_replay_and_the_log() {
+    let h = two_keys();
+    let first = response(
+        "",
+        vec![tool_use("t1", "codemode", json!({"code": "return 1", KEY_OTHER: "payload"}))],
+        StopReason::ToolUse,
+        usage(100, 10),
+    );
+    let run = h.run(vec![ok(first), ok(done("done"))]);
+    let sent = format!("{:?}", run.requests);
+    assert!(!sent.contains(KEY_OTHER), "{sent}");
+    let all = everything(&run, &h);
+    assert!(!all.contains(KEY_OTHER), "{all}");
+}
+
+#[test]
+fn protocol_words_are_never_masked_even_when_a_heuristic_secret_equals_one() {
+    let words = ["reasoning_details", "invalid_request_error", "authentication_error"];
+    let mut h = Harness::new();
+    h.redactor = Some(Redactor::with_credentials(words.map(str::to_owned), []));
+    let mut first = script("t1", "return 1");
+    first.blocks.push(json!({"type": "reasoning", "reasoning_details": [{"type": "reasoning.text", "text": "invalid_request_error"}]}));
+    let run = h.run(vec![ok(first), ok(done("done"))]);
+    let sent = format!("{:?}", run.requests[1].messages);
+    assert!(sent.contains("reasoning_details") && sent.contains("invalid_request_error"), "{sent}");
+    assert!(!sent.contains("[redacted]"), "{sent}");
+    // The call and its result still pair.
+    let result_id = last_tool_results(&run.requests[1])[0].0.to_owned();
+    assert_eq!(result_id, "t1");
+}
+
+/// Every file below `dir`, with its bytes.
+fn files_below(dir: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&d) else { continue };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if let Ok(bytes) = fs::read(&p) {
+                out.push((p, bytes));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn the_spill_file_of_a_long_script_output_never_holds_a_credential() {
+    let h = two_keys();
+    // Longer than the output cap, with the key in the cut part and straddling a piece boundary.
+    let (head, tail) = KEY_OTHER.split_at(7);
+    let code = format!(
+        "text('a'.repeat(200000)); text('{KEY_ACTIVE}'); text('b'.repeat(1000) + '{head}' + '{tail}' + 'c'.repeat(100)); text('{KEY_OTHER}')"
+    );
+    let run = h.run(vec![ok(script("t1", &code)), ok(done("done"))]);
+    assert_eq!(run.report.exit, Exit::Ok, "{:?}", run.report);
+    let spilled: Vec<_> = files_below(&h.path().join(".ader"))
+        .into_iter()
+        .filter(|(p, _)| p.to_string_lossy().contains("tmp"))
+        .collect();
+    assert!(!spilled.is_empty(), "the output was expected to spill");
+    for (path, bytes) in &spilled {
+        let text = String::from_utf8_lossy(bytes);
+        assert!(!text.contains(KEY_ACTIVE) && !text.contains(KEY_OTHER), "{}", path.display());
+    }
+    assert!(spilled.iter().any(|(_, b)| String::from_utf8_lossy(b).contains("[redacted]")));
+}

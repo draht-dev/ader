@@ -1801,14 +1801,27 @@ fn run_with_descriptor(
     args: &[&str],
     envs: &[(&str, &str)],
 ) -> (Output, Vec<String>) {
-    let file = dir.join("handover");
+    run_with_handover(dir, "handover", entries, args, envs)
+}
+
+/// As `run_with_descriptor`; a `name` ending in `.file` hands the entries over as a regular file
+/// on descriptor 3 (which a program could read again from the start), any other as a pipe.
+#[cfg(target_os = "linux")]
+fn run_with_handover(
+    dir: &Path,
+    name: &str,
+    entries: &[u8],
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> (Output, Vec<String>) {
+    let file = dir.join(name);
     fs::write(&file, entries).unwrap();
     let mut cmd = Command::new("bash");
     cmd.current_dir(dir)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .envs(envs.iter().copied())
-        .args(["-c", r#"exec 3< <(cat "$1"); shift; ADER_CREDENTIALS_FD=3 exec "$@""#, "bash", "handover"])
+        .args(["-c", r#"case $1 in *.file) exec 3<"$1";; *) exec 3< <(cat "$1");; esac; shift; ADER_CREDENTIALS_FD=3 exec "$@""#, "bash", name])
         .arg(env!("CARGO_BIN_EXE_ader"))
         .args(args)
         .stdin(Stdio::null())
@@ -1995,4 +2008,80 @@ fn a_program_started_by_exec_sees_nothing_of_the_descriptor_handover() {
         assert!(!result.contains(SINK_KEY) && !result.contains("ANTHROPIC"), "{backend}: {result}");
         assert!(!result.contains("ADER_CREDENTIALS_FD"), "{backend}: {result}");
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_descriptor_that_can_be_read_again_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = mock(vec![]);
+    let entries = format!("ANTHROPIC_API_KEY={SINK_KEY}\0ANTHROPIC_BASE_URL={}\0", api.url);
+    let (out, _) = run_with_handover(dir.path(), "handover.file", entries.as_bytes(), &["-p", "go"], &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("ADER_CREDENTIALS_FD: ") && err.contains("pipe"), "{err}");
+    assert!(!err.contains(SINK_KEY));
+    assert!(api.bodies.lock().unwrap().is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_ambiguous_or_foreign_handover_ends_the_run_and_an_empty_one_is_no_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = format!("ANTHROPIC_API_KEY={SINK_KEY}\0");
+    for (why, bytes) in [
+        ("a name twice", format!("{key}{key}")),
+        ("a name outside the allowlist", format!("{key}PATH=/tmp\0")),
+        ("a name outside the allowlist, LD_PRELOAD", format!("{key}LD_PRELOAD=/x\0")),
+    ] {
+        let (out, _) = run_with_descriptor(dir.path(), bytes.as_bytes(), &["-p", "go"], &[]);
+        assert_eq!(out.status.code(), Some(1), "{why}: {}", stderr(&out));
+        assert!(stderr(&out).contains("ADER_CREDENTIALS_FD: "), "{why}: {}", stderr(&out));
+        assert!(!stderr(&out).contains(SINK_KEY), "{why}");
+    }
+    let (out, _) = run_with_descriptor(dir.path(), b"", &["-p", "go"], &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("ANTHROPIC_API_KEY"), "no credentials: {}", stderr(&out));
+    assert!(!stderr(&out).contains("ADER_CREDENTIALS_FD: "), "{}", stderr(&out));
+}
+
+#[test]
+fn a_credential_equal_to_a_protocol_word_is_refused_and_a_short_heuristic_secret_is_not_masked() {
+    let dir = tempfile::tempdir().unwrap();
+    for word in ["reasoning_details", "invalid_request_error"] {
+        let api = mock(vec![]);
+        let out =
+            with_mock(dir.path(), &api).env("OPENAI_API_KEY", word).args(["-p", "go"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{word}");
+        assert!(
+            stderr(&out).contains("OPENAI_API_KEY") && stderr(&out).contains("structure"),
+            "{}",
+            stderr(&out)
+        );
+        assert!(!stderr(&out).contains(word));
+        assert!(api.bodies.lock().unwrap().is_empty());
+    }
+    // DEMO_TOKEN looks like a secret but is shorter than a credential can be: it is left alone.
+    let api = mock(vec![text_reply("tell demo-abc123", 10)]);
+    let out = with_mock(dir.path(), &api)
+        .env("DEMO_TOKEN", "demo-abc123")
+        .args(["-p", "say demo-abc123"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("demo-abc123"), "{}", stdout(&out));
+    assert!(api.bodies.lock().unwrap()[0].to_string().contains("say demo-abc123"));
+}
+
+#[test]
+fn an_rpc_error_code_keeps_its_name_when_a_secret_looks_like_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = mock(vec![]);
+    let mut cmd = with_mock(dir.path(), &api);
+    cmd.env("DEMO_TOKEN", "invalid_request").args(["--mode", "rpc", "--no-session"]);
+    let mut rpc = Rpc::spawn(cmd);
+    rpc.send(r#"{"id":"p1","type":"prompt","message":"   "}"#);
+    let reply = rpc.response("p1");
+    assert_eq!(reply["success"], false, "{reply}");
+    assert_eq!(reply["code"], "invalid_request", "{reply}");
 }

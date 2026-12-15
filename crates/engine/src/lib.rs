@@ -55,6 +55,35 @@ impl HostError {
     }
 }
 
+/// Masks what is written to a spill file, piece by piece: a secret can straddle two pieces, so
+/// an implementation holds back what might still turn into one. One instance per run.
+pub trait SpillMask {
+    /// The part of the text so far that is final, masked.
+    fn push(&mut self, text: &str) -> String;
+    /// What is still held back, masked; the run is over.
+    fn finish(&mut self) -> String;
+}
+
+/// Makes the [`SpillMask`] of one run.
+#[derive(Clone)]
+pub struct SpillMaskFactory(std::sync::Arc<dyn Fn() -> Box<dyn SpillMask> + Send + Sync>);
+
+impl SpillMaskFactory {
+    pub fn new(make: impl Fn() -> Box<dyn SpillMask> + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(make))
+    }
+
+    pub(crate) fn make(&self) -> Box<dyn SpillMask> {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for SpillMaskFactory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SpillMaskFactory")
+    }
+}
+
 /// Resource limits for one script run.
 #[derive(Debug, Clone)]
 pub struct Limits {
@@ -70,6 +99,9 @@ pub struct Limits {
     /// The most this run may write to its spill file, output and error text together. At the
     /// limit the file is closed where it is. `0` writes no spill file.
     pub spill_bytes: u64,
+    /// Masks the spill file as it is written, so that a secret in the output is never on disk.
+    /// `None` writes the text as it is.
+    pub spill_mask: Option<SpillMaskFactory>,
 }
 
 /// JSON values kept between scripts (`store` / `load` in the script).

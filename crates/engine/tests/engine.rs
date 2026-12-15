@@ -69,6 +69,7 @@ fn limits() -> Limits {
         output_bytes: 64 << 10,
         spill_dir: spill_dir(),
         spill_bytes: u64::MAX,
+        spill_mask: None,
     }
 }
 

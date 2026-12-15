@@ -5,6 +5,8 @@
 #   openrouter/<vendor>/<id>        OPENROUTER_API_KEY, OPENROUTER_BASE_URL optional
 #   openai-compat/<id>              OPENAI_COMPAT_BASE_URL (llama.cpp, vLLM, Ollama /v1), OPENAI_COMPAT_API_KEY optional
 
+. "${BASH_SOURCE[0]%/*}/handover.sh"   # the one parser of the credential handover (HANDOVER_NAMES, handover_read)
+
 # Model argument (<model>[:level]) without the level. A trailing :low..max, :off or :minimal is the thinking level;
 # any other colon belongs to the model id (OpenRouter has ids such as vendor/model:free).
 model_without_level() {
@@ -123,9 +125,9 @@ kit_enter() {
   if kit_env_within "${CLEAN_NAMES[@]}" "${RUNNER_NAMES[@]}" "${AGENT_PLAIN_NAMES[@]}" "${CHECK_NAMES[@]}" ADER_KIT_REEXEC; then
     unset ADER_KIT_REEXEC
     if { : <&7; } 2>/dev/null; then
-      while IFS= read -r -d '' e <&7; do [ -n "$e" ] && KIT_SECRETS+=("$e"); done
-      # A last entry without its NUL is what a writer that died half way leaves: not a smaller set of credentials.
-      [ -z "$e" ] || { echo "$self: the credential handover ends in the middle of an entry, not starting" >&2; exit 125; }
+      # A handover that is cut off, repeats a name or carries a foreign one is not a smaller set of credentials: stop.
+      handover_read 7 || { echo "$self: the credential handover is refused (${HANDOVER_WHY}), not starting" >&2; exit 125; }
+      KIT_SECRETS=(${HANDOVER_ENTRIES[@]+"${HANDOVER_ENTRIES[@]}"})
     fi
     # Only 0-2 stay: no pipe (this one, or the copy bash makes for the process substitution) goes on to the children.
     for e in /proc/$$/fd/*; do
@@ -137,7 +139,9 @@ kit_enter() {
   [ -z "${ADER_KIT_REEXEC+x}" ] || { echo "$self: cannot start from a clean environment" >&2; exit 1; }
   [ -z "$model" ] || kit_collect_secrets "$model"
   _OUT=(-i); _pick "${CLEAN_NAMES[@]}" ${!LC_@} "${RUNNER_NAMES[@]}" "${AGENT_PLAIN_NAMES[@]}" "${CHECK_NAMES[@]}"
-  exec env "${_OUT[@]}" ADER_KIT_REEXEC=1 bash "$self" "$@" 7< <(printf '%s\0' ${KIT_SECRETS[@]+"${KIT_SECRETS[@]}"})
+  # exec -c: the env process itself starts with an empty environment, so the exported credentials of this process are not in
+  # its /proc/<pid>/environ for the instant before it execs bash; env then sets the allowlist.
+  exec -c env "${_OUT[@]}" ADER_KIT_REEXEC=1 bash "$self" "$@" 7< <(printf '%s\0' ${KIT_SECRETS[@]+"${KIT_SECRETS[@]}"})
 }
 
 # provider_env_check on the held credentials, in a subshell: they are exported only there.

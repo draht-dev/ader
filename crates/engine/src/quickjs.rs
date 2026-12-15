@@ -85,6 +85,7 @@ impl Engine for QuickJs {
             output_cap,
             spill_dir: limits.spill_dir.clone(),
             spill_bytes: limits.spill_bytes,
+            spill_mask: limits.spill_mask.clone(),
             store: store.clone(),
             host: host.clone(),
             calls: calls.clone(),
@@ -235,6 +236,7 @@ struct Job {
     output_cap: usize,
     spill_dir: PathBuf,
     spill_bytes: u64,
+    spill_mask: Option<crate::SpillMaskFactory>,
     store: Store,
     calls: mpsc::Sender<Msg>,
 }
@@ -339,7 +341,12 @@ impl Shared {
 fn execute(job: Job, cancelled: Arc<AtomicBool>) -> Done {
     let store_bytes = job.store.iter().map(|(key, value)| entry_bytes(key, value)).sum();
     let shared = Rc::new(Shared {
-        sink: RefCell::new(Sink::new(job.output_cap, job.spill_dir.clone(), job.spill_bytes)),
+        sink: RefCell::new(Sink::new(
+            job.output_cap,
+            job.spill_dir.clone(),
+            job.spill_bytes,
+            job.spill_mask.clone(),
+        )),
         store: RefCell::new(job.store.clone()),
         store_bytes: Cell::new(store_bytes),
         expired: Arc::new(AtomicBool::new(false)),

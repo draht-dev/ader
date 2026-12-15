@@ -41,11 +41,11 @@ impl Session {
         self.path.as_deref()
     }
 
-    /// Appends one line with every string value redacted; field names are ader's own and stay. After the first failure the log is
+    /// Appends one line with every string, object key and number that holds a credential redacted (ader's own words are shorter than a credential or listed as protocol words, so they stay). After the first failure the log is
     /// dropped and later calls succeed silently, so the caller reports the problem once.
     pub fn write(&mut self, mut line: Value) -> io::Result<()> {
         let Some(file) = self.file.as_mut() else { return Ok(()) };
-        self.redactor.redact_strings(&mut line);
+        self.redactor.redact_value(&mut line);
         let mut text = line.to_string();
         text.push('\n');
         let result = file.write_all(text.as_bytes());
@@ -84,18 +84,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_secret_that_equals_a_field_name_masks_values_only() {
+    fn a_credential_is_masked_as_a_key_and_as_a_value_and_ader_s_own_words_stay() {
         let dir = tempfile::tempdir().unwrap();
-        let redactor = Redactor::new(["tool_use_id".to_owned(), "cache_hit_rate".to_owned()]);
+        let key = "sk-session-key-0123456789";
+        let redactor = Redactor::with_credentials([], [key.to_owned()]);
         let mut session = Session::create(dir.path(), redactor).unwrap();
         session
-            .write(json!({"type": "tool_result", "tool_use_id": "t1", "content": "see tool_use_id and cache_hit_rate", "n": 1}))
+            .write(json!({"type": "tool_result", "tool_use_id": "t1", "content": format!("see {key}"),
+                          "input": {key: 1, "reasoning_details": []}, "n": 1}))
             .unwrap();
         let text = std::fs::read_to_string(session.path().unwrap()).unwrap();
         let line: Value = serde_json::from_str(text.trim()).unwrap();
         assert_eq!(
             line,
-            json!({"type": "tool_result", "tool_use_id": "t1", "content": "see [redacted] and [redacted]", "n": 1})
+            json!({"type": "tool_result", "tool_use_id": "t1", "content": "see [redacted]",
+                   "input": {"[redacted]": 1, "reasoning_details": []}, "n": 1})
         );
     }
 }

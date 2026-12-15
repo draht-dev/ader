@@ -8,6 +8,7 @@
 
 use std::ffi::OsString;
 use std::io::Read;
+use std::os::unix::fs::FileTypeExt;
 use std::sync::OnceLock;
 
 /// The shortest provider credential ader accepts and masks. A shorter value would mask ordinary
@@ -24,72 +25,166 @@ pub const CREDENTIAL_VARS: [&str; 5] = [
     "OPENAI_COMPAT_API_KEY",
 ];
 
+/// The base URLs and proxy settings a launcher may hand over besides the keys. A handover entry
+/// outside [`CREDENTIAL_VARS`] and this list is refused. The evals kit keeps the same list in
+/// `evals/spike0/lib/handover.sh`; a test compares them.
+pub const HANDOVER_OTHER: [&str; 12] = [
+    "ANTHROPIC_BASE_URL",
+    "OPENAI_BASE_URL",
+    "OPENROUTER_BASE_URL",
+    "OPENAI_COMPAT_BASE_URL",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+];
+
+/// Words of the protocols ader speaks and of its own schemas that are at least
+/// [`MIN_CREDENTIAL_BYTES`] long: record, block and event types, error codes, field names of the
+/// provider APIs and of ader's records. Masking one of them would rewrite structure (a
+/// `reasoning_details` key lost from a replayed block breaks OpenRouter's reasoning replay), so a
+/// provider credential equal to one is refused at startup and a heuristic secret equal to one is
+/// not masked. A test reads the sources and fails for a word of this shape that is missing here.
+pub const PROTOCOL_WORDS: &[&str] = &[
+    "ProviderDisabled",
+    "additionalProperties",
+    "authentication_error",
+    "cache_write_tokens",
+    "completion_tokens",
+    "cost_unknown_calls",
+    "declaration_tokens",
+    "discarded_changes",
+    "enforced_spend_limit_reached",
+    "exclusiveMaximum",
+    "exclusiveMinimum",
+    "host_calls_dropped",
+    "insufficient_quota",
+    "invalid_request_error",
+    "max_completion_tokens",
+    "max_output_tokens",
+    "overloaded_error",
+    "permission_error",
+    "prompt_cache_hit_tokens",
+    "prompt_tokens_details",
+    "rate_limit_error",
+    "reasoning_details",
+    "reasoning_effort",
+    "truncated_fields",
+];
+
 /// Holds the number of the descriptor the credentials arrive on; never a credential itself.
 pub const FD_VAR: &str = "ADER_CREDENTIALS_FD";
 
-static HELD: OnceLock<Vec<(String, String)>> = OnceLock::new();
+static HELD: OnceLock<Handover> = OnceLock::new();
 
-/// `NAME=value` entries, each ended by a NUL byte. A last entry without its NUL (a writer that
-/// died half way) is an error, as is an entry that is not `NAME=value` or not UTF-8: a partial
-/// handover must not be taken for a complete one.
-pub fn parse(bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
-    if bytes.last().is_some_and(|&b| b != 0) {
-        return Err("the credential entries end in the middle of an entry".into());
+/// A validated handover: every name once, from the allowed names, every value UTF-8. The
+/// provider's lookup ([`var`]) and the redactor's secret list ([`vars`]) both read this one map,
+/// so they cannot disagree about a name that was given twice.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Handover {
+    entries: Vec<(String, String)>,
+}
+
+impl Handover {
+    /// `NAME=value` entries, each ended by a NUL byte; an empty input is no credentials. A last
+    /// entry without its NUL (a writer that died half way), an entry that is not `NAME=value`, a
+    /// name outside [`CREDENTIAL_VARS`] and [`HANDOVER_OTHER`], a name given twice and a value
+    /// that is not UTF-8 are errors: a partial or ambiguous handover must not pass for a complete
+    /// one. Empty entries (a bare NUL) are skipped, as the shell parsers do.
+    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.last().is_some_and(|&b| b != 0) {
+            return Err("the credential entries end in the middle of an entry".into());
+        }
+        let mut entries: Vec<(String, String)> = Vec::new();
+        for raw in bytes.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+            let entry = std::str::from_utf8(raw).map_err(|_| "a credential entry is not UTF-8".to_owned())?;
+            let (name, value) =
+                entry.split_once('=').ok_or_else(|| "a credential entry is not NAME=value".to_owned())?;
+            if !CREDENTIAL_VARS.contains(&name) && !HANDOVER_OTHER.contains(&name) {
+                return Err(format!("`{name}` is not a variable a handover may carry"));
+            }
+            if entries.iter().any(|(n, _)| n == name) {
+                return Err(format!("`{name}` is given twice"));
+            }
+            entries.push((name.to_owned(), value.to_owned()));
+        }
+        Ok(Self { entries })
     }
-    let mut out = Vec::new();
-    for raw in bytes.split(|&b| b == 0).filter(|e| !e.is_empty()) {
-        let entry = std::str::from_utf8(raw).map_err(|_| "a credential entry is not UTF-8".to_owned())?;
-        let valid = entry.split_once('=').filter(|(name, _)| {
-            name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        });
-        let (name, value) = valid.ok_or_else(|| "a credential entry is not NAME=value".to_owned())?;
-        out.push((name.to_owned(), value.to_owned()));
+
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.entries.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
     }
-    Ok(out)
+
+    pub fn entries(&self) -> &[(String, String)] {
+        &self.entries
+    }
 }
 
 /// Reads the descriptor `fd` to its end and holds what it carried for [`var`] and [`vars`].
-/// Reached through `/proc/self/fd`, because closing a descriptor by number needs `unsafe`; the
-/// pipe is at its end afterwards and its writer is gone.
+///
+/// Only a pipe or FIFO is accepted: a regular file or memfd could be read again from its start
+/// by every program that inherits the descriptor, whereas a pipe that was read to its end holds
+/// nothing for them. Closing a descriptor by number, or marking it close-on-exec, needs `unsafe`
+/// in every API available here (`rustix::io::close`, `BorrowedFd::borrow_raw`), which the
+/// workspace forbids; so the drained pipe stays open and, being empty with its writer gone,
+/// gives its heirs zero bytes. Reached through `/proc/self/fd`.
 pub fn install_from_fd(fd: i32) -> Result<(), String> {
+    let path = format!("/proc/self/fd/{fd}");
+    let kind = std::fs::metadata(&path)
+        .map_err(|e| format!("cannot look at the credential descriptor {fd}: {e}"))?;
+    if !kind.file_type().is_fifo() {
+        return Err(format!(
+            "the credential descriptor {fd} must be a pipe or FIFO, not a file that can be read again"
+        ));
+    }
     let mut bytes = Vec::new();
-    std::fs::File::open(format!("/proc/self/fd/{fd}"))
+    std::fs::File::open(&path)
         .and_then(|mut f| f.read_to_end(&mut bytes))
         .map_err(|e| format!("cannot read the credential descriptor {fd}: {e}"))?;
-    install(parse(&bytes)?)
+    install(Handover::parse(&bytes)?)
 }
 
-/// Holds `entries`; only the first call can.
-pub fn install(entries: Vec<(String, String)>) -> Result<(), String> {
-    HELD.set(entries).map_err(|_| "the credentials were already installed".to_owned())
+/// Holds `handover`; only the first call can.
+pub fn install(handover: Handover) -> Result<(), String> {
+    HELD.set(handover).map_err(|_| "the credentials were already installed".to_owned())
 }
 
 /// The value of `name`: a held credential first, then the environment.
 pub fn var(name: &str) -> Option<String> {
-    HELD.get()
-        .and_then(|held| held.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone()))
-        .or_else(|| std::env::var(name).ok())
+    HELD.get().and_then(|held| held.get(name).map(str::to_owned)).or_else(|| std::env::var(name).ok())
 }
 
 /// The environment of this process and the held credentials.
 pub fn vars() -> Vec<(OsString, OsString)> {
-    let held = HELD.get().into_iter().flatten().map(|(n, v)| (OsString::from(n), OsString::from(v)));
+    let held =
+        HELD.get().into_iter().flat_map(|h| h.entries()).map(|(n, v)| (OsString::from(n), OsString::from(v)));
     std::env::vars_os().chain(held).collect()
 }
 
 /// Refuses the credential `value` of `name` when it (trimmed) is shorter than
-/// [`MIN_CREDENTIAL_BYTES`]. A blank value counts as unset.
+/// [`MIN_CREDENTIAL_BYTES`] or is one of the [`PROTOCOL_WORDS`]. A blank value counts as unset.
 pub fn check_key(name: &str, value: &str) -> Result<(), String> {
     let v = value.trim();
-    if v.is_empty() || v.len() >= MIN_CREDENTIAL_BYTES {
+    if v.is_empty() {
         return Ok(());
     }
-    Err(format!(
-        "{name} must be at least {MIN_CREDENTIAL_BYTES} bytes: ader masks the key in everything it writes, \
-         and a shorter value would mask ordinary text; for a keyless local server leave {name} unset, \
-         and unset the variable of a provider you do not use"
-    ))
+    if v.len() < MIN_CREDENTIAL_BYTES {
+        return Err(format!(
+            "{name} must be at least {MIN_CREDENTIAL_BYTES} bytes: ader masks the key in everything it writes, \
+             and a shorter value would mask ordinary text; for a keyless local server leave {name} unset, \
+             and unset the variable of a provider you do not use"
+        ));
+    }
+    if PROTOCOL_WORDS.contains(&v) {
+        return Err(format!(
+            "{name} equals a word ader or the providers use as structure, which masking would rewrite; use another key"
+        ));
+    }
+    Ok(())
 }
 
 /// Refuses every configured credential variable, of any provider, active or not.
@@ -101,21 +196,49 @@ pub fn check_lengths(get: &dyn Fn(&str) -> Option<String>) -> Result<(), String>
 mod tests {
     use super::*;
 
-    #[test]
-    fn entries_are_nul_terminated_name_value_pairs() {
-        assert_eq!(
-            parse(b"A_B=x y\nz\0C=\0\0").unwrap(),
-            [("A_B".to_owned(), "x y\nz".to_owned()), ("C".to_owned(), String::new())]
-        );
-        assert_eq!(parse(b"").unwrap(), []);
-        assert_eq!(parse(b"\0").unwrap(), []);
+    fn pairs(h: &Handover) -> Vec<(&str, &str)> {
+        h.entries().iter().map(|(n, v)| (n.as_str(), v.as_str())).collect()
     }
 
     #[test]
-    fn a_partial_or_malformed_handover_is_an_error() {
-        for bad in [&b"A=1"[..], b"A=1\0B=2", b"=1\0", b"1A=x\0", b"A-B=x\0", b"novalue\0", b"A=\xff\0"] {
-            assert!(parse(bad).is_err(), "{bad:?}");
+    fn entries_are_nul_terminated_name_value_pairs() {
+        let h = Handover::parse(b"OPENAI_API_KEY=x y\nz\0ANTHROPIC_BASE_URL=\0\0").unwrap();
+        assert_eq!(pairs(&h), [("OPENAI_API_KEY", "x y\nz"), ("ANTHROPIC_BASE_URL", "")]);
+        assert!(Handover::parse(b"").unwrap().entries().is_empty());
+        assert!(Handover::parse(b"\0").unwrap().entries().is_empty());
+    }
+
+    #[test]
+    fn a_partial_ambiguous_or_foreign_handover_is_an_error() {
+        for bad in [
+            &b"OPENAI_API_KEY=1"[..],
+            b"OPENAI_API_KEY=1\0NO_PROXY=2",
+            b"=1\0",
+            b"novalue\0",
+            b"OPENAI_API_KEY=\xff\0",
+            b"OPENAI_API_KEY=1\0OPENAI_API_KEY=2\0",
+            b"PATH=/bin\0",
+            b"LD_PRELOAD=/x\0",
+            b"openai_api_key=1\0",
+        ] {
+            assert!(Handover::parse(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_lookup_and_the_secret_list_read_one_validated_map() {
+        let h = Handover::parse(b"OPENAI_API_KEY=first-value-0123456\0HTTPS_PROXY=http://p:1\0").unwrap();
+        // Every name once: what the provider looks up is what the redactor is given.
+        for (name, value) in h.entries() {
+            assert_eq!(h.get(name), Some(value.as_str()));
+        }
+        let mut names: Vec<&str> = h.entries().iter().map(|(n, _)| n.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), h.entries().len());
+        // The twin that would have made them differ is refused.
+        assert!(Handover::parse(b"OPENAI_API_KEY=first-value-0123456\0OPENAI_API_KEY=second-value-012345\0")
+            .is_err());
     }
 
     #[test]
@@ -130,5 +253,33 @@ mod tests {
             let e = check_lengths(&get(pairs)).unwrap_err();
             assert!(e.contains(var) && e.contains("at least 16 bytes") && !e.contains("abcdefghij"), "{e}");
         }
+    }
+
+    #[test]
+    fn a_credential_equal_to_a_protocol_word_is_refused() {
+        for word in PROTOCOL_WORDS {
+            let e = check_key("OPENAI_API_KEY", word).unwrap_err();
+            assert!(e.contains("OPENAI_API_KEY") && !e.contains(word), "{e}");
+        }
+        assert!(
+            PROTOCOL_WORDS.iter().all(|w| w.len() >= MIN_CREDENTIAL_BYTES),
+            "shorter words need no entry"
+        );
+    }
+
+    #[test]
+    fn the_kit_lists_the_same_names() {
+        let sh = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../evals/spike0/lib/handover.sh"
+        ))
+        .expect("evals/spike0/lib/handover.sh");
+        let line = sh.lines().find(|l| l.starts_with("HANDOVER_NAMES=(")).expect("HANDOVER_NAMES");
+        let mut kit: Vec<&str> =
+            line.trim_start_matches("HANDOVER_NAMES=(").trim_end_matches(')').split(' ').collect();
+        let mut ours: Vec<&str> = CREDENTIAL_VARS.iter().chain(HANDOVER_OTHER.iter()).copied().collect();
+        kit.sort_unstable();
+        ours.sort_unstable();
+        assert_eq!(kit, ours);
     }
 }

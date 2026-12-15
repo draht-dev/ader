@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 #[test]
 fn a_result_is_not_returned_as_a_success_after_the_stop_signal_fired_during_redaction() {
     let dir = tempfile::tempdir().unwrap();
-    let pipeline = Pipeline::new(dir.path(), Redactor::new(["abcdefgh".to_owned()]), None, 1024);
+    let pipeline = Pipeline::new(dir.path(), Redactor::new(["abcdefgh-0123456789".to_owned()]), None, 1024);
     let call = Call { function: "m.t", log_args: Value::Null, truncate: &[] };
     // False before the result is processed, true once redaction is done.
     let polls = Cell::new(0);
@@ -21,7 +21,7 @@ fn a_result_is_not_returned_as_a_success_after_the_stop_signal_fired_during_reda
         || Ok(ader_hooks::Prepared { log_args: call.log_args.clone(), truncate: call.truncate }),
         || Ok(()),
         |()| Ok(()),
-        |()| Ok(json!({"text": "abcdefgh".repeat(1000)})),
+        |()| Ok(json!({"text": "abcdefgh-0123456789".repeat(1000)})),
         &stop,
     );
     let err = result.unwrap_err();

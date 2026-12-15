@@ -9,14 +9,14 @@ use serde_json::{Number, Value};
 /// Replacement text for a redacted secret.
 pub const MARKER: &str = "[redacted]";
 
-/// Secrets shorter than this are ignored: redacting short strings would mangle ordinary text.
-/// This holds for the heuristic secrets (any variable named like a key); a provider credential
-/// has its own minimum.
-const MIN_SECRET_BYTES: usize = 8;
-
 /// The credential minimum and variable names live in one place, `ader_credentials`, which the
 /// providers use too: they refuse a key shorter than the redactor masks.
-pub use ader_credentials::{CREDENTIAL_VARS, MIN_CREDENTIAL_BYTES};
+///
+/// One rule for every secret, provider credential or heuristic (a variable named like a key):
+/// a value is masked only if it has at least [`MIN_CREDENTIAL_BYTES`] bytes and is not one of
+/// the [`PROTOCOL_WORDS`]. A shorter value would mask ordinary text and the words of ader's own
+/// records; a heuristic secret shorter than that (a `DEMO_TOKEN=abc123`) is not masked at all.
+pub use ader_credentials::{CREDENTIAL_VARS, MIN_CREDENTIAL_BYTES, PROTOCOL_WORDS};
 
 /// The longest text a JSON number is written as.
 const MAX_NUMBER_TEXT: usize = 32;
@@ -50,16 +50,16 @@ impl Redactor {
         Self::with_credentials(secrets, [])
     }
 
-    /// `secrets` need [`MIN_SECRET_BYTES`]; `credentials` (provider keys, exact values) only
-    /// [`MIN_CREDENTIAL_BYTES`].
+    /// Both lists follow the one rule at [`MIN_CREDENTIAL_BYTES`]; they differ only in where the
+    /// values come from.
     pub fn with_credentials(
         secrets: impl IntoIterator<Item = String>,
         credentials: impl IntoIterator<Item = String>,
     ) -> Self {
         let mut secrets: Vec<String> = secrets
             .into_iter()
-            .filter(|s| s.len() >= MIN_SECRET_BYTES)
-            .chain(credentials.into_iter().filter(|s| s.len() >= MIN_CREDENTIAL_BYTES))
+            .chain(credentials)
+            .filter(|s| s.len() >= MIN_CREDENTIAL_BYTES && !PROTOCOL_WORDS.contains(&s.as_str()))
             .collect();
         secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         secrets.dedup();
@@ -85,6 +85,28 @@ impl Redactor {
         }
         out.push_str(&text[pos..]);
         Cow::Owned(out)
+    }
+
+    /// The merged byte ranges of all occurrences of all secrets in `window`.
+    fn byte_ranges(&self, window: &[u8]) -> Vec<Range<usize>> {
+        let mut hits: Vec<Range<usize>> = Vec::new();
+        for secret in &self.secrets {
+            let needle = secret.as_bytes();
+            for (at, candidate) in window.windows(needle.len()).enumerate() {
+                if candidate == needle {
+                    hits.push(at..at + needle.len());
+                }
+            }
+        }
+        hits.sort_by_key(|r| r.start);
+        let mut merged: Vec<Range<usize>> = Vec::with_capacity(hits.len());
+        for hit in hits {
+            match merged.last_mut() {
+                Some(last) if hit.start <= last.end => last.end = last.end.max(hit.end),
+                _ => merged.push(hit),
+            }
+        }
+        merged
     }
 
     /// The byte ranges of all occurrences of all secrets in `text` (each secret also where it
@@ -163,28 +185,6 @@ impl Redactor {
                 || n.as_f64().is_some_and(|f| self.contains_secret(&js_number_text(f))))
     }
 
-    /// Redacts the string values inside `value` and nothing else: object keys, numbers and the
-    /// shape stay as they are. For records whose field names are ader's own (the session log),
-    /// where renaming a field because a secret equals its name would corrupt the record.
-    pub fn redact_strings(&self, value: &mut Value) {
-        if self.secrets.is_empty() {
-            return;
-        }
-        let mut stack = vec![value];
-        while let Some(node) = stack.pop() {
-            match node {
-                Value::String(s) => {
-                    if let Cow::Owned(redacted) = self.redact_str(s) {
-                        *s = redacted;
-                    }
-                }
-                Value::Array(items) => stack.extend(items.iter_mut()),
-                Value::Object(map) => stack.extend(map.values_mut()),
-                _ => {}
-            }
-        }
-    }
-
     /// Redacts every string inside `value`, object keys included, and every number whose text
     /// contains a secret (it becomes the string [`MARKER`]). Iterative: a value of any depth is safe.
     /// Keys that become equal replace one another; see [`Redactor::redact_value_checked`].
@@ -238,44 +238,69 @@ impl Redactor {
 /// that could still turn into (part of) a secret is held back until more text, or
 /// [`StreamMasker::finish`], shows what it is. What is held back never exceeds the longest secret
 /// minus one byte, plus any complete occurrence that touches it (it may merge with what follows).
-pub struct StreamMasker<'a> {
-    redactor: &'a Redactor,
-    pending: String,
+pub struct StreamMasker {
+    bytes: ByteMasker,
 }
 
-impl<'a> StreamMasker<'a> {
-    pub fn new(redactor: &'a Redactor) -> Self {
-        Self { redactor, pending: String::new() }
+impl StreamMasker {
+    pub fn new(redactor: &Redactor) -> Self {
+        Self { bytes: ByteMasker::new(redactor) }
     }
 
     /// The part of the text so far that can no longer change, masked.
     pub fn push(&mut self, delta: &str) -> String {
-        self.pending.push_str(delta);
-        let cut = self.safe_cut();
-        self.take(cut)
+        text(self.bytes.push(delta.as_bytes()))
     }
 
     /// Everything still held back, masked. The stream is over.
     pub fn finish(&mut self) -> String {
+        text(self.bytes.finish())
+    }
+}
+
+/// Every cut is made at the start of a secret or of a hold-back, both beginning a character, so
+/// the bytes are valid UTF-8 whenever the input was.
+fn text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// [`StreamMasker`] for bytes: the output of a program, written to a file piece by piece.
+pub struct ByteMasker {
+    redactor: Redactor,
+    pending: Vec<u8>,
+}
+
+impl ByteMasker {
+    pub fn new(redactor: &Redactor) -> Self {
+        Self { redactor: redactor.clone(), pending: Vec::new() }
+    }
+
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        self.pending.extend_from_slice(chunk);
+        let cut = self.safe_cut();
+        self.take(cut)
+    }
+
+    pub fn finish(&mut self) -> Vec<u8> {
         self.take(self.pending.len())
     }
 
-    /// Where the text stops being final: before the longest end that begins a secret, and before
+    /// Where the bytes stop being final: before the longest end that begins a secret, and before
     /// every occurrence that reaches that point or the end (it can still merge with more).
     fn safe_cut(&self) -> usize {
-        let text = &self.pending;
-        let mut cut = text.len();
+        let held = &self.pending;
+        let mut cut = held.len();
         for secret in &self.redactor.secrets {
-            let longest = secret.len().saturating_sub(1).min(text.len());
+            let longest = secret.len().saturating_sub(1).min(held.len());
             for keep in (1..=longest).rev() {
-                let start = text.len() - keep;
-                if text.is_char_boundary(start) && secret.as_bytes().starts_with(&text.as_bytes()[start..]) {
+                let start = held.len() - keep;
+                if secret.as_bytes().starts_with(&held[start..]) {
                     cut = cut.min(start);
                     break;
                 }
             }
         }
-        for r in self.redactor.match_ranges(text) {
+        for r in self.redactor.byte_ranges(held) {
             if r.start < cut && r.end >= cut {
                 cut = r.start;
             }
@@ -283,10 +308,10 @@ impl<'a> StreamMasker<'a> {
         cut
     }
 
-    fn take(&mut self, cut: usize) -> String {
+    fn take(&mut self, cut: usize) -> Vec<u8> {
         let rest = self.pending.split_off(cut);
         let head = std::mem::replace(&mut self.pending, rest);
-        self.redactor.redact_str(&head).into_owned()
+        self.redactor.redact_part(&head, 0..head.len()).unwrap_or(head)
     }
 }
 
@@ -389,9 +414,8 @@ mod tests {
 
     #[test]
     fn replaces_in_nested_strings_and_ignores_short_secrets() {
-        let r = Redactor::new(["supersecret-1".to_string(), "short".to_string()]);
-        let mut v =
-            json!({"a": "x supersecret-1 y supersecret-1", "b": ["short", {"c": "supersecret-1"}], "n": 3});
+        let r = Redactor::new(["supersecret-1-0123456789".to_string(), "short".to_string()]);
+        let mut v = json!({"a": "x supersecret-1-0123456789 y supersecret-1-0123456789", "b": ["short", {"c": "supersecret-1-0123456789"}], "n": 3});
         r.redact_value(&mut v);
         assert_eq!(v, json!({"a": "x [redacted] y [redacted]", "b": ["short", {"c": "[redacted]"}], "n": 3}));
     }
@@ -408,16 +432,17 @@ mod tests {
 
     #[test]
     fn redacts_object_keys_at_every_depth() {
-        let r = Redactor::new(["supersecret-1".to_string()]);
-        let mut v = json!({"supersecret-1": 1, "a": {"x-supersecret-1": [{"supersecret-1": 2}]}});
+        let r = Redactor::new(["supersecret-1-0123456789".to_string()]);
+        let mut v = json!({"supersecret-1-0123456789": 1, "a": {"x-supersecret-1-0123456789": [{"supersecret-1-0123456789": 2}]}});
         r.redact_value(&mut v);
         assert_eq!(v, json!({"[redacted]": 1, "a": {"x-[redacted]": [{"[redacted]": 2}]}}));
     }
 
     #[test]
     fn longer_secret_wins_over_contained_one() {
-        let r = Redactor::new(["abcdefgh".to_string(), "abcdefgh-and-more".to_string()]);
-        assert_eq!(r.redact_str("abcdefgh-and-more"), "[redacted]");
+        let r =
+            Redactor::new(["abcdefgh-0123456789".to_string(), "abcdefgh-0123456789-and-more".to_string()]);
+        assert_eq!(r.redact_str("abcdefgh-0123456789-and-more"), "[redacted]");
     }
 
     #[test]
@@ -434,27 +459,28 @@ mod part_tests {
     use super::*;
 
     fn r() -> Redactor {
-        Redactor::new(["SECRET-VALUE".to_string()])
+        Redactor::new(["SECRET-VALUE-0123456789".to_string()])
     }
 
     #[test]
     fn redact_part_hides_secret_fragments_at_both_edges() {
-        let window = b"xxSECRET-VALUEyy";
+        // The secret is at 2..25.
+        let window = b"xxSECRET-VALUE-0123456789yy";
         // Part starts inside the secret: the fragment is replaced.
-        assert_eq!(r().redact_part(window, 8..16).unwrap(), b"[redacted]yy");
+        assert_eq!(r().redact_part(window, 8..27).unwrap(), b"[redacted]yy");
         // Part ends inside the secret.
         assert_eq!(r().redact_part(window, 0..6).unwrap(), b"xx[redacted]");
         // Part around the whole secret: one marker.
-        assert_eq!(r().redact_part(window, 0..16).unwrap(), b"xx[redacted]yy");
+        assert_eq!(r().redact_part(window, 0..27).unwrap(), b"xx[redacted]yy");
         // No overlap with the part.
-        assert_eq!(r().redact_part(window, 14..16), None);
-        assert_eq!(r().max_secret_len(), 12);
+        assert_eq!(r().redact_part(window, 25..27), None);
+        assert_eq!(r().max_secret_len(), 23);
     }
 
     #[test]
     fn overlapping_occurrences_merge_into_one_marker() {
-        let r = Redactor::new(["abcabcab".to_string()]);
-        assert_eq!(r.redact_part(b"abcabcabcab", 0..11).unwrap(), b"[redacted]");
+        let r = Redactor::new(["abcabcab-0123456789".to_string()]);
+        assert_eq!(r.redact_part(b"abcabcab-0123456789cab", 0..11).unwrap(), b"[redacted]");
     }
 }
 
@@ -466,19 +492,19 @@ mod value_tests {
 
     #[test]
     fn numbers_that_contain_a_secret_are_redacted() {
-        let r = Redactor::new(["123456789".to_string()]);
-        let mut v = json!({"a": 123456789, "b": [1234567890, 12345678, 1.5], "c": true});
+        let r = Redactor::new(["1234567890123456".to_string()]);
+        let mut v = json!({"a": 1234567890123456u64, "b": [12345678901234567u64, 12345678, 1.5], "c": true});
         r.redact_value(&mut v);
         assert_eq!(v, json!({"a": "[redacted]", "b": ["[redacted]", 12345678, 1.5], "c": true}));
     }
 
     #[test]
     fn a_very_deep_value_is_redacted_without_recursion() {
-        let r = Redactor::new(["supersecret-1".to_string()]);
+        let r = Redactor::new(["supersecret-1-0123456789".to_string()]);
         let found = std::thread::Builder::new()
             .stack_size(256 * 1024)
             .spawn(move || {
-                let mut deep = json!("supersecret-1");
+                let mut deep = json!("supersecret-1-0123456789");
                 for i in 0..50_000 {
                     deep = if i % 2 == 0 {
                         Value::Array(vec![deep])
@@ -509,10 +535,10 @@ mod value_tests {
 
     #[test]
     fn keys_that_collide_once_redacted_are_reported() {
-        let r = Redactor::new(["supersecret-1".to_string()]);
-        let mut v = json!({"supersecret-1": 1, "[redacted]": 2});
+        let r = Redactor::new(["supersecret-1-0123456789".to_string()]);
+        let mut v = json!({"supersecret-1-0123456789": 1, "[redacted]": 2});
         assert_eq!(r.redact_value_checked(&mut v), Err(KeyCollision));
-        let mut v = json!({"supersecret-1": 1, "other": 2});
+        let mut v = json!({"supersecret-1-0123456789": 1, "other": 2});
         assert_eq!(r.redact_value_checked(&mut v), Ok(()));
     }
 }
@@ -534,8 +560,8 @@ mod number_tests {
         r.redact_value(&mut v);
         assert_eq!(v, json!({"n": "[redacted]", "ok": 1.5}));
         // The exponent form a script shows too.
-        let r = Redactor::new(["1.5e+300".to_string()]);
-        let mut v: Value = serde_json::from_str("[1.5e300, 15]").unwrap();
+        let r = Redactor::new(["1.2345678901234e+300".to_string()]);
+        let mut v: Value = serde_json::from_str("[1.2345678901234e300, 15]").unwrap();
         r.redact_value(&mut v);
         assert_eq!(v, json!(["[redacted]", 15]));
     }
@@ -584,22 +610,47 @@ mod credential_tests {
     }
 
     #[test]
-    fn heuristic_secrets_keep_their_own_minimum() {
-        let r = Redactor::with_credentials(["short".to_owned()], ["abc".to_owned()]);
-        assert_eq!(r.redact_str("abc short"), "abc short");
+    fn heuristic_secrets_follow_the_same_minimum_and_protocol_words_are_never_masked() {
+        let r =
+            Redactor::with_credentials(["short".to_owned(), "DEMO-abc123".to_owned()], ["abc".to_owned()]);
+        assert_eq!(r.redact_str("abc short DEMO-abc123"), "abc short DEMO-abc123");
+        let long_enough = "demo-secret-0123456789";
+        let words: Vec<String> = PROTOCOL_WORDS.iter().map(|w| (*w).to_owned()).collect();
+        let r = Redactor::with_credentials(words.clone(), [long_enough.to_owned()]);
+        for word in &words {
+            assert_eq!(r.redact_str(word), word.as_str(), "{word}");
+        }
+        assert_eq!(r.redact_str(long_enough), MARKER);
     }
 
     #[test]
-    fn redacting_strings_leaves_every_field_name_alone() {
-        // A secret that equals a field name of ader's own records must not rename the field.
-        let r = Redactor::new(["tool_use_id".to_owned(), "type".repeat(4)]);
-        let mut v =
-            json!({"type": "tool_result", "tool_use_id": "x tool_use_id y", "a": [{"tool_use_id": 1}]});
-        r.redact_strings(&mut v);
+    fn a_credential_used_as_a_key_is_masked_and_ader_s_own_words_are_not() {
+        let r = Redactor::with_credentials([], [KEY_A.to_owned()]);
+        let mut v = json!({
+            "type": "tool_use",
+            "input": {KEY_A: 1, "reasoning_details": [{"type": "reasoning.text"}]},
+            "text": format!("x {KEY_A} y"),
+        });
+        r.redact_value(&mut v);
         assert_eq!(
             v,
-            json!({"type": "tool_result", "tool_use_id": "x [redacted] y", "a": [{"tool_use_id": 1}]})
+            json!({"type": "tool_use", "input": {"[redacted]": 1, "reasoning_details": [{"type": "reasoning.text"}]},
+                   "text": "x [redacted] y"})
         );
+    }
+
+    #[test]
+    fn bytes_are_masked_at_every_split_like_text() {
+        let r = Redactor::with_credentials([], [OVER_A.to_owned(), OVER_B.to_owned()]);
+        let input = format!("<{OVER_A}{}> and \u{e9} {OVER_B}!", &OVER_B[1..]);
+        let whole = r.redact_str(&input).into_owned();
+        for at in 0..=input.len() {
+            let mut mask = ByteMasker::new(&r);
+            let mut out = mask.push(&input.as_bytes()[..at]);
+            out.extend(mask.push(&input.as_bytes()[at..]));
+            out.extend(mask.finish());
+            assert_eq!(String::from_utf8(out).unwrap(), whole, "split {at}");
+        }
     }
 
     fn streamed(r: &Redactor, deltas: &[&str]) -> (Vec<String>, String) {

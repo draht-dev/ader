@@ -58,17 +58,13 @@ pub fn answer(text: &str) {
     let _ = stdout.flush();
 }
 
-/// One JSON record on stdout, whole: a line is never interleaved with another. Every string value
-/// is masked; field names, numbers and the event `type` and `v` stay (the event names are ader's
-/// own and some are longer than a credential can be short). A closed stdout is ignored.
+/// One JSON record on stdout, whole: a line is never interleaved with another. Every string, key
+/// and number is masked by the one rule (ader's own words, the event `type`s included, are shorter
+/// than a credential or listed as protocol words, so they stay). A closed stdout is ignored.
 pub fn json_line(record: &Value) {
     let mut record = record.clone();
     if let Some(redactor) = REDACTOR.get() {
-        let kind = record.get("type").cloned();
-        redactor.redact_strings(&mut record);
-        if let (Some(kind), Some(object)) = (kind, record.as_object_mut()) {
-            object.insert("type".into(), kind);
-        }
+        redactor.redact_value(&mut record);
     }
     let mut stdout = io::stdout().lock();
     let _ = writeln!(stdout, "{record}").and_then(|()| stdout.flush());

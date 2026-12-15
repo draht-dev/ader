@@ -2,25 +2,21 @@
 # agent-exec.sh <fd|env> <program> [args]: for agent_run and agent_run_env (lib/provider-env.sh). Descriptor 3 is a pipe of
 # NUL-terminated NAME=value entries. Without it the program is not started (exit 125).
 #   env  reads the entries, exports them and closes the pipe: they are in the program's environment only (draht modes, which
-#        read their key from the environment). An entry that is not NAME=value, or a last entry without its NUL (a writer
-#        that died half way), means nothing is started (exit 125): a partial handover is not a smaller one.
+#        read their key from the environment). A handover that is cut off, repeats a name, carries a name that is not
+#        one of HANDOVER_NAMES or is not UTF-8 means nothing is started (exit 125; lib/handover.sh): a partial handover
+#        is not a smaller one.
 #   fd   leaves the pipe alone and tells the program where it is (ADER_CREDENTIALS_FD=3): ader reads the entries itself, so
 #        its own environment, which every process of the same user can read through /proc/<pid>/environ, never holds them.
-#        ader checks the entries the same way and exits 1 on a bad or unterminated one.
+#        ader checks the entries by the same rules and exits 1 on a refused one. It reads descriptor 3 itself, to its end;
+#        the drained pipe stays open in ader (safe Rust cannot close it) and holds no byte for what ader starts.
 # Either way nothing is written to disk, so there is nothing to remove on any exit path.
+. "${BASH_SOURCE[0]%/*}/handover.sh"
 mode=$1; shift
 case $mode in env|fd) ;; *) echo "agent-exec: mode must be fd or env" >&2; exit 125;; esac
 { : <&3; } 2>/dev/null || { echo "agent-exec: no credential descriptor, not starting $1" >&2; exit 125; }
 if [ "$mode" = env ]; then
-  entries=()
-  while IFS= read -r -d '' entry <&3; do
-    [ -n "$entry" ] || continue
-    [[ $entry =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || { echo "agent-exec: bad credential entry, not starting $1" >&2; exit 125; }
-    entries+=("$entry")
-  done
-  # read fails at the end of the input and leaves what it got: not empty means the last entry has no NUL.
-  [ -z "$entry" ] || { echo "agent-exec: the last credential entry is unterminated, not starting $1" >&2; exit 125; }
-  for entry in ${entries[@]+"${entries[@]}"}; do export "$entry"; done
+  handover_read 3 || { echo "agent-exec: the credential handover is refused (${HANDOVER_WHY}), not starting $1" >&2; exit 125; }
+  for entry in ${HANDOVER_ENTRIES[@]+"${HANDOVER_ENTRIES[@]}"}; do export "$entry"; done
 fi
 # The program inherits only 0-2 (and 3 in fd mode): not the copy of the pipe bash made for the process substitution.
 for fd in /proc/$$/fd/*; do
