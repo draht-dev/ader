@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ader_engine::{CallContext, HostError};
-use ader_hooks::{is_secret_name, Redactor, TaskSpills, Violation, ViolationKind};
+use ader_hooks::{is_secret_name, Redactor, SpillCharge, TaskSpills, Violation, ViolationKind};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
 use rustix::process::{kill_process_group, waitid, Pid, Signal, WaitId, WaitIdOptions};
@@ -52,6 +52,17 @@ impl SpillBudget {
         let _ = self
             .left
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| Some(left.saturating_add(bytes)));
+    }
+}
+
+/// The pipeline charges the files it writes for cut results to the same budget.
+impl SpillCharge for SpillBudget {
+    fn reserve(&self, bytes: u64) -> bool {
+        SpillBudget::reserve(self, bytes)
+    }
+
+    fn release(&self, bytes: u64) {
+        SpillBudget::release(self, bytes);
     }
 }
 

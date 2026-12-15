@@ -21,6 +21,7 @@ use rquickjs::{
 use serde_json::{json, Map, Value};
 
 use crate::bound::{self, ERROR_FLOOR};
+use crate::imports;
 use crate::output::{Collected, Sink};
 use crate::source;
 use crate::{CallContext, Engine, ErrorKind, Host, Limits, Outcome, ScriptError, Store, Truncation};
@@ -41,6 +42,8 @@ const MAX_STORE_BYTES: usize = 1024 * 1024;
 const FALLBACK_DEADLINE: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 /// How often the caller thread looks at the cancel flag, and the script thread at its stop flag.
 const CANCEL_POLL: Duration = Duration::from_millis(5);
+/// How often a worker held back by the reply budget looks again.
+const WAIT_FOR_ROOM: Duration = Duration::from_millis(2);
 /// Host calls a script may have started and not yet seen answered. The arguments of a call live
 /// in the Rust heap, outside the runtime's memory limit, so the number of waiting calls is capped.
 const MAX_PENDING_CALLS: usize = 1024;
@@ -87,6 +90,7 @@ impl Engine for QuickJs {
         let max_workers = limits.concurrent_calls.max(1);
         let (calls, requests) = mpsc::channel::<Msg>();
         let (answers, results) = mpsc::channel::<Reply>();
+        let outstanding = Arc::new(AtomicUsize::new(0));
         let job = Job {
             code: parsed.code,
             deadline,
@@ -98,6 +102,7 @@ impl Engine for QuickJs {
             store: store.clone(),
             host: host.clone(),
             calls: calls.clone(),
+            outstanding: outstanding.clone(),
         };
         // Quickjs closures must be `'static`, so the script thread cannot borrow `cancel`. It
         // sees the flag through `stop`, which this thread updates at least every `CANCEL_POLL`.
@@ -107,7 +112,18 @@ impl Engine for QuickJs {
         let (tasks, queue) = mpsc::channel::<Task>();
         let queue = Mutex::new(queue);
         let active = AtomicUsize::new(0);
-        let pool = Pool { queue: &queue, active: &active, host: &*host, deadline, stop: &stop, output_cap };
+        let pool = Pool {
+            queue: &queue,
+            active: &active,
+            outstanding: &outstanding,
+            host: &*host,
+            deadline,
+            cancel,
+            stop: &stop,
+            output_cap,
+            max_reply: limits.max_reply_bytes,
+            max_pending_replies: limits.max_pending_reply_bytes,
+        };
         let joined = thread::scope(|scope| {
             let relay = stop.clone();
             let spawned = thread::Builder::new()
@@ -159,10 +175,13 @@ impl Engine for QuickJs {
         });
         match joined {
             Ok(done) => {
-                if let (None, Some(new_store)) = (&done.error, done.store) {
+                // The script may have finished while the cancel flag was already set but not yet
+                // relayed; the store is only committed for a run that really completed.
+                let error = done.error.or_else(|| cancel.load(Ordering::SeqCst).then(cancelled));
+                if let (None, Some(new_store)) = (&error, done.store) {
                     *store = new_store;
                 }
-                outcome(start, done.output, done.error)
+                outcome(start, done.output, error)
             }
             Err(message) => outcome(start, Collected::empty(), Some(ScriptError::engine(message))),
         }
@@ -171,7 +190,12 @@ impl Engine for QuickJs {
 
 /// Script-thread-to-caller messages: host calls run on the pool the caller thread manages.
 enum Msg {
-    Call { id: u32, name: String, args: Value },
+    /// `args` stays serialized until a worker runs the call: a parsed `Value` is several times larger.
+    Call {
+        id: u32,
+        name: String,
+        args: String,
+    },
     Finished,
 }
 
@@ -179,7 +203,7 @@ enum Msg {
 struct Task {
     id: u32,
     name: String,
-    args: Value,
+    args: String,
 }
 
 /// The JSON answer to call `id`, sent back to the script thread.
@@ -204,23 +228,63 @@ struct Pool<'a> {
     /// Calls queued or running.
     active: &'a AtomicUsize,
     host: &'a dyn Host,
+    /// Reply bytes sent and not yet taken by the script thread.
+    outstanding: &'a AtomicUsize,
     deadline: Instant,
+    /// The caller's own flag: seen here at once, not through the 5 ms relay.
+    cancel: &'a AtomicBool,
     stop: &'a AtomicBool,
     output_cap: usize,
+    max_reply: usize,
+    max_pending_replies: usize,
 }
 
 impl Pool<'_> {
     /// Takes calls off the queue until it is closed.
     fn work(self, answers: &mpsc::Sender<Reply>) {
         loop {
+            self.wait_for_room();
             let task = self.queue.lock().unwrap_or_else(PoisonError::into_inner).recv();
             let Ok(Task { id, name, args }) = task else { return };
-            let text = serve(self.host, &name, args, self.deadline, self.stop, self.output_cap);
+            let text = self.dispatch(&name, &args);
             self.active.fetch_sub(1, Ordering::SeqCst);
+            self.outstanding.fetch_add(text.len(), Ordering::SeqCst);
             // The script thread is gone only when the run is over.
             let _ = answers.send(Reply { id, text });
         }
     }
+
+    /// Whether the run is over for new work: cancelled (the relay flag is set on the way, so
+    /// calls that are running see it) or past the deadline.
+    fn halted(&self) -> bool {
+        if self.cancel.load(Ordering::SeqCst) {
+            self.stop.store(true, Ordering::SeqCst);
+        }
+        self.stop.load(Ordering::SeqCst) || Instant::now() >= self.deadline
+    }
+
+    /// Backpressure: no new call starts while the replies not yet taken fill the budget. Ends
+    /// early on cancel or deadline, so the queue can be drained by skipping.
+    fn wait_for_room(&self) {
+        while self.outstanding.load(Ordering::SeqCst) >= self.max_pending_replies && !self.halted() {
+            thread::sleep(WAIT_FOR_ROOM);
+        }
+    }
+
+    /// Runs one call unless the run is halted, and checks again once it returns, so a cancel
+    /// or deadline that came during the call reaches the script thread before the reply does.
+    fn dispatch(&self, name: &str, args: &str) -> String {
+        if self.halted() {
+            return "{}".into();
+        }
+        let text = serve(self.host, name, args, self.deadline, self.stop, self.output_cap, self.max_reply);
+        self.halted();
+        text
+    }
+}
+
+fn cancelled() -> ScriptError {
+    ScriptError::new(ErrorKind::Cancelled, "Cancelled", "the task was cancelled")
 }
 
 fn failure_reply(message: &str) -> String {
@@ -232,14 +296,13 @@ fn failure_reply(message: &str) -> String {
 fn serve(
     host: &dyn Host,
     name: &str,
-    args: Value,
+    args: &str,
     deadline: Instant,
     stop: &AtomicBool,
     error_cap: usize,
+    max_reply: usize,
 ) -> String {
-    if stop.load(Ordering::SeqCst) {
-        return "{}".into();
-    }
+    let args = serde_json::from_str(args).unwrap_or(Value::Null);
     let result =
         catch_unwind(AssertUnwindSafe(|| host.call(name, args, &CallContext { deadline, cancel: stop })));
     let reply = match result {
@@ -255,7 +318,14 @@ fn serve(
             "fields": {},
         }),
     };
-    reply.to_string()
+    let text = reply.to_string();
+    if text.len() > max_reply {
+        return failure_reply(&format!(
+            "the reply of `{name}` is {} bytes; a host reply may hold at most {max_reply} bytes",
+            text.len()
+        ));
+    }
+    text
 }
 
 /// What the model may see of an error, and the complete text when something was cut.
@@ -318,6 +388,7 @@ struct Job {
     spill_bytes: u64,
     store: Store,
     calls: mpsc::Sender<Msg>,
+    outstanding: Arc<AtomicUsize>,
 }
 
 struct Done {
@@ -341,6 +412,8 @@ struct Shared {
     time: Duration,
     /// Answers from the host call pool.
     results: mpsc::Receiver<Reply>,
+    /// Bytes of replies in flight to this thread; released as each one is taken.
+    outstanding: Arc<AtomicUsize>,
     /// Calls started and not yet answered, with the bytes of their arguments.
     pending: RefCell<HashMap<u32, usize>>,
     pending_bytes: Cell<usize>,
@@ -371,7 +444,7 @@ impl Shared {
     /// The error for a stopped script. Cancelling wins when both apply.
     fn stopped(&self) -> Option<ScriptError> {
         if self.cancelled.load(Ordering::Relaxed) {
-            Some(ScriptError::new(ErrorKind::Cancelled, "Cancelled", "the task was cancelled"))
+            Some(cancelled())
         } else if self.expired.load(Ordering::Relaxed) {
             Some(self.timeout())
         } else {
@@ -426,6 +499,7 @@ impl Shared {
             let wait = self.deadline.saturating_duration_since(Instant::now()).min(CANCEL_POLL);
             match self.results.recv_timeout(wait) {
                 Ok(reply) => {
+                    self.outstanding.fetch_sub(reply.text.len(), Ordering::SeqCst);
                     self.finish_call(reply.id);
                     // A call that used up the time or saw a cancel must not let the script go on.
                     if self.check_stop() {
@@ -488,6 +562,7 @@ fn execute(job: Job, cancelled: Arc<AtomicBool>, results: mpsc::Receiver<Reply>)
         deadline: job.deadline,
         time: job.time,
         results,
+        outstanding: job.outstanding.clone(),
         pending: RefCell::new(HashMap::new()),
         pending_bytes: Cell::new(0),
         next_id: Cell::new(0),
@@ -559,7 +634,6 @@ fn install<'js>(
                     return Err(Exception::throw_message(&ctx, state.stop_message()));
                 }
                 let bytes = args.len();
-                let args = serde_json::from_str(&args).unwrap_or(Value::Null);
                 let id =
                     state.start_call(bytes).map_err(|message| Exception::throw_message(&ctx, &message))?;
                 if calls.send(Msg::Call { id, name, args }).is_err() {
@@ -620,65 +694,12 @@ fn compile<'js>(
         let mut error = from_js_error(Some(ctx), &e, shared);
         if error.kind == ErrorKind::Thrown {
             error.kind = ErrorKind::Syntax;
-            if uses_import(code) {
+            if imports::uses_import(code) {
                 error.message = format!("`import` is not available: this script is not Node. {hint}");
             }
         }
         error
     })
-}
-
-/// Whether the code uses the `import` keyword outside strings and comments: a static import
-/// anywhere a statement can start (also after `;` or `}` on the same line), `import(...)` or
-/// `import.meta`. Only asked after a syntax error, so a rough lexical scan is enough.
-fn uses_import(code: &str) -> bool {
-    let is_ident = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
-    let chars: Vec<char> = code.chars().collect();
-    let mut previous = '\n';
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        let next = chars.get(i + 1).copied();
-        match (c, next) {
-            ('/', Some('/')) => {
-                while i < chars.len() && chars[i] != '\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            ('/', Some('*')) => {
-                i += 2;
-                while i < chars.len() && !(chars[i] == '*' && chars.get(i + 1) == Some(&'/')) {
-                    i += 1;
-                }
-                i += 2;
-                continue;
-            }
-            ('"' | '\'' | '`', _) => {
-                i += 1;
-                while i < chars.len() && chars[i] != c {
-                    i += if chars[i] == '\\' { 2 } else { 1 };
-                }
-                i += 1;
-                previous = c;
-                continue;
-            }
-            _ => {}
-        }
-        let word_start = !is_ident(previous) && previous != '.';
-        if word_start && chars[i..].starts_with(&['i', 'm', 'p', 'o', 'r', 't']) {
-            let rest = &chars[i + 6..];
-            if rest.first().is_none_or(|c| !is_ident(*c)) {
-                let after = rest.iter().find(|c| !c.is_whitespace());
-                if after != Some(&':') {
-                    return true;
-                }
-            }
-        }
-        previous = c;
-        i += 1;
-    }
-    false
 }
 
 /// Runs the script and the job queue until its promise settles, the script is stopped, or

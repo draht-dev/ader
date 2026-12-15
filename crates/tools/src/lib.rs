@@ -9,11 +9,13 @@ mod args;
 mod exec;
 mod fs;
 mod gitconfig;
+mod lock;
 mod paths;
 
 use std::ffi::OsStr;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use ader_config::Config;
 use ader_engine::{CallContext, Host, HostError};
@@ -24,6 +26,8 @@ use crate::args::Spec;
 use crate::exec::{ExecEnv, Program, SpillBudget, DEFAULT_SPILL_BUDGET};
 use crate::fs::FileLimit;
 use crate::paths::Sandbox;
+
+pub use crate::lock::{ExclusiveGuard, LockError, ProjectLock, SharedGuard};
 
 /// TypeScript declarations of the host functions, for the system prompt. Hand-written; the
 /// test below only checks that every function is named.
@@ -40,7 +44,8 @@ pub struct ToolHost {
     pipeline: Pipeline,
     limit: FileLimit,
     programs: Vec<Program>,
-    spill: SpillBudget,
+    spill: Arc<SpillBudget>,
+    lock: ProjectLock,
 }
 
 impl ToolHost {
@@ -60,22 +65,61 @@ impl ToolHost {
         search_path: &OsStr,
     ) -> io::Result<Self> {
         let sandbox = Sandbox::new(&project_root, &config.allow)?;
-        let pipeline = Pipeline::from_config(sandbox.root(), &config.hooks, redactor);
+        let mut pipeline = Pipeline::from_config(sandbox.root(), &config.hooks, redactor);
+        let spill = Arc::new(SpillBudget::new(DEFAULT_SPILL_BUDGET));
+        pipeline.set_spill_charge(spill.clone());
         let programs = exec::resolve_programs(&config.allow.exec, search_path, sandbox.root());
         Ok(Self {
             sandbox,
             pipeline,
             limit: FileLimit { kb: config.budget.max_file_kb },
             programs,
-            spill: SpillBudget::new(DEFAULT_SPILL_BUDGET),
+            spill,
+            lock: ProjectLock::new(),
         })
     }
 
     /// Replaces the disk budget for spilled `exec` output (default 256 MiB for the whole task).
     #[must_use]
     pub fn with_spill_budget(mut self, bytes: u64) -> Self {
-        self.spill = SpillBudget::new(bytes);
+        self.spill = Arc::new(SpillBudget::new(bytes));
+        self.pipeline.set_spill_charge(self.spill.clone());
         self
+    }
+
+    /// The lock every host call holds from its policy check to its end: exclusive for
+    /// `fs.write`, `fs.remove`, `fs.rename` and `exec`, shared for `fs.read` and `fs.list`. Code
+    /// that stages files for `exec` takes it the same way.
+    pub fn project_lock(&self) -> &ProjectLock {
+        &self.lock
+    }
+
+    /// Runs `run` holding the project lock in the mode `function` needs; gives up when the
+    /// deadline passes or the task is cancelled while waiting. An unknown function takes no lock.
+    fn locked(
+        &self,
+        function: &str,
+        ctx: &CallContext<'_>,
+        run: impl FnOnce() -> Result<Value, HostError>,
+    ) -> Result<Value, HostError> {
+        // Only held for their `Drop`.
+        let waited = match function {
+            "fs.read" | "fs.list" => {
+                self.lock.shared_until(ctx.deadline, ctx.cancel).map(|g| (Some(g), None))
+            }
+            "fs.write" | "fs.remove" | "fs.rename" | "exec" => {
+                self.lock.exclusive_until(ctx.deadline, ctx.cancel).map(|g| (None, Some(g)))
+            }
+            _ => Ok((None, None)),
+        };
+        let _held = waited.map_err(|why| {
+            let why = match why {
+                LockError::Deadline => "the time limit passed while it waited for other host calls",
+                LockError::Cancelled => "the task was cancelled while it waited for other host calls",
+            };
+            HostError::new(format!("`{function}` was not started: {why}"))
+        })?;
+        run()
     }
 
     /// Why the audit log is off for this run, if it is. The caller can report it once.
@@ -95,6 +139,12 @@ impl Host for ToolHost {
     }
 
     fn call(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError> {
+        self.locked(function, ctx, || self.dispatch(function, args, ctx))
+    }
+}
+
+impl ToolHost {
+    fn dispatch(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError> {
         let sb = &self.sandbox;
         let limit = self.limit;
         let call = |spec: &Spec, truncate| Call { function, log_args: args::log_args(spec, &args), truncate };
@@ -153,7 +203,92 @@ impl Host for ToolHost {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+
+    /// A write is paused between its policy check and its body while a rename that would make
+    /// the write's target protected is started. The rename must wait for the write to finish.
+    #[test]
+    fn a_mutation_cannot_land_between_policy_and_body() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // `staging/data` is a git directory, so once it is renamed to `live/data` it is protected.
+        std::fs::create_dir_all(root.join("staging/data/HEAD")).unwrap();
+        let host = ToolHost::new(root.to_path_buf(), &Config::default(), Redactor::default()).unwrap();
+        let cancel = AtomicBool::new(false);
+        let ctx = CallContext { deadline: Instant::now() + Duration::from_secs(30), cancel: &cancel };
+        let (paused, at_pause) = mpsc::channel::<()>();
+        let (resume, resumed) = mpsc::channel::<()>();
+        let resumed = std::sync::Mutex::new(resumed);
+        let (go, going) = mpsc::channel::<()>();
+        let going = std::sync::Mutex::new(going);
+        let (renamed, rename_done) = mpsc::channel::<()>();
+        let write_args = json!({"path": "live/data/note", "content": "note"});
+
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                host.locked("fs.write", &ctx, || {
+                    host.pipeline.run(
+                        &Call { function: "fs.write", log_args: json!({}), truncate: &[] },
+                        || fs::write_policy(&host.sandbox, &write_args),
+                        |r| {
+                            fs::write_budget(host.limit, r)?;
+                            paused.send(()).unwrap();
+                            resumed.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+                            Ok(())
+                        },
+                        |r| {
+                            // The policy must still hold when the body runs.
+                            fs::write_policy(&host.sandbox, &write_args)?;
+                            fs::write_body(r)
+                        },
+                    )
+                })
+            });
+            let renamer = scope.spawn(|| {
+                going.lock().unwrap().recv().unwrap();
+                let result = host.call("fs.rename", json!({"from": "staging", "to": "live"}), &ctx);
+                renamed.send(()).unwrap();
+                result
+            });
+            at_pause.recv_timeout(Duration::from_secs(10)).unwrap();
+            go.send(()).unwrap();
+            assert!(
+                rename_done.recv_timeout(Duration::from_millis(300)).is_err(),
+                "the rename ran between the write's policy check and its body"
+            );
+            resume.send(()).unwrap();
+            let written = writer.join().unwrap();
+            assert!(written.is_ok(), "{written:?}");
+            renamer.join().unwrap().ok();
+        });
+        assert!(root.join("live/data/note").exists());
+    }
+
+    #[test]
+    fn calls_wait_for_the_lock_only_until_their_deadline_or_cancel() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = ToolHost::new(dir.path().to_path_buf(), &Config::default(), Redactor::default()).unwrap();
+        let cancel = AtomicBool::new(false);
+        let ctx = CallContext { deadline: Instant::now() + Duration::from_millis(100), cancel: &cancel };
+        let _held = host.project_lock().exclusive();
+        let error = host.call("fs.list", json!({"path": "."}), &ctx).unwrap_err();
+        assert!(error.message.contains("time limit passed while it waited"), "{error:?}");
+        let error = host.call("fs.write", json!({"path": "a", "content": "b"}), &ctx).unwrap_err();
+        assert!(error.message.contains("was not started"), "{error:?}");
+        cancel.store(true, Ordering::SeqCst);
+        let far = CallContext { deadline: Instant::now() + Duration::from_secs(60), cancel: &cancel };
+        let error = host.call("fs.read", json!({"path": "a"}), &far).unwrap_err();
+        assert!(error.message.contains("cancelled while it waited"), "{error:?}");
+    }
 
     #[test]
     fn declarations_name_every_host_function() {

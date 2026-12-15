@@ -70,19 +70,31 @@
 		});
 	}
 
+	// Own properties are defined, not assigned: a script that froze Error.prototype or
+	// Object.prototype would otherwise make the assignments throw. Whatever still fails rejects
+	// this one promise with a plain error, so one call cannot break the settlement of others.
+	function own(target, key, value, enumerable) {
+		defineProperty(target, key, { value, writable: true, configurable: true, enumerable });
+	}
+
 	function settle(id, replyJson) {
 		const entry = waiting[id];
 		delete waiting[id];
-		const reply = parse(replyJson);
-		if (reply.ok) return entry.resolve(reply.value);
-		const error = new ErrorCtor(reply.message);
-		error.name = reply.name;
-		for (const key of keys(reply.fields)) {
-			if (key !== "name" && key !== "message" && key !== "stack") error[key] = reply.fields[key];
+		if (entry === undefined) return;
+		try {
+			const reply = parse(replyJson);
+			if (reply.ok) return entry.resolve(reply.value);
+			const error = new ErrorCtor(reply.message);
+			own(error, "name", reply.name, false);
+			for (const key of keys(reply.fields)) {
+				if (key !== "name" && key !== "message" && key !== "stack") own(error, key, reply.fields[key], true);
+			}
+			// Keeps the line of the call; the rejection itself is raised from a job.
+			own(error, "stack", entry.site, false);
+			entry.reject(error);
+		} catch (_) {
+			entry.reject(new ErrorCtor("the host reply could not be delivered"));
 		}
-		// Keeps the line of the call; the rejection itself is raised from a job.
-		error.stack = entry.site;
-		entry.reject(error);
 	}
 
 	const tools = create(null);

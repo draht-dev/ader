@@ -2,6 +2,7 @@
 
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use ader_config::Hooks;
@@ -18,6 +19,14 @@ pub struct TruncateField<'a> {
     pub field: &'a str,
     /// Prefix of the `omitted_bytes` and `full_output` keys reported for this field.
     pub prefix: &'a str,
+}
+
+/// A disk budget that spill files are charged to, shared by everything that writes them.
+pub trait SpillCharge: Send + Sync + std::fmt::Debug {
+    /// Takes `bytes` of the budget if that many are left; all or nothing.
+    fn reserve(&self, bytes: u64) -> bool;
+    /// Gives back bytes taken by `reserve` that were not written.
+    fn release(&self, bytes: u64);
 }
 
 /// What the pipeline needs to know about one call besides the closures.
@@ -39,19 +48,26 @@ pub struct Pipeline {
     redactor: Redactor,
     log: Option<AuditLog>,
     truncate_bytes: usize,
+    spill_charge: Option<Arc<dyn SpillCharge>>,
 }
 
 impl Pipeline {
     /// `project_root` is where cut output is saved (`.ader/tmp/`).
     pub fn new(project_root: &Path, redactor: Redactor, log: Option<AuditLog>, truncate_kb: u64) -> Self {
         let truncate_bytes = usize::try_from(truncate_kb.saturating_mul(1024)).unwrap_or(usize::MAX);
-        Self { spills: TaskSpills::new(project_root), redactor, log, truncate_bytes }
+        Self { spills: TaskSpills::new(project_root), redactor, log, truncate_bytes, spill_charge: None }
     }
 
     /// Builds the pipeline from `[hooks]`; `hooks.log = false` disables the audit log.
     pub fn from_config(project_root: &Path, hooks: &Hooks, redactor: Redactor) -> Self {
         let log = hooks.log.then(|| AuditLog::new(project_root));
         Self::new(project_root, redactor, log, hooks.truncate_kb)
+    }
+
+    /// Charges the files written when a result is cut to `charge`. A result that is cut when the
+    /// budget has no room is still shortened, but its full text is not kept.
+    pub fn set_spill_charge(&mut self, charge: Arc<dyn SpillCharge>) {
+        self.spill_charge = Some(charge);
     }
 
     pub fn redactor(&self) -> &Redactor {
@@ -106,9 +122,15 @@ impl Pipeline {
 
     fn truncate(&self, value: &mut Value, fields: &[TruncateField<'_>]) -> Result<(), HostError> {
         for f in fields {
-            truncate_field(value, f.field, f.prefix, self.truncate_bytes, &self.spills).map_err(|e| {
-                HostError::new(format!("could not save the full output of `{}`: {e}", f.field))
-            })?;
+            truncate_field_charged(
+                value,
+                f.field,
+                f.prefix,
+                self.truncate_bytes,
+                &self.spills,
+                self.spill_charge.as_deref(),
+            )
+            .map_err(|e| HostError::new(format!("could not save the full output of `{}`: {e}", f.field)))?;
         }
         Ok(())
     }
@@ -146,13 +168,43 @@ pub fn truncate_field(
     max_bytes: usize,
     spills: &TaskSpills,
 ) -> io::Result<()> {
+    truncate_field_charged(result, field, prefix, max_bytes, spills, None)
+}
+
+/// [`truncate_field`] that charges the spill file to `charge`. When the budget has no room the
+/// text is cut all the same, with `truncated` and `omitted_bytes` but no `full_output`.
+pub fn truncate_field_charged(
+    result: &mut Value,
+    field: &str,
+    prefix: &str,
+    max_bytes: usize,
+    spills: &TaskSpills,
+    charge: Option<&dyn SpillCharge>,
+) -> io::Result<()> {
     let Some(map) = result.as_object_mut() else { return Ok(()) };
     let Some(Value::String(text)) = map.get_mut(field) else { return Ok(()) };
     if text.len() <= max_bytes {
         return Ok(());
     }
-    let (mut file, path) = spills.create_file()?;
-    file.write_all(text.as_bytes())?;
+    let size = text.len() as u64;
+    let kept = charge.is_none_or(|c| c.reserve(size));
+    let path = if kept {
+        let written = spills.create_file().and_then(|(mut file, path)| {
+            file.write_all(text.as_bytes())?;
+            Ok(path)
+        });
+        match written {
+            Ok(path) => Some(path),
+            Err(e) => {
+                if let Some(c) = charge {
+                    c.release(size);
+                }
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
     let mut cut = max_bytes;
     while !text.is_char_boundary(cut) {
         cut -= 1;
@@ -161,6 +213,8 @@ pub fn truncate_field(
     text.truncate(cut);
     map.insert("truncated".into(), json!(true));
     map.insert(format!("{prefix}omitted_bytes"), json!(omitted));
-    map.insert(format!("{prefix}full_output"), json!(path));
+    if let Some(path) = path {
+        map.insert(format!("{prefix}full_output"), json!(path));
+    }
     Ok(())
 }

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value};
 
 mod bound;
+mod imports;
 mod output;
 mod quickjs;
 mod source;
@@ -21,6 +22,10 @@ pub use quickjs::QuickJs;
 
 /// A sensible [`Limits::concurrent_calls`].
 pub const DEFAULT_CONCURRENT_CALLS: usize = 4;
+/// A sensible [`Limits::max_reply_bytes`].
+pub const DEFAULT_MAX_REPLY_BYTES: usize = 32 << 20;
+/// A sensible [`Limits::max_pending_reply_bytes`].
+pub const DEFAULT_MAX_PENDING_REPLY_BYTES: usize = 64 << 20;
 
 /// What scripts can reach. Implemented by the tool host (`ader-tools`).
 pub trait Host: Send + Sync {
@@ -77,6 +82,13 @@ pub struct Limits {
     /// Host calls of one script that may run at the same time (at least 1). Calls past the cap
     /// wait for a free slot.
     pub concurrent_calls: usize,
+    /// The most one host reply may hold, as serialized JSON. A larger reply reaches the script as
+    /// an error, so a single call cannot push a huge value into the runtime.
+    pub max_reply_bytes: usize,
+    /// Replies that finished but that the script has not taken yet may hold this much together;
+    /// while they do, no new host call starts. Together with `memory_bytes` this bounds what a
+    /// script can make the process hold through parallel calls. Should be at least `max_reply_bytes`.
+    pub max_pending_reply_bytes: usize,
 }
 
 /// JSON values kept between scripts (`store` / `load` in the script).
