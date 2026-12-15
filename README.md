@@ -61,6 +61,29 @@ many of them as `mcp.github.* (300 tools)`). Set it to `0` to keep only that ind
 runtime types. The index and runtime types are outside this estimate. `budget.tokens` still
 counts actual usage across the whole task.
 
+### Limits on tool metadata and results
+
+A server's tool metadata and results are untrusted, so they are bounded once, where they enter,
+and everything downstream only sees bounded data. When the catalog is built:
+
+| What | Limit |
+| --- | --- |
+| Description of a tool, an overload, a schema node (`description`) or a namespace | 4 KiB (`MAX_DESCRIPTION_BYTES`) |
+| Instructions of a namespace | 16 KiB (`MAX_INSTRUCTIONS_BYTES`) |
+| All of those texts of one catalog together | 8 MiB (`MAX_CATALOG_TEXT_BYTES`); later texts are dropped |
+| Nesting of a schema | 64 levels (`MAX_SCHEMA_DEPTH`) |
+
+Longer text is cut on a character boundary and ends with `… [truncated]`. Secrets are replaced
+first, so a cut never leaves part of one. One `api()` answer is at most 64 KiB (UTF-16 code
+units), measured after redaction, and a cut answer always ends with the truncation marker.
+
+At run time, a provider result is cut to `hooks.truncate_kb`; its full text goes to a spill file
+only while the task's spill budget (256 MiB, shared with `exec` output) has room, else it is cut
+without `full_output`. A result is dropped, and a partial spill file deleted, when the script's
+deadline passes or the task is cancelled. Numbers that spell a registered secret, in either the
+JSON or the JavaScript rendering, are redacted in results, in the audit log and in the generated
+`omitted_bytes`.
+
 ## Develop
 
 ```sh

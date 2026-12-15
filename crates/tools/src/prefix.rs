@@ -42,7 +42,15 @@ impl ToolCatalog {
     /// as it is printed: its indentation, the `ns: {` and `};` lines of namespaces it opens, and
     /// the `declare const tools` wrapper, each rounded up to whole tokens. The index and the
     /// runtime types are outside the budget. The text depends only on the catalog's content.
-    pub fn declarations(&self, mut budget: usize) -> String {
+    pub fn declarations(&self, budget: usize) -> String {
+        self.declarations_counted(budget).0
+    }
+
+    /// [`ToolCatalog::declarations`] and the queue visits its selection took, for tests of its
+    /// complexity.
+    #[doc(hidden)]
+    pub fn declarations_counted(&self, mut budget: usize) -> (String, usize) {
+        let mut work = 0usize;
         let entries = self.entries();
         // With no budget nothing is declared, so no signature needs rendering.
         let members: Vec<String> = if budget == 0 {
@@ -75,9 +83,20 @@ impl ToolCatalog {
         }
         let mut shown = BTreeSet::new();
         let mut opened: BTreeSet<String> = BTreeSet::new();
-        for round in 0..groups.values().map(Vec::len).max().unwrap_or(0) {
-            for queue in groups.values() {
-                let Some(&(own, index)) = queue.get(round) else { continue };
+        // Only queues that still hold a declaration are visited, so the work is linear in the
+        // number of tools however they are spread over namespaces.
+        let mut active: Vec<&Vec<(usize, usize)>> = groups.values().collect();
+        let mut round = 0;
+        while !active.is_empty() {
+            work += active.len();
+            // Each queue is sorted by cost, so no remaining declaration costs less than the
+            // cheapest head (its own lines only; wrappers and indentation add to it).
+            let cheapest = active.iter().map(|q| q[round].0).min().unwrap_or(0);
+            if budget < cheapest.div_ceil(CHARS_PER_TOKEN) {
+                break;
+            }
+            for queue in &active {
+                let (own, index) = queue[round];
                 let mut chars = own + if shown.is_empty() { WRAPPER_CHARS } else { 0 };
                 let mut path = String::new();
                 let mut closing = Vec::new();
@@ -99,6 +118,8 @@ impl ToolCatalog {
                     opened.extend(closing);
                 }
             }
+            round += 1;
+            active.retain(|q| q.len() > round);
         }
 
         let mut lines = vec![include_str!("declarations.d.ts").to_owned()];
@@ -136,6 +157,6 @@ impl ToolCatalog {
             root.write("  ", &mut lines);
             lines.push("};".into());
         }
-        lines.join("\n")
+        (lines.join("\n"), work)
     }
 }

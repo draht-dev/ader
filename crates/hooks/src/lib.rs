@@ -15,9 +15,11 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 pub use audit::{now_rfc3339, AuditEntry, AuditLog, Outcome};
-pub use pipeline::{truncate_field, Call, Pipeline, Prepared, TruncateField};
+pub use pipeline::{truncate_field, truncate_field_until, Call, Pipeline, Prepared, TruncateField};
 pub use redact::{env_secrets, is_secret_name, KeyCollision, Redactor, MARKER};
-pub use state::{open_nonblocking, open_regular, spill_dir, state_dir, TaskSpills};
+pub use state::{
+    open_nonblocking, open_regular, spill_dir, state_dir, SpillBudget, TaskSpills, DEFAULT_SPILL_BUDGET,
+};
 
 /// Why a host call was refused. Reaches the script as a thrown error with exactly these fields.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -264,6 +266,44 @@ mod tests {
         let mut small = json!({"s": "abc"});
         truncate_field(&mut small, "s", "", 3, &spills).unwrap();
         assert_eq!(small, json!({"s": "abc"}));
+    }
+
+    #[test]
+    fn a_spill_stopped_between_chunks_deletes_its_file_and_refunds_the_budget() {
+        use std::cell::Cell;
+
+        let dir = tempfile::tempdir().unwrap();
+        let spills = TaskSpills::new(dir.path());
+        let size = 8 << 20;
+        spills.set_budget(size as u64);
+        let mut v = json!({"s": "z".repeat(size)});
+        let polls = Cell::new(0);
+        // Not stopped before the file exists; stopped on the third piece.
+        let stop = || {
+            polls.set(polls.get() + 1);
+            polls.get() > 3
+        };
+        let err = truncate_field_until(&mut v, "s", "", 1024, &spills, &stop).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+        assert!(polls.get() <= 5, "{} polls", polls.get());
+        assert_eq!(fs::read_dir(spills.path().unwrap()).unwrap().count(), 0);
+        assert!(spills.budget().reserve(size as u64), "the reservation was given back");
+    }
+
+    #[test]
+    fn a_result_is_cut_without_a_file_once_the_task_spill_budget_is_spent() {
+        let dir = tempfile::tempdir().unwrap();
+        let spills = TaskSpills::new(dir.path());
+        spills.set_budget(1 << 20);
+        let mut kept = 0;
+        for _ in 0..4 {
+            let mut v = json!({"s": "z".repeat(1 << 20)});
+            truncate_field(&mut v, "s", "", 1024, &spills).unwrap();
+            assert_eq!(v["truncated"], true);
+            kept += usize::from(v.get("full_output").is_some());
+        }
+        assert_eq!(kept, 1);
+        assert_eq!(fs::read_dir(spills.path().unwrap()).unwrap().count(), 1);
     }
 
     #[test]

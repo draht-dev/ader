@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::ops::Range;
 
-use serde_json::Value;
+use serde_json::{Number, Value};
 
 /// Replacement text for a redacted secret.
 pub const MARKER: &str = "[redacted]";
@@ -104,6 +104,15 @@ impl Redactor {
         self.secrets.iter().any(|s| text.contains(s.as_str()))
     }
 
+    /// Whether a number's text contains a secret, in either rendering a reader can see: serde's
+    /// (`3.0986124e19`) and the one JavaScript's `String()` gives the same value
+    /// (`30986124000000000000`), so a secret cannot hide in the difference.
+    pub fn number_has_secret(&self, n: &Number) -> bool {
+        self.numeric
+            && (self.contains_secret(&n.to_string())
+                || n.as_f64().is_some_and(|f| self.contains_secret(&js_number_text(f))))
+    }
+
     /// Redacts every string inside `value`, object keys included, and every number whose text
     /// contains a secret (it becomes the string [`MARKER`]). Iterative: a value of any depth is safe.
     /// Keys that become equal replace one another; see [`Redactor::redact_value_checked`].
@@ -122,7 +131,7 @@ impl Redactor {
         let mut stack = vec![value];
         while let Some(node) = stack.pop() {
             if let Value::Number(n) = node {
-                if self.numeric && self.contains_secret(&n.to_string()) {
+                if self.number_has_secret(n) {
                     *node = Value::String(MARKER.to_owned());
                 }
                 continue;
@@ -151,6 +160,37 @@ impl Redactor {
             Ok(())
         }
     }
+}
+
+/// `Number.prototype.toString()` of a finite double: the shortest digits that round-trip, plain
+/// below 1e21 and above 1e-7, else with an exponent (ECMA-262 `Number::toString`).
+fn js_number_text(value: f64) -> String {
+    if value == 0.0 {
+        return "0".into();
+    }
+    let sign = if value < 0.0 { "-" } else { "" };
+    // Rust's `{:e}` gives the shortest round-trip digits: `d.ddde<exp>`.
+    let scientific = format!("{:e}", value.abs());
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let k = digits.len() as i32;
+    let n = exponent.parse::<i32>().unwrap_or(0) + 1;
+    let body = if k <= n && n <= 21 {
+        format!("{digits}{}", "0".repeat((n - k) as usize))
+    } else if 0 < n && n <= 21 {
+        format!("{}.{}", &digits[..n as usize], &digits[n as usize..])
+    } else if -6 < n && n <= 0 {
+        format!("0.{}{digits}", "0".repeat((-n) as usize))
+    } else {
+        let e = n - 1;
+        let exp = format!("e{}{}", if e < 0 { '-' } else { '+' }, e.abs());
+        if k == 1 {
+            format!("{digits}{exp}")
+        } else {
+            format!("{}.{}{exp}", &digits[..1], &digits[1..])
+        }
+    };
+    format!("{sign}{body}")
 }
 
 /// Whether an environment variable name looks like it holds a secret
@@ -291,5 +331,49 @@ mod value_tests {
         assert_eq!(r.redact_value_checked(&mut v), Err(KeyCollision));
         let mut v = json!({"supersecret-1": 1, "other": 2});
         assert_eq!(r.redact_value_checked(&mut v), Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod number_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_number_is_checked_in_serdes_and_in_javascripts_rendering() {
+        // Past u64, serde keeps a double and prints `3.0986124e19`; a script's `String()` shows
+        // the digits.
+        let big: Value = serde_json::from_str("30986124000000000000").unwrap();
+        assert_eq!(big.to_string(), "3.0986124e+19");
+        let r = Redactor::new(["30986124000000000000".to_string()]);
+        let mut v = json!({ "n": big, "ok": 1.5 });
+        r.redact_value(&mut v);
+        assert_eq!(v, json!({"n": "[redacted]", "ok": 1.5}));
+        // The exponent form a script shows too.
+        let r = Redactor::new(["1.5e+300".to_string()]);
+        let mut v: Value = serde_json::from_str("[1.5e300, 15]").unwrap();
+        r.redact_value(&mut v);
+        assert_eq!(v, json!(["[redacted]", 15]));
+    }
+
+    #[test]
+    fn javascript_number_text_follows_number_to_string() {
+        for (value, text) in [
+            (0.0, "0"),
+            (-0.0, "0"),
+            (1.0, "1"),
+            (-12.5, "-12.5"),
+            (3.0986124e19, "30986124000000000000"),
+            (1e21, "1e+21"),
+            (1.5e300, "1.5e+300"),
+            (123456789012345680000.0, "123456789012345680000"),
+            (0.000001, "0.000001"),
+            (1e-7, "1e-7"),
+            (1.25e-9, "1.25e-9"),
+            (0.5, "0.5"),
+        ] {
+            assert_eq!(js_number_text(value), text, "{value}");
+        }
     }
 }
