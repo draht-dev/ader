@@ -1,0 +1,146 @@
+{
+ "directed": true,
+ "multigraph": false,
+ "graph": {
+  "generated_by": "draht-tools kg build",
+  "schema": "graphify-node-link",
+  "communities": [
+   {
+    "id": 0,
+    "name": "use.ts",
+    "size": 4,
+    "cohesion": 0.6667
+   },
+   {
+    "id": 1,
+    "name": "b.ts",
+    "size": 2,
+    "cohesion": 1
+   }
+  ]
+ },
+ "nodes": [
+  {
+   "id": "a",
+   "label": "a.ts",
+   "file_type": "code",
+   "source_file": "a.ts",
+   "source_location": "L1",
+   "terms": "function:1 return:1 export:1 foo:1",
+   "tokens": 4,
+   "community": 0,
+   "community_name": "use.ts",
+   "norm_label": "a ts"
+  },
+  {
+   "id": "a_foo",
+   "label": "foo()",
+   "file_type": "code",
+   "source_file": "a.ts",
+   "source_location": "L1",
+   "community": 0,
+   "community_name": "use.ts",
+   "norm_label": "foo"
+  },
+  {
+   "id": "b",
+   "label": "b.ts",
+   "file_type": "code",
+   "source_file": "b.ts",
+   "source_location": "L1",
+   "terms": "function:1 return:1 export:1 foo:1",
+   "tokens": 4,
+   "community": 1,
+   "community_name": "b.ts",
+   "norm_label": "b ts"
+  },
+  {
+   "id": "b_foo",
+   "label": "foo()",
+   "file_type": "code",
+   "source_file": "b.ts",
+   "source_location": "L1",
+   "community": 1,
+   "community_name": "b.ts",
+   "norm_label": "foo"
+  },
+  {
+   "id": "use",
+   "label": "use.ts",
+   "file_type": "code",
+   "source_file": "use.ts",
+   "source_location": "L1",
+   "terms": "const:1 from:1 got:1 import:1 localpkg:1 foo:2 export:1",
+   "tokens": 8,
+   "community": 0,
+   "community_name": "use.ts",
+   "norm_label": "use ts"
+  },
+  {
+   "id": "use_got",
+   "label": "got",
+   "file_type": "code",
+   "source_file": "use.ts",
+   "source_location": "L2",
+   "type": "const",
+   "community": 0,
+   "community_name": "use.ts",
+   "norm_label": "got"
+  }
+ ],
+ "edges": [
+  {
+   "source": "a",
+   "target": "a_foo",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "a.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "b",
+   "target": "b_foo",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "b.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "use",
+   "target": "a",
+   "relation": "imports_from",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "use.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "use",
+   "target": "a_foo",
+   "relation": "imports",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "use.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "use",
+   "target": "use_got",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "use.ts",
+   "source_location": "L2",
+   "weight": 1
+  }
+ ],
+ "hyperedges": []
+}

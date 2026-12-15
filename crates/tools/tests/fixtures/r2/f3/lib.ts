@@ -1,0 +1,5 @@
+export function foo() { return 1 }
+export function bar() { return 2 }
+export function baz() { return 3 }
+function inner() { return 4 }
+export { inner as "odd name" }

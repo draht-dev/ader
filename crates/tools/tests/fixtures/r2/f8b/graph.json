@@ -1,0 +1,117 @@
+{
+ "directed": true,
+ "multigraph": false,
+ "graph": {
+  "generated_by": "draht-tools kg build",
+  "schema": "graphify-node-link",
+  "communities": [
+   {
+    "id": 0,
+    "name": "foo-bar.ts",
+    "size": 5,
+    "cohesion": 0.4
+   }
+  ]
+ },
+ "nodes": [
+  {
+   "id": "foo_bar",
+   "label": "foo-bar.ts",
+   "file_type": "code",
+   "source_file": "foo-bar.ts",
+   "source_location": "L1",
+   "terms": "foo:1 export:1 function:1 return:1",
+   "tokens": 4,
+   "community": 0,
+   "community_name": "foo-bar.ts",
+   "norm_label": "foo bar ts"
+  },
+  {
+   "id": "foo_bar_foo",
+   "label": "foo()",
+   "file_type": "code",
+   "source_file": "foo-bar.ts",
+   "source_location": "L1",
+   "community": 0,
+   "community_name": "foo-bar.ts",
+   "norm_label": "foo"
+  },
+  {
+   "id": "foo_bar_got",
+   "label": "got",
+   "file_type": "code",
+   "source_file": "foo_bar.ts",
+   "source_location": "L2",
+   "type": "const",
+   "community": 0,
+   "community_name": "foo-bar.ts",
+   "norm_label": "got"
+  },
+  {
+   "id": "other",
+   "label": "other.ts",
+   "file_type": "code",
+   "source_file": "other.ts",
+   "source_location": "L1",
+   "terms": "default:1 make:1 export:1 function:1 return:1",
+   "tokens": 5,
+   "community": 0,
+   "community_name": "foo-bar.ts",
+   "norm_label": "other ts"
+  },
+  {
+   "id": "other_make",
+   "label": "make()",
+   "file_type": "code",
+   "source_file": "other.ts",
+   "source_location": "L1",
+   "community": 0,
+   "community_name": "foo-bar.ts",
+   "norm_label": "make"
+  }
+ ],
+ "edges": [
+  {
+   "source": "foo_bar",
+   "target": "foo_bar_foo",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "foo-bar.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "foo_bar",
+   "target": "foo_bar_got",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "foo_bar.ts",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "foo_bar",
+   "target": "other",
+   "relation": "imports_from",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "foo_bar.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "other",
+   "target": "other_make",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "other.ts",
+   "source_location": "L1",
+   "weight": 1
+  }
+ ],
+ "hyperedges": []
+}

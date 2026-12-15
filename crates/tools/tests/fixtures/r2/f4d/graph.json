@@ -1,0 +1,114 @@
+{
+ "directed": true,
+ "multigraph": false,
+ "graph": {
+  "generated_by": "draht-tools kg build",
+  "schema": "graphify-node-link",
+  "communities": [
+   {
+    "id": 0,
+    "name": "use.ts",
+    "size": 3,
+    "cohesion": 0.6667
+   },
+   {
+    "id": 1,
+    "name": "lib.ts",
+    "size": 2,
+    "cohesion": 1
+   }
+  ]
+ },
+ "nodes": [
+  {
+   "id": "lib",
+   "label": "lib.ts",
+   "file_type": "code",
+   "source_file": "lib.ts",
+   "source_location": "L1",
+   "terms": "default:1 function:1 make:1 return:1 export:1",
+   "tokens": 5,
+   "community": 1,
+   "community_name": "lib.ts",
+   "norm_label": "lib ts"
+  },
+  {
+   "id": "lib_json",
+   "label": "./lib.json",
+   "file_type": "code",
+   "source_file": "",
+   "source_location": "",
+   "type": "module",
+   "community": 0,
+   "community_name": "use.ts",
+   "norm_label": "lib json"
+  },
+  {
+   "id": "lib_maket",
+   "label": "makeT()",
+   "file_type": "code",
+   "source_file": "lib.ts",
+   "source_location": "L1",
+   "community": 1,
+   "community_name": "lib.ts",
+   "norm_label": "maket"
+  },
+  {
+   "id": "use",
+   "label": "use.ts",
+   "file_type": "code",
+   "source_file": "use.ts",
+   "source_location": "L1",
+   "terms": "data:2 const:1 from:1 got:1 import:1 json:1 lib:1 export:1",
+   "tokens": 9,
+   "community": 0,
+   "community_name": "use.ts",
+   "norm_label": "use ts"
+  },
+  {
+   "id": "use_got",
+   "label": "got",
+   "file_type": "code",
+   "source_file": "use.ts",
+   "source_location": "L2",
+   "type": "const",
+   "community": 0,
+   "community_name": "use.ts",
+   "norm_label": "got"
+  }
+ ],
+ "edges": [
+  {
+   "source": "lib",
+   "target": "lib_maket",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "lib.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "use",
+   "target": "lib_json",
+   "relation": "imports_from",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "use.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "use",
+   "target": "use_got",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "use.ts",
+   "source_location": "L2",
+   "weight": 1
+  }
+ ],
+ "hyperedges": []
+}

@@ -1,0 +1,97 @@
+{
+ "directed": true,
+ "multigraph": false,
+ "graph": {
+  "generated_by": "draht-tools kg build",
+  "schema": "graphify-node-link",
+  "communities": [
+   {
+    "id": 0,
+    "name": "index.ts",
+    "size": 4,
+    "cohesion": 0.5
+   }
+  ]
+ },
+ "nodes": [
+  {
+   "id": "index",
+   "label": "index.ts",
+   "file_type": "code",
+   "source_file": "index.ts",
+   "source_location": "L1",
+   "terms": "default:1 function:1 make:1 return:1 export:1",
+   "tokens": 5,
+   "community": 0,
+   "community_name": "index.ts",
+   "norm_label": "index ts"
+  },
+  {
+   "id": "index_make",
+   "label": "make()",
+   "file_type": "code",
+   "source_file": "index.ts",
+   "source_location": "L1",
+   "community": 0,
+   "community_name": "index.ts",
+   "norm_label": "make"
+  },
+  {
+   "id": "use",
+   "label": "use.ts",
+   "file_type": "code",
+   "source_file": "use.ts",
+   "source_location": "L1",
+   "terms": "made:2 const:1 from:1 got:1 import:1 export:1",
+   "tokens": 7,
+   "community": 0,
+   "community_name": "index.ts",
+   "norm_label": "use ts"
+  },
+  {
+   "id": "use_got",
+   "label": "got",
+   "file_type": "code",
+   "source_file": "use.ts",
+   "source_location": "L2",
+   "type": "const",
+   "community": 0,
+   "community_name": "index.ts",
+   "norm_label": "got"
+  }
+ ],
+ "edges": [
+  {
+   "source": "index",
+   "target": "index_make",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "index.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "use",
+   "target": "index",
+   "relation": "imports_from",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "use.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "use",
+   "target": "use_got",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "use.ts",
+   "source_location": "L2",
+   "weight": 1
+  }
+ ],
+ "hyperedges": []
+}

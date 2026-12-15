@@ -1,0 +1,216 @@
+{
+ "directed": true,
+ "multigraph": false,
+ "graph": {
+  "generated_by": "draht-tools kg build",
+  "schema": "graphify-node-link",
+  "communities": [
+   {
+    "id": 0,
+    "name": "c.ts",
+    "size": 4,
+    "cohesion": 0.5
+   },
+   {
+    "id": 1,
+    "name": "a.ts",
+    "size": 3,
+    "cohesion": 0.6667
+   },
+   {
+    "id": 2,
+    "name": "outer()",
+    "size": 3,
+    "cohesion": 0.6667
+   }
+  ]
+ },
+ "nodes": [
+  {
+   "id": "a",
+   "label": "a.ts",
+   "file_type": "code",
+   "source_file": "a.ts",
+   "source_location": "L1",
+   "terms": "foo:1 function:2 priv:1 return:1 export:1",
+   "tokens": 6,
+   "community": 1,
+   "community_name": "a.ts",
+   "norm_label": "a ts"
+  },
+  {
+   "id": "a_priv",
+   "label": "priv()",
+   "file_type": "code",
+   "source_file": "a.ts",
+   "source_location": "L1",
+   "community": 1,
+   "community_name": "a.ts",
+   "norm_label": "priv"
+  },
+  {
+   "id": "b",
+   "label": "b.ts",
+   "file_type": "code",
+   "source_file": "b.ts",
+   "source_location": "L1",
+   "terms": "from:1 export:1",
+   "tokens": 2,
+   "community": 1,
+   "community_name": "a.ts",
+   "norm_label": "b ts"
+  },
+  {
+   "id": "c",
+   "label": "c.ts",
+   "file_type": "code",
+   "source_file": "c.ts",
+   "source_location": "L1",
+   "terms": "default:1 make:1 function:2 priv:1 return:1 export:1",
+   "tokens": 7,
+   "community": 0,
+   "community_name": "c.ts",
+   "norm_label": "c ts"
+  },
+  {
+   "id": "c_priv2",
+   "label": "priv2()",
+   "file_type": "code",
+   "source_file": "c.ts",
+   "source_location": "L1",
+   "community": 0,
+   "community_name": "c.ts",
+   "norm_label": "priv2"
+  },
+  {
+   "id": "d",
+   "label": "d.ts",
+   "file_type": "code",
+   "source_file": "d.ts",
+   "source_location": "L1",
+   "terms": "chosen:2 const:1 got:1 import:1 from:1 export:1",
+   "tokens": 7,
+   "community": 0,
+   "community_name": "c.ts",
+   "norm_label": "d ts"
+  },
+  {
+   "id": "d_got",
+   "label": "got",
+   "file_type": "code",
+   "source_file": "d.ts",
+   "source_location": "L2",
+   "type": "const",
+   "community": 0,
+   "community_name": "c.ts",
+   "norm_label": "got"
+  },
+  {
+   "id": "e",
+   "label": "e.ts",
+   "file_type": "code",
+   "source_file": "e.ts",
+   "source_location": "L1",
+   "terms": "inner:2 one:2 outer:1 function:2 return:2 export:1",
+   "tokens": 10,
+   "community": 2,
+   "community_name": "outer()",
+   "norm_label": "e ts"
+  },
+  {
+   "id": "e_outer",
+   "label": "outer()",
+   "file_type": "code",
+   "source_file": "e.ts",
+   "source_location": "L1",
+   "community": 2,
+   "community_name": "outer()",
+   "norm_label": "outer"
+  },
+  {
+   "id": "e_outer_innerone",
+   "label": "innerOne()",
+   "file_type": "code",
+   "source_file": "e.ts",
+   "source_location": "L1",
+   "community": 2,
+   "community_name": "outer()",
+   "norm_label": "innerone"
+  }
+ ],
+ "edges": [
+  {
+   "source": "a",
+   "target": "a_priv",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "a.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "b",
+   "target": "a",
+   "relation": "re_exports",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "b.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "c",
+   "target": "c_priv2",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "c.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "d",
+   "target": "c",
+   "relation": "imports_from",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "d.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "d",
+   "target": "d_got",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "d.ts",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "e",
+   "target": "e_outer",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "e.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "e_outer",
+   "target": "e_outer_innerone",
+   "relation": "contains",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "e.ts",
+   "source_location": "L1",
+   "weight": 1
+  }
+ ],
+ "hyperedges": []
+}
