@@ -43,8 +43,11 @@ use std::process::ExitCode;
 
 /// First argument of the helper roles.
 pub const SUPERVISE: &str = "__sandbox-run";
+#[cfg(target_os = "linux")]
 const APPLY: &str = "__sandbox-apply";
+#[cfg(target_os = "linux")]
 const PROBE: &str = "__sandbox-probe";
+#[cfg(target_os = "linux")]
 /// What a probe prints when it worked. An executable that is not a helper (a test binary that
 /// ignores its arguments) exits 0 without it, and must not count as a working sandbox.
 const PROBE_OK: &str = "ader-sandbox-probe: ok";
@@ -53,7 +56,11 @@ const PROBE_OK: &str = "ader-sandbox-probe: ok";
 /// [`SETUP_EXIT`] and starts its stderr like this into an error, not a program result.
 pub const SETUP_FAILED: &str = "ader-sandbox:";
 pub const SETUP_EXIT: u8 = 125;
+/// File next to the job description in which the supervisor records why a call failed, apart
+/// from the program's own stderr: after the program wrote to stderr, a marker there proves nothing.
+pub const STATUS_FILE: &str = "status";
 
+#[cfg(target_os = "linux")]
 /// Directories every program needs to run, mounted or granted read-only (and executable) when
 /// they exist. `/etc` is a list of files, not the directory: it holds secrets on many systems.
 pub const SYSTEM_READ: &[&str] = &[
@@ -84,6 +91,7 @@ pub const SYSTEM_READ: &[&str] = &[
     "/sys/devices/system/cpu",
 ];
 
+#[cfg(target_os = "linux")]
 /// Harmless `/proc` files, for Landlock, which has no per-process view of `/proc`: the rest of
 /// `/proc` (other processes' `environ` and `mem`) stays closed. bubblewrap mounts its own `/proc`.
 pub const PROC_FILES: &[&str] = &[
@@ -96,12 +104,15 @@ pub const PROC_FILES: &[&str] = &[
     "/proc/filesystems",
 ];
 
+#[cfg(target_os = "linux")]
 /// Device files programs commonly open, read and written.
 pub const DEVICE_FILES: &[&str] =
     &["/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom", "/dev/tty"];
 
+#[cfg(target_os = "linux")]
 fn fail(message: &str) -> ExitCode {
     eprintln!("{SETUP_FAILED} {message}");
+    supervisor::report(message);
     ExitCode::from(SETUP_EXIT)
 }
 

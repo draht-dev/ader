@@ -9,7 +9,8 @@ use std::io::BufReader;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, ExitCode};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
 
 use rustix::process::{getpid, set_child_subreaper, set_parent_process_death_signal, Signal};
@@ -26,6 +27,15 @@ const TERMINATED: i32 = 143;
 pub fn read_spec(path: &Path) -> Result<Spec, String> {
     let file = File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     serde_json::from_reader(BufReader::new(file)).map_err(|e| format!("invalid job description: {e}"))
+}
+
+static STATUS: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+/// Records a failure in the status file of this job (see [`crate::STATUS_FILE`]).
+pub fn report(message: &str) {
+    if let Some(path) = STATUS.get() {
+        let _ = std::fs::write(path, format!("{message}\n"));
+    }
 }
 
 type Shared = Arc<Mutex<Option<Cgroup>>>;
@@ -49,6 +59,9 @@ fn cleanup(cgroup: &Shared) -> Result<(), String> {
 }
 
 pub fn run(spec_file: &Path) -> ExitCode {
+    if let Some(dir) = spec_file.parent() {
+        let _ = STATUS.set(dir.join(crate::STATUS_FILE));
+    }
     let spec = match read_spec(spec_file) {
         Ok(spec) => spec,
         Err(e) => return fail(&e),
@@ -73,12 +86,19 @@ pub fn run(spec_file: &Path) -> ExitCode {
         Err(e) => return fail(&format!("cannot handle SIGTERM: {e}")),
     };
     let on_term = cgroup.clone();
+    // The SIGTERM thread reaps the program while it cleans up, so the main thread wait then fails:
+    // not an error, but the thread finishing the call.
+    let terminating = Arc::new(AtomicBool::new(false));
+    let terminating_in_thread = terminating.clone();
     let watcher = thread::Builder::new().name("sigterm".into()).spawn(move || {
         if signals.forever().next().is_some() {
+            terminating_in_thread.store(true, Ordering::SeqCst);
             let code = match cleanup(&on_term) {
                 Ok(()) => TERMINATED,
                 Err(e) => {
-                    eprintln!("{SETUP_FAILED} cleanup after SIGTERM is incomplete: {e}");
+                    let message = format!("cleanup after SIGTERM is incomplete: {e}");
+                    eprintln!("{SETUP_FAILED} {message}");
+                    report(&message);
                     i32::from(SETUP_EXIT)
                 }
             };
@@ -108,6 +128,9 @@ pub fn run(spec_file: &Path) -> ExitCode {
         }
     };
     let status = child.wait();
+    while status.is_err() && terminating.load(Ordering::SeqCst) {
+        thread::park();
+    }
     if let Err(e) = cleanup(&cgroup) {
         return fail(&format!("cleanup is incomplete, a process may still be running: {e}"));
     }
