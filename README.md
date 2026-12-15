@@ -26,6 +26,32 @@ codemode conformance fixtures.
 - Prompt caching by design: byte-stable prefix, append-only history
 - No telemetry
 
+## Providers
+
+The provider is the first part of `model.use` in `ader.toml` or of `--model`; Anthropic stays the default.
+Keys and base URLs come **from the environment only**, never from `ader.toml` (a project file must not be
+able to send a key to a host of its choosing; `[model] base_url` is not a setting).
+
+| `--model` | key | base URL (default) |
+|---|---|---|
+| `anthropic/claude-haiku-5-5` | `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` | `ANTHROPIC_BASE_URL` (api.anthropic.com) |
+| `openai/<model>` | `OPENAI_API_KEY` (optional when `OPENAI_BASE_URL` is set) | `OPENAI_BASE_URL` (https://api.openai.com/v1) |
+| `openrouter/<vendor>/<model>` | `OPENROUTER_API_KEY` | `OPENROUTER_BASE_URL` (https://openrouter.ai/api/v1) |
+| `openai-compat/<model>` | `OPENAI_COMPAT_API_KEY` (optional) | `OPENAI_COMPAT_BASE_URL` (required: llama.cpp, vLLM, Ollama `/v1`) |
+
+`openai-compat` has its own variables so that a local server never receives `OPENAI_API_KEY`.
+The last three speak Chat Completions with streaming, `stream_options.include_usage` and one function tool `codemode`.
+`--effort` becomes `reasoning_effort` (OpenAI; `xhigh` and `max` are sent as `high`) or `reasoning.effort` (OpenRouter;
+`max` is sent as `xhigh`); `openai-compat` sends none.
+
+Caching: ader sends no cache breakpoints to these providers and pads nothing. The prefix (tool, system message, history)
+is byte-stable and append-only, and the server caches it by itself. Usage is split into uncached input, cache read,
+cache write and output without counting a token twice (`prompt_tokens` includes `cached_tokens`, and OpenRouter's
+`cache_write_tokens`). What a provider does not report is unknown: `null` in the session log, `?` in the summary line,
+never 0. OpenAI reports no cache writes. Cost is taken from ader's price table where it knows the model (a few OpenAI
+models, only at api.openai.com), else from the cost the provider reports (OpenRouter `usage.cost`), else it is unknown.
+A run whose provider reports no usage cannot be stopped by `budget.tokens` (nothing is counted).
+
 ## Develop
 
 ```sh
