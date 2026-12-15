@@ -140,7 +140,12 @@ impl ToolHost {
     ) -> io::Result<Self> {
         let mut sandbox = Sandbox::new(&project_root, &config.allow)?;
         if let Some(file) = &config.global_file {
-            sandbox.protect_global_config(file)?;
+            sandbox.protect_global_config(file).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("cannot protect the global config file {}: {e}", file.display()),
+                )
+            })?;
         }
         if let Some(floor) = &config.floor {
             sandbox.check_floor(floor).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;

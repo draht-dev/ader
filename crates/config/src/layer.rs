@@ -253,6 +253,14 @@ pub(crate) fn check_lookup(file: &Path) -> Result<(), ConfigError> {
     let (mut resolved, mut todo, mut links) = (PathBuf::from("/"), names(file, false), 0);
     while let Some((name, from_link)) = todo.pop_front() {
         if name == ".." {
+            // The kernel resolves `..` only inside a directory it can search; `x/.` fails the same way
+            // (ENOTDIR, EACCES) without reading `x`.
+            if let Err(e) = fs::metadata(resolved.join(".")) {
+                return Err(error(format!(
+                    "cannot look up the global file: cannot examine {}: {e}",
+                    resolved.display()
+                )));
+            }
             resolved.pop();
             continue;
         }

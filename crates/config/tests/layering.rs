@@ -516,3 +516,51 @@ fn a_component_that_cannot_be_examined_is_an_error() {
     }
     assert_lookup_error(&result.unwrap_err(), &root.join("locked/ader/ader.toml"), "locked");
 }
+
+/// `regular` is a file and `locked` a directory nobody can search: the kernel fails `x/../store` at
+/// `x` (ENOTDIR, EACCES) before it applies the `..`.
+fn lookup_blockers(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir(root.join("store")).unwrap();
+    fs::write(root.join("store/ader.toml"), "[budget]\ntokens = 555\n").unwrap();
+    fs::write(root.join("regular"), "").unwrap();
+    fs::create_dir(root.join("locked")).unwrap();
+    fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+}
+
+fn unlock(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn a_dot_dot_after_a_component_the_kernel_cannot_traverse_is_an_error_naming_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    lookup_blockers(&root);
+    std::os::unix::fs::symlink("regular/../store", root.join("cfg_file")).unwrap();
+    std::os::unix::fs::symlink("locked/../store", root.join("cfg_locked")).unwrap();
+    let cases = [
+        ("cfg_file/ader.toml", "regular"),
+        ("cfg_locked/ader.toml", "locked"),
+        ("regular/../store/ader.toml", "regular"),
+        ("locked/../store/ader.toml", "locked"),
+    ];
+    let results: Vec<_> = cases.iter().map(|(file, _)| lookup_in(&root, file)).collect();
+    unlock(&root);
+    for ((file, name), result) in cases.iter().zip(results) {
+        let err = result.unwrap_err();
+        assert_lookup_error(&err, &root.join(file), name);
+        assert!(err.to_string().contains(&root.join(name).display().to_string()), "{file}: {err}");
+    }
+}
+
+#[test]
+fn a_dot_dot_after_a_plainly_absent_component_is_no_global_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::create_dir(root.join("store")).unwrap();
+    fs::write(root.join("store/ader.toml"), "[budget]\ntokens = 555\n").unwrap();
+    let config = lookup_in(&root, "missing/../store/ader.toml").unwrap();
+    assert_eq!(config.budget.tokens, Config::default().budget.tokens);
+}

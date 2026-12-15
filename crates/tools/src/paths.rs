@@ -73,8 +73,15 @@ impl Sandbox {
                 ))
             }
         };
-        self.global_dir = Some(canonical(dir, true)?);
-        self.lookup = lookup_chain(file)?;
+        let (lookup, absent) = lookup_chain(file)?;
+        // Past a plain absence `dir` need not resolve (`missing/../store`); the absent entry in the chain
+        // already keeps it from being created.
+        self.global_dir = match canonical(dir, true) {
+            Ok(dir) => Some(dir),
+            Err(_) if absent => None,
+            Err(e) => return Err(e),
+        };
+        self.lookup = lookup;
         Ok(())
     }
 
@@ -345,18 +352,21 @@ fn canonical(path: &Path, follow_last: bool) -> io::Result<PathBuf> {
 /// Every entry the kernel walks while resolving `file`, named as it is once the
 /// directory above it is resolved: each prefix of the path as spelled, each symlink hop and every
 /// directory entered while resolving a link target, also one that only leads to a `..`. A part that
-/// does not exist yet counts too.
-fn lookup_chain(file: &Path) -> io::Result<Vec<PathBuf>> {
+/// does not exist yet counts too, but the walk stops there: a plainly absent entry (not named by a
+/// link) means there is no file, as for the config loader, and what lies beyond it is not looked at.
+/// The flag says the walk stopped at such an absence.
+fn lookup_chain(file: &Path) -> io::Result<(Vec<PathBuf>, bool)> {
     const MAX_LINKS: usize = 40;
-    let names = |path: &Path| -> VecDeque<OsString> {
+    let names = |path: &Path, from_link: bool| -> VecDeque<(OsString, bool)> {
         path.components()
             .filter(|c| !matches!(c, Component::RootDir | Component::Prefix(_) | Component::CurDir))
-            .map(|c| c.as_os_str().to_owned())
+            .map(|c| (c.as_os_str().to_owned(), from_link))
             .collect()
     };
-    let (mut resolved, mut todo, mut links) = (PathBuf::from("/"), names(file), 0);
+    let (mut resolved, mut todo, mut links) = (PathBuf::from("/"), names(file, false), 0);
     let mut chain = Vec::new();
-    while let Some(name) = todo.pop_front() {
+    let mut absent = false;
+    while let Some((name, from_link)) = todo.pop_front() {
         if name == ".." {
             resolved.pop();
             continue;
@@ -377,11 +387,15 @@ fn lookup_chain(file: &Path) -> io::Result<Vec<PathBuf>> {
                 if target.is_absolute() {
                     resolved = PathBuf::from("/");
                 }
-                for name in names(&target).into_iter().rev() {
+                for name in names(&target, true).into_iter().rev() {
                     todo.push_front(name);
                 }
             }
             Ok(_) => resolved = entry,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !from_link => {
+                absent = true;
+                break;
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => resolved = entry,
             Err(e) => return Err(e),
         }
@@ -398,7 +412,7 @@ fn lookup_chain(file: &Path) -> io::Result<Vec<PathBuf>> {
         .collect();
     let mut keep = keep.into_iter();
     chain.retain(|_| keep.next().unwrap_or(true));
-    Ok(chain)
+    Ok((chain, absent))
 }
 
 fn holds_head(dir: &Path) -> bool {

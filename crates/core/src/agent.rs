@@ -338,7 +338,7 @@ impl Agent {
             Err(e) => {
                 return Finish::error(
                     String::new(),
-                    format!("cannot use `{}` as the project: {e}", task.project_root.display()),
+                    format!("cannot set up the tools in `{}`: {e}", task.project_root.display()),
                 )
             }
         };

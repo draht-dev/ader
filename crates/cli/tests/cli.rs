@@ -1259,3 +1259,58 @@ fn a_relative_config_home_is_refused() {
     );
     assert_eq!(events(&out)[0]["exit_code"], 2);
 }
+
+#[test]
+fn a_dot_dot_after_a_component_the_kernel_cannot_traverse_exits_two_naming_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    fs::create_dir(root.join("store")).unwrap();
+    fs::write(root.join("regular"), "").unwrap();
+    fs::create_dir(root.join("locked")).unwrap();
+    fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+    std::os::unix::fs::symlink("regular/../store", root.join("via_file")).unwrap();
+    std::os::unix::fs::symlink("locked/../store", root.join("via_locked")).unwrap();
+    let cases = [
+        (root.join("via_file"), "regular"),
+        (root.join("via_locked"), "locked"),
+        (root.join("regular/../store"), "regular"),
+        (root.join("locked/../store"), "locked"),
+    ];
+    let outs: Vec<_> = cases
+        .iter()
+        .map(|(home, _)| {
+            let text = ader(dir.path()).env("ADER_CONFIG_HOME", home).args(["-p", "t"]).output().unwrap();
+            let json = ader(dir.path())
+                .env("ADER_CONFIG_HOME", home)
+                .args(["--mode", "json", "-p", "t"])
+                .output()
+                .unwrap();
+            (text, json)
+        })
+        .collect();
+    fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+    for ((home, name), (text, json)) in cases.iter().zip(outs) {
+        for out in [&text, &json] {
+            assert_eq!(out.status.code(), Some(2), "{}: {}", home.display(), stderr(out));
+        }
+        let wanted = root.join(name).display().to_string();
+        assert!(stderr(&text).contains(&wanted), "{}: {}", home.display(), stderr(&text));
+        assert_eq!(events(&json)[0]["type"], "error");
+        assert!(events(&json)[0].to_string().contains(&wanted), "{}", home.display());
+    }
+}
+
+#[test]
+fn a_global_path_with_a_plainly_absent_component_before_dot_dot_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path().canonicalize().unwrap();
+    fs::create_dir(home.join("store")).unwrap();
+    let api = mock(vec![text_reply("hi", 10)]);
+    let path = home.join("missing/../store");
+    let ok = with_mock(dir.path(), &api).env("ADER_CONFIG_HOME", &path).args(["-p", "t"]).output().unwrap();
+    assert_eq!(ok.status.code(), Some(0), "{}", stderr(&ok));
+    assert!(!stderr(&ok).contains("set up the tools"), "{}", stderr(&ok));
+}
