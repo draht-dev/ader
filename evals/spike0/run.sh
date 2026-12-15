@@ -47,6 +47,8 @@ fi
 # <model>:<thinking> -> ader --model / --effort. ader knows low..max; draht's off and minimal have no equivalent: no flag.
 AMODEL="$(model_without_level "$MODEL")"; AEFFORT=; [ "$AMODEL" != "$MODEL" ] && AEFFORT="${MODEL##*:}"
 case $AEFFORT in low|medium|high|xhigh|max) ;; *) AEFFORT=;; esac
+strip_args "$AMODEL"   # STRIP_ALL / STRIP_OTHERS, see lib/provider-env.sh
+UNMETERED_WARNED=
 [ "$TASKS" = all ] && TASKS="$(ls "$KIT/tasks")"
 WORK="${SPIKE_WORK:-${TMPDIR:-/tmp}/ader-spike0}"
 OUT="${RESULTS_DIR:-$KIT/results}/$(date +%Y%m%d-%H%M%S)-${MODEL//[\/:]/_}"; mkdir -p "$OUT"; TOTAL=0
@@ -54,7 +56,7 @@ OUT="${RESULTS_DIR:-$KIT/results}/$(date +%Y%m%d-%H%M%S)-${MODEL//[\/:]/_}"; mkd
   [ -n "$USE_DRAHT" ] && echo "draht=$("$DRAHT" --version)"
   [ -n "$USE_ADER" ] && echo "ader=$("$ADER" --version) tokens=$ADER_TOKENS exec=[$EXEC_TOML] effort=${AEFFORT:-none}"
   echo "host=$(uname -srm)"; date -Is; } > "$OUT/meta.txt"
-printf 'task\tmode\trep\tpass\twall_s\tturns\tinput\tcache_read\toutput\tcost_usd\ttools\tcodemode_failed\tstop\n' | tee "$OUT/results.tsv"
+printf 'task\tmode\trep\tpass\twall_s\tturns\tinput\tcache_read\toutput\tcost_usd\ttools\tcodemode_failed\tstop\tbudget_tokens\n' | tee "$OUT/results.tsv"
 [ -n "$USE_ADER" ] && printf 'task\tmode\trep\tc1\tshare\tcache_write\tshares\tnote\n' > "$OUT/cache.tsv"
 for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
   case $m in ader|ader0) ;; *) [ -e "$KIT/tasks/$t/ader-only" ] && { echo "skip $t in mode $m: ader-only task" | tee -a "$OUT/skipped.txt"; continue; };; esac
@@ -74,7 +76,7 @@ for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
       node "$KIT/lib/merge-toml.mjs" "$W/ader.toml" "$KIT/tasks/$t/ader.toml" > "$W/ader.toml.merged" || { echo "cannot merge tasks/$t/ader.toml" >&2; exit 1; }
       mv "$W/ader.toml.merged" "$W/ader.toml"
     fi
-    (cd "$W" && timeout 900 "$ADER" -p "$(cat "$KIT/tasks/$t/prompt.txt")" -C "$W" --model "$AMODEL" ${AEFFORT:+--effort "$AEFFORT"} > "$OUT/$ID.out" 2> "$OUT/$ID.err" < /dev/null); RC=$?
+    (cd "$W" && timeout 900 env ${STRIP_OTHERS[@]+"${STRIP_OTHERS[@]}"} "$ADER" -p "$(cat "$KIT/tasks/$t/prompt.txt")" -C "$W" --model "$AMODEL" ${AEFFORT:+--effort "$AEFFORT"} > "$OUT/$ID.out" 2> "$OUT/$ID.err" < /dev/null); RC=$?
     # One run per fresh workdir, so there is exactly one session file; an empty copy means ader died before logging.
     cat "$W"/.ader/sessions/*.jsonl > "$EV" 2>/dev/null || : > "$EV"
     [ -f "$W/.ader/audit.jsonl" ] && cp "$W/.ader/audit.jsonl" "$OUT/$ID.audit.jsonl";;
@@ -94,13 +96,19 @@ for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
   esac
   WALL=$(node -e "console.log((($(date +%s.%N))-($S)).toFixed(1))")
   CHECK_ENV=(); case $m in ader|ader0) CHECK_ENV=(ADER_SESSION="$EV" ADER_AUDIT="$OUT/$ID.audit.jsonl" ADER_FINAL="$OUT/$ID.out");; esac
-  (cd "$W" && env ${CHECK_ENV[@]+"${CHECK_ENV[@]}"} bash "$KIT/tasks/$t/check.sh" > "$OUT/$ID.check" 2>&1); case $? in 0) P=PASS;; 3) P=SCRATCH;; *) P=FAIL;; esac
-  (cd "$W" && git add -A >/dev/null 2>&1; git diff --cached --stat start > "$OUT/$ID.diffstat" 2>&1; git diff --cached --binary start > "$OUT/$ID.diff" 2>/dev/null)
+  (cd "$W" && env ${STRIP_ALL[@]+"${STRIP_ALL[@]}"} ${CHECK_ENV[@]+"${CHECK_ENV[@]}"} bash "$KIT/tasks/$t/check.sh" > "$OUT/$ID.check" 2>&1); case $? in 0) P=PASS;; 3) P=SCRATCH;; *) P=FAIL;; esac
+  (cd "$W" && G=(env ${STRIP_ALL[@]+"${STRIP_ALL[@]}"} git); "${G[@]}" add -A >/dev/null 2>&1; "${G[@]}" diff --cached --stat start > "$OUT/$ID.diffstat" 2>&1; "${G[@]}" diff --cached --binary start > "$OUT/$ID.diff" 2>/dev/null)
   case $m in ader|ader0) M=$(node "$KIT/lib/metrics-ader.mjs" "$EV");; *) M=$(node "$KIT/lib/metrics.mjs" "$EV");; esac
   # stop column: draht's last stop reason; for ader the exit name when the run did not end normally (budget_exceeded, error, ...), "timeout" on rc 124.
-  ROW=$(echo "$M" | RC=$RC node -e 'const r=JSON.parse(require("fs").readFileSync(0));const a=r.exit!==undefined;const stop=a?(process.env.RC==="124"?"timeout":r.exit==="ok"?r.stopReason:r.exit):r.stopReason;console.log([r.turns,r.input,r.cacheRead,r.output,r.costKnown===false?"":r.costUsd,JSON.stringify(r.toolCalls),r.codemodeFailed,stop].join("\t"))')
+  ROW=$(echo "$M" | RC=$RC node -e 'const r=JSON.parse(require("fs").readFileSync(0));const a=r.exit!==undefined;const stop=a?(process.env.RC==="124"?"timeout":r.exit==="ok"?r.stopReason:r.exit):r.stopReason;console.log([r.turns,r.input,r.cacheRead,r.output,r.costKnown===false?"":r.costUsd,JSON.stringify(r.toolCalls),r.codemodeFailed,stop,r.budgetTokens ?? ""].join("\t"))')
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$t" "$m" "$rep" "$P" "$WALL" "$ROW" | tee -a "$OUT/results.tsv"
   case $m in ader|ader0) printf '%s\t%s\t%s\t%s\n' "$t" "$m" "$rep" "$(node "$KIT/lib/check-cache.mjs" --row "$EV")" >> "$OUT/cache.tsv";; esac
+  # A run whose cost is unknown (a model ader has no price for, no cost from the provider) adds 0 to TOTAL, so the dollar
+  # budget below could never stop anything: say so at once and stop the paid runs unless the caller accepts that.
+  case $m in ader|ader0) if [ "$(echo "$M" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0)).costKnown===false?"unknown":"")')" = unknown ]; then
+    if [ -z "$UNMETERED_WARNED" ]; then UNMETERED_WARNED=1; echo "UNMETERED: the cost of $MODEL is unknown (not in ader's price table, none reported by the provider), so the dollar budget of \$$BUDGET cannot be enforced; ADER_TOKENS ($ADER_TOKENS) still limits each run" | tee -a "$OUT/meta.txt" >&2; fi
+    [ -n "${ALLOW_UNMETERED_COST:-}" ] || { echo "UNMETERED STOP: no further paid runs; set ALLOW_UNMETERED_COST=1 to run on without a dollar budget" | tee -a "$OUT/meta.txt" >&2; exit 4; }
+  fi;; esac
   TOTAL=$(echo "$M" | node -e "console.log(($TOTAL)+JSON.parse(require('fs').readFileSync(0)).costUsd)")
   node -e "process.exit(($TOTAL)>($BUDGET)?1:0)" || { echo "BUDGET STOP: \$$TOTAL > \$$BUDGET" | tee -a "$OUT/meta.txt"; exit 2; }
 done; done; done

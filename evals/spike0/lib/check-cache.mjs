@@ -84,8 +84,10 @@ const later = turns.slice(1).filter((t) => t.prompt !== null), laterPrompt = lat
 const overall = later.length && laterPrompt ? later.reduce((a, t) => a + t.read, 0) / laterPrompt : null;
 const f3 = (r) => (r.share === null ? "?" : r.share.toFixed(3));
 const shares = rows.map((r) => (r.k === 1 ? "-" : r.counts ? f3(r) : `(${f3(r)})`));
-// An unreported write total stays empty so that tables show "-" and not a wrong 0.
-const writes = turns.some((t) => t.write === null) ? "" : turns.reduce((a, t) => a + t.write, 0);
+// Unreported writes are not 0, and reported ones are not lost: the sum of the known writes, "<sum>+" (at least) when some
+// turn did not report, empty when none did.
+const reported = turns.filter((t) => t.write !== null), writeSum = reported.reduce((a, t) => a + t.write, 0);
+const writes = reported.length === turns.length ? writeSum : reported.length ? `${writeSum}+` : "";
 if (row) {
   console.log([verdict, overall === null ? "" : overall.toFixed(4), writes, shares.join(","), notes.join("; ")].join("\t"));
   process.exit(0);

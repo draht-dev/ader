@@ -1,4 +1,7 @@
 # Sourced by check.sh scripts. Runs inside the task workdir; START is the initial commit.
+# A check runs the project's code (bun test), which the model may have edited: no provider credential or endpoint may be
+# in its environment, whatever the caller exported.
+for v in $(compgen -e | grep -E '^(ANTHROPIC|OPENAI|OPENROUTER)_'); do unset "$v"; done; unset v
 START=start
 fail() { echo "FAIL: $*"; exit 1; }
 ok() { echo "ok: $*"; }

@@ -33,6 +33,31 @@ provider_env_mock() {
     anthropic) export ANTHROPIC_BASE_URL="$2" ANTHROPIC_API_KEY=${MOCK_KEY:-sk-dummy-mock};;
     openai) export OPENAI_BASE_URL="$2/v1" OPENAI_API_KEY=${MOCK_KEY:-sk-dummy-mock};;
     openrouter) export OPENROUTER_BASE_URL="$2/v1" OPENROUTER_API_KEY=${MOCK_KEY:-sk-dummy-mock};;
-    openai-compat) export OPENAI_COMPAT_BASE_URL="$2/v1";;
+    # A key from the real environment is replaced, not inherited: the mock must never see it.
+    openai-compat) export OPENAI_COMPAT_BASE_URL="$2/v1" OPENAI_COMPAT_API_KEY=${MOCK_KEY:-sk-dummy-mock};;
   esac
+}
+
+# Provider credentials and endpoints in this environment: every ANTHROPIC_*, OPENAI_* (incl. OPENAI_COMPAT_*) and
+# OPENROUTER_* variable.
+credential_vars() { compgen -e | grep -E '^(ANTHROPIC|OPENAI|OPENROUTER)_' || true; }
+
+# Fill STRIP_ALL (env -u arguments removing every one of them) and, with a model, STRIP_OTHERS (all except the variables
+# that model's own provider reads). The task's checks and every other command that runs project code (git in the
+# workdir can run a configured filter or fsmonitor) get STRIP_ALL: the model can edit that code, and a key in its
+# environment is a key it can read. Only the ader invocation gets its provider's variables, via STRIP_OTHERS.
+strip_args() {
+  local keep v
+  case "$(provider_of "${1:-none}")" in
+    anthropic) keep=" ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL ";;
+    openai) keep=" OPENAI_API_KEY OPENAI_BASE_URL ";;
+    openrouter) keep=" OPENROUTER_API_KEY OPENROUTER_BASE_URL ";;
+    openai-compat) keep=" OPENAI_COMPAT_API_KEY OPENAI_COMPAT_BASE_URL ";;
+    *) keep=" ";;
+  esac
+  STRIP_ALL=(); STRIP_OTHERS=()
+  while IFS= read -r v; do
+    STRIP_ALL+=(-u "$v")
+    case "$keep" in *" $v "*) ;; *) STRIP_OTHERS+=(-u "$v");; esac
+  done < <(credential_vars)
 }

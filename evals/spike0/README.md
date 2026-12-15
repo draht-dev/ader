@@ -87,7 +87,22 @@ whole plumbing against the local mock.
 **Unknown is not 0.** A count the provider does not report is empty in `results.tsv` and `-` in the gate table (OpenAI reports no cache
 writes; a local server may report no usage). `cost_usd` comes from ader's price table (Anthropic models, a few OpenAI models at
 api.openai.com), else from the provider's own figure (OpenRouter `usage.cost`), else it is empty and `lib/metrics-ader.mjs` warns that the
-dollar budget of `run.sh` cannot stop the run (`ADER_TOKENS` still can, as long as usage is reported).
+dollar budget of `run.sh` cannot stop the run: it stops after that run (see "Dollar guard").
+
+**Credentials and the kit.** The checks (`bun test` runs code the model may have edited), the `git` calls in the workdir and
+`lib/common.sh` run with every `ANTHROPIC_*`, `OPENAI_*` and `OPENROUTER_*` variable removed; the ader invocation keeps only
+its own provider's (`lib/provider-env.sh`: `strip_args`). The draht modes are unchanged (they use draht's own login). In dry
+mode a mock replaces an inherited key. `selftest-ader.sh` asserts it with a `bun` shim.
+
+**Dollar guard.** A model whose cost is unknown (not in ader's price table, none reported by the provider) adds 0 to the
+running total, so the budget cannot stop anything. `run.sh` then prints `UNMETERED: ...` at once and exits 4 after the first
+such run; `gate.sh` stops there too (exit 2, table of what ran). `ALLOW_UNMETERED_COST=1` runs on (`ADER_TOKENS` still limits each run).
+
+**Columns.** `results.tsv` has a last column `budget_tokens`: what ader counted against `budget.tokens` (the summary's
+`tokens_used`: cache writes and provider totals included, billed failed calls included). The gate table uses it.
+`metrics-ader.mjs` includes billed failed calls (`calls`). `cache.tsv`'s `cache_write` is the sum of the writes the provider
+reported, `<sum>+` if some turn reported none, empty if none did. The summarizer shows an unknown count or cost as `-`.
+
 
 **C1 for providers without explicit cache writes** (`lib/check-cache.mjs`, rule 2 in its header). ader sends no breakpoints to these
 providers and pads nothing; the server caches the byte-stable prefix by itself (OpenAI: prompts from 1024 tokens). The rule: the prefix hash is constant on

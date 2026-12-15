@@ -32,7 +32,8 @@ ADER="${ADER:-$KIT/../../target/release/ader}"; [ -x "$ADER" ] || { echo "gate: 
 export SPIKE_WORK="${SPIKE_WORK:-$G/work}"
 run() { # $1 modes, $2 tasks, $3 budget, $4 label; prints the results.tsv path (the part is skipped if run.sh made none)
   RESULTS_DIR="$G/$4" "$KIT/run.sh" "$MODEL" "$1" "$2" "$3" "$REPEATS" > "$G/$4.log" 2>&1; local rc=$?
-  grep -E '^(BUDGET STOP|cannot)' "$G/$4.log" >&2
+  echo "$rc" > "$G/$4.rc"
+  grep -E '^(BUDGET STOP|UNMETERED|cannot)' "$G/$4.log" >&2
   [ "$rc" = 0 ] || echo "gate: run.sh ($4) ended with exit $rc; the table shows what ran" >&2
   # Not the "results:" line: a budget stop exits before it. The directory is ours and holds one run.
   ls "$G/$4"/*/results.tsv 2>/dev/null
@@ -42,10 +43,14 @@ A=$(run "ader ader0" "$MAIN_TASKS" "$BUDGET" main)
 LEFT=$(node -e '
 const l=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n"),c=l[0].split("\t").indexOf("cost_usd");
 console.log(Math.max(0,Number(process.argv[2])-l.slice(1).reduce((a,r)=>a+Number(r.split("\t")[c]),0)).toFixed(4))' "$A" "$BUDGET")
-B=$(run ader "$B_TASKS" "$LEFT" b)
+# run.sh exits 4 when the cost of the model is unknown: the dollar budget cannot be enforced, so the gate stops paying
+# (set ALLOW_UNMETERED_COST=1 to go on; ADER_TOKENS still limits each run).
+STOPPED=; [ "$(cat "$G/main.rc" 2>/dev/null)" = 4 ] && STOPPED=1
+B=; [ -n "$STOPPED" ] || B=$(run ader "$B_TASKS" "$LEFT" b)
 echo
 node "$KIT/lib/gate-table.mjs" "$A" ${B:+"$B"}
 echo
-echo "model $MODEL, repeats $REPEATS. answer ok = PASS or SCRATCH, strict pass = PASS; Spike 0 tokens = input + cache read + output; budget tokens also include cache writes; cache-read share = cache read / prompt tokens from turn 2 on."
+echo "model $MODEL, repeats $REPEATS. answer ok = PASS or SCRATCH, strict pass = PASS; Spike 0 tokens = input + cache read + output; budget tokens are what ader counted against budget.tokens (cache writes, provider totals); cache-read share = cache read / prompt tokens from turn 2 on."
 # Keep the raw rows: the temp dir goes away, the results do not.
-KEEP="${GATE_RESULTS:-$KIT/results/gate-$(date +%Y%m%d-%H%M%S)}"; mkdir -p "$KEEP" && cp -R "$G/main" "$G/b" "$KEEP/" 2>/dev/null && echo "raw results: $KEEP"
+KEEP="${GATE_RESULTS:-$KIT/results/gate-$(date +%Y%m%d-%H%M%S)}"; mkdir -p "$KEEP" && { cp -R "$G/main" "$KEEP/" 2>/dev/null; [ ! -d "$G/b" ] || cp -R "$G/b" "$KEEP/" 2>/dev/null; echo "raw results: $KEEP"; }
+[ -z "$STOPPED" ] || { echo "gate: STOPPED after the first paid run: the cost of $MODEL is unknown, so the dollar budget of \$$BUDGET cannot be enforced (ALLOW_UNMETERED_COST=1 runs on without it)" >&2; exit 2; }

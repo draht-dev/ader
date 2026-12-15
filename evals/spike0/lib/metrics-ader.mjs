@@ -8,36 +8,44 @@
 // Unknown is not 0: a count the provider did not report is null in the session log (OpenAI never reports cache
 // writes, a local server may report no usage at all). A field that is null in any turn is null here (input,
 // output, cacheRead, cacheWrite), and cacheHitRate is null unless every turn reported input and cacheRead.
+// Billed calls that failed (a "failed_call" line: the stream broke or was cut off after usage was reported) are
+// summed like the others, but are not turns: the provider charged for them. `calls` counts all billed calls.
+// budgetTokens is what ader counted against budget.tokens (the summary line's tokens_used; without a summary the sum
+// of the calls' billed_tokens, null when one is unknown): it includes cache writes, and provider totals when the parts
+// were missing, so it is the number to compare with the budget. Spike 0 tokens (input + cacheRead + output) stay separate.
 // Cost: costUsd is the sum over the turns that have a cost (ader's price table, else the provider's own figure
 // such as OpenRouter's usage.cost) and stays a number, because run.sh's dollar budget adds it up. costKnown is
 // false when any turn has none: then costUsd is understated, and run.sh leaves the cost cell empty.
 import { existsSync, readFileSync } from "node:fs";
-const r = { turns: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0, costKnown: true, toolCalls: {}, toolErrors: 0, codemodeFailed: 0, stopReason: null, errorMessage: null, exit: "no_session", cacheHitRate: null };
+const r = { turns: 0, calls: 0, budgetTokens: null, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0, costKnown: true, toolCalls: {}, toolErrors: 0, codemodeFailed: 0, stopReason: null, errorMessage: null, exit: "no_session", cacheHitRate: null };
 const file = process.argv[2];
-let unpriced = 0;
+let unpriced = 0, summed = 0, summedUnknown = false, summaryTokens = null;
 const FIELDS = [["input", "input"], ["output", "output"], ["cacheRead", "cache_read"], ["cacheWrite", "cache_write"]];
 const unknown = new Set();
 for (const line of existsSync(file) ? readFileSync(file, "utf8").split("\n") : []) {
   if (!line.startsWith("{")) continue;
   let e; try { e = JSON.parse(line); } catch { continue; }
   if (e.type === "session") r.exit = "no_summary";
-  if (e.type === "assistant") {
-    r.turns++;
+  if (e.type === "assistant" || e.type === "failed_call") {
+    if (e.type === "assistant") r.turns++;
+    r.calls++;
+    if (typeof e.billed_tokens === "number") summed += e.billed_tokens; else summedUnknown = true;
     const u = e.usage ?? {};
     for (const [key, name] of FIELDS) { if (typeof u[name] === "number") r[key] += u[name]; else unknown.add(key); }
     if (typeof e.cost_usd === "number") r.costUsd += e.cost_usd; else unpriced++;
-    r.stopReason = e.stop_reason ?? r.stopReason;
+    if (e.type === "assistant") r.stopReason = e.stop_reason ?? r.stopReason;
     for (const b of e.blocks ?? []) if (b.type === "tool_use") r.toolCalls[b.name] = (r.toolCalls[b.name] ?? 0) + 1;
   }
   // The script outcome is the tool result; is_error covers failed scripts, refused calls and unknown tools.
   if (e.type === "tool_result" && e.is_error) { r.toolErrors++; r.codemodeFailed++; }
-  if (e.type === "summary") { r.exit = e.exit ?? r.exit; r.errorMessage = e.error ?? null; }
+  if (e.type === "summary") { r.exit = e.exit ?? r.exit; r.errorMessage = e.error ?? null; if (typeof e.tokens_used === "number") summaryTokens = e.tokens_used; }
 }
 const prompt = r.input + r.cacheRead + r.cacheWrite;
 r.cacheHitRate = prompt > 0 && !unknown.has("input") && !unknown.has("cacheRead") ? Math.round((r.cacheRead / prompt) * 1e4) / 1e4 : null;
 for (const key of unknown) r[key] = null;
 r.costUsd = Math.round(r.costUsd * 1e6) / 1e6;
 r.costKnown = unpriced === 0;
+r.budgetTokens = summaryTokens ?? (r.calls > 0 && !summedUnknown ? summed : r.calls === 0 ? 0 : null);
 // An unpriced turn counts as $0 in costUsd and would silently defeat run.sh's dollar budget stop; ADER_TOKENS still applies.
 if (unpriced) console.error(`metrics-ader: ${unpriced} turn(s) without a cost (model not in ader's price table and the provider reported none), cost is understated and the dollar budget cannot stop this run`);
 if ([...unknown].some((k) => k !== "cacheWrite")) console.error(`metrics-ader: not reported by the provider: ${[...unknown].join(", ")} (null, not 0)`);

@@ -17,14 +17,15 @@ check() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "BAD  $1: have '$2'
 # $1 mock scenario, $2 modes, $3 task (default T1); SMODEL is run.sh's model argument (default Anthropic; any other
 # provider makes the mock speak Chat Completions, see lib/mock-anthropic.mjs). Sets ROW (results.tsv data row), CROW (cache.tsv data row), R (results dir) and WD (workdir).
 scenario() {
-  local d="$T/$1${SMODEL:+-${SMODEL%%/*}}"; mkdir -p "$d"; : > "$d/requests.jsonl"
+  local d="$T/$1${SMODEL:+-${SMODEL%%/*}}"; rm -rf "$d/results" "$d/port"; mkdir -p "$d"; : > "$d/requests.jsonl"
   node "$KIT/lib/mock-anthropic.mjs" "$1" "$d" & MOCK=$!
   for _ in $(seq 100); do [ -s "$d/port" ] && break; sleep 0.05; done
   [ -s "$d/port" ] || { echo "BAD  mock did not start" >&2; exit 1; }
   # A dummy key and the mock's URL: nothing can reach a real API.
   ( MOCK_KEY=sk-dummy-selftest provider_env_mock "${SMODEL:-anthropic/claude-haiku-5-5:low}" "http://127.0.0.1:$(cat "$d/port")"
     SPIKE_WORK="$T/work" RESULTS_DIR="$d/results" "$KIT/run.sh" "${SMODEL:-anthropic/claude-haiku-5-5:low}" "${2:-ader}" "${3:-$TASK}" 1.00 1 > "$d/run.log" 2>&1 )
-  check "$1: run.sh exit" "$?" 0
+  local rc=$?
+  check "$1: run.sh exit" "$rc" "${EXPECT_RC:-0}"
   kill "$MOCK" 2>/dev/null; wait "$MOCK" 2>/dev/null; MOCK=
   R=$(echo "$d"/results/*/); ROW=$(sed -n 2p "$R/results.tsv"); CROW=$(sed -n 2p "$R/cache.tsv"); WD="$T/work/${3:-$TASK}-${2:-ader}"
 }
@@ -37,7 +38,7 @@ check "solve: tools"      "$(col 11)" '{"codemode":1}'
 check "solve: failed"     "$(col 12)" 0
 check "solve: stop"       "$(col 13)" end_turn
 cp "$R/results.tsv" "$T/results.tsv"
-check "gate without cache.tsv: budget tokens unknown" "$(node "$KIT/lib/gate-table.mjs" "$T/results.tsv" | grep -F " $TASK |" | cut -d'|' -f7,8)" " 3250 | - "
+check "gate budget tokens come from the session total, not from cache.tsv" "$(node "$KIT/lib/gate-table.mjs" "$T/results.tsv" | grep -F " $TASK |" | cut -d'|' -f7,8)" " 3250 | 3650 "
 for f in jsonl out err check diff; do [ -s "$R/$TASK.ader.1.$f" ] || { echo "BAD  solve: $f copy missing or empty"; bad=1; }; done
 check "solve: session type" "$(sed -n 1p "$R/$TASK.ader.1.jsonl" | node -pe 'JSON.parse(require("fs").readFileSync(0)).type')" session
 check "solve: stdout"     "$(cat "$R/$TASK.ader.1.out")" "Done."
@@ -79,8 +80,18 @@ C1_THRESHOLD=0.95 node "$KIT/lib/check-cache.mjs" "$T/solve/results/"*/T1-fix-fa
 # Chat Completions: the same T1 run through the OpenAI-compatible provider (model openrouter/..., OPENROUTER_API_KEY and
 # OPENROUTER_BASE_URL pointing at the mock). OpenRouter's usage shape carries cache writes and a cost, so the row equals
 # the Anthropic one above.
+# Credentials never reach a check: whatever the caller exports, the project's code (bun test in the T1 check) runs with no
+# provider variable. A bun shim in front of the real one records the environment it is started with.
+mkdir -p "$T/shim"; REALBUN="$(command -v bun)"
+{ echo '#!/bin/sh'; echo "env | grep -E '^(ANTHROPIC|OPENAI|OPENROUTER)_' >> $T/bun-leak.txt; echo called >> $T/bun-calls.txt"; echo "exec $REALBUN \"\$@\""; } > "$T/shim/bun"; chmod +x "$T/shim/bun"
+: > "$T/bun-leak.txt"; : > "$T/bun-calls.txt"
 SMODEL=openrouter/anthropic/claude-haiku-5-5:low
-scenario solve ader
+PATH="$T/shim:$PATH" OPENAI_API_KEY=leak-openai ANTHROPIC_API_KEY=leak-anthropic OPENAI_COMPAT_API_KEY=leak-compat scenario solve ader
+check "check env: bun ran under the shim" "$(test -s "$T/bun-calls.txt" && echo yes || echo no)" yes
+check "check env: no provider variable reached it" "$(grep -c . "$T/bun-leak.txt")" 0
+check "check env: the mock got the key run.sh set, not an inherited one" "$(grep -c leak "$T/solve-openrouter/requests.jsonl")" 0
+check "provider-env: a mock replaces an inherited compat key" "$(OPENAI_COMPAT_API_KEY=real-key; provider_env_mock openai-compat http://127.0.0.1:1; echo "$OPENAI_COMPAT_API_KEY")" sk-dummy-mock
+check "common.sh strips credentials from a check's environment" "$(cd "$WD" && OPENROUTER_API_KEY=x OPENAI_BASE_URL=y ANTHROPIC_AUTH_TOKEN=z bash -c '. "$1/lib/common.sh"; env | grep -cE "^(ANTHROPIC|OPENAI|OPENROUTER)_" || true' _ "$KIT")" 0
 CHAT_ROWS="$(cut -f1 "$R/results.tsv" | wc -l)"
 check "chat openrouter: run.sh exit and a row" "$CHAT_ROWS" 2
 check "chat openrouter: row"        "$(col 1,2,4,6,7,8,9,10 | tr '\t' ' ')" "$TASK ader PASS 2 1200 2000 50 0.000215"
@@ -100,8 +111,14 @@ check "chat openrouter: stdout" "$(cat "$R/$TASK.ader.1.out")" "Done."
 # OpenAI's shape: cached_tokens but no cache writes and no cost (the mock is not api.openai.com, so ader's price table does
 # not apply). Unknown is not 0: the cost cell is empty, the cache_write column of cache.tsv is empty, C1 does not fail
 # for the missing writes, and the gate table shows "-" for the cost.
+# The mock is not api.openai.com, so the cost is unknown: run.sh would stop the paid runs after the first one. It does so by default (exit 4, row kept):
 SMODEL=openai/gpt-4o-mini:low
-scenario solve ader
+EXPECT_RC=4 scenario solve ader
+check "unmetered: run.sh stops with exit 4 and says why" "$(grep -c 'UNMETERED STOP' "$R/../../run.log")" 1
+check "unmetered: warns at once" "$(grep -c '^UNMETERED: the cost of openai/gpt-4o-mini:low is unknown' "$R/../../run.log")" 1
+check "unmetered: the row of the run is kept" "$(col 4)" PASS
+# ... unless the caller accepts that:
+ALLOW_UNMETERED_COST=1 scenario solve ader
 check "chat openai: row (cost empty)" "$(col 1,2,4,6,7,8,9,10 | tr '\t' ' ')" "$TASK ader PASS 2 1600 2000 50 "
 check "chat openai: session cache_write is null, cost is null" "$(grep '"type":"assistant"' "$R/$TASK.ader.1.jsonl" | head -1 | node -pe 'const l=JSON.parse(require("fs").readFileSync(0));JSON.stringify([l.type,l.usage.cache_write,l.cost_usd,l.usage.cache_read])')" '["assistant",null,null,0]'
 check "chat openai: c1 PASS without cache_write, share reported" "$(cc 4,5,6,7 | tr '\t' ' ')" "PASS 0.9091  -,0.909"
@@ -110,8 +127,10 @@ check "chat openai: gate row, cost and budget tokens" "$(node "$KIT/lib/gate-tab
 
 # A server that reports no usage at all: ader still finishes; every count is unknown (empty cells), C1 is NA.
 SMODEL=openai-compat/local-model
-scenario nousage ader
-check "chat nousage: pass column and turns" "$(col 4,6 | tr '\t' ' ')" "FAIL 2"
+ALLOW_UNMETERED_COST=1 scenario nousage ader
+check "chat nousage: pass column and turns (fails closed after the first call)" "$(col 4,6 | tr '\t' ' ')" "FAIL 1"
+check "chat nousage: stop column" "$(col 13)" budget_exceeded
+check "chat nousage: says that the usage is unknown" "$(grep -c 'token usage is unknown' "$R/$TASK.ader.1.err")" 1
 check "chat nousage: counts and cost are empty" "$(col 7,8,9,10 | tr '\t' '|')" "|||"
 check "chat nousage: c1 NA" "$(cc 4)" NA
 check "chat nousage: ader says ? in its summary" "$(grep -c 'input ? cache read ? cache write ? output ?' "$R/$TASK.ader.1.err")" 1
@@ -187,6 +206,16 @@ check "gate dry: B rows only in ader" "$(grep -cE '^\| B[0-9]+-.*\| ader0 \|' "$
 # gate.sh dry with an OpenRouter model: same plumbing, same T1 numbers (the mock's OpenRouter usage equals the Anthropic one).
 GATE_DRY=1 GATE_RESULTS="$T/gate/raw-or" "$KIT/gate.sh" openrouter/anthropic/claude-haiku-5-5:low > "$T/gate/out-or.md" 2>&1; check "gate dry openrouter: exit" "$?" 0
 check "gate dry openrouter: T1 ader row" "$(grep -F ' T1-fix-failing-test | ader |' "$T/gate/out-or.md" | cut -d'|' -f2-10 | tr -s ' ')" " T1-fix-failing-test | ader | 1/1 | 1/1 | 2 | 3250 | 3650 | 0.0002 | 0.91 "
+
+# A gate on a model whose cost is unknown (the mock is not api.openai.com): the dollar budget cannot be enforced, so it warns
+# at once and stops after the first paid run, with the table of what ran; ALLOW_UNMETERED_COST=1 runs on.
+GATE_DRY=1 GATE_RESULTS="$T/gate/raw-oa" "$KIT/gate.sh" openai/gpt-4o-mini:low > "$T/gate/out-oa.md" 2>&1; check "gate unmetered: exit 2" "$?" 2
+check "gate unmetered: warns that the dollar budget cannot be enforced" "$(grep -c '^UNMETERED: the cost of openai/gpt-4o-mini:low is unknown' "$T/gate/out-oa.md")" 1
+check "gate unmetered: one run, the B tasks never started" "$(grep -cE '^\| [TB][0-9]+-' "$T/gate/out-oa.md")" 1
+check "gate unmetered: says so at the end" "$(grep -c '^gate: STOPPED' "$T/gate/out-oa.md")" 1
+ALLOW_UNMETERED_COST=1 GATE_DRY=1 GATE_RESULTS="$T/gate/raw-oa2" "$KIT/gate.sh" openai/gpt-4o-mini:low > "$T/gate/out-oa2.md" 2>&1; check "gate unmetered with the override: exit" "$?" 0
+check "gate unmetered with the override: all 17 runs, cost shown as -" "$(grep -E '^\| [TB][0-9]+-' "$T/gate/out-oa2.md" | cut -d'|' -f9 | tr -d ' ' | sort -u | tr '\n' ',')/$(grep -cE '^\| [TB][0-9]+-' "$T/gate/out-oa2.md")" "-,/17"
+
 NOKEY=$(env -u OPENROUTER_API_KEY "$KIT/gate.sh" openrouter/vendor/model:free:low 3 2>&1); rc=$?
 check "gate openrouter without key: exit" "$rc" 1
 check "gate openrouter without key: names the variable" "$(echo "$NOKEY" | grep -c 'OPENROUTER_API_KEY')" 1
