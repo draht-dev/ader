@@ -1024,3 +1024,86 @@ fn the_line_limit_ignores_the_line_end_and_covers_an_unterminated_last_line() {
     let out = rpc.finish();
     assert_eq!(out.status.code(), Some(0));
 }
+
+/// A rpc process whose stdout nobody reads until `drain`, so that it blocks on a full pipe.
+fn rpc_unread(
+    dir: &Path,
+    api: &Mock,
+    root: Option<&Path>,
+) -> (std::process::Child, std::process::ChildStdin) {
+    let mut cmd = with_mock(dir, api);
+    cmd.args(["--mode", "rpc", "--no-session"]);
+    if let Some(root) = root {
+        cmd.arg("-C").arg(root);
+    }
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let stdin = child.stdin.take().unwrap();
+    (child, stdin)
+}
+
+fn drain(mut child: std::process::Child) -> (Vec<Value>, Option<i32>) {
+    use std::io::BufRead;
+    let lines = std::io::BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map(|l| serde_json::from_str(&l.unwrap()).unwrap())
+        .collect();
+    (lines, child.wait().unwrap().code())
+}
+
+fn deep_root(parent: &Path) -> std::path::PathBuf {
+    let mut root = parent.to_path_buf();
+    for n in 0..18 {
+        root.push(format!("{n:02}{}", "d".repeat(200)));
+    }
+    fs::create_dir_all(&root).unwrap();
+    root
+}
+
+#[test]
+fn shutdowns_in_one_write_behind_a_blocked_main_loop_are_all_answered() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = deep_root(parent.path());
+    let api = mock(vec![]);
+    let (child, mut stdin) = rpc_unread(parent.path(), &api, Some(&root));
+    // Everything arrives in one read of ader's input buffer; each get_state answer is about 4 KB.
+    let mut batch = String::new();
+    for n in 0..20 {
+        batch.push_str(&format!("{{\"id\":\"g{n}\",\"type\":\"get_state\"}}\n"));
+    }
+    batch.push_str("{\"id\":\"s1\",\"type\":\"shutdown\"}\n");
+    for n in 0..20 {
+        batch.push_str(&format!("{{\"id\":\"h{n}\",\"type\":\"get_state\"}}\n"));
+    }
+    batch.push_str("{\"id\":\"s2\",\"type\":\"shutdown\"}\n");
+    stdin.write_all(batch.as_bytes()).unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(std::time::Duration::from_millis(700));
+    let (lines, code) = drain(child);
+    let acked: Vec<&str> =
+        lines.iter().filter(|v| v["command"] == "shutdown").map(|v| v["id"].as_str().unwrap()).collect();
+    assert_eq!(acked, ["s1", "s2"], "{} lines", lines.len());
+    assert_eq!(lines.iter().filter(|v| v["command"] == "get_state").count(), 40);
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+fn many_short_shutdowns_behind_a_blocked_task_are_all_answered() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = mock(vec![text_reply(&"x".repeat(256 * 1024), 10)]);
+    let (child, mut stdin) = rpc_unread(dir.path(), &api, None);
+    writeln!(stdin, r#"{{"id":"p","type":"prompt","message":"go"}}"#).unwrap();
+    stdin.flush().unwrap();
+    // The task now blocks writing its 256 KiB answer.
+    thread::sleep(std::time::Duration::from_millis(700));
+    let mut batch = String::new();
+    for n in 0..192 {
+        batch.push_str(&format!("{{\"id\":\"s{n}\",\"type\":\"shutdown\"}}\n"));
+    }
+    stdin.write_all(batch.as_bytes()).unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(std::time::Duration::from_millis(700));
+    let (lines, code) = drain(child);
+    let acked = lines.iter().filter(|v| v["command"] == "shutdown").count();
+    assert_eq!(acked, 192);
+    assert_eq!(code, Some(0));
+}
