@@ -18,9 +18,9 @@ use std::thread;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    BindingPattern, CallExpression, Declaration, ExportDefaultDeclarationKind, Expression, ImportDeclarationSpecifier,
-    ImportExpression, JSXElement, ModuleDeclaration, ModuleExportName, 
-    Statement, TSExternalModuleReference, TSType, TSTypeName, VariableDeclarationKind,
+    BindingPattern, CallExpression, Declaration, ExportDefaultDeclarationKind, Expression,
+    ImportDeclarationSpecifier, ImportExpression, JSXElement, ModuleDeclaration, ModuleExportName, Statement,
+    TSExternalModuleReference, TSType, TSTypeName, VariableDeclarationKind,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::config::TokensParserConfig;
@@ -151,59 +151,71 @@ pub struct Source {
 }
 
 /// Words that open a production the parser finishes by recursion (a statement, a prefix, a right-hand side).
-const CHAIN_WORDS: [&str; 20] = [
-    "if", "else", "while", "for", "do", "with", "try", "catch", "finally", "switch", "await", "yield", "typeof",
-    "void", "delete", "new", "async", "function", "class", "extends",
+const CHAIN_WORDS: [&str; 25] = [
+    "if", "else", "while", "for", "do", "with", "try", "catch", "finally", "switch", "await", "yield",
+    "typeof", "void", "delete", "new", "async", "function", "class", "extends", "keyof", "readonly",
+    "unique", "infer", "asserts",
 ];
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
+}
 
 /// How much stack reading `text` needs, or `None` when it nests too deep to be read at all.
 ///
 /// The parser descends one level for each bracket that is open and for each prefix, right-hand side or
 /// statement that is not finished yet, and nothing limits that. A level is estimated from the raw bytes, strings
-/// and comments included (a count that errs high only reserves more stack): brackets nest, and operators and
-/// keywords that open a production add to a count that a `;` or a `,` ends.
+/// and comments included (a count that errs high only reserves more stack): brackets nest, and operators,
+/// keywords that open a production and words that follow one another with nothing between them add to a count
+/// that a `;` or a `,` ends.
 fn plan(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut saved: Vec<u64> = Vec::new();
     let mut outside = 0u64;
     let mut chain = 0u64;
+    let mut run = 0u64;
+    let mut after_word = false;
     let mut deepest = 0u64;
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
-        match b {
-            b'(' | b'[' | b'{' => {
-                if saved.len() >= MAX_BRACKETS {
-                    return None;
-                }
-                saved.push(chain);
-                outside += chain;
-                chain = 0;
+        if is_word_byte(b) {
+            let end = bytes[i..].iter().position(|c| !is_word_byte(*c)).map_or(bytes.len(), |n| i + n);
+            run = if after_word { run + 1 } else { 1 };
+            after_word = true;
+            if CHAIN_WORDS.iter().any(|w| w.as_bytes() == &bytes[i..end]) {
+                chain += 1;
             }
-            b')' | b']' | b'}' => {
-                if let Some(before) = saved.pop() {
-                    outside -= before;
-                    chain = before;
-                }
+            i = end;
+        } else {
+            if !b.is_ascii_whitespace() {
+                after_word = false;
+                run = 0;
             }
-            b';' | b',' => chain = 0,
-            b'=' | b'?' | b'!' | b'~' | b'+' | b'-' | b'*' | b'<' => chain += 1,
-            b if b.is_ascii_alphabetic() => {
-                let end = bytes[i..]
-                    .iter()
-                    .position(|c| !(c.is_ascii_alphanumeric() || *c == b'_' || *c == b'$'))
-                    .map_or(bytes.len(), |n| i + n);
-                if CHAIN_WORDS.contains(&&text[i..end]) {
+            match b {
+                b'(' | b'[' | b'{' => {
+                    if saved.len() >= MAX_BRACKETS {
+                        return None;
+                    }
+                    saved.push(chain);
+                    outside += chain;
+                    chain = 0;
+                }
+                b')' | b']' | b'}' => {
+                    if let Some(before) = saved.pop() {
+                        outside -= before;
+                        chain = before;
+                    }
+                }
+                b';' | b',' => chain = 0,
+                b'=' | b'?' | b'!' | b'~' | b'+' | b'-' | b'*' | b'<' | b':' | b'@' => {
                     chain += 1;
                 }
-                i = end;
-                deepest = deepest.max(4 * saved.len() as u64 + outside + chain);
-                continue;
+                _ => {}
             }
-            _ => {}
+            i += 1;
         }
-        deepest = deepest.max(4 * saved.len() as u64 + outside + chain);
-        i += 1;
+        deepest = deepest.max(4 * saved.len() as u64 + outside + chain + run);
     }
     let need = (deepest as usize).saturating_mul(LEVEL_STACK).saturating_add(BASE_STACK);
     (need <= MAX_STACK).then_some(need)
@@ -398,7 +410,8 @@ impl Source {
             return false;
         }
         let lines = Lines::new(text);
-        let mut scan = Scan { lines: &lines, depth: 0, deep: false, required: Vec::new(), dynamic: Vec::new() };
+        let mut scan =
+            Scan { lines: &lines, depth: 0, deep: false, required: Vec::new(), dynamic: Vec::new() };
         scan.visit_program(&parsed.program);
         if scan.deep {
             return false;
@@ -471,7 +484,8 @@ impl Source {
             ModuleDeclaration::ImportDeclaration(import) => {
                 let line = lines.of(import.span.start);
                 let spec = import.source.value.display().to_string();
-                let mut found = Import { line, spec, has_default: false, default_local: None, names: Vec::new() };
+                let mut found =
+                    Import { line, spec, has_default: false, default_local: None, names: Vec::new() };
                 for specifier in import.specifiers.iter().flatten() {
                     match specifier {
                         ImportDeclarationSpecifier::ImportSpecifier(s) => {
@@ -502,7 +516,11 @@ impl Source {
                 }
             }
             ModuleDeclaration::ExportFromDeclaration(from) => {
-                let names = from.specifiers.iter().map(|s| (export_name(&s.local), export_name(&s.exported))).collect();
+                let names = from
+                    .specifiers
+                    .iter()
+                    .map(|s| (export_name(&s.local), export_name(&s.exported)))
+                    .collect();
                 self.reexports.push(Reexport {
                     line: lines.of(from.span.start),
                     spec: from.source.value.display().to_string(),
@@ -520,8 +538,12 @@ impl Source {
                     self.local_exports.push((local, exported));
                 }
             }
-            ModuleDeclaration::ExportDeclaration(export) => self.declaration(&export.declaration, true, lines),
-            ModuleDeclaration::ExportDefaultDeclaration(export) => self.default_export(&export.declaration, lines),
+            ModuleDeclaration::ExportDeclaration(export) => {
+                self.declaration(&export.declaration, true, lines)
+            }
+            ModuleDeclaration::ExportDefaultDeclaration(export) => {
+                self.default_export(&export.declaration, lines)
+            }
             ModuleDeclaration::TSExportAssignment(_) => self.commonjs = true,
             ModuleDeclaration::TSNamespaceExportDeclaration(_) => {}
         }
@@ -594,10 +616,16 @@ impl Source {
                 }
             }
             Declaration::TSTypeAliasDeclaration(t) => put(self, t.id.name.as_str(), t.id.span.start, "type"),
-            Declaration::TSInterfaceDeclaration(i) => put(self, i.id.name.as_str(), i.id.span.start, "interface"),
+            Declaration::TSInterfaceDeclaration(i) => {
+                put(self, i.id.name.as_str(), i.id.span.start, "interface")
+            }
             Declaration::TSEnumDeclaration(e) => put(self, e.id.name.as_str(), e.id.span.start, "enum"),
-            Declaration::TSNamespaceDeclaration(n) => put(self, n.id.name.as_str(), n.id.span.start, "namespace"),
-            Declaration::TSImportEqualsDeclaration(i) => put(self, i.id.name.as_str(), i.id.span.start, "alias"),
+            Declaration::TSNamespaceDeclaration(n) => {
+                put(self, n.id.name.as_str(), n.id.span.start, "namespace")
+            }
+            Declaration::TSImportEqualsDeclaration(i) => {
+                put(self, i.id.name.as_str(), i.id.span.start, "alias")
+            }
             // `declare module "x"` and `declare global` name nothing of this module.
             Declaration::TSExternalModuleDeclaration(_) | Declaration::TSGlobalDeclaration(_) => {}
         }
@@ -640,7 +668,6 @@ impl Source {
             self.unparsed = true;
         }
     }
-
 
     /// The names `export` declarations bind, in source order, one entry each: for the declarations the graph
     /// may lack (kg keeps one declaration per line, and the first binding of `export const a = 1, b = 2`).
@@ -994,7 +1021,10 @@ mod tests {
 
     #[test]
     fn jsx_names_and_attributes_are_tokens_and_its_text_is_not() {
-        let src = Source::parse("a.tsx", "export const A = () => <Foo bar=\"baz\">it's text, with export const x = 1</Foo>\n");
+        let src = Source::parse(
+            "a.tsx",
+            "export const A = () => <Foo bar=\"baz\">it's text, with export const x = 1</Foo>\n",
+        );
         assert_eq!(names(&src), ["A"]);
         assert_eq!(src.own_mentions("Foo").0, 2);
         assert!(!src.parse_error);
@@ -1014,6 +1044,9 @@ mod tests {
         assert!(parse(&template).parse_error);
         let chain = format!("export const x = {}a\n", "a=".repeat(2_000_000));
         assert!(parse(&chain).parse_error);
+        // A prefix that is no bracket nests as well, and reading it would overflow a stack of any ordinary size.
+        let keyof = format!("type X = {}A\n", "keyof ".repeat(400_000));
+        assert!(parse(&keyof).parse_error);
         let ok = format!("export const x = {}1{}\n", "[".repeat(100), "]".repeat(100));
         assert!(!parse(&ok).parse_error);
     }
@@ -1026,7 +1059,6 @@ mod tests {
         assert_eq!(src.declared_exports().len(), 80_000);
         assert!(started.elapsed() < std::time::Duration::from_secs(20));
     }
-
 
     fn files(existing: &[&str], dirs: &[&str]) -> impl FnMut(&str) -> Probe {
         let files: BTreeSet<String> = existing.iter().map(|s| (*s).to_owned()).collect();

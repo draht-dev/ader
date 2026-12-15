@@ -7,23 +7,23 @@
 //! how modules resolve (package manifests, tsconfig, ignore files) are what they were when the graph was
 //! written, and fails with a typed error when not. What the graph cannot say is derived here from the
 //! source (see [`script`]) or reported. The aim is that a call either fails with a typed error or says where
-//! it is in doubt (`uncertain`, `skipped`, `incomplete`, `coverage`); the analysis is a lexer and a reader of
-//! top-level statements, not a parser, so it is not a guarantee that no doubt goes unseen.
+//! it is in doubt (`uncertain`, `skipped`, `incomplete`, `coverage`); the sources are read by a parser, and the graph
+//! is lossy, so it is not a guarantee that no doubt goes unseen.
 //!
 //! `unreferenced` is evidence, not proof: no reference to the export was found in the graph and the
 //! sources that were analysed. A static analysis of JavaScript and TypeScript cannot say more. It does not
 //! follow tsconfig `paths` aliases, symlinked or workspace packages, a `require` or `import()` whose
 //! specifier is not a literal, files that are not JavaScript or TypeScript (Vue, Svelte), escaped
 //! identifiers, a package `main` in a subfolder, or code outside `allow.read`, and the answer tells the
-//! model to confirm with a text search before it deletes anything. Two cheap checks make the verdict less
+//! model to confirm with `exec` of a permitted grep or rg, else `fs.read`, before it deletes anything. Two cheap checks make the verdict less
 //! wrong; they are not to grow into a proof. The coverage gate: `unreferenced` is only given when every
 //! script file of the project is read and in the graph (`coverage.complete`, which also counts the files
 //! of the graph that the caller may not read); otherwise a would-be unreferenced export is `uncertain`.
 //! The name guard: even then an export is `unreferenced` only if its name is spelled in no other readable
 //! script file that may reach it and nowhere in its own file but at its declaration, and, for a default
 //! export, no file imports the file. The guard runs under the script's deadline: a call that cannot
-//! finish it fails, it does not answer. Where the exports of a file are not known (a destructuring pattern or
-//! a declarator list that is not understood, an export clause naming nothing the file declares) none of its
+//! finish it fails, it does not answer. Where the exports of a file are not known (a computed key in an exported
+//! pattern, an export clause naming nothing the file declares) none of its
 //! exports is `unreferenced`: they are `uncertain`, reason `unparsed_exports`, and so are the exports of a
 //! file that does not parse, with the reason `parse_error`; both are said of the file even when all that is
 //! known of it is used.
@@ -211,7 +211,7 @@ pub fn register(builder: &mut CatalogBuilder) {
          Symbols are addressed `file:name`, never by a bare name. TypeScript and JavaScript only for \
          `exported`. Answers cover the readable files only; `coverage.complete: false` says script files \
          are unread or not in the graph, and `unreferenced` is then withheld. `unreferenced` is evidence, \
-         not proof: confirm with a text search before you delete. A failed call throws \
+         not proof: confirm with `exec` (grep or rg, if allowed) or `fs.read` before you delete. A failed call throws \
          CodeError with `code` (`graph_missing`, `graph_stale`, `graph_invalid`, `unknown_file`, \
          `unknown_symbol`, `bad_symbol`, `ambiguous_symbol`, `unsupported`, `source_unreadable`) and `hint`. \
          A result over hooks.truncate_kb, or a file over budget.max_file_kb, throws a Violation; its hint says \
@@ -223,10 +223,10 @@ pub fn register(builder: &mut CatalogBuilder) {
                 "Exported TS/JS symbols and whether another file references them. `unreferenced` is \
                  evidence, not proof: nothing was found in the graph and sources read. Blind spots: path \
                  aliases, symlinked/workspace packages, non-literal require/import, Vue/Svelte files, code \
-                 outside allow.read. Confirm with a text search (grep) before deleting. unreferenced: true \
+                 outside allow.read. Confirm with `exec` (grep/rg, if allowed) or `fs.read` before deleting. unreferenced: true \
                  lists only those; false only the used ones. `uncertain` (`reason`, `at`) when the file is \
-                 imported as a whole or through an import the scan cannot resolve, or `coverage.complete` is \
-                 false. `skipped`: files whose exports cannot be derived (other languages, CommonJS).",
+                 imported as a whole or through an import the scan cannot resolve, its exports are not all known \
+                 (`unparsed_exports`, `parse_error`), or `coverage.complete` is false. `skipped`: files whose exports cannot be derived (other languages, CommonJS).",
             )
             .input_schema(json!({
                 "properties": {
@@ -241,7 +241,7 @@ pub fn register(builder: &mut CatalogBuilder) {
                         "items": {
                             "properties": {
                                 "symbol": symbol,
-                                "kind": { "type": "string" },
+                                "kind": { "type": "string", "description": "declaring keyword: const, function, class, type, ..." },
                                 "line": { "type": "number" },
                                 "status": { "enum": ["used", "unreferenced", "uncertain"] },
                                 "reason": { "type": "string", "description": "why it is uncertain" },
@@ -284,7 +284,7 @@ pub fn register(builder: &mut CatalogBuilder) {
                     "symbol": { "type": "string" },
                     "kind": { "type": "string" },
                     "line": { "type": "number" },
-                    "exported": { "type": "boolean", "description": "absent for CommonJS files" },
+                    "exported": { "type": "boolean", "description": "absent for CommonJS files and files whose exports are not all known" },
                     "references": { "type": "array", "items": reference },
                     "incomplete": {
                         "type": "array",
@@ -393,8 +393,8 @@ struct Index {
     unresolved: BTreeSet<String>,
     /// Statements of a package or alias that could be a file of the project: `(file, line)`.
     maybe_project: Vec<(String, u32)>,
-    /// Files with a statement of a package that no manifest or config here names a file of the project by.
-    external: BTreeSet<String>,
+    /// Statements of a package that no manifest or config here names a file of the project by: `(file, line)`.
+    external: BTreeSet<(String, u32)>,
     /// Files with a statement that names no file the scan can find (a package that could be a file of the
     /// project, a directory with a manifest, a path that is nowhere, several candidates): it may reach any file.
     linkable: BTreeSet<String>,
@@ -835,14 +835,15 @@ impl CodeProvider {
         let Ok(dir) = state_dir(self.sandbox.root()) else { return };
         let temporary = dir.join(format!("code-seen.{}.tmp", std::process::id()));
         let finished = dir.join("code-seen.json");
-        let Ok(mut file) = open_regular(OpenOptions::new().write(true).create_new(true).mode(0o600), &temporary)
+        let Ok(mut file) =
+            open_regular(OpenOptions::new().write(true).create_new(true).mode(0o600), &temporary)
         else {
             return;
         };
         let plain = || fs::symlink_metadata(&finished).map_or(true, |m| m.is_file());
-        let written = serde_json::to_vec(&document)
-            .ok()
-            .is_some_and(|bytes| file.write_all(&bytes).is_ok() && plain() && fs::rename(&temporary, &finished).is_ok());
+        let written = serde_json::to_vec(&document).ok().is_some_and(|bytes| {
+            file.write_all(&bytes).is_ok() && plain() && fs::rename(&temporary, &finished).is_ok()
+        });
         if written {
             seen.dirty = false;
         } else {
@@ -1203,7 +1204,7 @@ impl CodeProvider {
                                 index.unresolved.insert(file.clone());
                             }
                         } else {
-                            index.external.insert(file.clone());
+                            index.external.insert((file.clone(), line));
                         }
                     }
                 }
@@ -1224,16 +1225,15 @@ impl CodeProvider {
             index.scripts.push((file.clone(), source));
         }
         index.resolved = resolved;
-        // The graph says that a file imports another, no statement of the importer names that file, and the
-        // statements that could have are of a package that no manifest or config here answers to now: what made
-        // the edge is gone. Judged per edge: an importer that also has a relative import of another file of the
-        // project is no less in doubt about this one.
+        // The graph says that a file imports another at a line, and the statement there names a package that no
+        // manifest or config here answers to now, and no statement of the importer names that file: what made the
+        // edge is gone. Judged per statement, by the line the edge has: kg also links files by guesses of its own,
+        // from a relative import, which is no package.
         let mut gone: Vec<String> = Vec::new();
         for (target, edges) in &loaded.graph.file_in {
             for edge in edges.iter().filter(|e| {
                 e.file != *target
-                    && index.external.contains(&e.file)
-                    && !index.linkable.contains(&e.file)
+                    && index.external.contains(&(e.file.clone(), e.line))
                     && !index.by_target.get(target).is_some_and(|uses| uses.iter().any(|(f, _)| *f == e.file))
             }) {
                 gone.push(format!(
@@ -1580,7 +1580,8 @@ impl CodeProvider {
                     (None, None) => continue,
                 };
                 let mut why: Option<(&'static str, Option<String>)> = None;
-                let status = if !broken && !Self::uses(loaded, index, file, &nodes, &names, false).is_empty() {
+                let status = if !broken && !Self::uses(loaded, index, file, &nodes, &names, false).is_empty()
+                {
                     "used"
                 } else {
                     let opaque = opaque.get_or_insert_with(|| self.opaque_importers(loaded, index, file));

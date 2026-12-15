@@ -643,7 +643,7 @@ fn r3_the_description_says_evidence_and_names_the_blind_spots() {
     let h = host(dir.path(), |_| {});
     let catalog = h.catalog();
     let text = catalog.declarations(usize::MAX);
-    for needle in ["evidence", "text search", "alias", "symlink", "Vue", "allow.read", "unreferenced"] {
+    for needle in ["evidence", "fs.read", "alias", "symlink", "Vue", "allow.read", "unreferenced"] {
         assert!(text.contains(needle), "{needle} is not in the declarations");
     }
     assert!(!text.contains("unused"), "{text}");
@@ -919,6 +919,6 @@ fn r4_a_package_of_the_project_beside_an_external_one_is_not_a_deleted_manifest(
     let dir = project("f7c");
     let path = dir.path().join("use.ts");
     let text = fs::read_to_string(&path).unwrap();
-    fs::write(&path, format!("import vitest from \"vitest\"\n{text}")).unwrap();
+    fs::write(&path, format!("{text}import vitest from \"vitest\"\n")).unwrap();
     assert!(call(&host(dir.path(), |_| {}), "code.exports", json!({ "file": "a.ts" })).is_ok());
 }

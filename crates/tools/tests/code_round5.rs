@@ -55,7 +55,9 @@ fn inline(files: &[(&str, &str)], symbols: &[(&str, &str, u32)]) -> TempDir {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, text).unwrap();
         let base = file.rsplit('/').next().unwrap();
-        nodes.push(json!({ "id": format!("f_{file}"), "label": base, "source_file": file, "source_location": "L1" }));
+        nodes.push(
+            json!({ "id": format!("f_{file}"), "label": base, "source_file": file, "source_location": "L1" }),
+        );
     }
     for (file, name, line) in symbols {
         let id = format!("s_{file}_{name}");
@@ -103,8 +105,12 @@ fn exports_of(dir: &Path, file: &str) -> Value {
 }
 
 fn symbols(result: &Value) -> Vec<String> {
-    let mut found: Vec<String> =
-        result["exports"].as_array().unwrap().iter().map(|e| e["symbol"].as_str().unwrap().to_owned()).collect();
+    let mut found: Vec<String> = result["exports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["symbol"].as_str().unwrap().to_owned())
+        .collect();
     found.sort();
     found
 }
@@ -172,10 +178,7 @@ fn r5_export_forms_of_typescript_are_all_read() {
         ["C", "CE", "E", "I", "M", "N", "T", "d", "f", "over"]
     );
     // Renames, string names and re-exported types.
-    assert_eq!(
-        names("const a = 1, b = 2\nexport { a as c, b, type T }\ninterface T {}\n"),
-        ["T", "a", "b"]
-    );
+    assert_eq!(names("const a = 1, b = 2\nexport { a as c, b, type T }\ninterface T {}\n"), ["T", "a", "b"]);
 }
 
 #[test]
@@ -241,7 +244,11 @@ fn r5_a_file_that_does_not_parse_is_uncertain_and_has_no_unreferenced_export() {
     let result = call(&h, "code.exports", json!({ "file": "lib.ts" })).unwrap();
     assert_eq!(result["uncertain"][0]["reasons"], json!(["parse_error"]), "{result}");
     assert!(
-        result["exports"].as_array().unwrap().iter().all(|e| e["status"] == "uncertain" && e["reason"] == "parse_error"),
+        result["exports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["status"] == "uncertain" && e["reason"] == "parse_error"),
         "{result}"
     );
     let only = call(&h, "code.exports", json!({ "unreferenced": true })).unwrap();
@@ -289,7 +296,8 @@ fn r5_a_free_module_or_exports_is_commonjs_and_a_bound_one_is_not() {
     assert!(skipped("export = foo\nfunction foo() {}\n"));
     assert!(!skipped("export function foo(module) { return module.exports }\n"));
     assert!(!skipped("export function foo() { const exports = {}; exports.a = 1; return exports }\n"));
-    let dir = inline(&[("lib.ts", "export {}\nconst m = module\nm.exports = { foo }\n")], &[("lib.ts", "foo", 3)]);
+    let dir =
+        inline(&[("lib.ts", "export {}\nconst m = module\nm.exports = { foo }\n")], &[("lib.ts", "foo", 3)]);
     let refs = call(&host(dir.path(), |_| {}), "code.references", json!({ "symbol": "lib.ts:foo" })).unwrap();
     assert!(refs.get("exported").is_none(), "{refs}");
 }
@@ -397,8 +405,8 @@ fn r5_a_package_name_that_resolved_to_a_file_and_does_not_now_is_stale_per_state
     let path = dir.path().join("use.ts");
     let text = fs::read_to_string(&path).unwrap();
     // An unrelated relative import beside the package one: the importer as a whole still has a statement of
-    // the project, but the edge the graph made from `localpkg` has nothing now.
-    fs::write(&path, format!("import {{ foo as other }} from \"./b\"\n{text}")).unwrap();
+    // the project, but the statement the graph made its edge from, at its line, names a package nothing answers to.
+    fs::write(&path, format!("{text}import {{ foo as other }} from \"./b\"\n")).unwrap();
     set_mtime(&path, SystemTime::now() - Duration::from_secs(3600));
     fs::remove_file(dir.path().join("package.json")).unwrap();
     let err = call(&host(dir.path(), |_| {}), "code.exports", json!({ "file": "a.ts" })).unwrap_err();
