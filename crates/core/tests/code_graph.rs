@@ -103,7 +103,7 @@ fn a_script_answers_t9_through_the_agent_loop() {
     let config = Config::default();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let code =
-        "const r = await tools.code.exports({ unused: true, file: 'src/gen' }); text(r.exports.length);";
+        "const r = await tools.code.exports({ unreferenced: true, file: 'src/gen' }); text(r.exports.length);";
     let provider = Fake {
         replies: Mutex::new(
             vec![

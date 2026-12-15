@@ -45,8 +45,12 @@ fn set_mtime(path: &Path, when: SystemTime) {
 
 /// The fixture `r2/<name>`: its sources, and its graph written after every source.
 fn project(name: &str) -> TempDir {
+    project_in("r2", name)
+}
+
+fn project_in(round: &str, name: &str) -> TempDir {
     let dir = tempfile::tempdir().unwrap();
-    let from = Path::new(FIXTURES).join("r2").join(name);
+    let from = Path::new(FIXTURES).join(round).join(name);
     for entry in fs::read_dir(&from).unwrap() {
         let entry = entry.unwrap();
         let file = entry.file_name();
@@ -185,7 +189,7 @@ fn r01_a_partial_view_never_answers_unused() {
     assert_eq!(status_of(&one, "public/ok.ts:ok"), "uncertain", "{one}");
     assert_eq!(one["coverage"]["complete"], false);
     assert!(coverage_reasons(&one).contains(&"unreadable_files".to_owned()), "{one}");
-    let only_unused = call(&h, "code.exports", json!({ "file": "public/ok.ts", "unused": true })).unwrap();
+    let only_unused = call(&h, "code.exports", json!({ "file": "public/ok.ts", "unreferenced": true })).unwrap();
     assert_eq!(only_unused["exports"], json!([]), "{only_unused}");
     let refs = references(&h, "public/ok.ts:ok");
     assert_eq!(refs["coverage"]["complete"], false, "{refs}");
@@ -208,7 +212,7 @@ fn r03_parsed_named_imports_supplement_the_graph() {
     for symbol in ["lib.ts:foo", "lib.ts:bar", "lib.ts:inner"] {
         assert_eq!(status_of(&all, symbol), "used", "{symbol} in {all}");
     }
-    assert_eq!(status_of(&all, "lib.ts:baz"), "unused");
+    assert_eq!(status_of(&all, "lib.ts:baz"), "unreferenced");
     assert_complete(&all);
     assert_eq!(refs(&references(&h, "lib.ts:foo")), [reference("use1.ts", 1, "import")]);
     assert_eq!(refs(&references(&h, "lib.ts:bar")), [reference("use2.ts", 1, "import")]);
@@ -240,7 +244,7 @@ fn r04_a_file_beats_a_directory_and_an_exact_name_is_not_stripped() {
     let h = host(dir.path(), |_| {});
     let all = call(&h, "code.exports", json!({})).unwrap();
     assert_eq!(status_of(&all, "lib.ts:makeA"), "used");
-    assert_eq!(status_of(&all, "lib/index.ts:makeB"), "unused", "{all}");
+    assert_eq!(status_of(&all, "lib/index.ts:makeB"), "unreferenced", "{all}");
     assert_eq!(refs(&references(&h, "lib.ts:makeA")), [reference("use.ts", 1, "import")]);
     assert_eq!(references(&h, "lib/index.ts:makeB")["references"], json!([]));
 }
@@ -249,7 +253,7 @@ fn r04_a_file_beats_a_directory_and_an_exact_name_is_not_stripped() {
 fn r04_a_json_module_is_not_the_typescript_file() {
     let dir = project("f4d");
     let h = host(dir.path(), |_| {});
-    assert_eq!(status_of(&exports(&h, "lib.ts"), "lib.ts:makeT"), "unused");
+    assert_eq!(status_of(&exports(&h, "lib.ts"), "lib.ts:makeT"), "unreferenced");
     assert_eq!(references(&h, "lib.ts:makeT")["references"], json!([]));
 }
 
@@ -267,7 +271,7 @@ fn r05_dynamic_import_and_require_variants_make_the_module_uncertain() {
         let result = exports(&h, "lib.ts");
         assert_eq!(status_of(&result, "lib.ts:foo"), "uncertain", "{name}: {result}");
         assert_eq!(result["uncertain"][0]["reasons"], json!([reason]), "{name}");
-        let unused = call(&h, "code.exports", json!({ "unused": true })).unwrap();
+        let unused = call(&h, "code.exports", json!({ "unreferenced": true })).unwrap();
         assert_eq!(unused["exports"], json!([]), "{name}");
         let refs = references(&h, "lib.ts:foo");
         assert_eq!(refs["uncertain"], json!([{ "file": user, "reason": reason }]), "{name}");
@@ -300,7 +304,7 @@ fn r06_a_regex_with_quotes_does_not_hide_the_next_statement() {
 fn r06_jsx_text_that_looks_like_a_statement_is_not_one() {
     let dir = project("f6/text");
     let h = host(dir.path(), |_| {});
-    assert_eq!(status_of(&exports(&h, "lib.ts"), "lib.ts:foo"), "unused");
+    assert_eq!(status_of(&exports(&h, "lib.ts"), "lib.ts:foo"), "unreferenced");
     assert_eq!(references(&h, "lib.ts:foo")["references"], json!([]));
 }
 
@@ -315,14 +319,14 @@ fn r07_a_removed_ignore_rule_makes_the_graph_stale() {
     let dir = project("f7a");
     git(dir.path(), &["init", "-q"]);
     let h = host(dir.path(), |_| {});
-    let before = call(&h, "code.exports", json!({ "unused": true })).unwrap();
+    let before = call(&h, "code.exports", json!({ "unreferenced": true })).unwrap();
     assert_complete(&before);
     fs::remove_file(dir.path().join(".gitignore")).unwrap();
-    let err = call(&h, "code.exports", json!({ "unused": true })).unwrap_err();
+    let err = call(&h, "code.exports", json!({ "unreferenced": true })).unwrap_err();
     assert_eq!(code_of(&err), "graph_stale", "{err:?}");
     // Also for a process that starts after the change: the file that kg skipped is there, older than the graph.
     let fresh = host(dir.path(), |_| {});
-    let err = call(&fresh, "code.exports", json!({ "unused": true })).unwrap_err();
+    let err = call(&fresh, "code.exports", json!({ "unreferenced": true })).unwrap_err();
     assert_eq!(code_of(&err), "graph_stale", "{err:?}");
 }
 
@@ -393,7 +397,7 @@ fn r08_a_file_kg_left_out_for_its_size_is_disclosed() {
     assert_eq!(result["coverage"]["complete"], false);
     assert_eq!(coverage_reasons(&result), ["unindexed_files"]);
     assert!(!result.to_string().contains("use.ts"), "{result}");
-    let unused = call(&h, "code.exports", json!({ "unused": true })).unwrap();
+    let unused = call(&h, "code.exports", json!({ "unreferenced": true })).unwrap();
     assert_eq!(unused["exports"], json!([]));
 }
 
@@ -618,7 +622,111 @@ fn b_a_statement_both_readers_miss_still_stops_the_unused_answer() {
     assert_eq!(status_of(&result, "lib.ts:foo"), "uncertain", "{result}");
     assert_eq!(result["exports"][0]["reason"], "name_mentioned");
     assert_eq!(result["exports"][0]["at"], "use.js:2");
-    assert_eq!(status_of(&result, "lib.ts:other"), "unused", "a name spelled nowhere is still unused");
-    let only_unused = call(&h, "code.exports", json!({ "unused": true })).unwrap();
+    assert_eq!(status_of(&result, "lib.ts:other"), "unreferenced", "a name spelled nowhere is still unused");
+    let only_unused = call(&h, "code.exports", json!({ "unreferenced": true })).unwrap();
     assert_eq!(symbols(&only_unused), ["lib.ts:other"]);
+}
+
+// Round 3: the verdict is evidence, and the bugs that were left.
+
+#[test]
+fn r3_the_old_name_of_the_filter_is_not_accepted() {
+    let dir = project("f3");
+    let h = host(dir.path(), |_| {});
+    let err = call(&h, "code.exports", json!({ "unused": true })).unwrap_err();
+    assert!(err.message.contains("unused"), "{err:?}");
+    assert!(call(&h, "code.exports", json!({ "unreferenced": true })).is_ok());
+}
+
+#[test]
+fn r3_the_description_says_evidence_and_names_the_blind_spots() {
+    let dir = project("f3");
+    let h = host(dir.path(), |_| {});
+    let catalog = h.catalog();
+    let text = catalog.declarations(usize::MAX);
+    for needle in ["evidence", "tools.search", "alias", "symlink", "Vue", "allow.read", "unreferenced"] {
+        assert!(text.contains(needle), "{needle} is not in the declarations");
+    }
+    assert!(!text.contains("unused"), "{text}");
+}
+
+#[test]
+fn r3_denied_files_in_the_graph_count_against_coverage() {
+    let dir = review_project();
+    // The denied importer is in the graph but no longer on disk, so a walk of the project does not see it.
+    fs::remove_dir_all(dir.path().join("internal")).unwrap();
+    let h = restricted(dir.path());
+    let result = exports(&h, "public/ok.ts");
+    assert_eq!(result["coverage"]["complete"], false, "{result}");
+    assert!(coverage_reasons(&result).contains(&"unreadable_files".to_owned()), "{result}");
+    assert_eq!(status_of(&result, "public/ok.ts:ok"), "uncertain", "{result}");
+    assert!(!result.to_string().contains("internal"), "{result}");
+}
+
+#[test]
+fn r3_a_manifest_changed_before_the_first_call_with_its_old_mtime_is_stale() {
+    let dir = project("f7c");
+    let graph = dir.path().join(DEFAULT_CODE_GRAPH);
+    set_mtime(&graph, SystemTime::now());
+    std::thread::sleep(Duration::from_millis(60));
+    let path = dir.path().join("package.json");
+    let before = fs::metadata(&path).unwrap().modified().unwrap();
+    fs::write(&path, "{ \"name\": \"localpkg\", \"exports\": \"./b.ts\" }\n").unwrap();
+    set_mtime(&path, before);
+    let h = host(dir.path(), |_| {});
+    let err = call(&h, "code.exports", json!({ "file": "b.ts" })).unwrap_err();
+    assert_eq!(code_of(&err), "graph_stale", "{err:?}");
+}
+
+#[test]
+fn r3_every_binding_of_one_export_statement_is_listed() {
+    let dir = project_in("r3", "e");
+    let h = host(dir.path(), |_| {});
+    let all = exports(&h, "lib.ts");
+    assert_complete(&all);
+    assert_eq!(symbols(&all), ["lib.ts:a", "lib.ts:b", "lib.ts:p", "lib.ts:q"], "{all}");
+    assert_eq!(status_of(&all, "lib.ts:a"), "unreferenced");
+    assert_eq!(status_of(&all, "lib.ts:b"), "used");
+    assert_eq!(status_of(&all, "lib.ts:p"), "unreferenced");
+    assert_eq!(status_of(&all, "lib.ts:q"), "used");
+    let b = references(&h, "lib.ts:b");
+    assert_eq!(b["exported"], true, "{b}");
+    assert_eq!(refs(&b), [reference("use.ts", 1, "import")]);
+}
+
+#[test]
+fn r3_dynamic_commonjs_export_shapes_are_skipped_not_listed() {
+    let dir = project_in("r3", "f");
+    let h = host(dir.path(), |_| {});
+    let all = call(&h, "code.exports", json!({})).unwrap();
+    assert_eq!(all["exports"], json!([]), "{all}");
+    assert_eq!(all["skipped"][0]["reason"], "commonjs", "{all}");
+    assert_eq!(all["skipped"][0]["files"], 4, "{all}");
+    for symbol in ["lib.js:foo", "lib3.js:e"] {
+        let result = references(&h, symbol);
+        assert!(result.get("exported").is_none(), "{symbol}: {result}");
+    }
+}
+
+#[test]
+fn r3_importers_include_what_only_the_sources_show() {
+    // kg has no edge for `import{foo}from"./lib"`; `exports` finds the import in the source, so must `importers`.
+    let dir = project("f3");
+    let h = host(dir.path(), |_| {});
+    let result = call(&h, "code.importers", json!({ "file": "lib.ts" })).unwrap();
+    let files: Vec<&str> =
+        result["importers"].as_array().unwrap().iter().map(|i| i["file"].as_str().unwrap()).collect();
+    for file in ["use1.ts", "use2.ts", "use3.ts"] {
+        assert!(files.contains(&file), "{file} is not in {result}");
+    }
+    let mut seen: Vec<(&str, u64)> = result["importers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| (i["file"].as_str().unwrap(), i["line"].as_u64().unwrap()))
+        .collect();
+    let all = seen.len();
+    seen.sort();
+    seen.dedup();
+    assert_eq!(all, seen.len(), "an importer is listed twice: {result}");
 }

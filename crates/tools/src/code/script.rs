@@ -74,6 +74,13 @@ struct Declared {
     pub default: bool,
 }
 
+/// A name an `export` declaration binds, as written in the source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredExport {
+    pub name: String,
+    pub line: u32,
+}
+
 #[derive(Debug, Default)]
 pub struct Source {
     declared: Vec<Declared>,
@@ -955,6 +962,10 @@ impl Source {
         self.imports.push(Import { line, spec, has_default, default_local, names });
     }
 
+    pub fn declared_exports(&self) -> Vec<DeclaredExport> {
+        Vec::new()
+    }
+
     /// The names the top-level declaration `name` is exported under: its own name, `default`, and aliases
     /// of `export { name as alias }`. Empty when it is not exported.
     pub fn exported_as(&self, name: &str) -> BTreeSet<String> {
@@ -1254,6 +1265,16 @@ mod tests {
     }
 
     #[test]
+    fn every_plain_binding_of_an_export_is_listed_with_its_line() {
+        let src = parse(
+            "export const a=1, b=41\nexport function p() {} export function q() {}\nexport const { x, y: z } = o\nexport default function make() {}\n",
+        );
+        let listed: Vec<(String, u32)> = src.declared_exports().into_iter().map(|d| (d.name, d.line)).collect();
+        let expected = [("a", 1), ("b", 1), ("p", 2), ("q", 2), ("make", 4)];
+        assert_eq!(listed, expected.map(|(n, l)| (n.to_owned(), l)), "a pattern lists no name: its keys are not all bindings");
+    }
+
+    #[test]
     fn explicit_exports_name_what_shadows_a_star() {
         let src = parse("export * from \"./a\"\nexport { x } from \"./b\"\nexport const y = 1\nexport { z as w }\nexport * as ns from \"./c\"\n");
         let names: Vec<_> = src.explicit_exports().into_iter().collect();
@@ -1269,10 +1290,18 @@ mod tests {
             "module[\"exports\"] = foo",
             "if (x) { exports.foo = 1 }",
             "if (x) module.exports.foo = 1",
+            "Object.assign(exports, { foo })",
+            "Object.defineProperty(exports, \"foo\", { value: 1 })",
+            "const e = exports\ne.foo = 1",
+            "__exportStar(require(\"./a\"), exports)",
+            "Object.defineProperty(module, \"exports\", { value: foo })",
+            "Object.assign(module, { exports: foo })",
         ] {
             assert!(parse(text).commonjs, "{text}");
         }
         assert!(!parse("const a = b.exports.c\nexport const x = 1").commonjs);
+        assert!(!parse("declare module \"m\" { export const y: number }\nexport const x = 1").commonjs);
+        assert!(!parse("export const x = 1\nexport function f(module: number) { return module }").commonjs);
     }
 
     #[test]

@@ -1,0 +1,133 @@
+{
+ "directed": true,
+ "multigraph": false,
+ "graph": {
+  "generated_by": "draht-tools kg build",
+  "schema": "graphify-node-link",
+  "communities": [
+   {
+    "id": 0,
+    "name": "lib.js",
+    "size": 3,
+    "cohesion": 0.6667
+   },
+   {
+    "id": 1,
+    "name": "lib3.js",
+    "size": 2,
+    "cohesion": 1
+   },
+   {
+    "id": 2,
+    "name": "lib2.js",
+    "size": 1,
+    "cohesion": 0
+   }
+  ]
+ },
+ "nodes": [
+  {
+   "id": "lib",
+   "label": "lib.js",
+   "file_type": "code",
+   "source_file": "lib.js",
+   "source_location": "L1",
+   "terms": "foo:2 assign:1 function:1 object:1 exports:1",
+   "tokens": 6,
+   "community": 0,
+   "community_name": "lib.js",
+   "norm_label": "lib js"
+  },
+  {
+   "id": "lib2",
+   "label": "lib2.js",
+   "file_type": "code",
+   "source_file": "lib2.js",
+   "source_location": "L1",
+   "terms": "bar:1 define:1 property:1 value:1 object:1 exports:1",
+   "tokens": 6,
+   "community": 2,
+   "community_name": "lib2.js",
+   "norm_label": "lib2 js"
+  },
+  {
+   "id": "lib3",
+   "label": "lib3.js",
+   "file_type": "code",
+   "source_file": "lib3.js",
+   "source_location": "L1",
+   "terms": "baz:1 const:1 exports:1",
+   "tokens": 3,
+   "community": 1,
+   "community_name": "lib3.js",
+   "norm_label": "lib3 js"
+  },
+  {
+   "id": "lib3_e",
+   "label": "e",
+   "file_type": "code",
+   "source_file": "lib3.js",
+   "source_location": "L1",
+   "type": "const",
+   "community": 1,
+   "community_name": "lib3.js",
+   "norm_label": "e"
+  },
+  {
+   "id": "lib_foo",
+   "label": "foo()",
+   "file_type": "code",
+   "source_file": "lib.js",
+   "source_location": "L1",
+   "community": 0,
+   "community_name": "lib.js",
+   "norm_label": "foo"
+  },
+  {
+   "id": "use",
+   "label": "use.js",
+   "file_type": "code",
+   "source_file": "use.js",
+   "source_location": "L1",
+   "terms": "lib:1 module:1 require:1 const:1 exports:1",
+   "tokens": 5,
+   "community": 0,
+   "community_name": "lib.js",
+   "norm_label": "use js"
+  }
+ ],
+ "edges": [
+  {
+   "source": "lib",
+   "target": "lib_foo",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "lib.js",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "lib3",
+   "target": "lib3_e",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "lib3.js",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "use",
+   "target": "lib",
+   "relation": "imports_from",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "use.js",
+   "source_location": "L1",
+   "weight": 1
+  }
+ ],
+ "hyperedges": []
+}

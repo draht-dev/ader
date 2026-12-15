@@ -25,6 +25,8 @@
 
 mod graph;
 mod script;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
@@ -1218,6 +1220,7 @@ impl CodeProvider {
         &self,
         loaded: &Loaded,
         index: &Index,
+        _ctx: &CallContext<'_>,
         coverage: &Coverage,
         unused: Option<bool>,
         file: Option<String>,
@@ -1558,7 +1561,7 @@ impl ToolProvider for CodeProvider {
         match spec.function {
             "code.exports" => {
                 let index = self.index(&loaded, ctx, &seen.aliases)?;
-                self.exports(&loaded, &index, &seen.coverage, a.opt_bool("unused")?, a.opt_string("file")?)
+                self.exports(&loaded, &index, ctx, &seen.coverage, a.opt_bool("unused")?, a.opt_string("file")?)
             }
             "code.references" => {
                 let index = self.index(&loaded, ctx, &seen.aliases)?;

@@ -165,7 +165,7 @@ fn f01_allow_read_covers_importers_hints_and_symbols() {
     // told that it is unused. The answer says so, and that the coverage is partial, without naming a path.
     assert_eq!(status_of(&all, "public/ok.ts:ok"), "uncertain");
     assert_eq!(all["coverage"]["complete"], false, "{all}");
-    assert!(all["exports"].as_array().unwrap().iter().all(|e| e["status"] != "unused"), "{all}");
+    assert!(all["exports"].as_array().unwrap().iter().all(|e| e["status"] != "unreferenced"), "{all}");
 }
 
 #[test]
@@ -210,7 +210,7 @@ fn f02_a_default_import_is_a_use() {
     for symbol in ["f2/def.js:make", "f2/cls.ts:Widget", "f2/fn.ts:helper"] {
         assert_eq!(status_of(&all, symbol), "used", "{symbol}");
     }
-    assert_eq!(status_of(&all, "f2/lonely.ts:lonely"), "unused");
+    assert_eq!(status_of(&all, "f2/lonely.ts:lonely"), "unreferenced");
     let result = call(&h, "code.references", json!({ "symbol": "f2/def.js:make" })).unwrap();
     assert_eq!(refs(&result), [reference("f2/use.js", 1, "import")]);
     assert_eq!(result["exported"], true);
@@ -243,7 +243,7 @@ fn f04_namespace_and_require_forms_make_a_module_uncertain() {
         assert_eq!(result["uncertain"][0]["file"], file, "{result}");
         let refs = call(&h, "code.references", json!({ "symbol": format!("{file}:one") })).unwrap();
         assert_eq!(refs["uncertain"], json!([{ "file": user, "reason": "namespace_import" }]));
-        let unused = call(&h, "code.exports", json!({ "file": file, "unused": true })).unwrap();
+        let unused = call(&h, "code.exports", json!({ "file": file, "unreferenced": true })).unwrap();
         assert_eq!(unused["exports"], json!([]), "{file}");
     }
 }
@@ -267,11 +267,11 @@ fn f05_comments_inside_clauses_do_not_hide_exports() {
     let lib = call(&h, "code.exports", json!({ "file": "f5/lib.ts" })).unwrap();
     assert_eq!(status_of(&lib, "f5/lib.ts:alpha"), "used");
     assert_eq!(status_of(&lib, "f5/lib.ts:beta"), "used");
-    assert_eq!(status_of(&lib, "f5/lib.ts:gamma"), "unused");
+    assert_eq!(status_of(&lib, "f5/lib.ts:gamma"), "unreferenced");
     let used = call(&h, "code.exports", json!({ "file": "f5/dflt.ts" })).unwrap();
     assert_eq!(status_of(&used, "f5/dflt.ts:F"), "used");
     let alone = call(&h, "code.exports", json!({ "file": "f5/dflt2.ts" })).unwrap();
-    assert_eq!(status_of(&alone, "f5/dflt2.ts:G"), "unused");
+    assert_eq!(status_of(&alone, "f5/dflt2.ts:G"), "unreferenced");
 }
 
 // Finding 6
@@ -282,7 +282,7 @@ fn f06_star_re_exports_pass_only_named_exports() {
     let h = host(dir.path(), |_| {});
     let all = call(&h, "code.exports", json!({ "file": "f6/lib.ts" })).unwrap();
     assert_eq!(status_of(&all, "f6/lib.ts:named"), "used");
-    assert_eq!(status_of(&all, "f6/lib.ts:dflt"), "unused", "`export *` does not pass the default export");
+    assert_eq!(status_of(&all, "f6/lib.ts:dflt"), "unreferenced", "`export *` does not pass the default export");
     assert_eq!(symbols(&all), ["f6/lib.ts:dflt", "f6/lib.ts:keep", "f6/lib.ts:named"]);
     let dflt = call(&h, "code.references", json!({ "symbol": "f6/lib.ts:dflt" })).unwrap();
     assert_eq!(dflt["references"], json!([]));

@@ -113,7 +113,7 @@ fn t9_is_answered_exactly_by_one_call_from_a_script() {
     let output = script(
         &host,
         dir.path(),
-        "const r = await tools.code.exports({ unused: true });
+        "const r = await tools.code.exports({ unreferenced: true });
          text(r.exports.filter(e => e.symbol.startsWith('src/gen/')).map(e => e.symbol).sort().join('\\n'));",
     );
     let want = t9_answer();
@@ -125,10 +125,10 @@ fn t9_is_answered_exactly_by_one_call_from_a_script() {
 fn t9_has_no_uncertain_or_skipped_files_and_narrows_by_directory() {
     let dir = project("t9");
     let host = host(dir.path(), |_| {});
-    let all = call(&host, "code.exports", json!({ "unused": true })).unwrap();
+    let all = call(&host, "code.exports", json!({ "unreferenced": true })).unwrap();
     assert_eq!(all["uncertain"], json!([]));
     assert_eq!(all["skipped"], json!([]));
-    let gen = call(&host, "code.exports", json!({ "unused": true, "file": "src/gen/" })).unwrap();
+    let gen = call(&host, "code.exports", json!({ "unreferenced": true, "file": "src/gen/" })).unwrap();
     let mut symbols: Vec<_> =
         gen["exports"].as_array().unwrap().iter().map(|e| e["symbol"].as_str().unwrap()).collect();
     symbols.sort();
@@ -164,7 +164,7 @@ fn derived_exportedness_and_re_exports() {
     assert!(!symbols.contains(&"src/lib.ts:bar".to_owned()), "methods are not exports");
     assert_eq!(status_of(&all, "src/lib.ts:used"), "used");
     assert_eq!(status_of(&all, "src/lib.ts:Foo"), "used");
-    assert_eq!(status_of(&all, "src/lib.ts:unusedFn"), "unused");
+    assert_eq!(status_of(&all, "src/lib.ts:unusedFn"), "unreferenced");
     // `export { hidden as shown }`: exported under an alias, and read inside the file: its name is spelled
     // outside its declaration, so it is not called unused (the name guard).
     assert_eq!(status_of(&all, "src/lib.ts:hidden"), "uncertain");
@@ -176,7 +176,7 @@ fn derived_exportedness_and_re_exports() {
     );
     // Re-exports count as use, named (also under another name) and star; a sibling that is not re-exported does not.
     assert_eq!(status_of(&all, "src/impl.ts:onlyReexported"), "used");
-    assert_eq!(status_of(&all, "src/impl.ts:notBarrel"), "unused");
+    assert_eq!(status_of(&all, "src/impl.ts:notBarrel"), "unreferenced");
     assert_eq!(status_of(&all, "src/impl2.ts:starred"), "used");
     let refs = call(&host, "code.references", json!({ "symbol": "src/impl.ts:onlyReexported" })).unwrap();
     assert_eq!(refs["references"], json!([{ "file": "src/named.ts", "line": 1, "kind": "re_export" }]));
@@ -188,7 +188,7 @@ fn colliding_names_are_addressed_by_file() {
     let host = host(dir.path(), |_| {});
     let all = call(&host, "code.exports", json!({})).unwrap();
     assert_eq!(status_of(&all, "src/lib.ts:dup"), "used");
-    assert_eq!(status_of(&all, "src/other.ts:dup"), "unused");
+    assert_eq!(status_of(&all, "src/other.ts:dup"), "unreferenced");
     // Overloads are one declaration under one address.
     assert_eq!(
         all["exports"].as_array().unwrap().iter().filter(|e| e["symbol"] == "src/overload.ts:ov").count(),
@@ -207,7 +207,7 @@ fn colliding_names_are_addressed_by_file() {
 fn whole_module_imports_make_a_file_uncertain_not_unused() {
     let dir = project("mix");
     let host = host(dir.path(), |_| {});
-    let all = call(&host, "code.exports", json!({ "unused": true })).unwrap();
+    let all = call(&host, "code.exports", json!({ "unreferenced": true })).unwrap();
     let unused: Vec<_> = statuses(&all).into_iter().map(|(s, _)| s).collect();
     assert!(!unused.contains(&"src/nsTarget.ts:wholeModule".to_owned()), "{unused:?}");
     assert!(!unused.contains(&"src/lazy.ts:lazyFn".to_owned()), "{unused:?}");
@@ -324,7 +324,7 @@ fn arguments_are_checked() {
     let dir = project("mix");
     let h = host(dir.path(), |_| {});
     for (function, args) in [
-        ("code.exports", json!({ "unused": "yes" })),
+        ("code.exports", json!({ "unreferenced": "yes" })),
         ("code.exports", json!({ "other": 1 })),
         ("code.references", json!({})),
         ("code.importers", json!({ "file": 3 })),
