@@ -1,15 +1,16 @@
-//! `api()`: what a script can ask the catalog. Follows draht/packages/codemode/src/discovery.ts
+//! `api()`: what a script ca ask the catalog. Follows draht/packages/codemode/src/discovery.ts
 //! (`answerApi`): a namespace (signatures, or an index of its tool names when it is large), tools
 //! by name (their whole documentation), `{ query, namespace?, limit? }` (a ranked search) and
 //! `{ namespace }`. Names may be written in any spelling (see [`loose`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use ader_engine::HostError;
 use serde_json::Value;
 
 use crate::catalog::{Namespace, ToolCatalog, ToolEntry, MAX_ID_BYTES};
-use crate::ranking::{rank_indices, tool_search_text, SearchDocument};
+use crate::ranking::{rank_indices, tool_search_text_until, SearchDocument, MAX_TEXT_BYTES};
 use crate::render::{comment, cut_units, first_sentence, signature, units, Detail};
 
 const MAX_ARGS: usize = 32;
@@ -132,10 +133,7 @@ impl ToolCatalog {
                 "api() stopped: the script deadline passed or the task was cancelled",
             ));
         }
-        if answer.truncated {
-            answer.blocks.push(TRUNCATED.to_owned());
-        }
-        Ok(answer.blocks.join("\n\n"))
+        Ok(fit_answer(&answer.blocks.join("\n\n"), answer.truncated))
     }
 
     /// The namespace whose identifier `name` is; else every namespace it names in any spelling.
@@ -168,10 +166,26 @@ impl ToolCatalog {
         let prefix = format!("{}.", namespace.id);
         self.entries().iter().filter(move |e| e.id().starts_with(&prefix))
     }
+}
 
-    fn namespace_of(&self, entry: &ToolEntry) -> Option<&Namespace> {
-        self.namespaces().iter().find(|n| n.id == entry.namespace_id())
+/// `body` as an answer of at most [`MAX_ANSWER_UNITS`] UTF-16 code units. A body that is `marked`
+/// as cut, or is too long, is cut and ends with the truncation marker, which is part of the limit.
+pub(crate) fn fit_answer(body: &str, marked: bool) -> String {
+    if !marked && units(body) <= MAX_ANSWER_UNITS {
+        return body.to_owned();
     }
+    let marker = format!("\n\n{TRUNCATED}");
+    format!("{}{marker}", cut_units(body, MAX_ANSWER_UNITS.saturating_sub(units(&marker))))
+}
+
+/// An answer after a pass that can make it longer (secret redaction): held to the limit again,
+/// keeping the truncation marker at its end.
+pub(crate) fn refit_answer(text: String) -> String {
+    if units(&text) <= MAX_ANSWER_UNITS {
+        return text;
+    }
+    let body = text.strip_suffix(TRUNCATED).map_or(text.as_str(), |b| b.strip_suffix("\n\n").unwrap_or(b));
+    fit_answer(body, true)
 }
 
 /// One `api()` answer: its blocks and the namespace headers already shown.
@@ -240,18 +254,23 @@ impl<'a> Answer<'a> {
         }
     }
 
-    /// Adds a block; the one that crosses the limit is cut at it, later ones are dropped.
+    /// Adds a block; the one that crosses the limit is cut at it, later ones are dropped. The
+    /// separator is counted before the block is added, so the size never passes the limit.
     fn push(&mut self, block: String) {
         if self.truncated {
             return;
         }
-        let room = MAX_ANSWER_UNITS - self.size;
-        if units(&block) > room {
-            self.blocks.push(cut_units(&block, room).to_owned());
+        let used = self.size.saturating_add(if self.blocks.is_empty() { 0 } else { 2 });
+        let room = MAX_ANSWER_UNITS.saturating_sub(used);
+        let length = units(&block);
+        if length > room {
+            if room > 0 {
+                self.blocks.push(cut_units(&block, room).to_owned());
+            }
             self.size = MAX_ANSWER_UNITS;
             self.truncated = true;
         } else {
-            self.size += units(&block) + 2;
+            self.size = used + length;
             self.blocks.push(block);
         }
     }
@@ -443,24 +462,38 @@ impl<'a> Answer<'a> {
                 catalog.entries().iter().filter(|e| ids.contains(e.id())).collect()
             }
         };
+        // Each namespace's text is built once and shared by its tools.
+        let by_id: BTreeMap<&str, &Namespace> =
+            catalog.namespaces().iter().map(|n| (n.id.as_str(), n)).collect();
+        let mut texts: BTreeMap<&str, Option<Arc<str>>> = BTreeMap::new();
         let mut documents = Vec::with_capacity(pool.len());
         for tool in &pool {
             if (self.stop)() {
                 return None;
             }
-            documents.push({
-                let text: Vec<_> = tool
-                    .signatures()
-                    .map(|sig| tool_search_text(sig.description, sig.input_schema))
-                    .collect();
-                let namespace_text = match within {
-                    None => catalog
-                        .namespace_of(tool)
-                        .map(|n| format!("{} {} {}", n.id, n.info.description, n.info.instructions)),
-                    Some(_) => None,
-                };
-                SearchDocument { name: tool.id().replace('.', "__"), text: text.join(" "), namespace_text }
-            });
+            let mut text = String::new();
+            for sig in tool.signatures() {
+                if text.len() > MAX_TEXT_BYTES {
+                    break;
+                }
+                let part = tool_search_text_until(sig.description, sig.input_schema, self.stop).ok()?;
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(&part);
+            }
+            let namespace_text = match within {
+                None => texts
+                    .entry(tool.namespace_id())
+                    .or_insert_with(|| {
+                        by_id.get(tool.namespace_id()).map(|n| {
+                            Arc::from(format!("{} {} {}", n.id, n.info.description, n.info.instructions))
+                        })
+                    })
+                    .clone(),
+                Some(_) => None,
+            };
+            documents.push(SearchDocument { name: tool.id().replace('.', "__"), text, namespace_text });
         }
         let ranked = rank_indices(query, &documents, limit, self.stop).ok()?;
         Some(ranked.into_iter().map(|i| pool[i]).collect())
@@ -479,4 +512,64 @@ fn brief(tool: &ToolEntry) -> String {
         .map(|n| if required.contains(n.as_str()) { n.clone() } else { format!("{n}?") })
         .collect();
     format!("{}({}) — {}", tool.id(), params.join(", "), first_sentence(tool.description.trim()))
+}
+
+#[cfg(test)]
+mod tests {
+    use ader_hooks::Redactor;
+
+    use super::*;
+
+    #[test]
+    fn blocks_that_fill_the_limit_exactly_never_overflow_the_size() {
+        let catalog = ToolCatalog::builtin();
+        let stop = || false;
+        let mut answer = Answer::new(&catalog, &stop);
+        // Exactly the limit, then more of the same: the old size accounting went past the limit
+        // by the separator and the next subtraction overflowed.
+        for _ in 0..32 {
+            answer.push("a".repeat(MAX_ANSWER_UNITS));
+            assert!(answer.size <= MAX_ANSWER_UNITS);
+        }
+        assert!(answer.truncated);
+        let text = fit_answer(&answer.blocks.join("\n\n"), answer.truncated);
+        assert!(units(&text) <= MAX_ANSWER_UNITS, "{} units", units(&text));
+        assert!(text.ends_with(TRUNCATED));
+    }
+
+    #[test]
+    fn separators_count_before_a_block_is_added() {
+        let catalog = ToolCatalog::builtin();
+        let stop = || false;
+        let mut answer = Answer::new(&catalog, &stop);
+        answer.push("a".repeat(MAX_ANSWER_UNITS - 1));
+        // One unit of room left, and the separator alone takes two.
+        answer.push("b".to_owned());
+        assert!(answer.truncated);
+        let joined = answer.blocks.join("\n\n");
+        assert!(units(&joined) <= MAX_ANSWER_UNITS, "{} units", units(&joined));
+    }
+
+    #[test]
+    fn redaction_that_lengthens_a_marked_answer_is_cut_again_and_keeps_the_marker() {
+        let redactor = Redactor::new(["abcdefgh".to_owned()]);
+        let body = "abcdefgh".repeat(MAX_ANSWER_UNITS / 8);
+        let marked = fit_answer(&body, true);
+        assert!(units(&marked) <= MAX_ANSWER_UNITS);
+        let redacted = redactor.redact_str(&marked).into_owned();
+        assert!(units(&redacted) > MAX_ANSWER_UNITS, "the test needs the redaction to lengthen the text");
+        let fitted = refit_answer(redacted);
+        assert!(units(&fitted) <= MAX_ANSWER_UNITS, "{} units", units(&fitted));
+        assert!(fitted.ends_with(TRUNCATED) && !fitted.contains("abcdefgh"));
+        // An unmarked answer that grew is marked.
+        let grown =
+            refit_answer(redactor.redact_str(&"abcdefgh".repeat(MAX_ANSWER_UNITS / 8 - 1)).into_owned());
+        assert!(units(&grown) <= MAX_ANSWER_UNITS && grown.ends_with(TRUNCATED));
+    }
+
+    #[test]
+    fn a_small_answer_is_left_alone() {
+        assert_eq!(refit_answer("short".into()), "short");
+        assert_eq!(fit_answer("short", false), "short");
+    }
 }

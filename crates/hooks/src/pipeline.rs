@@ -113,6 +113,22 @@ impl Pipeline {
         budget: impl FnOnce(&P) -> Result<(), HostError>,
         body: impl FnOnce(P) -> Result<Value, HostError>,
     ) -> Result<Value, HostError> {
+        self.run_prepared_until(function, prepare, policy, budget, body, &|| false)
+    }
+
+    /// [`Pipeline::run_prepared`] that gives up once `stop` returns true (the task's deadline passed
+    /// or it was cancelled): checked before the result is processed and while a cut result is
+    /// written to its file. The result is then dropped, a partial file deleted, and the call fails
+    /// (and is logged) like any other.
+    pub fn run_prepared_until<'a, P>(
+        &self,
+        function: &str,
+        prepare: impl FnOnce() -> Result<Prepared<'a>, HostError>,
+        policy: impl FnOnce() -> Result<P, HostError>,
+        budget: impl FnOnce(&P) -> Result<(), HostError>,
+        body: impl FnOnce(P) -> Result<Value, HostError>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Value, HostError> {
         let started = Instant::now();
         let mut prepared = None;
         // A panic is an error of this call, logged like any other; its payload may hold anything the
@@ -127,10 +143,11 @@ impl Pipeline {
         }))
         .unwrap_or_else(|_| Err(HostError::new(format!("host function `{}` panicked", self.safe(function)))));
         let outcome = match outcome {
+            Ok(_) if stop() => Err(self.redact_error(stopped())),
             Ok(mut value) => {
                 self.redactor.redact_value(&mut value);
                 let truncate = prepared.as_ref().map_or(&[][..], |p| p.truncate);
-                match self.truncate(&mut value, truncate) {
+                match self.truncate(&mut value, truncate, stop) {
                     Ok(()) => Ok(value),
                     Err(err) => Err(self.redact_error(err)),
                 }
@@ -175,13 +192,27 @@ impl Pipeline {
         }
     }
 
-    fn truncate(&self, value: &mut Value, fields: &[TruncateField<'_>]) -> Result<(), HostError> {
+    fn truncate(
+        &self,
+        value: &mut Value,
+        fields: &[TruncateField<'_>],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(), HostError> {
         for f in fields {
             // Redaction has already renamed result keys that held a secret, so find the field under
             // the name it has now; looking for the raw name would leave it uncut.
             let field = self.redactor.redact_str(f.field);
-            truncate_field(value, &field, f.prefix, self.truncate_bytes, &self.spills)
-                .map_err(|e| HostError::new(format!("could not save the full output of `{field}`: {e}")))?;
+            truncate_field_until(value, &field, f.prefix, self.truncate_bytes, &self.spills, stop).map_err(
+                |e| match e.kind() {
+                    io::ErrorKind::Interrupted => stopped(),
+                    _ => HostError::new(format!("could not save the full output of `{field}`: {e}")),
+                },
+            )?;
+            // The generated count is a number a script reads, so a secret may not be spelled by it.
+            let omitted = format!("{}omitted_bytes", f.prefix);
+            if let Some(count) = value.as_object_mut().and_then(|map| map.get_mut(&omitted)) {
+                self.redactor.redact_value(count);
+            }
         }
         Ok(())
     }
@@ -216,10 +247,18 @@ impl Pipeline {
     }
 }
 
+fn stopped() -> HostError {
+    HostError::new("the script deadline passed or the task was cancelled; the result was dropped")
+}
+
+/// A spill file is written in pieces of this size, checking the stop signal between them.
+const SPILL_CHUNK: usize = 64 * 1024;
+
 /// Cuts `result[field]` to `max_bytes` (at a UTF-8 boundary) when it is longer. The complete
 /// value goes to a file in `<project_root>/.ader/tmp/` and the result gets `truncated: true`,
 /// `<prefix>omitted_bytes` and `<prefix>full_output` (the file's path relative to the project
-/// root, readable with `fs.read`). No note is added to the text itself.
+/// root, readable with `fs.read`). No note is added to the text itself. When the task's spill
+/// budget has no room for the file, the text is cut without `full_output`.
 pub fn truncate_field(
     result: &mut Value,
     field: &str,
@@ -227,13 +266,35 @@ pub fn truncate_field(
     max_bytes: usize,
     spills: &TaskSpills,
 ) -> io::Result<()> {
+    truncate_field_until(result, field, prefix, max_bytes, spills, &|| false)
+}
+
+/// [`truncate_field`] that fails with [`io::ErrorKind::Interrupted`] once `stop` returns true,
+/// checked before the file is created and between its pieces. A partial file is deleted and its
+/// budget given back only when the deletion succeeded.
+pub fn truncate_field_until(
+    result: &mut Value,
+    field: &str,
+    prefix: &str,
+    max_bytes: usize,
+    spills: &TaskSpills,
+    stop: &dyn Fn() -> bool,
+) -> io::Result<()> {
     let Some(map) = result.as_object_mut() else { return Ok(()) };
     let Some(Value::String(text)) = map.get_mut(field) else { return Ok(()) };
     if text.len() <= max_bytes {
         return Ok(());
     }
-    let (mut file, path) = spills.create_file()?;
-    file.write_all(text.as_bytes())?;
+    let interrupted = || io::Error::new(io::ErrorKind::Interrupted, "stopped");
+    if stop() {
+        return Err(interrupted());
+    }
+    let size = text.len() as u64;
+    let saved = if spills.budget().reserve(size) {
+        Some(write_spill(text.as_bytes(), size, spills, stop)?)
+    } else {
+        None
+    };
     let mut cut = max_bytes;
     while !text.is_char_boundary(cut) {
         cut -= 1;
@@ -242,6 +303,36 @@ pub fn truncate_field(
     text.truncate(cut);
     map.insert("truncated".into(), json!(true));
     map.insert(format!("{prefix}omitted_bytes"), json!(omitted));
-    map.insert(format!("{prefix}full_output"), json!(path));
+    if let Some(path) = saved {
+        map.insert(format!("{prefix}full_output"), json!(path));
+    }
     Ok(())
+}
+
+/// Writes `bytes` to a new spill file whose `size` is already reserved in the task's budget; the
+/// file's path relative to the project root.
+fn write_spill(bytes: &[u8], size: u64, spills: &TaskSpills, stop: &dyn Fn() -> bool) -> io::Result<String> {
+    let (mut file, path) = match spills.create_file() {
+        Ok(created) => created,
+        Err(e) => {
+            spills.budget().release(size);
+            return Err(e);
+        }
+    };
+    let written = bytes.chunks(SPILL_CHUNK).try_for_each(|chunk| {
+        if stop() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+        }
+        file.write_all(chunk)
+    });
+    match written {
+        Ok(()) => Ok(path),
+        Err(e) => {
+            drop(file);
+            if spills.remove_file(&path) {
+                spills.budget().release(size);
+            }
+            Err(e)
+        }
+    }
 }

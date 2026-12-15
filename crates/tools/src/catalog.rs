@@ -15,6 +15,7 @@ use ader_hooks::Redactor;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::discovery::refit_answer;
 use crate::names::to_identifier;
 
 /// Most namespace segments above a tool. With [`MAX_SEGMENT_BYTES`] per identifier segment this keeps
@@ -261,6 +262,66 @@ fn bound_depth(root: &mut Value) {
     }
 }
 
+/// Longest description of a tool, of one of its overloads, of a schema node and of a namespace.
+/// Longer text is cut (on a character boundary, with a marker) when the catalog is built.
+pub const MAX_DESCRIPTION_BYTES: usize = 4 * 1024;
+/// Longest instruction text of a namespace.
+pub const MAX_INSTRUCTIONS_BYTES: usize = 16 * 1024;
+/// All descriptions, schema descriptions and namespace texts of one catalog together; once spent,
+/// the texts that come after are dropped. Entries are counted in identifier order.
+pub const MAX_CATALOG_TEXT_BYTES: usize = 8 * 1024 * 1024;
+const CUT_MARKER: &str = "… [truncated]";
+
+/// What is left of the catalog's text budget while it is built.
+struct TextBudget {
+    left: usize,
+}
+
+impl TextBudget {
+    /// Cuts `text` to `limit` bytes and to what the budget has left, and charges it. Applying it
+    /// again to its own output changes nothing.
+    fn bound(&mut self, text: &mut String, limit: usize) {
+        let allowed = limit.min(self.left);
+        if text.len() <= allowed {
+            self.left -= text.len();
+            return;
+        }
+        let keep = allowed.saturating_sub(CUT_MARKER.len());
+        if keep == 0 {
+            text.clear();
+        } else {
+            let mut end = keep;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+            text.push_str(CUT_MARKER);
+        }
+        self.left = self.left.saturating_sub(allowed);
+    }
+}
+
+/// Bounds every string `description` of a schema (iterative, like [`bound_depth`]).
+fn bound_schema_texts(root: &mut Value, budget: &mut TextBudget) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            Value::Array(items) => stack.extend(items.iter_mut()),
+            Value::Object(map) => {
+                for (key, child) in map.iter_mut() {
+                    match child {
+                        Value::String(text) if key == "description" => {
+                            budget.bound(text, MAX_DESCRIPTION_BYTES);
+                        }
+                        _ => stack.push(child),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn bound_entry(entry: &mut ToolEntry) {
     bound_depth(&mut entry.input_schema);
     if let Some(schema) = &mut entry.output_schema {
@@ -402,28 +463,37 @@ fn finish(
     if namespaces.iter().any(|n| n.id == RESERVED_ROOT) {
         return Err(CatalogError::Reserved);
     }
-    let clean = |text: &mut String| *text = redactor.redact_str(text).into_owned();
-    let schema = |value: &mut Value| {
+    // Redacted first, then bounded: a cut could leave the start of a secret that was not yet
+    // replaced, and the limits then hold for the text that is shown. Entries are in identifier
+    // order, so which texts the aggregate budget cuts does not depend on registration order.
+    let mut budget = TextBudget { left: MAX_CATALOG_TEXT_BYTES };
+    let clean = |text: &mut String, limit: usize, budget: &mut TextBudget| {
+        *text = redactor.redact_str(text).into_owned();
+        budget.bound(text, limit);
+    };
+    let schema = |value: &mut Value, budget: &mut TextBudget| {
         bound_depth(value);
-        redactor.redact_value_checked(value).map_err(|_| CatalogError::KeyCollision)
+        let checked = redactor.redact_value_checked(value).map_err(|_| CatalogError::KeyCollision);
+        bound_schema_texts(value, budget);
+        checked
     };
     for entry in &mut entries {
-        clean(&mut entry.description);
-        schema(&mut entry.input_schema)?;
+        clean(&mut entry.description, MAX_DESCRIPTION_BYTES, &mut budget);
+        schema(&mut entry.input_schema, &mut budget)?;
         if let Some(s) = &mut entry.output_schema {
-            schema(s)?;
+            schema(s, &mut budget)?;
         }
         for sig in &mut entry.overloads {
-            clean(&mut sig.description);
-            schema(&mut sig.input_schema)?;
+            clean(&mut sig.description, MAX_DESCRIPTION_BYTES, &mut budget);
+            schema(&mut sig.input_schema, &mut budget)?;
             if let Some(s) = &mut sig.output_schema {
-                schema(s)?;
+                schema(s, &mut budget)?;
             }
         }
     }
     for namespace in &mut namespaces {
-        clean(&mut namespace.info.description);
-        clean(&mut namespace.info.instructions);
+        clean(&mut namespace.info.description, MAX_DESCRIPTION_BYTES, &mut budget);
+        clean(&mut namespace.info.instructions, MAX_INSTRUCTIONS_BYTES, &mut budget);
     }
     let by_id = entries.iter().enumerate().map(|(i, e)| (e.id.clone(), i)).collect();
     Ok(SanitizedCatalog {
@@ -674,7 +744,7 @@ impl SanitizedCatalog {
     /// [`ToolCatalog::api`] with the same last pass over the finished text as
     /// [`SanitizedCatalog::declarations`].
     pub fn api(&self, args: &[Value]) -> Result<String, ader_engine::HostError> {
-        self.catalog.api(args).map(|text| self.redactor.redact_str(&text).into_owned())
+        self.catalog.api(args).map(|text| refit_answer(self.redactor.redact_str(&text).into_owned()))
     }
 
     /// [`ToolCatalog::api_until`], scrubbed the same way.
@@ -683,6 +753,8 @@ impl SanitizedCatalog {
         args: &[Value],
         stop: &dyn Fn() -> bool,
     ) -> Result<String, ader_engine::HostError> {
-        self.catalog.api_until(args, stop).map(|text| self.redactor.redact_str(&text).into_owned())
+        self.catalog
+            .api_until(args, stop)
+            .map(|text| refit_answer(self.redactor.redact_str(&text).into_owned()))
     }
 }
