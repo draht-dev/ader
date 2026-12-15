@@ -12,6 +12,7 @@ use ader_hooks::{spill_dir, Violation, ViolationKind};
 
 use crate::gitconfig;
 
+#[derive(Clone)]
 pub struct Sandbox {
     root: PathBuf,
     read: Vec<PathBuf>,

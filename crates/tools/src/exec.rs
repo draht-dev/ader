@@ -290,7 +290,14 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
     }
     drop(stdin);
     let status = wait_for_exit(&mut child, pid, ctx, &mut timed_out, sandboxed)?;
-    if sandboxed {
+    if let Some(job) = &job {
+        // The supervisor's own account of a failed cleanup, kept apart from the program's stderr.
+        if let Some(why) = job.supervisor_report() {
+            return Err(HostError::new(format!(
+                "exec: the sandbox reported a failure for `{}`: {why}",
+                req.cmd
+            )));
+        }
         if let Some(why) = sandbox::setup_failure(status.code(), &err.head) {
             return Err(HostError::new(format!("exec: the sandbox could not start `{}`: {why}", req.cmd)));
         }
@@ -298,7 +305,16 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
     let mut outcome = sandbox::Outcome::default();
     if let Some(job) = &mut job {
         let ended_normally = !timed_out && !out.cap_hit && !err.cap_hit;
-        outcome = job.finish(env.sb, ended_normally, status.code(), &err.head)?;
+        let alive = || {
+            if ctx.cancel.load(Ordering::Relaxed) {
+                Err("the call was cancelled".to_owned())
+            } else if Instant::now() >= ctx.deadline {
+                Err("the script's time limit is over".to_owned())
+            } else {
+                Ok(())
+            }
+        };
+        outcome = job.finish(ended_normally, status.code(), &err.head, &alive)?;
     }
 
     let mut result = Map::new();
@@ -325,8 +341,9 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
     Ok(Value::Object(result))
 }
 
-/// How long the sandbox supervisor gets to end the program's whole tree after SIGTERM.
-const SUPERVISOR_GRACE: Duration = Duration::from_secs(2);
+/// How long the sandbox supervisor gets to end the program's whole tree after SIGTERM: longer
+/// than its own cleanup patience, so that it can report a failure instead of being killed.
+const SUPERVISOR_GRACE: Duration = Duration::from_secs(12);
 
 /// Ends the call. With `ask_supervisor` (a sandboxed call) the child is the supervisor, which
 /// kills every descendant, even those that left the process group with `setsid`; it is asked

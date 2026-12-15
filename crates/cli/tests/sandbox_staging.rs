@@ -141,7 +141,7 @@ fn the_native_backend_refuses_a_project_it_cannot_search_completely() {
         config.allow.exec = vec!["sh".into()];
         let h = tool_host(f.root(), &config, Redactor::default(), None).with_scan_entries(10);
         let e = expect_violation(script(&h, "echo ran > src/ran"), "sandbox");
-        assert!(e.message.contains("cannot be searched completely"), "{}", e.message);
+        assert!(e.message.contains("more than the limit"), "{}", e.message);
         assert!(!f.root().join("src/ran").exists());
     });
 }

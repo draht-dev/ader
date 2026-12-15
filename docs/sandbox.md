@@ -35,12 +35,18 @@ ader -> helper "supervise" -> [bwrap ->] helper "apply" -> program
 The helper is the ader binary started again with a hidden first argument
 (`ader __sandbox-run <job.json>`; `ader_sandbox::dispatch` is the first thing in `main`). No
 `unsafe` and no `pre_exec`. The workspace has no second binary, so `cargo run -- --version` works.
-
 * **supervise** is a child subreaper (`PR_SET_CHILD_SUBREAPER`) with a death signal tied to ader
   (`PR_SET_PDEATHSIG`; failing to register either is an error, not ignored). It finds
-  descendants through `/proc/<pid>/stat` and SIGKILLs them until none is left. That walk is
-  **reported, not best effort**: an unreadable or empty `/proc`, or descendants that are still
-  there after 3000 rounds of 1 ms, make the call fail with "cleanup is incomplete" (exit 125 of
+  descendants through `/proc/<pid>/stat` and SIGKILLs them until none is left, for at most 8 s.
+  That walk is **reported, not best effort**: an unreadable or empty `/proc`, a signal that
+  could not be sent, or a descendant still running after the patience make the call fail with
+  "cleanup is incomplete", naming each survivor with its state, parent pid and start time.
+  A task that the kernel is already ending (`PF_EXITING`, or SIGKILL pending) never runs user
+  code again and counts as gone, even if a namespace teardown keeps it in the kernel for a
+  while on a loaded host; zombies count as dead. The failure goes to a **status file** next to
+  the job description (`status`), not to stderr, where the program's own output could precede
+  it; `exec` reads that file after every call. ader waits 12 s for the supervisor after SIGTERM,
+  longer than its cleanup patience.
   the helper, a host error for `exec`). Zombies count as dead.
 * **apply** sets `no_new_privs`, applies Landlock (native backend) and the seccomp filters, then
   `exec`s the program with a cleared environment, the job's variables and the job's working
@@ -108,7 +114,7 @@ run programs (`SessionError` event), and everything in this document does not ap
 Never from the `PATH` of the process or the project. The candidates are `[sandbox] bwrap_path`
 (absolute; the only one when set), then `/usr/bin/bwrap`, `/usr/local/bin/bwrap`,
 `/run/current-system/sw/bin/bwrap`, `/nix/var/nix/profiles/default/bin/bwrap`, then the path
-compiled in through the `ADER_BWRAP_PATH` build variable (the Nix dev shell). A candidate is
+compiled in through the `ADER_BWRAP_PATH` build variable (the Nix dev shell of `flake.nix` sets it on Linux, so `auto` picks staging in `nix develop`). A candidate is
 refused when it is relative, resolves into the project, is not a regular executable, is **setuid
 or setgid** (refused, not allowed: a setuid bubblewrap runs with a privilege the sandbox cannot
 reason about; unprivileged user namespaces are required), is owned by somebody but root or the
@@ -177,29 +183,58 @@ configuration names (`gitconfig.rs`).
 
 1. Each write root is mounted as an overlay: lower = the project, upper and work directories in
    a private directory **outside** the project (below `$XDG_CACHE_HOME/ader/stage/`, or
-   `~/.cache/ader/stage`, or the temp directory), mode 0700. Existing protected paths are bound
-   read-only over the overlay, so `git status` and friends see them but cannot change them.
+   `~/.cache/ader/stage`, or the temp directory), mode 0700. Existing protected paths inside the
+   write roots are bound read-only over the overlay, so `git status` and friends see them but
+   cannot change them. Nothing outside the write roots is mounted again: staging shows no more
+   than `allow.read` (a `.git/config` outside the read paths does not exist for the program). A
+   write root that does not exist is not staged (the call is refused, `auto` falls back to
+   native): ader never creates one in the live project before the changes are validated.
 2. After the program exits, ader walks the upper directory: new and changed files, directories,
-   symlinks, whiteouts (deletions; a character device 0:0) and opaque or redirected directories
-   (`user.overlay.*`; what ader cannot represent is refused, not guessed).
+   symlinks, whiteouts (deletions: a character device 0:0, or an empty file with the xattr
+   `user.overlay.whiteout`) and opaque directories (`user.overlay.opaque` = `y`). A directory
+   that is new or replaces something is one change that brings its **whole subtree** along. A
+   batch with a `redirect` or `metacopy` xattr anywhere, a device file, a socket or a pipe is
+   **rejected as a whole**, never guessed.
 3. **Every** change is checked against the whole policy: inside a write root, no protected
-   name anywhere in the path, no touch of git-config-named paths, no removal of a directory that
-   contains protected entries, no symlinked parent.
-4. All changes are applied (rename when possible, else copy; modes and symlinks kept as they
-   are; set-id bits stripped; nothing is followed out of the project), or **none** is and the
-   call fails with a `Violation` (`rule: "protected"`) naming the paths and saying "NOT applied".
-5. The staging directory is removed in every case.
+   name anywhere in the path (also inside a replaced subtree), no touch of git-config-named
+   paths, no symlinked parent. Anything an existing directory loses by a removal, a replacement
+   by a file or link, or an opaque replacement is searched for protected entries first; a
+   directory that cannot be read counts as protected. Cancel and deadline are checked throughout.
+4. **Two-phase apply** (`crates/tools/src/stage.rs`). *Prepare*: all new content is built in a
+   private directory `.ader/tmp/apply-<id>/` of the project (or `<root>/.ader-apply-<id>` for a
+   root outside it), so on the project's own file system, every entry created exclusively and
+   without following links; mode and modification time are set through the open file
+   descriptor (a read-only file is no obstacle), set-id bits are dropped, hard links made in the
+   same call stay links. *Commit*: only renames. An original that is replaced or removed is
+   moved aside into the same directory, not deleted; a journal records each step. Any error
+   rolls everything back. Only after the whole batch succeeded are the moved-aside originals
+   deleted. Directory modes (including sticky) are set last. If rolling back itself fails, the
+   error says so and names the directory that still holds the originals, which is then kept.
+5. Cancel or the deadline before the commit starts: nothing was changed, the result says so.
+   Once the commit has started it is finished or rolled back, never abandoned.
+6. A rejected, failed or cancelled batch is never silent: a `Violation` (rule `protected`) names
+   the paths and says "NOT applied", or a host error says that nothing was changed (or what
+   could not be restored). The staging directory is removed in every case.
 
-A call's result carries `applied_changes` (when > 0). A call that timed out, hit the output
-cap or was cancelled applies nothing and says `discarded_changes`; an error is never silent.
-The call holds the project lock (below) from start to the end of step 4.
+A call's result carries `applied_changes` (when > 0). A call that timed out or hit the output
+cap applies nothing and says `discarded_changes`. The call holds the project lock (below) from
+start to the end of the apply.
+
+**Disk and stale jobs.** A call's staging directory holds every file the program wrote (and a
+copy-up of every file it modified) until the call ends: it needs that much space on the file
+system of `$XDG_CACHE_HOME`. A directory of an ader that was killed mid-call is reclaimed by the
+next call (once per process): each job directory holds a `lock` file on which the owner keeps an
+`flock`, so a directory is only removed when its lock is free (a pid alone could be reused); one
+without a lock file is left alone for an hour. `apply-<id>` directories in `.ader/tmp/` are
+never removed automatically: after a crash in the middle of a commit they may hold the only copy
+of an original.
 
 Consequences: a program that creates `sub/.git` or `sub/HEAD` anywhere gets nothing applied;
-`git init` in a subdirectory is refused too; `mkdir .git2` (not protected) and `cargo build` into a missing `target/` work.
-The staging copy is not free: cost is proportional to what changed, not to project size
-(measured below). Limits: the read-only re-bind scan is bounded (100,000 entries); past it
-the walk of step 3 still validates every change, so that bound only affects what a program sees
-as read-only, not what it can persist.
+`git init` in a subdirectory is refused too; `mkdir .git2` (not protected) and `cargo build`
+into a missing `target/` work. The cost is proportional to what changed, not to project size
+(measured below). The read-only re-bind scan is bounded (100,000 entries); past it the walk of
+step 3 still validates every change, so that bound only affects what a program sees as
+read-only, not what it can persist.
 
 ### native: split grants, with fail-closed scan and detection afterwards
 
@@ -210,16 +245,29 @@ covers it minus the protected ones (`crates/tools/src/sandbox.rs`).
 * The scan has **no depth limit**. It has an entry budget (1,000,000). If the budget is used up
   or a directory cannot be read, the call is **refused** with `Violation` rule `sandbox`; a
   subtree that was not examined is never granted.
+* **Hard links.** Landlock cannot tell a file from its other names, so a regular file inside
+  a write root with more links than the scan finds inside the write roots (a link to a file
+  outside them, or inside `.git`) would let a program change that other file. The native
+  backend **refuses to run** then (a `Violation`, rule `sandbox`, naming the file), also when the
+  scan is incomplete. Bubblewrap staging copies instead of linking and is not affected.
+* **Metadata operations are not mediated.** Landlock has no right for `chmod`, `chown` or
+  `utime`: a program can change the mode or times of any file of the user that it can reach by
+  path, including protected ones outside the write list. The native backend cannot protect
+  against that. A policy that needs it must use bubblewrap (`backend = "bwrap"`); there is no
+  config switch that makes native refuse, because every project has such files.
 * **A program cannot create entries directly in a directory that holds a protected entry**,
   above all the project root: `touch new-file` in the root fails. When a program fails with a
   permission error the result has a `sandbox_hint` saying to create the directory once with
   `tools.fs.write` (for example `target/.keep`), which is not sandboxed.
 * **A program can create a protected name** (`sub/.git`, `sub/ader.toml`) in a directory that
   has none, because Landlock cannot forbid a name. This is *detection after the fact*, and weaker
-  than staging: after each call ader scans for protected names that did not exist before,
-  removes them and returns a `Violation` (rule `protected`) listing them. Between creation and
-  removal the program itself could have used them (a hook that it started in the same call).
-  Use bubblewrap where that matters.
+  than staging: after the call ader inspects the write roots exhaustively (not the grants: every
+  directory, including those that hold a `HEAD`), removes **every** protected name that did not
+  exist before and returns a `Violation` (rule `protected`) listing them. The inspection runs on
+  every way a call can end: success, failure, timeout, output cap and cancel (the latter two
+  silently, as the call returns its own error). Between creation and removal the program itself
+  could have used them (a hook that it started in the same call). Use bubblewrap where that
+  matters.
 * Search cost is paid on every call (see below). Symlinks are not granted; their targets follow
   the rules for the target. The scratch directory is the one writable place below `.ader`.
 
@@ -257,19 +305,20 @@ body, so a host-side edit cannot interleave with staging and its apply step. The
 
 ## Measured
 
-On the host below (small fixtures, so these are overheads, not build benchmarks), debug test
+On the host below (small fixtures, so these are overheads, not build benchmarks; the host was
+loaded by other work, so expect noise of a factor of two), debug test
 binaries, bubblewrap staging:
 
 | | off | native | bwrap staging |
 |---|---|---|---|
-| `sh -c true` per call (300 files in `src`) | 3.5 ms | 21.0 ms | 27.8 ms |
-| one file written per call | 3.2 ms | 14.1 ms | 29.5 ms |
-| `git status` in a real repository | | 10 ms | 23 ms |
-| fresh `cargo build --offline` (path dependency, no `target/`) | | | 210 ms |
-| `npm ci --offline` (`file:` dependency, no `node_modules/`) | | | 272 ms |
-| `bun install --frozen-lockfile` (same) | | | 21 ms |
+| `sh -c true` per call (300 files in `src`) | 2.9 ms | 24.9 ms | 29.0 ms |
+| one file written per call | 3.0 ms | 25.8 ms | 38.0 ms |
+| `git status` in a real repository | | 28 ms | 44 ms |
+| fresh `cargo build --offline` (path dependency, no `target/`) | | | 333 ms |
+| `npm ci --offline` (`file:` dependency, no `node_modules/`) | | | 263 ms |
+| `bun install --frozen-lockfile` (same) | | | 56 ms |
 
-Release binary: 5,952,712 bytes (before this work: 5,584,056); `ader --version`: about 0.96 ms
+Release binary: 6,010,088 bytes (before this work: 5,584,056); `ader --version`: about 1.1 ms
 (was about 1.13 ms). The same cargo, npm and bun runs also work under staging with no
 pre-created `target/` or `node_modules/`; the tests print the timings with `--nocapture`.
 
@@ -277,7 +326,7 @@ pre-created `target/` or `node_modules/`; the tests print the timings with `--no
 
 | host | kernel | Landlock ABI | bubblewrap | result |
 |---|---|---|---|---|
-| NixOS, x86_64, `uid 1000`, no cgroup delegation | 7.2.4 | 10 | 0.13.1 | native and `bwrap` both ran; `crates/cli/tests/sandbox.rs` (14 tests) and `crates/cli/tests/sandbox_staging.rs` (17 tests, 1 ignored measurement) |
+| NixOS, x86_64, `uid 1000`, no cgroup delegation | 7.2.4 | 10 | 0.13.1 | native and `bwrap` both ran; `crates/cli/tests/sandbox.rs` (14 tests), `sandbox_staging.rs` (17 tests, 1 ignored measurement), `sandbox_apply.rs` (12 tests) and the unit tests of `crates/tools/src/stage.rs`, `sandbox.rs`, `crates/sandbox` |
 | GitHub `ubuntu-latest` | not verified | not verified | not installed by default | tests detect missing capabilities and report `SKIPPED` on stderr |
 
 The tests live in the `ader` crate because the helper is the `ader` binary
@@ -286,7 +335,7 @@ The tests live in the `ader` crate because the helper is the `ader` binary
 ### Testing another kernel or machine
 
 ```sh
-cargo test -p ader --test sandbox --test sandbox_staging -- --nocapture --test-threads=1
+cargo test -p ader --test sandbox --test sandbox_staging --test sandbox_apply -- --nocapture --test-threads=1
 cargo test -p ader --test sandbox_staging -- --ignored --nocapture   # timings
 ```
 

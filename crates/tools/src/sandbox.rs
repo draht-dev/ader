@@ -10,26 +10,27 @@
 //! * **landlock, split:** the program writes in place, but only where the write roots minus
 //!   the protected paths are granted; protected names created anyway are removed afterwards.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Once, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ader_config::SandboxBackend;
 use ader_engine::HostError;
 use ader_hooks::{Violation, ViolationKind};
-use ader_sandbox::{Backend, Net, Os, Overlay, Spec, SUPERVISE};
+use ader_sandbox::{Backend, Net, Os, Overlay, Spec, STATUS_FILE, SUPERVISE};
+use rustix::fs::{flock, FlockOperation};
 
 use crate::gitconfig::{self, GitPaths};
 use crate::paths::Sandbox;
-use crate::stage::{self, Policy};
+use crate::stage::{self, remove_tree, Policy, Stop};
 
 /// Directory entries one search of a write root may look at. A tree this big is refused by
 /// the native backend (it cannot show that nothing protected is in it) and cut short for
@@ -70,6 +71,7 @@ pub struct SandboxRuntime {
     landlock: OnceLock<Result<(), String>>,
     bwrap: OnceLock<Result<PathBuf, String>>,
     seq: AtomicU64,
+    reclaimed: Once,
 }
 
 fn violation(message: String, hint: &str) -> Violation {
@@ -119,6 +121,7 @@ impl SandboxRuntime {
             landlock: OnceLock::new(),
             bwrap: OnceLock::new(),
             seq: AtomicU64::new(0),
+            reclaimed: Once::new(),
         }
     }
 
@@ -170,7 +173,13 @@ impl SandboxRuntime {
                     sb.display(root)
                 ));
             }
-            if root.exists() && !root.is_dir() {
+            if !root.exists() {
+                return Err(format!(
+                    "bubblewrap stages existing directories, and `{}` does not exist (create it with tools.fs.write)",
+                    sb.display(root)
+                ));
+            }
+            if !root.is_dir() {
                 return Err(format!("bubblewrap stages directories, and `{}` is a file", sb.display(root)));
             }
         }
@@ -203,7 +212,34 @@ impl SandboxRuntime {
         ))
     }
 
-    fn call_dir(&self) -> Result<PathBuf, HostError> {
+    /// Removes the job directories of ader processes that were killed in mid-call. A directory
+    /// belongs to a live call while its owner holds the `flock` on its `lock` file (a pid alone
+    /// can be reused); one without a lock file is only touched when it is old.
+    fn reclaim_stale(&self) {
+        self.reclaimed.call_once(|| {
+            let Ok(entries) = fs::read_dir(&self.stage_root) else { return };
+            for entry in entries.flatten() {
+                let dir = entry.path();
+                if !entry.file_name().to_string_lossy().starts_with("call-") {
+                    continue;
+                }
+                let stale = match File::open(dir.join("lock")) {
+                    Ok(lock) => flock(&lock, FlockOperation::NonBlockingLockExclusive).is_ok(),
+                    Err(_) => fs::metadata(&dir)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age.as_secs() > 3600),
+                };
+                if stale {
+                    let _ = remove_tree(&dir);
+                }
+            }
+        });
+    }
+
+    fn call_dir(&self) -> Result<(PathBuf, File), HostError> {
+        self.reclaim_stale();
         let fail = |e: std::io::Error| {
             HostError::new(format!(
                 "exec: cannot create the staging directory in {}: {e}",
@@ -215,19 +251,29 @@ impl SandboxRuntime {
         let n = self.seq.fetch_add(1, Ordering::Relaxed);
         let dir = self.stage_root.join(format!("call-{}-{n}-{nanos}", std::process::id()));
         DirBuilder::new().mode(0o700).create(&dir).map_err(fail)?;
-        Ok(dir)
+        let lock = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join("lock"))
+            .map_err(fail)?;
+        flock(&lock, FlockOperation::NonBlockingLockExclusive).map_err(|e| fail(e.into()))?;
+        Ok((dir, lock))
     }
 
     /// Creates the call's private directory, with the job description and the scratch
     /// directory in it, and the plan for what happens afterwards. All of it disappears with the
     /// returned [`Job`].
     pub fn prepare(&self, sb: &Sandbox, chosen: &Chosen, run: &Run<'_>) -> Result<Job, HostError> {
-        let dir = self.call_dir()?;
+        let (dir, lock) = self.call_dir()?;
         let mut job = Job {
             dir,
+            _lock: lock,
             command: None,
             plan: Plan::Native { before: BTreeSet::new(), roots: Vec::new() },
             scan_entries: self.scan_entries,
+            finished: false,
+            sb: sb.clone(),
         };
         let fail = |what: &str, e: &dyn std::fmt::Display| {
             HostError::new(format!("exec: cannot prepare the sandbox ({what}: {e})"))
@@ -255,12 +301,13 @@ impl SandboxRuntime {
         let roots = write_roots(sb);
         match chosen.backend {
             Backend::Landlock => {
-                let found = scan(sb, &roots, self.scan_entries);
+                let found = scan(sb, &roots, self.scan_entries, true);
                 if let Some(why) = found.incomplete {
                     return Err(violation(
-                        format!("exec is refused: the project cannot be searched completely for protected paths ({why})"),
-                        "The native sandbox grants write access per directory and must know every protected path \
-                         first. Use the bubblewrap backend, or narrow allow.write.",
+                        format!("exec is refused: the native sandbox cannot be used for this project ({why})"),
+                        "The native sandbox grants write access per directory: it must find every protected path first, \
+                         and cannot stop a program from changing a file through a hard link that lies outside allow.write. \
+                         Use the bubblewrap backend, or narrow allow.write.",
                     )
                     .into());
                 }
@@ -274,8 +321,15 @@ impl SandboxRuntime {
                         fs::create_dir_all(root).map_err(|e| fail("write root", &e))?;
                     }
                 }
-                let found = scan(sb, &roots, STAGED_SCAN_ENTRIES);
-                spec.read_only = found.protected.iter().map(Os::new).collect();
+                let found = scan(sb, &roots, STAGED_SCAN_ENTRIES, false);
+                // Only what lies in a write root is mounted again, read-only, over its overlay: that
+                // is readable already. Anything else would widen what the program may read.
+                spec.read_only = found
+                    .protected
+                    .iter()
+                    .filter(|p| roots.iter().any(|r| p.starts_with(r)))
+                    .map(Os::new)
+                    .collect();
                 let mut staged = Vec::new();
                 for (i, dest) in roots.iter().enumerate() {
                     let (upper, work) =
@@ -368,9 +422,14 @@ pub struct Outcome {
 /// One sandboxed call: its private directory (removed on drop) and what to do afterwards.
 pub struct Job {
     dir: PathBuf,
+    /// Held for the life of the call: a directory whose lock is free belongs to a dead ader
+    /// and is reclaimed by the next call.
+    _lock: File,
     command: Option<Command>,
     plan: Plan,
     scan_entries: usize,
+    finished: bool,
+    sb: Sandbox,
 }
 
 impl Job {
@@ -378,19 +437,28 @@ impl Job {
         self.command.take().unwrap_or_else(|| Command::new("false"))
     }
 
-    /// After the program is gone. Staged: checks every change against the protected-path
-    /// policy and applies all or none (`apply` false: none, counted as discarded). Native:
-    /// removes protected names that the program managed to create. `code` and `stderr` are
-    /// for the hint.
+    /// Why the supervisor says the call failed (cleanup incomplete and the like), from the
+    /// status file it writes next to the job description: separate from the program's stderr.
+    pub fn supervisor_report(&self) -> Option<String> {
+        let text = fs::read_to_string(self.dir.join(STATUS_FILE)).ok()?;
+        let text = text.trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    }
+
+    /// After the program is gone, whichever way the call ended. Staged: checks every change
+    /// against the protected-path policy and applies all or none (`apply` false: none, counted
+    /// as discarded). Native: removes protected names that the program managed to create.
+    /// `code` and `stderr` are for the hint; `alive` says when to give up.
     pub fn finish(
         &mut self,
-        sb: &Sandbox,
         apply: bool,
         code: Option<i32>,
         stderr: &[u8],
+        alive: &dyn Fn() -> Result<(), Stop>,
     ) -> Result<Outcome, HostError> {
+        self.finished = true;
         match &self.plan {
-            Plan::Staged { overlays } => finish_staged(sb, overlays, apply),
+            Plan::Staged { overlays } => finish_staged(&self.sb, overlays, &self.dir, apply, alive),
             Plan::Native { before, roots } => {
                 let hint = (code != Some(0) && DENIAL_WORDS.iter().any(|w| contains(stderr, w.as_bytes()))).then(|| {
                     "The program was refused somewhere. Under the native sandbox a program cannot create, rename or \
@@ -399,34 +467,19 @@ impl Job {
                      `target/.keep`) and run again."
                         .to_owned()
                 });
-                let after = scan(sb, roots, self.scan_entries);
-                if let Some(why) = after.incomplete {
-                    return Err(violation(
+                let removed = remove_planted(&self.sb, roots, before, self.scan_entries).map_err(|why| {
+                    HostError::from(violation(
                         format!("the project cannot be searched for protected paths the program may have created ({why})"),
                         "Check the project by hand.",
-                    )
-                    .into());
-                }
-                let planted: Vec<PathBuf> = after.names.difference(before).cloned().collect();
-                if planted.is_empty() {
+                    ))
+                })?;
+                if removed.is_empty() {
                     return Ok(Outcome { hint, ..Outcome::default() });
-                }
-                let mut removed = Vec::new();
-                for path in &planted {
-                    let gone = match fs::symlink_metadata(path) {
-                        Ok(m) if m.is_dir() => remove_tree(path),
-                        Ok(_) => fs::remove_file(path),
-                        Err(_) => Ok(()),
-                    };
-                    removed.push((
-                        path.clone(),
-                        if gone.is_ok() { "removed" } else { "could NOT be removed" }.to_owned(),
-                    ));
                 }
                 Err(protected_violation(
                     format!(
                         "the program created protected paths, which are not allowed: {}",
-                        stage::list(sb, &removed)
+                        stage::list(&self.sb, &removed)
                     ),
                     "`.git`, `.ader`, `ader.toml`, `commondir`, `gitdir` and entries named `HEAD` cannot be created by \
                      a program. Under the native sandbox this is detected after the call and the paths are removed.",
@@ -438,8 +491,41 @@ impl Job {
 
 impl Drop for Job {
     fn drop(&mut self) {
+        // A call that ended without `finish` (cancelled, an error on the way) must not leave
+        // what the program planted either.
+        if !self.finished {
+            if let Plan::Native { before, roots } = &self.plan {
+                let _ = remove_planted(&self.sb, roots, before, self.scan_entries);
+            }
+        }
         let _ = remove_tree(&self.dir);
     }
+}
+
+/// Removes the protected names that exist now and did not before. All of them: the inspection
+/// is exhaustive and does not depend on the grants. The removed paths, or why the search could
+/// not be completed.
+fn remove_planted(
+    sb: &Sandbox,
+    roots: &[PathBuf],
+    before: &BTreeSet<PathBuf>,
+    budget: usize,
+) -> Result<Vec<(PathBuf, String)>, String> {
+    let after = scan(sb, roots, budget, false);
+    if let Some(why) = after.incomplete {
+        return Err(why);
+    }
+    let mut removed = Vec::new();
+    for path in after.names.difference(before) {
+        let gone = match fs::symlink_metadata(path) {
+            Ok(m) if m.is_dir() => remove_tree(path),
+            Ok(_) => fs::remove_file(path),
+            Err(_) => Ok(()),
+        };
+        removed
+            .push((path.clone(), if gone.is_ok() { "removed" } else { "could NOT be removed" }.to_owned()));
+    }
+    Ok(removed)
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -458,24 +544,18 @@ fn protected_violation(message: String, hint: &str) -> HostError {
     .into()
 }
 
-/// `remove_dir_all` that also takes directories whose mode forbids it: overlayfs makes its
-/// work directory unreadable, and a program may do the same on purpose.
-fn remove_tree(path: &Path) -> std::io::Result<()> {
-    fn open_up(path: &Path) {
-        if let Ok(meta) = fs::symlink_metadata(path) {
-            if meta.is_dir() {
-                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
-                if let Ok(entries) = fs::read_dir(path) {
-                    entries.flatten().for_each(|e| open_up(&e.path()));
-                }
-            }
-        }
-    }
-    open_up(path);
-    fs::remove_dir_all(path)
-}
-
-fn finish_staged(sb: &Sandbox, overlays: &[(PathBuf, PathBuf)], apply: bool) -> Result<Outcome, HostError> {
+fn finish_staged(
+    sb: &Sandbox,
+    overlays: &[(PathBuf, PathBuf)],
+    job_dir: &Path,
+    apply: bool,
+    alive: &dyn Fn() -> Result<(), Stop>,
+) -> Result<Outcome, HostError> {
+    let not_applied = |why: &str| {
+        HostError::new(format!(
+            "exec: the program's changes were NOT applied ({why}); nothing was changed in the project"
+        ))
+    };
     let io = |e: std::io::Error| HostError::new(format!("exec: cannot read the staged changes: {e}"));
     let mut changes = Vec::new();
     let mut refused: Vec<(PathBuf, String)> = Vec::new();
@@ -484,12 +564,19 @@ fn finish_staged(sb: &Sandbox, overlays: &[(PathBuf, PathBuf)], apply: bool) -> 
         refused.extend(found.unsupported);
         changes.extend(found.changes);
     }
+    let top = changes.iter().filter(|c| !c.inside).count();
     if !apply {
-        return Ok(Outcome { discarded: changes.len() + refused.len(), ..Outcome::default() });
+        return Ok(Outcome { discarded: top + refused.len(), ..Outcome::default() });
     }
     let roots: Vec<PathBuf> = overlays.iter().map(|(d, _)| d.clone()).collect();
-    let policy = Policy::new(sb, &roots);
-    refused.extend(changes.iter().filter_map(|c| policy.refuse(c).map(|why| (c.path.clone(), why))));
+    let policy = Policy::new(sb, &roots, alive);
+    for change in &changes {
+        match policy.refuse(change) {
+            Ok(Some(why)) => refused.push((change.path.clone(), why)),
+            Ok(None) => {}
+            Err(stop) => return Err(not_applied(&stop)),
+        }
+    }
     if !refused.is_empty() {
         refused.sort();
         return Err(protected_violation(
@@ -502,11 +589,26 @@ fn finish_staged(sb: &Sandbox, overlays: &[(PathBuf, PathBuf)], apply: bool) -> 
              without touching them; change those by hand.",
         ));
     }
-    match stage::apply(&changes) {
+    // New content and replaced originals go to a directory on the roots' own file system.
+    let id = job_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let homes: Vec<(PathBuf, PathBuf)> = roots
+        .iter()
+        .map(|root| {
+            let home = if root.starts_with(sb.root()) || sb.root().starts_with(root) {
+                sb.root().join(".ader").join("tmp").join(format!("apply-{id}"))
+            } else {
+                root.join(format!(".ader-apply-{id}"))
+            };
+            (root.clone(), home)
+        })
+        .collect();
+    match stage::apply(&changes, &homes, alive) {
         Ok(applied) => Ok(Outcome { applied, ..Outcome::default() }),
-        Err((done, e)) => Err(HostError::new(format!(
-            "exec: applying the program's changes failed after {done} of {}: {e}. The project may be partly updated.",
-            changes.len()
+        Err(e) if e.restored => Err(not_applied(&e.message)),
+        Err(e) => Err(HostError::new(format!(
+            "exec: applying the program's changes failed and could not be undone: {}. Moved-aside originals are in: {}",
+            e.message,
+            e.kept.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
         ))),
     }
 }
@@ -536,20 +638,31 @@ fn protected_name(name: &OsStr) -> bool {
 ///
 /// The search has no depth limit. If it cannot finish (more than `budget` entries, a directory
 /// that cannot be listed) `incomplete` says why and nothing unexamined is granted.
-pub fn scan(sb: &Sandbox, roots: &[PathBuf], budget: usize) -> Scan {
+pub fn scan(sb: &Sandbox, roots: &[PathBuf], budget: usize, check_links: bool) -> Scan {
     let env = |name: &str| env::var_os(name);
     let mut walk = Walk {
         sb,
         git: gitconfig::collect_for(sb, &sb.root().join(".ader-scan"), &env),
         budget,
         out: Scan::default(),
+        links: check_links.then(HashMap::new),
     };
     for root in roots {
         let covers_project = sb.root().starts_with(root);
         let parts = walk.split(root, covers_project);
         walk.out.grants.extend(parts);
     }
-    let Walk { git, mut out, .. } = walk;
+    let Walk { git, mut out, links, .. } = walk;
+    // A file with links that lie outside what was searched can be changed through them, and
+    // Landlock cannot tell. Fail closed.
+    for (path, nlink, seen) in links.into_iter().flat_map(HashMap::into_values) {
+        if seen < nlink {
+            out.incomplete.get_or_insert(format!(
+                "`{}` has hard links outside allow.write or inside protected paths, through which a program could change it",
+                sb.display(&path)
+            ));
+        }
+    }
     let inside = |p: &&PathBuf| p.starts_with(sb.root()) && p.exists();
     out.protected.extend(git.dirs.iter().chain(&git.files).filter(inside).cloned());
     out.protected.extend(out.names.iter().cloned());
@@ -560,11 +673,16 @@ pub fn scan(sb: &Sandbox, roots: &[PathBuf], budget: usize) -> Scan {
     out
 }
 
+/// Path, link count and links seen of one file identity.
+type LinkCount = (PathBuf, u64, u64);
+
 struct Walk<'a> {
     sb: &'a Sandbox,
     git: GitPaths,
     budget: usize,
     out: Scan,
+    /// (path, link count, links seen) per file identity, when links are checked.
+    links: Option<HashMap<(u64, u64), LinkCount>>,
 }
 
 impl Walk<'_> {
@@ -613,9 +731,14 @@ impl Walk<'_> {
         // A directory with an entry named HEAD is treated like `.git`: nothing at or below it.
         if entries.iter().any(|e| e.file_name().eq_ignore_ascii_case("HEAD")) {
             self.out.protected.push(dir.to_owned());
-            self.out.names.extend(
-                entries.iter().filter(|e| e.file_name().eq_ignore_ascii_case("HEAD")).map(|e| e.path()),
-            );
+            // Nothing here is granted, but the other protected names in it still count.
+            for entry in &entries {
+                if protected_name(&entry.file_name()) {
+                    self.out.names.insert(entry.path());
+                } else if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    let _ = self.split(&entry.path(), false);
+                }
+            }
             return Vec::new();
         }
         if entries.iter().any(|e| e.file_name() == ".git") {
@@ -646,6 +769,13 @@ impl Walk<'_> {
                     parts.extend(sub);
                 }
             } else if kind.is_file() {
+                if let (Some(links), Ok(meta)) = (&mut self.links, entry.metadata()) {
+                    if meta.nlink() > 1 {
+                        let seen =
+                            links.entry((meta.dev(), meta.ino())).or_insert((path.clone(), meta.nlink(), 0));
+                        seen.2 += 1;
+                    }
+                }
                 parts.push(path);
             }
             // A symlink is not granted: what it points to is decided by its own target's rules.
@@ -698,7 +828,7 @@ mod tests {
         fs::write(root.join("ader.toml"), "").unwrap();
         fs::write(root.join("README.md"), "").unwrap();
         let sb = Sandbox::new(&root, &allow(&["."])).unwrap();
-        let found = scan(&sb, sb.write_roots(), 1000);
+        let found = scan(&sb, sb.write_roots(), 1000, false);
         assert_eq!(found.grants, [root.join("README.md"), root.join("src"), root.join("target")]);
         assert!(found.incomplete.is_none());
     }
@@ -714,7 +844,7 @@ mod tests {
         fs::write(root.join("bare/HEAD"), "").unwrap();
         fs::write(root.join("deep/a/b/c/d/e/f/x"), "").unwrap();
         let sb = Sandbox::new(&root, &allow(&["vendor", "bare", "deep"])).unwrap();
-        let found = scan(&sb, sb.write_roots(), 1000);
+        let found = scan(&sb, sb.write_roots(), 1000, false);
         assert_eq!(
             found.grants,
             [root.join("deep/a/b/c/d/e/f/x"), root.join("vendor/lib/a.c"), root.join("vendor/other")]
@@ -729,7 +859,7 @@ mod tests {
             fs::create_dir_all(root.join(format!("d{i}/sub"))).unwrap();
         }
         let sb = Sandbox::new(&root, &allow(&["."])).unwrap();
-        let found = scan(&sb, sb.write_roots(), 10);
+        let found = scan(&sb, sb.write_roots(), 10, false);
         assert!(found.incomplete.is_some_and(|w| w.contains("limit")));
     }
 
