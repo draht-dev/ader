@@ -1,18 +1,19 @@
 //! `--mode rpc`: JSONL commands on stdin, responses and events on stdout. Documented in
 //! docs/events.md.
 
-use std::io::{self, BufRead};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
 use ader_config::Config;
 use ader_core::{Agent, Task};
+use rustix::event::{poll, PollFd, PollFlags};
+use rustix::io::{ioctl_fionread, read, Errno};
 use serde_json::{json, Value};
 
 use crate::events::{self, write_line};
@@ -79,12 +80,11 @@ pub struct Settings<'a> {
 
 pub fn serve(settings: &Settings<'_>) -> ExitCode {
     let (tx, rx) = mpsc::sync_channel(QUEUE);
-    // Complete lines the reader has handed over or is about to hand over; counted before the
-    // send, so that a shutdown can tell which commands were already received.
-    let read = Arc::new(AtomicU64::new(0));
-    let counter = read.clone();
+    // Tells which commands had left the pipe when ader decided to leave.
+    let gate = Arc::new(Gate::new());
+    let reader_gate = gate.clone();
     // Not scoped: it blocks on stdin, which may never close, so it is left to die with the process.
-    thread::spawn(move || read_commands(&tx, &counter));
+    thread::spawn(move || read_commands(&tx, &reader_gate));
     let mut received = 0u64;
     // Set once the process is leaving: the number of lines to take in before it does.
     let mut drain_until: Option<u64> = None;
@@ -107,7 +107,7 @@ pub fn serve(settings: &Settings<'_>) -> ExitCode {
         // Leaving: first answer what was already received (a `shutdown` that came just behind
         // another must not be lost), but not what arrives from now on.
         if idle && drain_until.is_none() && (signalled || stopping.eof || !stopping.shutdown.is_empty()) {
-            drain_until = Some(read.load(Ordering::SeqCst));
+            drain_until = Some(gate.cut());
         }
         let next = match drain_until {
             Some(target) if received >= target => break,
@@ -314,26 +314,116 @@ fn end_task(state: &Mutex<State>, task_end: &Value) {
     }
 }
 
+/// Bytes taken from stdin per round.
+const CHUNK: usize = 8192;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Waiting for input; nothing has been taken from the pipe that is not registered.
+    Idle,
+    /// Bytes are being taken from the pipe and their lines registered.
+    Consuming,
+    Stopped,
+}
+
+struct GateState {
+    phase: Phase,
+    stop: bool,
+    /// Complete lines taken from the pipe so far (blank ones excluded).
+    count: u64,
+}
+
+/// Decides, race-free, which commands count as received when ader leaves. Bytes only leave the
+/// pipe in [`Phase::Consuming`], and the lines taken are counted before that phase ends. The
+/// cut-off waits for a round in progress and never for future input.
+struct Gate {
+    state: Mutex<GateState>,
+    changed: Condvar,
+}
+
+impl Gate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(GateState { phase: Phase::Idle, stop: false, count: 0 }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Reader, before it takes bytes from the pipe. `false`: the cut-off happened, take none.
+    fn begin(&self) -> bool {
+        let mut state = self.lock();
+        if state.stop {
+            state.phase = Phase::Stopped;
+            return false;
+        }
+        state.phase = Phase::Consuming;
+        true
+    }
+
+    /// Reader, once the lines of a round are registered (`lines` of them).
+    fn end(&self, lines: u64) {
+        let mut state = self.lock();
+        state.count += lines;
+        state.phase = Phase::Idle;
+        self.changed.notify_all();
+    }
+
+    /// Main loop: no more bytes are taken after this. Returns the number of lines taken before.
+    fn cut(&self) -> u64 {
+        let mut state = self.lock();
+        state.stop = true;
+        while state.phase == Phase::Consuming {
+            state = self.changed.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        state.count
+    }
+}
+
 /// Splits stdin on LF only (not on Unicode line separators, which may appear in JSON strings),
 /// strips a CR before it and skips blank lines. A line over [`MAX_LINE_BYTES`] (CR and LF not
 /// counted) is dropped without being buffered.
 ///
-/// Every complete line of a buffer is split out and counted at once, before the first is sent,
-/// so `read` covers all lines that have left the pipe. Sending can wait for the receiver; what
-/// waits is at most one buffer's worth of lines.
-fn read_commands(tx: &SyncSender<Msg>, read: &AtomicU64) {
-    let mut input = io::stdin().lock();
+/// stdin is read through the file descriptor, never through a buffer of its own, and only after
+/// `poll` says it is readable and the [`Gate`] allows it, at most as many bytes as the pipe holds
+/// (so the read cannot block). All lines of a round are counted before any is sent; sending can
+/// wait for the receiver, and the gate is open again by then.
+fn read_commands(tx: &SyncSender<Msg>, gate: &Gate) {
+    let stdin = rustix::stdio::stdin();
     let mut line = Vec::new();
     let mut too_long = false;
     let mut ready: Vec<Msg> = Vec::new();
-    while let Ok(chunk) = input.fill_buf() {
-        let size = chunk.len();
-        if size == 0 {
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
+        match poll(&mut fds, None) {
+            Ok(_) => {}
+            Err(Errno::INTR) => continue,
+            Err(_) => break,
+        }
+        if !gate.begin() {
+            return;
+        }
+        let available = ioctl_fionread(stdin).unwrap_or(0);
+        let want = usize::try_from(available).unwrap_or(CHUNK).clamp(1, CHUNK);
+        let n = match read(stdin, &mut buf[..want]) {
+            Ok(n) => n,
+            Err(Errno::INTR | Errno::AGAIN) => {
+                gate.end(0);
+                continue;
+            }
+            // Anything else ends the input like EOF.
+            Err(_) => 0,
+        };
+        if n == 0 {
             // An unterminated last line still counts.
             if !line.is_empty() || too_long {
                 ready.extend(finish(&mut line, &mut too_long));
             }
-            read.fetch_add(ready.len() as u64, Ordering::SeqCst);
+            gate.end(ready.len() as u64);
             for msg in ready {
                 if tx.send(msg).is_err() {
                     return;
@@ -341,7 +431,7 @@ fn read_commands(tx: &SyncSender<Msg>, read: &AtomicU64) {
             }
             break;
         }
-        let mut rest = chunk;
+        let mut rest = &buf[..n];
         while !rest.is_empty() {
             let end = rest.iter().position(|b| *b == b'\n');
             let part = &rest[..end.unwrap_or(rest.len())];
@@ -362,8 +452,7 @@ fn read_commands(tx: &SyncSender<Msg>, read: &AtomicU64) {
                 None => rest = &[],
             }
         }
-        input.consume(size);
-        read.fetch_add(ready.len() as u64, Ordering::SeqCst);
+        gate.end(ready.len() as u64);
         for msg in ready.drain(..) {
             if tx.send(msg).is_err() {
                 return;
@@ -427,4 +516,41 @@ fn ok(id: Option<&Value>, command: &str, data: Value) -> Value {
 
 fn failure(id: Option<&Value>, command: &str, code: &str, error: &str) -> Value {
     response(id, command, json!({"success": false, "error": error, "code": code}))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use super::*;
+
+    #[test]
+    fn the_cut_off_waits_for_a_round_in_progress_and_counts_its_lines() {
+        let gate = Arc::new(Gate::new());
+        assert!(gate.begin());
+        let done = Arc::new(AtomicBool::new(false));
+        let cutter = {
+            let (gate, done) = (gate.clone(), done.clone());
+            thread::spawn(move || {
+                let count = gate.cut();
+                done.store(true, Ordering::SeqCst);
+                count
+            })
+        };
+        // Bytes are out of the pipe but not registered: the cut-off must not return yet.
+        thread::sleep(Duration::from_millis(200));
+        assert!(!done.load(Ordering::SeqCst), "the cut-off did not wait for the round");
+        gate.end(3);
+        assert_eq!(cutter.join().unwrap(), 3);
+        // After the cut-off no round may start.
+        assert!(!gate.begin());
+    }
+
+    #[test]
+    fn the_cut_off_never_waits_while_the_reader_is_idle() {
+        let gate = Gate::new();
+        assert!(gate.begin());
+        gate.end(2);
+        assert_eq!(gate.cut(), 2);
+    }
 }

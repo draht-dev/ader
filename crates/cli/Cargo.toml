@@ -25,6 +25,8 @@ lexopt = "0.3"
 serde_json.workspace = true
 signal-hook = { version = "0.3", default-features = false }
 
+rustix = { version = "1", features = ["event", "stdio"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["process"] }
 
