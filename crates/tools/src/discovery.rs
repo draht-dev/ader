@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::catalog::{Namespace, ToolCatalog, ToolEntry, MAX_ID_BYTES};
 use crate::ranking::{rank_indices, tool_search_text, SearchDocument};
-use crate::render::{comment, first_sentence, signature, Detail};
+use crate::render::{comment, cut_units, first_sentence, signature, units, Detail};
 
 const MAX_ARGS: usize = 32;
 const MAX_NAME_BYTES: usize = MAX_ID_BYTES;
@@ -20,12 +20,15 @@ const DEFAULT_SEARCH_LIMIT: usize = 6;
 const MAX_SEARCH_LIMIT: usize = 50;
 /// Search results after this many are one line each.
 const FULL_SEARCH_HITS: usize = 2;
-/// A namespace whose signatures are longer than this many characters is shown as an index.
+/// A namespace whose signatures are longer than this many UTF-16 code units is shown as an index.
 const NAMESPACE_BUDGET: usize = 6000;
 /// Namespace instructions longer than this are cut in answers.
-const INSTRUCTIONS_CHARS: usize = 400;
+const INSTRUCTIONS_UNITS: usize = 400;
 /// Tools a bare name may mean (`get_me` for `mcp.github.get_me`) are listed up to this many.
 const MAX_NAME_MATCHES: usize = 5;
+/// The most one answer holds, in UTF-16 code units. Loose spellings can match any number of tools.
+const MAX_ANSWER_UNITS: usize = 64 * 1024;
+const TRUNCATED: &str = "// truncated: true - the answer reached its size limit; ask for a more exact name or use api({ query, namespace })";
 const HINT: &str = "// api() takes tool and namespace names, { query, namespace?, limit? } and { namespace }";
 
 /// `name` as written, without a leading `tools.`: what an identifier is compared with.
@@ -87,7 +90,7 @@ impl ToolCatalog {
         }
         let mut answer = Answer::new(self, stop);
         for arg in args {
-            if stop() {
+            if answer.truncated || stop() {
                 break;
             }
             match arg {
@@ -108,7 +111,7 @@ impl ToolCatalog {
                         .filter(|n| *n > 0.0)
                         .map_or(DEFAULT_SEARCH_LIMIT, |n| (n.ceil() as usize).min(MAX_SEARCH_LIMIT));
                     match (query, namespace) {
-                        ("", None) => answer.blocks.push(HINT.to_owned()),
+                        ("", None) => answer.push(HINT.to_owned()),
                         ("", Some(namespace)) => answer.namespace(namespace),
                         (query, namespace) => answer.search(query, namespace, limit),
                     }
@@ -128,6 +131,9 @@ impl ToolCatalog {
             return Err(HostError::new(
                 "api() stopped: the script deadline passed or the task was cancelled",
             ));
+        }
+        if answer.truncated {
+            answer.blocks.push(TRUNCATED.to_owned());
         }
         Ok(answer.blocks.join("\n\n"))
     }
@@ -172,14 +178,30 @@ impl ToolCatalog {
 struct Answer<'a> {
     catalog: &'a ToolCatalog,
     blocks: Vec<String>,
+    /// UTF-16 code units in `blocks`.
+    size: usize,
+    /// The answer reached [`MAX_ANSWER_UNITS`]: nothing more is added.
+    truncated: bool,
     headers: BTreeSet<String>,
     stop: &'a dyn Fn() -> bool,
     stopped: bool,
 }
 
+/// All call forms of a tool. A tool with many overloads is cut where the text passes the answer
+/// limit, so it is not rendered whole to be thrown away.
 fn all_signatures(entry: &ToolEntry, detail: Detail, stop: &dyn Fn() -> bool) -> String {
     let name = format!("tools.{}", entry.id());
-    entry.signatures().map(|sig| signature(sig, &name, detail, stop)).collect::<Vec<_>>().join("\n")
+    let mut parts = Vec::new();
+    let mut size = 0;
+    for sig in entry.signatures() {
+        if size > MAX_ANSWER_UNITS || stop() {
+            break;
+        }
+        let text = signature(sig, &name, detail, stop);
+        size += units(&text);
+        parts.push(text);
+    }
+    parts.join("\n")
 }
 
 /// `// <namespace>` and its instructions, the first time an answer mentions the namespace.
@@ -197,8 +219,8 @@ fn header(catalog: &ToolCatalog, headers: &mut BTreeSet<String>, id: &str) -> St
     if instructions.is_empty() {
         return title;
     }
-    let shown = if instructions.chars().count() > INSTRUCTIONS_CHARS {
-        format!("{}…", instructions.chars().take(INSTRUCTIONS_CHARS).collect::<String>().trim_end())
+    let shown = if units(&instructions) > INSTRUCTIONS_UNITS {
+        format!("{}…", cut_units(&instructions, INSTRUCTIONS_UNITS).trim_end())
     } else {
         instructions
     };
@@ -207,7 +229,39 @@ fn header(catalog: &ToolCatalog, headers: &mut BTreeSet<String>, id: &str) -> St
 
 impl<'a> Answer<'a> {
     fn new(catalog: &'a ToolCatalog, stop: &'a dyn Fn() -> bool) -> Self {
-        Self { catalog, blocks: Vec::new(), headers: BTreeSet::new(), stop, stopped: false }
+        Self {
+            catalog,
+            blocks: Vec::new(),
+            size: 0,
+            truncated: false,
+            headers: BTreeSet::new(),
+            stop,
+            stopped: false,
+        }
+    }
+
+    /// Adds a block; the one that crosses the limit is cut at it, later ones are dropped.
+    fn push(&mut self, block: String) {
+        if self.truncated {
+            return;
+        }
+        let room = MAX_ANSWER_UNITS - self.size;
+        if units(&block) > room {
+            self.blocks.push(cut_units(&block, room).to_owned());
+            self.size = MAX_ANSWER_UNITS;
+            self.truncated = true;
+        } else {
+            self.size += units(&block) + 2;
+            self.blocks.push(block);
+        }
+    }
+
+    /// Whether to stop adding: the answer is full, or the deadline passed or the task was cancelled.
+    fn done(&mut self) -> bool {
+        if !self.stopped && (self.stop)() {
+            self.stopped = true;
+        }
+        self.truncated || self.stopped
     }
 
     fn name(&mut self, name: &str) {
@@ -226,13 +280,16 @@ impl<'a> Answer<'a> {
         let namespaces = self.catalog.find_namespaces(name);
         if !namespaces.is_empty() {
             for namespace in namespaces {
+                if self.done() {
+                    break;
+                }
                 self.namespace_view(namespace);
             }
             return;
         }
         let tools = self.catalog.find_tools(name);
         if tools.is_empty() {
-            self.blocks.push(format!("// no namespace or tool named {name:?}; searching instead"));
+            self.push(format!("// no namespace or tool named {name:?}; searching instead"));
             self.search(name, None, DEFAULT_SEARCH_LIMIT);
         } else {
             self.tools(&tools);
@@ -241,26 +298,36 @@ impl<'a> Answer<'a> {
 
     /// Tools asked for by name, with their whole documentation, under their namespaces' headers.
     fn tools(&mut self, tools: &[&ToolEntry]) {
-        let text: Vec<_> = tools
-            .iter()
-            .map(|tool| {
-                let head = header(self.catalog, &mut self.headers, tool.namespace_id());
-                [head, all_signatures(tool, Detail::Full, self.stop)]
-                    .into_iter()
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .collect();
-        self.blocks.push(text.join("\n"));
+        let (mut text, mut used) = (Vec::new(), 0);
+        for tool in tools {
+            // Matches by loose spelling can be any number; stop once the answer is full.
+            if self.done() {
+                break;
+            }
+            let head = header(self.catalog, &mut self.headers, tool.namespace_id());
+            let block = [head, all_signatures(tool, Detail::Full, self.stop)]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            used += units(&block) + 1;
+            text.push(block);
+            if self.size + used > MAX_ANSWER_UNITS {
+                break;
+            }
+        }
+        self.push(text.join("\n"));
     }
 
     fn namespace(&mut self, name: &str) {
         let namespaces = self.catalog.find_namespaces(name);
         if namespaces.is_empty() {
-            self.blocks.push(format!("// no namespace named {name:?}"));
+            self.push(format!("// no namespace named {name:?}"));
         }
         for namespace in namespaces {
+            if self.done() {
+                break;
+            }
             self.namespace_view(namespace);
         }
     }
@@ -285,7 +352,7 @@ impl<'a> Answer<'a> {
             namespace.id
         );
         let block = [head, note, names.join(", ")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>();
-        self.blocks.push(block.join("\n"));
+        self.push(block.join("\n"));
     }
 
     /// Adds the namespace's tools at `detail` when they fit the budget; whether they did.
@@ -299,14 +366,14 @@ impl<'a> Answer<'a> {
                 return false;
             }
             let text = all_signatures(tool, detail, self.stop);
-            size += text.chars().count() + 1;
+            size += units(&text) + 1;
             if size > NAMESPACE_BUDGET {
                 return false;
             }
             parts.push(text);
         }
         self.headers = headers;
-        self.blocks.push(parts.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n"));
+        self.push(parts.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n"));
         true
     }
 
@@ -336,7 +403,7 @@ impl<'a> Answer<'a> {
             },
         };
         if found.is_empty() {
-            self.blocks.push(match &within {
+            self.push(match &within {
                 Some(w) if w.is_empty() => {
                     format!("// no namespace named {:?}", namespace.unwrap_or_default())
                 }
@@ -359,7 +426,7 @@ impl<'a> Answer<'a> {
         if found.len() > FULL_SEARCH_HITS {
             lines.push("// full signatures: api(\"<name>\")".into());
         }
-        self.blocks.push(lines.join("\n"));
+        self.push(lines.join("\n"));
     }
 
     /// BM25 over names, descriptions, parameters and namespace text. Within namespaces their own

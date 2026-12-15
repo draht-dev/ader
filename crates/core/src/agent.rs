@@ -14,7 +14,7 @@ use ader_hooks::{env_secrets, now_rfc3339, state_dir, BudgetState, Redactor, Tok
 use ader_llm::{
     cost_usd, LlmError, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage,
 };
-use ader_tools::{Source, ToolCatalog, ToolHost, ToolProvider};
+use ader_tools::{SanitizedCatalog, Source, ToolCatalog, ToolHost, ToolProvider};
 use serde_json::{json, Value};
 
 use crate::prompt::{Prefix, TOOL_NAME};
@@ -193,7 +193,7 @@ impl Agent {
         // rendered and hashed; a tool name that contains one is refused, not shown.
         let (catalog, catalog_error) = match self.catalog.sanitized(&self.redactor) {
             Ok(catalog) => (Arc::new(catalog), None),
-            Err(e) => (ToolCatalog::builtin(), Some(e.to_string())),
+            Err(e) => (SanitizedCatalog::builtin(), Some(e.to_string())),
         };
         let prefix = Prefix::with_catalog(task.config, &catalog);
         let model = model_id(&task.config.model.use_).to_owned();
@@ -283,7 +283,7 @@ impl Agent {
         &self,
         task: &Task,
         prefix: &Prefix,
-        catalog: &Arc<ToolCatalog>,
+        catalog: &Arc<SanitizedCatalog>,
         model: &str,
         cancel: &AtomicBool,
         on_event: &mut dyn FnMut(Event),
@@ -293,7 +293,12 @@ impl Agent {
         let config = task.config;
         let host = match ToolHost::new(task.project_root.to_path_buf(), config, self.redactor.clone()) {
             Ok(host) => {
-                let host = host.with_catalog(catalog.clone());
+                let host = match host.with_catalog(catalog.clone()) {
+                    Ok(host) => host,
+                    Err(e) => {
+                        return Finish::error(String::new(), format!("cannot use the tool catalog: {e}"))
+                    }
+                };
                 Arc::new(self.providers.iter().fold(host, |h, (s, p)| h.with_provider(s.clone(), p.clone())))
             }
             Err(e) => {

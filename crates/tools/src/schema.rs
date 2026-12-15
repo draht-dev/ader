@@ -8,54 +8,92 @@ use serde_json::Value;
 
 const MAX_REFS: usize = 32;
 const MAX_DEPTH: usize = 64;
-/// Schema nodes visited per rendering; with the output cap this bounds the work for any schema.
-const MAX_NODES: usize = 20_000;
+/// Work units per rendering, shared by every node, literal piece and collection entry; with the
+/// output cap this bounds the work for any schema, whatever shape the size is spent on.
+const MAX_WORK: usize = 40_000;
+/// The stop signal is polled each time this many units were charged.
+const CHECK_EVERY: usize = 64;
 /// A declared property type longer than this is not repeated in an index signature.
 const MAX_INDEX_PART_BYTES: usize = 200;
+/// A UTF-16 unit takes at most this many UTF-8 bytes (an astral character is two units and four bytes).
+const MAX_BYTES_PER_UNIT: usize = 3;
 
 pub fn schema_to_type(schema: &Value, max_chars: usize) -> String {
     schema_to_type_until(schema, max_chars, &|| false)
 }
 
-/// Like [`schema_to_type`], but renders `unknown` once `stop` returns true (checked every few
-/// nodes): a caller past its deadline gets no more work out of one huge schema.
+/// Like [`schema_to_type`], but renders `unknown` once `stop` returns true (polled every few
+/// units of work): a caller past its deadline gets no more work out of one huge schema.
+/// `max_chars` is in UTF-16 code units, like every length in the prompt budget.
 pub(crate) fn schema_to_type_until(schema: &Value, max_chars: usize, stop: &dyn Fn() -> bool) -> String {
     render_counted(schema, max_chars, stop).0
 }
 
-/// The type and the work it took, in units of schema nodes and literal pieces visited. For tests
-/// of the limits: the work is bounded by the node and output limits, not by the size of the
-/// schema's literals.
+/// The type and the work it took, in units of schema nodes, literal pieces and collection entries.
+/// For tests of the limits: the work is bounded by one shared budget, not by the size of the
+/// schema's literals or collections.
 #[doc(hidden)]
 pub fn schema_work(schema: &Value, max_chars: usize) -> (String, usize) {
     render_counted(schema, max_chars, &|| false)
 }
 
-fn render_counted(schema: &Value, max_chars: usize, stop: &dyn Fn() -> bool) -> (String, usize) {
-    let mut work = 0;
-    for tags in [true, false] {
-        let mut renderer = Renderer {
-            root: schema,
-            resolving: Vec::new(),
-            refs: 0,
-            tags,
-            nodes: 0,
-            work: 0,
-            max_chars,
-            over: false,
-            stop,
-            stopped: false,
-        };
-        let text = renderer.render(schema, 0);
-        work += renderer.work;
-        if !renderer.over && text.encode_utf16().count() <= max_chars {
-            return (text, work);
+/// [`schema_work`] that polls `stop` like a deadline would.
+#[doc(hidden)]
+pub fn schema_work_until(schema: &Value, max_chars: usize, stop: &dyn Fn() -> bool) -> (String, usize) {
+    render_counted(schema, max_chars, stop)
+}
+
+/// The work done on one schema, for every pass together, and the stop signal.
+struct Meter<'s> {
+    work: usize,
+    since_poll: usize,
+    stop: &'s dyn Fn() -> bool,
+    /// Set once the budget is spent or the stop signal fired: nothing more is charged or built.
+    exhausted: bool,
+    stopped: bool,
+}
+
+impl Meter<'_> {
+    /// Charges `units` of work before it is done; `false` when the budget does not cover it or the
+    /// stop signal fired. A collection is charged by its length before anything is collected from it.
+    fn charge(&mut self, units: usize) -> bool {
+        if self.exhausted {
+            return false;
         }
-        if renderer.stopped {
+        if self.work.saturating_add(units) > MAX_WORK {
+            self.exhausted = true;
+            return false;
+        }
+        self.work += units;
+        self.since_poll += units;
+        if self.since_poll >= CHECK_EVERY {
+            self.since_poll = 0;
+            if (self.stop)() {
+                self.stopped = true;
+                self.exhausted = true;
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn render_counted(schema: &Value, max_chars: usize, stop: &dyn Fn() -> bool) -> (String, usize) {
+    let mut meter = Meter { work: 0, since_poll: 0, stop, exhausted: false, stopped: false };
+    for tags in [true, false] {
+        let mut renderer =
+            Renderer { root: schema, resolving: Vec::new(), refs: 0, tags, meter, max_chars, over: false };
+        let text = renderer.render(schema, 0);
+        let over = renderer.over;
+        meter = renderer.meter;
+        if !over && text.encode_utf16().count() <= max_chars {
+            return (text, meter.work);
+        }
+        if meter.exhausted {
             break;
         }
     }
-    ("unknown".into(), work)
+    ("unknown".into(), meter.work)
 }
 
 /// The subschema a local `$ref` (`#`, `#/$defs/Item`) names in `root`; `None` for remote
@@ -109,27 +147,25 @@ struct Renderer<'a, 's> {
     resolving: Vec<&'a str>,
     refs: usize,
     tags: bool,
-    nodes: usize,
-    /// Schema nodes plus literal pieces visited.
-    work: usize,
+    meter: Meter<'s>,
     max_chars: usize,
-    stop: &'s dyn Fn() -> bool,
-    stopped: bool,
     /// Set when the work or output limit is hit: the rest renders as `unknown` and the whole type
     /// is given up, so a huge or branching schema costs a bounded amount, not its full expansion.
     over: bool,
 }
 
 impl<'a> Renderer<'a, '_> {
-    fn render(&mut self, schema: &'a Value, depth: usize) -> String {
-        self.nodes += 1;
-        self.work += 1;
-        if self.nodes.is_multiple_of(64) && (self.stop)() {
-            self.stopped = true;
+    /// Charges `units`; gives the type up when the budget or the stop signal says so.
+    fn charge(&mut self, units: usize) -> bool {
+        if self.over || !self.meter.charge(units) {
             self.over = true;
+            return false;
         }
-        if self.over || self.nodes > MAX_NODES {
-            self.over = true;
+        true
+    }
+
+    fn render(&mut self, schema: &'a Value, depth: usize) -> String {
+        if !self.charge(1) {
             return "unknown".into();
         }
         let text = self.render_node(schema, depth);
@@ -162,19 +198,28 @@ impl<'a> Renderer<'a, '_> {
             return self.literal(value);
         }
         if let Some(values) = schema["enum"].as_array() {
+            if !self.charge(values.len()) {
+                return "unknown".into();
+            }
             let mut types = Vec::new();
             for value in values {
                 types.push(self.literal(value));
                 if self.over {
-                    break;
+                    return "unknown".into();
                 }
             }
             return union(types.into_iter());
         }
         if let Some(variants) = schema["anyOf"].as_array().or_else(|| schema["oneOf"].as_array()) {
+            if !self.charge(variants.len()) {
+                return "unknown".into();
+            }
             return union(variants.iter().map(|v| self.render(v, depth + 1)));
         }
         if let Some(parts) = schema["allOf"].as_array() {
+            if !self.charge(parts.len()) {
+                return "unknown".into();
+            }
             let types: Vec<_> = parts
                 .iter()
                 .map(|v| self.render(v, depth + 1))
@@ -184,6 +229,9 @@ impl<'a> Renderer<'a, '_> {
             return if types.is_empty() { "unknown".into() } else { types.join(" & ") };
         }
         if let Some(types) = schema["type"].as_array() {
+            if !self.charge(types.len()) {
+                return "unknown".into();
+            }
             // A member that is not a type name makes the whole list unusable; rendering the schema
             // once per member would repeat the walk at every level.
             if types.iter().any(|t| !t.is_string()) {
@@ -226,7 +274,16 @@ impl<'a> Renderer<'a, '_> {
         }
         match schema["prefixItems"].as_array().or_else(|| schema["items"].as_array()) {
             Some(items) if !items.is_empty() => {
-                let parts: Vec<_> = items.iter().map(|v| self.render(v, depth + 1)).collect();
+                if !self.charge(items.len()) {
+                    return "unknown".into();
+                }
+                let mut parts = Vec::new();
+                for item in items {
+                    parts.push(self.render(item, depth + 1));
+                    if self.over {
+                        return "unknown".into();
+                    }
+                }
                 format!("[{}]", parts.join(", "))
             }
             _ => "unknown[]".into(),
@@ -234,13 +291,19 @@ impl<'a> Renderer<'a, '_> {
     }
 
     fn object(&mut self, schema: &'a Value, depth: usize) -> String {
-        let required: BTreeSet<_> =
-            schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        let mut fields: Vec<_> = schema["properties"].as_object().into_iter().flatten().collect();
+        let properties = schema["properties"].as_object();
+        let required_list = schema["required"].as_array();
+        // Both collections are charged before they are copied or sorted.
+        if !self.charge(properties.map_or(0, |p| p.len()) + required_list.map_or(0, Vec::len)) {
+            return "unknown".into();
+        }
+        let required: BTreeSet<_> = required_list.into_iter().flatten().filter_map(Value::as_str).collect();
+        let mut fields: Vec<_> = properties.into_iter().flatten().collect();
         fields.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
         let mut members = Vec::new();
         let mut property_types = Vec::new();
         let mut any_optional = false;
+        let mut units = 0usize;
         for (name, prop) in fields {
             let mut lines: Vec<_> = prop["description"]
                 .as_str()
@@ -251,7 +314,7 @@ impl<'a> Renderer<'a, '_> {
                 .map(|s| format!("// {s}"))
                 .collect();
             if self.tags {
-                let tags = constraints(prop, &mut self.work);
+                let tags = constraints(prop, &mut self.meter);
                 if !tags.is_empty() {
                     lines.push(format!("// {tags}"));
                 }
@@ -260,8 +323,15 @@ impl<'a> Renderer<'a, '_> {
             any_optional |= optional;
             let ty = self.render(prop, depth + 1);
             lines.push(format!("{}{}: {ty};", key(name), if optional { "?" } else { "" }));
+            let member = lines.join("\n");
+            // Past the output limit the type is given up, so no further members are built.
+            units += member.encode_utf16().count() + 1;
+            if self.over || self.meter.exhausted || units > self.max_chars {
+                self.over = true;
+                return "unknown".into();
+            }
             property_types.push(ty);
-            members.push(lines.join("\n"));
+            members.push(member);
         }
         match schema.get("additionalProperties") {
             Some(Value::Bool(false)) => {}
@@ -292,10 +362,14 @@ impl<'a> Renderer<'a, '_> {
     }
 }
 
-fn constraints(prop: &Value, work: &mut usize) -> String {
+fn constraints(prop: &Value, meter: &mut Meter<'_>) -> String {
     // In nullable fields, constraints on the one non-null branch and the property both apply.
     let mut schemas = vec![prop];
     if let Some(variants) = prop["anyOf"].as_array().or_else(|| prop["oneOf"].as_array()) {
+        // Scanning for the non-null branch reads the whole list in the worst case.
+        if !meter.charge(variants.len()) {
+            return String::new();
+        }
         let mut non_null = variants.iter().filter(|v| v["type"] != "null");
         if let (Some(branch), None) = (non_null.next(), non_null.next()) {
             schemas.push(branch);
@@ -337,7 +411,7 @@ fn constraints(prop: &Value, work: &mut usize) -> String {
         } else {
             for value in values.filter(|v| v.is_number() || v.is_string()) {
                 // Longer tags are dropped below; do not even copy them.
-                if value.as_str().is_some_and(|s| s.len() > MAX_TAG_BYTES) {
+                if value.as_str().is_some_and(|s| s.len() > MAX_TAG_UNITS * MAX_BYTES_PER_UNIT) {
                     continue;
                 }
                 let tag =
@@ -353,7 +427,7 @@ fn constraints(prop: &Value, work: &mut usize) -> String {
     }
     if !prop["default"].is_null() {
         // A default that cannot fit the tag limit is left out without being written out.
-        if let Some(text) = literal(&prop["default"], MAX_TAG_BYTES, work) {
+        if let Some(text) = literal(&prop["default"], MAX_TAG_UNITS, meter) {
             tags.push(format!("@default {text}"));
         }
     }
@@ -368,13 +442,13 @@ fn constraints(prop: &Value, work: &mut usize) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
-/// Longest property tag, in bytes of its value; longer tags are left out (80 characters).
-const MAX_TAG_BYTES: usize = 80;
+/// Longest property tag, in UTF-16 code units; longer tags are left out.
+const MAX_TAG_UNITS: usize = 80;
 
 impl Renderer<'_, '_> {
     /// A `const` or `enum` member. One that does not fit the output limit gives up the whole type.
     fn literal(&mut self, value: &Value) -> String {
-        match literal(value, self.max_chars, &mut self.work) {
+        match literal(value, self.max_chars, &mut self.meter) {
             Some(text) => text,
             None => {
                 self.over = true;
@@ -385,39 +459,46 @@ impl Renderer<'_, '_> {
 }
 
 /// A JSON value as TypeScript literal text with object keys sorted, so the text does not depend
-/// on the order a server wrote them in. `None` as soon as the text would exceed `cap` bytes:
-/// the walk is iterative and stops there, so neither a deep nor a huge value costs more than
-/// `cap` bytes of work (a string longer than `cap` is not even copied). `work` counts the pieces.
-fn literal(value: &Value, cap: usize, work: &mut usize) -> Option<String> {
+/// on the order a server wrote them in. `None` as soon as the text would exceed `cap` UTF-16 code
+/// units or the meter's budget: the walk is iterative and stops there, so neither a deep nor a huge
+/// value costs more than that (a string that cannot fit is not even copied).
+fn literal(value: &Value, cap: usize, meter: &mut Meter<'_>) -> Option<String> {
     enum Item<'a> {
         Value(&'a Value),
         Text(&'static str),
         Key(&'a str),
     }
     let mut out = String::new();
+    let mut units = 0usize;
     let mut stack = vec![Item::Value(value)];
     while let Some(item) = stack.pop() {
-        *work += 1;
+        if !meter.charge(1) {
+            return None;
+        }
+        let mut push = |text: &str| {
+            out.push_str(text);
+            units += text.encode_utf16().count();
+        };
         match item {
-            Item::Text(text) => out.push_str(text),
+            Item::Text(text) => push(text),
             Item::Key(key) => {
-                if key.len() > cap {
+                if key.len() > cap.saturating_mul(MAX_BYTES_PER_UNIT) {
                     return None;
                 }
-                out.push_str(&Value::from(key).to_string());
-                out.push(':');
+                push(&Value::from(key).to_string());
+                push(":");
             }
             Item::Value(Value::String(s)) => {
-                if s.len() > cap {
+                if s.len() > cap.saturating_mul(MAX_BYTES_PER_UNIT) {
                     return None;
                 }
-                out.push_str(&Value::from(s.as_str()).to_string());
+                push(&Value::from(s.as_str()).to_string());
             }
             Item::Value(Value::Array(items)) => {
-                if items.len() > cap {
+                if items.len() > cap || !meter.charge(items.len()) {
                     return None;
                 }
-                out.push('[');
+                push("[");
                 let mut parts = Vec::with_capacity(items.len() * 2 + 1);
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {
@@ -429,12 +510,12 @@ fn literal(value: &Value, cap: usize, work: &mut usize) -> Option<String> {
                 stack.extend(parts.into_iter().rev());
             }
             Item::Value(Value::Object(map)) => {
-                if map.len() > cap {
+                if map.len() > cap || !meter.charge(map.len()) {
                     return None;
                 }
                 let mut members: Vec<_> = map.iter().collect();
                 members.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
-                out.push('{');
+                push("{");
                 let mut parts = Vec::with_capacity(members.len() * 3 + 1);
                 for (i, (key, member)) in members.into_iter().enumerate() {
                     if i > 0 {
@@ -446,9 +527,9 @@ fn literal(value: &Value, cap: usize, work: &mut usize) -> Option<String> {
                 parts.push(Item::Text("}"));
                 stack.extend(parts.into_iter().rev());
             }
-            Item::Value(other) => out.push_str(&other.to_string()),
+            Item::Value(other) => push(&other.to_string()),
         }
-        if out.len() > cap {
+        if units > cap {
             return None;
         }
     }

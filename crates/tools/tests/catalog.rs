@@ -266,7 +266,8 @@ fn host_with(catalog: ToolCatalog, provider: Option<Arc<dyn ToolProvider>>) -> (
     let dir = tempfile::tempdir().unwrap();
     let mut host = ToolHost::new(dir.path().to_path_buf(), &Config::default(), Redactor::default())
         .unwrap()
-        .with_catalog(Arc::new(catalog));
+        .with_catalog(Arc::new(catalog.sanitized(&Redactor::default()).unwrap()))
+        .unwrap();
     if let Some(p) = provider {
         host = host.with_provider(Source::Mcp, p);
     }

@@ -1151,6 +1151,7 @@ fn the_prefix_is_byte_identical_for_shuffled_registration_and_permuted_schema_ke
     for declaration_tokens in [0, 100, 1200, 50_000] {
         let mut config = Config::default();
         config.budget.declaration_tokens = declaration_tokens;
+        let (a, b) = (a.sanitized(&Redactor::default()).unwrap(), b.sanitized(&Redactor::default()).unwrap());
         let (pa, pb) = (Prefix::with_catalog(&config, &a), Prefix::with_catalog(&config, &b));
         assert_eq!(pa.system, pb.system, "budget {declaration_tokens}");
         assert_eq!(pa.tool, pb.tool);
@@ -1158,6 +1159,7 @@ fn the_prefix_is_byte_identical_for_shuffled_registration_and_permuted_schema_ke
         assert_eq!(pa.hash.len(), 64);
     }
     // A different tool set is a different prefix.
+    let a = a.sanitized(&Redactor::default()).unwrap();
     assert_ne!(Prefix::with_catalog(&Config::default(), &a).hash, Prefix::new(&Config::default()).hash);
 }
 
@@ -1187,7 +1189,7 @@ fn an_extra_namespace_is_in_the_prefix_discoverable_and_callable_without_changin
     h.config.budget.declaration_tokens = 0;
     let catalog = catalog_with_mcp(false);
     h.tools = Some((catalog.clone(), Arc::new(Echo)));
-    let prefix = Prefix::with_catalog(&h.config, &catalog);
+    let prefix = Prefix::with_catalog(&h.config, &catalog.sanitized(&Redactor::default()).unwrap());
     assert!(prefix.system[0].text.contains("mcp.dev_radius.tool_1"));
     let code = "return [Object.keys(tools.mcp), await tools.mcp.dev_radius.tool_1({ alpha: { id: 'x' } }), \
                 await api({ query: 'thing 4', limit: 1 }), await api('dev-radius').then(t => t.includes('tools.mcp.dev_radius.tool_3('))]";
@@ -1274,7 +1276,10 @@ fn provider_secrets_in_keys_error_names_and_panics_never_reach_the_script() {
     assert_eq!(seen["error"]["name"], "Err[redacted]");
     assert!(seen["error"]["own"].as_array().unwrap().contains(&json!("[redacted]")));
     // A panic is an error of the call that names the function and nothing the function knew.
-    assert_eq!(seen["panic"]["message"], "host function `mcp.srv.go` panicked");
+    assert_eq!(
+        seen["panic"]["message"],
+        "host function `mcp.srv.go` panicked; its tool provider is disabled for this task"
+    );
     // ... and it is in the audit log like any other call.
     let audit = fs::read_to_string(h.path().join(".ader/audit.jsonl")).unwrap();
     assert!(!audit.contains(LEAK), "{audit}");

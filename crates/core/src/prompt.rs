@@ -4,7 +4,7 @@
 
 use ader_config::Config;
 use ader_llm::{SystemBlock, Tool};
-use ader_tools::ToolCatalog;
+use ader_tools::SanitizedCatalog;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -37,11 +37,11 @@ pub struct Prefix {
 impl Prefix {
     /// The prefix of a task that has the built-in tools only.
     pub fn new(config: &Config) -> Self {
-        Self::with_catalog(config, &ToolCatalog::builtin())
+        Self::with_catalog(config, &SanitizedCatalog::builtin())
     }
 
     /// The prefix for `catalog`: byte-identical for the same tools, however they were registered.
-    pub fn with_catalog(config: &Config, catalog: &ToolCatalog) -> Self {
+    pub fn with_catalog(config: &Config, catalog: &SanitizedCatalog) -> Self {
         let tool = Tool {
             name: TOOL_NAME.to_owned(),
             description: tool_description(config.hooks.hint),
