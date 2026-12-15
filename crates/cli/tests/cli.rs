@@ -265,9 +265,12 @@ fn a_child_process_cannot_read_the_environment_of_ader() {
     const MARKER: &str = "marker-7c1e5a9d-visible";
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("ader.toml"), "[allow]\nexec = [\"sh\"]\n").unwrap();
-    let code =
-        "const r = await tools.exec({ cmd: 'sh', args: ['-c', 'cat /proc/$PPID/environ 2>&1; echo end'] }); \
-                return r.stdout + r.stderr";
+    // Every process environment this user can open, not only the parent's; the outcome (the marker
+    // is not readable) does not depend on a backend or on the wording of a diagnostic. A host
+    // without a working sandbox refuses the call, which the script reports as UNAVAILABLE.
+    let code = "try { const r = await tools.exec({ cmd: 'sh', args: ['-c', \
+                'cat /proc/$PPID/environ /proc/[0-9]*/environ 2>/dev/null; echo end'] }); \
+                return r.stdout; } catch (e) { return 'UNAVAILABLE ' + e.message; }";
     let api = mock(vec![script_reply(code, 50), text_reply("done", 50)]);
     let out =
         with_mock(dir.path(), &api).env("ADER_TEST_MARKER", MARKER).args(["-p", "task"]).output().unwrap();
@@ -275,9 +278,13 @@ fn a_child_process_cannot_read_the_environment_of_ader() {
 
     let bodies = api.bodies.lock().unwrap();
     let result = bodies[1]["messages"][2]["content"][0]["content"].to_string();
-    assert!(result.contains("end"), "the script did not run: {result}");
     assert!(!result.contains(MARKER), "a child read ader's environment: {result}");
-    assert!(result.contains("Permission denied"), "{result}");
+    if result.contains("UNAVAILABLE") {
+        // Only a host that has no usable sandbox may skip; any other failure is a failure.
+        assert!(result.contains("no OS sandbox can be used here"), "unexpected failure: {result}");
+        return eprintln!("SKIPPED: no sandbox available here, the program did not run: {result}");
+    }
+    assert!(result.contains("end"), "the script did not run: {result}");
 }
 
 #[test]
@@ -740,6 +747,27 @@ fn a_project_cannot_raise_the_declaration_budget_of_the_global_file() {
     let out = ader(dir.path()).env("ADER_CONFIG_HOME", home.path()).args(["-p", "task"]).output().unwrap();
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
     assert!(stderr(&out).contains("budget.declaration_tokens"), "{}", stderr(&out));
+}
+
+#[test]
+fn a_global_path_that_dangles_exits_two_naming_it_and_a_plain_absence_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let cfg = home.path().canonicalize().unwrap().join("cfg");
+    std::os::unix::fs::symlink("gone", &cfg).unwrap();
+    let out = ader(dir.path()).env("ADER_CONFIG_HOME", &cfg).args(["-p", "task"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains(&format!("{}/ader.toml", cfg.display())), "{}", stderr(&out));
+    assert!(stderr(&out).contains("dangling"), "{}", stderr(&out));
+    let json =
+        ader(dir.path()).env("ADER_CONFIG_HOME", &cfg).args(["--mode", "json", "-p", "t"]).output().unwrap();
+    assert_eq!(json.status.code(), Some(2), "{}", stderr(&json));
+    assert_eq!(events(&json)[0]["type"], "error");
+    // Nothing at all there (the user never made the directory) is no global file.
+    let api = mock(vec![text_reply("hi", 10)]);
+    let absent = home.path().join("never/made");
+    let ok = with_mock(dir.path(), &api).env("ADER_CONFIG_HOME", &absent).args(["-p", "t"]).output().unwrap();
+    assert_eq!(ok.status.code(), Some(0), "{}", stderr(&ok));
 }
 
 #[test]
@@ -1780,7 +1808,7 @@ fn run_with_descriptor(
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .envs(envs.iter().copied())
-        .args(["-c", r#"exec 3<"$1"; shift; ADER_CREDENTIALS_FD=3 exec "$@""#, "bash", "handover"])
+        .args(["-c", r#"exec 3< <(cat "$1"); shift; ADER_CREDENTIALS_FD=3 exec "$@""#, "bash", "handover"])
         .arg(env!("CARGO_BIN_EXE_ader"))
         .args(args)
         .stdin(Stdio::null())
@@ -1867,4 +1895,104 @@ fn a_short_credential_of_any_provider_is_refused_at_startup() {
     let (out, _) = run_with_descriptor(dir.path(), b"OPENAI_API_KEY=assistant\0", &["-p", "go"], &[]);
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("OPENAI_API_KEY must be at least 16 bytes"), "{}", stderr(&out));
+}
+
+#[test]
+fn a_relative_config_home_is_refused() {
+    // A relative path could name a directory inside the project, which the project controls.
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("cfg")).unwrap();
+    let out =
+        ader(dir.path()).env("ADER_CONFIG_HOME", "cfg").args(["--mode", "json", "-p", "t"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("ADER_CONFIG_HOME") && stderr(&out).contains("absolute"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(events(&out)[0]["exit_code"], 2);
+}
+
+#[test]
+fn a_dot_dot_after_a_component_the_kernel_cannot_traverse_exits_two_naming_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    fs::create_dir(root.join("store")).unwrap();
+    fs::write(root.join("regular"), "").unwrap();
+    fs::create_dir(root.join("locked")).unwrap();
+    fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+    std::os::unix::fs::symlink("regular/../store", root.join("via_file")).unwrap();
+    std::os::unix::fs::symlink("locked/../store", root.join("via_locked")).unwrap();
+    let cases = [
+        (root.join("via_file"), "regular"),
+        (root.join("via_locked"), "locked"),
+        (root.join("regular/../store"), "regular"),
+        (root.join("locked/../store"), "locked"),
+    ];
+    let outs: Vec<_> = cases
+        .iter()
+        .map(|(home, _)| {
+            let text = ader(dir.path()).env("ADER_CONFIG_HOME", home).args(["-p", "t"]).output().unwrap();
+            let json = ader(dir.path())
+                .env("ADER_CONFIG_HOME", home)
+                .args(["--mode", "json", "-p", "t"])
+                .output()
+                .unwrap();
+            (text, json)
+        })
+        .collect();
+    fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+    for ((home, name), (text, json)) in cases.iter().zip(outs) {
+        for out in [&text, &json] {
+            assert_eq!(out.status.code(), Some(2), "{}: {}", home.display(), stderr(out));
+        }
+        let wanted = root.join(name).display().to_string();
+        assert!(stderr(&text).contains(&wanted), "{}: {}", home.display(), stderr(&text));
+        assert_eq!(events(&json)[0]["type"], "error");
+        assert!(events(&json)[0].to_string().contains(&wanted), "{}", home.display());
+    }
+}
+
+#[test]
+fn a_global_path_with_a_plainly_absent_component_before_dot_dot_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path().canonicalize().unwrap();
+    fs::create_dir(home.join("store")).unwrap();
+    let api = mock(vec![text_reply("hi", 10)]);
+    let path = home.join("missing/../store");
+    let ok = with_mock(dir.path(), &api).env("ADER_CONFIG_HOME", &path).args(["-p", "t"]).output().unwrap();
+    assert_eq!(ok.status.code(), Some(0), "{}", stderr(&ok));
+    assert!(!stderr(&ok).contains("set up the tools"), "{}", stderr(&ok));
+}
+
+/// What a program started by `tools.exec` can see of the handover, with and without the sandbox:
+/// no credential, no `ADER_CREDENTIALS_FD`, and nothing readable on the inherited descriptors (a
+/// pipe the handover already drained).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_started_by_exec_sees_nothing_of_the_descriptor_handover() {
+    let code = "const r = await tools.exec({ cmd: 'sh', args: ['-c', \
+        'env; for f in /proc/self/fd/*; do case $f in */0|*/1|*/2) ;; *) cat $f 2>/dev/null;; esac; done; echo END'] }); \
+        return r.stdout + r.stderr";
+    for (backend, global) in [("off", true), ("auto", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("ader.toml"), "[allow]\nexec = [\"sh\"]\n").unwrap();
+        if global {
+            fs::write(home.path().join("ader.toml"), format!("[sandbox]\nbackend = \"{backend}\"\n"))
+                .unwrap();
+        }
+        let api = mock(vec![script_reply(code, 50), text_reply("done", 50)]);
+        let entries = format!("ANTHROPIC_API_KEY={SINK_KEY}\0ANTHROPIC_BASE_URL={}\0", api.url);
+        let envs = [("ADER_CONFIG_HOME", home.path().to_str().unwrap())];
+        let (out, _) = run_with_descriptor(dir.path(), entries.as_bytes(), &["-p", "go"], &envs);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {}", stderr(&out));
+        let result = api.bodies.lock().unwrap()[1]["messages"][2]["content"][0]["content"].to_string();
+        assert!(result.contains("END"), "{backend}: the program did not run: {result}");
+        assert!(!result.contains(SINK_KEY) && !result.contains("ANTHROPIC"), "{backend}: {result}");
+        assert!(!result.contains("ADER_CREDENTIALS_FD"), "{backend}: {result}");
+    }
 }

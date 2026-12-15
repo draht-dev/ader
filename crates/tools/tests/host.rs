@@ -3,7 +3,7 @@ use std::os::unix::fs::{symlink, MetadataExt};
 use std::path::Path;
 use std::time::Duration;
 
-use ader_config::Config;
+use ader_config::{Config, SandboxBackend};
 use ader_engine::{CallContext, Host, HostError};
 use ader_hooks::{env_secrets, Redactor};
 use ader_tools::ToolHost;
@@ -24,8 +24,16 @@ impl<T: Host> Invoke for T {
     }
 }
 
-fn host_with(dir: &Path, tweak: impl FnOnce(&mut Config)) -> ToolHost {
+/// These tests are about `exec`'s behaviour, not the OS sandbox (its tests are in `ader`'s `tests/sandbox.rs`,
+/// where the helper binary exists).
+fn off() -> Config {
     let mut config = Config::default();
+    config.sandbox.backend = SandboxBackend::Off;
+    config
+}
+
+fn host_with(dir: &Path, tweak: impl FnOnce(&mut Config)) -> ToolHost {
+    let mut config = off();
     tweak(&mut config);
     ToolHost::new(dir.to_path_buf(), &config, Redactor::new(env_secrets())).unwrap()
 }
@@ -480,13 +488,13 @@ fn invoke_until(
 }
 
 fn host_on_path(dir: &Path, search: &str, tweak: impl FnOnce(&mut Config)) -> ToolHost {
-    let mut config = Config::default();
+    let mut config = off();
     tweak(&mut config);
     ToolHost::with_search_path(dir.to_path_buf(), &config, Redactor::default(), OsStr::new(search)).unwrap()
 }
 
 fn host_redacting(dir: &Path, secret: &str) -> ToolHost {
-    ToolHost::new(dir.to_path_buf(), &Config::default(), Redactor::new([secret.to_owned()])).unwrap()
+    ToolHost::new(dir.to_path_buf(), &off(), Redactor::new([secret.to_owned()])).unwrap()
 }
 
 fn mkfifo(path: &Path) {
@@ -623,7 +631,7 @@ fn spilled_output_is_private_relative_and_readable_by_the_script() {
 fn a_secret_straddling_the_exec_cut_does_not_leak_a_fragment() {
     let dir = TempDir::new().unwrap();
     let secret = "s3cr3t-value-for-test-1234";
-    let mut config = Config::default();
+    let mut config = off();
     config.allow.exec = strings(&["sh"]);
     config.hooks.truncate_kb = 1;
     let h = ToolHost::new(dir.path().to_path_buf(), &config, Redactor::new([secret.to_owned()])).unwrap();
@@ -918,7 +926,7 @@ fn a_secret_at_the_exec_cut_leaves_no_fragment_at_any_offset() {
     let secret = "Zq9#Xv7!kLm2@Wp5$Rt8Nb3&Hc6^Jd4*Fg";
     assert_eq!(secret.len(), 34);
     fs::write(dir.path().join(".env"), format!("KEY={secret}\n")).unwrap();
-    let mut config = Config::default();
+    let mut config = off();
     config.allow.exec = strings(&["sh"]);
     config.hooks.truncate_kb = 1;
     let h = ToolHost::new(dir.path().to_path_buf(), &config, Redactor::new([secret.to_owned()])).unwrap();
@@ -962,6 +970,10 @@ fn a_fake_git_directory_through_commondir_is_refused() {
             .arg(dir.path().join("src"))
             .args(["rev-parse", "--git-common-dir"])
             .env("GIT_CEILING_DIRECTORIES", dir.path().parent().unwrap())
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
             .output()
             .unwrap();
         let said = String::from_utf8_lossy(&out.stdout);
@@ -1219,6 +1231,9 @@ fn git_accepts(dir: &Path, sub: &str) -> bool {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
         .output()
         .unwrap();
     out.status.success()
@@ -1611,4 +1626,311 @@ fn a_child_gets_no_provider_endpoint_credential_or_proxy_variable() {
         assert!(!seen.lines().any(|l| l.split('=').next() == Some(name)), "{name} reached the child: {seen}");
     }
     assert!(seen.contains("ADER_TEST_KEEP=kept"), "{seen}");
+}
+
+// The global configuration is protected for every host function, whatever the project allows.
+
+/// A project whose `allow.write` names `allow_write`, layered over a global file that pins
+/// `bwrap` and sets no `allow.write`. `<base>/cfg/ader` is the global configuration directory.
+struct GlobalSetup {
+    base: TempDir,
+}
+
+impl GlobalSetup {
+    fn new(project_allow_write: &[&str], links: &[(&str, &str)]) -> Self {
+        let base = TempDir::new().unwrap();
+        let (project, cfg) = (base.path().join("project"), base.path().join("cfg/ader"));
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(cfg.join("ader.toml"), "[sandbox]\nbackend = \"bwrap\"\n").unwrap();
+        for (name, target) in links {
+            symlink(base.path().join(target), project.join(name)).unwrap();
+        }
+        fs::write(project.join("ader.toml"), format!("[allow]\nwrite = {project_allow_write:?}\n")).unwrap();
+        fs::write(project.join("a.txt"), "a").unwrap();
+        Self { base }
+    }
+
+    fn host(&self) -> ToolHost {
+        let global = self.base.path().join("cfg/ader/ader.toml");
+        let project = self.base.path().join("project");
+        let config = Config::load_layered(Some(&global), &project).unwrap();
+        ToolHost::new(project, &config, Redactor::new(env_secrets())).unwrap()
+    }
+
+    fn global_text(&self) -> String {
+        fs::read_to_string(self.base.path().join("cfg/ader/ader.toml")).unwrap()
+    }
+}
+
+#[test]
+fn the_global_config_cannot_be_changed_through_a_directory_symlink() {
+    let s = GlobalSetup::new(&["cfglink", "a.txt"], &[("cfglink", "cfg/ader")]);
+    let h = s.host();
+    for path in ["cfglink/ader.toml", "cfglink/new.toml", "cfglink/sub/deep.toml"] {
+        expect_violation(h.invoke("fs.write", json!({"path": path, "content": "x"})), "protected", "policy");
+    }
+    expect_violation(h.invoke("fs.remove", json!({"path": "cfglink/ader.toml"})), "protected", "policy");
+    expect_violation(
+        h.invoke("fs.rename", json!({"from": "cfglink/ader.toml", "to": "cfglink/b.toml"})),
+        "protected",
+        "policy",
+    );
+    assert_eq!(s.global_text(), "[sandbox]\nbackend = \"bwrap\"\n");
+    assert!(!s.base.path().join("cfg/ader/new.toml").exists());
+}
+
+#[test]
+fn the_global_config_cannot_be_changed_through_a_file_symlink() {
+    let s = GlobalSetup::new(&["gl"], &[("gl", "cfg/ader/ader.toml")]);
+    let h = s.host();
+    expect_violation(h.invoke("fs.write", json!({"path": "gl", "content": "x"})), "protected", "policy");
+    assert_eq!(s.global_text(), "[sandbox]\nbackend = \"bwrap\"\n");
+}
+
+#[test]
+fn the_global_config_cannot_be_changed_through_a_symlink_to_its_parent() {
+    let s = GlobalSetup::new(&["up"], &[("up", "cfg")]);
+    let h = s.host();
+    for path in ["up/ader/ader.toml", "up/ader/other"] {
+        expect_violation(h.invoke("fs.write", json!({"path": path, "content": "x"})), "protected", "policy");
+    }
+    // The directory itself and the parent that holds it cannot be removed or moved away.
+    expect_violation(h.invoke("fs.remove", json!({"path": "up/ader"})), "protected", "policy");
+    expect_violation(
+        h.invoke("fs.rename", json!({"from": "up/ader", "to": "up/moved"})),
+        "protected",
+        "policy",
+    );
+    assert_eq!(s.global_text(), "[sandbox]\nbackend = \"bwrap\"\n");
+}
+
+#[test]
+fn nothing_can_be_renamed_into_the_global_config_directory() {
+    let s = GlobalSetup::new(&["cfglink", "a.txt"], &[("cfglink", "cfg/ader")]);
+    let h = s.host();
+    expect_violation(
+        h.invoke("fs.rename", json!({"from": "a.txt", "to": "cfglink/ader.toml"})),
+        "protected",
+        "policy",
+    );
+    expect_violation(
+        h.invoke("fs.rename", json!({"from": "a.txt", "to": "cfglink/a.txt"})),
+        "protected",
+        "policy",
+    );
+    assert_eq!(s.global_text(), "[sandbox]\nbackend = \"bwrap\"\n");
+    assert!(s.base.path().join("project/a.txt").exists());
+}
+
+#[test]
+fn a_global_config_that_does_not_exist_yet_is_protected_too() {
+    let s = GlobalSetup::new(&["cfglink", "a.txt"], &[("cfglink", "cfg/ader")]);
+    fs::remove_file(s.base.path().join("cfg/ader/ader.toml")).unwrap();
+    let global = s.base.path().join("cfg/ader/ader.toml");
+    let project = s.base.path().join("project");
+    let config = Config::load_layered(Some(&global), &project).unwrap();
+    let h = ToolHost::new(project, &config, Redactor::new(env_secrets())).unwrap();
+    expect_violation(
+        h.invoke("fs.write", json!({"path": "cfglink/ader.toml", "content": "x"})),
+        "protected",
+        "policy",
+    );
+    assert!(!global.exists());
+}
+
+// The lookup path of the global config (every link on the way to it) is protected too: removing or
+// moving one makes the next run find no global file and load the defaults.
+
+/// `<base>/real/ader/ader.toml` holds a global budget of 555; `links` are created under `<base>`
+/// (target relative to the link's directory) to reach it; the project reaches `<base>` through
+/// `project/up`, so `up/<name>` names the entries of the lookup path.
+struct LookupSetup {
+    base: TempDir,
+    global: std::path::PathBuf,
+}
+
+impl LookupSetup {
+    fn new(dirs: &[&str], links: &[(&str, &str)], global: &str) -> Self {
+        let base = TempDir::new().unwrap();
+        let root = base.path().canonicalize().unwrap();
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(root.join("real/ader")).unwrap();
+        fs::write(root.join("real/ader/ader.toml"), "[budget]\ntokens = 555\n").unwrap();
+        fs::write(root.join("other"), "o").unwrap();
+        for dir in dirs {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for (name, target) in links {
+            symlink(target, root.join(name)).unwrap();
+        }
+        symlink(&root, project.join("up")).unwrap();
+        fs::write(project.join("ader.toml"), "[allow]\nwrite = [\"up\"]\n").unwrap();
+        Self { global: root.join(global), base }
+    }
+
+    fn load(&self) -> Config {
+        Config::load_layered(Some(&self.global), &self.base.path().canonicalize().unwrap().join("project"))
+            .unwrap()
+    }
+
+    fn host(&self) -> ToolHost {
+        let project = self.base.path().canonicalize().unwrap().join("project");
+        ToolHost::new(project, &self.load(), Redactor::new(env_secrets())).unwrap()
+    }
+
+    /// Every operation is refused and the next fresh load still sees the global budget.
+    fn refuses(&self, ops: &[(&str, Value)]) {
+        assert_eq!(self.load().budget.tokens, 555, "setup");
+        let h = self.host();
+        for (function, args) in ops {
+            expect_violation(h.invoke(function, args.clone()), "protected", "policy");
+            assert_eq!(self.load().budget.tokens, 555, "after {function} {args}");
+        }
+    }
+}
+
+fn remove(path: &str) -> (&'static str, Value) {
+    ("fs.remove", json!({"path": path}))
+}
+
+fn rename(from: &str, to: &str) -> (&'static str, Value) {
+    ("fs.rename", json!({"from": from, "to": to}))
+}
+
+#[test]
+fn the_lookup_path_cannot_be_changed_when_the_config_directory_is_a_link() {
+    let s = LookupSetup::new(&[], &[("cfg", "real/ader")], "cfg/ader.toml");
+    s.refuses(&[remove("up/cfg"), rename("up/cfg", "up/moved"), rename("up/other", "up/cfg")]);
+}
+
+#[test]
+fn the_lookup_path_cannot_be_changed_when_an_intermediate_directory_is_a_link() {
+    let s = LookupSetup::new(&["real/mid"], &[("mid", "real/mid")], "mid/cfg/ader.toml");
+    symlink("../ader", s.base.path().join("real/mid/cfg")).unwrap();
+    s.refuses(&[remove("up/mid"), rename("up/mid", "up/moved"), rename("up/other", "up/mid")]);
+}
+
+#[test]
+fn the_lookup_path_cannot_be_changed_when_the_xdg_ader_directory_is_a_link() {
+    let s = LookupSetup::new(&["xdg"], &[("xdg/ader", "../real/ader")], "xdg/ader/ader.toml");
+    s.refuses(&[
+        remove("up/xdg/ader"),
+        rename("up/xdg/ader", "up/xdg/moved"),
+        rename("up/other", "up/xdg/ader"),
+    ]);
+}
+
+#[test]
+fn the_lookup_path_cannot_be_changed_when_the_xdg_parent_is_a_link() {
+    let s = LookupSetup::new(&["real/xdg"], &[("xdg", "real/xdg")], "xdg/ader/ader.toml");
+    symlink("../ader", s.base.path().join("real/xdg/ader")).unwrap();
+    s.refuses(&[remove("up/xdg"), rename("up/xdg", "up/moved"), rename("up/other", "up/xdg")]);
+}
+
+#[test]
+fn the_lookup_path_cannot_be_changed_when_home_config_is_a_link() {
+    let s = LookupSetup::new(
+        &["home", "real/conf"],
+        &[("home/.config", "../real/conf")],
+        "home/.config/ader/ader.toml",
+    );
+    symlink("../ader", s.base.path().join("real/conf/ader")).unwrap();
+    s.refuses(&[
+        remove("up/home/.config"),
+        rename("up/home/.config", "up/home/moved"),
+        rename("up/other", "up/home/.config"),
+    ]);
+}
+
+#[test]
+fn the_lookup_path_cannot_be_changed_at_any_hop_of_a_chain_of_links() {
+    let s =
+        LookupSetup::new(&[], &[("cfg", "hop1"), ("hop1", "hop2"), ("hop2", "real/ader")], "cfg/ader.toml");
+    s.refuses(&[
+        remove("up/cfg"),
+        remove("up/hop1"),
+        remove("up/hop2"),
+        rename("up/hop1", "up/moved"),
+        rename("up/hop2", "up/moved"),
+        rename("up/other", "up/hop1"),
+    ]);
+}
+
+#[test]
+fn an_ordinary_directory_that_holds_the_lookup_link_cannot_be_moved_or_removed() {
+    let s = LookupSetup::new(&["box"], &[("box/cfg", "../real/ader")], "box/cfg/ader.toml");
+    s.refuses(&[remove("up/box"), rename("up/box", "up/moved"), rename("up/other", "up/box")]);
+}
+
+// A link target may go into a real directory and back out through `..`; the kernel walks that
+// directory too, so removing it dangles the link and the next load silently uses the defaults.
+
+/// `<base>/store/ader.toml` is the global file reached through `links` (name, target relative to the
+/// link's directory, or absolute with `{root}`); `dirs` are real directories.
+fn dotdot_setup(dirs: &[&str], links: &[(&str, &str)], global: &str) -> LookupSetup {
+    let mut all = vec!["store"];
+    all.extend_from_slice(dirs);
+    let s = LookupSetup::new(&all, &[], global);
+    let root = s.base.path().canonicalize().unwrap();
+    fs::write(root.join("store/ader.toml"), "[budget]\ntokens = 555\n").unwrap();
+    for (name, target) in links {
+        symlink(target.replace("{root}", root.to_str().unwrap()), root.join(name)).unwrap();
+    }
+    s
+}
+
+#[test]
+fn a_directory_walked_before_a_dotdot_in_a_link_target_cannot_be_changed() {
+    let s = dotdot_setup(&["realdir"], &[("cfg", "realdir/../store")], "cfg/ader.toml");
+    s.refuses(&[
+        remove("up/realdir"),
+        remove("up/cfg"),
+        rename("up/realdir", "up/moved"),
+        rename("up/other", "up/realdir"),
+    ]);
+}
+
+#[test]
+fn every_depth_of_a_dotdot_in_a_link_target_is_protected() {
+    let s = dotdot_setup(&["a/b/c"], &[("cfg", "a/b/c/../../../store")], "cfg/ader.toml");
+    s.refuses(&[
+        remove("up/a"),
+        remove("up/a/b"),
+        remove("up/a/b/c"),
+        rename("up/a/b", "up/a/moved"),
+        rename("up/a/b/c", "up/a/b/moved"),
+        rename("up/other", "up/a/b/c"),
+    ]);
+}
+
+#[test]
+fn a_dotdot_through_a_directory_beside_the_link_is_protected() {
+    let s = dotdot_setup(&["box/inner"], &[("box/cfg", "inner/../../store")], "box/cfg/ader.toml");
+    s.refuses(&[remove("up/box/inner"), rename("up/box/inner", "up/box/moved"), remove("up/box")]);
+}
+
+#[test]
+fn an_absolute_link_target_with_a_dotdot_is_protected() {
+    let s = dotdot_setup(&["realdir"], &[("cfg", "{root}/realdir/../store")], "cfg/ader.toml");
+    s.refuses(&[remove("up/realdir"), rename("up/realdir", "up/moved"), remove("up/cfg")]);
+}
+
+#[test]
+fn a_chain_of_links_that_each_use_a_dotdot_is_protected() {
+    let s = dotdot_setup(&["d1", "d2"], &[("cfg", "d1/../mid"), ("mid", "d2/../store")], "cfg/ader.toml");
+    s.refuses(&[
+        remove("up/d1"),
+        remove("up/d2"),
+        remove("up/mid"),
+        rename("up/d1", "up/moved"),
+        rename("up/d2", "up/moved"),
+    ]);
+}
+
+#[test]
+fn a_dotdot_in_the_global_path_itself_protects_the_directory_it_leaves() {
+    let s = dotdot_setup(&["realdir"], &[], "realdir/../store/ader.toml");
+    s.refuses(&[remove("up/realdir"), rename("up/realdir", "up/moved")]);
 }

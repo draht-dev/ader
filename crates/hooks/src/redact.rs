@@ -327,6 +327,7 @@ fn js_number_text(value: f64) -> String {
 pub fn is_private_env_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     is_secret_name(name)
+        || upper == ader_credentials::FD_VAR
         || ["ANTHROPIC_", "OPENAI_", "OPENROUTER_"].iter().any(|p| upper.starts_with(p))
         || ["ALL_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"].contains(&upper.as_str())
 }

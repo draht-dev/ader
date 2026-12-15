@@ -21,6 +21,7 @@ ader-core.workspace = true
 ader-engine.workspace = true
 ader-hooks.workspace = true
 ader-llm.workspace = true
+ader-sandbox.workspace = true
 ader-tools.workspace = true
 lexopt = "0.3"
 serde_json.workspace = true

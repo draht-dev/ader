@@ -509,6 +509,8 @@ fn exec_keeps_the_truncation_metadata_the_host_made_for_both_streams() {
     for (out, err, allowance) in [(plain, masked, 4096), (masked, plain, 4096), (plain, masked, 1025)] {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::default();
+        // The behaviour of exec, not the OS sandbox: the helper only exists in `ader`'s own tests.
+        config.sandbox.backend = ader_config::SandboxBackend::Off;
         config.allow.exec = vec!["sh".to_owned()];
         config.hooks.truncate_kb = 1;
         let host = ToolHost::new(dir.path().to_path_buf(), &config, Redactor::new(["abcdefgh".to_owned()]))
