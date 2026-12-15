@@ -387,3 +387,28 @@ fn code_graph_path_is_a_normalized_project_relative_file() {
         assert_eq!(e.line, Some(2), "{text}");
     }
 }
+
+#[test]
+fn sandbox_backend_defaults_to_auto_and_accepts_the_four_values() {
+    use ader_config::SandboxBackend::{Auto, Bwrap, Landlock, Off};
+    assert_eq!(parse("").unwrap().sandbox.backend, Auto);
+    for (value, want) in [("auto", Auto), ("landlock", Landlock), ("bwrap", Bwrap), ("off", Off)] {
+        assert_eq!(parse(&format!("[sandbox]\nbackend = \"{value}\"\n")).unwrap().sandbox.backend, want);
+    }
+}
+
+#[test]
+fn sandbox_backend_rejects_unknown_values_and_keys() {
+    let message = assert_at("[sandbox]\nbackend = \"docker\"\n", Some(2), Some("sandbox.backend"));
+    assert!(message.contains("auto, landlock, bwrap, off"), "{message}");
+    assert_at("[sandbox]\nbackend = 1\n", Some(2), Some("sandbox.backend"));
+    assert_at("[sandbox]\nnetwork = true\n", Some(2), Some("sandbox.network"));
+}
+
+#[test]
+fn sandbox_bwrap_path_must_be_absolute() {
+    let c = parse("[sandbox]\nbwrap_path = \"/usr/bin/bwrap\"\n").unwrap();
+    assert_eq!(c.sandbox.bwrap_path.as_deref(), Some(Path::new("/usr/bin/bwrap")));
+    assert_eq!(parse("").unwrap().sandbox.bwrap_path, None);
+    assert_at("[sandbox]\nbwrap_path = \"bwrap\"\n", Some(2), Some("sandbox.bwrap_path"));
+}

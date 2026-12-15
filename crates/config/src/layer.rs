@@ -4,26 +4,59 @@
 //! field; a project value that loosens a global one is an error naming both files, never a
 //! silent clamp. A field the global file does not set is not constrained.
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 
-use crate::{Config, ConfigError, Floor, Layer};
+use crate::{Config, ConfigError, Floor, Layer, SandboxBackend};
 
 const FILE_NAME: &str = "ader.toml";
 
 /// Path of the global config file, from environment lookups (a parameter, so tests need no
 /// process-wide state): `$ADER_CONFIG_HOME/ader.toml`, else `$XDG_CONFIG_HOME/ader/ader.toml`,
 /// else `$HOME/.config/ader/ader.toml`. Empty values are ignored, and so is a relative
-/// `XDG_CONFIG_HOME` (the XDG specification says so). `None` when none of them is usable.
-pub fn global_config_file(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+/// `XDG_CONFIG_HOME` (the XDG specification says so). `Ok(None)` when none of them is usable.
+/// A relative `ADER_CONFIG_HOME` is an error: it could name a directory the project controls.
+pub fn global_config_file(var: impl Fn(&str) -> Option<OsString>) -> Result<Option<PathBuf>, ConfigError> {
     let usable = |name: &str| var(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     if let Some(dir) = usable("ADER_CONFIG_HOME") {
-        return Some(dir.join(FILE_NAME));
+        if !dir.is_absolute() {
+            return Err(ConfigError {
+                path: dir,
+                line: None,
+                field: Some("ADER_CONFIG_HOME".to_owned()),
+                message:
+                    "must be an absolute path (a relative one could name a directory the project controls)"
+                        .to_owned(),
+                loosens: false,
+                global_lookup: false,
+            });
+        }
+        return Ok(Some(dir.join(FILE_NAME)));
     }
     if let Some(dir) = usable("XDG_CONFIG_HOME").filter(|d| d.is_absolute()) {
-        return Some(dir.join("ader").join(FILE_NAME));
+        return Ok(Some(dir.join("ader").join(FILE_NAME)));
     }
-    usable("HOME").map(|home| home.join(".config").join("ader").join(FILE_NAME))
+    Ok(usable("HOME").map(|home| home.join(".config").join("ader").join(FILE_NAME)))
+}
+
+/// Keys only the global file may set. Checked on every project file, also without a global one: a
+/// `bwrap` named by a project would run with the user's rights and defeat the sandbox.
+pub(crate) fn check_project(project: &Layer, project_path: &Path) -> Result<(), ConfigError> {
+    match project.set.get("sandbox.bwrap_path") {
+        None => Ok(()),
+        Some(line) => Err(ConfigError {
+            path: project_path.to_path_buf(),
+            line: *line,
+            field: Some("sandbox.bwrap_path".to_owned()),
+            message: "only the global file may set this: a bwrap binary named by a project file would defeat the sandbox"
+                .to_owned(),
+            loosens: true,
+            global_lookup: false,
+        }),
+    }
 }
 
 /// Merges two parsed files. Called only when both exist.
@@ -80,6 +113,13 @@ pub(crate) fn narrow(
     if let Some(v) = m.pick("code.graph", |c| &c.code.graph, |_, _| None)? {
         out.code.graph = v;
     }
+    if let Some(v) = m.pick("sandbox.backend", |c| &c.sandbox.backend, backend_not_weaker)? {
+        out.sandbox.backend = v;
+    }
+    // A project cannot set it (see `check_project`), so this is the global value or the default.
+    if let Some(v) = m.pick("sandbox.bwrap_path", |c| &c.sandbox.bwrap_path, |_, _| None)? {
+        out.sandbox.bwrap_path = v;
+    }
     let (read, write) = (global.set.contains_key("allow.read"), global.set.contains_key("allow.write"));
     if read || write {
         out.floor = Some(Floor {
@@ -127,6 +167,7 @@ impl Merge<'_> {
                             self.global_path.display()
                         ),
                         loosens: true,
+                        global_lookup: false,
                     })
                 }
             },
@@ -137,6 +178,31 @@ impl Merge<'_> {
 /// Numeric limit: the project may not raise it.
 fn at_most<T: PartialOrd + std::fmt::Display>(global: &T, project: &T) -> Option<String> {
     (project > global).then(|| format!("{project} is above the global limit {global}"))
+}
+
+/// `off` is the weakest backend. A global `auto` may be narrowed to a concrete backend, but a
+/// concrete one (`landlock`, `bwrap`) is pinned: the two differ in what they can enforce.
+fn backend_not_weaker(global: &SandboxBackend, project: &SandboxBackend) -> Option<String> {
+    use SandboxBackend::{Auto, Off};
+    let name = |b: &SandboxBackend| match b {
+        Auto => "auto",
+        SandboxBackend::Landlock => "landlock",
+        SandboxBackend::Bwrap => "bwrap",
+        Off => "off",
+    };
+    let bad = match global {
+        Off => false,
+        Auto => *project == Off,
+        _ => project != global,
+    };
+    bad.then(|| match project {
+        Off => format!("`off` runs programs unconfined, but the global backend is `{}`", name(global)),
+        _ => format!(
+            "`{}` replaces the global backend `{}`, which a project may not switch",
+            name(project),
+            name(global)
+        ),
+    })
 }
 
 /// A safeguard that is on globally stays on.
@@ -165,4 +231,82 @@ fn programs_within(global: &[String], project: &[String]) -> Option<String> {
 
 fn quote<S: AsRef<str>>(items: &[S]) -> String {
     items.iter().map(|i| format!("{:?}", i.as_ref())).collect::<Vec<_>>().join(", ")
+}
+
+/// Walks the path of the global file the way the kernel resolves it and fails closed. Only a first
+/// missing component that is a plain absence (nothing there, and not named by a symlink's target) means
+/// "there is no global file", as for a user who never created one. A dangling symlink (also one that
+/// dangles after a directory its target walked through was removed), a symlink loop and a component
+/// that cannot be examined are errors: loading the defaults instead would silently drop the global
+/// rules.
+pub(crate) fn check_lookup(file: &Path) -> Result<(), ConfigError> {
+    const MAX_LINKS: usize = 40;
+    let error = |message: String| ConfigError {
+        path: file.to_path_buf(),
+        line: None,
+        field: None,
+        message,
+        loosens: false,
+        global_lookup: true,
+    };
+    let names = |path: &Path, from_link: bool| -> VecDeque<(OsString, bool)> {
+        path.components()
+            .filter(|c| !matches!(c, Component::RootDir | Component::Prefix(_) | Component::CurDir))
+            .map(|c| (c.as_os_str().to_owned(), from_link))
+            .collect()
+    };
+    let (mut resolved, mut todo, mut links) = (PathBuf::from("/"), names(file, false), 0);
+    while let Some((name, from_link)) = todo.pop_front() {
+        if name == ".." {
+            // The kernel resolves `..` only inside a directory it can search; `x/.` fails the same way
+            // (ENOTDIR, EACCES) without reading `x`.
+            if let Err(e) = fs::metadata(resolved.join(".")) {
+                return Err(error(format!(
+                    "cannot look up the global file: cannot examine {}: {e}",
+                    resolved.display()
+                )));
+            }
+            resolved.pop();
+            continue;
+        }
+        let entry = resolved.join(&name);
+        match fs::symlink_metadata(&entry) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                links += 1;
+                if links > MAX_LINKS {
+                    return Err(error(format!(
+                        "cannot look up the global file: too many symbolic links (a loop?) on the way, at {}",
+                        entry.display()
+                    )));
+                }
+                let target = fs::read_link(&entry).map_err(|e| {
+                    error(format!(
+                        "cannot look up the global file: cannot read the symbolic link {}: {e}",
+                        entry.display()
+                    ))
+                })?;
+                if target.is_absolute() {
+                    resolved = PathBuf::from("/");
+                }
+                for name in names(&target, true).into_iter().rev() {
+                    todo.push_front(name);
+                }
+            }
+            Ok(_) => resolved = entry,
+            Err(e) if e.kind() == ErrorKind::NotFound && !from_link => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Err(error(format!(
+                    "cannot look up the global file: dangling symbolic link on the way ({} does not exist)",
+                    entry.display()
+                )))
+            }
+            Err(e) => {
+                return Err(error(format!(
+                    "cannot look up the global file: cannot examine {}: {e}",
+                    entry.display()
+                )))
+            }
+        }
+    }
+    Ok(())
 }

@@ -10,9 +10,15 @@
       cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
     in {
       devShells = forAll (pkgs: {
-        default = pkgs.mkShell {
-          packages = with pkgs; [ cargo rustc clippy rustfmt rust-analyzer ];
-        };
+        default = pkgs.mkShell ({
+          packages = with pkgs; [ cargo rustc clippy rustfmt rust-analyzer ]
+            # bubblewrap is Linux-only; the sandbox crate reports "unsupported" elsewhere.
+            ++ lib.optionals stdenv.hostPlatform.isLinux [ bubblewrap ];
+        } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          # Compiled into ader (crates/sandbox/build.rs) so that `auto` finds this bubblewrap,
+          # which is never searched for on PATH, and picks the staging backend in the dev shell.
+          ADER_BWRAP_PATH = "${pkgs.bubblewrap}/bin/bwrap";
+        });
       });
 
       # Reproducible static (musl) build for the host's Linux architecture:

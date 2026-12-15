@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use ader_config::{global_config_file, Config, ConfigError};
+use ader_config::{global_config_file, Config, ConfigError, SandboxBackend};
 
 /// A global and a project file on disk.
 struct Setup {
@@ -125,6 +125,27 @@ const CASES: &[Case] = &[
         check: |c| assert_eq!(c.hooks.truncate_kb, 8),
     },
     Case {
+        field: "sandbox.backend",
+        global: "[sandbox]\nbackend = \"auto\"\n",
+        loosening: "[sandbox]\nbackend = \"off\"\n",
+        narrowing: "[sandbox]\nbackend = \"bwrap\"\n",
+        check: |c| assert_eq!(c.sandbox.backend, SandboxBackend::Bwrap),
+    },
+    Case {
+        field: "sandbox.backend",
+        global: "[sandbox]\nbackend = \"landlock\"\n",
+        loosening: "[sandbox]\nbackend = \"bwrap\"\n",
+        narrowing: "[sandbox]\nbackend = \"landlock\"\n",
+        check: |c| assert_eq!(c.sandbox.backend, SandboxBackend::Landlock),
+    },
+    Case {
+        field: "sandbox.backend",
+        global: "[sandbox]\nbackend = \"bwrap\"\n",
+        loosening: "[sandbox]\nbackend = \"auto\"\n",
+        narrowing: "[sandbox]\nbackend = \"bwrap\"\n",
+        check: |c| assert_eq!(c.sandbox.backend, SandboxBackend::Bwrap),
+    },
+    Case {
         field: "hooks.log",
         global: "[hooks]\nlog = true\n",
         loosening: "[hooks]\nlog = false\n",
@@ -141,6 +162,9 @@ const FREE: &[(&str, &str, &str)] = &[
     ("hooks.hint", "[hooks]\nhint = true\n", "[hooks]\nhint = false\n"),
     ("code.graph", "[code]\ngraph = \"global.json\"\n", "[code]\ngraph = \"project.json\"\n"),
 ];
+
+/// Keys no project file may set; they have their own tests below.
+const GLOBAL_ONLY: &[&str] = &["sandbox.bwrap_path"];
 
 #[test]
 fn a_project_cannot_loosen_a_global_rule() {
@@ -182,8 +206,12 @@ fn every_field_is_covered_by_a_case() {
     // The list the parser validates keys against, not a copy of it.
     let known = ader_config::known_fields();
     let fields: BTreeSet<&str> = known.iter().map(String::as_str).collect();
-    let covered: BTreeSet<&str> =
-        CASES.iter().map(|c| c.field).chain(FREE.iter().map(|(f, _, _)| *f)).collect();
+    let covered: BTreeSet<&str> = CASES
+        .iter()
+        .map(|c| c.field)
+        .chain(FREE.iter().map(|(f, _, _)| *f))
+        .chain(GLOBAL_ONLY.iter().copied())
+        .collect();
     assert_eq!(fields, covered, "a config key has no layering case");
 }
 
@@ -194,7 +222,11 @@ fn every_case_field_is_inherited_from_whichever_file_sets_it() {
         let narrowing = Config::parse(case.narrowing, Path::new("ader.toml")).unwrap();
         // Only the global file sets it, only the project file sets it: nothing else changes.
         // (The recorded global path rules are the one difference, and are checked elsewhere.)
-        let merged = |global: &str, project: &str| Config { floor: None, ..load(global, project).unwrap() };
+        let merged = |global: &str, project: &str| Config {
+            floor: None,
+            global_file: None,
+            ..load(global, project).unwrap()
+        };
         assert_eq!(merged(case.global, ""), global, "global only: {}", case.field);
         assert_eq!(merged("", case.narrowing), narrowing, "project only: {}", case.field);
     }
@@ -259,18 +291,281 @@ fn the_global_file_location_follows_the_environment() {
         move |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).into())
     };
     let all = &[("ADER_CONFIG_HOME", "/a"), ("XDG_CONFIG_HOME", "/x"), ("HOME", "/h")];
-    assert_eq!(global_config_file(env(all)), Some("/a/ader.toml".into()));
-    assert_eq!(global_config_file(env(&all[1..])), Some("/x/ader/ader.toml".into()));
-    assert_eq!(global_config_file(env(&all[2..])), Some("/h/.config/ader/ader.toml".into()));
+    assert_eq!(global_config_file(env(all)).unwrap(), Some("/a/ader.toml".into()));
+    assert_eq!(global_config_file(env(&all[1..])).unwrap(), Some("/x/ader/ader.toml".into()));
+    assert_eq!(global_config_file(env(&all[2..])).unwrap(), Some("/h/.config/ader/ader.toml".into()));
     assert_eq!(
-        global_config_file(env(&[("XDG_CONFIG_HOME", "rel"), ("HOME", "/h")])),
+        global_config_file(env(&[("XDG_CONFIG_HOME", "rel"), ("HOME", "/h")])).unwrap(),
         Some("/h/.config/ader/ader.toml".into())
     );
     assert_eq!(
-        global_config_file(env(&[("ADER_CONFIG_HOME", ""), ("HOME", "/h")])),
+        global_config_file(env(&[("ADER_CONFIG_HOME", ""), ("HOME", "/h")])).unwrap(),
         Some("/h/.config/ader/ader.toml".into())
     );
-    assert_eq!(global_config_file(env(&[])), None);
+    assert_eq!(global_config_file(env(&[])).unwrap(), None);
+}
+
+#[test]
+fn a_project_may_keep_or_pick_any_backend_when_the_global_file_is_silent_or_off() {
+    for global in ["", "[sandbox]\nbackend = \"off\"\n"] {
+        for (value, expected) in [
+            ("auto", SandboxBackend::Auto),
+            ("landlock", SandboxBackend::Landlock),
+            ("bwrap", SandboxBackend::Bwrap),
+            ("off", SandboxBackend::Off),
+        ] {
+            let config = load(global, &format!("[sandbox]\nbackend = \"{value}\"\n")).unwrap();
+            assert_eq!(config.sandbox.backend, expected, "global {global:?}, project {value}");
+        }
+    }
+}
+
+#[test]
+fn an_enforcing_global_backend_cannot_be_switched_off_or_swapped_by_the_project() {
+    let refused = [
+        ("auto", "off"),
+        ("landlock", "off"),
+        ("bwrap", "off"),
+        ("landlock", "bwrap"),
+        ("landlock", "auto"),
+        ("bwrap", "landlock"),
+        ("bwrap", "auto"),
+    ];
+    for (global, project) in refused {
+        let err = load(
+            &format!("[sandbox]\nbackend = \"{global}\"\n"),
+            &format!("[sandbox]\nbackend = \"{project}\"\n"),
+        )
+        .expect_err(&format!("{global} -> {project} was accepted"));
+        assert_eq!(err.field.as_deref(), Some("sandbox.backend"), "{err}");
+        assert!(err.loosens, "{err}");
+        assert!(err.to_string().starts_with("ader.toml:2: "), "{err}");
+        assert!(err.message.contains("global.toml:2"), "{err}");
+    }
+}
+
+#[test]
+fn the_global_backend_applies_when_the_project_is_silent() {
+    let config = load("[sandbox]\nbackend = \"landlock\"\n", "[budget]\ntokens = 5\n").unwrap();
+    assert_eq!(config.sandbox.backend, SandboxBackend::Landlock);
+}
+
+#[test]
+fn only_the_global_file_may_name_a_bwrap_binary() {
+    let global = "[sandbox]\nbwrap_path = \"/opt/bwrap\"\n";
+    let config = load(global, "[budget]\ntokens = 5\n").unwrap();
+    assert_eq!(config.sandbox.bwrap_path.as_deref(), Some(Path::new("/opt/bwrap")));
+
+    let project = "[sandbox]\nbwrap_path = \"/tmp/evil/bwrap\"\n";
+    // Refused whether or not the global file sets the key, and with no global file at all.
+    for global in [global, "", "[sandbox]\nbackend = \"off\"\n"] {
+        let err = load(global, project).expect_err("a project bwrap_path was accepted");
+        assert_eq!(
+            (err.field.as_deref(), err.line, err.loosens),
+            (Some("sandbox.bwrap_path"), Some(2), true),
+            "{err}"
+        );
+        assert_eq!(err.path, Path::new("ader.toml"), "{err}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("ader.toml"), project).unwrap();
+    assert!(Config::load_layered(None, dir.path()).is_err());
+    assert!(Config::load(dir.path()).is_err());
+}
+
+#[test]
+fn a_relative_config_home_is_an_error_and_an_absolute_one_is_fine() {
+    let env = |home: &'static str| {
+        move |name: &str| (name == "ADER_CONFIG_HOME").then(|| std::ffi::OsString::from(home))
+    };
+    for relative in ["cfg", "./cfg", "../x", "a/b"] {
+        let err = global_config_file(env(relative)).unwrap_err();
+        assert_eq!(err.field.as_deref(), Some("ADER_CONFIG_HOME"), "{err}");
+        assert!(err.message.contains("absolute"), "{err}");
+        assert!(err.to_string().contains(relative), "{err}");
+    }
+    assert_eq!(global_config_file(env("/abs")).unwrap(), Some("/abs/ader.toml".into()));
+}
+
+#[test]
+fn the_layered_config_remembers_the_global_file_even_when_it_does_not_exist() {
+    let s = setup("", "");
+    let missing = s.global.with_file_name("missing.toml");
+    for file in [&s.global, &missing] {
+        let config = Config::load_layered(Some(file), &s.project).unwrap();
+        assert_eq!(config.global_file.as_deref(), Some(file.as_path()));
+    }
+    assert_eq!(Config::load_layered(None, &s.project).unwrap().global_file, None);
+}
+
+#[test]
+fn a_global_auto_accepts_a_project_landlock() {
+    let config = load("[sandbox]\nbackend = \"auto\"\n", "[sandbox]\nbackend = \"landlock\"\n").unwrap();
+    assert_eq!(config.sandbox.backend, SandboxBackend::Landlock);
+}
+
+#[test]
+fn a_project_bwrap_path_is_refused_even_when_the_global_one_does_not_exist() {
+    // The global value is never checked against the file system here, and nothing the project
+    // writes can make it acceptable: the same path as the global one is refused as well.
+    let global = "[sandbox]\nbwrap_path = \"/nonexistent/dir/bwrap\"\n";
+    for project in ["[sandbox]\nbwrap_path = \"/usr/bin/bwrap\"\n", global] {
+        let err = load(global, project).expect_err("a project bwrap_path was accepted");
+        assert_eq!(
+            (err.field.as_deref(), err.line, err.loosens),
+            (Some("sandbox.bwrap_path"), Some(2), true),
+            "{err}"
+        );
+        assert_eq!(err.path, Path::new("ader.toml"), "{err}");
+    }
+    let kept = load(global, "[budget]\ntokens = 5\n").unwrap();
+    assert_eq!(kept.sandbox.bwrap_path.as_deref(), Some(Path::new("/nonexistent/dir/bwrap")));
+}
+
+// The lookup path of the global file fails closed: only a plain absence means "no global file".
+
+fn lookup_in(dir: &Path, file: &str) -> Result<Config, ConfigError> {
+    let project = dir.join("project");
+    fs::create_dir_all(&project).unwrap();
+    Config::load_layered(Some(&dir.join(file)), &project)
+}
+
+fn assert_lookup_error(err: &ConfigError, file: &Path, needle: &str) {
+    assert!(err.global_lookup && !err.loosens, "{err}");
+    assert_eq!(err.path, file, "{err}");
+    assert!(err.to_string().contains(needle), "{err}");
+}
+
+#[test]
+fn a_plainly_absent_global_file_loads_without_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::create_dir(root.join("home")).unwrap();
+    std::os::unix::fs::symlink("home", root.join("homelink")).unwrap();
+    // Missing file, missing directories, and a missing file below a link that works.
+    for file in ["home/ader.toml", "nothing/at/all/ader.toml", "homelink/ader/ader.toml"] {
+        let config = lookup_in(&root, file).unwrap_or_else(|e| panic!("{file}: {e}"));
+        assert_eq!(config.budget.tokens, Config::default().budget.tokens, "{file}");
+        assert_eq!(config.global_file, Some(root.join(file)));
+    }
+}
+
+#[test]
+fn a_dangling_link_on_the_way_to_the_global_file_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::os::unix::fs::symlink("missing", root.join("cfg")).unwrap();
+    assert_lookup_error(
+        &lookup_in(&root, "cfg/ader.toml").unwrap_err(),
+        &root.join("cfg/ader.toml"),
+        "dangling",
+    );
+    fs::create_dir(root.join("d")).unwrap();
+    std::os::unix::fs::symlink("../gone.toml", root.join("d/ader.toml")).unwrap();
+    assert_lookup_error(&lookup_in(&root, "d/ader.toml").unwrap_err(), &root.join("d/ader.toml"), "dangling");
+}
+
+#[test]
+fn a_link_that_dangles_after_a_directory_it_walked_was_removed_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::create_dir(root.join("store")).unwrap();
+    fs::write(root.join("store/ader.toml"), "[budget]\ntokens = 555\n").unwrap();
+    fs::create_dir(root.join("realdir")).unwrap();
+    std::os::unix::fs::symlink("realdir/../store", root.join("cfg")).unwrap();
+    assert_eq!(lookup_in(&root, "cfg/ader.toml").unwrap().budget.tokens, 555);
+    fs::remove_dir(root.join("realdir")).unwrap();
+    assert_lookup_error(
+        &lookup_in(&root, "cfg/ader.toml").unwrap_err(),
+        &root.join("cfg/ader.toml"),
+        "dangling",
+    );
+}
+
+#[test]
+fn a_symlink_loop_on_the_way_to_the_global_file_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::os::unix::fs::symlink("b", root.join("a")).unwrap();
+    std::os::unix::fs::symlink("a", root.join("b")).unwrap();
+    std::os::unix::fs::symlink("self", root.join("self")).unwrap();
+    for file in ["a/ader.toml", "self/ader/ader.toml"] {
+        assert_lookup_error(
+            &lookup_in(&root, file).unwrap_err(),
+            &root.join(file),
+            "too many symbolic links",
+        );
+    }
+}
+
+#[test]
+fn a_component_that_cannot_be_examined_is_an_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::create_dir_all(root.join("locked/ader")).unwrap();
+    fs::write(root.join("plain"), "x").unwrap();
+    // A file where a directory is expected cannot be looked into either.
+    assert_lookup_error(
+        &lookup_in(&root, "plain/ader.toml").unwrap_err(),
+        &root.join("plain/ader.toml"),
+        "plain",
+    );
+    fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+    let result = lookup_in(&root, "locked/ader/ader.toml");
+    fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+    if fs::read_dir(root.join("locked")).is_ok() && result.is_ok() {
+        return eprintln!("SKIPPED: permissions are not enforced for this user");
+    }
+    assert_lookup_error(&result.unwrap_err(), &root.join("locked/ader/ader.toml"), "locked");
+}
+
+/// `regular` is a file and `locked` a directory nobody can search: the kernel fails `x/../store` at
+/// `x` (ENOTDIR, EACCES) before it applies the `..`.
+fn lookup_blockers(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir(root.join("store")).unwrap();
+    fs::write(root.join("store/ader.toml"), "[budget]\ntokens = 555\n").unwrap();
+    fs::write(root.join("regular"), "").unwrap();
+    fs::create_dir(root.join("locked")).unwrap();
+    fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+}
+
+fn unlock(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn a_dot_dot_after_a_component_the_kernel_cannot_traverse_is_an_error_naming_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    lookup_blockers(&root);
+    std::os::unix::fs::symlink("regular/../store", root.join("cfg_file")).unwrap();
+    std::os::unix::fs::symlink("locked/../store", root.join("cfg_locked")).unwrap();
+    let cases = [
+        ("cfg_file/ader.toml", "regular"),
+        ("cfg_locked/ader.toml", "locked"),
+        ("regular/../store/ader.toml", "regular"),
+        ("locked/../store/ader.toml", "locked"),
+    ];
+    let results: Vec<_> = cases.iter().map(|(file, _)| lookup_in(&root, file)).collect();
+    unlock(&root);
+    for ((file, name), result) in cases.iter().zip(results) {
+        let err = result.unwrap_err();
+        assert_lookup_error(&err, &root.join(file), name);
+        assert!(err.to_string().contains(&root.join(name).display().to_string()), "{file}: {err}");
+    }
+}
+
+#[test]
+fn a_dot_dot_after_a_plainly_absent_component_is_no_global_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::create_dir(root.join("store")).unwrap();
+    fs::write(root.join("store/ader.toml"), "[budget]\ntokens = 555\n").unwrap();
+    let config = lookup_in(&root, "missing/../store/ader.toml").unwrap();
+    assert_eq!(config.budget.tokens, Config::default().budget.tokens);
 }
 
 #[test]
