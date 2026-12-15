@@ -14,16 +14,28 @@ const FILE_NAME: &str = "ader.toml";
 /// Path of the global config file, from environment lookups (a parameter, so tests need no
 /// process-wide state): `$ADER_CONFIG_HOME/ader.toml`, else `$XDG_CONFIG_HOME/ader/ader.toml`,
 /// else `$HOME/.config/ader/ader.toml`. Empty values are ignored, and so is a relative
-/// `XDG_CONFIG_HOME` (the XDG specification says so). `None` when none of them is usable.
-pub fn global_config_file(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+/// `XDG_CONFIG_HOME` (the XDG specification says so). `Ok(None)` when none of them is usable.
+/// A relative `ADER_CONFIG_HOME` is an error: it could name a directory the project controls.
+pub fn global_config_file(var: impl Fn(&str) -> Option<OsString>) -> Result<Option<PathBuf>, ConfigError> {
     let usable = |name: &str| var(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     if let Some(dir) = usable("ADER_CONFIG_HOME") {
-        return Some(dir.join(FILE_NAME));
+        if !dir.is_absolute() {
+            return Err(ConfigError {
+                path: dir,
+                line: None,
+                field: Some("ADER_CONFIG_HOME".to_owned()),
+                message:
+                    "must be an absolute path (a relative one could name a directory the project controls)"
+                        .to_owned(),
+                loosens: false,
+            });
+        }
+        return Ok(Some(dir.join(FILE_NAME)));
     }
     if let Some(dir) = usable("XDG_CONFIG_HOME").filter(|d| d.is_absolute()) {
-        return Some(dir.join("ader").join(FILE_NAME));
+        return Ok(Some(dir.join("ader").join(FILE_NAME)));
     }
-    usable("HOME").map(|home| home.join(".config").join("ader").join(FILE_NAME))
+    Ok(usable("HOME").map(|home| home.join(".config").join("ader").join(FILE_NAME)))
 }
 
 /// Keys only the global file may set. Checked on every project file, also without a global one: a

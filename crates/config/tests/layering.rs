@@ -219,7 +219,11 @@ fn every_case_field_is_inherited_from_whichever_file_sets_it() {
         let narrowing = Config::parse(case.narrowing, Path::new("ader.toml")).unwrap();
         // Only the global file sets it, only the project file sets it: nothing else changes.
         // (The recorded global path rules are the one difference, and are checked elsewhere.)
-        let merged = |global: &str, project: &str| Config { floor: None, ..load(global, project).unwrap() };
+        let merged = |global: &str, project: &str| Config {
+            floor: None,
+            global_file: None,
+            ..load(global, project).unwrap()
+        };
         assert_eq!(merged(case.global, ""), global, "global only: {}", case.field);
         assert_eq!(merged("", case.narrowing), narrowing, "project only: {}", case.field);
     }
@@ -284,18 +288,18 @@ fn the_global_file_location_follows_the_environment() {
         move |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).into())
     };
     let all = &[("ADER_CONFIG_HOME", "/a"), ("XDG_CONFIG_HOME", "/x"), ("HOME", "/h")];
-    assert_eq!(global_config_file(env(all)), Some("/a/ader.toml".into()));
-    assert_eq!(global_config_file(env(&all[1..])), Some("/x/ader/ader.toml".into()));
-    assert_eq!(global_config_file(env(&all[2..])), Some("/h/.config/ader/ader.toml".into()));
+    assert_eq!(global_config_file(env(all)).unwrap(), Some("/a/ader.toml".into()));
+    assert_eq!(global_config_file(env(&all[1..])).unwrap(), Some("/x/ader/ader.toml".into()));
+    assert_eq!(global_config_file(env(&all[2..])).unwrap(), Some("/h/.config/ader/ader.toml".into()));
     assert_eq!(
-        global_config_file(env(&[("XDG_CONFIG_HOME", "rel"), ("HOME", "/h")])),
+        global_config_file(env(&[("XDG_CONFIG_HOME", "rel"), ("HOME", "/h")])).unwrap(),
         Some("/h/.config/ader/ader.toml".into())
     );
     assert_eq!(
-        global_config_file(env(&[("ADER_CONFIG_HOME", ""), ("HOME", "/h")])),
+        global_config_file(env(&[("ADER_CONFIG_HOME", ""), ("HOME", "/h")])).unwrap(),
         Some("/h/.config/ader/ader.toml".into())
     );
-    assert_eq!(global_config_file(env(&[])), None);
+    assert_eq!(global_config_file(env(&[])).unwrap(), None);
 }
 
 #[test]
@@ -364,4 +368,53 @@ fn only_the_global_file_may_name_a_bwrap_binary() {
     fs::write(dir.path().join("ader.toml"), project).unwrap();
     assert!(Config::load_layered(None, dir.path()).is_err());
     assert!(Config::load(dir.path()).is_err());
+}
+
+#[test]
+fn a_relative_config_home_is_an_error_and_an_absolute_one_is_fine() {
+    let env = |home: &'static str| {
+        move |name: &str| (name == "ADER_CONFIG_HOME").then(|| std::ffi::OsString::from(home))
+    };
+    for relative in ["cfg", "./cfg", "../x", "a/b"] {
+        let err = global_config_file(env(relative)).unwrap_err();
+        assert_eq!(err.field.as_deref(), Some("ADER_CONFIG_HOME"), "{err}");
+        assert!(err.message.contains("absolute"), "{err}");
+        assert!(err.to_string().contains(relative), "{err}");
+    }
+    assert_eq!(global_config_file(env("/abs")).unwrap(), Some("/abs/ader.toml".into()));
+}
+
+#[test]
+fn the_layered_config_remembers_the_global_file_even_when_it_does_not_exist() {
+    let s = setup("", "");
+    let missing = s.global.with_file_name("missing.toml");
+    for file in [&s.global, &missing] {
+        let config = Config::load_layered(Some(file), &s.project).unwrap();
+        assert_eq!(config.global_file.as_deref(), Some(file.as_path()));
+    }
+    assert_eq!(Config::load_layered(None, &s.project).unwrap().global_file, None);
+}
+
+#[test]
+fn a_global_auto_accepts_a_project_landlock() {
+    let config = load("[sandbox]\nbackend = \"auto\"\n", "[sandbox]\nbackend = \"landlock\"\n").unwrap();
+    assert_eq!(config.sandbox.backend, SandboxBackend::Landlock);
+}
+
+#[test]
+fn a_project_bwrap_path_is_refused_even_when_the_global_one_does_not_exist() {
+    // The global value is never checked against the file system here, and nothing the project
+    // writes can make it acceptable: the same path as the global one is refused as well.
+    let global = "[sandbox]\nbwrap_path = \"/nonexistent/dir/bwrap\"\n";
+    for project in ["[sandbox]\nbwrap_path = \"/usr/bin/bwrap\"\n", global] {
+        let err = load(global, project).expect_err("a project bwrap_path was accepted");
+        assert_eq!(
+            (err.field.as_deref(), err.line, err.loosens),
+            (Some("sandbox.bwrap_path"), Some(2), true),
+            "{err}"
+        );
+        assert_eq!(err.path, Path::new("ader.toml"), "{err}");
+    }
+    let kept = load(global, "[budget]\ntokens = 5\n").unwrap();
+    assert_eq!(kept.sandbox.bwrap_path.as_deref(), Some(Path::new("/nonexistent/dir/bwrap")));
 }

@@ -107,7 +107,10 @@ fn run(options: Options) -> ExitCode {
 
     let root = options.root.unwrap_or_else(|| PathBuf::from("."));
     let root = std::path::absolute(&root).unwrap_or(root);
-    let global = ader_config::global_config_file(|name| std::env::var_os(name));
+    let global = match ader_config::global_config_file(|name| std::env::var_os(name)) {
+        Ok(global) => global,
+        Err(e) => return die(mode, USAGE_ERROR, &e, &e),
+    };
     let mut config = match Config::load_layered(global.as_deref(), &root) {
         Ok(config) => config,
         // A project file that loosens the global one is a usage error; one that cannot be read

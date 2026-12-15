@@ -90,6 +90,9 @@ pub struct Config {
     /// of the merge is lexical; whoever resolves paths (symlinks) must check the resolved
     /// `allow` roots against this again each time it builds its host.
     pub floor: Option<Floor>,
+    /// The global file this configuration was layered with, whether or not it exists. Whoever
+    /// runs scripts must keep them from changing it (and its directory), however they name it.
+    pub global_file: Option<PathBuf>,
 }
 
 /// The path rules of the global file, as written there.
@@ -175,6 +178,7 @@ impl Default for Config {
             hooks: Hooks { log: true, truncate_kb: 256, hint: true },
             sandbox: Sandbox { backend: SandboxBackend::Auto, bwrap_path: None },
             floor: None,
+            global_file: None,
         }
     }
 }
@@ -214,14 +218,16 @@ impl Config {
             Some(file) => read_file(file, file)?.map(|text| Layer::parse(&text, file)).transpose()?,
             None => None,
         };
-        match (global, project) {
+        let mut config = match (global, project) {
             (Some(global), Some(project)) => {
                 let global_label = global_file.unwrap_or(project_label);
-                layer::narrow(&global, global_label, &project, project_label)
+                layer::narrow(&global, global_label, &project, project_label)?
             }
-            (Some(only), None) | (None, Some(only)) => Ok(only.config),
-            (None, None) => Ok(Config::default()),
-        }
+            (Some(only), None) | (None, Some(only)) => only.config,
+            (None, None) => Config::default(),
+        };
+        config.global_file = global_file.map(Path::to_path_buf);
+        Ok(config)
     }
 
     /// Text for the system prompt describing what scripts may do. It is part of the cached

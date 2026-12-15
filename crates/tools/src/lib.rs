@@ -138,7 +138,10 @@ impl ToolHost {
         redactor: Redactor,
         search_path: &OsStr,
     ) -> io::Result<Self> {
-        let sandbox = Sandbox::new(&project_root, &config.allow)?;
+        let mut sandbox = Sandbox::new(&project_root, &config.allow)?;
+        if let Some(file) = &config.global_file {
+            sandbox.protect_global_config(file)?;
+        }
         if let Some(floor) = &config.floor {
             sandbox.check_floor(floor).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         }

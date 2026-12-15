@@ -3,9 +3,15 @@
 ader reads two files, in this order:
 
 1. The global file: `$ADER_CONFIG_HOME/ader.toml` if `ADER_CONFIG_HOME` is set (for tests and
-   containers), else `$XDG_CONFIG_HOME/ader/ader.toml` (an absolute path), else
+   containers; it must be an absolute path, a relative one is refused because it could name a
+   directory of the project), else `$XDG_CONFIG_HOME/ader/ader.toml` (an absolute path), else
    `~/.config/ader/ader.toml`. A missing file is fine.
 2. The project file `<project>/ader.toml`.
+
+The global file and the directory it lives in cannot be changed by scripts: `tools.fs.write`,
+`remove` and `rename` refuse them (and anything created in that directory) however the project
+reaches them, also through a symlink named in `allow.write`, and the OS sandbox denies the
+same to programs. Other projects inherit the global file, so a project must not rewrite it.
 
 Both use the same keys. The global file sets rules for every project; **the project file may
 only narrow them**. A project value that loosens a global one is a configuration error naming

@@ -19,6 +19,8 @@ pub struct Sandbox {
     write: Vec<PathBuf>,
     read_names: Vec<String>,
     write_names: Vec<String>,
+    /// The directory of the global config file, symlinks resolved. See [`Sandbox::protect_global_config`].
+    global_dir: Option<PathBuf>,
 }
 
 impl Sandbox {
@@ -29,6 +31,7 @@ impl Sandbox {
             write: Vec::new(),
             read_names: allow.read.clone(),
             write_names: allow.write.clone(),
+            global_dir: None,
         };
         let resolve_all = |names: &[String]| -> io::Result<Vec<PathBuf>> {
             names
@@ -44,6 +47,25 @@ impl Sandbox {
         sandbox.read = read;
         sandbox.write = write;
         Ok(sandbox)
+    }
+
+    /// Makes the directory of the global config file `file`, and so the file, unwritable for every
+    /// host function whatever `allow.write` says and wherever the project is: another project
+    /// would inherit what a script changed there. The directory is resolved like every path (also
+    /// when it does not exist yet), so a symlink in the project cannot name it around the check.
+    /// `file` must be absolute: a relative one would mean a directory of the project.
+    pub fn protect_global_config(&mut self, file: &Path) -> io::Result<()> {
+        let dir = match file.parent() {
+            Some(dir) if file.is_absolute() => dir,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("the global config file {} is not an absolute path", file.display()),
+                ))
+            }
+        };
+        self.global_dir = Some(canonical(dir, true)?);
+        Ok(())
     }
 
     pub fn read_roots(&self) -> &[PathBuf] {
@@ -146,7 +168,7 @@ impl Sandbox {
                 limit: None,
                 used: None,
                 message: format!("`{raw}` is protected and cannot be written, removed or renamed"),
-                hint: "`.git/`, `.ader/` and `ader.toml` (at any depth), files named `commondir` or `gitdir`, the git hooks \
+                hint: "`.git/`, `.ader/` and `ader.toml` (at any depth), the global configuration directory (also through a symlink), files named `commondir` or `gitdir`, the git hooks \
                        directory, config files that git includes and the project root itself are never writable \
                        from a script; change them by hand. Files named `HEAD` and directories containing one are \
                        reserved for git."
@@ -190,6 +212,10 @@ impl Sandbox {
         let is =
             |c: Component, name: &str| c.as_os_str().to_str().is_some_and(|s| s.eq_ignore_ascii_case(name));
         if path == self.root || path.components().any(|c| is(c, ".git")) {
+            return true;
+        }
+        // The global config directory, its contents and the ancestors that could carry it away.
+        if self.global_dir.as_deref().is_some_and(|dir| dir.starts_with(path) || path.starts_with(dir)) {
             return true;
         }
         // At any depth: `ader -C sub` would load `sub/ader.toml` and use `sub/.ader/`.

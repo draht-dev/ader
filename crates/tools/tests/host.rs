@@ -1589,3 +1589,114 @@ fn a_secret_that_crosses_the_argument_cutoff_is_not_logged_in_part() {
     let audit = fs::read_to_string(dir.path().join(".ader/audit.jsonl")).unwrap();
     assert!(!audit.contains(&"s".repeat(30)), "{audit}");
 }
+
+// The global configuration is protected for every host function, whatever the project allows.
+
+/// A project whose `allow.write` names `allow_write`, layered over a global file that pins
+/// `bwrap` and sets no `allow.write`. `<base>/cfg/ader` is the global configuration directory.
+struct GlobalSetup {
+    base: TempDir,
+}
+
+impl GlobalSetup {
+    fn new(project_allow_write: &[&str], links: &[(&str, &str)]) -> Self {
+        let base = TempDir::new().unwrap();
+        let (project, cfg) = (base.path().join("project"), base.path().join("cfg/ader"));
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(cfg.join("ader.toml"), "[sandbox]\nbackend = \"bwrap\"\n").unwrap();
+        for (name, target) in links {
+            symlink(base.path().join(target), project.join(name)).unwrap();
+        }
+        fs::write(project.join("ader.toml"), format!("[allow]\nwrite = {project_allow_write:?}\n")).unwrap();
+        fs::write(project.join("a.txt"), "a").unwrap();
+        Self { base }
+    }
+
+    fn host(&self) -> ToolHost {
+        let global = self.base.path().join("cfg/ader/ader.toml");
+        let project = self.base.path().join("project");
+        let config = Config::load_layered(Some(&global), &project).unwrap();
+        ToolHost::new(project, &config, Redactor::new(env_secrets())).unwrap()
+    }
+
+    fn global_text(&self) -> String {
+        fs::read_to_string(self.base.path().join("cfg/ader/ader.toml")).unwrap()
+    }
+}
+
+#[test]
+fn the_global_config_cannot_be_changed_through_a_directory_symlink() {
+    let s = GlobalSetup::new(&["cfglink", "a.txt"], &[("cfglink", "cfg/ader")]);
+    let h = s.host();
+    for path in ["cfglink/ader.toml", "cfglink/new.toml", "cfglink/sub/deep.toml"] {
+        expect_violation(h.invoke("fs.write", json!({"path": path, "content": "x"})), "protected", "policy");
+    }
+    expect_violation(h.invoke("fs.remove", json!({"path": "cfglink/ader.toml"})), "protected", "policy");
+    expect_violation(
+        h.invoke("fs.rename", json!({"from": "cfglink/ader.toml", "to": "cfglink/b.toml"})),
+        "protected",
+        "policy",
+    );
+    assert_eq!(s.global_text(), "[sandbox]\nbackend = \"bwrap\"\n");
+    assert!(!s.base.path().join("cfg/ader/new.toml").exists());
+}
+
+#[test]
+fn the_global_config_cannot_be_changed_through_a_file_symlink() {
+    let s = GlobalSetup::new(&["gl"], &[("gl", "cfg/ader/ader.toml")]);
+    let h = s.host();
+    expect_violation(h.invoke("fs.write", json!({"path": "gl", "content": "x"})), "protected", "policy");
+    assert_eq!(s.global_text(), "[sandbox]\nbackend = \"bwrap\"\n");
+}
+
+#[test]
+fn the_global_config_cannot_be_changed_through_a_symlink_to_its_parent() {
+    let s = GlobalSetup::new(&["up"], &[("up", "cfg")]);
+    let h = s.host();
+    for path in ["up/ader/ader.toml", "up/ader/other"] {
+        expect_violation(h.invoke("fs.write", json!({"path": path, "content": "x"})), "protected", "policy");
+    }
+    // The directory itself and the parent that holds it cannot be removed or moved away.
+    expect_violation(h.invoke("fs.remove", json!({"path": "up/ader"})), "protected", "policy");
+    expect_violation(
+        h.invoke("fs.rename", json!({"from": "up/ader", "to": "up/moved"})),
+        "protected",
+        "policy",
+    );
+    assert_eq!(s.global_text(), "[sandbox]\nbackend = \"bwrap\"\n");
+}
+
+#[test]
+fn nothing_can_be_renamed_into_the_global_config_directory() {
+    let s = GlobalSetup::new(&["cfglink", "a.txt"], &[("cfglink", "cfg/ader")]);
+    let h = s.host();
+    expect_violation(
+        h.invoke("fs.rename", json!({"from": "a.txt", "to": "cfglink/ader.toml"})),
+        "protected",
+        "policy",
+    );
+    expect_violation(
+        h.invoke("fs.rename", json!({"from": "a.txt", "to": "cfglink/a.txt"})),
+        "protected",
+        "policy",
+    );
+    assert_eq!(s.global_text(), "[sandbox]\nbackend = \"bwrap\"\n");
+    assert!(s.base.path().join("project/a.txt").exists());
+}
+
+#[test]
+fn a_global_config_that_does_not_exist_yet_is_protected_too() {
+    let s = GlobalSetup::new(&["cfglink", "a.txt"], &[("cfglink", "cfg/ader")]);
+    fs::remove_file(s.base.path().join("cfg/ader/ader.toml")).unwrap();
+    let global = s.base.path().join("cfg/ader/ader.toml");
+    let project = s.base.path().join("project");
+    let config = Config::load_layered(Some(&global), &project).unwrap();
+    let h = ToolHost::new(project, &config, Redactor::new(env_secrets())).unwrap();
+    expect_violation(
+        h.invoke("fs.write", json!({"path": "cfglink/ader.toml", "content": "x"})),
+        "protected",
+        "policy",
+    );
+    assert!(!global.exists());
+}

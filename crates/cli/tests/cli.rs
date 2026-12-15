@@ -1222,3 +1222,19 @@ fn a_last_command_without_a_line_end_is_answered_when_stdin_is_already_closed() 
         assert_eq!((acked(&lines), code), (vec!["s1", "s2"], Some(0)), "round {round}");
     }
 }
+
+#[test]
+fn a_relative_config_home_is_refused() {
+    // A relative path could name a directory inside the project, which the project controls.
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("cfg")).unwrap();
+    let out =
+        ader(dir.path()).env("ADER_CONFIG_HOME", "cfg").args(["--mode", "json", "-p", "t"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("ADER_CONFIG_HOME") && stderr(&out).contains("absolute"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(events(&out)[0]["exit_code"], 2);
+}
