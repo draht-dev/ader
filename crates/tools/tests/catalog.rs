@@ -245,6 +245,18 @@ fn a_changed_schema_changes_the_declarations() {
 struct Echo;
 
 impl ToolProvider for Echo {
+    fn policy(&self, _tool: &ToolEntry, _args: &Value) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    fn budget(&self, _tool: &ToolEntry, _args: &Value) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    fn truncate(&self, _tool: &ToolEntry) -> &'static [ader_tools::TruncateField<'static>] {
+        &[]
+    }
+
     fn call(&self, tool: &ToolEntry, args: &Value, _ctx: &CallContext<'_>) -> Result<Value, HostError> {
         Ok(json!({"tool": tool.id(), "args": args}))
     }

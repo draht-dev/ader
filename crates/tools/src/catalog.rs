@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, LazyLock};
 
+use ader_hooks::Redactor;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -121,14 +122,27 @@ impl ToolEntry {
     }
 
     /// The main call form first, then the overloads.
-    pub(crate) fn signatures(&self) -> impl Iterator<Item = Signature> + '_ {
-        let main = Signature {
-            description: self.description.clone(),
-            input_schema: self.input_schema.clone(),
-            output_schema: self.output_schema.clone(),
+    pub(crate) fn signatures(&self) -> impl Iterator<Item = SigRef<'_>> {
+        let main = SigRef {
+            description: &self.description,
+            input_schema: &self.input_schema,
+            output_schema: self.output_schema.as_ref(),
         };
-        std::iter::once(main).chain(self.overloads.iter().cloned())
+        let overloads = self.overloads.iter().map(|s| SigRef {
+            description: &s.description,
+            input_schema: &s.input_schema,
+            output_schema: s.output_schema.as_ref(),
+        });
+        std::iter::once(main).chain(overloads)
     }
+}
+
+/// A call form of a tool, borrowed.
+#[derive(Clone, Copy)]
+pub(crate) struct SigRef<'a> {
+    pub description: &'a str,
+    pub input_schema: &'a Value,
+    pub output_schema: Option<&'a Value>,
 }
 
 /// Text about a namespace, shown in `api()` and used by search.
@@ -179,6 +193,9 @@ pub enum CatalogError {
     EmptyName,
     /// A namespace path with more than [`MAX_NAMESPACE_DEPTH`] segments.
     TooDeep(String),
+    /// A name, namespace path or alias contains a known secret. Scripts, `api()` and the audit
+    /// log all show identifiers, so there is no safe form of it; the name is not repeated here.
+    Secret,
     /// The same namespace and name registered twice.
     Duplicate(String),
 }
@@ -187,6 +204,7 @@ impl fmt::Display for CatalogError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyName => f.write_str("a tool or namespace has an empty name"),
+            Self::Secret => f.write_str("a tool or namespace name contains a known secret"),
             Self::TooDeep(name) => {
                 write!(f, "`{name}` is nested more than {MAX_NAMESPACE_DEPTH} namespaces deep")
             }
@@ -225,7 +243,40 @@ impl CatalogBuilder {
     }
 
     pub fn build(self) -> Result<ToolCatalog, CatalogError> {
-        let Self { mut entries, namespaces } = self;
+        self.build_with(&Redactor::default())
+    }
+
+    /// Builds the catalog for a task that redacts `redactor`'s secrets. Everything the model or the
+    /// audit log will see of a tool is sanitized: descriptions, schemas (strings and keys,
+    /// so defaults, enums, titles and examples too) and namespace texts; a name or alias that
+    /// contains a secret is refused with [`CatalogError::Secret`].
+    pub fn build_with(self, redactor: &Redactor) -> Result<ToolCatalog, CatalogError> {
+        let Self { mut entries, mut namespaces } = self;
+        let secret = |s: &String| redactor.contains_secret(s);
+        if entries.iter().any(|e| secret(&e.name) || e.namespace.iter().any(secret))
+            || namespaces.iter().any(|n| n.path.iter().chain(&n.aliases).any(secret))
+        {
+            return Err(CatalogError::Secret);
+        }
+        let clean = |text: &mut String| *text = redactor.redact_str(text).into_owned();
+        for entry in &mut entries {
+            clean(&mut entry.description);
+            redactor.redact_value(&mut entry.input_schema);
+            if let Some(schema) = &mut entry.output_schema {
+                redactor.redact_value(schema);
+            }
+            for sig in &mut entry.overloads {
+                clean(&mut sig.description);
+                redactor.redact_value(&mut sig.input_schema);
+                if let Some(schema) = &mut sig.output_schema {
+                    redactor.redact_value(schema);
+                }
+            }
+        }
+        for info in &mut namespaces {
+            clean(&mut info.description);
+            clean(&mut info.instructions);
+        }
         let named = |segments: &[String]| segments.iter().any(String::is_empty);
         if entries.iter().any(|e| e.name.is_empty() || named(&e.namespace))
             || namespaces.iter().any(|n| n.path.is_empty() || named(&n.path))
@@ -319,13 +370,21 @@ impl Identifiers {
                 .extend(leaves.get(parent.as_slice()).into_iter().flatten().map(|(n, b)| (*n, true, *b)));
             candidates.sort_by_key(|(raw, leaf, builtin)| (!*builtin, segment(raw) != *raw, *leaf, *raw));
             let mut taken = BTreeSet::new();
+            let mut next: BTreeMap<String, usize> = BTreeMap::new();
             for (raw, leaf, _) in candidates {
                 let base = segment(raw);
                 let mut ident = base.clone();
-                let mut n = 2;
-                while !taken.insert(ident.clone()) {
-                    ident = format!("{base}_{n}");
-                    n += 1;
+                if !taken.insert(ident.clone()) {
+                    // Resume where the last clash of this base stopped: names that share a long
+                    // prefix would otherwise retry every number again and again.
+                    let n = next.entry(base.clone()).or_insert(2);
+                    loop {
+                        ident = format!("{base}_{n}");
+                        *n += 1;
+                        if taken.insert(ident.clone()) {
+                            break;
+                        }
+                    }
                 }
                 let id = format!("{prefix}{ident}");
                 let mut key = parent.clone();
@@ -385,6 +444,16 @@ fn builtin_entries() -> Vec<ToolEntry> {
 }
 
 impl ToolCatalog {
+    /// This catalog with `redactor`'s secrets removed from everything it shows (see
+    /// [`CatalogBuilder::build_with`]). Do this once per task, before the prefix is rendered.
+    pub fn sanitized(&self, redactor: &Redactor) -> Result<Self, CatalogError> {
+        let builder = CatalogBuilder {
+            entries: self.entries.clone(),
+            namespaces: self.namespaces.iter().map(|n| n.info.clone()).collect(),
+        };
+        builder.build_with(redactor)
+    }
+
     /// The catalog of the built-in tools.
     pub fn builtin() -> Arc<Self> {
         Arc::clone(&BUILTIN)

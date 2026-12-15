@@ -28,6 +28,12 @@ const INSTRUCTIONS_CHARS: usize = 400;
 const MAX_NAME_MATCHES: usize = 5;
 const HINT: &str = "// api() takes tool and namespace names, { query, namespace?, limit? } and { namespace }";
 
+/// `name` as written, without a leading `tools.`: what an identifier is compared with.
+fn literal(name: &str) -> &str {
+    let name = name.trim();
+    name.strip_prefix("tools.").unwrap_or(name)
+}
+
 /// A name as models write it: lowercase, `/` and `__` as `.`, characters invalid in
 /// identifiers as `_`, without a leading `tools.`. `GitHub/get_me` is `github.get_me`.
 fn loose(name: &str) -> String {
@@ -86,9 +92,12 @@ impl ToolCatalog {
             }
             match arg {
                 Value::Object(object) => {
-                    let query = object.get("query").and_then(Value::as_str).map_or("", str::trim);
+                    let raw_query = object.get("query").and_then(Value::as_str).unwrap_or_default();
+                    let query = raw_query.trim();
                     let namespace = object.get("namespace").and_then(Value::as_str);
-                    if query.len() > MAX_QUERY_BYTES || namespace.is_some_and(|n| n.len() > MAX_NAME_BYTES) {
+                    if raw_query.len() > MAX_QUERY_BYTES
+                        || namespace.is_some_and(|n| n.len() > MAX_NAME_BYTES)
+                    {
                         return Err(HostError::new(format!(
                             "api() query must be at most {MAX_QUERY_BYTES} bytes and namespace at most {MAX_NAME_BYTES}"
                         )));
@@ -123,7 +132,12 @@ impl ToolCatalog {
         Ok(answer.blocks.join("\n\n"))
     }
 
+    /// The namespace whose identifier `name` is; else every namespace it names in any spelling.
     fn find_namespaces(&self, name: &str) -> Vec<&Namespace> {
+        let exact: Vec<_> = self.namespaces().iter().filter(|n| n.id == literal(name)).collect();
+        if !exact.is_empty() {
+            return exact;
+        }
         let wanted = loose(name);
         self.namespaces().iter().filter(|n| namespace_spellings(n).contains(&wanted)).collect()
     }
@@ -131,6 +145,9 @@ impl ToolCatalog {
     /// The tool `name` names by its full path; else every tool whose path ends in it
     /// (`list` for `notes.list`, `github.get_me` for `mcp.github.get_me`).
     fn find_tools(&self, name: &str) -> Vec<&ToolEntry> {
+        if let Some(tool) = self.get(literal(name)) {
+            return vec![tool];
+        }
         let wanted = loose(name);
         let named: Vec<_> = self.entries().iter().filter(|e| tool_spellings(e).contains(&wanted)).collect();
         if !named.is_empty() {
@@ -160,9 +177,9 @@ struct Answer<'a> {
     stopped: bool,
 }
 
-fn all_signatures(entry: &ToolEntry, detail: Detail) -> String {
+fn all_signatures(entry: &ToolEntry, detail: Detail, stop: &dyn Fn() -> bool) -> String {
     let name = format!("tools.{}", entry.id());
-    entry.signatures().map(|sig| signature(&sig, &name, detail)).collect::<Vec<_>>().join("\n")
+    entry.signatures().map(|sig| signature(sig, &name, detail, stop)).collect::<Vec<_>>().join("\n")
 }
 
 /// `// <namespace>` and its instructions, the first time an answer mentions the namespace.
@@ -194,16 +211,15 @@ impl<'a> Answer<'a> {
     }
 
     fn name(&mut self, name: &str) {
-        // A spelling that is exactly a tool's or namespace's identifier beats any looser reading,
-        // so no source name or alias can take over a name another tool is called by.
-        let wanted = loose(name);
+        // A name that is exactly a tool's or a namespace's identifier is that one and nothing
+        // else; only a name that matches no identifier is read loosely.
         let catalog = self.catalog;
-        let exact: Vec<&ToolEntry> = catalog.entries().iter().filter(|e| loose(e.id()) == wanted).collect();
-        if !exact.is_empty() {
-            self.tools(&exact);
+        let literal = literal(name);
+        if let Some(tool) = catalog.get(literal) {
+            self.tools(&[tool]);
             return;
         }
-        if let Some(namespace) = catalog.namespaces().iter().find(|n| loose(&n.id) == wanted) {
+        if let Some(namespace) = catalog.namespaces().iter().find(|n| n.id == literal) {
             self.namespace_view(namespace);
             return;
         }
@@ -229,7 +245,7 @@ impl<'a> Answer<'a> {
             .iter()
             .map(|tool| {
                 let head = header(self.catalog, &mut self.headers, tool.namespace_id());
-                [head, all_signatures(tool, Detail::Full)]
+                [head, all_signatures(tool, Detail::Full, self.stop)]
                     .into_iter()
                     .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>()
@@ -282,7 +298,7 @@ impl<'a> Answer<'a> {
                 self.stopped = true;
                 return false;
             }
-            let text = all_signatures(tool, detail);
+            let text = all_signatures(tool, detail, self.stop);
             size += text.chars().count() + 1;
             if size > NAMESPACE_BUDGET {
                 return false;
@@ -335,7 +351,7 @@ impl<'a> Answer<'a> {
                 if !head.is_empty() {
                     lines.push(head);
                 }
-                lines.push(all_signatures(tool, Detail::Hit));
+                lines.push(all_signatures(tool, Detail::Hit, self.stop));
             } else {
                 lines.push(brief(tool));
             }
@@ -368,7 +384,7 @@ impl<'a> Answer<'a> {
             documents.push({
                 let text: Vec<_> = tool
                     .signatures()
-                    .map(|sig| tool_search_text(&sig.description, &sig.input_schema))
+                    .map(|sig| tool_search_text(sig.description, sig.input_schema))
                     .collect();
                 let namespace_text = match within {
                     None => catalog
