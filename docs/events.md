@@ -30,7 +30,7 @@ answer streams), per script a `script_start`, its `host_call`s, a `script_end`, 
 | `script_end` | `index`, `ok`, `duration_ms`, `error` (first line, redacted, or null) | The script ended. |
 | `budget_exceeded` | `used`, `limit` | The token budget is used up; the task ends with exit code 3. |
 | `warning` | `message` | A problem that does not stop the task (session log or audit log cannot be written). |
-| `final_answer` | `text` | The model's final answer (also for tasks that end in an error, if there is partial text). Not sent when empty. |
+| `final_answer` | `text` | The model's final answer (also for tasks that end in an error, if there is partial text). Not sent when empty or only whitespace. |
 | `error` | `message`, `exit_code` | The task failed (`exit_code` is the task's), or, in json mode, ader could not start (config error, missing credential, unknown provider, empty task) and `exit_code` is the process exit code. |
 | `task_end` | `exit` (`ok`, `error`, `budget_exceeded`, `cancelled`), `exit_code`, `turns`, `scripts`, `scripts_failed`, `usage` (totals), `cost_usd`, `cache_hit_rate`, `session` (path or null), `error` | Last event of a task. |
 
@@ -42,6 +42,7 @@ Notes:
   session log. `text_delta`, `final_answer` and provider error messages are the model's and the
   provider's own text; as in text mode, they are not filtered.
 - `time` is when the record was written, not when the call began.
+- Paths in records (`task_end.session`, `get_state.projectRoot`) are JSON strings; bytes that are not valid UTF-8 are replaced by U+FFFD.
 
 ## `--mode json`
 
@@ -67,9 +68,9 @@ the `id`. Responses and events can interleave; correlate by `id`.
 | Command | Fields | Response `data` | Behaviour |
 |---|---|---|---|
 | `prompt` | `message` (string, non-empty) | `{"disposition": "started"}` | Starts a task. The response means accepted; the task's events follow, tagged with this `id`, ending with `task_end`. |
-| `abort` | none | `{"aborted": true}` or `{"aborted": false}` when no task runs | Cancels the running task only, not the process. The response is sent after the task's `task_end` (exit `cancelled`, 130). |
+| `abort` | none | `{"aborted": true}` when the task ended cancelled, else `{"aborted": false}` (no task running, or the task finished before the abort took effect) | Cancels the running task only, not the process. If a task runs, the response is sent after its `task_end`. |
 | `get_state` | none | `{"model", "effort", "isStreaming", "promptId", "tasksRun", "projectRoot"}` | `model` is `provider/id`; `isStreaming` is true while a task runs, `promptId` its request id (or null). |
-| `shutdown` | none | `{}` | Cancels a running task, waits for its `task_end`, answers, and exits 0. |
+| `shutdown` | none | `{}` | Cancels a running task, waits for its `task_end`, answers, and exits 0. Every `shutdown` request received before exit is answered. |
 
 Response:
 
@@ -82,11 +83,16 @@ A failed response has `success: false`, a human `error` and a stable `code`:
 
 | `code` | When |
 |---|---|
-| `parse_error` | The line is not JSON, has no string `type`, or `id` is not a string. Sent with `command: "parse"` and no `id`. |
+| `parse_error` | The line is not JSON, has no string `type`, or `id` is present but not a string (`null` included). Sent with `command: "parse"` and no `id`. |
+| `line_too_long` | A line is over 1 MiB (1048576 bytes, line end excluded). It is discarded through its LF and answered once, with `command: "parse"`. |
 | `unsupported` | Unknown command (including draht commands ader does not have). |
 | `invalid_request` | `prompt` without a string `message`, or an empty one. |
 | `busy` | `prompt` while a task runs. |
 | `shutting_down` | `prompt` after `shutdown` or a signal. |
+
+Blank lines (empty or only whitespace) are ignored and get no response. Commands are read at most 16 ahead of the one being handled; beyond that ader stops reading stdin, so a client that does not read stdout is held back instead of growing ader's memory.
+
+A `task_end` is published only after the process is idle again: a command sent after reading it never sees `busy`, a stale `get_state` or a wrong `abort` answer.
 
 Closing stdin is an orderly shutdown: a running task finishes first, then ader exits 0.
 SIGINT and SIGTERM cancel the running task, write its `task_end` and exit 130; SIGHUP exits

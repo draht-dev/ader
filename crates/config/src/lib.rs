@@ -82,6 +82,20 @@ pub struct Config {
     pub allow: Allow,
     pub budget: Budget,
     pub hooks: Hooks,
+    /// Set when a project file was layered over a global one that limits paths. The path check
+    /// of the merge is lexical; whoever resolves paths (symlinks) must check the resolved
+    /// `allow` roots against this again each time it builds its host.
+    pub floor: Option<Floor>,
+}
+
+/// The path rules of the global file, as written there.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Floor {
+    /// The global file, for messages.
+    pub file: PathBuf,
+    /// `None` when the global file does not set the field.
+    pub read: Option<Vec<String>>,
+    pub write: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -134,6 +148,7 @@ impl Default for Config {
             allow: Allow { read: vec![".".into()], write: vec![".".into()], exec: Vec::new() },
             budget: Budget { max_file_kb: 1024, script_s: 60, tokens: 200_000, declaration_tokens: 1200 },
             hooks: Hooks { log: true, truncate_kb: 256, hint: true },
+            floor: None,
         }
     }
 }

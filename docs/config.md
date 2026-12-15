@@ -43,6 +43,8 @@ The effective value of a field both files set is the project's, which is known t
 strict as the global one. For lists this is the intersection in effect: the project list is a
 subset of the global one.
 
+The name comparison above cannot see symbolic links. A project entry `src/link` under the global `src` passes it even when `link` points outside. So the resolved paths are compared too, the way the tool host resolves every path (symlinks followed, also through parts that do not exist yet): every resolved project `allow.read` and `allow.write` root must lie inside a resolved global root, otherwise ader exits 2 at start, naming the field, the entry, where it resolves to and the global file. The same check runs again each time a task builds its tool host, so in rpc mode a directory swapped for a symlink between two prompts makes the next task fail with an error instead of widening access.
+
 Command-line flags (`--model`, `--effort`) apply after layering and are not constrained.
 
 ### Rules for keys that are not built yet
