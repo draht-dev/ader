@@ -8,11 +8,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use ader_engine::{CallContext, HostError};
-use ader_hooks::{is_secret_name, Redactor, TaskSpills, Violation, ViolationKind};
+use ader_hooks::{is_secret_name, Redactor, SpillBudget, TaskSpills, Violation, ViolationKind};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
 use rustix::process::{kill_process, kill_process_group, waitid, Pid, Signal, WaitId, WaitIdOptions};
@@ -31,31 +31,6 @@ const PIPE_GRACE: Duration = Duration::from_secs(2);
 /// Per stream, whatever `hooks.truncate_kb` says: past this the program is killed.
 const HARD_CAP_BYTES: u64 = 64 << 20;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
-/// Bytes all spill files of one task (one `ToolHost`) may use together.
-pub const DEFAULT_SPILL_BUDGET: u64 = 256 << 20;
-
-/// What is left of the disk space `exec` may use for spilled output.
-#[derive(Debug)]
-pub struct SpillBudget {
-    left: AtomicU64,
-}
-
-impl SpillBudget {
-    pub fn new(bytes: u64) -> Self {
-        Self { left: AtomicU64::new(bytes) }
-    }
-
-    /// Takes `bytes` if that many are left; all or nothing.
-    fn reserve(&self, bytes: u64) -> bool {
-        self.left.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(bytes)).is_ok()
-    }
-
-    fn release(&self, bytes: u64) {
-        let _ = self
-            .left
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| Some(left.saturating_add(bytes)));
-    }
-}
 
 pub const EXEC: Spec = Spec {
     function: "exec",
@@ -531,10 +506,12 @@ impl<'a> Stream<'a> {
             }
         }
         if !fits {
-            if let Some((_, path)) = self.spill.take() {
-                self.files.remove_file(&path);
+            // Space still held by a file that could not be deleted stays charged.
+            let removed = self.spill.take().is_none_or(|(_, path)| self.files.remove_file(&path));
+            let held = std::mem::take(&mut self.reserved);
+            if removed {
+                budget.release(held);
             }
-            budget.release(std::mem::take(&mut self.reserved));
         }
         let keep = self.head_cap.saturating_sub(self.head.len()).min(chunk.len());
         self.head.extend_from_slice(&chunk[..keep]);

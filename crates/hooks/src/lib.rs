@@ -15,9 +15,11 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 pub use audit::{now_rfc3339, AuditEntry, AuditLog, Outcome};
-pub use pipeline::{truncate_field, Call, Pipeline, TruncateField};
-pub use redact::{env_secrets, is_secret_name, Redactor, MARKER};
-pub use state::{open_nonblocking, open_regular, spill_dir, state_dir, TaskSpills};
+pub use pipeline::{truncate_field, truncate_field_until, Call, Pipeline, Prepared, TruncateField};
+pub use redact::{env_secrets, is_secret_name, KeyCollision, Redactor, MARKER};
+pub use state::{
+    open_nonblocking, open_regular, spill_dir, state_dir, SpillBudget, TaskSpills, DEFAULT_SPILL_BUDGET,
+};
 
 /// Why a host call was refused. Reaches the script as a thrown error with exactly these fields.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -266,6 +268,121 @@ mod tests {
         assert_eq!(small, json!({"s": "abc"}));
     }
 
+    #[test]
+    fn a_spill_stopped_between_chunks_deletes_its_file_and_refunds_the_budget() {
+        use std::cell::Cell;
+
+        let dir = tempfile::tempdir().unwrap();
+        let spills = TaskSpills::new(dir.path());
+        let size = 8 << 20;
+        spills.set_budget(size as u64);
+        let mut v = json!({"s": "z".repeat(size)});
+        let polls = Cell::new(0);
+        // Not stopped before the file exists; stopped on the third piece.
+        let stop = || {
+            polls.set(polls.get() + 1);
+            polls.get() > 3
+        };
+        let err = truncate_field_until(&mut v, "s", "", 1024, &spills, &stop).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+        assert!(polls.get() <= 5, "{} polls", polls.get());
+        assert_eq!(fs::read_dir(spills.path().unwrap()).unwrap().count(), 0);
+        assert!(spills.budget().reserve(size as u64), "the reservation was given back");
+    }
+
+    #[test]
+    fn a_result_is_cut_without_a_file_once_the_task_spill_budget_is_spent() {
+        let dir = tempfile::tempdir().unwrap();
+        let spills = TaskSpills::new(dir.path());
+        spills.set_budget(1 << 20);
+        let mut kept = 0;
+        for _ in 0..4 {
+            let mut v = json!({"s": "z".repeat(1 << 20)});
+            truncate_field(&mut v, "s", "", 1024, &spills).unwrap();
+            assert_eq!(v["truncated"], true);
+            kept += usize::from(v.get("full_output").is_some());
+        }
+        assert_eq!(kept, 1);
+        assert_eq!(fs::read_dir(spills.path().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn the_audit_function_field_is_redacted_on_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Call { function: "mcp.topsecret-value.go", log_args: Value::Null, truncate: &[] };
+        let _ = pipeline(dir.path(), 1).run(&c, || Ok(()), |()| Ok(()), |()| Ok(json!(1)));
+        let raw = fs::read_to_string(dir.path().join(".ader/audit.jsonl")).unwrap();
+        assert!(!raw.contains("topsecret-value") && raw.contains("mcp.[redacted].go"), "{raw}");
+    }
+
+    #[test]
+    fn a_descriptor_that_spells_a_secret_in_its_keys_is_refused_before_the_call_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        // A secret made of key characters passes the character check and must fail the key check.
+        let p = Pipeline::new(
+            dir.path(),
+            Redactor::new(["abcdefgh".to_string()]),
+            Some(AuditLog::new(dir.path())),
+            1,
+        );
+        let ran = RefCell::new(false);
+        for fields in [
+            [TruncateField { field: "out", prefix: "abcdefgh" }],
+            [TruncateField { field: "out", prefix: "bad-prefix" }],
+            [TruncateField { field: "", prefix: "" }],
+        ] {
+            let err = p
+                .run(
+                    &call(&fields),
+                    || Ok(()),
+                    |()| Ok(()),
+                    |()| {
+                        *ran.borrow_mut() = true;
+                        Ok(json!({"out": "x".repeat(5000)}))
+                    },
+                )
+                .unwrap_err();
+            assert!(err.message.contains("invalid truncation field"), "{}", err.message);
+        }
+        assert!(!*ran.borrow());
+        assert_eq!(log_lines(dir.path()).len(), 3);
+    }
+
+    #[test]
+    fn a_truncation_field_named_after_a_secret_is_still_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "key-topsecret-value";
+        let fields = [TruncateField { field: name, prefix: "" }];
+        let result = pipeline(dir.path(), 1)
+            .run(&call(&fields), || Ok(()), |()| Ok(()), |()| Ok(json!({ name: "z".repeat(222_222) })))
+            .unwrap();
+        let text = result.to_string();
+        assert!(!text.contains("topsecret-value") && text.len() < 4096, "{} bytes", text.len());
+        assert_eq!(result["truncated"], true);
+        assert_eq!(result["key-[redacted]"].as_str().unwrap().len(), 1024);
+    }
+
+    #[test]
+    fn a_panic_while_preparing_is_an_audited_error_and_nothing_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = RefCell::new(false);
+        let err = pipeline(dir.path(), 1)
+            .run_prepared::<()>(
+                "t.f",
+                || panic!("payload topsecret-value"),
+                || {
+                    *ran.borrow_mut() = true;
+                    Ok(())
+                },
+                |()| Ok(()),
+                |()| Ok(json!(1)),
+            )
+            .unwrap_err();
+        assert_eq!(err.message, "host function `t.f` panicked");
+        assert!(!*ran.borrow());
+        let lines = log_lines(dir.path());
+        assert_eq!((lines.len(), lines[0]["outcome"].clone()), (1, json!("error")));
+    }
     #[test]
     fn audit_log_disabled_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();

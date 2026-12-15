@@ -14,7 +14,7 @@ use ader_hooks::{env_secrets, now_rfc3339, state_dir, BudgetState, Redactor, Tok
 use ader_llm::{
     cost_usd, LlmError, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage,
 };
-use ader_tools::ToolHost;
+use ader_tools::{SanitizedCatalog, Source, ToolCatalog, ToolHost, ToolProvider};
 use serde_json::{json, Value};
 
 use crate::prompt::{Prefix, TOOL_NAME};
@@ -112,6 +112,8 @@ pub struct Agent {
     engine: Box<dyn Engine>,
     redactor: Redactor,
     spill_allowance: u64,
+    catalog: Arc<ToolCatalog>,
+    providers: Vec<(Source, Arc<dyn ToolProvider>)>,
 }
 
 #[derive(Default)]
@@ -147,7 +149,29 @@ impl Agent {
     /// Redacts the values of secret-looking environment variables, in tool output and in the
     /// session log.
     pub fn new(provider: Box<dyn Provider>, engine: Box<dyn Engine>) -> Self {
-        Self { provider, engine, redactor: Redactor::new(env_secrets()), spill_allowance: SPILL_ALLOWANCE }
+        Self {
+            provider,
+            engine,
+            redactor: Redactor::new(env_secrets()),
+            spill_allowance: SPILL_ALLOWANCE,
+            catalog: ToolCatalog::builtin(),
+            providers: Vec::new(),
+        }
+    }
+
+    /// The tools of this agent's tasks. One catalog renders the prompt prefix and decides what
+    /// scripts can call, so register extra namespaces (MCP, code graph) here.
+    #[must_use]
+    pub fn with_catalog(mut self, catalog: Arc<ToolCatalog>) -> Self {
+        self.catalog = catalog;
+        self
+    }
+
+    /// Runs the catalog's tools of `source` that are not built in.
+    #[must_use]
+    pub fn with_provider(mut self, source: Source, provider: Arc<dyn ToolProvider>) -> Self {
+        self.providers.push((source, provider));
+        self
     }
 
     pub fn with_redactor(mut self, redactor: Redactor) -> Self {
@@ -165,7 +189,19 @@ impl Agent {
     /// provider or script behaviour.
     pub fn run(&self, task: &Task, cancel: &AtomicBool, on_event: &mut dyn FnMut(Event)) -> Report {
         let started = Instant::now();
-        let prefix = Prefix::new(task.config);
+        // What the model and the audit log see of the tools is cleaned of secrets before the prefix is
+        // rendered and hashed; a tool name that contains one is refused, not shown.
+        // A task that was cancelled before it started skips that work and the catalog's checks:
+        // it sends no request, so the built-in prefix only fills the session header.
+        let (catalog, catalog_error) = if cancel.load(Ordering::Relaxed) {
+            (SanitizedCatalog::builtin(), None)
+        } else {
+            match self.catalog.sanitized(&self.redactor) {
+                Ok(catalog) => (Arc::new(catalog), None),
+                Err(e) => (SanitizedCatalog::builtin(), Some(e.to_string())),
+            }
+        };
+        let prefix = Prefix::with_catalog(task.config, &catalog);
         let model = model_id(&task.config.model.use_).to_owned();
 
         // Everything ader keeps in the project goes through `state_dir`, which refuses a
@@ -199,13 +235,17 @@ impl Agent {
                     "max_file_kb": task.config.budget.max_file_kb,
                     "script_s": task.config.budget.script_s,
                     "tokens": task.config.budget.tokens,
+                    "declaration_tokens": task.config.budget.declaration_tokens,
                     "hint": task.config.hooks.hint,
                 },
             }),
         );
 
         let mut stats = Stats::default();
-        let finish = self.drive(task, &prefix, &model, cancel, on_event, &mut session, &mut stats);
+        let finish = match catalog_error {
+            Some(e) => Finish::error(String::new(), format!("cannot use the tool catalog: {e}")),
+            None => self.drive(task, &prefix, &catalog, &model, cancel, on_event, &mut session, &mut stats),
+        };
 
         let cost = cost_usd(&model, &stats.usage);
         let hit_rate = cache_hit_rate(&stats.usage);
@@ -249,6 +289,7 @@ impl Agent {
         &self,
         task: &Task,
         prefix: &Prefix,
+        catalog: &Arc<SanitizedCatalog>,
         model: &str,
         cancel: &AtomicBool,
         on_event: &mut dyn FnMut(Event),
@@ -257,7 +298,15 @@ impl Agent {
     ) -> Finish {
         let config = task.config;
         let host = match ToolHost::new(task.project_root.to_path_buf(), config, self.redactor.clone()) {
-            Ok(host) => Arc::new(host),
+            Ok(host) => {
+                let host = match host.with_catalog(catalog.clone()) {
+                    Ok(host) => host,
+                    Err(e) => {
+                        return Finish::error(String::new(), format!("cannot use the tool catalog: {e}"))
+                    }
+                };
+                Arc::new(self.providers.iter().fold(host, |h, (s, p)| h.with_provider(s.clone(), p.clone())))
+            }
             Err(e) => {
                 return Finish::error(
                     String::new(),

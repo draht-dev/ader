@@ -88,6 +88,15 @@ fn partial_file_keeps_other_defaults() {
 }
 
 #[test]
+fn declaration_budget_accepts_zero_without_changing_the_task_budget() {
+    let c = parse("[budget]\ndeclaration_tokens = 0\n").unwrap();
+    assert_eq!(c.budget.declaration_tokens, 0);
+    assert_eq!(c.budget.tokens, Config::default().budget.tokens);
+    assert_at("budget.declaration_tokens = -1", Some(1), Some("budget.declaration_tokens"));
+    assert_at("budget.declaration_tokens = 'small'", Some(1), Some("budget.declaration_tokens"));
+}
+
+#[test]
 fn dotted_keys_and_path_normalization() {
     let c = parse("budget.tokens = 9\nallow.write = [\"./src/\", \"src\", \".\"]\n").expect("parse");
     assert_eq!(c.budget.tokens, 9);
