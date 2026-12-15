@@ -319,6 +319,15 @@ impl Layer {
     }
 }
 
+/// Every key the parser accepts, as `section.key`. The layering tests walk this list, so a key
+/// added to the parser cannot escape them.
+pub fn known_fields() -> Vec<String> {
+    SECTIONS
+        .iter()
+        .flat_map(|section| valid_keys(section).iter().map(move |key| format!("{section}.{key}")))
+        .collect()
+}
+
 fn valid_keys(section: &str) -> &'static [&'static str] {
     match section {
         "model" => MODEL_KEYS,

@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use ader_config::{global_config_file, Config, ConfigError, Layer};
+use ader_config::{global_config_file, Config, ConfigError};
 
 /// A global and a project file on disk.
 struct Setup {
@@ -104,6 +104,13 @@ const CASES: &[Case] = &[
         check: |c| assert_eq!(c.budget.tokens, 1000),
     },
     Case {
+        field: "budget.declaration_tokens",
+        global: "[budget]\ndeclaration_tokens = 100\n",
+        loosening: "[budget]\ndeclaration_tokens = 101\n",
+        narrowing: "[budget]\ndeclaration_tokens = 0\n",
+        check: |c| assert_eq!(c.budget.declaration_tokens, 0),
+    },
+    Case {
         field: "model.max_tokens",
         global: "[model]\nmax_tokens = 8000\n",
         loosening: "[model]\nmax_tokens = 8001\n",
@@ -169,16 +176,25 @@ fn model_choice_and_hint_are_free() {
 
 #[test]
 fn every_field_is_covered_by_a_case() {
-    let all = Layer::parse(
-        "[model]\nuse = \"a/b\"\neffort = \"low\"\nmax_tokens = 1\n[allow]\nread = []\nwrite = []\nexec = []\n\
-         [budget]\nmax_file_kb = 1\nscript_s = 1\ntokens = 1\n[hooks]\nlog = true\ntruncate_kb = 1\nhint = true\n",
-        Path::new("all.toml"),
-    )
-    .unwrap();
+    // The list the parser validates keys against, not a copy of it.
+    let known = ader_config::known_fields();
+    let fields: BTreeSet<&str> = known.iter().map(String::as_str).collect();
     let covered: BTreeSet<&str> =
         CASES.iter().map(|c| c.field).chain(FREE.iter().map(|(f, _, _)| *f)).collect();
-    let fields: BTreeSet<&str> = all.set.keys().map(String::as_str).collect();
     assert_eq!(fields, covered, "a config key has no layering case");
+}
+
+#[test]
+fn every_case_field_is_inherited_from_whichever_file_sets_it() {
+    for case in CASES {
+        let global = Config::parse(case.global, Path::new("global.toml")).unwrap();
+        let narrowing = Config::parse(case.narrowing, Path::new("ader.toml")).unwrap();
+        // Only the global file sets it, only the project file sets it: nothing else changes.
+        // (The recorded global path rules are the one difference, and are checked elsewhere.)
+        let merged = |global: &str, project: &str| Config { floor: None, ..load(global, project).unwrap() };
+        assert_eq!(merged(case.global, ""), global, "global only: {}", case.field);
+        assert_eq!(merged("", case.narrowing), narrowing, "project only: {}", case.field);
+    }
 }
 
 #[test]

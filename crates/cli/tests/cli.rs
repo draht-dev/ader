@@ -541,6 +541,17 @@ fn a_project_file_that_loosens_the_global_one_exits_two_naming_both_files() {
 }
 
 #[test]
+fn a_project_cannot_raise_the_declaration_budget_of_the_global_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join("ader.toml"), "[budget]\ndeclaration_tokens = 0\n").unwrap();
+    fs::write(dir.path().join("ader.toml"), "[budget]\ndeclaration_tokens = 1\n").unwrap();
+    let out = ader(dir.path()).env("ADER_CONFIG_HOME", home.path()).args(["-p", "task"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("budget.declaration_tokens"), "{}", stderr(&out));
+}
+
+#[test]
 fn the_global_file_applies_and_a_narrower_project_file_wins() {
     let dir = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
