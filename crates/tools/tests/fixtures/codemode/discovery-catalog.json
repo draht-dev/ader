@@ -1,0 +1,66 @@
+{
+  "namespaces": [
+    { "path": ["mcp", "github"], "description": "GitHub", "instructions": "Repositories are owner/name." },
+    { "path": ["billing"], "description": "Invoices", "aliases": ["money"] }
+  ],
+  "tools": [
+    {
+      "namespace": ["mcp", "github"],
+      "name": "get_release",
+      "description": "Get the latest release of a repository. Drafts are left out.",
+      "inputSchema": {
+        "type": "object",
+        "properties": { "repo": { "type": "string", "description": "Repository, e.g. octo/cat." } },
+        "required": ["repo"]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "content": {
+            "type": "array",
+            "items": {
+              "title": "McpContent",
+              "type": "object",
+              "properties": { "type": { "enum": ["text", "image"] }, "text": { "type": "string" } },
+              "required": ["type"]
+            }
+          },
+          "structuredContent": {
+            "type": "object",
+            "properties": {
+              "tag": { "type": "string" },
+              "author": { "type": "object", "properties": { "login": { "type": "string" } } }
+            }
+          }
+        },
+        "required": ["content"]
+      }
+    },
+    {
+      "namespace": ["mcp", "github"],
+      "name": "list_issues",
+      "description": "List issues of a repository.",
+      "inputSchema": {
+        "type": "object",
+        "properties": { "repo": { "type": "string" }, "state": { "enum": ["open", "closed"] } }
+      }
+    },
+    {
+      "namespace": ["billing"],
+      "name": "list_invoices",
+      "description": "List invoices of an account.\nPages hold 10; pass next_cursor for the next page.",
+      "inputSchema": {
+        "type": "object",
+        "properties": { "account": { "type": "string", "description": "Account slug" } },
+        "required": ["account"]
+      },
+      "outputSchema": { "type": "object", "properties": { "amount": { "type": "integer", "description": "Cents" } } }
+    },
+    {
+      "namespace": [],
+      "name": "read",
+      "description": "Read a file.",
+      "inputSchema": { "type": "object", "properties": { "path": { "type": "string" } } }
+    }
+  ]
+}
