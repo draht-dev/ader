@@ -59,9 +59,19 @@ the json and rpc events (`text_delta`, `final_answer`, `script_start`/`script_en
 that streams in pieces is masked too: ader holds back the last bytes of the streamed text until it is clear they do
 not start a key, and flushes them at the end. Provider error texts have the active key removed before they are built,
 and a base URL with userinfo, a query or a fragment is refused (and never quoted). Masking applies to string values,
-never to field names or other structure of a record. A key must be at least 16 bytes: a shorter one of the active
-provider is refused at start (for a keyless local server leave the variable unset), because it would mask ordinary
-text or even a field name of ader's own records. Other secret-looking variables are masked from 8 bytes. Programs started by `tools.exec` do not inherit any `*KEY*`/`*TOKEN*`/`*SECRET*`/
+never to field names or other structure of a record. Masking happens once, where text leaves the process: the cli writes
+stdout and stderr only through one sink (a test reads the sources for a write that bypasses it), the agent masks the
+whole outbound request (so a tool-call id is masked the same way in the call and in its result), the session and audit
+logs mask on write. Credentials that overlap or touch are one `[redacted]`. A key must be at least 16 bytes: any
+configured credential variable shorter than that, of any provider, active or not, is refused at start with the variable's
+name (for a keyless local server leave it unset; unset the variable of a provider you do not use), because it would mask
+ordinary text or even a word of ader's own records. The public constructors of the providers refuse a short key too.
+A launcher can hand the credentials over without putting them into ader's environment: with `ADER_CREDENTIALS_FD=<n>`
+ader reads NUL-terminated `NAME=value` entries from that inherited descriptor (the evals kit does). An entry that is
+cut off, or not `NAME=value`, ends the run with exit 1 before anything is sent. ader makes itself non-dumpable as the
+first thing it does, before it reads any argument. Limit: safe Rust cannot close a descriptor by number, so the drained
+pipe stays open in ader and is inherited by what ader starts (it holds nothing; `tools.exec` children get no
+credential in their environment either). Other secret-looking variables are masked from 8 bytes. Programs started by `tools.exec` do not inherit any `*KEY*`/`*TOKEN*`/`*SECRET*`/
 `*PASSWORD*` variable, nor `ANTHROPIC_*`, `OPENAI_*`, `OPENROUTER_*` or the proxy variables (`ALL_PROXY`,
 `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, either case). `OpenAi`'s `Debug` omits the key.
 

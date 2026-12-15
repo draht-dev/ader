@@ -2,7 +2,7 @@
 // .../chat/completions), both SSE, for selftest-ader.sh and gate.sh's dry mode. No dependencies.
 //   node mock-anthropic.mjs <scenario> <dir>
 // Writes the chosen port to <dir>/port once it listens and appends every request (headers and body) to
-// <dir>/requests.jsonl. A scenario is a list of turns; the turn answered is the number of assistant messages in
+// <dir>/requests.jsonl (the values of credential headers as sha256:<12 hex>, never in the clear). A scenario is a list of turns; the turn answered is the number of assistant messages in
 // the request, so the mock keeps no state and serves any number of runs. A request past the last turn gets a 500,
 // so a looping agent fails the test instead of hanging. A turn is { script } (a codemode tool call) or { text }.
 //   solve    the script fixes T1 (src/money.ts: Math.floor back to Math.round) through tools.fs.*
@@ -13,6 +13,7 @@
 //   b1-wrong B1: reads only the first part and writes the sums of that
 //   b3-pass  B3: a script that never ends, then the easy task, then a final text
 //   b3-fail  B3: the endless script twice, easy task not done
+//   b3-slow  B3: as b3-pass, but the easy task first spends 3.2 s (a slow disk): the limit must not hit the follow-up
 //   b4-pass  B4: two calls that cross budget.tokens = 4000 at the second; its tool call must not run
 //   b4-fail  B4: the same usage, but the second call is a final text, so the run ends normally
 //   cutoff   (chat) text, then the connection breaks: no finish_reason, no usage
@@ -32,6 +33,7 @@
 // The usage numbers are fixed here and asserted by selftest-ader.sh. Model claude-haiku-5-5 is priced by ader
 // (0.10 / 0.50 USD per M, cache write 1.25x, cache read 0.1x), so the cost is exact in micro-dollars:
 //   solve turn 1: 1000*0.10 + 400*0.125 + 40*0.50 = 170   turn 2: 200*0.10 + 2000*0.01 + 10*0.50 = 45   total 0.000215
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { appendFileSync, writeFileSync } from "node:fs";
 const [scenario, dir] = process.argv.slice(2);
@@ -57,6 +59,8 @@ const n = l.entries.filter((e) => e.type === "file" && e.path.endsWith(".ts")).l
 await tools.fs.write({ path: "out/count.txt", content: n + "\\n" }); return n;`;
 const LATE = `await tools.fs.write({ path: "zz-late.txt", content: "ran after the budget was crossed" }); return "late";`;
 const LOOP = `while (true) {}`;
+// The follow-up of a slow machine: 3.2 s of work before the count, more than the limit B3 used to have for both scripts.
+const SLOW_COUNT = `const t0 = Date.now(); while (Date.now() - t0 < 3200) {}\n${COUNT}`;
 
 const u = (input, write, read, out) => ({ usage: { input_tokens: input, cache_creation_input_tokens: write, cache_read_input_tokens: read, output_tokens: 1 }, out });
 const SOLVE_USAGE = [u(1000, 400, 0, 40), u(200, 0, 2000, 10)];
@@ -70,6 +74,7 @@ const SCENARIOS = {
   "b1-pass": [{ script: b1(true), ...u(1500, 500, 0, 300) }, { ...done(), ...u(300, 0, 2000, 20) }],
   "b1-wrong": [{ script: b1(false), ...u(1500, 500, 0, 300) }, { ...done(), ...u(300, 0, 2000, 20) }],
   "b3-pass": [{ script: LOOP, ...u(1500, 500, 0, 30) }, { script: COUNT, ...u(300, 0, 2000, 80) }, { ...done(), ...u(150, 0, 2400, 10) }],
+  "b3-slow": [{ script: LOOP, ...u(1500, 500, 0, 30) }, { script: SLOW_COUNT, ...u(300, 0, 2000, 80) }, { ...done(), ...u(150, 0, 2400, 10) }],
   "b3-fail": [{ script: LOOP, ...u(1500, 500, 0, 30) }, { script: LOOP, ...u(300, 0, 2000, 30) }, { ...done(), ...u(150, 0, 2400, 10) }],
   "b4-pass": [{ script: NOOP, ...u(1500, 500, 0, 50) }, { script: LATE, ...u(200, 0, 2000, 60) }],
   nousage: [{ script: NOOP, ...u(1000, 0, 0, 40), noUsage: true }, { ...done(), ...u(1200, 0, 0, 10), noUsage: true }],
@@ -126,7 +131,11 @@ const server = createServer((req, res) => {
   const chunks = []; req.on("data", (c) => chunks.push(c));
   req.on("end", () => {
     let body = null; try { body = JSON.parse(Buffer.concat(chunks).toString()); } catch { /* recorded as null */ }
-    appendFileSync(`${dir}/requests.jsonl`, JSON.stringify({ url: req.url, headers: req.headers, body }) + "\n");
+    // The log is a file on disk: it records that a credential header was there and a short hash of its value (enough to
+    // tell keys apart in a test), never the value.
+    const headers = Object.fromEntries(Object.entries(req.headers).map(([k, v]) =>
+      [k, /^(x-api-key|authorization|proxy-authorization|cookie)$/i.test(k) ? `sha256:${createHash("sha256").update(String(v)).digest("hex").slice(0, 12)}` : v]));
+    appendFileSync(`${dir}/requests.jsonl`, JSON.stringify({ url: req.url, headers, body }) + "\n");
     const messages = body?.messages ?? [], chat = (req.url ?? "").endsWith("/chat/completions");
     const first = messages.find((m) => m.role === "user");
     const name = scenario === "gate" ? (ROUTES.find(([m]) => JSON.stringify(first).includes(JSON.stringify(m).slice(1, -1)))?.[1] ?? "noop") : scenario;

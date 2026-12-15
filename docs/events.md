@@ -44,7 +44,9 @@ Notes:
   script errors also use the redaction of the audit log. A key split across `text_delta` events is masked:
   ader holds back the last bytes of a streaming text until they cannot start a key, so a delta can arrive
   later than the model wrote it, and the held-back bytes are flushed at the end of the response. Field names
-  are never redacted.
+  are never redacted, nor are the top-level `v` and `type` of a line (ader's own words). Every line passes one
+  sink before it is written, so ids ader echoes (`task_end.session`, an rpc request `id`) and startup errors that
+  quote the model string are masked as well. Credentials that overlap or touch become one `[redacted]`.
 - Usage. Unknown is not 0: a count the provider did not report is `null` in `turn.usage` and
   `task_end.usage`, as in the session log (OpenAI reports no cache writes, so `cache_write` is `null`;
   a server without usage gives four `null`; a call with only a total gives four `null`; Anthropic's `cache_read` and `cache_write` are `null` when the API left that count out). A measured zero stays `0`.
@@ -53,7 +55,7 @@ Notes:
 - Provider errors. `error.message`, `script_end.error` and the session log have the configured provider
   credentials (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`,
   `OPENAI_COMPAT_API_KEY`, as set and trimmed) replaced by `[redacted]`, wherever they occur (a key must be at
-  least 16 bytes; ader refuses to start with a shorter key for the active provider, and a keyless local server
+  least 16 bytes; ader refuses to start with a shorter one of any provider, active or not, and a keyless local server
   leaves the variable unset).
 - `time` is when the record was written, not when the call began.
 - Paths in records (`task_end.session`, `get_state.projectRoot`) are JSON strings; bytes that are not valid UTF-8 are replaced by U+FFFD.

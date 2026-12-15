@@ -26,7 +26,8 @@
 # BUDGET STOP, exit 2, stop column metrics_error. The first thing run.sh does is move the caller's provider credentials out of its
 # environment (lib/provider-env.sh: kit_enter), so no project command finds them in /proc/<pid>/environ of an ancestor.
 set -uo pipefail
-KIT="$(cd "$(dirname "$0")" && pwd)"; export KIT
+# Builtins only: nothing external may run before kit_enter has taken the credentials out of the environment.
+case $0 in */*) KIT="${0%/*}";; *) KIT=.;; esac; KIT="$(cd "$KIT" && pwd)"; export KIT
 # First command: the caller's provider credentials leave this process's environment and arguments (lib/provider-env.sh).
 . "$KIT/lib/provider-env.sh"; kit_enter "$0" "${1-}" "$@"
 DRAHT="${DRAHT:-$KIT/tools/node_modules/.bin/draht}"
@@ -109,7 +110,7 @@ for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
   # Headless runs cannot answer approvals. draht asks for codemode itself by default, so allow it;
   # every tool call inside a script still passes the same gate as in std mode.
   case $m in code*) printf "rules:\n  - tool: codemode\n    action: allow\n" > "$W/.draht/permissions.yml";; esac
-  (cd "$W" && agent_run 900 "$DRAHT" --no-session --no-mcp --mode json -a --model "$MODEL" --tools "$TOOLS" ${EXTRA[@]+"${EXTRA[@]}"} -p "$(cat "$KIT/tasks/$t/prompt.txt")" > "$EV" 2> "$OUT/$ID.err" < /dev/null);;
+  (cd "$W" && agent_run_env 900 "$DRAHT" --no-session --no-mcp --mode json -a --model "$MODEL" --tools "$TOOLS" ${EXTRA[@]+"${EXTRA[@]}"} -p "$(cat "$KIT/tasks/$t/prompt.txt")" > "$EV" 2> "$OUT/$ID.err" < /dev/null);;
   esac
   WALL=$(node -e "console.log((($(date +%s.%N))-($S)).toFixed(1))")
   CHECK_ENV=(${B4_MAX_WALL_S+B4_MAX_WALL_S="$B4_MAX_WALL_S"}); case $m in ader|ader0) CHECK_ENV+=(ADER_SESSION="$EV" ADER_AUDIT="$OUT/$ID.audit.jsonl" ADER_FINAL="$OUT/$ID.out");; esac

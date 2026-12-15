@@ -5,7 +5,8 @@
 # Exits 1 if a strict verdict changes: recorded PASS must stay PASS, recorded FAIL may become FAIL or
 # SCRATCH, recorded SCRATCH must stay SCRATCH.
 set -uo pipefail
-KIT="$(cd "$(dirname "$0")" && pwd)"; export KIT
+# Builtins only: nothing external may run before kit_enter has taken the credentials out of the environment.
+case $0 in */*) KIT="${0%/*}";; *) KIT=.;; esac; KIT="$(cd "$KIT" && pwd)"; export KIT
 . "$KIT/lib/provider-env.sh"; kit_enter "$0" "" "$@"   # no model, no credentials: the caller's leave this process's environment
 W="${SPIKE_WORK:-${TMPDIR:-/tmp}/ader-spike0}/rescore"; bad=0
 clean_env_args   # CLEAN_ENV: the task setup, git apply and the checks run project code, so they get no provider credentials

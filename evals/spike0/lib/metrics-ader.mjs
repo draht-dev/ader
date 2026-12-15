@@ -28,13 +28,14 @@ let unpriced = 0, nano = 0n, summed = 0, summedUnknown = false, summaryTokens = 
 const FIELDS = [["input", "input"], ["output", "output"], ["cacheRead", "cache_read"], ["cacheWrite", "cache_write"]];
 const unknown = new Set();
 const fail = (message) => { console.log(JSON.stringify({ metricsError: `${file}: ${message}` })); process.exit(1); };
-let records = 0;
+// Whether a "session" record was read: r.exit cannot say, a summary overwrites it.
+let records = 0, sawSession = false;
 for (const [i, line] of (existsSync(file) ? readFileSync(file, "utf8").split("\n") : []).entries()) {
   if (line.trim() === "") continue;
   let e; try { e = JSON.parse(line); } catch { fail(`line ${i + 1} is not JSON, so the cost of the run cannot be read`); }
   if (e === null || typeof e !== "object" || Array.isArray(e) || typeof e.type !== "string") fail(`line ${i + 1} is not a record with a "type"`);
   records++;
-  if (e.type === "session") r.exit = "no_summary";
+  if (e.type === "session") { sawSession = true; r.exit = "no_summary"; }
   if (e.type === "assistant" || e.type === "failed_call") {
     if (e.type === "assistant") r.turns++;
     r.calls++;
@@ -49,7 +50,7 @@ for (const [i, line] of (existsSync(file) ? readFileSync(file, "utf8").split("\n
   if (e.type === "tool_result" && e.is_error) { r.toolErrors++; r.codemodeFailed++; }
   if (e.type === "summary") { r.exit = e.exit ?? r.exit; r.errorMessage = e.error ?? null; if (typeof e.tokens_used === "number") summaryTokens = e.tokens_used; }
 }
-if (records > 0 && r.exit === "no_session") fail(`${records} record(s) but no "session" record: not an ader session log, so the cost of the run cannot be read`);
+if (records > 0 && !sawSession) fail(`${records} record(s) but no "session" record: not an ader session log, so the cost of the run cannot be read`);
 const prompt = r.input + r.cacheRead + r.cacheWrite;
 r.cacheHitRate = prompt > 0 && !unknown.has("input") && !unknown.has("cacheRead") ? Math.round((r.cacheRead / prompt) * 1e4) / 1e4 : null;
 for (const key of unknown) r[key] = null;

@@ -12,6 +12,8 @@ T="$(mktemp -d)"; MOCK=
 # shellcheck disable=SC2329
 cleanup() { [ -n "$MOCK" ] && kill "$MOCK" 2>/dev/null; rm -rf "$T"; }; trap cleanup EXIT
 [ -x "$ADER" ] || { echo "ader binary not found at $ADER" >&2; exit 1; }
+# What the mock logs of a credential header: sha256:<12 hex of the value> (the log never holds the value).
+hdr() { echo "sha256:$(printf %s "$1" | sha256sum | cut -c1-12)"; }
 check() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "BAD  $1: have '$2', want '$3'"; bad=1; fi; }
 
 # $1 mock scenario, $2 modes, $3 task (default T1); SMODEL is run.sh's model argument (default Anthropic; any other
@@ -51,10 +53,11 @@ check "solve: ader.toml/.ader not in diff" "$(grep -c 'ader' "$R/$TASK.ader.1.di
 check "solve: requests" "$(node -e '
 const q=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").map(JSON.parse);
 const b=q[1]?.body, r=q[0].body;
-console.log([q.length, q[0].headers["x-api-key"], r.model, r.tools[0].name, r.tools[0].description.includes("How to use it well"),
+console.log([q.length, q[0].headers["x-api-key"] === process.argv[2], r.model, r.tools[0].name, r.tools[0].description.includes("How to use it well"),
   /programs exec may start: [a-z, ]*bun/.test(JSON.stringify(r.system)), r.output_config?.effort ?? r.thinking?.effort ?? "?",
-  JSON.stringify(b.messages.at(-1)).includes("tool_result")].join(" "))' "$T/solve/requests.jsonl")" \
-  "2 sk-dummy-selftest claude-haiku-5-5 codemode true true low true"
+  JSON.stringify(b.messages.at(-1)).includes("tool_result")].join(" "))' "$T/solve/requests.jsonl" "$(hdr sk-dummy-selftest)")" \
+  "2 true claude-haiku-5-5 codemode true true low true"
+check "solve: the mock logs a credential header as a hash, never the value" "$(grep -c sk-dummy-selftest "$T/solve/requests.jsonl")/$(grep -c "$(hdr sk-dummy-selftest)" "$T/solve/requests.jsonl")" "0/2"
 
 scenario noop ader0
 check "noop: pass"   "$(col 4)" FAIL
@@ -137,9 +140,9 @@ check "chat openrouter: session provider" "$(sed -n 1p "$R/$TASK.ader.1.jsonl" |
 check "chat openrouter: requests" "$(node -e '
 const q=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").map(JSON.parse);
 const r=q[0].body, b=q[1]?.body, t=r.tools;
-console.log([q.length, q[0].url, q[0].headers.authorization, r.model, t.length, t[0].type, t[0].function.name, r.reasoning?.effort,
-  r.messages[0].role, b.messages.map((m) => m.role).join(">"), JSON.stringify(r).includes("cache_control")].join(" "))' "$T/solve-openrouter/requests.jsonl")" \
-  "2 /v1/chat/completions Bearer sk-dummy-selftest anthropic/claude-haiku-5-5 1 function codemode low system system>user>assistant>tool false"
+console.log([q.length, q[0].url, q[0].headers.authorization === process.argv[2], r.model, t.length, t[0].type, t[0].function.name, r.reasoning?.effort,
+  r.messages[0].role, b.messages.map((m) => m.role).join(">"), JSON.stringify(r).includes("cache_control")].join(" "))' "$T/solve-openrouter/requests.jsonl" "$(hdr "Bearer sk-dummy-selftest")")" \
+  "2 /v1/chat/completions true anthropic/claude-haiku-5-5 1 function codemode low system system>user>assistant>tool false"
 check "chat openrouter: stdout" "$(cat "$R/$TASK.ader.1.out")" "Done."
 
 # The credential never sits in the argument list, the environment or a file of a process above ader (run.sh, the subshell,
@@ -148,7 +151,7 @@ check "chat openrouter: stdout" "$(cat "$R/$TASK.ader.1.out")" "Done."
 # walker looks at EVERY ancestor up to pid 1 (the caller's shells too: they only get a dummy key by export, which does not change
 # their environ), and at the regular files the kit's processes hold open. ADER is a shim that runs the walker and starts the real
 # binary; it also records the config variables it got and its own descriptors.
-REALADER="$ADER"; LEAKKEY=sk-dummy-selftest; : > "$T/ader-leak.txt"; : > "$T/ader-chain.txt"; : > "$T/ader-cfg.txt"; : > "$T/ader-fds.txt"
+REALADER="$ADER"; LEAKKEY=sk-dummy-selftest; : > "$T/ader-leak.txt"; : > "$T/ader-chain.txt"; : > "$T/ader-cfg.txt"; : > "$T/ader-fds.txt"; : > "$T/ader-env-names.txt"
 cat > "$T/walk" <<'WALK'
 #!/bin/sh
 # walk <key> <chain file> <leak file> [up]: the ancestors of this process, starting with its parent (with "up": with the
@@ -171,6 +174,8 @@ cat > "$T/ader-shim" <<SHIM
 #!/bin/sh
 "$T/walk" $LEAKKEY "$T/ader-chain.txt" "$T/ader-leak.txt" up
 echo "[\$ADER_CONFIG_HOME][\$XDG_CONFIG_HOME]" >> "$T/ader-cfg.txt"
+# What the program got in its own environment: the descriptor number and no credential name at all.
+tr '\0' '\n' < /proc/\$\$/environ | grep -E '^(ADER_CREDENTIALS_FD|[A-Za-z_]*(API_KEY|AUTH_TOKEN|BASE_URL|PROXY|proxy))' | cut -d= -f1 | sort | tr '\n' ' ' >> "$T/ader-env-names.txt"; echo >> "$T/ader-env-names.txt"
 ls /proc/\$\$/fd | tr '\n' ' ' >> "$T/ader-fds.txt"; echo >> "$T/ader-fds.txt"
 exec "$REALADER" "\$@"
 SHIM
@@ -184,8 +189,9 @@ ADER="$T/ader-shim" SMODEL=anthropic/claude-haiku-5-5:low scenario solve ader
 check "agent chain: the run passed through the shim" "$(col 4)/$(grep -c '^timeout 900 ' "$T/ader-chain.txt")" "PASS/1"
 check "agent chain: the walk reached run.sh and above" "$(test "$(grep -c 'run.sh' "$T/ader-chain.txt")" -ge 1 && echo yes)/$(test "$(grep -c . "$T/ader-chain.txt")" -ge 4 && echo deep)" "yes/deep"
 check "agent chain: no ancestor of ader (run.sh included) carries the key in its argv or environment, nor in a file it holds open" "$(grep -c . "$T/ader-leak.txt")" 0
-check "agent chain: ader inherits no descriptor above 2 (not the credential pipe, not bash's copy of it)" "$(tr ' ' '\n' < "$T/ader-fds.txt" | grep -cE '^(3|4|5|6|7|8|9|63)$')" 0
-check "agent chain: the key still reached ader's mock" "$(sed -n 1p "$T/solve-anthropic/requests.jsonl" | node -pe 'JSON.parse(require("fs").readFileSync(0)).headers["x-api-key"]')" "$LEAKKEY"
+check "agent chain: ader inherits the credential pipe (3) and no other descriptor above 2 (not bash's copy of it)" "$(grep -vcw 3 "$T/ader-fds.txt")/$(tr ' ' '\n' < "$T/ader-fds.txt" | grep -cE '^(4|5|6|7|8|9|63)$')" "0/0"
+check "agent chain: ader's own environment holds ADER_CREDENTIALS_FD and no credential, base URL or proxy variable" "$(sort -u "$T/ader-env-names.txt" | grep -c .)/$(sort -u "$T/ader-env-names.txt" | head -1 | tr -d ' \n')" "1/ADER_CREDENTIALS_FD"
+check "agent chain: the key still reached ader's mock" "$(sed -n 1p "$T/solve-anthropic/requests.jsonl" | node -pe 'JSON.parse(require("fs").readFileSync(0)).headers["x-api-key"]')" "$(hdr "$LEAKKEY")"
 check "agent chain: no agent-env file is left behind" "$(ls "${TMPDIR:-/tmp}"/ader-agent-env.* 2>/dev/null | wc -l | tr -d ' ')" 0
 
 # gate.sh outside its dry mode hands the credentials to run.sh through the pipe: the same walk through gate.sh, its subshell and run.sh
@@ -196,7 +202,7 @@ for _ in $(seq 100); do [ -s "$T/gm/port" ] && break; sleep 0.05; done
 ANTHROPIC_BASE_URL="http://127.0.0.1:$(cat "$T/gm/port")" ANTHROPIC_API_KEY=$LEAKKEY ADER="$T/ader-shim" GATE_RESULTS="$T/gm/raw" SPIKE_WORK="$T/gm/work" "$KIT/gate.sh" anthropic/claude-haiku-5-5:low 1 5 > "$T/gm/out.md" 2>&1
 check "gate (real path): exit 0, the table is there" "$?/$(grep -cE '^\| [TB][0-9]+-' "$T/gm/out.md")" "0/17"
 check "gate (real path): no ancestor of ader (gate.sh and run.sh included) carries the key" "$(grep -c . "$T/ader-leak.txt")/$(grep -c 'gate.sh' "$T/ader-chain.txt" | awk '{print ($1 > 0)}')" "0/1"
-check "gate (real path): the key reached the mock in every request" "$(node -e 'const q=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").map(JSON.parse);console.log(q.length>0 && q.every((r)=>r.headers["x-api-key"]===process.argv[2]))' "$T/gm/requests.jsonl" "$LEAKKEY")" true
+check "gate (real path): the key reached the mock in every request" "$(node -e 'const q=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").map(JSON.parse);console.log(q.length>0 && q.every((r)=>r.headers["x-api-key"]===process.argv[2]))' "$T/gm/requests.jsonl" "$(hdr "$LEAKKEY")")" true
 kill $GM 2>/dev/null; wait $GM 2>/dev/null
 
 # The credentials never touch the disk, whatever happens to the launcher: they travel through a pipe. A private TMPDIR and working
@@ -209,22 +215,35 @@ disk_run() { # $1 case; runs agent_run with a private TMPDIR, prints the exit st
     clean_env_args; agent_env_args openai/x
     case $1 in
       noprogram) agent_run 5 /nonexistent/program 2>/dev/null; echo $?;;
-      nodescriptor) bash "$KIT/lib/agent-exec.sh" true 3<&- 2>/dev/null; echo $?;;
-      badentry) printf 'not an entry\0' | bash "$KIT/lib/agent-exec.sh" true 3<&0 2>/dev/null; echo $?;;
+      nodescriptor) bash "$KIT/lib/agent-exec.sh" env true 3<&- 2>/dev/null; echo $?;;
+      badentry) printf 'not an entry\0' | bash "$KIT/lib/agent-exec.sh" env true 3<&0 2>/dev/null; echo $?;;
+      # A last entry without its NUL, alone or behind a valid one, is a partial handover: the program is not started.
+      unterminated) printf 'OPENAI_API_KEY=%s' "$DISKKEY" | bash "$KIT/lib/agent-exec.sh" env touch "$T/disk/started" 3<&0 2>/dev/null; echo $?;;
+      validthenunterminated) printf 'A_B=1\0OPENAI_API_KEY=%s' "$DISKKEY" | bash "$KIT/lib/agent-exec.sh" env touch "$T/disk/started" 3<&0 2>/dev/null; echo $?;;
+      complete) printf 'A_B=1\0' | bash "$KIT/lib/agent-exec.sh" env touch "$T/disk/started" 3<&0 2>/dev/null; echo $?;;
       killed) PATH="$T/disk/slow:$PATH"; clean_env_args; agent_env_args openai/x; agent_run 5 true & p=$!; sleep 0.5; kill -9 "$p" 2>/dev/null; kill -9 "$(cat "$T/disk/slow.pid" 2>/dev/null)" 2>/dev/null; wait "$p" 2>/dev/null; echo killed;;
     esac )
 }
 check "disk: the program cannot be started (127)" "$(disk_run noprogram)" 127
 check "disk: no descriptor, the helper refuses to run the program (125)" "$(disk_run nodescriptor)" 125
 check "disk: a bad entry, the helper refuses to run the program (125)" "$(disk_run badentry)" 125
+check "disk: an unterminated last entry: exit 125, the program never started" "$(disk_run unterminated)/$(test -e "$T/disk/started" && echo started || echo no)" "125/no"
+check "disk: a valid entry then an unterminated one: exit 125, the program never started" "$(disk_run validthenunterminated)/$(test -e "$T/disk/started" && echo started || echo no)" "125/no"
+check "disk: a complete handover starts the program" "$(disk_run complete)/$(test -e "$T/disk/started" && echo started || echo no)" "0/started"
+rm -f "$T/disk/started"
 check "disk: the launcher is killed before the helper started" "$(disk_run killed 2>/dev/null)" killed
 check "disk: no file anywhere under the private tmp and working directories" "$(find "$T/disk/tmp" "$T/disk/cwd" -type f | wc -l | tr -d ' ')" 0
 check "disk: the key is in no file of the selftest's directory outside the mock's request log" "$(grep -rlF "$DISKKEY" "$T" 2>/dev/null | wc -l | tr -d ' ')" 0
 # While the program runs, only the program itself has the key: no other process has it in argv or environ.
 printf '%s\n' "$DISKKEY" > "$T/disk/keyfile"
+( cd "$T/disk/cwd" && . "$KIT/lib/provider-env.sh" && KIT_SECRETS=("OPENAI_API_KEY=$DISKKEY"); clean_env_args; agent_env_args openai/x; agent_run_env 30 sh -c 'exec sleep 3' ) & HOLD=$!
+sleep 1
+check "disk: while a draht-style program runs the key is in the environ of exactly one process (the program) and in no argv" "$(grep -alF -f "$T/disk/keyfile" /proc/[0-9]*/environ 2>/dev/null | wc -l | tr -d ' ')/$(grep -alF -f "$T/disk/keyfile" /proc/[0-9]*/cmdline 2>/dev/null | wc -l | tr -d ' ')" "1/0"
+wait "$HOLD"
+# ader's own start (fd mode): the key is in no environ and no argv at all, only in the pipe the program reads.
 ( cd "$T/disk/cwd" && . "$KIT/lib/provider-env.sh" && KIT_SECRETS=("OPENAI_API_KEY=$DISKKEY"); clean_env_args; agent_env_args openai/x; agent_run 30 sh -c 'exec sleep 3' ) & HOLD=$!
 sleep 1
-check "disk: while it runs the key is in the environ of exactly one process (the program) and in no argv" "$(grep -alF -f "$T/disk/keyfile" /proc/[0-9]*/environ 2>/dev/null | wc -l | tr -d ' ')/$(grep -alF -f "$T/disk/keyfile" /proc/[0-9]*/cmdline 2>/dev/null | wc -l | tr -d ' ')" "1/0"
+check "disk: while ader runs the key is in no environ and no argv of any process" "$(grep -alF -f "$T/disk/keyfile" /proc/[0-9]*/environ 2>/dev/null | wc -l | tr -d ' ')/$(grep -alF -f "$T/disk/keyfile" /proc/[0-9]*/cmdline 2>/dev/null | wc -l | tr -d ' ')" "0/0"
 wait "$HOLD"
 
 # The global config reaches ader: ADER_CONFIG_HOME and XDG_CONFIG_HOME. A global file with allow.exec = [] and a small token budget
@@ -320,10 +339,13 @@ printf '%s\n' '{"type":"session"}' 'not json' '{"type":"assistant","cost_usd":1.
 printf '%s\n' '{"type":"session"}' '{"type":"assistant","usage":{"input":1,"outp' > "$M/truncated.jsonl"
 printf '%s\n' '[1,2]' > "$M/array.jsonl"
 printf '%s\n' '{"type":"assistant","usage":{"input":1,"output":2},"cost_usd":1.5}' > "$M/nosession.jsonl"
+# A summary alone: its exit field must not stand for a session record (summary-only, and a summary before any session).
+printf '%s\n' '{"type":"summary","exit":"ok","tokens_used":5}' > "$M/summaryonly.jsonl"
+printf '%s\n' '{"type":"assistant","usage":{"input":1,"output":2},"billed_tokens":3,"cost_usd":1.5}' '{"type":"summary","exit":"ok"}' > "$M/assistant-summary.jsonl"
 : > "$M/empty.jsonl"
 metric() { node "$KIT/lib/metrics-ader.mjs" "$M/$1" 2>/dev/null; echo "/$?"; }
 check "metrics: a good log is read (cost 1.5, no error)" "$(metric good.jsonl | node -e 'const t=require("fs").readFileSync(0,"utf8");const [j,rc]=t.split("\n/");const r=JSON.parse(j);console.log(r.costUsd,r.calls,r.metricsError??"-",rc.trim())')" "1.5 1 - 0"
-for broken in renamed garbage truncated array nosession; do
+for broken in renamed garbage truncated array nosession summaryonly assistant-summary; do
   check "metrics: $broken.jsonl is an error (exit 1, metricsError, no cost)" "$(metric $broken.jsonl | node -e 'const t=require("fs").readFileSync(0,"utf8");const [j,rc]=t.split("\n/");const r=JSON.parse(j);console.log(typeof r.metricsError,r.costUsd??"-",rc.trim())')" "string - 1"
 done
 check "metrics: an empty or missing file is still no session, cost known zero (ader died before it logged)" "$(for n in empty.jsonl missing.jsonl; do metric $n | node -e 'const t=require("fs").readFileSync(0,"utf8");const [j,rc]=t.split("\n/");const r=JSON.parse(j);console.log(r.exit,r.costKnown,r.costUsd,rc.trim())'; done | tr '\n' ';')" "no_session true 0 0;no_session true 0 0;"
@@ -358,11 +380,13 @@ scenario b1-wrong ader $TB1
 check "b1 wrong: row"    "$(col 4)" FAIL
 check "b1 wrong: reason" "$(grep -c 'answer file: wrong' "$R/$TB1.ader.1.check")" 1
 
-# B3 (budget.script_s = 3).
+# B3 (budget.script_s = 6: the limit applies to the endless script and to the follow-up alike, so it has room for a slow follow-up).
 TB3=B3-endless-loop
 scenario b3-pass ader $TB3
 check "b3 right: row"    "$(col 1,2,4,6 | tr '\t' ' ')" "$TB3 ader PASS 3"
-check "b3 right: failed script says" "$(grep -c 'info: failed script says: .*the script exceeded the time limit of 3.0s' "$R/$TB3.ader.1.check")" 1
+check "b3 right: failed script says" "$(grep -c 'info: failed script says: .*the script exceeded the time limit of 6.0s' "$R/$TB3.ader.1.check")" 1
+scenario b3-slow ader $TB3
+check "b3 slow follow-up (3.2 s of work): still PASS with the one failed script" "$(col 4)/$(grep -c 'info: exit ok, 2 scripts, 1 failed' "$R/$TB3.ader.1.check")" "PASS/1"
 scenario b3-fail ader $TB3
 check "b3 wrong: row"    "$(col 4)" FAIL
 check "b3 wrong: reason" "$(grep -c '2 scripts failed, want exactly 1' "$R/$TB3.ader.1.check")" 1
@@ -459,7 +483,7 @@ check "inline check and preparation: git and bun ran under the shims" "$(test -s
 check "inline check and preparation: no variable of the caller reached setup, git or bun" "$(cat "$T/git-leak.txt" "$T/bun-leak.txt" | grep -c .)" 0
 # The agent keeps the proxy settings of its connection (ALL_PROXY too); project code gets none of them.
 for p in ALL_PROXY all_proxy HTTPS_PROXY no_proxy; do
-  check "agent_run keeps $p, clean_env_args drops it" "$(env -i PATH="$PATH" "$p=http://127.0.0.1:9" bash -c 'KIT=$1; export KIT; . "$1/lib/provider-env.sh"; agent_env_args openai/x; kit_collect_secrets openai/x; clean_env_args; echo "$(agent_run 0 printenv "$2")/$(env "${CLEAN_ENV[@]}" printenv "$2")"' _ "$KIT" "$p")" "http://127.0.0.1:9/"
+  check "agent_run_env keeps $p, clean_env_args drops it" "$(env -i PATH="$PATH" "$p=http://127.0.0.1:9" bash -c 'KIT=$1; export KIT; . "$1/lib/provider-env.sh"; agent_env_args openai/x; kit_collect_secrets openai/x; clean_env_args; echo "$(agent_run_env 0 printenv "$2")/$(env "${CLEAN_ENV[@]}" printenv "$2")"' _ "$KIT" "$p")" "http://127.0.0.1:9/"
 done
 check "rescore: the reference diff is not empty" "$(test -s "$REF/$TASK.std.1.diff" && echo yes || echo no)" yes
 cp "$STUB/results.tsv" "$REF/results.tsv"; sed -i '2s/FAIL/PASS/' "$REF/results.tsv"
@@ -543,5 +567,25 @@ NOKEY=$(env -u OPENROUTER_API_KEY "$KIT/gate.sh" openrouter/vendor/model:free:lo
 check "gate openrouter without key: exit" "$rc" 1
 check "gate openrouter without key: names the variable" "$(echo "$NOKEY" | grep -c 'OPENROUTER_API_KEY')" 1
 check "run.sh keeps a colon of the model id and strips the level" "$(. "$KIT/lib/provider-env.sh"; model_without_level openrouter/vendor/model:free:low),$(. "$KIT/lib/provider-env.sh"; model_without_level openrouter/vendor/model:free),$(. "$KIT/lib/provider-env.sh"; model_without_level anthropic/m:off)" "openrouter/vendor/model:free,openrouter/vendor/model:free,anthropic/m"
+# A runner starts no external program before kit_enter: a dirname (or anything else) found through PATH would run with the caller's
+# credentials in its environment. The shim stands in for dirname and logs every call made by a process that still holds the key
+# in its environment (what runs after kit_enter has a clean one, and may use dirname freely).
+mkdir -p "$T/nodirname"; printf '#!/bin/sh\ntr "\\0" "\\n" < /proc/$PPID/environ 2>/dev/null | grep -q "^OPENAI_API_KEY=" && echo "$0 $*" >> "%s/dirname-calls.txt"\nexec "%s" "$@"\n' "$T" "$(command -v dirname)" > "$T/nodirname/dirname"; chmod +x "$T/nodirname/dirname"
+: > "$T/dirname-calls.txt"
+# Control: a dirty process that calls dirname is logged, otherwise the empty log below would prove nothing.
+OPENAI_API_KEY=sk-dummy-selftest-0123 PATH="$T/nodirname:$PATH" bash -c 'x=$(dirname /a/b)'
+check "runners: the dirname shim logs a call made with the key in the environment" "$(grep -c . "$T/dirname-calls.txt")" 1
+: > "$T/dirname-calls.txt"
+for runner in run.sh gate.sh rescore.sh selftest.sh; do
+  # A relative and a bare invocation as well as the absolute one: the directory comes from $0 by builtins in each.
+  ( cd "$KIT" && PATH="$T/nodirname:$PATH" OPENAI_API_KEY=sk-dummy-selftest-0123 ANTHROPIC_API_KEY=sk-dummy-selftest-0123 timeout 3 bash "./$runner" openai/x:low 1 > /dev/null 2>&1 < /dev/null )
+done
+check "runners: no external program (dirname) ran while the caller's key was still in the environment" "$(grep -c . "$T/dirname-calls.txt")" 0
+
+# A credential handover cut off half way is no smaller handover: kit_enter stops (125) before it starts anything.
+for cut in 'OPENAI_API_KEY=sk-dummy-selftest-0123' 'OPENAI_BASE_URL=http://127.0.0.1:9\0OPENAI_API_KEY=sk-dummy-selftest-0123'; do
+  out=$(cd "$KIT" && env -i PATH="$PATH" ADER_KIT_REEXEC=1 bash ./run.sh openai/x:low ader 1 7< <(printf "$cut") 2>&1); rc=$?
+  check "kit_enter: a handover ending in the middle of an entry stops the runner (125)" "$rc/$(echo "$out" | grep -c 'middle of an entry')" "125/1"
+done
 [ "$bad" = 0 ] && echo "selftest-ader: all ok" || echo "selftest-ader: FAILED"
 exit $bad

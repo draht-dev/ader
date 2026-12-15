@@ -124,6 +124,8 @@ kit_enter() {
     unset ADER_KIT_REEXEC
     if { : <&7; } 2>/dev/null; then
       while IFS= read -r -d '' e <&7; do [ -n "$e" ] && KIT_SECRETS+=("$e"); done
+      # A last entry without its NUL is what a writer that died half way leaves: not a smaller set of credentials.
+      [ -z "$e" ] || { echo "$self: the credential handover ends in the middle of an entry, not starting" >&2; exit 125; }
     fi
     # Only 0-2 stay: no pipe (this one, or the copy bash makes for the process substitution) goes on to the children.
     for e in /proc/$$/fd/*; do
@@ -153,16 +155,20 @@ kit_mock_secrets() {
     for n in "${AGENT_SECRET_NAMES[@]}"; do [ -n "${!n+x}" ] && printf '%s=%s\0' "$n" "${!n}"; done)
 }
 
-# Starts ader (or any program) from AGENT_ENV, after `timeout <s>` unless <s> is 0. The credentials (KIT_SECRETS) reach
-# the program through descriptor 3, a pipe that lib/agent-exec.sh drains and closes before it execs the program: they are
-# in no argument list (readable by every process of the same user through /proc/<pid>/cmdline), no file, and, as env -i
-# starts every link of the chain, in no environment but the program's own. The chain is [timeout] -> agent-exec.sh -> program.
-# The pipe is filled by a builtin printf of the launching shell, so no program carries them in an argument either.
-agent_run() {
-  local secs="$1"; shift
+# Starts a program from AGENT_ENV, after `timeout <s>` unless <s> is 0. The credentials (KIT_SECRETS) reach it through descriptor 3,
+# a pipe: they are in no argument list (readable by every process of the same user through /proc/<pid>/cmdline), no file,
+# and, as env -i starts every link of the chain, in no environment but the program's own. The chain is
+# [timeout] -> agent-exec.sh -> program. The pipe is filled by a builtin printf of the launching shell, so no program carries
+# them in an argument either. See lib/agent-exec.sh for the two modes:
+#   agent_run <s> ader ...      ader reads the pipe itself (ADER_CREDENTIALS_FD=3): not even ader's environment holds them
+#   agent_run_env <s> prog ...  the credentials become the program's environment (draht, which reads its key from there)
+_agent_run() {
+  local mode="$1" secs="$2"; shift 2
   if [ "$secs" = 0 ]; then
-    env "${AGENT_ENV[@]}" bash "$KIT/lib/agent-exec.sh" "$@" 3< <(printf '%s\0' ${KIT_SECRETS[@]+"${KIT_SECRETS[@]}"})
+    env "${AGENT_ENV[@]}" bash "$KIT/lib/agent-exec.sh" "$mode" "$@" 3< <(printf '%s\0' ${KIT_SECRETS[@]+"${KIT_SECRETS[@]}"})
   else
-    env "${AGENT_ENV[@]}" timeout "$secs" bash "$KIT/lib/agent-exec.sh" "$@" 3< <(printf '%s\0' ${KIT_SECRETS[@]+"${KIT_SECRETS[@]}"})
+    env "${AGENT_ENV[@]}" timeout "$secs" bash "$KIT/lib/agent-exec.sh" "$mode" "$@" 3< <(printf '%s\0' ${KIT_SECRETS[@]+"${KIT_SECRETS[@]}"})
   fi
 }
+agent_run() { _agent_run fd "$@"; }
+agent_run_env() { _agent_run env "$@"; }

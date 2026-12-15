@@ -11,7 +11,8 @@
 # a stage starts only while that is positive and at least the dearest run of the first part. The gate exits 2 ("INCOMPLETE") when
 # any stage or run did not happen: a stage stopped, a run is missing from its table, or the B tasks were skipped.
 set -uo pipefail
-KIT="$(cd "$(dirname "$0")" && pwd)"; export KIT
+# Builtins only: nothing external may run before kit_enter has taken the credentials out of the environment.
+case $0 in */*) KIT="${0%/*}";; *) KIT=.;; esac; KIT="$(cd "$KIT" && pwd)"; export KIT
 . "$KIT/lib/provider-env.sh"; kit_enter "$0" "${1-}" "$@"   # the caller's credentials leave this process's environment first
 clean_env_args   # CLEAN_ENV: the mock and the task setup get no provider credentials
 MODEL="${1:?model, e.g. anthropic/claude-haiku-5-5:low}"; REPEATS="${2:-3}"; BUDGET="${3:-30}"
