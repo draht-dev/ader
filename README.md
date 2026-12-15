@@ -52,14 +52,33 @@ Details: [docs/release.md](docs/release.md).
 
 ## Tool discovery
 
-Inside a `codemode` script, `api()` lists the built-in function names. Use
-`return await api("fs.read", "exec")` for full signatures, or `return await api("fs")`
-for the filesystem namespace. Looking up a function doesn't run it or grant permission.
+Every tool a task can call is in one catalog, built when the task starts: the built-in
+functions plus any namespace a later slice registers (`tools.mcp.<server>.<tool>`,
+`tools.code.*`). The same catalog renders the TypeScript declarations in the cached prompt,
+answers `api()` and decides what a script can call. It is sorted and immutable, so the prompt
+prefix is byte-identical for the same tools, whatever order they were registered in and
+whatever order their schema keys have.
+
+Inside a `codemode` script, `api()` lists the callable names. `await api(...)` answers in
+TypeScript, one argument per question:
+
+- `api("fs.read", "exec")`: tools by name, with their whole description. A bare name
+  (`read`) or a server's own name (`github.list_issues` for `mcp.github.list_issues`) works
+  if it names tools; case, `/` and `__` instead of `.` are accepted.
+- `api("fs")`: a namespace, with signatures; a large one (over about 6000 characters) comes
+  as an index of tool names to look up.
+- `api({ query: "what you want to do", namespace?, limit? })`: a search ranked by name,
+  description, parameters and namespace text. The best two hits come as signatures, the rest
+  as one line each. `api({ namespace: "fs" })` is the same as `api("fs")`.
+
+Looking a function up doesn't run it or grant permission.
 
 `budget.declaration_tokens` in `ader.toml` controls how many TypeScript declarations
-appear up front (default `1200`, estimated at four characters per token). Set it to
-`0` to keep only the tool index and runtime types. The index and runtime types are
-outside this estimate. `budget.tokens` still counts actual usage across the whole task.
+appear up front (default `1200`, estimated at four characters per token), cheapest first
+and rotating among namespaces. The tools left out are named in an index (a namespace with
+many of them as `mcp.github.* (300 tools)`). Set it to `0` to keep only that index and the
+runtime types. The index and runtime types are outside this estimate. `budget.tokens` still
+counts actual usage across the whole task.
 
 ## Develop
 
