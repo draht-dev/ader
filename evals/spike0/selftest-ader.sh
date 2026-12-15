@@ -101,7 +101,9 @@ check "check env: no provider variable reached git" "$(grep -c . "$T/git-leak.tx
 check "check env: no provider variable reached the mock" "$(grep -c . "$T/mock-leak.txt")" 0
 check "check env: the mock got the key run.sh set, not an inherited one" "$(grep -c leak "$T/solve-openrouter/requests.jsonl")" 0
 check "provider-env: a mock replaces an inherited compat key" "$(OPENAI_COMPAT_API_KEY=real-key; provider_env_mock openai-compat http://127.0.0.1:1; echo "$OPENAI_COMPAT_API_KEY")" sk-dummy-mock
-check "common.sh strips credentials from a check's environment" "$(cd "$WD" && OPENROUTER_API_KEY=x OPENAI_BASE_URL=y ANTHROPIC_AUTH_TOKEN=z bash -c '. "$1/lib/common.sh"; env | grep -cE "^(ANTHROPIC|OPENAI|OPENROUTER)_" || true' _ "$KIT")" 0
+# A check is a script that sources common.sh (which starts it again without the credentials).
+printf '. "$KIT/lib/common.sh"\nenv | grep -cE "^(ANTHROPIC|OPENAI|OPENROUTER)_" || true\n' > "$T/env-check.sh"
+check "common.sh strips credentials from a check's environment" "$(cd "$WD" && OPENROUTER_API_KEY=x OPENAI_BASE_URL=y ANTHROPIC_AUTH_TOKEN=z bash "$T/env-check.sh")" 0
 CHAT_ROWS="$(cut -f1 "$R/results.tsv" | wc -l)"
 check "chat openrouter: run.sh exit and a row" "$CHAT_ROWS" 2
 check "chat openrouter: row"        "$(col 1,2,4,6,7,8,9,10 | tr '\t' ' ')" "$TASK ader PASS 2 1200 2000 50 0.000215"
@@ -256,17 +258,27 @@ REALENV="$(command -v env)"; mkdir -p "$T/shim-noenv0" "$T/shim-ignoreu"
 { echo '#!/bin/sh'; echo 'args=; while [ "$1" = -u ]; do shift 2; done'; echo "exec $REALENV \"\$@\""; } > "$T/shim-ignoreu/env"
 chmod +x "$T/shim-noenv0/env" "$T/shim-ignoreu/env"
 CREDS=(OPENAI_API_KEY=leak-openai ANTHROPIC_API_KEY=leak-anthropic OPENROUTER_API_KEY=leak-or OPENAI_COMPAT_API_KEY=leak-compat OPENAI_BASE_URL=http://leak.invalid)
+# Names that bash cannot read as variables (a `-` or a `.`), one per provider prefix: the environment still carries them.
+ODD=(ANTHROPIC_X-KEY=odd1 OPENAI_Y.KEY=odd2 OPENROUTER_Z-KEY=odd3 OPENAI_COMPAT_W.KEY=odd4)
+CREDS+=("${ODD[@]}")
 # The reference diff is prepared, solved and diffed with the credentials exported and the shims watching, stripped like the kit does.
 for V in "" "$T/shim-noenv0:"; do
   : > "$T/git-leak.txt"; : > "$T/git-calls.txt"; : > "$T/bun-leak.txt"; : > "$T/bun-calls.txt"; : > "$T/env-leak.txt"
-  ( export PATH="$V$T/shim:$PATH" "${CREDS[@]}"; strip_args
+  env PATH="$V$T/shim:$PATH" "${CREDS[@]}" bash -c '. "$1/lib/provider-env.sh"; strip_args
     run() { env ${STRIP_ALL[@]+"${STRIP_ALL[@]}"} "$@"; }
-    run "$KIT/prepare.sh" "$TASK" "$T/refwork" > /dev/null
-    cd "$T/refwork" && run bash "$KIT/tasks/$TASK/solution.sh" && run git add -A && run git diff --cached --binary start > "$REF/$TASK.std.1.diff" )
+    run "$1/prepare.sh" "$2" "$3/refwork" > /dev/null
+    cd "$3/refwork" && run bash "$1/tasks/$2/solution.sh" && run git add -A && run git diff --cached --binary start > "$4"' _ "$KIT" "$TASK" "$T" "$REF/$TASK.std.1.diff"
   check "reference prep${V:+ (env -0 fails)}: git ran under the shim" "$(test -s "$T/git-calls.txt" && echo yes || echo no)" yes
   check "reference prep${V:+ (env -0 fails)}: no provider variable reached git" "$(grep -c . "$T/git-leak.txt")" 0
 done
 ( export PATH="$T/shim-ignoreu:$PATH" OPENAI_API_KEY=leak-openai; strip_args ) > /dev/null 2> "$T/ignoreu.err"; check "strip_args refuses to go on when -u does not remove a credential" "$?/$(grep -c 'cannot remove' "$T/ignoreu.err")" "1/1"
+# strip_args and a check see names with `-` and `.` in every prefix: each one is removed or the run is refused.
+for kv in "${ODD[@]}"; do
+  n="${kv%%=*}"
+  check "strip_args removes $n from a child" "$(env -i PATH="$PATH" "$kv" bash -c '. "$1/lib/provider-env.sh"; strip_args; env "${STRIP_ALL[@]}" printenv "$2"; echo "rc=$?"' _ "$KIT" "$n" 2>&1)" "rc=1"
+  printf '. "$KIT/lib/common.sh"\nprintenv "%s"; echo "rc=$?"\n' "$n" > "$T/odd-check.sh"
+  check "common.sh removes $n from a check" "$(cd "$WD" && env "$kv" KIT="$KIT" bash "$T/odd-check.sh" 2>&1)" "rc=1"
+done
 check "rescore: the reference diff is not empty" "$(test -s "$REF/$TASK.std.1.diff" && echo yes || echo no)" yes
 cp "$STUB/results.tsv" "$REF/results.tsv"; sed -i '2s/FAIL/PASS/' "$REF/results.tsv"
 : > "$T/git-leak.txt"; : > "$T/git-calls.txt"; : > "$T/bun-leak.txt"; : > "$T/bun-calls.txt"

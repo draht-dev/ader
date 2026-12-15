@@ -40,19 +40,18 @@ provider_env_mock() {
 
 # Provider credentials and endpoints in this environment: every ANTHROPIC_*, OPENAI_* (incl. OPENAI_COMPAT_*) and
 # OPENROUTER_* variable.
-# Pure bash: prefix expansion works in a bash without readline (the one nix develop provides has no compgen) and needs no
-# particular `env`. OPENAI_ also covers OPENAI_COMPAT_.
-credential_vars() {
-  local v
-  for v in "${!ANTHROPIC_@}" "${!OPENAI_@}" "${!OPENROUTER_@}"; do echo "$v"; done
-}
+# Read from the real environment by node (a kit dependency): bash can neither list nor unset a name with a `-` or a `.`, and
+# neither `compgen` (missing in the bash of nix develop) nor `env -0` (not every env has it) is needed. NUL-separated names,
+# then the marker END, which no name can equal: without it the listing failed. OPENAI_ also covers OPENAI_COMPAT_.
+CRED_JS='const k = Object.keys(process.env).filter((n) => /^(ANTHROPIC|OPENAI|OPENROUTER)_/.test(n)); process.stdout.write(k.map((n) => n + "\0").join("") + "END\0")'
+credential_vars() { node -e "$CRED_JS"; }
 
 # Fill STRIP_ALL (env -u arguments removing every one of them) and, with a model, STRIP_OTHERS (all except the variables
 # that model's own provider reads). The task's checks and every other command that runs project code (git in the
 # workdir can run a configured filter or fsmonitor) get STRIP_ALL: the model can edit that code, and a key in its
 # environment is a key it can read. Only the ader invocation gets its provider's variables, via STRIP_OTHERS.
 strip_args() {
-  local keep v left
+  local keep v left listed
   case "$(provider_of "${1:-none}")" in
     anthropic) keep=" ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL ";;
     openai) keep=" OPENAI_API_KEY OPENAI_BASE_URL ";;
@@ -60,13 +59,15 @@ strip_args() {
     openai-compat) keep=" OPENAI_COMPAT_API_KEY OPENAI_COMPAT_BASE_URL ";;
     *) keep=" ";;
   esac
-  STRIP_ALL=(); STRIP_OTHERS=()
-  while IFS= read -r v; do
+  STRIP_ALL=(); STRIP_OTHERS=(); listed=
+  while IFS= read -r -d '' v; do
+    [ "$v" = END ] && { listed=1; continue; }
     STRIP_ALL+=(-u "$v")
     case "$keep" in *" $v "*) ;; *) STRIP_OTHERS+=(-u "$v");; esac
   done < <(credential_vars)
+  [ -n "$listed" ] || { echo "provider-env: cannot list the provider credentials in the environment; refusing to go on" >&2; exit 1; }
   # Fail closed: a child started with STRIP_ALL must see none of them. If it does (or cannot be asked), nothing that runs
   # project code may go on.
-  left=$(env ${STRIP_ALL[@]+"${STRIP_ALL[@]}"} bash -c 'for v in "${!ANTHROPIC_@}" "${!OPENAI_@}" "${!OPENROUTER_@}"; do echo "$v"; done; echo END' 2>/dev/null) || left=failed
-  [ "$left" = END ] || { echo "provider-env: cannot remove the provider credentials from the environment of project code; refusing to go on" >&2; exit 1; }
+  left=$(env ${STRIP_ALL[@]+"${STRIP_ALL[@]}"} node -e 'process.stdout.write(String(Object.keys(process.env).filter((n) => /^(ANTHROPIC|OPENAI|OPENROUTER)_/.test(n)).length))' 2>/dev/null) || left=failed
+  [ "$left" = 0 ] || { echo "provider-env: cannot remove the provider credentials from the environment of project code; refusing to go on" >&2; exit 1; }
 }
