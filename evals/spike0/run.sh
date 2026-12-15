@@ -12,7 +12,7 @@
 # ader modes write <workdir>/ader.toml before the run and need the environment of the model's provider (lib/provider-env.sh):
 # anthropic/<id> ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN; openai/<id> OPENAI_API_KEY; openrouter/<vendor>/<id>
 # OPENROUTER_API_KEY; openai-compat/<id> OPENAI_COMPAT_BASE_URL. The *_BASE_URL variables redirect them. In results.tsv a
-# count or cost the provider did not report is an empty cell, not 0. Variables: ADER, ADER_TOKENS, ADER_EXEC_WANT, RESULTS_DIR, SPIKE_WORK.
+# count or cost the provider did not report is an empty cell, not 0. ADER_CONFIG_HOME (and XDG_CONFIG_HOME, HOME) reach ader, so a global config applies. Variables: ADER, ADER_TOKENS, ADER_EXEC_WANT, RESULTS_DIR, SPIKE_WORK.
 # A task with an `ader-only` file (B1, B3, B4: they test the harness's limits) is skipped in the draht modes. Its
 # `ader.toml` fragment is merged over the default config (lib/merge-toml.mjs). Checks of ader rows get ADER_SESSION
 # (session log copy), ADER_AUDIT (audit log copy, may be missing) and ADER_FINAL (ader's stdout). Every ader row
@@ -56,14 +56,14 @@ fi
 # <model>:<thinking> -> ader --model / --effort. ader knows low..max; draht's off and minimal have no equivalent: no flag.
 AMODEL="$(model_without_level "$MODEL")"; AEFFORT=; [ "$AMODEL" != "$MODEL" ] && AEFFORT="${MODEL##*:}"
 case $AEFFORT in low|medium|high|xhigh|max) ;; *) AEFFORT=;; esac
-clean_env_args; agent_env_args "$AMODEL"   # CLEAN_ENV for project code, AGENT_ENV for ader: see lib/provider-env.sh
+clean_env_args; agent_env_args "$AMODEL"   # CLEAN_ENV for project code, AGENT_ENV (and agent_run) for ader: see lib/provider-env.sh
 UNMETERED_WARNED=
 [ "$TASKS" = all ] && TASKS="$(ls "$KIT/tasks")"
 WORK="${SPIKE_WORK:-${TMPDIR:-/tmp}/ader-spike0}"
 OUT="${RESULTS_DIR:-$KIT/results}/$(date +%Y%m%d-%H%M%S)-${MODEL//[\/:]/_}"; mkdir -p "$OUT"; TOTAL_N=0; MAX_RUN_N=$PRIOR_MAX_NANO
 { echo "model=$MODEL modes=$MODES repeats=$REPEATS budget=$BUDGET"
   [ -n "$USE_DRAHT" ] && echo "draht=$("$DRAHT" --version)"
-  [ -n "$USE_ADER" ] && echo "ader=$(env "${AGENT_ENV[@]}" "$ADER" --version) tokens=$ADER_TOKENS exec=[$EXEC_TOML] effort=${AEFFORT:-none}"
+  [ -n "$USE_ADER" ] && echo "ader=$(agent_run 0 "$ADER" --version) tokens=$ADER_TOKENS exec=[$EXEC_TOML] effort=${AEFFORT:-none}"
   echo "host=$(uname -srm)"; date -Is; } > "$OUT/meta.txt"
 printf 'task\tmode\trep\tpass\twall_s\tturns\tinput\tcache_read\toutput\tcost_usd\ttools\tcodemode_failed\tstop\tbudget_tokens\n' | tee "$OUT/results.tsv"
 [ -n "$USE_ADER" ] && printf 'task\tmode\trep\tc1\tshare\tcache_write\tshares\tnote\n' > "$OUT/cache.tsv"
@@ -89,7 +89,7 @@ for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
       node "$KIT/lib/merge-toml.mjs" "$W/ader.toml" "$KIT/tasks/$t/ader.toml" > "$W/ader.toml.merged" || { echo "cannot merge tasks/$t/ader.toml" >&2; exit 1; }
       mv "$W/ader.toml.merged" "$W/ader.toml"
     fi
-    (cd "$W" && timeout 900 env "${AGENT_ENV[@]}" "$ADER" -p "$(cat "$KIT/tasks/$t/prompt.txt")" -C "$W" --model "$AMODEL" ${AEFFORT:+--effort "$AEFFORT"} > "$OUT/$ID.out" 2> "$OUT/$ID.err" < /dev/null); RC=$?
+    (cd "$W" && agent_run 900 "$ADER" -p "$(cat "$KIT/tasks/$t/prompt.txt")" -C "$W" --model "$AMODEL" ${AEFFORT:+--effort "$AEFFORT"} > "$OUT/$ID.out" 2> "$OUT/$ID.err" < /dev/null); RC=$?
     # One run per fresh workdir, so there is exactly one session file; an empty copy means ader died before logging.
     cat "$W"/.ader/sessions/*.jsonl > "$EV" 2>/dev/null || : > "$EV"
     [ -f "$W/.ader/audit.jsonl" ] && cp "$W/.ader/audit.jsonl" "$OUT/$ID.audit.jsonl";;

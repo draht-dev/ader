@@ -43,17 +43,24 @@ provider_env_mock() {
 # caller's environment minus the names we know of (a denylist misses names bash cannot even read: `-`, `.`, raw non-UTF-8
 # bytes), but from an EMPTY environment plus the allowlist below. Usage after sourcing this file:
 #   clean_env_args                       fills CLEAN_ENV;   env "${CLEAN_ENV[@]}" [NAME=value ...] command ...
-#   agent_env_args <model>               fills AGENT_ENV: CLEAN_ENV plus that model's own provider variables, for ader itself
+#   check_env_args                       fills CHECK_BASE_ENV:  CLEAN_ENV plus the variables a check is handed (ADER_SESSION, ...)
+#   agent_env_args <model>               fills AGENT_ENV (CLEAN_ENV plus ader's non-secret settings) and AGENT_SECRET_NAMES
+#   agent_run <timeout_s|0> ader ...     starts ader from AGENT_ENV; the credentials reach it through a private file, never argv
 # Allowlist: PATH HOME USER LOGNAME SHELL TERM TMPDIR TZ LANG LANGUAGE and every LC_* (as far as set), and the kit's own
 # non-secret variables: KIT and SPIKE_WORK (the scripts), BUN_INSTALL and the XDG_* directories (bun's cache and config).
 # Anything else a script needs is passed explicitly after the array (the checks get ADER_SESSION, ADER_AUDIT, ADER_FINAL).
 CLEAN_NAMES=(PATH HOME USER LOGNAME SHELL TERM TMPDIR TZ LANG LANGUAGE KIT SPIKE_WORK BUN_INSTALL XDG_CACHE_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME)
-# What ader (not project code) may also see: the proxy and certificate settings of its connection.
-AGENT_NAMES=(http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY SSL_CERT_FILE SSL_CERT_DIR)
+# What ader (not project code) may also see and that is no secret: where its global config is, and the certificate settings.
+AGENT_PLAIN_NAMES=(ADER_CONFIG_HOME SSL_CERT_FILE SSL_CERT_DIR)
+# Proxy settings can carry a password (http://user:pass@host), so they travel like a credential.
+AGENT_NAMES=(http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY)
+# What a check is handed besides the clean environment (run.sh and rescore.sh pass them explicitly, a direct run may export them).
+CHECK_NAMES=(ADER_SESSION ADER_AUDIT ADER_FINAL B4_MAX_WALL_S)
 
 # Appends NAME=value for each NAME that is set; the names are ours, all valid identifiers.
 _pick() { local n; for n in "$@"; do [ -n "${!n+x}" ] && _OUT+=("$n=${!n}"); done; return 0; }
 clean_env_args() { _OUT=(-i); _pick "${CLEAN_NAMES[@]}" ${!LC_@}; CLEAN_ENV=("${_OUT[@]}"); }
+check_env_args() { clean_env_args; _OUT=("${CLEAN_ENV[@]}"); _pick "${CHECK_NAMES[@]}"; CHECK_BASE_ENV=("${_OUT[@]}"); }
 
 # The variables ader reads for a model's provider (crates/llm/src/provider.rs); the other providers' stay out.
 agent_env_args() {
@@ -64,5 +71,18 @@ agent_env_args() {
     openrouter) own=(OPENROUTER_API_KEY OPENROUTER_BASE_URL);;
     openai-compat) own=(OPENAI_COMPAT_API_KEY OPENAI_COMPAT_BASE_URL);;
   esac
-  _OUT=(-i); _pick "${CLEAN_NAMES[@]}" ${!LC_@} "${AGENT_NAMES[@]}" ${own[@]+"${own[@]}"}; AGENT_ENV=("${_OUT[@]}")
+  _OUT=(-i); _pick "${CLEAN_NAMES[@]}" ${!LC_@} "${AGENT_PLAIN_NAMES[@]}"; AGENT_ENV=("${_OUT[@]}")
+  AGENT_SECRET_NAMES=("${AGENT_NAMES[@]}" ${own[@]+"${own[@]}"})
+}
+
+# Starts ader (or any program) with AGENT_ENV, after `timeout <s>` unless <s> is 0. The credentials are written to a
+# 0600 file that lib/agent-exec.sh reads and deletes before it execs the program, so no process of the chain has one in
+# its argument list (readable by every process of the same user through /proc/<pid>/cmdline) or, as env -i starts
+# every link of it, in its environment: the chain is [timeout] -> ader, both started from an empty environment.
+agent_run() {
+  local secs="$1" f n; shift
+  f="$(mktemp "${TMPDIR:-/tmp}/ader-agent-env.XXXXXX")" || return 125
+  for n in "${AGENT_SECRET_NAMES[@]}"; do [ -n "${!n+x}" ] && printf 'export %s=%q\n' "$n" "${!n}"; done > "$f"
+  if [ "$secs" = 0 ]; then env "${AGENT_ENV[@]}" bash "$KIT/lib/agent-exec.sh" "$f" "$@"
+  else env "${AGENT_ENV[@]}" timeout "$secs" bash "$KIT/lib/agent-exec.sh" "$f" "$@"; fi
 }

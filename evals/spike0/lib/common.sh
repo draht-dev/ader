@@ -1,8 +1,14 @@
 # Sourced by check.sh scripts. Runs inside the task workdir; START is the initial commit.
 # A check runs the project's code (bun test), which the model may have edited: no provider credential or endpoint may be
 # in its environment, whatever the caller exported.
-# The runners start a check from a clean environment (lib/provider-env.sh: clean_env_args). This only covers a check started
-# some other way, for the names bash can unset; it never exits, so an inline `bash -c '. common.sh; ...'` behaves as before.
+# The runners start a check from a clean environment (lib/provider-env.sh: clean_env_args). A check script that is run directly
+# (`bash tasks/T1.../check.sh`) starts itself again from one here, whatever the caller exported, odd names included; ADER_SESSION,
+# ADER_AUDIT, ADER_FINAL and B4_MAX_WALL_S are kept. An inline `bash -c '. common.sh; ...'` cannot start itself again: it only gets the
+# names bash can unset below, and behaves as before.
+if [ -z "${ADER_KIT_CLEAN:-}" ] && [ -f "$0" ] && [ "${BASH_SOURCE[1]:-}" = "$0" ]; then
+  . "$KIT/lib/provider-env.sh"; check_env_args
+  exec env "${CHECK_BASE_ENV[@]}" ADER_KIT_CLEAN=1 bash "$0" "$@"
+fi
 for v in "${!ANTHROPIC_@}" "${!OPENAI_@}" "${!OPENROUTER_@}"; do unset "$v"; done; unset v
 START=start
 fail() { echo "FAIL: $*"; exit 1; }

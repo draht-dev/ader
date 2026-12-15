@@ -86,10 +86,10 @@ C1_THRESHOLD=0.95 node "$KIT/lib/check-cache.mjs" "$T/solve/results/"*/T1-fix-fa
 # Credentials never reach a check: whatever the caller exports, the project's code (bun test in the T1 check) runs with no
 # provider variable. A bun shim in front of the real one records the environment it is started with.
 mkdir -p "$T/shim"; REALBUN="$(command -v bun)"
-{ echo '#!/bin/sh'; echo "env | grep -E '^(ANTHROPIC|OPENAI|OPENROUTER)_' >> $T/bun-leak.txt; echo called >> $T/bun-calls.txt"; echo "exec $REALBUN \"\$@\""; } > "$T/shim/bun"; chmod +x "$T/shim/bun"
+{ echo '#!/bin/sh'; echo "env | grep -aE '^(ANTHROPIC|OPENAI|OPENROUTER|ALL_PROXY|all_proxy|http_proxy|HTTP_PROXY)' >> $T/bun-leak.txt; echo called >> $T/bun-calls.txt"; echo "exec $REALBUN \"\$@\""; } > "$T/shim/bun"; chmod +x "$T/shim/bun"
 # The same for git, which the task setup (prepare.sh) runs in the workdir.
 REALGIT="$(command -v git)"
-{ echo '#!/bin/sh'; echo "env | grep -E '^(ANTHROPIC|OPENAI|OPENROUTER)_' >> $T/git-leak.txt; echo called >> $T/git-calls.txt"; echo "exec $REALGIT \"\$@\""; } > "$T/shim/git"; chmod +x "$T/shim/git"
+{ echo '#!/bin/sh'; echo "env | grep -aE '^(ANTHROPIC|OPENAI|OPENROUTER|ALL_PROXY|all_proxy|http_proxy|HTTP_PROXY)' >> $T/git-leak.txt; echo called >> $T/git-calls.txt"; echo "exec $REALGIT \"\$@\""; } > "$T/shim/git"; chmod +x "$T/shim/git"
 : > "$T/git-leak.txt"; : > "$T/git-calls.txt"; : > "$T/mock-leak.txt"
 : > "$T/bun-leak.txt"; : > "$T/bun-calls.txt"
 SMODEL=openrouter/anthropic/claude-haiku-5-5:low
@@ -102,8 +102,21 @@ check "check env: no provider variable reached the mock" "$(grep -c . "$T/mock-l
 check "check env: the mock got the key run.sh set, not an inherited one" "$(grep -c leak "$T/solve-openrouter/requests.jsonl")" 0
 check "provider-env: a mock replaces an inherited compat key" "$(OPENAI_COMPAT_API_KEY=real-key; provider_env_mock openai-compat http://127.0.0.1:1; echo "$OPENAI_COMPAT_API_KEY")" sk-dummy-mock
 # A check is a script that sources common.sh (which starts it again without the credentials).
-printf '. "$KIT/lib/common.sh"\nenv | grep -cE "^(ANTHROPIC|OPENAI|OPENROUTER)_" || true\n' > "$T/env-check.sh"
+printf '. "$KIT/lib/common.sh"\nenv | grep -acE "^(ANTHROPIC|OPENAI|OPENROUTER)_" || true\n' > "$T/env-check.sh"
 check "common.sh strips credentials from a check's environment" "$(cd "$WD" && OPENROUTER_API_KEY=x OPENAI_BASE_URL=y ANTHROPIC_AUTH_TOKEN=z bash "$T/env-check.sh")" 0
+# Names bash cannot read (hyphen, dot, raw 0xff) and proxy settings exported by the caller do not reach the git that common.sh runs
+# either: the shim records what git is started with. The shim is part of this selftest, no external one is needed.
+: > "$T/git-leak.txt"; : > "$T/git-calls.txt"
+ODD0=(ANTHROPIC_X-KEY=odd1 OPENAI_Y.KEY=odd2 OPENROUTER_Z-KEY=odd3 OPENAI_COMPAT_W.KEY=odd4 $'OPENAI_B\xffKEY=odd6' ALL_PROXY=http://u:p@127.0.0.1:9 http_proxy=http://u:p@127.0.0.1:9)
+check "common.sh: the check's git sees no odd provider name or proxy variable" "$(cd "$WD" && env PATH="$T/shim:$PATH" KIT="$KIT" OPENROUTER_API_KEY=x OPENAI_BASE_URL=y ANTHROPIC_AUTH_TOKEN=z "${ODD0[@]}" bash "$T/env-check.sh")/$(grep -ac . "$T/git-leak.txt")/$(test -s "$T/git-calls.txt" && echo ran || echo no-git)" "0/0/ran"
+# Direct entry points: prepare.sh and the T1 check, started by hand with the same caller environment.
+: > "$T/git-leak.txt"; : > "$T/git-calls.txt"; : > "$T/bun-leak.txt"; : > "$T/bun-calls.txt"
+env PATH="$T/shim:$PATH" KIT="$KIT" OPENROUTER_API_KEY=x "${ODD0[@]}" "$KIT/prepare.sh" "$TASK" "$T/direct" > /dev/null
+(cd "$T/direct" && env PATH="$T/shim:$PATH" KIT="$KIT" OPENROUTER_API_KEY=x "${ODD0[@]}" bash "$KIT/tasks/$TASK/check.sh" > /dev/null 2>&1)
+check "direct prepare.sh and T1 check: git and bun ran, no provider or proxy variable reached them" "$(test -s "$T/git-calls.txt" && test -s "$T/bun-calls.txt" && echo ran || echo no)/$(cat "$T/git-leak.txt" "$T/bun-leak.txt" | grep -ac .)" "ran/0"
+# ... and a check run directly still gets what it is handed.
+printf '. "$KIT/lib/common.sh"\necho "[$ADER_SESSION][$B4_MAX_WALL_S]"\n' > "$T/handed.sh"
+check "direct check keeps ADER_SESSION and B4_MAX_WALL_S" "$(cd "$WD" && env KIT="$KIT" ADER_SESSION=/s B4_MAX_WALL_S=7 OPENAI_API_KEY=x bash "$T/handed.sh")" "[/s][7]"
 CHAT_ROWS="$(cut -f1 "$R/results.tsv" | wc -l)"
 check "chat openrouter: run.sh exit and a row" "$CHAT_ROWS" 2
 check "chat openrouter: row"        "$(col 1,2,4,6,7,8,9,10 | tr '\t' ' ')" "$TASK ader PASS 2 1200 2000 50 0.000215"
@@ -119,6 +132,42 @@ console.log([q.length, q[0].url, q[0].headers.authorization, r.model, t.length, 
   r.messages[0].role, b.messages.map((m) => m.role).join(">"), JSON.stringify(r).includes("cache_control")].join(" "))' "$T/solve-openrouter/requests.jsonl")" \
   "2 /v1/chat/completions Bearer sk-dummy-selftest anthropic/claude-haiku-5-5 1 function codemode low system system>user>assistant>tool false"
 check "chat openrouter: stdout" "$(cat "$R/$TASK.ader.1.out")" "Done."
+
+# The credential never sits in the argument list or environment of a process above ader (the `timeout` and what starts it): the
+# program project commands descend from can read /proc/<pid>/cmdline of every ancestor. ADER is a shim that walks its ancestors,
+# looks for the dummy key, and then starts the real binary. The environ of run.sh itself is the caller's, so the walk stops looking
+# there at run.sh. It also records the config variables it got.
+REALADER="$ADER"; LEAKKEY=sk-dummy-selftest; : > "$T/ader-leak.txt"; : > "$T/ader-chain.txt"; : > "$T/ader-cfg.txt"
+cat > "$T/ader-shim" <<SHIM
+#!/bin/sh
+pid=\$PPID; below=1
+while [ "\$pid" -gt 1 ]; do
+  cmd=\$(tr '\0' ' ' < /proc/\$pid/cmdline)
+  echo "\$cmd" >> "$T/ader-chain.txt"
+  case "\$cmd" in *run.sh*) below=0;; esac
+  tr '\0' '\n' < /proc/\$pid/cmdline | grep -aqF -e $LEAKKEY && echo "cmdline of \$pid: \$cmd" >> "$T/ader-leak.txt"
+  [ \$below = 1 ] && tr '\0' '\n' < /proc/\$pid/environ 2>/dev/null | grep -aqF -e $LEAKKEY && echo "environ of \$pid: \$cmd" >> "$T/ader-leak.txt"
+  pid=\$(sed 's/.*) //' /proc/\$pid/stat | cut -d' ' -f2)
+done
+echo "[\$ADER_CONFIG_HOME][\$XDG_CONFIG_HOME]" >> "$T/ader-cfg.txt"
+exec "$REALADER" "\$@"
+SHIM
+chmod +x "$T/ader-shim"
+ADER="$T/ader-shim" SMODEL=anthropic/claude-haiku-5-5:low scenario solve ader
+check "agent chain: the run passed through the shim" "$(col 4)/$(grep -c '^timeout 900 ' "$T/ader-chain.txt")" "PASS/1"
+check "agent chain: no ancestor of ader carries the key in its argv, nor (below run.sh) in its environment" "$(grep -c . "$T/ader-leak.txt")" 0
+check "agent chain: the key still reached ader's mock" "$(sed -n 1p "$T/solve-anthropic/requests.jsonl" | node -pe 'JSON.parse(require("fs").readFileSync(0)).headers["x-api-key"]')" "$LEAKKEY"
+check "agent chain: no agent-env file is left behind" "$(ls "${TMPDIR:-/tmp}"/ader-agent-env.* 2>/dev/null | wc -l | tr -d ' ')" 0
+
+# The global config reaches ader: ADER_CONFIG_HOME and XDG_CONFIG_HOME. A global file with allow.exec = [] and a small token budget
+# is looser in the project's ader.toml (run.sh writes allow.exec and budget.tokens there), so ader exits 2 and sends no request.
+mkdir -p "$T/gcfg" "$T/xdg/ader"; printf '[allow]\nexec = []\n\n[budget]\ntokens = 200\n' > "$T/gcfg/ader.toml"; cp "$T/gcfg/ader.toml" "$T/xdg/ader/ader.toml"
+for V in "ADER_CONFIG_HOME=$T/gcfg" "XDG_CONFIG_HOME=$T/xdg"; do
+  : > "$T/ader-cfg.txt"
+  export "$V"; ADER="$T/ader-shim" SMODEL=anthropic/claude-haiku-5-5:low scenario solve ader; unset "${V%%=*}"
+  R=$(echo "$T/solve-anthropic"/results/*/)
+  check "global config via ${V%%=*}: ader got it and refused the project file (exit 2), no request" "$(grep -c 'loosens the global rule' "$R/$TASK.ader.1.err")/$(grep -c . "$T/solve-anthropic/requests.jsonl")/$(grep -q "$T" "$T/ader-cfg.txt" && echo seen)" "1/0/seen"
+done
 
 # OpenAI's shape: cached_tokens but no cache writes and no cost (the mock is not api.openai.com, so ader's price table does
 # not apply). Unknown is not 0: the cost cell is empty, the cache_write column of cache.tsv is empty, C1 does not fail
@@ -307,7 +356,7 @@ check "inline check and preparation: git and bun ran under the shims" "$(test -s
 check "inline check and preparation: no variable of the caller reached setup, git or bun" "$(cat "$T/git-leak.txt" "$T/bun-leak.txt" | grep -c .)" 0
 # The agent keeps the proxy settings of its connection (ALL_PROXY too); project code gets none of them.
 for p in ALL_PROXY all_proxy HTTPS_PROXY no_proxy; do
-  check "agent_env_args keeps $p, clean_env_args drops it" "$(env -i PATH="$PATH" "$p=http://127.0.0.1:9" bash -c '. "$1/lib/provider-env.sh"; agent_env_args openai/x; clean_env_args; echo "$(env "${AGENT_ENV[@]}" printenv "$2")/$(env "${CLEAN_ENV[@]}" printenv "$2")"' _ "$KIT" "$p")" "http://127.0.0.1:9/"
+  check "agent_run keeps $p, clean_env_args drops it" "$(env -i PATH="$PATH" "$p=http://127.0.0.1:9" bash -c 'KIT=$1; export KIT; . "$1/lib/provider-env.sh"; agent_env_args openai/x; clean_env_args; echo "$(agent_run 0 printenv "$2")/$(env "${CLEAN_ENV[@]}" printenv "$2")"' _ "$KIT" "$p")" "http://127.0.0.1:9/"
 done
 check "rescore: the reference diff is not empty" "$(test -s "$REF/$TASK.std.1.diff" && echo yes || echo no)" yes
 cp "$STUB/results.tsv" "$REF/results.tsv"; sed -i '2s/FAIL/PASS/' "$REF/results.tsv"
