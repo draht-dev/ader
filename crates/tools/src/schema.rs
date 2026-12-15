@@ -10,17 +10,52 @@ const MAX_REFS: usize = 32;
 const MAX_DEPTH: usize = 64;
 /// Schema nodes visited per rendering; with the output cap this bounds the work for any schema.
 const MAX_NODES: usize = 20_000;
+/// A declared property type longer than this is not repeated in an index signature.
+const MAX_INDEX_PART_BYTES: usize = 200;
 
 pub fn schema_to_type(schema: &Value, max_chars: usize) -> String {
+    schema_to_type_until(schema, max_chars, &|| false)
+}
+
+/// Like [`schema_to_type`], but renders `unknown` once `stop` returns true (checked every few
+/// nodes): a caller past its deadline gets no more work out of one huge schema.
+pub(crate) fn schema_to_type_until(schema: &Value, max_chars: usize, stop: &dyn Fn() -> bool) -> String {
+    render_counted(schema, max_chars, stop).0
+}
+
+/// The type and the work it took, in units of schema nodes and literal pieces visited. For tests
+/// of the limits: the work is bounded by the node and output limits, not by the size of the
+/// schema's literals.
+#[doc(hidden)]
+pub fn schema_work(schema: &Value, max_chars: usize) -> (String, usize) {
+    render_counted(schema, max_chars, &|| false)
+}
+
+fn render_counted(schema: &Value, max_chars: usize, stop: &dyn Fn() -> bool) -> (String, usize) {
+    let mut work = 0;
     for tags in [true, false] {
-        let mut renderer =
-            Renderer { root: schema, resolving: Vec::new(), refs: 0, tags, nodes: 0, max_chars, over: false };
+        let mut renderer = Renderer {
+            root: schema,
+            resolving: Vec::new(),
+            refs: 0,
+            tags,
+            nodes: 0,
+            work: 0,
+            max_chars,
+            over: false,
+            stop,
+            stopped: false,
+        };
         let text = renderer.render(schema, 0);
+        work += renderer.work;
         if !renderer.over && text.encode_utf16().count() <= max_chars {
-            return text;
+            return (text, work);
+        }
+        if renderer.stopped {
+            break;
         }
     }
-    "unknown".into()
+    ("unknown".into(), work)
 }
 
 /// The subschema a local `$ref` (`#`, `#/$defs/Item`) names in `root`; `None` for remote
@@ -69,21 +104,30 @@ fn key(name: &str) -> String {
     }
 }
 
-struct Renderer<'a> {
+struct Renderer<'a, 's> {
     root: &'a Value,
     resolving: Vec<&'a str>,
     refs: usize,
     tags: bool,
     nodes: usize,
+    /// Schema nodes plus literal pieces visited.
+    work: usize,
     max_chars: usize,
+    stop: &'s dyn Fn() -> bool,
+    stopped: bool,
     /// Set when the work or output limit is hit: the rest renders as `unknown` and the whole type
     /// is given up, so a huge or branching schema costs a bounded amount, not its full expansion.
     over: bool,
 }
 
-impl<'a> Renderer<'a> {
+impl<'a> Renderer<'a, '_> {
     fn render(&mut self, schema: &'a Value, depth: usize) -> String {
         self.nodes += 1;
+        self.work += 1;
+        if self.nodes.is_multiple_of(64) && (self.stop)() {
+            self.stopped = true;
+            self.over = true;
+        }
         if self.over || self.nodes > MAX_NODES {
             self.over = true;
             return "unknown".into();
@@ -115,10 +159,17 @@ impl<'a> Renderer<'a> {
             return "never".into();
         }
         if let Some(value) = schema.get("const") {
-            return literal(value);
+            return self.literal(value);
         }
         if let Some(values) = schema["enum"].as_array() {
-            return union(values.iter().map(literal));
+            let mut types = Vec::new();
+            for value in values {
+                types.push(self.literal(value));
+                if self.over {
+                    break;
+                }
+            }
+            return union(types.into_iter());
         }
         if let Some(variants) = schema["anyOf"].as_array().or_else(|| schema["oneOf"].as_array()) {
             return union(variants.iter().map(|v| self.render(v, depth + 1)));
@@ -188,6 +239,8 @@ impl<'a> Renderer<'a> {
         let mut fields: Vec<_> = schema["properties"].as_object().into_iter().flatten().collect();
         fields.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
         let mut members = Vec::new();
+        let mut property_types = Vec::new();
+        let mut any_optional = false;
         for (name, prop) in fields {
             let mut lines: Vec<_> = prop["description"]
                 .as_str()
@@ -198,18 +251,34 @@ impl<'a> Renderer<'a> {
                 .map(|s| format!("// {s}"))
                 .collect();
             if self.tags {
-                let tags = constraints(prop);
+                let tags = constraints(prop, &mut self.work);
                 if !tags.is_empty() {
                     lines.push(format!("// {tags}"));
                 }
             }
-            let opt = if required.contains(name.as_str()) { "" } else { "?" };
-            lines.push(format!("{}{opt}: {};", key(name), self.render(prop, depth + 1)));
+            let optional = !required.contains(name.as_str());
+            any_optional |= optional;
+            let ty = self.render(prop, depth + 1);
+            lines.push(format!("{}{}: {ty};", key(name), if optional { "?" } else { "" }));
+            property_types.push(ty);
             members.push(lines.join("\n"));
         }
         match schema.get("additionalProperties") {
             Some(Value::Bool(false)) => {}
-            Some(extra) => members.push(format!("[key: string]: {};", self.render(extra, depth + 1))),
+            Some(extra) => {
+                // Every declared property must fit the index signature (TS2411), so it is the union
+                // of the extra type and the declared ones; `undefined` for optional ones.
+                let mut types = vec![self.render(extra, depth + 1)];
+                if property_types.iter().any(|t| t.len() > MAX_INDEX_PART_BYTES) {
+                    types.push("unknown".into());
+                } else {
+                    types.extend(property_types);
+                    if any_optional {
+                        types.push("undefined".into());
+                    }
+                }
+                members.push(format!("[key: string]: {};", union(types.into_iter())));
+            }
             None if members.is_empty() => members.push("[key: string]: unknown;".into()),
             None => {}
         }
@@ -223,7 +292,7 @@ impl<'a> Renderer<'a> {
     }
 }
 
-fn constraints(prop: &Value) -> String {
+fn constraints(prop: &Value, work: &mut usize) -> String {
     // In nullable fields, constraints on the one non-null branch and the property both apply.
     let mut schemas = vec![prop];
     if let Some(variants) = prop["anyOf"].as_array().or_else(|| prop["oneOf"].as_array()) {
@@ -267,6 +336,10 @@ fn constraints(prop: &Value) -> String {
             }
         } else {
             for value in values.filter(|v| v.is_number() || v.is_string()) {
+                // Longer tags are dropped below; do not even copy them.
+                if value.as_str().is_some_and(|s| s.len() > MAX_TAG_BYTES) {
+                    continue;
+                }
                 let tag =
                     format!("@{name} {}", value.as_str().map_or_else(|| value.to_string(), str::to_owned));
                 if tags.last() != Some(&tag) {
@@ -279,7 +352,10 @@ fn constraints(prop: &Value) -> String {
         tags.push("@uniqueItems".into());
     }
     if !prop["default"].is_null() {
-        tags.push(format!("@default {}", literal(&prop["default"])));
+        // A default that cannot fit the tag limit is left out without being written out.
+        if let Some(text) = literal(&prop["default"], MAX_TAG_BYTES, work) {
+            tags.push(format!("@default {text}"));
+        }
     }
     if prop["deprecated"] == true {
         tags.push("@deprecated".into());
@@ -292,20 +368,89 @@ fn constraints(prop: &Value) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
-/// A JSON value as TypeScript literal text with object keys sorted, so the text does not
-/// depend on the order a server happened to write them in.
-fn literal(value: &Value) -> String {
-    match value {
-        Value::Object(map) => {
-            let mut members: Vec<_> = map.iter().collect();
-            members.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
-            let parts: Vec<_> = members
-                .into_iter()
-                .map(|(k, v)| format!("{}:{}", Value::from(k.as_str()), literal(v)))
-                .collect();
-            format!("{{{}}}", parts.join(","))
+/// Longest property tag, in bytes of its value; longer tags are left out (80 characters).
+const MAX_TAG_BYTES: usize = 80;
+
+impl Renderer<'_, '_> {
+    /// A `const` or `enum` member. One that does not fit the output limit gives up the whole type.
+    fn literal(&mut self, value: &Value) -> String {
+        match literal(value, self.max_chars, &mut self.work) {
+            Some(text) => text,
+            None => {
+                self.over = true;
+                "unknown".into()
+            }
         }
-        Value::Array(items) => format!("[{}]", items.iter().map(literal).collect::<Vec<_>>().join(",")),
-        other => other.to_string(),
     }
+}
+
+/// A JSON value as TypeScript literal text with object keys sorted, so the text does not depend
+/// on the order a server wrote them in. `None` as soon as the text would exceed `cap` bytes:
+/// the walk is iterative and stops there, so neither a deep nor a huge value costs more than
+/// `cap` bytes of work (a string longer than `cap` is not even copied). `work` counts the pieces.
+fn literal(value: &Value, cap: usize, work: &mut usize) -> Option<String> {
+    enum Item<'a> {
+        Value(&'a Value),
+        Text(&'static str),
+        Key(&'a str),
+    }
+    let mut out = String::new();
+    let mut stack = vec![Item::Value(value)];
+    while let Some(item) = stack.pop() {
+        *work += 1;
+        match item {
+            Item::Text(text) => out.push_str(text),
+            Item::Key(key) => {
+                if key.len() > cap {
+                    return None;
+                }
+                out.push_str(&Value::from(key).to_string());
+                out.push(':');
+            }
+            Item::Value(Value::String(s)) => {
+                if s.len() > cap {
+                    return None;
+                }
+                out.push_str(&Value::from(s.as_str()).to_string());
+            }
+            Item::Value(Value::Array(items)) => {
+                if items.len() > cap {
+                    return None;
+                }
+                out.push('[');
+                let mut parts = Vec::with_capacity(items.len() * 2 + 1);
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        parts.push(Item::Text(","));
+                    }
+                    parts.push(Item::Value(item));
+                }
+                parts.push(Item::Text("]"));
+                stack.extend(parts.into_iter().rev());
+            }
+            Item::Value(Value::Object(map)) => {
+                if map.len() > cap {
+                    return None;
+                }
+                let mut members: Vec<_> = map.iter().collect();
+                members.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+                out.push('{');
+                let mut parts = Vec::with_capacity(members.len() * 3 + 1);
+                for (i, (key, member)) in members.into_iter().enumerate() {
+                    if i > 0 {
+                        parts.push(Item::Text(","));
+                    }
+                    parts.push(Item::Key(key));
+                    parts.push(Item::Value(member));
+                }
+                parts.push(Item::Text("}"));
+                stack.extend(parts.into_iter().rev());
+            }
+            Item::Value(other) => out.push_str(&other.to_string()),
+        }
+        if out.len() > cap {
+            return None;
+        }
+    }
+    Some(out)
 }

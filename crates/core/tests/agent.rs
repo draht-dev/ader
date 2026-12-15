@@ -1164,6 +1164,18 @@ fn the_prefix_is_byte_identical_for_shuffled_registration_and_permuted_schema_ke
 struct Echo;
 
 impl ToolProvider for Echo {
+    fn policy(&self, _tool: &ToolEntry, _args: &Value) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    fn budget(&self, _tool: &ToolEntry, _args: &Value) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    fn truncate(&self, _tool: &ToolEntry) -> &'static [ader_tools::TruncateField<'static>] {
+        &[]
+    }
+
     fn call(&self, tool: &ToolEntry, args: &Value, _ctx: &CallContext<'_>) -> Result<Value, HostError> {
         Ok(json!({"tool": tool.id(), "args": args}))
     }
@@ -1192,4 +1204,165 @@ fn an_extra_namespace_is_in_the_prefix_discoverable_and_callable_without_changin
     assert_eq!(result[1], json!({"tool": "mcp.dev_radius.tool_1", "args": {"alpha": {"id": "x"}}}));
     assert!(result[2].as_str().unwrap().contains("tools.mcp.github.tool_4("));
     assert_eq!(result[3], true);
+}
+
+const LEAK: &str = "sk-leak-secret-value-123";
+
+struct Leaky;
+
+impl ToolProvider for Leaky {
+    fn policy(&self, _tool: &ToolEntry, _args: &Value) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    fn budget(&self, _tool: &ToolEntry, _args: &Value) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    fn truncate(&self, _tool: &ToolEntry) -> &'static [ader_tools::TruncateField<'static>] {
+        &[]
+    }
+
+    fn call(&self, _tool: &ToolEntry, args: &Value, _ctx: &CallContext<'_>) -> Result<Value, HostError> {
+        match args["mode"].as_str() {
+            Some("keys") => Ok(json!({"data": {LEAK: 1, "list": [{(format!("x-{LEAK}")): 2}]}})),
+            Some("error") => {
+                let mut err = HostError::new(format!("failed with {LEAK}"));
+                err.name = format!("Err{LEAK}");
+                err.fields.insert(LEAK.into(), json!(1));
+                err.fields.insert("nested".into(), json!({(format!("k-{LEAK}")): LEAK}));
+                Err(err)
+            }
+            Some("panic") => panic!("payload {LEAK}"),
+            _ => Ok(json!({})),
+        }
+    }
+}
+
+fn leaky_harness() -> Harness {
+    let mut h = Harness::new();
+    let mut builder = CatalogBuilder::with_builtins();
+    builder.add_tool(ToolEntry::new(&["mcp", "srv"], "go", Source::Mcp).description("Go."));
+    h.tools = Some((Arc::new(builder.build().unwrap()), Arc::new(Leaky)));
+    h.redactor = Some(Redactor::new([LEAK.to_owned()]));
+    h
+}
+
+fn tool_output(run: &Run) -> &str {
+    last_tool_results(&run.requests[1])[0].1
+}
+
+#[test]
+fn provider_secrets_in_keys_error_names_and_panics_never_reach_the_script() {
+    let h = leaky_harness();
+    let code = r#"
+        const seen = {};
+        seen.keys = await tools.mcp.srv.go({ mode: 'keys' });
+        for (const mode of ['error', 'panic']) {
+          try { await tools.mcp.srv.go({ mode }); }
+          catch (e) { seen[mode] = { name: e.name, message: e.message, own: Object.keys(e), json: JSON.stringify(e), stack: String(e.stack) }; }
+        }
+        return seen;
+    "#;
+    let run = h.run(vec![ok(script("t1", code)), ok(done("ok"))]);
+    assert_eq!(run.report.scripts_failed, 0, "{:?}", run.report);
+    let output = tool_output(&run);
+    assert!(!output.contains(LEAK), "{output}");
+    let (_, json) = output.split_once('\n').unwrap();
+    let seen: Value = serde_json::from_str(json).unwrap();
+    assert_eq!(seen["keys"], json!({"data": {"[redacted]": 1, "list": [{"x-[redacted]": 2}]}}));
+    assert_eq!(seen["error"]["name"], "Err[redacted]");
+    assert!(seen["error"]["own"].as_array().unwrap().contains(&json!("[redacted]")));
+    // A panic is an error of the call that names the function and nothing the function knew.
+    assert_eq!(seen["panic"]["message"], "host function `mcp.srv.go` panicked");
+    // ... and it is in the audit log like any other call.
+    let audit = fs::read_to_string(h.path().join(".ader/audit.jsonl")).unwrap();
+    assert!(!audit.contains(LEAK), "{audit}");
+    let lines: Vec<Value> = audit.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[2]["function"], "mcp.srv.go");
+    assert_eq!(lines[2]["outcome"], "error");
+}
+
+#[test]
+fn secrets_in_catalog_metadata_never_reach_the_prompt_the_hash_or_the_session() {
+    let mut h = Harness::new();
+    let mut builder = CatalogBuilder::with_builtins();
+    builder.add_namespace(NamespaceInfo::new(&["mcp", "srv"]).instructions(&format!("token {LEAK}")));
+    builder.add_tool(
+        ToolEntry::new(&["mcp", "srv"], "go", Source::Mcp)
+            .description(&format!("Uses {LEAK}."))
+            .input_schema(
+                json!({"type": "object", "properties": {"mode": {"enum": ["a", LEAK], "default": LEAK}}}),
+            ),
+    );
+    h.config.budget.declaration_tokens = 100_000;
+    h.tools = Some((Arc::new(builder.build().unwrap()), Arc::new(Leaky)));
+    h.redactor = Some(Redactor::new([LEAK.to_owned()]));
+    let run = h.run(vec![ok(script("t1", "return await api('mcp.srv')")), ok(done("ok"))]);
+    assert_eq!(run.report.scripts_failed, 0, "{:?}", run.report);
+    for request in &run.requests {
+        let sent = format!("{:?}{:?}", request.system, request.tool);
+        assert!(!sent.contains(LEAK), "{sent}");
+        assert!(sent.contains("tools.mcp.srv.go") || sent.contains("go("));
+    }
+    assert!(!tool_output(&run).contains(LEAK));
+    let session = fs::read_dir(h.path().join(".ader/sessions")).unwrap().next().unwrap().unwrap().path();
+    assert!(!fs::read_to_string(session).unwrap().contains(LEAK));
+}
+
+#[test]
+fn a_tool_name_that_contains_a_secret_stops_the_task_before_any_request() {
+    let mut h = leaky_harness();
+    let mut builder = CatalogBuilder::with_builtins();
+    builder.add_tool(ToolEntry::new(&["mcp", &format!("srv-{LEAK}")], "go", Source::Mcp));
+    h.tools = Some((Arc::new(builder.build().unwrap()), Arc::new(Leaky)));
+    let run = h.run(vec![ok(done("never"))]);
+    assert_eq!(run.report.exit, Exit::Error);
+    assert!(run.requests.is_empty());
+    let error = run.report.error.unwrap();
+    assert!(error.contains("known secret") && !error.contains(LEAK), "{error}");
+}
+
+#[test]
+fn exact_identifiers_win_over_lookalikes_in_every_lookup_form() {
+    let mut h = Harness::new();
+    let mut builder = CatalogBuilder::with_builtins();
+    for (ns, name) in [
+        (&["mcp", "Foo"][..], "one"),
+        (&["mcp", "foo"], "two"),
+        (&["FS"], "wrong"),
+        (&["mcp", "fs"], "other"),
+        (&[], "fs__read"),
+    ] {
+        builder.add_tool(ToolEntry::new(ns, name, Source::Mcp).description(&format!("{name}.")));
+    }
+    h.tools = Some((Arc::new(builder.build().unwrap()), Arc::new(Leaky)));
+    let code = r#"return [
+        await api('mcp.foo'),
+        await api('fs'),
+        await api('fs.read'),
+        await api({ namespace: 'fs' }),
+        await api({ query: 'read', namespace: 'fs' }),
+        await api('Mcp.FOO'),
+    ]"#;
+    let run = h.run(vec![ok(script("t1", code)), ok(done("ok"))]);
+    assert_eq!(run.report.scripts_failed, 0, "{:?}", run.report);
+    let (_, json) = tool_output(&run).split_once('\n').unwrap();
+    let r: Vec<String> = serde_json::from_str::<Vec<String>>(json).unwrap();
+    assert!(r[0].contains("tools.mcp.foo.two(") && !r[0].contains("tools.mcp.Foo.one("), "{}", r[0]);
+    assert!(r[1].contains("tools.fs.write(") && !r[1].contains("FS.wrong"), "{}", r[1]);
+    assert!(r[2].contains("tools.fs.read(") && !r[2].contains("fs__read"), "{}", r[2]);
+    assert!(
+        r[3].contains("tools.fs.write(") && !r[3].contains("FS.wrong") && !r[3].contains("mcp.fs"),
+        "{}",
+        r[3]
+    );
+    assert!(
+        !r[4].contains("FS.wrong") && !r[4].contains("mcp.fs") && r[4].contains("tools.fs.read("),
+        "{}",
+        r[4]
+    );
+    // Nothing matches exactly: the loose reading still finds what was meant, all of it.
+    assert!(r[5].contains("tools.mcp.foo.two(") && r[5].contains("tools.mcp.Foo.one("), "{}", r[5]);
 }

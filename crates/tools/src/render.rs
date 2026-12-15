@@ -2,8 +2,8 @@
 
 use serde_json::Value;
 
-use crate::catalog::Signature;
-use crate::schema::schema_to_type;
+use crate::catalog::SigRef;
+use crate::schema::schema_to_type_until;
 
 /// Largest rendered input or output type, in characters, before it becomes `unknown`.
 pub(crate) const MAX_TYPE_CHARS: usize = 16_000;
@@ -58,12 +58,12 @@ pub(crate) fn first_sentence(text: &str) -> String {
     chars[..end].iter().collect::<String>().trim().to_owned()
 }
 
-pub(crate) fn type_of(schema: &Value) -> String {
-    schema_to_type(schema, MAX_TYPE_CHARS)
+fn type_of(schema: &Value, stop: &dyn Fn() -> bool) -> String {
+    schema_to_type_until(schema, MAX_TYPE_CHARS, stop)
 }
 
 /// `name(args: In): Promise<Out>;` under its description as a doc comment.
-pub(crate) fn signature(sig: &Signature, name: &str, detail: Detail) -> String {
+pub(crate) fn signature(sig: SigRef<'_>, name: &str, detail: Detail, stop: &dyn Fn() -> bool) -> String {
     let description = sig.description.trim();
     let first = first_sentence(description);
     let whole = detail == Detail::Full
@@ -75,6 +75,10 @@ pub(crate) fn signature(sig: &Signature, name: &str, detail: Detail) -> String {
     } else {
         first
     };
-    let output = sig.output_schema.as_ref().map_or_else(|| "unknown".to_owned(), type_of);
-    format!("{}{name}(args: {}): Promise<{output}>;", doc_comment(&shown, ""), type_of(&sig.input_schema))
+    let output = sig.output_schema.map_or_else(|| "unknown".to_owned(), |s| type_of(s, stop));
+    format!(
+        "{}{name}(args: {}): Promise<{output}>;",
+        doc_comment(&shown, ""),
+        type_of(sig.input_schema, stop)
+    )
 }

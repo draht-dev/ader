@@ -21,6 +21,7 @@ mod schema;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -42,7 +43,7 @@ pub use catalog::{
     MAX_NAMESPACE_DEPTH,
 };
 pub use ranking::{rank_documents, tokenize, tool_search_text, SearchDocument};
-pub use schema::schema_to_type;
+pub use schema::{schema_to_type, schema_work};
 
 /// Runs the tools of one [`Source`] that is not built in. Registered with [`ToolHost::with_provider`]
 /// next to the entries it serves in the catalog.
@@ -52,15 +53,12 @@ pub use schema::schema_to_type;
 /// are cut, and the call is written to the audit log with `log_args`. A provider only decides
 /// what is refused (return a `Violation`, see `ader_hooks::Violation`) and what the call does.
 pub trait ToolProvider: Send + Sync {
-    /// Hard limits and argument checks. An `Err` ends the call; the default allows everything.
-    fn policy(&self, _tool: &ToolEntry, _args: &Value) -> Result<(), HostError> {
-        Ok(())
-    }
+    /// Hard limits and argument checks; return a `Violation` to refuse. The host has already
+    /// checked that `args` is an object. There is no default: a provider says what it allows.
+    fn policy(&self, tool: &ToolEntry, args: &Value) -> Result<(), HostError>;
 
-    /// Budget checks, after `policy`.
-    fn budget(&self, _tool: &ToolEntry, _args: &Value) -> Result<(), HostError> {
-        Ok(())
-    }
+    /// Budget checks, after `policy`. Return `Ok(())` if the tool has none.
+    fn budget(&self, tool: &ToolEntry, args: &Value) -> Result<(), HostError>;
 
     /// What the audit log records of the arguments. Must not contain file contents or secrets;
     /// the default records only the argument names.
@@ -71,15 +69,15 @@ pub trait ToolProvider: Send + Sync {
         }
     }
 
-    /// Result fields cut at `hooks.truncate_kb`, the full text going to a file; default none.
-    fn truncate(&self, _tool: &ToolEntry) -> &'static [TruncateField<'static>] {
-        &[]
-    }
+    /// String fields of the result cut at `hooks.truncate_kb`, the full text going to a file.
+    /// Return `&[]` only for a tool whose result is small by construction.
+    fn truncate(&self, tool: &ToolEntry) -> &'static [TruncateField<'static>];
 
     fn call(&self, tool: &ToolEntry, args: &Value, ctx: &CallContext<'_>) -> Result<Value, HostError>;
 }
 
-/// The function name the engine's `api()` calls the host with. Not an identifier, so no tool has it.
+/// The function name the engine's `api()` calls the host with. Not an identifier, so no tool has it. It is also
+/// what the audit log records, so a call of a tool called `api` is told apart from discovery.
 const DISCOVERY: &str = "@api";
 /// Names an "unknown host function" error lists.
 const MAX_LISTED: usize = 20;
@@ -175,7 +173,7 @@ impl Host for ToolHost {
         // is just another tool.
         if function == DISCOVERY {
             return self.pipeline.run(
-                &Call { function: "api", log_args: Value::Null, truncate: &[] },
+                &Call { function: DISCOVERY, log_args: Value::Null, truncate: &[] },
                 || Ok(()),
                 |_| Ok(()),
                 |()| {
@@ -202,9 +200,20 @@ impl Host for ToolHost {
         let Some(provider) = self.providers.get(&entry.source) else {
             return Err(HostError::new(format!("no provider is registered for `{function}`")));
         };
+        // These two run before the pipeline; a panic in them must not carry its payload to the script either.
+        let log_args =
+            catch_unwind(AssertUnwindSafe(|| provider.log_args(entry, &args))).unwrap_or(Value::Null);
+        let Ok(truncate) = catch_unwind(AssertUnwindSafe(|| provider.truncate(entry))) else {
+            return Err(HostError::new(format!("host function `{function}` panicked")));
+        };
         self.pipeline.run(
-            &Call { function, log_args: provider.log_args(entry, &args), truncate: provider.truncate(entry) },
-            || provider.policy(entry, &args),
+            &Call { function, log_args, truncate },
+            || {
+                if !args.is_object() {
+                    return Err(HostError::new(format!("`{function}` takes one argument object")));
+                }
+                provider.policy(entry, &args)
+            },
             |()| provider.budget(entry, &args),
             |()| provider.call(entry, &args, ctx),
         )

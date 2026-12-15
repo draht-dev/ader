@@ -1,6 +1,7 @@
 //! The fixed order around every host call.
 
 use std::io::{self, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::time::Instant;
 
@@ -84,7 +85,13 @@ impl Pipeline {
         body: impl FnOnce(P) -> Result<Value, HostError>,
     ) -> Result<Value, HostError> {
         let started = Instant::now();
-        let outcome = policy().and_then(|p| budget(&p).map(|()| p)).and_then(body);
+        // A panic is an error of this call, logged like any other; its payload may hold anything the
+        // function saw, so only the function's name is reported.
+        let outcome =
+            catch_unwind(AssertUnwindSafe(|| policy().and_then(|p| budget(&p).map(|()| p)).and_then(body)))
+                .unwrap_or_else(|_| {
+                    Err(HostError::new(format!("host function `{}` panicked", call.function)))
+                });
         let outcome = match outcome {
             Ok(mut value) => {
                 self.redactor.redact_value(&mut value);
@@ -97,9 +104,12 @@ impl Pipeline {
     }
 
     fn redact_error(&self, mut err: HostError) -> HostError {
+        err.name = self.redactor.redact_str(&err.name).into_owned();
         err.message = self.redactor.redact_str(&err.message).into_owned();
-        for value in err.fields.values_mut() {
-            self.redactor.redact_value(value);
+        let mut fields = Value::Object(std::mem::take(&mut err.fields));
+        self.redactor.redact_value(&mut fields);
+        if let Value::Object(map) = fields {
+            err.fields = map;
         }
         err
     }

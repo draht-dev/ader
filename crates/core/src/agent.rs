@@ -189,7 +189,13 @@ impl Agent {
     /// provider or script behaviour.
     pub fn run(&self, task: &Task, cancel: &AtomicBool, on_event: &mut dyn FnMut(Event)) -> Report {
         let started = Instant::now();
-        let prefix = Prefix::with_catalog(task.config, &self.catalog);
+        // What the model and the audit log see of the tools is cleaned of secrets before the prefix is
+        // rendered and hashed; a tool name that contains one is refused, not shown.
+        let (catalog, catalog_error) = match self.catalog.sanitized(&self.redactor) {
+            Ok(catalog) => (Arc::new(catalog), None),
+            Err(e) => (ToolCatalog::builtin(), Some(e.to_string())),
+        };
+        let prefix = Prefix::with_catalog(task.config, &catalog);
         let model = model_id(&task.config.model.use_).to_owned();
 
         // Everything ader keeps in the project goes through `state_dir`, which refuses a
@@ -230,7 +236,10 @@ impl Agent {
         );
 
         let mut stats = Stats::default();
-        let finish = self.drive(task, &prefix, &model, cancel, on_event, &mut session, &mut stats);
+        let finish = match catalog_error {
+            Some(e) => Finish::error(String::new(), format!("cannot use the tool catalog: {e}")),
+            None => self.drive(task, &prefix, &catalog, &model, cancel, on_event, &mut session, &mut stats),
+        };
 
         let cost = cost_usd(&model, &stats.usage);
         let hit_rate = cache_hit_rate(&stats.usage);
@@ -274,6 +283,7 @@ impl Agent {
         &self,
         task: &Task,
         prefix: &Prefix,
+        catalog: &Arc<ToolCatalog>,
         model: &str,
         cancel: &AtomicBool,
         on_event: &mut dyn FnMut(Event),
@@ -283,7 +293,7 @@ impl Agent {
         let config = task.config;
         let host = match ToolHost::new(task.project_root.to_path_buf(), config, self.redactor.clone()) {
             Ok(host) => {
-                let host = host.with_catalog(self.catalog.clone());
+                let host = host.with_catalog(catalog.clone());
                 Arc::new(self.providers.iter().fold(host, |h, (s, p)| h.with_provider(s.clone(), p.clone())))
             }
             Err(e) => {

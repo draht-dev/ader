@@ -178,6 +178,18 @@ fn the_host_stops_discovery_at_the_script_deadline() {
 struct Echo;
 
 impl ToolProvider for Echo {
+    fn policy(&self, _tool: &ToolEntry, _args: &Value) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    fn budget(&self, _tool: &ToolEntry, _args: &Value) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    fn truncate(&self, _tool: &ToolEntry) -> &'static [ader_tools::TruncateField<'static>] {
+        &[]
+    }
+
     fn call(&self, tool: &ToolEntry, args: &Value, _ctx: &CallContext<'_>) -> Result<Value, HostError> {
         Ok(json!({"tool": tool.id(), "args": args}))
     }
@@ -419,4 +431,226 @@ fn the_runtime_types_declare_the_object_forms_of_api() {
         assert!(text.contains("{ namespace: string }"));
     }
     let _ = NamespaceInfo::new(&["x"]);
+}
+
+// Round 2.
+
+#[test]
+fn catalog_metadata_is_cleaned_of_secrets_and_names_with_secrets_are_refused() {
+    let redactor = Redactor::new([SECRET.to_owned()]);
+    let schema = json!({
+        "type": "object",
+        "title": format!("Title {SECRET}"),
+        "properties": {
+            "mode": {"enum": ["a", SECRET], "default": SECRET, "description": format!("uses {SECRET}")},
+            "n": {"const": {"k": SECRET}, "examples": [SECRET]},
+            (format!("key-{SECRET}")): {"type": "string"}
+        }
+    });
+    let mut builder = CatalogBuilder::with_builtins();
+    builder.add_namespace(
+        NamespaceInfo::new(&["srv"]).description(SECRET).instructions(&format!("token {SECRET}")),
+    );
+    builder.add_tool(
+        tool(&["srv"], "t")
+            .description(&format!("Desc {SECRET}"))
+            .input_schema(schema.clone())
+            .output_schema(schema),
+    );
+    let catalog = builder.build_with(&redactor).unwrap();
+    for budget in [0, 100_000] {
+        assert!(!catalog.declarations(budget).contains(SECRET));
+    }
+    let everything = format!("{:?}", catalog.entries()) + &format!("{:?}", catalog.namespaces());
+    assert!(!everything.contains(SECRET), "{everything}");
+    for query in [json!("srv"), json!("srv.t"), json!({"query": "uses"})] {
+        assert!(!catalog.api(&[query]).unwrap().contains(SECRET));
+    }
+    // An already built catalog is cleaned the same way.
+    let plain = {
+        let mut b = CatalogBuilder::new();
+        b.add_tool(tool(&["srv"], "t").description(&format!("Desc {SECRET}")));
+        b.build().unwrap()
+    };
+    assert!(plain.declarations(100_000).contains(SECRET));
+    assert!(!plain.sanitized(&redactor).unwrap().declarations(100_000).contains(SECRET));
+    // A name that contains a secret is refused, in every position, without repeating it.
+    for entry in [tool(&[], &format!("x{SECRET}")), tool(&[&format!("ns{SECRET}")], "t")] {
+        let mut b = CatalogBuilder::new();
+        b.add_tool(entry);
+        let err = b.build_with(&redactor).unwrap_err();
+        assert_eq!(err, CatalogError::Secret);
+        assert!(!err.to_string().contains(SECRET));
+    }
+    let mut b = CatalogBuilder::new();
+    b.add_namespace(NamespaceInfo::new(&["srv"]).alias(&format!("a{SECRET}")));
+    assert_eq!(b.build_with(&redactor).unwrap_err(), CatalogError::Secret);
+}
+
+#[test]
+fn literals_stop_at_the_limit_and_are_not_materialized() {
+    // 32 references to an object whose default is 512 KiB nested in 100 arrays.
+    let mut default = json!("x".repeat(512 * 1024));
+    for _ in 0..100 {
+        default = json!([default]);
+    }
+    let mut properties = Map::new();
+    for i in 0..32 {
+        properties.insert(format!("p{i}"), json!({"$ref": "#/$defs/big"}));
+    }
+    let schema = json!({
+        "type": "object",
+        "properties": properties,
+        "$defs": {"big": {"type": "object", "properties": {"v": {"type": "string", "default": default}}}}
+    });
+    let started = Instant::now();
+    let (text, work) = ader_tools::schema_work(&schema, 16_000);
+    // Work counts nodes and literal pieces: the default is cut at its first piece, not walked.
+    assert!(work < 10_000, "{work} units");
+    assert!(!text.contains("@default") && text.contains("v?: string;"), "{}", &text[..text.len().min(200)]);
+    assert!(started.elapsed() < Duration::from_millis(300), "{:?}", started.elapsed());
+}
+
+#[test]
+fn a_deeply_nested_literal_does_not_use_the_call_stack() {
+    // Everything happens on one 2 MiB stack, and nothing is cloned or dropped: both are
+    // recursive for a value this deep, and not what is tested here.
+    let (ra, rb) = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let deep = |levels: usize| {
+                let mut value = json!(1);
+                for _ in 0..levels {
+                    value = Value::Array(vec![value]);
+                }
+                let mut schema = Map::new();
+                schema.insert("const".into(), value);
+                Value::Object(schema)
+            };
+            let (a, b) = (deep(3_000), deep(10_000));
+            let out = (schema_to_type(&a, 16_000), schema_to_type(&b, 16_000));
+            std::mem::forget((a, b));
+            out
+        })
+        .unwrap()
+        .join()
+        .expect("rendering must not overflow the stack");
+    assert_eq!(ra, format!("{}1{}", "[".repeat(3_000), "]".repeat(3_000)));
+    assert_eq!(rb, "unknown");
+}
+
+#[test]
+fn rendering_observes_the_stop_signal() {
+    let mut properties = Map::new();
+    for i in 0..10_000 {
+        properties.insert(format!("p{i:05}"), json!({"type": "string"}));
+    }
+    let catalog = catalog_of(vec![
+        tool(&["x"], "big").input_schema(json!({"type": "object", "properties": properties}))
+    ]);
+    let calls = std::cell::Cell::new(0usize);
+    let stop = || {
+        calls.set(calls.get() + 1);
+        false
+    };
+    catalog.api_until(&[json!("x.big")], &stop).unwrap();
+    assert!(calls.get() >= 100, "{} checks", calls.get());
+    // A stop that fires after a while ends a single huge lookup with an error.
+    let stop_later = || {
+        calls.set(calls.get() + 1);
+        calls.get() > 150
+    };
+    calls.set(0);
+    assert!(catalog.api_until(&[json!("x.big")], &stop_later).is_err());
+}
+
+#[test]
+fn an_index_signature_admits_the_declared_properties() {
+    let required = json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"],
+        "additionalProperties": {"type": "number"}});
+    assert_eq!(schema_to_type(&required, 1000), "{ name: string; [key: string]: number | string; }");
+    let optional = json!({"type": "object", "properties": {"name": {"type": "string"}, "n": {"type": "number"}},
+        "additionalProperties": {"type": "number"}});
+    assert_eq!(
+        schema_to_type(&optional, 1000),
+        "{ n?: number; name?: string; [key: string]: number | string | undefined; }"
+    );
+    let open =
+        json!({"type": "object", "properties": {"name": {"type": "string"}}, "additionalProperties": true});
+    assert_eq!(schema_to_type(&open, 1000), "{ name?: string; [key: string]: unknown; }");
+}
+
+#[test]
+fn many_names_with_a_shared_long_prefix_get_identifiers_in_linear_time() {
+    let prefix = "p".repeat(120);
+    let started = Instant::now();
+    let catalog = catalog_of((0..2400).map(|i| tool(&["x"], &format!("{prefix}-{i}"))).collect());
+    assert!(started.elapsed() < Duration::from_millis(150), "{:?}", started.elapsed());
+    let ids: std::collections::BTreeSet<_> = catalog.entries().iter().map(|e| e.id().to_owned()).collect();
+    assert_eq!(ids.len(), catalog.entries().len());
+}
+
+#[test]
+fn discovery_and_a_tool_called_api_are_told_apart_in_the_audit_log_and_raw_queries_are_bounded() {
+    let (dir, host) = host(catalog_of(vec![tool(&[], "api")]), Redactor::default(), Some(Arc::new(Echo)));
+    call(&host, "api", json!({})).unwrap();
+    call(&host, "@api", json!({"names": ["api"]})).unwrap();
+    let functions: Vec<_> =
+        audit(dir.path()).iter().map(|l| l["function"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(functions, ["api", "@api"]);
+    // The size limit is on the query as sent, not as trimmed.
+    let catalog = catalog_of(vec![]);
+    let padded = format!("{}a", " ".repeat(2000));
+    assert!(catalog.api(&[json!({"query": padded})]).is_err());
+}
+
+struct Minimal {
+    truncate: &'static [TruncateField<'static>],
+}
+
+impl ToolProvider for Minimal {
+    fn policy(&self, _tool: &ToolEntry, _args: &Value) -> Result<(), HostError> {
+        Ok(())
+    }
+    fn budget(&self, _tool: &ToolEntry, _args: &Value) -> Result<(), HostError> {
+        Ok(())
+    }
+    fn truncate(&self, _tool: &ToolEntry) -> &'static [TruncateField<'static>] {
+        self.truncate
+    }
+    fn call(&self, _tool: &ToolEntry, _args: &Value, _ctx: &CallContext<'_>) -> Result<Value, HostError> {
+        Ok(json!({"text": "z".repeat(222_222)}))
+    }
+}
+
+fn small_cut_host(truncate: &'static [TruncateField<'static>]) -> (tempfile::TempDir, ToolHost) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.hooks.truncate_kb = 1;
+    let host = ToolHost::new(dir.path().to_path_buf(), &config, Redactor::default())
+        .unwrap()
+        .with_catalog(Arc::new(catalog_of(vec![tool(&["m"], "t")])))
+        .with_provider(Source::Mcp, Arc::new(Minimal { truncate }));
+    (dir, host)
+}
+
+#[test]
+fn a_provider_declares_its_truncation_and_gets_the_global_limit_on_those_fields() {
+    static TEXT: [TruncateField<'static>; 1] = [TruncateField { field: "text", prefix: "" }];
+    let (_dir, host) = small_cut_host(&TEXT);
+    let result = call(&host, "m.t", json!({})).unwrap();
+    assert!(result["text"].as_str().unwrap().len() <= 1024, "{}", result["text"].as_str().unwrap().len());
+    assert_eq!(result["truncated"], true);
+}
+
+#[test]
+fn a_provider_gets_only_object_arguments() {
+    let (dir, host) = small_cut_host(&[]);
+    for args in [Value::Null, json!([1]), json!("s"), json!(3)] {
+        let err = call(&host, "m.t", args).unwrap_err();
+        assert!(err.message.contains("argument object"), "{}", err.message);
+    }
+    assert!(call(&host, "m.t", json!({})).is_ok());
+    // Refusals are audited like any other call.
+    assert_eq!(audit(dir.path()).len(), 5);
 }

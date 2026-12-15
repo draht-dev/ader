@@ -75,7 +75,13 @@ impl Redactor {
         Some(out)
     }
 
-    /// Redacts every string inside `value` (object keys are left alone).
+    /// Whether any known secret occurs in `text`.
+    pub fn contains_secret(&self, text: &str) -> bool {
+        self.secrets.iter().any(|s| text.contains(s.as_str()))
+    }
+
+    /// Redacts every string inside `value`, object keys included (a key that becomes equal to
+    /// another one replaces it).
     pub fn redact_value(&self, value: &mut Value) {
         if self.secrets.is_empty() {
             return;
@@ -87,7 +93,16 @@ impl Redactor {
                 }
             }
             Value::Array(items) => items.iter_mut().for_each(|v| self.redact_value(v)),
-            Value::Object(map) => map.values_mut().for_each(|v| self.redact_value(v)),
+            Value::Object(map) => {
+                if map.keys().any(|k| self.contains_secret(k)) {
+                    for (key, mut v) in std::mem::take(map) {
+                        self.redact_value(&mut v);
+                        map.insert(self.redact_str(&key).into_owned(), v);
+                    }
+                } else {
+                    map.values_mut().for_each(|v| self.redact_value(v));
+                }
+            }
             _ => {}
         }
     }
@@ -121,6 +136,14 @@ mod tests {
             json!({"a": "x supersecret-1 y supersecret-1", "b": ["short", {"c": "supersecret-1"}], "n": 3});
         r.redact_value(&mut v);
         assert_eq!(v, json!({"a": "x [redacted] y [redacted]", "b": ["short", {"c": "[redacted]"}], "n": 3}));
+    }
+
+    #[test]
+    fn redacts_object_keys_at_every_depth() {
+        let r = Redactor::new(["supersecret-1".to_string()]);
+        let mut v = json!({"supersecret-1": 1, "a": {"x-supersecret-1": [{"supersecret-1": 2}]}});
+        r.redact_value(&mut v);
+        assert_eq!(v, json!({"[redacted]": 1, "a": {"x-[redacted]": [{"[redacted]": 2}]}}));
     }
 
     #[test]

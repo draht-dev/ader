@@ -52,7 +52,7 @@ impl ToolCatalog {
                 .iter()
                 .map(|e| {
                     e.signatures()
-                        .map(|sig| signature(&sig, e.member(), Detail::Full))
+                        .map(|sig| signature(sig, e.member(), Detail::Full, &|| false))
                         .collect::<Vec<_>>()
                         .join("\n")
                 })
