@@ -18,6 +18,7 @@ mod ranking;
 mod render;
 mod schema;
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io;
@@ -34,6 +35,7 @@ use ader_hooks::{Call, Pipeline, Prepared, Redactor, TaskSpills};
 use serde_json::Value;
 
 use crate::args::Spec;
+use crate::discovery::fit_answer;
 use crate::exec::{ExecEnv, Program};
 use crate::fs::FileLimit;
 use crate::paths::Sandbox;
@@ -192,7 +194,10 @@ impl Host for ToolHost {
         // The discovery global, under a name no tool identifier can have, so a tool called `api`
         // is just another tool.
         if function == DISCOVERY {
-            return self.pipeline.run(
+            // The pipeline redacts the answer, and only then is it held to the size limit and given
+            // its truncation marker: nothing redacts or cuts after that.
+            let truncated = Cell::new(false);
+            let answered = self.pipeline.run(
                 &Call { function: DISCOVERY, log_args: Value::Null, truncate: &[] },
                 || Ok(()),
                 |_| Ok(()),
@@ -200,9 +205,15 @@ impl Host for ToolHost {
                     let names =
                         args["names"].as_array().ok_or_else(|| HostError::new("api() expects names"))?;
                     let stop = || ctx.cancel.load(Ordering::Relaxed) || Instant::now() >= ctx.deadline;
-                    self.catalog.api_until(names, &stop).map(Value::String)
+                    let (body, cut) = self.catalog.api_parts_until(names, &stop)?;
+                    truncated.set(cut);
+                    Ok(Value::String(body))
                 },
             );
+            return answered.map(|answer| match answer {
+                Value::String(text) => Value::String(fit_answer(&text, truncated.get())),
+                other => other,
+            });
         }
         let Some(entry) = self.catalog.get(function) else {
             let ids = self.catalog.ids();

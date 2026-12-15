@@ -301,3 +301,104 @@ fn an_index_signature_threshold_counts_utf16_units_not_bytes() {
     assert!(cjk.contains("[key: string]: number |"), "{cjk}");
     assert!(!cjk.contains("unknown;"), "{cjk}");
 }
+
+// Round 5, second pass: the last step before anything leaves the host.
+
+#[test]
+fn a_provider_supplied_full_output_never_survives_a_cut() {
+    // The spill budget is spent, so no file is saved: the provider's own key must not stay.
+    let result = json!({ "text": "z".repeat(5_000), "full_output": "../../etc/passwd" });
+    let (_dir, host) = provider_host(&Redactor::default(), result, 1, 0);
+    let out = call(&host, "m.t", json!({})).unwrap();
+    assert_eq!(out["truncated"], true);
+    assert!(out.get("full_output").is_none(), "{out}");
+}
+
+#[test]
+fn a_secret_that_spells_marker_text_does_not_mangle_the_truncation_marker() {
+    let mut entry = tool(&[], "a");
+    entry.overloads = (0..40)
+        .map(|i| {
+            serde_json::from_value(json!({"description": "x".repeat(MAX_DESCRIPTION_BYTES), "inputSchema":
+                {"type": "object", "properties": {format!("p{i}"): {"type": "string"}}}}))
+            .unwrap()
+        })
+        .collect();
+    let redactor = Redactor::new(["its size".to_owned()]);
+    let catalog = build(&redactor, Vec::new(), vec![entry]);
+    // Through the host, whose pipeline redacts the answer itself.
+    let dir = tempfile::tempdir().unwrap();
+    let host = ToolHost::new(dir.path().to_path_buf(), &Config::default(), redactor)
+        .unwrap()
+        .with_catalog(Arc::new(catalog.clone()))
+        .unwrap();
+    let hosted = call(&host, "@api", json!({ "names": ["a"] })).unwrap();
+    let hosted = hosted.as_str().unwrap();
+    assert!(hosted.contains("reached its size limit") && units(hosted) <= 64 * 1024);
+    let answer = catalog.api(&[json!("a")]).unwrap();
+    assert!(units(&answer) <= 64 * 1024, "{} units", units(&answer));
+    assert!(answer.ends_with("use api({ query, namespace })"), "{}", &answer[answer.len() - 120..]);
+    assert!(answer.contains("reached its size limit"));
+    assert_eq!(answer.matches("truncated: true").count(), 1);
+    assert!(!answer.contains("reached [redacted]"));
+}
+
+#[test]
+fn the_host_holds_a_discovery_answer_to_the_limit_after_its_own_redaction() {
+    // The rendered doc comments spell both secrets, which the catalog's texts do not.
+    let redactor = Redactor::new(["\n * abcd".to_owned(), "efghijkl[".to_owned()]);
+    let tools: Vec<_> =
+        (0..21).map(|i| tool(&["m"], &format!("t{i}")).description(&"abcdefghijkl\n".repeat(300))).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let host = ToolHost::new(dir.path().to_path_buf(), &Config::default(), redactor.clone())
+        .unwrap()
+        .with_catalog(Arc::new(build(&redactor, Vec::new(), tools)))
+        .unwrap();
+    let names: Vec<_> = (0..21).map(|i| format!("m.t{i}")).collect();
+    let out = call(&host, "@api", json!({ "names": names })).unwrap();
+    let text = out.as_str().unwrap();
+    assert!(units(text) <= 64 * 1024, "{} units", units(text));
+    assert!(text.ends_with("use api({ query, namespace })"));
+}
+
+#[test]
+fn brief_search_hits_read_a_huge_schema_only_as_far_as_the_budget_goes() {
+    let properties: serde_json::Map<String, Value> =
+        (0..70_000).map(|i| (format!("p{i:06}"), json!({"type": "string"}))).collect();
+    let big = tool(&["m"], "zbig")
+        .description("zebra zebra zebra zebra zebra zebra zebra zebra")
+        .input_schema(json!({"type": "object", "properties": properties}));
+    let tools = vec![
+        tool(&["m"], "za").description("zebra"),
+        tool(&["m"], "zb").description("zebra"),
+        tool(&["m"], "zc").description("zebra"),
+        big,
+    ];
+    let catalog = build(&Redactor::default(), Vec::new(), tools);
+    let answer = catalog.api(&[json!({"query": "zebra", "limit": 10})]).unwrap();
+    let listed = answer.matches("p0").count();
+    assert!(listed > 0 && listed <= 5_000, "{listed} parameters listed");
+}
+
+#[test]
+fn cut_texts_do_not_keep_the_allocation_of_the_original() {
+    let tools: Vec<_> =
+        (0..300).map(|i| tool(&["m"], &format!("t{i:03}")).description(&"d".repeat(64 * 1024))).collect();
+    let catalog = build(&Redactor::default(), Vec::new(), tools);
+    let (len, capacity) = catalog
+        .entries()
+        .iter()
+        .fold((0, 0), |(l, c), e| (l + e.description.len(), c + e.description.capacity()));
+    assert!(len > 0 && capacity <= len + 300 * 16, "{len} bytes in {capacity} of capacity");
+}
+
+#[test]
+fn host_generated_audit_numbers_that_spell_a_secret_are_not_written() {
+    // The serialized result is `{"text":"` + text + `"}`: 9,999,989 bytes of text make 10,000,000.
+    let redactor = Redactor::new(["10000000".to_owned()]);
+    let result = json!({ "text": "z".repeat(9_999_989) });
+    let (dir, host) = provider_host(&redactor, result, 16 * 1024, 64 << 20);
+    call(&host, "m.t", json!({})).unwrap();
+    let audit = fs::read_to_string(dir.path().join(".ader/audit.jsonl")).unwrap();
+    assert!(!audit.contains("10000000"), "{audit}");
+}
