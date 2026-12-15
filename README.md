@@ -26,6 +26,14 @@ codemode conformance fixtures.
 - Prompt caching by design: byte-stable prefix, append-only history
 - No telemetry
 
+## Modes and configuration
+
+- `ader -p "<task>"` prints the final answer; `--mode json` streams one JSON event per line;
+  `--mode rpc` takes JSONL commands on stdin. Event schema and RPC protocol:
+  [docs/events.md](docs/events.md).
+- A global `~/.config/ader/ader.toml` sets rules the project `ader.toml` may only narrow:
+  [docs/config.md](docs/config.md).
+
 ## Install
 
 The repository is private for now, so releases need authentication. With the

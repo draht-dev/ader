@@ -1,0 +1,211 @@
+//! Global config layering: `~/.config/ader/ader.toml` first, then the project's `ader.toml`.
+//!
+//! The project file may only narrow what the global file sets. Narrowing is checked field by
+//! field; a project value that loosens a global one is an error naming both files, never a
+//! silent clamp. A field the global file does not set is not constrained.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use crate::{Config, ConfigError, Floor, Layer, SandboxBackend};
+
+const FILE_NAME: &str = "ader.toml";
+
+/// Path of the global config file, from environment lookups (a parameter, so tests need no
+/// process-wide state): `$ADER_CONFIG_HOME/ader.toml`, else `$XDG_CONFIG_HOME/ader/ader.toml`,
+/// else `$HOME/.config/ader/ader.toml`. Empty values are ignored, and so is a relative
+/// `XDG_CONFIG_HOME` (the XDG specification says so). `None` when none of them is usable.
+pub fn global_config_file(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let usable = |name: &str| var(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(dir) = usable("ADER_CONFIG_HOME") {
+        return Some(dir.join(FILE_NAME));
+    }
+    if let Some(dir) = usable("XDG_CONFIG_HOME").filter(|d| d.is_absolute()) {
+        return Some(dir.join("ader").join(FILE_NAME));
+    }
+    usable("HOME").map(|home| home.join(".config").join("ader").join(FILE_NAME))
+}
+
+/// Keys only the global file may set. Checked on every project file, also without a global one: a
+/// `bwrap` named by a project would run with the user's rights and defeat the sandbox.
+pub(crate) fn check_project(project: &Layer, project_path: &Path) -> Result<(), ConfigError> {
+    match project.set.get("sandbox.bwrap_path") {
+        None => Ok(()),
+        Some(line) => Err(ConfigError {
+            path: project_path.to_path_buf(),
+            line: *line,
+            field: Some("sandbox.bwrap_path".to_owned()),
+            message: "only the global file may set this: a bwrap binary named by a project file would defeat the sandbox"
+                .to_owned(),
+            loosens: true,
+        }),
+    }
+}
+
+/// Merges two parsed files. Called only when both exist.
+pub(crate) fn narrow(
+    global: &Layer,
+    global_path: &Path,
+    project: &Layer,
+    project_path: &Path,
+) -> Result<Config, ConfigError> {
+    let m = Merge { global, project, global_path, project_path };
+    let mut out = Config::default();
+
+    if let Some(v) = m.pick("model.use", |c| &c.model.use_, |_, _| None)? {
+        out.model.use_ = v;
+    }
+    if let Some(v) = m.pick("model.effort", |c| &c.model.effort, |_, _| None)? {
+        out.model.effort = v;
+    }
+    if let Some(v) = m.pick("model.max_tokens", |c| &c.model.max_tokens, at_most)? {
+        out.model.max_tokens = v;
+    }
+    if let Some(v) = m.pick("allow.read", |c| &c.allow.read, |g, p| paths_within(g, p))? {
+        out.allow.read = v;
+    }
+    if let Some(v) = m.pick("allow.write", |c| &c.allow.write, |g, p| paths_within(g, p))? {
+        out.allow.write = v;
+    }
+    if let Some(v) = m.pick("allow.exec", |c| &c.allow.exec, |g, p| programs_within(g, p))? {
+        out.allow.exec = v;
+    }
+    if let Some(v) = m.pick("budget.max_file_kb", |c| &c.budget.max_file_kb, at_most)? {
+        out.budget.max_file_kb = v;
+    }
+    if let Some(v) = m.pick("budget.script_s", |c| &c.budget.script_s, at_most)? {
+        out.budget.script_s = v;
+    }
+    if let Some(v) = m.pick("budget.tokens", |c| &c.budget.tokens, at_most)? {
+        out.budget.tokens = v;
+    }
+    if let Some(v) = m.pick("budget.declaration_tokens", |c| &c.budget.declaration_tokens, at_most)? {
+        out.budget.declaration_tokens = v;
+    }
+    if let Some(v) = m.pick("hooks.log", |c| &c.hooks.log, stays_on)? {
+        out.hooks.log = v;
+    }
+    if let Some(v) = m.pick("hooks.truncate_kb", |c| &c.hooks.truncate_kb, at_most)? {
+        out.hooks.truncate_kb = v;
+    }
+    if let Some(v) = m.pick("hooks.hint", |c| &c.hooks.hint, |_, _| None)? {
+        out.hooks.hint = v;
+    }
+    if let Some(v) = m.pick("sandbox.backend", |c| &c.sandbox.backend, backend_not_weaker)? {
+        out.sandbox.backend = v;
+    }
+    // A project cannot set it (see `check_project`), so this is the global value or the default.
+    if let Some(v) = m.pick("sandbox.bwrap_path", |c| &c.sandbox.bwrap_path, |_, _| None)? {
+        out.sandbox.bwrap_path = v;
+    }
+    let (read, write) = (global.set.contains_key("allow.read"), global.set.contains_key("allow.write"));
+    if read || write {
+        out.floor = Some(Floor {
+            file: global_path.to_path_buf(),
+            read: read.then(|| global.config.allow.read.clone()),
+            write: write.then(|| global.config.allow.write.clone()),
+        });
+    }
+    Ok(out)
+}
+
+struct Merge<'a> {
+    global: &'a Layer,
+    project: &'a Layer,
+    global_path: &'a Path,
+    project_path: &'a Path,
+}
+
+impl Merge<'_> {
+    /// The effective value of `field`, or `None` when neither file sets it. When both do,
+    /// `loosens(global, project)` returns the reason if the project value is not at least as
+    /// strict; the project value is then taken, as it is known to be a narrowing.
+    fn pick<T: Clone>(
+        &self,
+        field: &str,
+        get: impl Fn(&Config) -> &T,
+        loosens: impl Fn(&T, &T) -> Option<String>,
+    ) -> Result<Option<T>, ConfigError> {
+        let (global_line, project_line) = (self.global.set.get(field), self.project.set.get(field));
+        let (global, project) = (get(&self.global.config), get(&self.project.config));
+        match (global_line, project_line) {
+            (None, None) => Ok(None),
+            (Some(_), None) => Ok(Some(global.clone())),
+            (None, Some(_)) => Ok(Some(project.clone())),
+            (Some(global_line), Some(project_line)) => match loosens(global, project) {
+                None => Ok(Some(project.clone())),
+                Some(reason) => {
+                    let at = global_line.map_or(String::new(), |l| format!(":{l}"));
+                    Err(ConfigError {
+                        path: self.project_path.to_path_buf(),
+                        line: *project_line,
+                        field: Some(field.to_owned()),
+                        message: format!(
+                            "loosens the global rule: {reason} (set in {}{at}); a project file may only narrow the global one",
+                            self.global_path.display()
+                        ),
+                        loosens: true,
+                    })
+                }
+            },
+        }
+    }
+}
+
+/// Numeric limit: the project may not raise it.
+fn at_most<T: PartialOrd + std::fmt::Display>(global: &T, project: &T) -> Option<String> {
+    (project > global).then(|| format!("{project} is above the global limit {global}"))
+}
+
+/// `off` is the weakest backend. A global `auto` may be narrowed to a concrete backend, but a
+/// concrete one (`landlock`, `bwrap`) is pinned: the two differ in what they can enforce.
+fn backend_not_weaker(global: &SandboxBackend, project: &SandboxBackend) -> Option<String> {
+    use SandboxBackend::{Auto, Off};
+    let name = |b: &SandboxBackend| match b {
+        Auto => "auto",
+        SandboxBackend::Landlock => "landlock",
+        SandboxBackend::Bwrap => "bwrap",
+        Off => "off",
+    };
+    let bad = match global {
+        Off => false,
+        Auto => *project == Off,
+        _ => project != global,
+    };
+    bad.then(|| match project {
+        Off => format!("`off` runs programs unconfined, but the global backend is `{}`", name(global)),
+        _ => format!(
+            "`{}` replaces the global backend `{}`, which a project may not switch",
+            name(project),
+            name(global)
+        ),
+    })
+}
+
+/// A safeguard that is on globally stays on.
+fn stays_on(global: &bool, project: &bool) -> Option<String> {
+    (*global && !*project).then(|| "false turns off what the global file turns on".to_owned())
+}
+
+/// Every project path must lie inside one of the global paths (`.` covers everything).
+fn paths_within(global: &[String], project: &[String]) -> Option<String> {
+    let covered = |p: &str| {
+        global.iter().any(|g| {
+            g == "." || p == g || p.strip_prefix(g.as_str()).is_some_and(|rest| rest.starts_with('/'))
+        })
+    };
+    let outside: Vec<&str> = project.iter().map(String::as_str).filter(|p| !covered(p)).collect();
+    (!outside.is_empty())
+        .then(|| format!("{} not inside the global list [{}]", quote(&outside), quote(global)))
+}
+
+/// Every project program must be in the global list.
+fn programs_within(global: &[String], project: &[String]) -> Option<String> {
+    let outside: Vec<&str> =
+        project.iter().map(String::as_str).filter(|p| !global.iter().any(|g| g == p)).collect();
+    (!outside.is_empty()).then(|| format!("{} not in the global list [{}]", quote(&outside), quote(global)))
+}
+
+fn quote<S: AsRef<str>>(items: &[S]) -> String {
+    items.iter().map(|i| format!("{:?}", i.as_ref())).collect::<Vec<_>>().join(", ")
+}

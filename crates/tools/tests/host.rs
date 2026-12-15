@@ -1575,3 +1575,17 @@ fn fs_list_does_not_block_on_a_fifo_ignore_file_above_the_listed_directory() {
         within(10, move || host(&p).invoke("fs.list", json!({"path": "sub/inner", "recursive": true})));
     assert_eq!(listed.unwrap()["entries"][0]["path"], "sub/inner/f.txt");
 }
+
+#[test]
+fn a_secret_that_crosses_the_argument_cutoff_is_not_logged_in_part() {
+    let dir = TempDir::new().unwrap();
+    let secret = format!("{}-tail-end-of-the-secret", "s".repeat(190));
+    let h = host_redacting(dir.path(), &secret);
+    let path = format!("{secret}.txt");
+    let _ = h.invoke("fs.read", json!({"path": path}));
+    let (calls, _) = h.take_calls();
+    let shown = calls[0].args.to_string();
+    assert!(!shown.contains(&"s".repeat(30)), "{shown}");
+    let audit = fs::read_to_string(dir.path().join(".ader/audit.jsonl")).unwrap();
+    assert!(!audit.contains(&"s".repeat(30)), "{audit}");
+}

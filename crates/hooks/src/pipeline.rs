@@ -4,13 +4,15 @@ use std::borrow::Cow;
 use std::io::{self, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::Instant;
 
 use ader_config::Hooks;
 use ader_engine::HostError;
+use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::audit::{now_rfc3339, sanitize_args, AuditEntry, AuditLog, Outcome};
+use crate::audit::{now_rfc3339, recorded, sanitize_args, AuditEntry, AuditLog, Outcome};
 use crate::redact::Redactor;
 use crate::state::TaskSpills;
 
@@ -52,6 +54,32 @@ struct Origin<'s> {
     host_made: bool,
 }
 
+/// Most calls kept for [`Pipeline::take_calls`]; later ones are only counted. A script that
+/// makes millions of calls must not grow this buffer without bound.
+pub const MAX_PENDING_CALLS: usize = 10_000;
+
+/// One finished host call, for the front end's event stream. Arguments are sanitized and
+/// redacted exactly like the audit log's.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HostCall {
+    pub function: String,
+    pub args: Value,
+    pub outcome: Outcome,
+    /// `policy`, `budget` or `deny` when the call was blocked by a violation.
+    pub violation: Option<String>,
+    /// Rule of the violation, e.g. `allow.write`.
+    pub rule: Option<String>,
+    /// A number, or `[redacted]` where the number would spell a secret.
+    pub duration_ms: Value,
+}
+
+/// Calls made since the last [`Pipeline::take_calls`].
+#[derive(Debug, Default)]
+struct Pending {
+    calls: Vec<HostCall>,
+    dropped: u64,
+}
+
 /// Runs host calls in this order: policy, budget, function, redact, truncate, log.
 /// The order is fixed and not configurable.
 #[derive(Debug)]
@@ -60,13 +88,20 @@ pub struct Pipeline {
     redactor: Redactor,
     log: Option<AuditLog>,
     truncate_bytes: usize,
+    pending: Mutex<Pending>,
 }
 
 impl Pipeline {
     /// `project_root` is where cut output is saved (`.ader/tmp/`).
     pub fn new(project_root: &Path, redactor: Redactor, log: Option<AuditLog>, truncate_kb: u64) -> Self {
         let truncate_bytes = usize::try_from(truncate_kb.saturating_mul(1024)).unwrap_or(usize::MAX);
-        Self { spills: TaskSpills::new(project_root), redactor, log, truncate_bytes }
+        Self {
+            spills: TaskSpills::new(project_root),
+            redactor,
+            log,
+            truncate_bytes,
+            pending: Mutex::default(),
+        }
     }
 
     /// Builds the pipeline from `[hooks]`; `hooks.log = false` disables the audit log.
@@ -86,6 +121,14 @@ impl Pipeline {
     /// Why the audit log is off for this run, if it is (see [`AuditLog::disabled`]).
     pub fn audit_error(&self) -> Option<String> {
         self.log.as_ref()?.disabled()
+    }
+
+    /// The calls finished since the last call of this method, oldest first, and how many more
+    /// were not kept because [`MAX_PENDING_CALLS`] was reached.
+    pub fn take_calls(&self) -> (Vec<HostCall>, u64) {
+        let mut pending = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let pending = std::mem::take(&mut *pending);
+        (pending.calls, pending.dropped)
     }
 
     /// The `hooks.truncate_kb` cap in bytes.
@@ -276,29 +319,46 @@ impl Pipeline {
         outcome: &Result<Value, HostError>,
         started: Instant,
     ) {
-        let Some(log) = &self.log else { return };
-        let (kind, rule, result_bytes) = match outcome {
-            Ok(value) => (Outcome::Ok, None, serde_json::to_vec(value).map_or(0, |b| b.len() as u64)),
+        let (kind, violation, rule, result_bytes) = match outcome {
+            Ok(value) => (Outcome::Ok, None, None, serde_json::to_vec(value).map_or(0, |b| b.len() as u64)),
             Err(e) if e.name == "Violation" => {
-                (Outcome::Violation, e.fields.get("rule").and_then(Value::as_str).map(str::to_owned), 0)
+                let text = |key: &str| e.fields.get(key).and_then(Value::as_str).map(str::to_owned);
+                (Outcome::Violation, text("kind"), text("rule"), 0)
             }
-            Err(_) => (Outcome::Error, None, 0),
+            Err(_) => (Outcome::Error, None, None, 0),
         };
         let args = sanitize_args(&log_args, &self.redactor);
-        log.record_with(
-            &AuditEntry {
-                time: now_rfc3339(),
-                // The name is a catalog identifier, which a catalog never builds from a secret; this
-                // does not rely on that.
-                function: self.safe(function).into_owned(),
-                args,
-                outcome: kind,
-                rule,
-                duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                result_bytes,
-            },
-            &self.redactor,
-        );
+        let entry = AuditEntry {
+            time: now_rfc3339(),
+            // The name is a catalog identifier, which a catalog never builds from a secret; this
+            // does not rely on that.
+            function: self.safe(function).into_owned(),
+            args,
+            outcome: kind,
+            rule,
+            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            result_bytes,
+        };
+        // The front end gets the call as the audit log records it, after the last redaction,
+        // whether or not the log is on.
+        if let Some(recorded) = recorded(&entry, &self.redactor) {
+            let mut pending = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if pending.calls.len() < MAX_PENDING_CALLS {
+                pending.calls.push(HostCall {
+                    function: recorded["function"].as_str().unwrap_or_default().to_owned(),
+                    args: recorded["args"].clone(),
+                    outcome: kind,
+                    violation: violation.map(|v| self.safe(&v).into_owned()),
+                    rule: recorded["rule"].as_str().map(str::to_owned),
+                    duration_ms: recorded["duration_ms"].clone(),
+                });
+            } else {
+                pending.dropped += 1;
+            }
+        }
+        if let Some(log) = &self.log {
+            log.record_with(&entry, &self.redactor);
+        }
     }
 }
 

@@ -21,13 +21,15 @@ ader-engine.workspace = true
 ader-hooks.workspace = true
 ader-llm.workspace = true
 ader-sandbox.workspace = true
+ader-tools.workspace = true
 lexopt = "0.3"
+serde_json.workspace = true
 signal-hook = { version = "0.3", default-features = false }
+
+rustix = { version = "1", features = ["event", "stdio"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
-ader-tools.workspace = true
-serde_json.workspace = true
 tempfile = "3"

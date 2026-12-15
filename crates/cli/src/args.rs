@@ -7,11 +7,15 @@ use lexopt::prelude::*;
 
 pub const USAGE: &str = "\
 Usage: ader -p <task> [options]
+       ader --mode rpc [options]
 
 ader runs a coding agent with exactly one tool, `codemode`, in a project directory.
 
 Options:
   -p, --print <task>     Run the task and print the final answer ('-' reads it from stdin)
+      --mode <mode>      text (default): final answer on stdout; json: one JSON event per line
+                         on stdout; rpc: JSONL commands on stdin, events and responses on stdout
+                         (see docs/events.md). rpc takes no -p.
   -C <dir>               Project root (default: current directory)
       --model <p/id>     Model as provider/id, overrides model.use (e.g. anthropic/claude-haiku-5-5)
       --effort <level>   Effort: low, medium, high, xhigh or max
@@ -20,6 +24,14 @@ Options:
   -h, --help             Print this help
 
 Exit codes: 0 done, 1 error, 2 usage, 3 token budget exceeded, 130 cancelled.";
+
+/// What ader writes to stdout and where the task comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Text,
+    Json,
+    Rpc,
+}
 
 #[derive(Debug, PartialEq)]
 pub enum Command {
@@ -30,7 +42,8 @@ pub enum Command {
 
 #[derive(Debug, PartialEq)]
 pub struct Options {
-    /// `None` when the task is read from stdin.
+    pub mode: Mode,
+    /// `None` when the task is read from stdin, and always in rpc mode.
     pub task: Option<String>,
     pub root: Option<PathBuf>,
     pub model: Option<String>,
@@ -42,6 +55,7 @@ pub struct Options {
 pub fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, String> {
     let mut parser = lexopt::Parser::from_args(args);
     let mut task: Option<Option<String>> = None;
+    let mut mode = Mode::Text;
     let mut root = None;
     let mut model = None;
     let mut effort = None;
@@ -55,6 +69,15 @@ pub fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Comma
                 let value = parser.value().map_err(|_| "missing task: -p needs a value".to_owned())?;
                 let text = value.into_string().map_err(|_| "the task is not valid UTF-8".to_owned())?;
                 task = Some((text != "-").then_some(text));
+            }
+            Long("mode") => {
+                let value = parser.value().map_err(err)?.string().map_err(err)?;
+                mode = match value.as_str() {
+                    "text" => Mode::Text,
+                    "json" => Mode::Json,
+                    "rpc" => Mode::Rpc,
+                    _ => return Err(format!("--mode expects text, json or rpc, got `{value}`")),
+                };
             }
             Short('C') => root = Some(PathBuf::from(parser.value().map_err(err)?)),
             Long("model") => model = Some(parser.value().map_err(err)?.string().map_err(err)?),
@@ -72,13 +95,18 @@ pub fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Comma
             other => return Err(other.unexpected().to_string()),
         }
     }
-    let Some(task) = task else { return Err("missing task: use -p \"<task>\"".into()) };
+    let task = match (mode, task) {
+        (Mode::Rpc, Some(_)) => return Err("--mode rpc takes its tasks as prompt commands, not -p".into()),
+        (Mode::Rpc, None) => None,
+        (_, Some(task)) => task,
+        (_, None) => return Err("missing task: use -p \"<task>\"".into()),
+    };
     if let Some(m) = &model {
         if !m.split_once('/').is_some_and(|(p, id)| !p.is_empty() && !id.is_empty()) {
             return Err(format!("--model expects provider/model, got `{m}`"));
         }
     }
-    Ok(Command::Run(Options { task, root, model, effort, session }))
+    Ok(Command::Run(Options { mode, task, root, model, effort, session }))
 }
 
 #[cfg(test)]
@@ -106,9 +134,30 @@ mod tests {
         };
         assert_eq!(o.task.as_deref(), Some("fix it"));
         assert_eq!(
-            (o.root, o.model, o.effort, o.session),
-            (Some("/p".into()), Some("anthropic/x".into()), Some("high".into()), false)
+            (o.mode, o.root, o.model, o.effort, o.session),
+            (Mode::Text, Some("/p".into()), Some("anthropic/x".into()), Some("high".into()), false)
         );
+    }
+
+    #[test]
+    fn parses_the_modes() {
+        for (value, mode) in [("text", Mode::Text), ("json", Mode::Json)] {
+            let Ok(Command::Run(o)) = parse_str(&["--mode", value, "-p", "t"]) else {
+                panic!("expected a run")
+            };
+            assert_eq!((o.mode, o.task.as_deref()), (mode, Some("t")));
+        }
+        let Ok(Command::Run(o)) = parse_str(&["--mode", "rpc"]) else { panic!("expected a run") };
+        assert_eq!((o.mode, o.task), (Mode::Rpc, None));
+    }
+
+    #[test]
+    fn rpc_takes_no_task_and_other_modes_need_one() {
+        for args in
+            [&["--mode", "rpc", "-p", "t"][..], &["--mode", "json"][..], &["--mode", "tui", "-p", "t"][..]]
+        {
+            assert!(parse_str(args).is_err(), "{args:?}");
+        }
     }
 
     #[test]
