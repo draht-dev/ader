@@ -100,7 +100,8 @@ impl Exit {
         self as i32
     }
 
-    fn name(self) -> &'static str {
+    /// Stable name of the exit, as in the session log and the event stream.
+    pub fn name(self) -> &'static str {
         match self {
             Self::Ok => "ok",
             Self::Error => "error",
