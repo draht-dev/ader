@@ -1,0 +1,107 @@
+//! The job description the supervisor and the helper read from a file. A file, not argv: the
+//! grant lists can be long and argv has a size limit.
+
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    /// Landlock and seccomp applied by the helper to itself, then `exec`.
+    Landlock,
+    /// bubblewrap with the write roots as overlays (staging), seccomp applied by the helper
+    /// inside it.
+    Bwrap,
+}
+
+impl Backend {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Landlock => "landlock",
+            Self::Bwrap => "bwrap",
+        }
+    }
+}
+
+/// What the program may do on the network. Only `None` exists; the proxy-only mode of
+/// draht-dev/ader#14 becomes a second variant: Landlock then allows `ConnectTcp` to the proxy
+/// port alone and seccomp lets `AF_INET` sockets through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Net {
+    None,
+}
+
+/// A file name or path as bytes (hex in JSON): Unix names need not be UTF-8, and a name that
+/// cannot be written to the job must not make `exec` fail or be silently left out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Os(String);
+
+impl Os {
+    pub fn new(value: impl AsRef<OsStr>) -> Self {
+        let mut hex = String::new();
+        for byte in value.as_ref().as_bytes() {
+            hex.push_str(&format!("{byte:02x}"));
+        }
+        Self(hex)
+    }
+
+    pub fn to_os_string(&self) -> OsString {
+        let bytes = (0..self.0.len() / 2)
+            .filter_map(|i| u8::from_str_radix(self.0.get(2 * i..2 * i + 2)?, 16).ok())
+            .collect();
+        OsString::from_vec(bytes)
+    }
+
+    pub fn to_path(&self) -> PathBuf {
+        PathBuf::from(self.to_os_string())
+    }
+}
+
+impl From<&Path> for Os {
+    fn from(path: &Path) -> Self {
+        Self::new(path)
+    }
+}
+
+/// A directory that the program sees with writes going to `upper` (bubblewrap overlay).
+/// `upper` and `work` are on one file system outside the directory itself.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Overlay {
+    pub dest: Os,
+    pub upper: Os,
+    pub work: Os,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Spec {
+    pub backend: Backend,
+    /// bubblewrap executable, set for [`Backend::Bwrap`]. Already validated by the caller.
+    pub bwrap: Option<Os>,
+    pub program: Os,
+    pub argv0: String,
+    pub args: Vec<String>,
+    pub cwd: Os,
+    /// The whole environment of the program; nothing else is inherited.
+    pub env: Vec<(Os, Os)>,
+    /// Readable and executable, with everything below. Added to [`crate::SYSTEM_READ`].
+    pub read: Vec<Os>,
+    /// Native backend: written to (create, change, remove) with everything below, but not
+    /// readable unless also listed in `read`. Protected paths are simply not listed.
+    pub write: Vec<Os>,
+    /// Bubblewrap backend: directories whose changes are staged.
+    pub overlays: Vec<Overlay>,
+    /// Bubblewrap backend: paths that stay read-only inside an overlay.
+    pub read_only: Vec<Os>,
+    /// Readable and writable private directory of this call, outside the project.
+    pub scratch: Os,
+    pub net: Net,
+    /// Native backend: act as if the kernel enforced at most this Landlock ABI. Only restricts
+    /// further (UNIX sockets are refused below ABI 9); tests use it to take the path older kernels
+    /// take, since a kernel cannot be downgraded.
+    #[serde(default)]
+    pub landlock_abi_cap: Option<u8>,
+}

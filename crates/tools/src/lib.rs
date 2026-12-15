@@ -2,8 +2,8 @@
 //! `fs.rename`, `fs.list` and `exec`, each behind the [`ader_hooks::Pipeline`].
 //!
 //! A function returns complete data or a typed error; partial data only when the script asked
-//! for a part, and then marked in a field. There is no OS sandbox yet: an allowed program
-//! can do anything the user can.
+//! for a part, and then marked in a field. Programs started by `exec` run in an OS sandbox
+//! (see the `ader-sandbox` crate) unless `[sandbox] backend = "off"`.
 
 mod args;
 mod catalog;
@@ -17,7 +17,10 @@ mod paths;
 mod prefix;
 mod ranking;
 mod render;
+mod reopen;
+mod sandbox;
 mod schema;
+mod stage;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,6 +42,7 @@ use crate::discovery::fit_answer;
 use crate::exec::{ExecEnv, Program};
 use crate::fs::FileLimit;
 use crate::paths::Sandbox;
+use crate::sandbox::SandboxRuntime;
 
 pub use crate::lock::{ExclusiveGuard, LockError, ProjectLock, SharedGuard};
 
@@ -126,6 +130,8 @@ pub struct ToolHost {
     pipeline: Pipeline,
     limit: FileLimit,
     programs: Vec<Program>,
+    confinement: SandboxRuntime,
+    exec_allowed: bool,
     catalog: Arc<SanitizedCatalog>,
     /// Sources whose provider panicked; see [`ToolProvider`].
     disabled: Mutex<BTreeSet<Source>>,
@@ -143,6 +149,10 @@ pub struct ToolHost {
 impl ToolHost {
     /// Fails when `project_root` cannot be resolved or an `allow` path cannot be resolved.
     /// `allow.exec` names are resolved against this process's `PATH` now, once.
+    ///
+    /// Programs run in an OS sandbox whose helper is this executable: its `main` must call
+    /// [`ader_sandbox::dispatch`] first. Embedders that are not `ader` use
+    /// [`ToolHost::with_sandbox_helper`].
     pub fn new(project_root: PathBuf, config: &Config, redactor: Redactor) -> io::Result<Self> {
         let search_path = std::env::var_os("PATH").unwrap_or_default();
         Self::with_search_path(project_root, config, redactor, &search_path)
@@ -150,18 +160,30 @@ impl ToolHost {
 
     /// Like [`ToolHost::new`] with an explicit PATH value. Entries that are empty, relative or
     /// inside the project are ignored, so a script cannot plant a program there and have it run.
+    /// The programs get the same filtered list as their `PATH`.
     pub fn with_search_path(
         project_root: PathBuf,
         config: &Config,
         redactor: Redactor,
         search_path: &OsStr,
     ) -> io::Result<Self> {
-        let sandbox = Sandbox::new(&project_root, &config.allow)?;
+        let mut sandbox = Sandbox::new(&project_root, &config.allow)?;
+        if let Some(file) = &config.global_file {
+            sandbox.protect_global_config(file).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("cannot protect the global config file {}: {e}", file.display()),
+                )
+            })?;
+        }
         if let Some(floor) = &config.floor {
             sandbox.check_floor(floor).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         }
         let pipeline = Pipeline::from_config(sandbox.root(), &config.hooks, redactor);
-        let programs = exec::resolve_programs(&config.allow.exec, search_path, sandbox.root());
+        let dirs = exec::search_dirs(search_path, sandbox.root());
+        let programs = exec::resolve_programs(&config.allow.exec, &dirs, sandbox.root());
+        let helper = std::env::current_exe().unwrap_or_default();
+        let root = sandbox.root().to_owned();
         let catalog = if *pipeline.redactor() == Redactor::default() {
             SanitizedCatalog::builtin()
         } else {
@@ -176,10 +198,69 @@ impl ToolHost {
             disabled: Mutex::new(BTreeSet::new()),
             providers: BTreeMap::new(),
             lock: ProjectLock::for_root(&project_root),
+            confinement: SandboxRuntime::new(
+                config.sandbox.backend,
+                root,
+                helper,
+                config.sandbox.bwrap_path.clone(),
+                dirs,
+            ),
+            exec_allowed: !config.allow.exec.is_empty(),
             #[cfg(test)]
             after_budget: Mutex::new(None),
             #[cfg(test)]
             after_discovery: Mutex::new(None),
+        })
+    }
+
+    /// Runs programs through `helper` instead of the current executable. `helper` must run
+    /// [`ader_sandbox::dispatch`]; the `ader-sandbox-helper` binary of this crate does.
+    #[must_use]
+    pub fn with_sandbox_helper(mut self, helper: PathBuf) -> Self {
+        self.confinement.set_helper(helper);
+        self
+    }
+
+    /// Uses this bubblewrap (checked like one found by itself: outside the project, owned by
+    /// root or the user, not writable by others, not setuid) instead of the configured or the
+    /// system one.
+    #[must_use]
+    pub fn with_bwrap(mut self, bwrap: PathBuf) -> Self {
+        self.confinement.set_bwrap(bwrap);
+        self
+    }
+
+    /// Keeps staged changes and job files in `root` instead of the user cache directory. It must
+    /// be outside the project.
+    #[must_use]
+    pub fn with_stage_root(mut self, root: PathBuf) -> Self {
+        self.confinement.set_stage_root(root);
+        self
+    }
+
+    /// Limits how many directory entries the native sandbox may look at per call.
+    #[must_use]
+    pub fn with_scan_entries(mut self, entries: usize) -> Self {
+        self.confinement.set_scan_entries(entries);
+        self
+    }
+
+    /// Makes the native backend act as if the kernel enforced at most Landlock ABI `abi`. It can
+    /// only restrict further: below ABI 9 programs cannot create UNIX sockets. For tests of what
+    /// older kernels do; this one cannot be downgraded.
+    #[must_use]
+    pub fn with_landlock_abi_cap(mut self, abi: u8) -> Self {
+        self.confinement.set_landlock_abi_cap(abi);
+        self
+    }
+
+    /// Set when programs may run but the sandbox is switched off (`[sandbox] backend = "off"`).
+    /// The caller should show it to the user.
+    pub fn sandbox_warning(&self) -> Option<String> {
+        (self.exec_allowed && self.confinement.is_off()).then(|| {
+            "the OS sandbox is off ([sandbox] backend = \"off\"): programs started by exec can read and \
+             write whatever you can, use the network and outlive the call"
+                .to_owned()
         })
     }
 
@@ -537,12 +618,14 @@ impl ToolHost {
                     redactor: self.pipeline.redactor(),
                     truncate_bytes: self.pipeline.truncate_bytes(),
                     spill: self.spills().budget(),
+                    sb,
+                    sandbox: &self.confinement,
                 };
                 self.run(
                     ctx,
                     function,
                     &call(&exec::EXEC, &EXEC_TRUNCATE),
-                    || exec::policy(sb, &self.programs, &args),
+                    || exec::policy(sb, &self.programs, &self.confinement, &args),
                     |_| Ok(()),
                     |r| exec::body(r, &env, ctx),
                 )

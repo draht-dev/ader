@@ -1,0 +1,271 @@
+//! The seccomp deny-list. It does not replace Landlock or the mount namespace; it closes what
+//! they do not cover: sockets of every family but `AF_UNIX` (and those too where Landlock cannot
+//! scope them, see [`UnixSockets`]), debugging other processes,
+//! mounting, kernel-facing interfaces and namespace creation.
+
+use std::collections::BTreeMap;
+
+use seccompiler::{
+    apply_filter, sock_filter, BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition,
+    SeccompFilter, SeccompRule, TargetArch,
+};
+
+use crate::spec::Net;
+
+type Rules = BTreeMap<i64, Vec<SeccompRule>>;
+
+/// Denied with `EPERM`, whatever the arguments.
+const DENIED: &[i64] = &[
+    libc::SYS_ptrace,
+    libc::SYS_process_vm_readv,
+    libc::SYS_process_vm_writev,
+    libc::SYS_pidfd_getfd,
+    libc::SYS_kcmp,
+    libc::SYS_mount,
+    libc::SYS_umount2,
+    libc::SYS_pivot_root,
+    libc::SYS_chroot,
+    libc::SYS_move_mount,
+    libc::SYS_open_tree,
+    libc::SYS_fsopen,
+    libc::SYS_fsconfig,
+    libc::SYS_fsmount,
+    libc::SYS_fspick,
+    libc::SYS_mount_setattr,
+    libc::SYS_unshare,
+    libc::SYS_setns,
+    libc::SYS_init_module,
+    libc::SYS_finit_module,
+    libc::SYS_delete_module,
+    libc::SYS_kexec_load,
+    libc::SYS_kexec_file_load,
+    libc::SYS_add_key,
+    libc::SYS_request_key,
+    libc::SYS_keyctl,
+    libc::SYS_bpf,
+    libc::SYS_perf_event_open,
+    libc::SYS_userfaultfd,
+    libc::SYS_open_by_handle_at,
+    libc::SYS_name_to_handle_at,
+    libc::SYS_swapon,
+    libc::SYS_swapoff,
+    libc::SYS_reboot,
+    libc::SYS_acct,
+    libc::SYS_quotactl,
+    libc::SYS_vhangup,
+];
+
+/// Answered with `ENOSYS`, so that libraries fall back to the older call that can be filtered:
+/// `clone3` passes its flags in memory, where seccomp cannot see them, and io_uring is a large
+/// kernel surface of its own.
+const UNIMPLEMENTED: &[i64] =
+    &[libc::SYS_clone3, libc::SYS_io_uring_setup, libc::SYS_io_uring_enter, libc::SYS_io_uring_register];
+
+/// `clone` flags that create a namespace.
+const NAMESPACE_FLAGS: &[i32] = &[
+    libc::CLONE_NEWNS,
+    libc::CLONE_NEWUSER,
+    libc::CLONE_NEWPID,
+    libc::CLONE_NEWNET,
+    libc::CLONE_NEWIPC,
+    libc::CLONE_NEWUTS,
+    libc::CLONE_NEWCGROUP,
+];
+
+fn rule(conditions: Vec<SeccompCondition>) -> Result<SeccompRule, String> {
+    SeccompRule::new(conditions).map_err(|e| e.to_string())
+}
+
+fn condition(
+    arg: u8,
+    len: SeccompCmpArgLen,
+    op: SeccompCmpOp,
+    value: u64,
+) -> Result<SeccompCondition, String> {
+    SeccompCondition::new(arg, len, op, value).map_err(|e| e.to_string())
+}
+
+/// `x32` makes the program answer every x32 number as well; only the first of the installed
+/// filters does, so that the result is that filter's error and not the other's (the kernel
+/// would pick one of two different errors).
+fn program(rules: Rules, errno: i32, x32: bool) -> Result<BpfProgram, String> {
+    let arch = TargetArch::try_from(std::env::consts::ARCH).map_err(|e| format!("seccomp: {e}"))?;
+    let errno = u32::try_from(errno).map_err(|e| e.to_string())?;
+    let filter = SeccompFilter::new(rules, SeccompAction::Allow, SeccompAction::Errno(errno), arch)
+        .map_err(|e| e.to_string())?;
+    let bpf = BpfProgram::try_from(filter).map_err(|e| e.to_string())?;
+    Ok(if x32 { deny_x32(bpf, errno) } else { bpf })
+}
+
+/// On x86-64 the x32 ABI shares `AUDIT_ARCH_X86_64` with the native one and marks its calls with
+/// bit 30 of the number, so a filter that matches native numbers lets `nr | 0x40000000` fall to
+/// the default (allow). Every number with that bit is answered with the error instead.
+#[cfg(target_arch = "x86_64")]
+fn deny_x32(bpf: BpfProgram, errno: u32) -> BpfProgram {
+    const BPF_LD_W_ABS: u16 = 0x20;
+    const BPF_JGE_K: u16 = 0x35;
+    const BPF_RET_K: u16 = 0x06;
+    const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+    // `seccomp_data.nr` is at offset 0. The jumps of the original program are relative, so
+    // putting instructions in front of it does not disturb them.
+    let mut out = vec![
+        sock_filter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 0 },
+        sock_filter { code: BPF_JGE_K, jt: 0, jf: 1, k: X32_BIT },
+        sock_filter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO | errno },
+    ];
+    out.extend(bpf);
+    out
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn deny_x32(bpf: BpfProgram, _errno: u32) -> BpfProgram {
+    bpf
+}
+
+#[cfg(target_arch = "x86_64")]
+const X32_BIT: u32 = 0x4000_0000;
+
+/// Whether the program may create `AF_UNIX` sockets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnixSockets {
+    /// `socket` and `socketpair` with `AF_UNIX` work: build tools talk to their own children.
+    Allowed,
+    /// `socket(AF_UNIX, ..)` fails with `EPERM`; `socketpair` still works. For kernels on which
+    /// Landlock cannot refuse `connect` to a pathname socket (below ABI 9): a daemon socket such
+    /// as Docker's, which a program that reaches it can use to write anywhere, would be open. A
+    /// socket pair has no name and connects nothing outside the program's own processes.
+    Denied,
+}
+
+fn filter_rules(net: Net, unix: UnixSockets) -> Result<Rules, String> {
+    let mut eperm: Rules = DENIED.iter().map(|nr| (*nr, Vec::new())).collect();
+    match net {
+        Net::None => {
+            let not_unix =
+                |arg| condition(arg, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, libc::AF_UNIX as u64);
+            eperm.insert(libc::SYS_socketpair, vec![rule(vec![not_unix(0)?])?]);
+            // No rule is a denial whatever the arguments.
+            let socket = match unix {
+                UnixSockets::Allowed => vec![rule(vec![not_unix(0)?])?],
+                UnixSockets::Denied => Vec::new(),
+            };
+            eperm.insert(libc::SYS_socket, socket);
+        }
+    }
+    // Several rules for one call are alternatives: any namespace flag denies it.
+    let mut by_flag = Vec::new();
+    for flag in NAMESPACE_FLAGS {
+        let flag = u64::try_from(*flag).map_err(|e| e.to_string())?;
+        by_flag.push(rule(vec![condition(0, SeccompCmpArgLen::Qword, SeccompCmpOp::MaskedEq(flag), flag)?])?);
+    }
+    eperm.insert(libc::SYS_clone, by_flag);
+    Ok(eperm)
+}
+
+/// Installs the filters on the calling thread (and so on everything it starts). The caller has
+/// set `no_new_privs`.
+pub fn apply(net: Net, unix: UnixSockets) -> Result<(), String> {
+    let eperm = filter_rules(net, unix)?;
+    let enosys: Rules = UNIMPLEMENTED.iter().map(|nr| (*nr, Vec::new())).collect();
+    for (set, errno, x32) in [(eperm, libc::EPERM, true), (enosys, libc::ENOSYS, false)] {
+        let bpf = program(set, errno, x32)?;
+        apply_filter(&bpf).map_err(|e| format!("seccomp: {e}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    /// Runs `bpf` for a syscall number the way the kernel does (only what these programs use).
+    fn run(bpf: &[sock_filter], nr: u32, arch: u32) -> u32 {
+        run_with_args(bpf, nr, arch, [0; 6])
+    }
+
+    fn run_with_args(bpf: &[sock_filter], nr: u32, arch: u32, args: [u64; 6]) -> u32 {
+        let (mut acc, mut pc) = (0u32, 0usize);
+        loop {
+            let i = &bpf[pc];
+            pc += 1;
+            match i.code {
+                0x20 => {
+                    acc = match i.k {
+                        0 => nr,
+                        4 => arch,
+                        // `args[i]` is at 16 + 8 * i, low word first.
+                        16..=63 => {
+                            let arg = args[(i.k as usize - 16) / 8];
+                            if i.k.is_multiple_of(8) {
+                                arg as u32
+                            } else {
+                                (arg >> 32) as u32
+                            }
+                        }
+                        _ => 0,
+                    }
+                }
+                0x15 => pc += usize::from(if acc == i.k { i.jt } else { i.jf }),
+                0x35 => pc += usize::from(if acc >= i.k { i.jt } else { i.jf }),
+                0x05 => pc += i.k as usize,
+                0x06 => return i.k,
+                0x25 => pc += usize::from(if acc > i.k { i.jt } else { i.jf }),
+                other => panic!("unexpected instruction {other:#x}"),
+            }
+        }
+    }
+
+    #[test]
+    fn x32_numbers_of_denied_calls_do_not_fall_through_to_allow() {
+        let mut rules: Rules = BTreeMap::new();
+        rules.insert(libc::SYS_ptrace, Vec::new());
+        let bpf = program(rules, libc::EPERM, true).unwrap();
+        let errno = 0x0005_0000 | u32::try_from(libc::EPERM).unwrap();
+        let native = u32::try_from(libc::SYS_ptrace).unwrap();
+        let arch = 0xc000_003e; // AUDIT_ARCH_X86_64
+        assert_eq!(run(&bpf, native, arch), errno, "the native call is denied");
+        assert_eq!(run(&bpf, native | 0x4000_0000, arch), errno, "the same call through the x32 ABI");
+        assert_eq!(run(&bpf, 0x4000_0000 | 39, arch), errno, "an x32 call that is not on the list at all");
+        assert_eq!(run(&bpf, u32::try_from(libc::SYS_getpid).unwrap(), arch), 0x7fff_0000, "native getpid");
+        // The second installed filter leaves x32 numbers to the first, so the answer is its error.
+        let mut other: Rules = BTreeMap::new();
+        other.insert(libc::SYS_clone3, Vec::new());
+        let enosys = program(other, libc::ENOSYS, false).unwrap();
+        assert_eq!(run(&enosys, 0x4000_0000 | 39, arch), 0x7fff_0000);
+    }
+
+    const ARCH: u32 = 0xc000_003e; // AUDIT_ARCH_X86_64
+    const ALLOW: u32 = 0x7fff_0000;
+
+    fn verdict(unix: UnixSockets, nr: i64, domain: i32) -> u32 {
+        let bpf = program(filter_rules(Net::None, unix).unwrap(), libc::EPERM, true).unwrap();
+        let mut args = [0u64; 6];
+        args[0] = domain as u64;
+        run_with_args(&bpf, u32::try_from(nr).unwrap(), ARCH, args)
+    }
+
+    #[test]
+    fn socket_creation_follows_the_unix_socket_policy() {
+        let eperm = 0x0005_0000 | u32::try_from(libc::EPERM).unwrap();
+        let cases = [
+            // (policy, call, domain, verdict)
+            (UnixSockets::Allowed, libc::SYS_socket, libc::AF_UNIX, ALLOW),
+            (UnixSockets::Allowed, libc::SYS_socketpair, libc::AF_UNIX, ALLOW),
+            (UnixSockets::Denied, libc::SYS_socket, libc::AF_UNIX, eperm),
+            (UnixSockets::Denied, libc::SYS_socketpair, libc::AF_UNIX, ALLOW),
+        ];
+        for (unix, nr, domain, expected) in cases {
+            assert_eq!(verdict(unix, nr, domain), expected, "{unix:?} call {nr} domain {domain}");
+        }
+        // Whatever the policy, no other family: not even a pair.
+        for unix in [UnixSockets::Allowed, UnixSockets::Denied] {
+            for nr in [libc::SYS_socket, libc::SYS_socketpair] {
+                for domain in [libc::AF_INET, libc::AF_INET6, libc::AF_NETLINK, libc::AF_PACKET] {
+                    assert_eq!(verdict(unix, nr, domain), eperm, "{unix:?} call {nr} domain {domain}");
+                }
+            }
+        }
+        // Calls the policy does not mention are not touched.
+        assert_eq!(verdict(UnixSockets::Denied, libc::SYS_getpid, 0), ALLOW);
+    }
+}

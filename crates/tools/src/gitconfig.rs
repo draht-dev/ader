@@ -29,7 +29,7 @@ use crate::paths::Sandbox;
 const MAX_CONFIG_BYTES: u64 = 1 << 20;
 
 /// What scripts must not change, all inside the project.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct GitPaths {
     /// Hooks directories and the directories that matter next to them: protected with
     /// everything below them.

@@ -19,6 +19,8 @@ fn parallel_cat(bytes: usize, budget: u64, calls: usize) -> Vec<u64> {
     let mut config = Config::default();
     config.allow.exec = vec!["cat".into()];
     config.hooks.truncate_kb = 1;
+    // These tests are about spill accounting, not the sandbox: run the program directly.
+    config.sandbox.backend = ader_config::SandboxBackend::Off;
     let host =
         ToolHost::new(dir.path().to_owned(), &config, Redactor::default()).unwrap().with_spill_budget(budget);
     let cancel = AtomicBool::new(false);
@@ -69,6 +71,8 @@ fn sh_host(dir: &std::path::Path) -> ToolHost {
     let mut config = Config::default();
     config.allow.exec = vec!["sh".into()];
     config.hooks.truncate_kb = 1;
+    // These tests are about spill accounting, not the sandbox: run the program directly.
+    config.sandbox.backend = ader_config::SandboxBackend::Off;
     ToolHost::new(dir.to_owned(), &config, Redactor::default()).unwrap().with_spill_budget(4096)
 }
 

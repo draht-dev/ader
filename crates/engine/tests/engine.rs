@@ -353,13 +353,10 @@ fn non_error_throws_and_rejections_are_reported() {
 #[test]
 fn memory_exhausted_inside_a_promise_job_is_a_memory_error() {
     let limits = Limits { memory_bytes: 8 << 20, ..limits() };
-    for source in [
-        "const keep = []; const f = () => { keep.push(new Array(64).fill(1)); return Promise.resolve().then(f); };
-         f(); await new Promise(() => {});",
-    ] {
-        let (outcome, _) = run_with(source, &limits, &mut Store::new());
-        assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Memory), "{source}: {outcome:?}");
-    }
+    let source = "const keep = []; const f = () => { keep.push(new Array(64).fill(1)); return Promise.resolve().then(f); };
+         f(); await new Promise(() => {});";
+    let (outcome, _) = run_with(source, &limits, &mut Store::new());
+    assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Memory), "{source}: {outcome:?}");
 }
 
 /// The async forms: a loop in the main function that holds on to what it allocates, and one in a

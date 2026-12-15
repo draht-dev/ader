@@ -347,10 +347,13 @@ impl Agent {
             Err(e) => {
                 return Finish::error(
                     String::new(),
-                    format!("cannot use `{}` as the project: {e}", task.project_root.display()),
+                    format!("cannot set up the tools in `{}`: {e}", task.project_root.display()),
                 )
             }
         };
+        if let Some(warning) = host.sandbox_warning() {
+            on_event(Event::SessionError(warning));
+        }
         let mut limits = Limits {
             memory_bytes: SCRIPT_MEMORY_BYTES,
             time: Duration::from_secs(config.budget.script_s),

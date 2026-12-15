@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ader_config::Config;
+use ader_config::{Config, Sandbox, SandboxBackend};
 use ader_core::{tool_description, Agent, Event, Exit, Prefix, Report, Task, CODEMODE, HINT};
 use ader_engine::QuickJs;
 use ader_engine::{CallContext, HostError};
@@ -100,7 +100,12 @@ impl Harness {
     fn new() -> Self {
         Self {
             dir: tempfile::tempdir().unwrap(),
-            config: Config::default(),
+            // The helper of the sandbox is the `ader` binary, which these tests are not; the
+            // sandbox has its own tests in `ader-tools` and `ader-sandbox`.
+            config: Config {
+                sandbox: Sandbox { backend: SandboxBackend::Off, bwrap_path: None },
+                ..Config::default()
+            },
             redactor: None,
             spill_allowance: None,
             tools: None,
