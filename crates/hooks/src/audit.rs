@@ -74,6 +74,18 @@ impl<'a> Line<'a> {
     }
 }
 
+/// The entry as the log writes it: redacted, and without arguments when the line would be too
+/// large. `None` when it cannot be serialized.
+pub(crate) fn recorded(entry: &AuditEntry, redactor: &Redactor) -> Option<Value> {
+    let line = serde_json::to_string(&Line::new(entry, redactor)).ok()?;
+    if line.len() > MAX_ENTRY_BYTES {
+        let mut slim = entry.clone();
+        slim.args = json!({"omitted": "arguments too large to log"});
+        return serde_json::to_value(Line::new(&slim, redactor)).ok();
+    }
+    serde_json::to_value(Line::new(entry, redactor)).ok()
+}
+
 /// Writes [`AuditEntry`] lines. The file and its directory are created on the first write.
 #[derive(Debug)]
 pub struct AuditLog {

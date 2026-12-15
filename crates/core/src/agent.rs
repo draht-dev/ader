@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use ader_config::Config;
 use ader_engine::{render, Engine, ErrorKind, Limits, Outcome, Store};
-use ader_hooks::{env_secrets, now_rfc3339, state_dir, BudgetState, Redactor, TokenBudget};
+use ader_hooks::{env_secrets, now_rfc3339, state_dir, BudgetState, HostCall, Redactor, TokenBudget};
 use ader_llm::{
     cost_usd, LlmError, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage,
 };
@@ -40,6 +40,14 @@ pub struct Task<'a> {
 /// Progress of a run, for the front end.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
+    /// First event of a run: the model and the limits it runs under.
+    TaskStarted {
+        model: String,
+        effort: Option<String>,
+        max_tokens: u32,
+        token_budget: u64,
+        script_s: u64,
+    },
     TextDelta(String),
     /// `index` counts the scripts of the task from 1.
     ScriptStarted {
@@ -50,6 +58,18 @@ pub enum Event {
         ok: bool,
         duration: Duration,
         error: Option<String>,
+    },
+    /// A host call a script made, reported when the script ends and before its
+    /// `ScriptFinished`. Arguments are redacted like the audit log's.
+    HostCall {
+        /// The script that made the call.
+        index: u32,
+        call: HostCall,
+    },
+    /// Host calls of a script that were not reported because there were too many.
+    HostCallsDropped {
+        index: u32,
+        count: u64,
     },
     /// One model response was received.
     Turn {
@@ -203,6 +223,13 @@ impl Agent {
         };
         let prefix = Prefix::with_catalog(task.config, &catalog);
         let model = model_id(&task.config.model.use_).to_owned();
+        on_event(Event::TaskStarted {
+            model: model.clone(),
+            effort: task.config.model.effort.clone(),
+            max_tokens: task.config.model.max_tokens,
+            token_budget: task.config.budget.tokens,
+            script_s: task.config.budget.script_s,
+        });
 
         // Everything ader keeps in the project goes through `state_dir`, which refuses a
         // symlinked `.ader` and adds the `.gitignore`. Without it nothing is written there.
@@ -573,6 +600,13 @@ impl Agent {
         if let Some(cut) = &mut outcome.truncated {
             limits.spill_bytes = limits.spill_bytes.saturating_sub(cut.written_bytes);
             cut.full_output = cut.full_output.as_deref().and_then(|path| host.spills().relative_path(path));
+        }
+        let (calls, dropped) = host.take_calls();
+        for call in calls {
+            on_event(Event::HostCall { index, call });
+        }
+        if dropped > 0 {
+            on_event(Event::HostCallsDropped { index, count: dropped });
         }
         name_time_limit(&mut outcome, task.config.budget.script_s);
         if !outcome.ok {
