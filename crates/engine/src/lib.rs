@@ -85,9 +85,12 @@ pub struct Limits {
     /// The most one host reply may hold, as serialized JSON. A larger reply reaches the script as
     /// an error, so a single call cannot push a huge value into the runtime.
     pub max_reply_bytes: usize,
-    /// Replies that finished but that the script has not taken yet may hold this much together;
-    /// while they do, no new host call starts. Together with `memory_bytes` this bounds what a
-    /// script can make the process hold through parallel calls. Should be at least `max_reply_bytes`.
+    /// A soft limit on replies that finished but that the script has not taken yet: a worker
+    /// starts no new host call while they hold this much or more. Workers that had already
+    /// passed that check still add their replies, so the exact worst case is
+    /// `max_pending_reply_bytes - 1 + concurrent_calls * max_reply_bytes`. Together with
+    /// `memory_bytes` this bounds what a script can make the process hold through parallel calls.
+    /// `0` is treated as `1`: one reply at a time.
     pub max_pending_reply_bytes: usize,
 }
 

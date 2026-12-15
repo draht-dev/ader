@@ -1227,12 +1227,24 @@ fn a_rejected_call_does_not_disturb_the_others() {
 fn cancel_with_several_calls_in_flight_stops_them_and_joins_the_threads() {
     let cancel = AtomicBool::new(false);
     let limits = Limits { time: Duration::from_secs(30), ..limits() };
-    let (outcome, host, _took) = std::thread::scope(|scope| {
+    let host = Arc::new(Gauge::default());
+    let outcome = std::thread::scope(|scope| {
+        // Cancel only once all four calls are inside the host; the watchdog ends a test that
+        // would otherwise wait for ever.
         scope.spawn(|| {
-            std::thread::sleep(Duration::from_millis(150));
+            let watchdog = Instant::now() + Duration::from_secs(30);
+            while host.running.load(Ordering::SeqCst) < 4 && Instant::now() < watchdog {
+                std::thread::yield_now();
+            }
             cancel.store(true, Ordering::SeqCst);
         });
-        run_gauge("await Promise.all([tools.hang({}), tools.hang({}), tools.hang({}), tools.hang({})]); text('after');", &limits, &cancel)
+        QuickJs.run(
+            "await Promise.all([tools.hang({}), tools.hang({}), tools.hang({}), tools.hang({})]); text('after');",
+            host.clone(),
+            &limits,
+            &mut Store::new(),
+            &cancel,
+        )
     });
     assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Cancelled), "{outcome:?}");
     assert_eq!(outcome.output, "");
@@ -1251,7 +1263,8 @@ fn the_time_limit_fires_while_calls_are_in_flight() {
     let error = outcome.error.as_ref().expect("timeout");
     assert_eq!(error.kind, ErrorKind::Timeout, "{outcome:?}");
     // The sleeping call ignores the stop flag, so `run` returns when it does; it is joined, not leaked.
-    assert_eq!(host.saw_stop.load(Ordering::SeqCst), 2);
+    // A call that had not started when the deadline passed is skipped, so at most two.
+    assert!(host.saw_stop.load(Ordering::SeqCst) <= 2);
     host.assert_idle();
 }
 
@@ -1415,40 +1428,37 @@ fn a_reply_over_the_per_reply_cap_is_an_error_for_that_call_only() {
 }
 
 #[test]
-fn replies_the_script_has_not_taken_yet_stay_within_the_budget() {
-    // The script thread is busy for a while, so nothing it asked for is taken. Without
-    // backpressure all 64 calls finish at once and queue 64 MiB; with it they stop near the budget.
-    let limits = Limits {
-        memory_bytes: 256 << 20,
-        time: Duration::from_secs(60),
-        concurrent_calls: 4,
-        max_reply_bytes: 2 << 20,
-        max_pending_reply_bytes: 4 << 20,
-        ..limits()
-    };
-    let host = Arc::new(Gauge::default());
-    let sampled = std::thread::scope(|scope| {
-        let sampler = scope.spawn(|| {
-            std::thread::sleep(Duration::from_millis(500));
-            host.finished.load(Ordering::SeqCst)
-        });
-        let outcome = QuickJs.run(
-            "const ps = Array.from({length: 64}, () => tools.big({bytes: 1 << 20}));
-             const t = Date.now(); while (Date.now() - t < 1000) {}
+fn a_tiny_or_zero_reply_budget_still_delivers_every_reply() {
+    // The deterministic check of the budget itself is the pool test in `quickjs.rs`; this one
+    // shows the budget never stalls a script, also at 0, which counts as one reply at a time.
+    for pending in [0usize, 1, 1 << 20] {
+        let limits = Limits {
+            memory_bytes: 256 << 20,
+            time: Duration::from_secs(60),
+            max_reply_bytes: 2 << 20,
+            max_pending_reply_bytes: pending,
+            ..limits()
+        };
+        let (outcome, host, _) = run_gauge(
+            "const ps = Array.from({length: 16}, () => tools.big({bytes: 1 << 20}));
              let total = 0; for (const p of ps) total += (await p).s.length;
              return total;",
-            host.clone(),
             &limits,
-            &mut Store::new(),
             &AtomicBool::new(false),
         );
-        assert!(outcome.ok, "{outcome:?}");
-        assert_eq!(outcome.output, (64u64 << 20).to_string(), "every reply must still arrive");
-        sampler.join().unwrap()
-    });
-    // Budget of 4 replies, plus one per worker that was already running when it filled.
-    assert!(sampled <= 4 + 4 + 1, "{sampled} replies were produced while the script thread was busy");
-    host.assert_idle();
+        assert!(outcome.ok, "budget {pending}: {outcome:?}");
+        assert_eq!(outcome.output, (16u64 << 20).to_string());
+        host.assert_idle();
+    }
+}
+
+#[test]
+fn a_run_that_ends_after_its_deadline_is_a_timeout_and_commits_nothing() {
+    let limits = Limits { time: Duration::from_millis(1), memory_bytes: 256 << 20, ..limits() };
+    let mut store = Store::new();
+    let (outcome, _) = run_with("store('saved', true); return 'x'.repeat(32 << 20);", &limits, &mut store);
+    assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Timeout), "{outcome:?}");
+    assert!(store.is_empty(), "an expired run committed its store");
 }
 
 #[test]
@@ -1523,4 +1533,14 @@ fn import_guidance_survives_regexes_templates_and_lookalike_words() {
         assert!(!error.message.contains("not Node"), "{source}: {error:?}");
     }
     assert_eq!(run("const x = {import() { return 'ok'; }}; return x.import();").output, "ok");
+}
+
+#[test]
+fn import_guidance_follows_a_regex_after_a_control_statement_head() {
+    let hint = "`import` is not available: this script is not Node. Use the host functions: tools.fs.read";
+    let error = failure("if (true) /['\"]/.test(\"x\"); import fs from \"node:fs\";");
+    assert!(error.message.contains(hint), "{error:?}");
+    let error = failure("if (true) /import fs/.test(\"x\"); let = ;");
+    assert_eq!(error.kind, ErrorKind::Syntax);
+    assert!(!error.message.contains("not Node"), "{error:?}");
 }

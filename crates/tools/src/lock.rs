@@ -6,9 +6,15 @@
 //! turns out to be protected, a symlink swapped in) and the body would act on a tree the policy
 //! never saw. Calls that change the tree or run programs take the lock exclusively, calls that
 //! only read take it shared, and the lock is held from the policy check until the call is done.
+//!
+//! The lock is shared by every [`ProjectLock::for_root`] caller in this process for the same
+//! canonical root, so two `ToolHost`s on one project exclude each other. It does not exclude
+//! other processes: two `ader` processes (or a user's editor) on the same tree are not covered.
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 /// How often a bounded wait looks at its deadline and cancel flag.
@@ -57,9 +63,28 @@ enum Mode {
     Exclusive,
 }
 
+/// The locks of the project roots in use. Entries are weak, so a root's lock is dropped with its
+/// last holder.
+static REGISTRY: Mutex<Option<HashMap<PathBuf, Weak<ProjectLock>>>> = Mutex::new(None);
+
 impl ProjectLock {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The lock for the project at `root`, the same one for every caller in this process whose
+    /// root resolves to the same canonical path.
+    pub fn for_root(root: &Path) -> Arc<Self> {
+        let key = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let mut registry = REGISTRY.lock().unwrap_or_else(PoisonError::into_inner);
+        let locks = registry.get_or_insert_with(HashMap::new);
+        if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(Self::new());
+        locks.insert(key, Arc::downgrade(&lock));
+        lock
     }
 
     /// Waits as long as it takes for a shared hold.
@@ -100,11 +125,9 @@ impl ProjectLock {
                 Mode::Shared => !state.writer && state.waiting_writers == 0,
                 Mode::Exclusive => !state.writer && state.readers == 0,
             };
-            if free {
-                break Ok(());
-            }
-            state = match limit {
-                None => self.changed.wait(state).unwrap_or_else(PoisonError::into_inner),
+            // Cancel and deadline come first, on every attempt, so a request that is already
+            // cancelled or expired never gets the lock, free or not.
+            let left = match limit {
                 Some((deadline, cancel)) => {
                     if cancel.load(Ordering::SeqCst) {
                         break Err(LockError::Cancelled);
@@ -113,6 +136,16 @@ impl ProjectLock {
                     if left.is_zero() {
                         break Err(LockError::Deadline);
                     }
+                    Some(left)
+                }
+                None => None,
+            };
+            if free {
+                break Ok(());
+            }
+            state = match left {
+                None => self.changed.wait(state).unwrap_or_else(PoisonError::into_inner),
+                Some(left) => {
                     self.changed
                         .wait_timeout(state, left.min(WAIT_SLICE))
                         .unwrap_or_else(PoisonError::into_inner)
@@ -160,6 +193,58 @@ mod tests {
 
     fn soon() -> Instant {
         Instant::now() + Duration::from_millis(50)
+    }
+
+    #[test]
+    fn a_cancelled_or_expired_request_gets_no_lock_even_when_it_is_free() {
+        let lock = ProjectLock::new();
+        let cancelled = AtomicBool::new(true);
+        let live = AtomicBool::new(false);
+        let far = Instant::now() + Duration::from_secs(60);
+        assert_eq!(lock.shared_until(far, &cancelled).unwrap_err(), LockError::Cancelled);
+        assert_eq!(lock.exclusive_until(far, &cancelled).unwrap_err(), LockError::Cancelled);
+        assert_eq!(lock.shared_until(Instant::now(), &live).unwrap_err(), LockError::Deadline);
+        assert_eq!(lock.exclusive_until(Instant::now(), &live).unwrap_err(), LockError::Deadline);
+        // Nothing was left held by the refusals.
+        drop(lock.exclusive_until(far, &live).expect("free"));
+    }
+
+    #[test]
+    fn a_waiter_cancelled_while_the_lock_is_released_does_not_get_it() {
+        let lock = ProjectLock::new();
+        let cancel = AtomicBool::new(false);
+        let far = Instant::now() + Duration::from_secs(60);
+        for _ in 0..20 {
+            let held = lock.exclusive();
+            std::thread::scope(|scope| {
+                let waiter = scope.spawn(|| lock.exclusive_until(far, &cancel).map(drop));
+                while lock.state().waiting_writers == 0 {
+                    std::thread::yield_now();
+                }
+                cancel.store(true, Ordering::SeqCst);
+                drop(held);
+                assert_eq!(waiter.join().unwrap(), Err(LockError::Cancelled));
+            });
+            cancel.store(false, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn locks_for_the_same_root_are_one_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let link =
+            dir.path().with_file_name(format!("{}-link", dir.path().file_name().unwrap().to_string_lossy()));
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        let a = ProjectLock::for_root(dir.path());
+        let b = ProjectLock::for_root(&link);
+        std::fs::remove_file(&link).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        let other = tempfile::tempdir().unwrap();
+        assert!(!Arc::ptr_eq(&a, &ProjectLock::for_root(other.path())));
+        let weak = Arc::downgrade(&a);
+        drop((a, b));
+        // The registry does not keep a lock alive for roots no host uses.
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

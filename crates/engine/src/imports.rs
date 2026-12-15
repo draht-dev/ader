@@ -43,13 +43,16 @@ const REGEX_AFTER: [&str; 14] = [
     "await",
 ];
 
-fn regex_allowed(previous: Option<&Tok>) -> bool {
+/// `closed_control` tells whether a previous `)` closed the head of `if`, `while`, `for` or
+/// `with`, after which a statement, and so a regex, can start.
+fn regex_allowed(previous: Option<&Tok>, closed_control: bool) -> bool {
     match previous {
         None => true,
         Some(Tok::Word(word)) => REGEX_AFTER.contains(&word.as_str()),
         Some(Tok::Num | Tok::Str | Tok::Template | Tok::Regex) => false,
         // `}` usually ends a block, after which a statement (and so a regex) can start.
-        Some(Tok::Punct(p)) => !matches!(p, ')' | ']'),
+        Some(Tok::Punct(')')) => closed_control,
+        Some(Tok::Punct(p)) => *p != ']',
     }
 }
 
@@ -119,9 +122,14 @@ fn lex(code: &str) -> Vec<Tok> {
     let mut toks = Vec::new();
     // One entry per open `{`: whether it opened a template interpolation.
     let mut braces: Vec<bool> = Vec::new();
+    // One entry per open `(`: whether it opens the head of a control statement.
+    let mut parens: Vec<bool> = Vec::new();
+    let mut closed_control = false;
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
+        let before = toks.len();
+        let mut closes_control = false;
         if c.is_whitespace() || c == '\u{feff}' {
             i += 1;
         } else if c == '/' && chars.get(i + 1) == Some(&'/') {
@@ -134,7 +142,7 @@ fn lex(code: &str) -> Vec<Tok> {
                 i += 1;
             }
             i += 2;
-        } else if c == '/' && regex_allowed(toks.last()) && regex_end(&chars, i).is_some() {
+        } else if c == '/' && regex_allowed(toks.last(), closed_control) && regex_end(&chars, i).is_some() {
             i = regex_end(&chars, i).unwrap_or(chars.len());
             toks.push(Tok::Regex);
         } else if c == '"' || c == '\'' {
@@ -158,6 +166,15 @@ fn lex(code: &str) -> Vec<Tok> {
             i = template_text(&chars, i + 1, &mut braces, &mut toks);
         } else {
             match c {
+                '(' => {
+                    let control = match toks.as_slice() {
+                        [.., Tok::Word(f), Tok::Word(a)] if f == "for" && a == "await" => true,
+                        [.., Tok::Word(w)] => matches!(w.as_str(), "if" | "while" | "for" | "with"),
+                        _ => false,
+                    };
+                    parens.push(control);
+                }
+                ')' => closes_control = parens.pop().unwrap_or(false),
                 '{' => braces.push(false),
                 '}' => {
                     braces.pop();
@@ -166,6 +183,10 @@ fn lex(code: &str) -> Vec<Tok> {
             }
             toks.push(Tok::Punct(c));
             i += 1;
+        }
+        // Comments and whitespace in between leave the answer as it was.
+        if toks.len() != before {
+            closed_control = closes_control;
         }
     }
     toks
@@ -232,6 +253,9 @@ mod tests {
             "// ignored\u{2028}import fs from 'node:fs';",
             "/* c */ import fs from 'fs'",
             "x = [import('a')]",
+            "if (true) /['\"]/.test(\"x\"); import fs from \"node:fs\";",
+            "while (a) /* c */ /['\"]/.test(b); import fs from 'fs'",
+            "for await (const x of y) /['\"]/.test(x); import fs from 'fs'",
             "text(`${await import('node:fs')}`)",
         ] {
             assert!(uses_import(code), "{code:?}");
@@ -261,6 +285,8 @@ mod tests {
             "text(import.meta.url)",
             "const r = a / b / import_; let = ;",
             "const r = /[/]import/; let = ;",
+            "if (true) /import fs/.test(\"x\"); let = ;",
+            "const d = (a) / 2 / import_; let = ;",
         ] {
             assert!(!uses_import(code), "{code:?}");
         }

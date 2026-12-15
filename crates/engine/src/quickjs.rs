@@ -122,7 +122,8 @@ impl Engine for QuickJs {
             stop: &stop,
             output_cap,
             max_reply: limits.max_reply_bytes,
-            max_pending_replies: limits.max_pending_reply_bytes,
+            // 0 would hold every call back for good; one reply at a time is the smallest useful budget.
+            max_pending_replies: limits.max_pending_reply_bytes.max(1),
         };
         let joined = thread::scope(|scope| {
             let relay = stop.clone();
@@ -145,9 +146,13 @@ impl Engine for QuickJs {
                         active.fetch_add(1, Ordering::SeqCst);
                         if workers < max_workers && workers < active.load(Ordering::SeqCst) {
                             let for_worker = answers.clone();
-                            let started = thread::Builder::new()
-                                .name("ader-host-call".into())
-                                .spawn_scoped(scope, move || pool.work(&for_worker));
+                            let started = if spawn_failure_injected() {
+                                Err(std::io::Error::other("injected spawn failure"))
+                            } else {
+                                thread::Builder::new()
+                                    .name("ader-host-call".into())
+                                    .spawn_scoped(scope, move || pool.work(&for_worker))
+                            };
                             match started {
                                 Ok(_) => workers += 1,
                                 // Without a single worker nobody would answer this call.
@@ -155,7 +160,7 @@ impl Engine for QuickJs {
                                     active.fetch_sub(1, Ordering::SeqCst);
                                     let text =
                                         failure_reply(&format!("cannot start a host call thread: {e}"));
-                                    let _ = answers.send(Reply { id, text });
+                                    send_reply(&outstanding, &answers, Reply { id, text });
                                     continue;
                                 }
                                 Err(_) => {}
@@ -177,7 +182,12 @@ impl Engine for QuickJs {
             Ok(done) => {
                 // The script may have finished while the cancel flag was already set but not yet
                 // relayed; the store is only committed for a run that really completed.
-                let error = done.error.or_else(|| cancel.load(Ordering::SeqCst).then(cancelled));
+                // The same goes for a deadline that passed while the script finished or its result
+                // was being built: such a run is a timeout, not a success.
+                let error = done
+                    .error
+                    .or_else(|| cancel.load(Ordering::SeqCst).then(cancelled))
+                    .or_else(|| (Instant::now() >= deadline).then(|| timeout_error(time)));
                 if let (None, Some(new_store)) = (&error, done.store) {
                     *store = new_store;
                 }
@@ -248,9 +258,7 @@ impl Pool<'_> {
             let Ok(Task { id, name, args }) = task else { return };
             let text = self.dispatch(&name, &args);
             self.active.fetch_sub(1, Ordering::SeqCst);
-            self.outstanding.fetch_add(text.len(), Ordering::SeqCst);
-            // The script thread is gone only when the run is over.
-            let _ = answers.send(Reply { id, text });
+            send_reply(self.outstanding, answers, Reply { id, text });
         }
     }
 
@@ -274,6 +282,15 @@ impl Pool<'_> {
     /// Runs one call unless the run is halted, and checks again once it returns, so a cancel
     /// or deadline that came during the call reaches the script thread before the reply does.
     fn dispatch(&self, name: &str, args: &str) -> String {
+        self.dispatch_with(name, args, |text| serde_json::from_str(text).unwrap_or(Value::Null))
+    }
+
+    fn dispatch_with(&self, name: &str, args: &str, parse: impl FnOnce(&str) -> Value) -> String {
+        if self.halted() {
+            return "{}".into();
+        }
+        // Parsing a large argument takes time of its own, so look again before the host is entered.
+        let args = parse(args);
         if self.halted() {
             return "{}".into();
         }
@@ -283,8 +300,52 @@ impl Pool<'_> {
     }
 }
 
+fn timeout_error(time: Duration) -> ScriptError {
+    ScriptError::new(
+        ErrorKind::Timeout,
+        "Timeout",
+        format!("the script exceeded the time limit of {}", format_duration(time)),
+    )
+}
+
 fn cancelled() -> ScriptError {
     ScriptError::new(ErrorKind::Cancelled, "Cancelled", "the task was cancelled")
+}
+
+/// Every reply goes through here, so that bytes are charged to `outstanding` exactly once and
+/// refunded exactly once (by [`refund_reply`] when the script thread takes it, or here when the
+/// script thread is gone).
+fn send_reply(outstanding: &AtomicUsize, answers: &mpsc::Sender<Reply>, reply: Reply) {
+    let bytes = reply.text.len();
+    outstanding.fetch_add(bytes, Ordering::SeqCst);
+    if answers.send(reply).is_err() {
+        refund_reply(outstanding, bytes);
+    }
+}
+
+fn refund_reply(outstanding: &AtomicUsize, bytes: usize) {
+    let refunded = outstanding.try_update(Ordering::SeqCst, Ordering::SeqCst, |held| held.checked_sub(bytes));
+    debug_assert!(refunded.is_ok(), "reply accounting went below zero");
+}
+
+// Makes the next worker spawn of this thread fail, in unit tests.
+#[cfg(test)]
+thread_local! {
+    static FAIL_SPAWNS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+fn spawn_failure_injected() -> bool {
+    FAIL_SPAWNS.with(|left| {
+        let fail = left.get() > 0;
+        left.set(left.get().saturating_sub(1));
+        fail
+    })
+}
+
+#[cfg(not(test))]
+fn spawn_failure_injected() -> bool {
+    false
 }
 
 fn failure_reply(message: &str) -> String {
@@ -296,13 +357,12 @@ fn failure_reply(message: &str) -> String {
 fn serve(
     host: &dyn Host,
     name: &str,
-    args: &str,
+    args: Value,
     deadline: Instant,
     stop: &AtomicBool,
     error_cap: usize,
     max_reply: usize,
 ) -> String {
-    let args = serde_json::from_str(args).unwrap_or(Value::Null);
     let result =
         catch_unwind(AssertUnwindSafe(|| host.call(name, args, &CallContext { deadline, cancel: stop })));
     let reply = match result {
@@ -426,11 +486,7 @@ fn entry_bytes(key: &str, value: &Value) -> usize {
 
 impl Shared {
     fn timeout(&self) -> ScriptError {
-        ScriptError::new(
-            ErrorKind::Timeout,
-            "Timeout",
-            format!("the script exceeded the time limit of {}", format_duration(self.time)),
-        )
+        timeout_error(self.time)
     }
 
     /// Whether the script must stop, for the deadline or for the cancel flag.
@@ -499,7 +555,7 @@ impl Shared {
             let wait = self.deadline.saturating_duration_since(Instant::now()).min(CANCEL_POLL);
             match self.results.recv_timeout(wait) {
                 Ok(reply) => {
-                    self.outstanding.fetch_sub(reply.text.len(), Ordering::SeqCst);
+                    refund_reply(&self.outstanding, reply.text.len());
                     self.finish_call(reply.id);
                     // A call that used up the time or saw a cancel must not let the script go on.
                     if self.check_stop() {
@@ -897,4 +953,192 @@ fn eval_options(filename: &str) -> EvalOptions {
     // Scripts are sloppy-mode function bodies, as models write them.
     options.strict = false;
     options
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Plain;
+
+    impl Host for Plain {
+        fn functions(&self) -> Vec<String> {
+            vec!["echo".into()]
+        }
+
+        fn call(
+            &self,
+            _function: &str,
+            args: Value,
+            _ctx: &CallContext<'_>,
+        ) -> Result<Value, crate::HostError> {
+            Ok(args)
+        }
+    }
+
+    fn limits() -> Limits {
+        Limits {
+            memory_bytes: 64 << 20,
+            time: Duration::from_secs(60),
+            output_bytes: 4096,
+            spill_dir: std::env::temp_dir(),
+            spill_bytes: 0,
+            concurrent_calls: 4,
+            max_reply_bytes: 1 << 20,
+            max_pending_reply_bytes: 1 << 20,
+        }
+    }
+
+    /// The worker spawn fails for the first call. That call fails with an error of its own, the
+    /// reply accounting stays exact, and the next call runs normally.
+    #[test]
+    fn a_failed_worker_spawn_leaves_the_reply_accounting_exact() {
+        FAIL_SPAWNS.with(|left| left.set(1));
+        let outcome = QuickJs.run(
+            "try { await tools.echo({ n: 1 }); text('accepted'); } catch (e) { text(e.message); }
+             text((await tools.echo({ n: 2 })).n);",
+            Arc::new(Plain),
+            // A budget of one byte: a wrapped counter would hold the second call back forever.
+            &Limits { max_pending_reply_bytes: 1, time: Duration::from_secs(30), ..limits() },
+            &mut Store::new(),
+            &AtomicBool::new(false),
+        );
+        assert!(outcome.ok, "{outcome:?}");
+        assert_eq!(outcome.output, "cannot start a host call thread: injected spawn failure\n2");
+    }
+
+    struct Counting {
+        completed: AtomicUsize,
+    }
+
+    impl Host for Counting {
+        fn functions(&self) -> Vec<String> {
+            vec!["big".into()]
+        }
+
+        fn call(
+            &self,
+            _function: &str,
+            _args: Value,
+            _ctx: &CallContext<'_>,
+        ) -> Result<Value, crate::HostError> {
+            self.completed.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "s": "x".repeat(1000) }))
+        }
+    }
+
+    /// Drives the pool directly with nobody taking replies, so the state it stalls in does not
+    /// depend on scheduling: it can only stall at the budget, and then continues as replies are taken.
+    #[test]
+    fn workers_stall_at_the_reply_budget_and_go_on_when_replies_are_taken() {
+        const CALLS: u32 = 40;
+        const WORKERS: usize = 4;
+        const BUDGET_REPLIES: usize = 3;
+        let host = Counting { completed: AtomicUsize::new(0) };
+        let (tasks, queue) = mpsc::channel::<Task>();
+        let queue = Mutex::new(queue);
+        for id in 0..CALLS {
+            tasks.send(Task { id, name: "big".into(), args: "{}".into() }).unwrap();
+        }
+        let (answers, replies) = mpsc::channel::<Reply>();
+        let (active, outstanding) = (AtomicUsize::new(CALLS as usize), AtomicUsize::new(0));
+        let (cancel, stop) = (AtomicBool::new(false), AtomicBool::new(false));
+        let one = serve(
+            &host,
+            "big",
+            Value::Null,
+            Instant::now() + Duration::from_secs(60),
+            &stop,
+            4096,
+            usize::MAX,
+        )
+        .len();
+        host.completed.store(0, Ordering::SeqCst);
+        let pool = Pool {
+            queue: &queue,
+            active: &active,
+            outstanding: &outstanding,
+            host: &host,
+            deadline: Instant::now() + Duration::from_secs(300),
+            cancel: &cancel,
+            stop: &stop,
+            output_cap: 4096,
+            max_reply: 1 << 20,
+            max_pending_replies: one * BUDGET_REPLIES,
+        };
+        thread::scope(|scope| {
+            for _ in 0..WORKERS {
+                let answers = answers.clone();
+                scope.spawn(move || pool.work(&answers));
+            }
+            // Wait until the budget is reached; the workers cannot get past it by themselves.
+            while outstanding.load(Ordering::SeqCst) < one * BUDGET_REPLIES {
+                thread::yield_now();
+            }
+            // Calls that passed the check before the budget filled can still finish: at most one per
+            // other worker. Anything beyond that would mean the check is missing.
+            let bound = BUDGET_REPLIES + WORKERS - 1;
+            for _ in 0..1000 {
+                assert!(host.completed.load(Ordering::SeqCst) <= bound, "past the budget");
+                thread::yield_now();
+            }
+            // Taking replies lets all the calls through.
+            let mut taken = 0;
+            while taken < CALLS {
+                let reply = replies.recv_timeout(Duration::from_secs(60)).expect("a reply");
+                refund_reply(&outstanding, reply.text.len());
+                taken += 1;
+            }
+            drop(tasks);
+            assert_eq!(host.completed.load(Ordering::SeqCst), CALLS as usize);
+        });
+        assert_eq!(outstanding.load(Ordering::SeqCst), 0);
+    }
+
+    /// Parsing the arguments is where a cancel or the deadline can arrive between the first check
+    /// and the host call; the injected parse makes it arrive there every time.
+    #[test]
+    fn a_cancel_or_deadline_during_argument_parsing_stops_the_call_before_the_host() {
+        for deadline_passes in [false, true] {
+            let host = Counting { completed: AtomicUsize::new(0) };
+            let (_tasks, queue) = mpsc::channel::<Task>();
+            let queue = Mutex::new(queue);
+            let (active, outstanding) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let (cancel, stop) = (AtomicBool::new(false), AtomicBool::new(false));
+            let deadline = Instant::now() + Duration::from_millis(20);
+            let pool = Pool {
+                queue: &queue,
+                active: &active,
+                outstanding: &outstanding,
+                host: &host,
+                deadline,
+                cancel: &cancel,
+                stop: &stop,
+                output_cap: 4096,
+                max_reply: 1 << 20,
+                max_pending_replies: 1 << 20,
+            };
+            let text = pool.dispatch_with("big", "{}", |_| {
+                if deadline_passes {
+                    while Instant::now() < deadline {
+                        std::hint::spin_loop();
+                    }
+                } else {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                Value::Null
+            });
+            assert_eq!(text, "{}");
+            assert_eq!(host.completed.load(Ordering::SeqCst), 0, "the host was entered");
+        }
+    }
+
+    #[test]
+    fn a_reply_that_cannot_be_delivered_is_not_left_charged() {
+        let outstanding = AtomicUsize::new(0);
+        let (answers, replies) = mpsc::channel::<Reply>();
+        drop(replies);
+        send_reply(&outstanding, &answers, Reply { id: 0, text: "x".repeat(10) });
+        assert_eq!(outstanding.load(Ordering::SeqCst), 0);
+    }
 }

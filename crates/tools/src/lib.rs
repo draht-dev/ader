@@ -15,7 +15,9 @@ mod paths;
 use std::ffi::OsStr;
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Instant;
 
 use ader_config::Config;
 use ader_engine::{CallContext, Host, HostError};
@@ -45,7 +47,7 @@ pub struct ToolHost {
     limit: FileLimit,
     programs: Vec<Program>,
     spill: Arc<SpillBudget>,
-    lock: ProjectLock,
+    lock: Arc<ProjectLock>,
 }
 
 impl ToolHost {
@@ -75,7 +77,7 @@ impl ToolHost {
             limit: FileLimit { kb: config.budget.max_file_kb },
             programs,
             spill,
-            lock: ProjectLock::new(),
+            lock: ProjectLock::for_root(&project_root),
         })
     }
 
@@ -112,13 +114,11 @@ impl ToolHost {
             }
             _ => Ok((None, None)),
         };
-        let _held = waited.map_err(|why| {
-            let why = match why {
-                LockError::Deadline => "the time limit passed while it waited for other host calls",
-                LockError::Cancelled => "the task was cancelled while it waited for other host calls",
-            };
-            HostError::new(format!("`{function}` was not started: {why}"))
-        })?;
+        let _held = waited.map_err(|why| refusal(function, why))?;
+        // The wait may have used up the time: a body must not start after the deadline or a cancel.
+        if let Some(why) = lock_refusal(ctx) {
+            return Err(refusal(function, why));
+        }
         run()
     }
 
@@ -131,6 +131,24 @@ impl ToolHost {
     pub fn spills(&self) -> &TaskSpills {
         self.pipeline.spills()
     }
+}
+
+fn lock_refusal(ctx: &CallContext<'_>) -> Option<LockError> {
+    if ctx.cancel.load(Ordering::SeqCst) {
+        Some(LockError::Cancelled)
+    } else if Instant::now() >= ctx.deadline {
+        Some(LockError::Deadline)
+    } else {
+        None
+    }
+}
+
+fn refusal(function: &str, why: LockError) -> HostError {
+    let why = match why {
+        LockError::Deadline => "the time limit passed while it waited for other host calls",
+        LockError::Cancelled => "the task was cancelled while it waited for other host calls",
+    };
+    HostError::new(format!("`{function}` was not started: {why}"))
 }
 
 impl Host for ToolHost {
@@ -288,6 +306,39 @@ mod tests {
         let far = CallContext { deadline: Instant::now() + Duration::from_secs(60), cancel: &cancel };
         let error = host.call("fs.read", json!({"path": "a"}), &far).unwrap_err();
         assert!(error.message.contains("cancelled while it waited"), "{error:?}");
+    }
+
+    #[test]
+    fn a_cancelled_or_expired_call_writes_nothing_even_with_a_free_lock() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = ToolHost::new(dir.path().to_path_buf(), &Config::default(), Redactor::default()).unwrap();
+        let args = json!({"path": "out.txt", "content": "x"});
+        let cancelled = AtomicBool::new(true);
+        let ctx = CallContext { deadline: Instant::now() + Duration::from_secs(60), cancel: &cancelled };
+        assert!(host.call("fs.write", args.clone(), &ctx).is_err());
+        let live = AtomicBool::new(false);
+        let expired = CallContext { deadline: Instant::now(), cancel: &live };
+        assert!(host.call("fs.write", args, &expired).is_err());
+        assert!(!dir.path().join("out.txt").exists());
+    }
+
+    #[test]
+    fn two_hosts_on_one_root_exclude_each_other() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let first = ToolHost::new(dir.path().to_path_buf(), &Config::default(), Redactor::default()).unwrap();
+        let second =
+            ToolHost::new(dir.path().to_path_buf(), &Config::default(), Redactor::default()).unwrap();
+        let cancel = AtomicBool::new(false);
+        let ctx = CallContext { deadline: Instant::now() + Duration::from_millis(50), cancel: &cancel };
+        let _held = first.project_lock().exclusive();
+        let error = second.call("fs.list", json!({"path": "."}), &ctx).unwrap_err();
+        assert!(error.message.contains("was not started"), "{error:?}");
     }
 
     #[test]

@@ -181,6 +181,19 @@ pub fn truncate_field_charged(
     spills: &TaskSpills,
     charge: Option<&dyn SpillCharge>,
 ) -> io::Result<()> {
+    cut_and_spill(result, field, prefix, max_bytes, spills, charge, |file, bytes| file.write_all(bytes))
+}
+
+/// The work of [`truncate_field_charged`], with the file write injectable for tests.
+fn cut_and_spill(
+    result: &mut Value,
+    field: &str,
+    prefix: &str,
+    max_bytes: usize,
+    spills: &TaskSpills,
+    charge: Option<&dyn SpillCharge>,
+    write: impl FnOnce(&mut std::fs::File, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
     let Some(map) = result.as_object_mut() else { return Ok(()) };
     let Some(Value::String(text)) = map.get_mut(field) else { return Ok(()) };
     if text.len() <= max_bytes {
@@ -189,13 +202,19 @@ pub fn truncate_field_charged(
     let size = text.len() as u64;
     let kept = charge.is_none_or(|c| c.reserve(size));
     let path = if kept {
-        let written = spills.create_file().and_then(|(mut file, path)| {
-            file.write_all(text.as_bytes())?;
-            Ok(path)
+        let outcome = spills.create_file().map_err(|e| (e, None)).and_then(|(mut file, path)| {
+            match write(&mut file, text.as_bytes()) {
+                Ok(()) => Ok(path),
+                Err(e) => Err((e, Some(path))),
+            }
         });
-        match written {
+        match outcome {
             Ok(path) => Some(path),
-            Err(e) => {
+            Err((e, partial)) => {
+                // A partly written file would hold bytes the refund no longer accounts for.
+                if let Some(path) = partial {
+                    spills.remove_file(&path);
+                }
                 if let Some(c) = charge {
                     c.release(size);
                 }
@@ -217,4 +236,44 @@ pub fn truncate_field_charged(
         map.insert(format!("{prefix}full_output"), json!(path));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct Budget(AtomicU64);
+
+    impl SpillCharge for Budget {
+        fn reserve(&self, bytes: u64) -> bool {
+            self.0.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(bytes)).is_ok()
+        }
+
+        fn release(&self, bytes: u64) {
+            self.0.fetch_add(bytes, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_failed_spill_write_leaves_no_file_and_gives_the_budget_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let spills = TaskSpills::new(dir.path());
+        let budget = Budget(AtomicU64::new(2400));
+        for _ in 0..4 {
+            let mut result = json!({ "stdout": "x".repeat(2400) });
+            let failed =
+                cut_and_spill(&mut result, "stdout", "", 1024, &spills, Some(&budget), |file, bytes| {
+                    // Half of the bytes reach the disk before the write fails.
+                    file.write_all(&bytes[..bytes.len() / 2])?;
+                    Err(io::Error::other("disk full"))
+                });
+            assert!(failed.is_err());
+        }
+        let left: Vec<_> = std::fs::read_dir(spills.path().unwrap()).unwrap().collect();
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(budget.0.load(Ordering::SeqCst), 2400);
+    }
 }
