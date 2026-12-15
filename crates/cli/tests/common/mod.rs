@@ -188,3 +188,29 @@ pub fn each_backend(body: impl Fn(SandboxBackend)) {
         body(backend);
     }
 }
+
+/// The Landlock ABI of this kernel (0 when there is none), asked of the kernel directly and not of
+/// ader: `landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)`, syscall 444 on every
+/// architecture that has Landlock. `None` when perl cannot tell.
+pub fn kernel_landlock_abi() -> Option<u8> {
+    static ABI: OnceLock<Option<u8>> = OnceLock::new();
+    *ABI.get_or_init(|| {
+        let out = std::process::Command::new("perl")
+            .args(["-e", "my $v = syscall(444, 0, 0, 1); print $v < 0 ? 0 : $v;"])
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    })
+}
+
+/// Whether a program under `backend` can create a pathname UNIX socket: bubblewrap leaves them
+/// alone, native Landlock needs ABI 9 (at most `cap`, if one is forced) to scope them.
+pub fn unix_sockets_expected(backend: SandboxBackend, cap: Option<u8>) -> bool {
+    match backend {
+        SandboxBackend::Landlock => {
+            let abi = kernel_landlock_abi().expect("the kernel's Landlock ABI");
+            cap.map_or(abi, |c| abi.min(c)) >= 9
+        }
+        _ => true,
+    }
+}

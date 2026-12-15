@@ -1700,3 +1700,128 @@ fn a_global_config_that_does_not_exist_yet_is_protected_too() {
     );
     assert!(!global.exists());
 }
+
+// The lookup path of the global config (every link on the way to it) is protected too: removing or
+// moving one makes the next run find no global file and load the defaults.
+
+/// `<base>/real/ader/ader.toml` holds a global budget of 555; `links` are created under `<base>`
+/// (target relative to the link's directory) to reach it; the project reaches `<base>` through
+/// `project/up`, so `up/<name>` names the entries of the lookup path.
+struct LookupSetup {
+    base: TempDir,
+    global: std::path::PathBuf,
+}
+
+impl LookupSetup {
+    fn new(dirs: &[&str], links: &[(&str, &str)], global: &str) -> Self {
+        let base = TempDir::new().unwrap();
+        let root = base.path().canonicalize().unwrap();
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(root.join("real/ader")).unwrap();
+        fs::write(root.join("real/ader/ader.toml"), "[budget]\ntokens = 555\n").unwrap();
+        fs::write(root.join("other"), "o").unwrap();
+        for dir in dirs {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for (name, target) in links {
+            symlink(target, root.join(name)).unwrap();
+        }
+        symlink(&root, project.join("up")).unwrap();
+        fs::write(project.join("ader.toml"), "[allow]\nwrite = [\"up\"]\n").unwrap();
+        Self { global: root.join(global), base }
+    }
+
+    fn load(&self) -> Config {
+        Config::load_layered(Some(&self.global), &self.base.path().canonicalize().unwrap().join("project"))
+            .unwrap()
+    }
+
+    fn host(&self) -> ToolHost {
+        let project = self.base.path().canonicalize().unwrap().join("project");
+        ToolHost::new(project, &self.load(), Redactor::new(env_secrets())).unwrap()
+    }
+
+    /// Every operation is refused and the next fresh load still sees the global budget.
+    fn refuses(&self, ops: &[(&str, Value)]) {
+        assert_eq!(self.load().budget.tokens, 555, "setup");
+        let h = self.host();
+        for (function, args) in ops {
+            expect_violation(h.invoke(function, args.clone()), "protected", "policy");
+            assert_eq!(self.load().budget.tokens, 555, "after {function} {args}");
+        }
+    }
+}
+
+fn remove(path: &str) -> (&'static str, Value) {
+    ("fs.remove", json!({"path": path}))
+}
+
+fn rename(from: &str, to: &str) -> (&'static str, Value) {
+    ("fs.rename", json!({"from": from, "to": to}))
+}
+
+#[test]
+fn the_lookup_path_cannot_be_changed_when_the_config_directory_is_a_link() {
+    let s = LookupSetup::new(&[], &[("cfg", "real/ader")], "cfg/ader.toml");
+    s.refuses(&[remove("up/cfg"), rename("up/cfg", "up/moved"), rename("up/other", "up/cfg")]);
+}
+
+#[test]
+fn the_lookup_path_cannot_be_changed_when_an_intermediate_directory_is_a_link() {
+    let s = LookupSetup::new(&["real/mid"], &[("mid", "real/mid")], "mid/cfg/ader.toml");
+    symlink("../ader", s.base.path().join("real/mid/cfg")).unwrap();
+    s.refuses(&[remove("up/mid"), rename("up/mid", "up/moved"), rename("up/other", "up/mid")]);
+}
+
+#[test]
+fn the_lookup_path_cannot_be_changed_when_the_xdg_ader_directory_is_a_link() {
+    let s = LookupSetup::new(&["xdg"], &[("xdg/ader", "../real/ader")], "xdg/ader/ader.toml");
+    s.refuses(&[
+        remove("up/xdg/ader"),
+        rename("up/xdg/ader", "up/xdg/moved"),
+        rename("up/other", "up/xdg/ader"),
+    ]);
+}
+
+#[test]
+fn the_lookup_path_cannot_be_changed_when_the_xdg_parent_is_a_link() {
+    let s = LookupSetup::new(&["real/xdg"], &[("xdg", "real/xdg")], "xdg/ader/ader.toml");
+    symlink("../ader", s.base.path().join("real/xdg/ader")).unwrap();
+    s.refuses(&[remove("up/xdg"), rename("up/xdg", "up/moved"), rename("up/other", "up/xdg")]);
+}
+
+#[test]
+fn the_lookup_path_cannot_be_changed_when_home_config_is_a_link() {
+    let s = LookupSetup::new(
+        &["home", "real/conf"],
+        &[("home/.config", "../real/conf")],
+        "home/.config/ader/ader.toml",
+    );
+    symlink("../ader", s.base.path().join("real/conf/ader")).unwrap();
+    s.refuses(&[
+        remove("up/home/.config"),
+        rename("up/home/.config", "up/home/moved"),
+        rename("up/other", "up/home/.config"),
+    ]);
+}
+
+#[test]
+fn the_lookup_path_cannot_be_changed_at_any_hop_of_a_chain_of_links() {
+    let s =
+        LookupSetup::new(&[], &[("cfg", "hop1"), ("hop1", "hop2"), ("hop2", "real/ader")], "cfg/ader.toml");
+    s.refuses(&[
+        remove("up/cfg"),
+        remove("up/hop1"),
+        remove("up/hop2"),
+        rename("up/hop1", "up/moved"),
+        rename("up/hop2", "up/moved"),
+        rename("up/other", "up/hop1"),
+    ]);
+}
+
+#[test]
+fn an_ordinary_directory_that_holds_the_lookup_link_cannot_be_moved_or_removed() {
+    let s = LookupSetup::new(&["box"], &[("box/cfg", "../real/ader")], "box/cfg/ader.toml");
+    s.refuses(&[remove("up/box"), rename("up/box", "up/moved"), rename("up/other", "up/box")]);
+}

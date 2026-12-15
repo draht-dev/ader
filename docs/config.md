@@ -11,7 +11,7 @@ ader reads two files, in this order:
 The global file and the directory it lives in cannot be changed by scripts: `tools.fs.write`,
 `remove` and `rename` refuse them (and anything created in that directory) however the project
 reaches them, also through a symlink named in `allow.write`, and the OS sandbox denies the
-same to programs. Other projects inherit the global file, so a project must not rewrite it.
+same to programs. The same holds for the path that leads to the file: every symlink on the way (each hop of a chain) and every directory above it cannot be removed, moved, replaced or created over, or the next run would find no global file and load the defaults. A write root that lies above the global directory stays usable beside it. Other projects inherit the global file, so a project must not rewrite it.
 
 Both use the same keys. The global file sets rules for every project; **the project file may
 only narrow them**. A project value that loosens a global one is a configuration error naming

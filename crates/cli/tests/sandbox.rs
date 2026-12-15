@@ -228,26 +228,42 @@ fn a_program_cannot_open_a_network_socket() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let h = host(f.root(), backend, |c| c.allow.exec = vec!["perl".into()]);
-        let connect = format!(
-            "use Socket; socket(S, PF_INET, SOCK_STREAM, 0) or exit 7; \
+        // Native Landlock also at forced ABIs below and above the one that scopes UNIX sockets.
+        let caps: &[Option<u8>] =
+            if backend == SandboxBackend::Landlock { &[None, Some(8), Some(10)] } else { &[None] };
+        for &cap in caps {
+            let mut h = host(f.root(), backend, |c| c.allow.exec = vec!["perl".into()]);
+            if let Some(cap) = cap {
+                h = h.with_landlock_abi_cap(cap);
+            }
+            let connect = format!(
+                "use Socket; socket(S, PF_INET, SOCK_STREAM, 0) or exit 7; \
              connect(S, sockaddr_in({port}, inet_aton('127.0.0.1'))) or exit 9; exit 0"
-        );
-        let r = call(&h, json!({"cmd": "perl", "args": ["-e", connect]})).unwrap();
-        assert_eq!(code(&r), 7, "{backend:?}: creating a TCP socket must fail: {r}");
-        assert!(listener.accept().is_err(), "{backend:?}: something connected");
-        for family in ["PF_INET6", "PF_NETLINK"] {
-            let script = format!("use Socket; socket(S, {family}, SOCK_DGRAM, 0) or exit 7; exit 0");
-            let r = call(&h, json!({"cmd": "perl", "args": ["-e", script]})).unwrap();
-            assert_eq!(code(&r), 7, "{backend:?}: {family}: {r}");
-        }
-        // Local sockets stay possible: build tools use them.
-        let r = call(
+            );
+            let r = call(&h, json!({"cmd": "perl", "args": ["-e", connect]})).unwrap();
+            assert_eq!(code(&r), 7, "{backend:?} cap {cap:?}: creating a TCP socket must fail: {r}");
+            assert!(listener.accept().is_err(), "{backend:?} cap {cap:?}: something connected");
+            for family in ["PF_INET6", "PF_NETLINK"] {
+                let script = format!("use Socket; socket(S, {family}, SOCK_DGRAM, 0) or exit 7; exit 0");
+                let r = call(&h, json!({"cmd": "perl", "args": ["-e", script]})).unwrap();
+                assert_eq!(code(&r), 7, "{backend:?} cap {cap:?}: {family}: {r}");
+            }
+            // Local sockets stay possible where they can be scoped (bubblewrap, Landlock ABI 9): build tools use
+            // them. Below that the native backend refuses to create them, but a socket pair still works.
+            let r = call(
             &h,
             json!({"cmd": "perl", "args": ["-e", "use Socket; socket(S, PF_UNIX, SOCK_STREAM, 0) or exit 8; exit 0"]}),
         )
         .unwrap();
-        assert_eq!(code(&r), 0, "{backend:?}: {r}");
+            let creates = unix_sockets_expected(backend, cap);
+            assert_eq!(code(&r), if creates { 0 } else { 8 }, "{backend:?} cap {cap:?}: {r}");
+            let r = call(
+            &h,
+            json!({"cmd": "perl", "args": ["-e", "use Socket; socketpair(A, B, PF_UNIX, SOCK_STREAM, 0) or exit 9; exit 0"]}),
+        )
+        .unwrap();
+            assert_eq!(code(&r), 0, "{backend:?} cap {cap:?}: {r}");
+        }
     });
 }
 
@@ -381,8 +397,10 @@ fn native_landlock_refuses_unix_sockets_where_it_cannot_scope_them() {
     let create = "use Socket; socket(S, PF_UNIX, SOCK_STREAM, 0) or exit 8; exit 0";
     let pair = "use Socket; socketpair(A, B, PF_UNIX, SOCK_STREAM, 0) or exit 9; exit 0";
     // ABI 8 is the newest one without `ResolveUnix`; a program there could reach a daemon socket
-    // such as Docker's, so it cannot create one. ABI 9 can scope them, and is left alone.
-    for (cap, creates) in [(3, false), (8, false), (9, true), (10, true)] {
+    // such as Docker's, so it cannot create one. ABI 9 can scope them, and is left alone. The ABI that
+    // is enforced is the lower of the kernel's and the cap.
+    for cap in [3u8, 8, 9, 10] {
+        let creates = unix_sockets_expected(SandboxBackend::Landlock, Some(cap));
         let f = Fixture::new();
         let h = host(f.root(), SandboxBackend::Landlock, |c| c.allow.exec = vec!["perl".into()])
             .with_landlock_abi_cap(cap);
@@ -413,5 +431,61 @@ fn a_standalone_host_spills_its_first_output_without_the_cli_preparing_state() {
         assert_eq!(code(&r), 0, "{backend:?}: {r}");
         assert!(r["full_output"].as_str().is_some(), "{backend:?}: expected a spill file: {}", r["stderr"]);
         assert!(f.root().join(".ader").is_dir());
+    });
+}
+
+#[test]
+fn a_write_root_above_the_global_config_still_takes_output_beside_it() {
+    each_backend(|backend| {
+        let f = Fixture::new();
+        let p = f.root().canonicalize().unwrap();
+        fs::create_dir_all(p.join("settings/ader")).unwrap();
+        fs::create_dir_all(p.join("settings/other")).unwrap();
+        fs::write(p.join("settings/ader/ader.toml"), "[budget]\ntokens = 555\n").unwrap();
+        fs::write(p.join("settings/ader/companion.toml"), "c\n").unwrap();
+        let global = p.join("settings/ader/ader.toml");
+        let h = host(&p, backend, |c| {
+            c.allow.write = vec!["settings".into()];
+            c.global_file = Some(global.clone());
+        });
+        let r = sh(&h, "echo built > settings/other/out.txt");
+        assert_eq!(code(&r), 0, "{backend:?}: {r}");
+        assert_eq!(f.read("settings/other/out.txt"), "built\n");
+        for script in [
+            "echo x > settings/ader/ader.toml",
+            "echo x > settings/ader/companion.toml",
+            "echo x > settings/ader/new.toml",
+            "rm settings/ader/ader.toml",
+            "mv settings/ader settings/moved",
+        ] {
+            let r = sh(&h, script);
+            assert_ne!(code(&r), 0, "{backend:?}: `{script}` worked: {r}");
+        }
+        assert_eq!(f.read("settings/ader/ader.toml"), "[budget]\ntokens = 555\n");
+        assert_eq!(f.read("settings/ader/companion.toml"), "c\n");
+        assert!(!p.join("settings/ader/new.toml").exists());
+    });
+}
+
+#[test]
+fn a_program_cannot_remove_or_replace_the_global_config_directory_when_it_is_not_in_the_project_tree() {
+    each_backend(|backend| {
+        let f = Fixture::new();
+        let p = f.root().canonicalize().unwrap();
+        let cfg = f.outside().canonicalize().unwrap().join("cfg");
+        fs::create_dir_all(cfg.join("ader")).unwrap();
+        fs::write(cfg.join("ader/ader.toml"), "[budget]\ntokens = 555\n").unwrap();
+        // The project reaches a link to the config directory through `allow.write`.
+        std::os::unix::fs::symlink(&cfg, p.join("cfglink")).unwrap();
+        let global = cfg.join("ader/ader.toml");
+        let h = host(&p, backend, |c| {
+            c.allow.write = vec!["cfglink".into(), "src".into()];
+            c.global_file = Some(global.clone());
+        });
+        for script in ["echo x > cfglink/ader/ader.toml", "rm -r cfglink/ader", "echo x > cfglink/ader/new"] {
+            let r = sh(&h, script);
+            assert_ne!(code(&r), 0, "{backend:?}: `{script}` worked: {r}");
+        }
+        assert_eq!(fs::read_to_string(&global).unwrap(), "[budget]\ntokens = 555\n");
     });
 }

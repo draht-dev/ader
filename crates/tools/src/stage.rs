@@ -25,7 +25,9 @@ use std::os::unix::fs::{symlink, DirBuilderExt, FileTypeExt, MetadataExt, OpenOp
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use rustix::fs::{lgetxattr, mkdirat, openat, seek, unlinkat, AtFlags, Mode, OFlags, SeekFrom, CWD};
+use rustix::fs::{
+    lgetxattr, lgetxattr_query, mkdirat, openat, seek, unlinkat, AtFlags, Mode, OFlags, SeekFrom, CWD,
+};
 use rustix::io::Errno;
 
 use crate::gitconfig::{self, GitPaths};
@@ -84,17 +86,37 @@ fn marker_is_absent(e: Errno) -> bool {
     matches!(e, Errno::NODATA | Errno::NOTSUP)
 }
 
-/// The overlay marker `name` of the entry at `path` itself, never of a symlink's target.
-/// `None` when there is none.
+/// The most an extended attribute can hold on Linux (`XATTR_SIZE_MAX`).
+const XATTR_MAX: usize = 64 * 1024;
+
+/// The overlay marker `name` of the entry at `path` itself, never of a symlink's target, in full
+/// (a redirect holds a path). `None` when there is none.
 fn xattr(path: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
-    let mut buf = [0u8; 16];
-    match lgetxattr(path, format!("user.overlay.{name}"), &mut buf) {
-        Ok(n) => Ok(Some(buf[..n.min(16)].to_vec())),
-        // A long value (a redirect path) is still a value.
-        Err(Errno::RANGE) => Ok(Some(Vec::new())),
-        Err(e) if marker_is_absent(e) => Ok(None),
-        Err(e) => Err(e.into()),
+    let name = format!("user.overlay.{name}");
+    let mut buf = vec![0u8; 256];
+    // The value can change between asking for its size and reading it, so the read is repeated.
+    for _ in 0..8 {
+        match lgetxattr(path, &name, &mut buf) {
+            Ok(n) => {
+                buf.truncate(n);
+                return Ok(Some(buf));
+            }
+            Err(Errno::RANGE) => match lgetxattr_query(path, &name) {
+                Ok(n) if n <= XATTR_MAX => buf = vec![0u8; n.max(buf.len() + 1)],
+                Ok(n) => {
+                    return Err(io::Error::other(format!(
+                        "the marker {name} of {} is {n} bytes",
+                        path.display()
+                    )))
+                }
+                Err(e) if marker_is_absent(e) => return Ok(None),
+                Err(e) => return Err(e.into()),
+            },
+            Err(e) if marker_is_absent(e) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
     }
+    Err(io::Error::other(format!("the marker {name} of {} keeps changing", path.display())))
 }
 
 fn is_whiteout(meta: &fs::Metadata, path: &Path) -> io::Result<bool> {
@@ -1370,6 +1392,43 @@ mod tests {
         assert!(found.unsupported.is_empty(), "{:?}", found.unsupported);
         assert_eq!(found.changes.len(), 1);
         assert_eq!(found.changes[0].kind, Kind::Symlink(target));
+    }
+
+    #[test]
+    fn a_marker_longer_than_the_first_buffer_is_read_in_full() {
+        let p = project();
+        put(&p.upper.join("link"), "x");
+        let long = vec![b'r'; 3000];
+        if !mark(&p.upper.join("link"), "redirect", &long) {
+            return eprintln!("SKIPPED: this file system holds no user.overlay attributes");
+        }
+        let read = xattr(&p.upper.join("link"), "redirect").unwrap();
+        assert_eq!(read.as_ref().map(Vec::len), Some(long.len()));
+        assert!(read == Some(long));
+    }
+
+    #[test]
+    fn staged_changes_next_to_the_global_config_are_allowed_and_inside_it_refused() {
+        let p = project();
+        put(&p.root.join("settings/other/old"), "o");
+        fs::create_dir_all(p.root.join("settings/ader")).unwrap();
+        put(&p.upper.join("settings/other/out"), "built");
+        put(&p.upper.join("settings/ader/ader.toml"), "x");
+        let mut sb = Sandbox::new(
+            &p.root,
+            &Allow { read: vec![".".into()], write: vec!["settings".into()], exec: vec![] },
+        )
+        .unwrap();
+        sb.protect_global_config(&p.root.join("settings/ader/ader.toml")).unwrap();
+        let roots = vec![sb.root().join("settings")];
+        let policy = Policy::new(&sb, &roots, &alive);
+        let found = collect(&roots[0], &p.upper.join("settings"), &alive).unwrap();
+        let verdict = |name: &str| {
+            let change = found.changes.iter().find(|c| c.path.ends_with(name)).expect(name);
+            policy.refuse(change).unwrap()
+        };
+        assert_eq!(verdict("out"), None);
+        assert_eq!(verdict("ader.toml").as_deref(), Some("protected"));
     }
 
     #[test]

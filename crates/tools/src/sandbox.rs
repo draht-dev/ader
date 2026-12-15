@@ -472,7 +472,7 @@ impl SandboxRuntime {
 /// Whether `path` is protected itself or lies inside a protected path. What is protected below
 /// it does not count: such a root stays, and only that part stays unwritable.
 fn protected_itself(sb: &Sandbox, path: &Path) -> bool {
-    if sb.protected_by_name(path) {
+    if sb.protected_inside(path) {
         return true;
     }
     let git = gitconfig::collect_for(sb, path, &|name| env::var_os(name));
@@ -849,6 +849,10 @@ pub fn scan(sb: &Sandbox, roots: &[PathBuf], budget: usize, check_links: bool) -
     let inside = |p: &&PathBuf| p.starts_with(sb.root()) && p.exists();
     out.protected.extend(git.dirs.iter().chain(&git.files).filter(inside).cloned());
     out.protected.extend(out.names.iter().cloned());
+    // Where a write root contains the global config directory it stays read-only under bubblewrap.
+    out.protected.extend(
+        sb.config_dir().filter(|d| roots.iter().any(|r| d.starts_with(r)) && d.is_dir()).map(Path::to_owned),
+    );
     out.protected.sort();
     out.protected.dedup();
     out.grants.sort();
@@ -971,6 +975,10 @@ impl Walk<'_> {
             if protected_name(&entry.file_name()) {
                 self.out.names.insert(path);
                 whole = false;
+            } else if self.sb.in_config(&path) {
+                // The global config (its directory, or a link on the way to it): never granted, and
+                // not entered, so that nothing in it counts as a name of a hard-linked file.
+                whole = false;
             } else if self.inside_git(&path) {
                 whole = false;
                 // Not granted, but a program may plant a protected name in there too: the names
@@ -1002,7 +1010,8 @@ impl Walk<'_> {
             }
             // A symlink is not granted: what it points to is decided by its own target's rules.
         }
-        if self.holds_git(dir) {
+        // A grant of the directory would let a program remove or replace what the config needs below it.
+        if self.holds_git(dir) || self.sb.holds_config(dir) {
             whole = false;
         }
         if whole {
@@ -1204,6 +1213,56 @@ mod tests {
         let sb = Sandbox::new(&root, &allow(&["."])).unwrap();
         let found = scan(&sb, sb.write_roots(), 10, false);
         assert!(found.incomplete.is_some_and(|w| w.contains("limit")));
+    }
+
+    #[test]
+    fn the_global_config_directory_is_never_granted_for_writing() {
+        for file_present in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            fs::create_dir_all(root.join("cfg/ader")).unwrap();
+            fs::create_dir_all(root.join("cfg/other")).unwrap();
+            fs::write(root.join("README.md"), "").unwrap();
+            fs::write(root.join("cfg/sibling.txt"), "").unwrap();
+            fs::write(root.join("cfg/ader/companion.toml"), "").unwrap();
+            if file_present {
+                fs::write(root.join("cfg/ader/ader.toml"), "").unwrap();
+            }
+            let mut sb = Sandbox::new(&root, &allow(&["."])).unwrap();
+            sb.protect_global_config(&root.join("cfg/ader/ader.toml")).unwrap();
+            let found = scan(&sb, &write_roots(&sb), 1000, true);
+            assert_eq!(
+                found.grants,
+                [root.join("README.md"), root.join("cfg/other"), root.join("cfg/sibling.txt")],
+                "file present: {file_present}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_global_config_directory_that_does_not_exist_yet_is_not_granted_either() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("cfg/other")).unwrap();
+        let mut sb = Sandbox::new(&root, &allow(&["."])).unwrap();
+        sb.protect_global_config(&root.join("cfg/ader/ader.toml")).unwrap();
+        let found = scan(&sb, &write_roots(&sb), 1000, true);
+        assert_eq!(found.grants, [root.join("cfg/other")]);
+    }
+
+    #[test]
+    fn a_write_root_above_the_global_config_keeps_its_other_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for d in ["settings/ader", "settings/other"] {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let mut sb = Sandbox::new(&root, &allow(&["settings"])).unwrap();
+        sb.protect_global_config(&root.join("settings/ader/ader.toml")).unwrap();
+        let roots = write_roots(&sb);
+        assert_eq!(roots, [root.join("settings")]);
+        let found = scan(&sb, &roots, 1000, true);
+        assert_eq!(found.grants, [root.join("settings/other")]);
     }
 
     #[test]

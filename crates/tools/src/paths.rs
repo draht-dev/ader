@@ -1,5 +1,7 @@
 //! Path policy: resolve symlinks first, then check against the allow lists.
 
+use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -21,6 +23,10 @@ pub struct Sandbox {
     write_names: Vec<String>,
     /// The directory of the global config file, symlinks resolved. See [`Sandbox::protect_global_config`].
     global_dir: Option<PathBuf>,
+    /// Every entry met while looking the global file up: each prefix of its path and each hop of every
+    /// symlink on the way, named as `resolve(.., false)` names an entry (the directory above it
+    /// resolved).
+    lookup: Vec<PathBuf>,
 }
 
 impl Sandbox {
@@ -32,6 +38,7 @@ impl Sandbox {
             read_names: allow.read.clone(),
             write_names: allow.write.clone(),
             global_dir: None,
+            lookup: Vec::new(),
         };
         let resolve_all = |names: &[String]| -> io::Result<Vec<PathBuf>> {
             names
@@ -49,10 +56,12 @@ impl Sandbox {
         Ok(sandbox)
     }
 
-    /// Makes the directory of the global config file `file`, and so the file, unwritable for every
-    /// host function whatever `allow.write` says and wherever the project is: another project
-    /// would inherit what a script changed there. The directory is resolved like every path (also
-    /// when it does not exist yet), so a symlink in the project cannot name it around the check.
+    /// Makes the global config file `file` unwritable for every host function whatever
+    /// `allow.write` says and wherever the project is: another project would inherit what a script
+    /// changed there. Protected are its directory, resolved like every path (also when it does not
+    /// exist yet), and the whole lookup chain: every entry on the way to the file, every symlink met
+    /// (each hop) and the ancestors of all of these. None can be removed, moved, replaced or created
+    /// over, or the next run would find no file and load the defaults.
     /// `file` must be absolute: a relative one would mean a directory of the project.
     pub fn protect_global_config(&mut self, file: &Path) -> io::Result<()> {
         let dir = match file.parent() {
@@ -65,7 +74,27 @@ impl Sandbox {
             }
         };
         self.global_dir = Some(canonical(dir, true)?);
+        self.lookup = lookup_chain(file)?;
         Ok(())
+    }
+
+    /// The resolved directory of the global config file, if there is one.
+    pub(crate) fn config_dir(&self) -> Option<&Path> {
+        self.global_dir.as_deref()
+    }
+
+    /// `path` is part of the global config: its directory or something in it, or an entry of the
+    /// lookup chain.
+    pub(crate) fn in_config(&self, path: &Path) -> bool {
+        self.global_dir.as_deref().is_some_and(|dir| path.starts_with(dir))
+            || self.lookup.iter().any(|e| e == path)
+    }
+
+    /// `path` is a directory above part of the global config: moving or removing it carries that
+    /// part away.
+    pub(crate) fn holds_config(&self, path: &Path) -> bool {
+        let above = |p: &Path| p != path && p.starts_with(path);
+        self.global_dir.as_deref().is_some_and(above) || self.lookup.iter().any(|e| above(e))
     }
 
     pub fn read_roots(&self) -> &[PathBuf] {
@@ -208,14 +237,25 @@ impl Sandbox {
 
     /// The part of [`Sandbox::is_protected`] that needs no git configuration: names, R1 and R2.
     pub(crate) fn protected_by_name(&self, path: &Path) -> bool {
+        self.name_rules(path, true)
+    }
+
+    /// Like [`Sandbox::protected_by_name`], except that a directory which only lies above the
+    /// global config is not protected: it may be a write root of which just the config part stays
+    /// unwritable.
+    pub(crate) fn protected_inside(&self, path: &Path) -> bool {
+        self.name_rules(path, false)
+    }
+
+    fn name_rules(&self, path: &Path, with_ancestors: bool) -> bool {
         // ASCII case-insensitive: on a case-insensitive file system `.GIT` is `.git`.
         let is =
             |c: Component, name: &str| c.as_os_str().to_str().is_some_and(|s| s.eq_ignore_ascii_case(name));
         if path == self.root || path.components().any(|c| is(c, ".git")) {
             return true;
         }
-        // The global config directory, its contents and the ancestors that could carry it away.
-        if self.global_dir.as_deref().is_some_and(|dir| dir.starts_with(path) || path.starts_with(dir)) {
+        // The global config with its lookup chain, and the ancestors that could carry them away.
+        if self.in_config(path) || (with_ancestors && self.holds_config(path)) {
             return true;
         }
         // At any depth: `ader -C sub` would load `sub/ader.toml` and use `sub/.ader/`.
@@ -295,6 +335,58 @@ fn canonical(path: &Path, follow_last: bool) -> io::Result<PathBuf> {
             Err(e) => return Err(e),
         }
     }
+}
+
+/// Every entry met while resolving `file` the way the kernel does, named as it is once the
+/// directory above it is resolved: the prefixes of the path that are not real directories (those
+/// are only ancestors of the rest) and, for each symlink, the entries of
+/// its target (so every hop of a chain). A part that does not exist yet counts too.
+fn lookup_chain(file: &Path) -> io::Result<Vec<PathBuf>> {
+    const MAX_LINKS: usize = 40;
+    let names = |path: &Path| -> VecDeque<OsString> {
+        path.components()
+            .filter(|c| !matches!(c, Component::RootDir | Component::Prefix(_) | Component::CurDir))
+            .map(|c| c.as_os_str().to_owned())
+            .collect()
+    };
+    let (mut resolved, mut todo, mut links) = (PathBuf::from("/"), names(file), 0);
+    let mut chain = Vec::new();
+    while let Some(name) = todo.pop_front() {
+        if name == ".." {
+            resolved.pop();
+            continue;
+        }
+        let entry = resolved.join(&name);
+        let meta = fs::symlink_metadata(&entry);
+        // An existing real directory is only an ancestor of what comes next: its other entries are free.
+        if !meta.as_ref().is_ok_and(fs::Metadata::is_dir) {
+            chain.push(entry.clone());
+        }
+        match meta {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                links += 1;
+                if links > MAX_LINKS {
+                    return Err(io::Error::other(format!(
+                        "too many symbolic links on the way to {}",
+                        file.display()
+                    )));
+                }
+                let target = fs::read_link(&entry)?;
+                if target.is_absolute() {
+                    resolved = PathBuf::from("/");
+                }
+                for name in names(&target).into_iter().rev() {
+                    todo.push_front(name);
+                }
+            }
+            Ok(_) => resolved = entry,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => resolved = entry,
+            Err(e) => return Err(e),
+        }
+    }
+    chain.sort();
+    chain.dedup();
+    Ok(chain)
 }
 
 fn holds_head(dir: &Path) -> bool {
