@@ -347,16 +347,18 @@ fn non_error_throws_and_rejections_are_reported() {
     assert_eq!(with_fields.fields["code"], json!("E1"));
 }
 
-/// A promise chain that holds on to everything it created runs the runtime out of memory inside a
-/// promise job, where the failure is a rejection with no reason and the main promise stays pending.
-/// That is a memory failure, not a script that is waiting.
+/// A promise chain that returns each promise it creates runs the runtime out of memory inside a
+/// promise job: QuickJS throws `null` out of the job and the main promise stays pending. That is a
+/// memory failure, not a script that is waiting, at every size of the limit.
 #[test]
-fn memory_exhausted_inside_a_promise_job_is_a_memory_error() {
-    let limits = Limits { memory_bytes: 8 << 20, ..limits() };
-    let source = "const keep = []; const f = () => { keep.push(new Array(64).fill(1)); return Promise.resolve().then(f); };
-         f(); await new Promise(() => {});";
-    let (outcome, _) = run_with(source, &limits, &mut Store::new());
-    assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Memory), "{source}: {outcome:?}");
+fn memory_exhausted_inside_a_promise_job_is_a_memory_error_at_every_limit() {
+    for mb in [8usize, 64, 256, 1024] {
+        let limits = Limits { memory_bytes: mb << 20, ..limits() };
+        let source = "const f = () => Promise.resolve().then(f); f(); await new Promise(() => {});";
+        let (outcome, _) = run_with(source, &limits, &mut Store::new());
+        assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Memory), "{mb} MiB: {outcome:?}");
+        assert!(outcome.duration < Duration::from_secs(8), "{mb} MiB: {:?}", outcome.duration);
+    }
 }
 
 /// The async forms: a loop in the main function that holds on to what it allocates, and one in a
@@ -399,6 +401,20 @@ fn the_memory_probe_does_not_use_the_script_visible_array_buffer() {
         assert_eq!(error.kind, ErrorKind::Thrown, "{source}: {error:?}");
         assert!(error.message.contains("never finished"), "{source}: {error:?}");
     }
+}
+
+/// Rejecting with `null` is checked once per rejection, so the check must be cheap: 10,000 of them
+/// take milliseconds (a probe that copied megabytes each time took seconds and passed the deadline).
+#[test]
+fn many_reasonless_rejections_are_cheap() {
+    let (outcome, _) = run_with(
+        "for (let i = 0; i < 10000; i++) Promise.reject(null); text('done');",
+        &limits(),
+        &mut Store::new(),
+    );
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.output, "done");
+    assert!(outcome.duration < Duration::from_secs(2), "{:?}", outcome.duration);
 }
 
 /// A rejection with no reason is not a memory failure when the allocator has room.

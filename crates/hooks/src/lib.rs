@@ -7,6 +7,7 @@ mod audit;
 mod pipeline;
 mod redact;
 mod state;
+mod teardown;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -431,6 +432,83 @@ mod tests {
         }
     }
 
+    /// Swaps `.ader` or `.ader/tmp` for a link to a look-alike tree with a marker in it, at `at`
+    /// (a step of the teardown walk); the marker must survive whenever the walk goes on.
+    fn swap_at(at: &'static str) {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let spills = TaskSpills::new(dir.path());
+        let (_file, rel) = spills.create_file().unwrap();
+        let task_name = dir.path().join(&rel).parent().unwrap().file_name().unwrap().to_owned();
+        // The tree the link leads to: same names, a marker where the task directory is.
+        let lookalike = elsewhere.path().join("lookalike");
+        fs::create_dir_all(lookalike.join("tmp").join(&task_name)).unwrap();
+        fs::write(lookalike.join("tmp").join(&task_name).join("marker"), "keep").unwrap();
+        let target = if at == "ader" { lookalike.clone() } else { lookalike.join("tmp") };
+        let held_back_path = elsewhere.path().join("held-back");
+        let (root, held_back) = (dir.path().to_owned(), held_back_path.clone());
+        crate::teardown::HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |step| {
+                // After the walk opened `.ader` (or `tmp`), the name is moved away and a link
+                // takes its place: by name, the walk would now go through the link.
+                let name = match (at, step) {
+                    ("ader", ".ader") => root.join(".ader"),
+                    ("tmp", "tmp") => root.join(".ader/tmp"),
+                    ("root", "root") => root.join(".ader"),
+                    _ => return,
+                };
+                fs::rename(&name, &held_back).unwrap();
+                symlink(&target, &name).unwrap();
+            }));
+        });
+        drop(spills);
+        crate::teardown::HOOK.with(|hook| *hook.borrow_mut() = None);
+        let marker = lookalike.join("tmp").join(&task_name).join("marker");
+        assert_eq!(fs::read_to_string(marker).unwrap(), "keep", "swapped at {at}");
+        // The swap did happen, and the walk went on through the descriptors it held: what it was
+        // removing, now under another name, is gone; before the first open there was nothing to hold.
+        let swapped = if at == "tmp" { dir.path().join(".ader/tmp") } else { dir.path().join(".ader") };
+        assert!(fs::symlink_metadata(&swapped).unwrap().file_type().is_symlink(), "swapped at {at}");
+        let removed_task = match at {
+            "ader" => held_back_path.join("tmp").join(&task_name),
+            "tmp" => held_back_path.join(&task_name),
+            _ => held_back_path.join("tmp").join(&task_name),
+        };
+        assert_eq!(removed_task.exists(), at == "root", "swapped at {at}");
+    }
+
+    #[test]
+    fn teardown_survives_an_ancestor_swapped_for_a_link_while_it_runs() {
+        for at in ["root", "ader", "tmp"] {
+            swap_at(at);
+        }
+    }
+
+    #[test]
+    fn teardown_removes_a_directory_that_moved_after_the_walk_opened_it() {
+        // The walk holds the directories, not their names: a task directory renamed away while it
+        // is being removed is still the one that is removed.
+        let dir = tempfile::tempdir().unwrap();
+        let spills = TaskSpills::new(dir.path());
+        let (_file, rel) = spills.create_file().unwrap();
+        let task_dir = dir.path().join(&rel).parent().unwrap().to_owned();
+        let moved = dir.path().join("moved-task");
+        let from = task_dir.clone();
+        let to = moved.clone();
+        crate::teardown::HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |step| {
+                if step == "task" {
+                    fs::rename(&from, &to).unwrap();
+                }
+            }));
+        });
+        drop(spills);
+        crate::teardown::HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert!(!moved.exists() || fs::read_dir(&moved).unwrap().count() == 0);
+    }
+
     #[test]
     fn teardown_removes_a_symlink_inside_the_task_directory_as_a_link() {
         let dir = tempfile::tempdir().unwrap();
@@ -445,6 +523,67 @@ mod tests {
         drop(spills);
         assert!(!task_dir.exists());
         assert_eq!(fs::read_to_string(elsewhere.path().join("precious.txt")).unwrap(), "keep");
+    }
+
+    #[test]
+    fn teardown_removes_directories_the_owner_cannot_enter_or_change() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let spills = TaskSpills::new(dir.path());
+        let (_file, rel) = spills.create_file().unwrap();
+        let task_dir = dir.path().join(&rel).parent().unwrap().to_owned();
+        // Populated, read-only; populated, no access at all; read-only inside read-only.
+        for (name, mode) in [("ro", 0o500), ("none", 0o000), ("outer", 0o500)] {
+            let sub = task_dir.join(name);
+            fs::create_dir(&sub).unwrap();
+            fs::create_dir(sub.join("inner")).unwrap();
+            fs::write(sub.join("inner/file"), "x").unwrap();
+            fs::write(sub.join("file"), "x").unwrap();
+            fs::set_permissions(sub.join("inner"), fs::Permissions::from_mode(0o500)).unwrap();
+            fs::set_permissions(&sub, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let problems = spills.cleanup();
+        assert_eq!(problems, Vec::<String>::new());
+        assert!(!task_dir.exists(), "left behind: {:?}", fs::read_dir(&task_dir).map(|d| d.count()));
+    }
+
+    #[test]
+    fn what_cleanup_cannot_remove_is_reported_and_audited() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let spills = TaskSpills::new(dir.path());
+        let (_file, rel) = spills.create_file().unwrap();
+        let tmp = dir.path().join(&rel).parent().unwrap().parent().unwrap().to_owned();
+        // The task directory cannot be unlinked from a directory without write access.
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o500)).unwrap();
+        if fs::File::create(tmp.join("probe")).is_ok() {
+            // Running as a user for whom permissions mean nothing: nothing to show.
+            return;
+        }
+        let problems = spills.cleanup();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("cannot remove"), "{problems:?}");
+        assert!(spills.cleanup().is_empty(), "cleanup reports once");
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // The same through a pipeline: one `@cleanup` audit line.
+        let dir = tempfile::tempdir().unwrap();
+        let pipeline = Pipeline::new(dir.path(), Redactor::default(), Some(AuditLog::new(dir.path())), 1);
+        let (_file, rel) = pipeline.spills().create_file().unwrap();
+        let tmp = dir.path().join(&rel).parent().unwrap().parent().unwrap().to_owned();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o500)).unwrap();
+        drop(pipeline);
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700)).unwrap();
+        let log = fs::read_to_string(dir.path().join(".ader/audit.jsonl")).unwrap();
+        let lines: Vec<Value> = log.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        assert_eq!(
+            (lines[0]["function"].as_str(), lines[0]["outcome"].as_str()),
+            (Some("@cleanup"), Some("error"))
+        );
+        assert!(lines[0]["args"]["error"].as_str().unwrap().contains("cannot remove"), "{log}");
     }
 
     #[test]

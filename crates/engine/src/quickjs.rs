@@ -596,8 +596,6 @@ struct Shared {
     next_id: Cell<u32>,
     /// Set when the runtime failed to allocate inside a promise job; see `track_rejections`.
     memory_exhausted: Cell<bool>,
-    /// Size of the allocation the probe tries: a sixteenth of the memory limit (at most 16 MiB).
-    probe_bytes: usize,
 }
 
 fn entry_bytes(key: &str, value: &Value) -> usize {
@@ -614,7 +612,9 @@ impl Shared {
         if Instant::now() >= self.deadline {
             self.expired.store(true, Ordering::Relaxed);
         }
-        self.cancelled.load(Ordering::Relaxed) || self.expired.load(Ordering::Relaxed)
+        self.cancelled.load(Ordering::Relaxed)
+            || self.expired.load(Ordering::Relaxed)
+            || self.memory_exhausted.get()
     }
 
     /// The error for a stopped script. Cancelling wins when both apply.
@@ -623,6 +623,8 @@ impl Shared {
             Some(cancelled())
         } else if self.expired.load(Ordering::Relaxed) {
             Some(self.timeout())
+        } else if self.memory_exhausted.get() {
+            Some(memory_error())
         } else {
             None
         }
@@ -631,6 +633,8 @@ impl Shared {
     fn stop_message(&self) -> &'static str {
         if self.cancelled.load(Ordering::Relaxed) {
             "the task was cancelled"
+        } else if self.memory_exhausted.get() {
+            "memory limit exceeded"
         } else {
             "time limit exceeded"
         }
@@ -743,7 +747,6 @@ fn execute(job: Job, cancelled: Arc<AtomicBool>, results: mpsc::Receiver<Reply>)
         pending_bytes: Cell::new(0),
         next_id: Cell::new(0),
         memory_exhausted: Cell::new(false),
-        probe_bytes: (job.memory_bytes / 16).clamp(1, MEMORY_PROBE.len()),
     });
     let error = run_script(&job, &shared).err().map(|error| {
         let mut sink = shared.sink.borrow_mut();
@@ -800,9 +803,9 @@ fn run_script(job: &Job, shared: &Rc<Shared>) -> Result<(), ScriptError> {
     }
 }
 
-/// What the probe in [`track_rejections`] copies into a new buffer (a prefix of it): zeros in
-/// the binary's zero-initialized data, so that the probe allocates nothing of its own.
-static MEMORY_PROBE: [u8; 16 << 20] = [0; 16 << 20];
+/// What the probe copies into a new buffer: 64 KiB of zeros in the binary's zero-initialized data,
+/// so that the probe allocates nothing of its own and costs little where it is run.
+static MEMORY_PROBE: [u8; 64 << 10] = [0; 64 << 10];
 
 fn is_reasonless(message: &str) -> bool {
     matches!(
@@ -811,19 +814,33 @@ fn is_reasonless(message: &str) -> bool {
     )
 }
 
-/// Notes when the runtime ran out of memory inside a promise job. A failed allocation normally
+/// Notices when the runtime runs out of memory inside a promise job. A failed allocation normally
 /// becomes an `InternalError` the driver recognizes, but when the error object cannot be built
-/// either, the promise is rejected with `null` and the script's main promise may never settle,
-/// which would read as a script that is merely waiting. The memory is back by the end of the run,
-/// so the only reliable moment to tell is the rejection itself: a promise rejected with
-/// `null` or `undefined` is a failed allocation only if a small allocation fails right then.
-/// A script that really rejects with `null` finds room, and is not mistaken for one.
+/// either, QuickJS throws `null` out of the job. The job's arguments are released before Rust
+/// sees that exception, so by the end of the job there is room again and neither the rejection
+/// nor a later probe shows anything. The only reliable moment is while the exception is pending:
+/// the promise hook runs then, and a `null` (or missing) exception is probed there, by trying one
+/// allocation of 64 KiB with the exception set aside and put back. A failure sets
+/// `memory_exhausted`, which stops the script at the next interrupt check, so the run ends as
+/// `Memory` and not by timeout. Once it is set nothing is probed again.
 ///
-/// Best effort: if the memory was freed before the probe, the old error stays (a pending promise,
-/// or a thrown non-Error); and a script that rejects with `null` on purpose while it is near its
-/// limit can be reported as a memory error. The probe uses the engine's own buffer type, not the
-/// script-visible `ArrayBuffer` global, so a script cannot run code in it.
+/// Best effort, in both directions: a failure that left room before the probe keeps the older
+/// error (a pending promise, or a thrown non-Error), and a script that throws `null` on purpose
+/// while fewer than 64 KiB are free can be reported as a memory error. The probe uses the
+/// engine's own buffer type, not the script-visible `ArrayBuffer` global, so a script cannot run
+/// code in it.
 fn track_rejections(runtime: &Runtime, shared: &Rc<Shared>) {
+    let in_job = shared.clone();
+    runtime.set_promise_hook(Some(Box::new(move |ctx, _kind, _promise, _parent| {
+        if in_job.memory_exhausted.get() || !ctx.has_exception() {
+            return;
+        }
+        let pending = ctx.catch();
+        if pending.is_null() || pending.is_undefined() {
+            probe_memory(&ctx, &in_job);
+        }
+        let _ = ctx.throw(pending);
+    })));
     let shared = shared.clone();
     runtime.set_host_promise_rejection_tracker(Some(Box::new(move |ctx, _promise, reason, handled| {
         if !handled && (reason.is_null() || reason.is_undefined()) {
@@ -832,11 +849,19 @@ fn track_rejections(runtime: &Runtime, shared: &Rc<Shared>) {
     })));
 }
 
-/// Tries an allocation of a sixteenth of the limit; a failure sets `memory_exhausted`.
+/// Tries to allocate 64 KiB; a failure sets `memory_exhausted`. An exception pending in `ctx` is
+/// kept.
 fn probe_memory(ctx: &Ctx<'_>, shared: &Shared) {
-    if ArrayBuffer::new_copy(ctx.clone(), &MEMORY_PROBE[..shared.probe_bytes]).is_err() {
+    if shared.memory_exhausted.get() {
+        return;
+    }
+    let pending = ctx.has_exception().then(|| ctx.catch());
+    if ArrayBuffer::new_copy(ctx.clone(), &MEMORY_PROBE[..]).is_err() {
         let _ = ctx.catch();
         shared.memory_exhausted.set(true);
+    }
+    if let Some(pending) = pending {
+        let _ = ctx.throw(pending);
     }
 }
 

@@ -6,7 +6,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -93,12 +93,18 @@ impl SpillBudget {
 pub struct TaskSpills {
     root: PathBuf,
     dir: OnceLock<io::Result<PathBuf>>,
+    cleaned: AtomicBool,
     budget: SpillBudget,
 }
 
 impl TaskSpills {
     pub fn new(root: &Path) -> Self {
-        Self { root: root.to_owned(), dir: OnceLock::new(), budget: SpillBudget::new(DEFAULT_SPILL_BUDGET) }
+        Self {
+            root: root.to_owned(),
+            dir: OnceLock::new(),
+            cleaned: AtomicBool::new(false),
+            budget: SpillBudget::new(DEFAULT_SPILL_BUDGET),
+        }
     }
 
     fn create_dir(&self) -> io::Result<PathBuf> {
@@ -179,19 +185,29 @@ impl TaskSpills {
     }
 }
 
+impl TaskSpills {
+    /// Removes the task directory with everything in it, whatever a script put there; once, later
+    /// calls return nothing. The directory is scratch space and nothing outside it is touched: the
+    /// walk is anchored to directory descriptors (see [`crate::teardown`]), so a link swapped in
+    /// for `.ader` or `.ader/tmp` while it runs leads nowhere, and links inside are removed as
+    /// links. Directories without owner access are made accessible first. What still could not be
+    /// removed is returned, one line each, for the caller to report.
+    pub fn cleanup(&self) -> Vec<String> {
+        if self.cleaned.swap(true, Ordering::SeqCst) {
+            return Vec::new();
+        }
+        // Not initialized for a task that never used it.
+        let Some(Ok(dir)) = self.dir.get() else { return Vec::new() };
+        crate::teardown::remove_task_dir(&self.root, dir)
+    }
+}
+
 impl Drop for TaskSpills {
-    /// The task directory is scratch space: all of it is removed, whatever a script put in it.
-    /// Nothing outside it is touched. It is removed only if its path (and the two parents above)
-    /// is still a real directory, not a link, and `remove_dir_all` does not follow links inside
-    /// it: a link is removed as a link. (Since Rust 1.58 `remove_dir_all` is safe against
-    /// links swapped in during the removal on Linux.)
     fn drop(&mut self) {
-        // Don't initialize the directory for a task that never used it.
-        let Some(Ok(dir)) = self.dir.get() else { return };
-        if self.path().is_ok() {
-            let _ = fs::remove_dir_all(dir);
-            // Non-recursive: succeeds only when no other task or unrelated file remains.
-            let _ = fs::remove_dir(spill_dir(&self.root));
+        // The owner of the task reports what is left through `cleanup` before this; whoever does
+        // not has stderr.
+        for problem in self.cleanup() {
+            eprintln!("ader: cleaning up the task's output files: {problem}");
         }
     }
 }

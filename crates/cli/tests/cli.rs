@@ -179,6 +179,21 @@ fn with_mock(dir: &Path, mock: &Mock) -> Command {
     cmd
 }
 
+/// The script memory limit of the real task (256 MiB) ends an unbounded promise chain as a memory
+/// error, not as a script that never finished.
+#[test]
+fn a_script_that_exhausts_memory_in_a_promise_chain_is_reported_as_the_memory_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let code = "const f = () => Promise.resolve().then(f); f(); await new Promise(() => {});";
+    let api = mock(vec![script_reply(code, 120), text_reply("done", 150)]);
+    let out = with_mock(dir.path(), &api).args(["--mode", "json", "-p", "go"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let bodies = api.bodies.lock().unwrap();
+    let result = bodies[1]["messages"][2]["content"][0].to_string();
+    assert!(result.contains("MemoryLimit") || result.contains("memory limit"), "{result}");
+    assert!(!result.contains("never finished"), "{result}");
+}
+
 #[test]
 fn end_to_end_one_script_against_a_mock_api() {
     let dir = tempfile::tempdir().unwrap();

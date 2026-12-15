@@ -47,38 +47,44 @@ impl ToolProvider for Holding {
     }
 }
 
-/// The real host, except for two things.
+/// The real host, except for two things, which together make the order of events a rendezvous
+/// and not a matter of timing.
 ///
-/// The report of one refused call (`gate.done`) takes 400 ms: the script thread has long ended
-/// while the engine is still busy reporting, which is where a stop flag set by the engine's own
-/// message loop comes too late.
+/// The report of one refused call (`gate.done`) does not return until the held call has returned
+/// (at most 3 s): the engine's own message loop is stuck in that report, so a stop flag that waits
+/// for the loop comes too late, and one the script thread sets itself is already there.
 ///
-/// A held call (`held`) is let go by a watcher as soon as the engine's stop flag is observably
-/// set, or, if it never is, 100 ms after that report began. A correct engine therefore always has
-/// the stop flag set before the held call can look at it, so the body must not run; an engine that
-/// sets the flag late lets the call go first and the body runs.
+/// A held call (`held`) is let go by a watcher the moment the engine's stop flag is observably
+/// set. If the flag is still not set 1 s into the report, the script thread has long ended
+/// without setting it: the call is let go anyway, and its body runs and writes. A correct engine
+/// never gets there; an engine that sets the flag late always does.
 struct SlowReport {
     inner: Arc<ToolHost>,
     held: &'static str,
     release: Mutex<Option<Sender<()>>>,
     report_began: Mutex<Option<Instant>>,
+    held_returned: AtomicBool,
 }
 
 impl SlowReport {
     fn new(inner: Arc<ToolHost>, held: &'static str, release: Sender<()>) -> Self {
-        Self { inner, held, release: Mutex::new(Some(release)), report_began: Mutex::new(None) }
+        Self {
+            inner,
+            held,
+            release: Mutex::new(Some(release)),
+            report_began: Mutex::new(None),
+            held_returned: AtomicBool::new(false),
+        }
     }
 
     fn watch(&self, ctx: &CallContext<'_>) {
         let stopped = || ctx.stop.is_some_and(|flag| flag.load(Ordering::SeqCst));
-        let overdue = || {
-            self.report_began
-                .lock()
-                .unwrap()
-                .is_some_and(|began| began.elapsed() > Duration::from_millis(100))
+        let flag_is_late = || {
+            self.report_began.lock().unwrap().is_some_and(|began| began.elapsed() > Duration::from_secs(1))
         };
         let deadline = Instant::now() + Duration::from_secs(30);
-        while !stopped() && !overdue() && Instant::now() < deadline {
+        while !stopped() && !flag_is_late() && !self.held_returned.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the script never ended");
             std::thread::sleep(Duration::from_millis(1));
         }
         if let Some(release) = self.release.lock().unwrap().take() {
@@ -99,7 +105,9 @@ impl Host for SlowReport {
         }
         std::thread::scope(|scope| {
             scope.spawn(|| self.watch(ctx));
-            self.inner.call(function, args, ctx)
+            let result = self.inner.call(function, args, ctx);
+            self.held_returned.store(true, Ordering::SeqCst);
+            result
         })
     }
     fn call_number(&self) -> Option<u64> {
@@ -109,8 +117,11 @@ impl Host for SlowReport {
         if function != "gate.done" {
             return self.inner.call_refused(function, seq, reason);
         }
-        *self.report_began.lock().unwrap() = Some(Instant::now());
-        std::thread::sleep(Duration::from_millis(400));
+        let began = Instant::now();
+        *self.report_began.lock().unwrap() = Some(began);
+        while !self.held_returned.load(Ordering::SeqCst) && began.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 

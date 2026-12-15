@@ -406,6 +406,32 @@ impl Pipeline {
     }
 }
 
+impl Drop for Pipeline {
+    /// Removes the task's output directory; what could not be removed goes to the audit log as one
+    /// `@cleanup` line each (to stderr when the log is off), so a file left behind is never silent.
+    fn drop(&mut self) {
+        for problem in self.spills.cleanup() {
+            let Some(log) = &self.log else {
+                eprintln!("ader: cleaning up the task's output files: {problem}");
+                continue;
+            };
+            log.record_with(
+                &AuditEntry {
+                    time: now_rfc3339(),
+                    seq: self.last_seq.load(Ordering::SeqCst) + 1,
+                    function: "@cleanup".into(),
+                    args: json!({ "error": problem }),
+                    outcome: Outcome::Error,
+                    rule: None,
+                    duration_ms: 0,
+                    result_bytes: 0,
+                },
+                &self.redactor,
+            );
+        }
+    }
+}
+
 fn stopped() -> HostError {
     HostError::new("the script deadline passed or the task was cancelled; the result was dropped")
 }

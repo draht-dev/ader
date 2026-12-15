@@ -120,20 +120,26 @@ without `full_output`. A result is dropped, and a partial spill file deleted, wh
 deadline passes or the task is cancelled. A spill's budget is given back only when its bytes are
 provably gone: ader keeps the file open, unlinks the name only while it still refers to that
 file, and refunds only when no link is left, so a hard link, a rename or a move keeps the bytes
-charged. The task's spill directory is scratch space: whatever is in it is removed when the task
-ends, and nothing outside it is touched. Links are never followed, neither in the path to the
-directory (a link there means nothing is removed) nor inside it (a link is removed as a link).
+charged. The task's spill directory is scratch
+space: whatever is in it is removed when the task ends, and nothing outside it is touched. The
+removal walks from the project root down through `.ader` and `tmp` to the task directory with
+directory descriptors (each opened relative to the one before, never through a link), and removes
+by `unlinkat` relative to them, so a link swapped in for `.ader` or `tmp` while it runs leads
+nowhere, a link anywhere on the way means nothing is removed, and a link inside is removed as a
+link, its target untouched. Directories the user cannot read or write (a program's `chmod 0500`)
+are made accessible to their owner first. What still cannot be removed is recorded as one
+`@cleanup` line in the audit log (on stderr when the log is off); it is never dropped silently.
 Numbers that spell a registered secret, in either the
 JSON or the JavaScript rendering, are redacted in results, in the audit log and in the generated
 `omitted_bytes`.
 
 A script that runs out of memory is reported as `Memory` (`MemoryLimit`) when the runtime raises
-its out-of-memory error. Inside a promise job the runtime can instead fail with no reason at all
-and leave the script's main promise pending. ader then tries one allocation at the moment of the
-failure (a sixteenth of the limit) and reports `Memory` if it fails. This is best effort: if the
-memory was already freed the older error stays (`never finished` or `threw a non-Error value`),
-and a script that rejects with `null` on purpose while it is close to its limit can be reported
-as `Memory`.
+its out-of-memory error. Inside a promise job QuickJS can instead throw `null` and leave the
+script's main promise pending. While that exception is pending ader tries one allocation of
+64 KiB (once per such exception, and never again after it has failed); if it fails the run stops
+and is reported as `Memory`. This is best effort: a failure that left room before the probe keeps
+the older error (`never finished` or `threw a non-Error value`), and a script that throws `null`
+on purpose while fewer than 64 KiB are free can be reported as `Memory`.
 
 A provider declares how its tools touch the project (`ToolProvider::project_access`): `None`
 (pure metadata such as discovery; no lock), `Read` (the shared project lock, like `fs.read`) or
