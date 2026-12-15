@@ -36,6 +36,14 @@ pub trait Host: Send + Sync {
     /// should return early once the context says so ([`CallContext::is_cancelled`]): the engine cannot interrupt a host call.
     /// Calls of one script may run on several threads at once, so `call` must be re-entrant.
     fn call(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError>;
+
+    /// Takes the number of the next call, in the order the script makes its calls: the engine asks
+    /// once per call, before the call goes to a worker, and hands the number to [`Host::call`] in
+    /// [`CallContext::seq`]. Numbers never repeat; a call that is refused or skipped before it reaches
+    /// the host still has used its number, so there can be gaps. `None`: the host does not number.
+    fn call_number(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// What a host call may use up: the time left for the script, and the user's cancel flag.
@@ -47,12 +55,14 @@ pub struct CallContext<'a> {
     pub cancel: &'a AtomicBool,
     /// Set by the engine when the script ended and no longer needs the call.
     pub stop: Option<&'a AtomicBool>,
+    /// The call's number from [`Host::call_number`]; `None` for a caller that is not an engine.
+    pub seq: Option<u64>,
 }
 
 impl<'a> CallContext<'a> {
     /// A context without an engine-side stop flag.
     pub fn new(deadline: Instant, cancel: &'a AtomicBool) -> Self {
-        Self { deadline, cancel, stop: None }
+        Self { deadline, cancel, stop: None, seq: None }
     }
 
     /// Whether the task was cancelled or the script no longer needs this call.

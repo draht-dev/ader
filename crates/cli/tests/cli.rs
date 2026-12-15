@@ -1225,10 +1225,7 @@ fn audit_records(dir: &Path) -> Vec<Value> {
 fn events_come_in_completion_order_and_seq_is_the_invocation_order() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("ader.toml"), "[allow]\nexec = [\"sleep\"]\n").unwrap();
-    // `seq` numbers calls as they reach the host, so the second call starts only once the first has.
-    let code = "const slow = tools.exec({cmd: 'sleep', args: ['0.18']}); \
-         const t = Date.now(); while (Date.now() - t < 100) {} \
-         const fast = api('fs.read'); await Promise.all([slow, fast]); return 'ok'";
+    let code = "await Promise.all([tools.exec({cmd: 'sleep', args: ['0.18']}), api('fs.read')]); return 'ok'";
     let api = mock(vec![script_reply(code, 120), text_reply("done", 150)]);
     let out = with_mock(dir.path(), &api).args(["--mode", "json", "-p", "go"]).output().unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
@@ -1239,6 +1236,31 @@ fn events_come_in_completion_order_and_seq_is_the_invocation_order() {
     assert_eq!((calls[1]["seq"].as_u64(), calls[0]["seq"].as_u64()), (Some(1), Some(2)), "{calls:?}");
     let audit = audit_records(dir.path());
     assert_eq!(audit.iter().map(|l| l["seq"].clone()).collect::<Vec<_>>(), [json!(2), json!(1)]);
+}
+
+/// `seq` is the script's call order, not the order calls reach the host: 200 times, the call made first
+/// is numbered first, however the workers are scheduled.
+#[test]
+fn seq_follows_the_order_the_script_made_its_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("ader.toml"), "[allow]\nexec = [\"sleep\"]\n").unwrap();
+    let code = "for (let i = 0; i < 200; i++) { \
+         await Promise.all([tools.exec({cmd: 'sleep', args: ['0']}), api('fs.read')]); } return 'ok'";
+    let api = mock(vec![script_reply(code, 120), text_reply("done", 150)]);
+    let out = with_mock(dir.path(), &api).args(["--mode", "json", "-p", "go"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let all = events(&out);
+    let mut by_seq: Vec<(u64, String)> = all
+        .iter()
+        .filter(|e| e["type"] == "host_call")
+        .map(|e| (e["seq"].as_u64().unwrap(), e["function"].as_str().unwrap().to_owned()))
+        .collect();
+    by_seq.sort();
+    assert_eq!(by_seq.len(), 400);
+    for (i, pair) in by_seq.chunks(2).enumerate() {
+        let expected = [(2 * i as u64 + 1, "exec"), (2 * i as u64 + 2, "@api")];
+        assert_eq!([(pair[0].0, pair[0].1.as_str()), (pair[1].0, pair[1].1.as_str())], expected);
+    }
 }
 
 /// Eight batches of 256 parallel reads: the n-th event is the n-th audit record.

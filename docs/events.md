@@ -25,7 +25,7 @@ answer streams), per script a `script_start`, its `host_call`s, a `script_end`, 
 | `text_delta` | `text` | A piece of the model's text, as it streams. |
 | `turn` | `turn` (from 1), `usage` `{input, output, cache_read, cache_write}`, `cache_hit_rate` (or null), `cost_usd` (or null: unknown price) | One model response was received. Usage and cost are for this response. |
 | `script_start` | `index` (from 1) | A codemode script starts. A malformed tool call from the model also counts as a script and fails at once. |
-| `host_call` | `script`, `function` (`fs.read`, `exec`, ...), `args`, `outcome` (`ok`, `violation`, `error`), `violation` (`policy`, `budget`, `deny`, or null), `rule` (e.g. `allow.write`, or null), `duration_ms`, `seq` | A host call of script `script` finished. `seq` is the call's invocation number in the task, from 1, in the order calls reached the host; it is the same number as the `seq` of the call's line in `.ader/audit.jsonl`. `args` is the audit log's compact form: no file contents, long arrays cut, secrets replaced by `[redacted]`. |
+| `host_call` | `script`, `function` (`fs.read`, `exec`, ...), `args`, `outcome` (`ok`, `violation`, `error`), `violation` (`policy`, `budget`, `deny`, or null), `rule` (e.g. `allow.write`, or null), `duration_ms`, `seq` | A host call of script `script` finished. `seq` is the call's invocation number in the task, from 1, in the order the script made its calls (a call refused or skipped before it reached the host keeps its number, so `seq` can have gaps, but never repeats); it is the same number as the `seq` of the call's line in `.ader/audit.jsonl`. `args` is the audit log's compact form: no file contents, long arrays cut, secrets replaced by `[redacted]`. |
 | `host_calls_dropped` | `script`, `count` | The script made more than 10000 calls; this many were not reported (they are still enforced and in the audit log). |
 | `script_end` | `index`, `ok`, `duration_ms`, `error` (first line, redacted, or null) | The script ended. |
 | `budget_exceeded` | `used`, `limit` | The token budget is used up; the task ends with exit code 3. |
@@ -39,7 +39,7 @@ Notes:
 - `host_call` events of a script are written when the script ends, just before its
   `script_end`, in completion order: the call that finished first comes first. Calls a script
   runs in parallel (`Promise.all`) can therefore appear out of invocation order; `seq` is the
-  invocation order. The audit log lists the same calls in the same order with the same `seq`, so
+  invocation order: the order the script made its calls in, whatever order they ran or finished in. A call that is skipped (the script ended or was cancelled first) still used its number, so `seq` can skip numbers; it never repeats and never runs against script order. The audit log lists the same calls in the same order with the same `seq`, so
   the n-th `host_call` event is the n-th audit line (until the audit log is full or switched off).
   They are not live: a long `exec` shows up after the script.
 - Redaction. `host_call.args` and script errors use the same redaction as the audit log and the

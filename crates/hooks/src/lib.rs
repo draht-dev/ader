@@ -16,7 +16,7 @@ use serde_json::{json, Map, Value};
 
 pub use audit::{now_rfc3339, AuditEntry, AuditLog, Outcome};
 pub use pipeline::{
-    truncate_field, truncate_field_until, Call, HostCall, Pipeline, Prepared, TruncateField,
+    truncate_field, truncate_field_until, Call, HostCall, Pipeline, Prepared, TruncateField, Until,
     MAX_PENDING_CALLS,
 };
 pub use redact::{env_secrets, is_secret_name, KeyCollision, Redactor, MARKER};
@@ -492,6 +492,19 @@ mod tests {
         let logged = log_lines(dir.path());
         assert_eq!(calls.iter().map(|c| c.seq.clone()).collect::<Vec<_>>(), [json!(2), json!(1)]);
         assert_eq!(logged.iter().map(|l| l["seq"].clone()).collect::<Vec<_>>(), [json!(2), json!(1)]);
+    }
+
+    #[test]
+    fn a_call_numbered_by_its_caller_keeps_that_number_and_others_never_repeat_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = pipeline(dir.path(), 1);
+        let (first, second) = (p.next_seq(), p.next_seq());
+        // Run out of order: the number belongs to the call, not to its arrival.
+        p.run_numbered(Some(second), &call(&[]), || Ok(()), |()| Ok(()), |()| Ok(json!(2))).unwrap();
+        p.run_numbered(Some(first), &call(&[]), || Ok(()), |()| Ok(()), |()| Ok(json!(1))).unwrap();
+        p.run(&call(&[]), || Ok(()), |()| Ok(()), |()| Ok(json!(3))).unwrap();
+        let (calls, _) = p.take_calls();
+        assert_eq!(calls.iter().map(|c| c.seq.clone()).collect::<Vec<_>>(), [json!(2), json!(1), json!(3)]);
     }
 
     #[test]

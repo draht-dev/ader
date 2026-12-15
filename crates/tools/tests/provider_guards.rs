@@ -90,6 +90,7 @@ fn held_call(deadline_ms: u64, disturb: impl FnOnce(&AtomicBool, &AtomicBool)) -
         deadline: Instant::now() + Duration::from_millis(deadline_ms),
         cancel: &cancel,
         stop: Some(&stop),
+        seq: None,
     };
     let error = std::thread::scope(|scope| {
         let call = scope.spawn(|| f.host.call("code.touch", json!({}), &ctx));

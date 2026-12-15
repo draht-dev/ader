@@ -48,10 +48,19 @@ pub struct Prepared<'a> {
 /// Longest `field` and `prefix` of a [`TruncateField`] that is accepted.
 const MAX_DESCRIPTOR_BYTES: usize = 128;
 
+/// When a call gives up, and the invocation number it already has.
+pub struct Until<'s> {
+    /// True once the task's deadline passed or it was cancelled.
+    pub stop: &'s dyn Fn() -> bool,
+    /// The number from [`Pipeline::next_seq`]; `None`: the call takes the next one on entry.
+    pub seq: Option<u64>,
+}
+
 /// How a call is run: when to give up, and whether its function is ader's own.
 #[derive(Clone, Copy)]
 struct Origin<'s> {
     stop: &'s dyn Fn() -> bool,
+    seq: Option<u64>,
     host_made: bool,
 }
 
@@ -137,6 +146,14 @@ impl Pipeline {
         (pending.calls, pending.dropped)
     }
 
+    /// The next invocation number, from 1. Numbers never repeat. A front end that knows the order
+    /// calls were made in (the engine) takes them in that order and passes each to
+    /// [`Pipeline::run_numbered`] or [`Pipeline::run_prepared_until`] (in [`Until`]); a call given none takes the
+    /// next one when it enters the pipeline.
+    pub fn next_seq(&self) -> u64 {
+        self.last_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
     /// The `hooks.truncate_kb` cap in bytes.
     pub fn truncate_bytes(&self) -> usize {
         self.truncate_bytes
@@ -153,6 +170,19 @@ impl Pipeline {
         budget: impl FnOnce(&P) -> Result<(), HostError>,
         body: impl FnOnce(P) -> Result<Value, HostError>,
     ) -> Result<Value, HostError> {
+        self.run_numbered(None, call, policy, budget, body)
+    }
+
+    /// [`Pipeline::run`] for a call that already has its invocation number (`None`: it gets the
+    /// next one now).
+    pub fn run_numbered<P>(
+        &self,
+        seq: Option<u64>,
+        call: &Call<'_>,
+        policy: impl FnOnce() -> Result<P, HostError>,
+        budget: impl FnOnce(&P) -> Result<(), HostError>,
+        body: impl FnOnce(P) -> Result<Value, HostError>,
+    ) -> Result<Value, HostError> {
         let prepare = || Ok(Prepared { log_args: call.log_args.clone(), truncate: call.truncate });
         // The function is the host's own: the metadata it already put in the result is its own.
         self.run_inner(
@@ -161,7 +191,7 @@ impl Pipeline {
             policy,
             budget,
             body,
-            Origin { stop: &|| false, host_made: true },
+            Origin { stop: &|| false, seq, host_made: true },
         )
     }
 
@@ -177,7 +207,7 @@ impl Pipeline {
         budget: impl FnOnce(&P) -> Result<(), HostError>,
         body: impl FnOnce(P) -> Result<Value, HostError>,
     ) -> Result<Value, HostError> {
-        self.run_prepared_until(function, prepare, policy, budget, body, &|| false)
+        self.run_prepared_until(function, prepare, policy, budget, body, Until { stop: &|| false, seq: None })
     }
 
     /// [`Pipeline::run_prepared`] that gives up once `stop` returns true (the task's deadline passed
@@ -191,9 +221,10 @@ impl Pipeline {
         policy: impl FnOnce() -> Result<P, HostError>,
         budget: impl FnOnce(&P) -> Result<(), HostError>,
         body: impl FnOnce(P) -> Result<Value, HostError>,
-        stop: &dyn Fn() -> bool,
+        until: Until<'_>,
     ) -> Result<Value, HostError> {
-        self.run_inner(function, prepare, policy, budget, body, Origin { stop, host_made: false })
+        let Until { stop, seq } = until;
+        self.run_inner(function, prepare, policy, budget, body, Origin { stop, seq, host_made: false })
     }
 
     /// `host_made`: the function is ader's own, so truncation metadata in its result is the
@@ -208,9 +239,8 @@ impl Pipeline {
         body: impl FnOnce(P) -> Result<Value, HostError>,
         how: Origin<'_>,
     ) -> Result<Value, HostError> {
-        let Origin { stop, host_made } = how;
-        // Numbered when the call is dispatched, before anything that can make it wait.
-        let seq = self.last_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let Origin { stop, seq, host_made } = how;
+        let seq = seq.unwrap_or_else(|| self.next_seq());
         let started = Instant::now();
         let mut prepared = None;
         // A panic is an error of this call, logged like any other; its payload may hold anything the

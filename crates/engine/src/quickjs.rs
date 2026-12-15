@@ -143,6 +143,10 @@ impl Engine for QuickJs {
                 }
                 match requests.recv_timeout(CANCEL_POLL) {
                     Ok(Msg::Call { id, name, args }) => {
+                        // Messages arrive in the order the script made its calls, so numbering here (before
+                        // the pool, where calls race) keeps the script's order. A call that is skipped
+                        // or fails below keeps its number: gaps are fine, repeats are not.
+                        let seq = pool.host.call_number();
                         active.fetch_add(1, Ordering::SeqCst);
                         if workers < max_workers && workers < active.load(Ordering::SeqCst) {
                             let for_worker = answers.clone();
@@ -167,7 +171,7 @@ impl Engine for QuickJs {
                                 Err(_) => {}
                             }
                         }
-                        let _ = tasks.send(Task { id, name, args });
+                        let _ = tasks.send(Task { id, seq, name, args });
                     }
                     Ok(Msg::Finished) | Err(RecvTimeoutError::Disconnected) => break,
                     Err(RecvTimeoutError::Timeout) => {}
@@ -213,6 +217,8 @@ enum Msg {
 /// A host call waiting for a pool worker.
 struct Task {
     id: u32,
+    /// The call's number, taken in script order; see [`Host::call_number`].
+    seq: Option<u64>,
     name: String,
     args: String,
 }
@@ -256,8 +262,8 @@ impl Pool<'_> {
         loop {
             self.wait_for_room();
             let task = self.queue.lock().unwrap_or_else(PoisonError::into_inner).recv();
-            let Ok(Task { id, name, args }) = task else { return };
-            let text = self.dispatch(&name, &args);
+            let Ok(Task { id, seq, name, args }) = task else { return };
+            let text = self.dispatch(&name, &args, seq);
             self.active.fetch_sub(1, Ordering::SeqCst);
             send_reply(self.outstanding, answers, Reply { id, text });
         }
@@ -304,11 +310,17 @@ impl Pool<'_> {
 
     /// Runs one call unless the run is halted, and checks again once it returns, so a cancel
     /// or deadline that came during the call reaches the script thread before the reply does.
-    fn dispatch(&self, name: &str, args: &str) -> String {
-        self.dispatch_with(name, args, |text| serde_json::from_str(text).unwrap_or(Value::Null))
+    fn dispatch(&self, name: &str, args: &str, seq: Option<u64>) -> String {
+        self.dispatch_with(name, args, seq, |text| serde_json::from_str(text).unwrap_or(Value::Null))
     }
 
-    fn dispatch_with(&self, name: &str, args: &str, parse: impl FnOnce(&str) -> Value) -> String {
+    fn dispatch_with(
+        &self,
+        name: &str,
+        args: &str,
+        seq: Option<u64>,
+        parse: impl FnOnce(&str) -> Value,
+    ) -> String {
         if self.halted() {
             return HALTED_REPLY.into();
         }
@@ -322,6 +334,7 @@ impl Pool<'_> {
             name,
             args,
             (self.deadline, self.cancel, self.stop),
+            seq,
             self.output_cap,
             self.max_reply,
         );
@@ -422,11 +435,12 @@ fn serve(
     name: &str,
     args: Value,
     flags: (Instant, &AtomicBool, &AtomicBool),
+    seq: Option<u64>,
     error_cap: usize,
     max_reply: usize,
 ) -> String {
     let (deadline, cancel, stop) = flags;
-    let ctx = CallContext { deadline, cancel, stop: Some(stop) };
+    let ctx = CallContext { deadline, cancel, stop: Some(stop), seq };
     let result = catch_unwind(AssertUnwindSafe(|| host.call(name, args, &ctx)));
     let reply = match result {
         Ok(Ok(value)) => json!({ "ok": true, "value": value }),
@@ -1279,7 +1293,7 @@ mod tests {
         let (tasks, queue) = mpsc::channel::<Task>();
         let queue = Mutex::new(queue);
         for id in 0..CALLS {
-            tasks.send(Task { id, name: "big".into(), args: HALTED_REPLY.into() }).unwrap();
+            tasks.send(Task { id, seq: None, name: "big".into(), args: HALTED_REPLY.into() }).unwrap();
         }
         let (answers, replies) = mpsc::channel::<Reply>();
         let (active, outstanding) = (AtomicUsize::new(CALLS as usize), AtomicUsize::new(0));
@@ -1289,6 +1303,7 @@ mod tests {
             "big",
             Value::Null,
             (Instant::now() + Duration::from_secs(60), &cancel, &stop),
+            None,
             4096,
             usize::MAX,
         )
@@ -1358,7 +1373,7 @@ mod tests {
                 max_reply: 1 << 20,
                 max_pending_replies: 1 << 20,
             };
-            let text = pool.dispatch_with("big", "{}", |_| {
+            let text = pool.dispatch_with("big", "{}", None, |_| {
                 if deadline_passes {
                     while Instant::now() < deadline {
                         std::hint::spin_loop();
@@ -1462,7 +1477,7 @@ mod tests {
         let (answers, replies) = mpsc::channel::<Reply>();
         let mut peak = 0;
         for id in 0..256 {
-            let text = pool.dispatch("echo", "{}");
+            let text = pool.dispatch("echo", "{}", None);
             send_reply(&outstanding, &answers, Reply { id, text });
             peak = peak.max(outstanding.load(Ordering::SeqCst));
         }

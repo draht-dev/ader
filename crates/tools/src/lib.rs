@@ -31,7 +31,7 @@ use std::time::Instant;
 use ader_config::Config;
 use ader_engine::{CallContext, Host, HostError};
 pub use ader_hooks::TruncateField;
-use ader_hooks::{Call, HostCall, Pipeline, Prepared, Redactor, TaskSpills};
+use ader_hooks::{Call, HostCall, Pipeline, Prepared, Redactor, TaskSpills, Until};
 use serde_json::Value;
 
 use crate::args::Spec;
@@ -309,6 +309,10 @@ impl Host for ToolHost {
         self.catalog.ids()
     }
 
+    fn call_number(&self) -> Option<u64> {
+        Some(self.pipeline.next_seq())
+    }
+
     fn call(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError> {
         // The discovery global, under a name no tool identifier can have, so a tool called `api`
         // is just another tool.
@@ -330,7 +334,7 @@ impl Host for ToolHost {
                     truncated.set(cut);
                     Ok(Value::String(body))
                 },
-                &stop,
+                Until { stop: &stop, seq: ctx.seq },
             );
             return answered.map(|answer| match answer {
                 Value::String(text) => Value::String(fit_answer(&text, truncated.get())),
@@ -383,7 +387,7 @@ impl Host for ToolHost {
                 }
                 self.guard(&entry.source, function, || provider.call(entry, &args, ctx))?
             },
-            &stop,
+            Until { stop: &stop, seq: ctx.seq },
         )
     }
 }
@@ -428,7 +432,8 @@ impl ToolHost {
         budget: impl FnOnce(&P) -> Result<(), HostError>,
         body: impl FnOnce(P) -> Result<Value, HostError>,
     ) -> Result<Value, HostError> {
-        self.pipeline.run(
+        self.pipeline.run_numbered(
+            ctx.seq,
             call,
             policy,
             |p| {
