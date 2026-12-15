@@ -148,11 +148,11 @@ impl Engine for QuickJs {
                         // the pool, where calls race) keeps the script's order. A call that is skipped
                         // or fails below keeps its number: gaps are fine, repeats are not.
                         // Like `host.call`, the numbering is host code: a panic fails this call only.
-                        let Ok(seq) = catch_unwind(AssertUnwindSafe(|| pool.host.call_number())) else {
-                            let message = format!("host function `{name}` panicked");
-                            pool.answer_without_worker(&answers, id, &message, || spawned.is_finished());
-                            continue;
-                        };
+                        // The failure is answered by a worker like any other reply, so that it is
+                        // held back by the reply budget the same way.
+                        let numbered = catch_unwind(AssertUnwindSafe(|| pool.host.call_number()));
+                        let numbering_failed = numbered.is_err();
+                        let seq = numbered.unwrap_or(None);
                         active.fetch_add(1, Ordering::SeqCst);
                         if workers < max_workers && workers < active.load(Ordering::SeqCst) {
                             let for_worker = answers.clone();
@@ -177,7 +177,7 @@ impl Engine for QuickJs {
                                 Err(_) => {}
                             }
                         }
-                        let _ = tasks.send(Task { id, seq, name, args });
+                        let _ = tasks.send(Task { id, seq, numbering_failed, name, args });
                     }
                     Ok(Msg::Refused { name, message }) => {
                         // The script has its error already; a host that panics while reporting loses
@@ -239,6 +239,8 @@ struct Task {
     id: u32,
     /// The call's number, taken in script order; see [`Host::call_number`].
     seq: Option<u64>,
+    /// `call_number` panicked: the call is answered with an error and never runs.
+    numbering_failed: bool,
     name: String,
     args: String,
 }
@@ -289,11 +291,23 @@ impl Pool<'_> {
         loop {
             self.wait_for_room();
             let task = self.queue.lock().unwrap_or_else(PoisonError::into_inner).recv();
-            let Ok(Task { id, seq, name, args }) = task else { return };
-            let text = self.dispatch(&name, &args, seq);
+            let Ok(Task { id, seq, numbering_failed, name, args }) = task else { return };
+            let text = if numbering_failed {
+                self.numbering_failure(&name)
+            } else {
+                self.dispatch(&name, &args, seq)
+            };
             self.active.fetch_sub(1, Ordering::SeqCst);
             send_reply(self.outstanding, answers, Reply { id, text });
         }
+    }
+
+    /// The answer to a call whose number the host panicked on: it did not reach the host.
+    fn numbering_failure(&self, name: &str) -> String {
+        if self.halted() {
+            return HALTED_REPLY.into();
+        }
+        failure_reply(&format!("host function `{name}` panicked"), self.max_reply)
     }
 
     /// Whether the run is over for new work: cancelled (the relay flag is set on the way, so
@@ -579,6 +593,8 @@ struct Shared {
     pending: RefCell<HashMap<u32, usize>>,
     pending_bytes: Cell<usize>,
     next_id: Cell<u32>,
+    /// Set when the runtime failed to allocate inside a promise job; see `track_rejections`.
+    memory_exhausted: Cell<bool>,
 }
 
 fn entry_bytes(key: &str, value: &Value) -> usize {
@@ -723,6 +739,7 @@ fn execute(job: Job, cancelled: Arc<AtomicBool>, results: mpsc::Receiver<Reply>)
         pending: RefCell::new(HashMap::new()),
         pending_bytes: Cell::new(0),
         next_id: Cell::new(0),
+        memory_exhausted: Cell::new(false),
     });
     let error = run_script(&job, &shared).err().map(|error| {
         let mut sink = shared.sink.borrow_mut();
@@ -759,15 +776,51 @@ fn run_script(job: &Job, shared: &Rc<Shared>) -> Result<(), ScriptError> {
     runtime.set_max_stack_size(JS_STACK_BYTES);
     let flag = shared.clone();
     runtime.set_interrupt_handler(Some(Box::new(move || flag.check_stop())));
+    track_rejections(&runtime, shared);
     let denied = NoModules { message: import_note(&hint) };
     runtime.set_loader(denied.clone(), denied.clone());
     let context = Context::full(&runtime).map_err(|e| from_js_error(None, &e, shared))?;
-    context.with(|ctx| {
+    let result = context.with(|ctx| {
         let hooks = install(&ctx, &job.calls, shared, &functions, &hint)
             .map_err(|e| from_js_error(Some(&ctx), &e, shared))?;
         let main = compile(&ctx, &job.code, &hint, shared)?;
         drive(&ctx, &hooks, main, shared)
-    })
+    });
+    match result {
+        // The memory is freed again by the time the script is over, so the failure is only
+        // visible while it happens; see `track_rejections`.
+        // Both are how a failure without a reason looks: a pending main promise, or a job that
+        // threw `null`.
+        Err(e)
+            if shared.memory_exhausted.get() && (e.message == NEVER_FINISHED || e.message == NON_ERROR) =>
+        {
+            Err(memory_error())
+        }
+        result => result,
+    }
+}
+
+/// Bytes the probe in [`track_rejections`] asks for.
+const MEMORY_PROBE_BYTES: usize = 64 << 10;
+
+/// Notes when the runtime ran out of memory inside a promise job. A failed allocation normally
+/// becomes an `InternalError` the driver recognizes, but when the error object cannot be built
+/// either, the promise is rejected with `null` and the script's main promise may never settle,
+/// which would read as a script that is merely waiting. The memory is back by the end of the run,
+/// so the only reliable moment to tell is the rejection itself: a promise rejected with
+/// `null` or `undefined` is a failed allocation only if a small allocation fails right then.
+/// A script that really rejects with `null` finds room, and is not mistaken for one.
+fn track_rejections(runtime: &Runtime, shared: &Rc<Shared>) {
+    let shared = shared.clone();
+    runtime.set_host_promise_rejection_tracker(Some(Box::new(move |ctx, _promise, reason, handled| {
+        if handled || !(reason.is_null() || reason.is_undefined()) {
+            return;
+        }
+        if ctx.eval::<JsValue, _>(format!("new ArrayBuffer({MEMORY_PROBE_BYTES})")).is_err() {
+            let _ = ctx.catch();
+            shared.memory_exhausted.set(true);
+        }
+    })));
 }
 
 /// Builds the host bridge and evaluates the prelude; returns the prelude's helpers.
@@ -920,7 +973,15 @@ fn names_an_import_until(code: &str, out_of_time: &mut dyn FnMut() -> bool) -> b
     if clock.expired() {
         return false;
     }
-    let chars: Vec<char> = code.chars().collect();
+    let mut chars = Vec::new();
+    for (n, c) in code.chars().enumerate() {
+        if clock.expired_at(n) {
+            return false;
+        }
+        chars.push(c);
+    }
+    // Positions in the text count from the start again.
+    clock.next_look = IMPORT_SCAN_POLL;
     let mut i = if chars.starts_with(&['#', '!']) { skip_line(&chars, 0, &mut clock) } else { 0 };
     let mut previous = None;
     // Open `{` count of each template substitution being lexed.
@@ -963,7 +1024,7 @@ fn names_an_import_until(code: &str, out_of_time: &mut dyn FnMut() -> bool) -> b
                 i += 1;
             }
             _ if is_name_start(c) => {
-                let end = chars[i..].iter().position(|c| !is_name_part(*c)).map_or(chars.len(), |n| i + n);
+                let end = name_end(&chars, i, &mut clock);
                 if previous != Some('.')
                     && chars[i..end].iter().copied().eq("import".chars())
                     && import_head_follows(&chars, end, &mut clock)
@@ -1078,11 +1139,30 @@ fn template_text(
     chars.len()
 }
 
+/// Index after the name starting at `from` (the end of the text when the clock runs out).
+fn name_end(chars: &[char], from: usize, clock: &mut ScanClock<'_>) -> usize {
+    let mut start = from;
+    while start < chars.len() {
+        let end = chars.len().min(start + IMPORT_SCAN_POLL);
+        if let Some(n) = chars[start..end].iter().position(|c| !is_name_part(*c)) {
+            return start + n;
+        }
+        start = end;
+        if clock.expired_at(start) {
+            break;
+        }
+    }
+    chars.len()
+}
+
 /// Whether what follows an `import` word at `from` (after whitespace and comments) can start
 /// an import: `{`, `*`, a name, a quote or `(`.
 fn import_head_follows(chars: &[char], from: usize, clock: &mut ScanClock<'_>) -> bool {
     let mut i = from;
     while let Some(&c) = chars.get(i) {
+        if clock.expired_at(i) {
+            return false;
+        }
         if c.is_whitespace() {
             i += 1;
         } else if c == '/' && chars.get(i + 1) == Some(&'/') {
@@ -1167,11 +1247,7 @@ fn verdict<'js>(
             let error = describe_thrown(hooks, &thrown);
             Err(shared.stopped().unwrap_or(error))
         }
-        None => Err(ScriptError::new(
-            ErrorKind::Thrown,
-            "Error",
-            "the script never finished: its promise is still pending and nothing is left to run",
-        )),
+        None => Err(ScriptError::new(ErrorKind::Thrown, "Error", NEVER_FINISHED)),
     }
 }
 
@@ -1201,6 +1277,11 @@ fn script_error(error: &Value) -> ScriptError {
     ScriptError { kind: ErrorKind::Thrown, name, message, line: line_from_stack(&text("stack")), fields }
 }
 
+const NON_ERROR: &str = "threw a non-Error value";
+
+const NEVER_FINISHED: &str =
+    "the script never finished: its promise is still pending and nothing is left to run";
+
 fn memory_error() -> ScriptError {
     ScriptError::new(ErrorKind::Memory, "MemoryLimit", "the script exceeded the memory limit")
 }
@@ -1221,7 +1302,7 @@ fn line_from_stack(stack: &str) -> Option<u32> {
 
 fn describe_value(value: &JsValue<'_>) -> ScriptError {
     let Some(object) = value.as_object() else {
-        return ScriptError::new(ErrorKind::Thrown, "Error", "threw a non-Error value");
+        return ScriptError::new(ErrorKind::Thrown, "Error", NON_ERROR);
     };
     let get = |key: &str| object.get::<_, Option<String>>(key).ok().flatten().unwrap_or_default();
     let (name, message) = (get("name"), get("message"));
@@ -1392,7 +1473,15 @@ mod tests {
         let (tasks, queue) = mpsc::channel::<Task>();
         let queue = Mutex::new(queue);
         for id in 0..CALLS {
-            tasks.send(Task { id, seq: None, name: "big".into(), args: HALTED_REPLY.into() }).unwrap();
+            tasks
+                .send(Task {
+                    id,
+                    seq: None,
+                    numbering_failed: false,
+                    name: "big".into(),
+                    args: HALTED_REPLY.into(),
+                })
+                .unwrap();
         }
         let (answers, replies) = mpsc::channel::<Reply>();
         let (active, outstanding) = (AtomicUsize::new(CALLS as usize), AtomicUsize::new(0));
@@ -1649,6 +1738,32 @@ mod tests {
         }
     }
 
+    /// A clock that never runs out, counting its readings.
+    fn readings_of(code: &str) -> usize {
+        let mut readings = 0;
+        names_an_import_until(code, &mut || {
+            readings += 1;
+            false
+        });
+        readings
+    }
+
+    /// One long name, one long run of white space and plain long text: none of them may go
+    /// unpolled, whatever the lexer does in a step.
+    #[test]
+    fn the_import_scan_reads_the_clock_through_long_names_and_white_space() {
+        let polls = (1usize << 20) / IMPORT_SCAN_POLL;
+        for code in [
+            "a".repeat(1 << 20),
+            format!("import{}x", " ".repeat(1 << 20)),
+            format!("import{}x", "\n".repeat(1 << 20)),
+            " ".repeat(1 << 20),
+        ] {
+            let readings = readings_of(&code);
+            assert!(readings >= polls, "{} readings for {} bytes", readings, code.len());
+        }
+    }
+
     #[test]
     fn the_import_scan_looks_at_the_clock_again_before_it_reports_a_match() {
         let code = "import fs from 'fs';";
@@ -1765,6 +1880,63 @@ mod tests {
         assert!(outcome.ok, "{outcome:?}");
         assert_eq!(outcome.output, "host function `echo` panicked");
         assert_eq!(host.ran.load(Ordering::SeqCst), 0, "a call ran without its number");
+    }
+
+    /// Numbers calls but panics on the second; `hold` takes a while, `echo` does not.
+    struct SecondNumberPanics {
+        numbered: AtomicUsize,
+    }
+
+    impl Host for SecondNumberPanics {
+        fn functions(&self) -> Vec<String> {
+            vec!["hold".into(), "echo".into()]
+        }
+
+        fn call(
+            &self,
+            function: &str,
+            _args: Value,
+            _ctx: &CallContext<'_>,
+        ) -> Result<Value, crate::HostError> {
+            if function == "hold" {
+                thread::sleep(Duration::from_millis(300));
+            }
+            Ok(json!({ "s": "x".repeat(100) }))
+        }
+
+        fn call_number(&self) -> Option<u64> {
+            let n = self.numbered.fetch_add(1, Ordering::SeqCst);
+            assert_ne!(n, 1, "call_number panics");
+            Some(n as u64)
+        }
+    }
+
+    /// The reply budget is one byte, so one reply is in flight at a time. The synthetic failure
+    /// of the second call is a reply like any other: it waits behind the held call's reply and is
+    /// not sent past the budget by the thread that manages the pool.
+    #[test]
+    fn the_failure_of_a_panicking_call_number_waits_for_the_reply_budget_like_any_reply() {
+        let host = Arc::new(SecondNumberPanics { numbered: AtomicUsize::new(0) });
+        let limits = Limits {
+            concurrent_calls: 1,
+            max_pending_reply_bytes: 1,
+            max_reply_bytes: 256,
+            time: Duration::from_secs(30),
+            ..limits()
+        };
+        let outcome = QuickJs.run(
+            "const order = [];
+             const a = tools.hold({}).then(() => order.push('hold'));
+             const b = tools.echo({}).catch(e => order.push(e.message));
+             await Promise.all([a, b]);
+             text(order.join('|'));",
+            host,
+            &limits,
+            &mut Store::new(),
+            &AtomicBool::new(false),
+        );
+        assert!(outcome.ok, "{outcome:?}");
+        assert_eq!(outcome.output, "hold|host function `echo` panicked");
     }
 
     #[test]

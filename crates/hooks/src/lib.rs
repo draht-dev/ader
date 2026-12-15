@@ -371,6 +371,60 @@ mod tests {
     }
 
     #[test]
+    fn teardown_deletes_what_ader_made_and_the_empty_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let spills = TaskSpills::new(dir.path());
+        let (_a, _) = spills.create_file().unwrap();
+        let (_b, _) = spills.create_file().unwrap();
+        let task_dir = spills.path().unwrap().to_owned();
+        assert_eq!(fs::read_dir(&task_dir).unwrap().count(), 2);
+        drop(spills);
+        assert!(!task_dir.exists());
+        assert!(!spill_dir(dir.path()).exists(), "the shared parent goes when it is empty");
+    }
+
+    #[test]
+    fn teardown_keeps_a_foreign_file_at_the_old_path_of_a_renamed_spill() {
+        let dir = tempfile::tempdir().unwrap();
+        let spills = TaskSpills::new(dir.path());
+        let (_file, rel) = spills.create_file().unwrap();
+        let path = dir.path().join(&rel);
+        fs::rename(&path, path.with_file_name("kept.txt")).unwrap();
+        fs::write(&path, "not ours").unwrap();
+        drop(spills);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "not ours");
+    }
+
+    #[test]
+    fn teardown_keeps_the_contents_of_a_directory_that_replaced_the_task_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let spills = TaskSpills::new(dir.path());
+        let (_file, rel) = spills.create_file().unwrap();
+        let path = dir.path().join(&rel);
+        let task_dir = path.parent().unwrap().to_owned();
+        fs::rename(&task_dir, task_dir.with_file_name("moved")).unwrap();
+        fs::create_dir(&task_dir).unwrap();
+        fs::write(task_dir.join("foreign.txt"), "not ours").unwrap();
+        // A file of that name is not ours either, whatever it is called.
+        fs::write(&path, "not ours").unwrap();
+        drop(spills);
+        assert_eq!(fs::read_to_string(task_dir.join("foreign.txt")).unwrap(), "not ours");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "not ours");
+    }
+
+    #[test]
+    fn teardown_keeps_a_directory_that_still_holds_a_foreign_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let spills = TaskSpills::new(dir.path());
+        let (_file, rel) = spills.create_file().unwrap();
+        let task_dir = dir.path().join(&rel).parent().unwrap().to_owned();
+        fs::write(task_dir.join("foreign.txt"), "not ours").unwrap();
+        drop(spills);
+        assert_eq!(fs::read_to_string(task_dir.join("foreign.txt")).unwrap(), "not ours");
+        assert!(!dir.path().join(&rel).exists(), "ader's own file is still deleted");
+    }
+
+    #[test]
     fn remove_file_does_not_count_a_missing_name_as_gone() {
         let dir = tempfile::tempdir().unwrap();
         let spills = TaskSpills::new(dir.path());

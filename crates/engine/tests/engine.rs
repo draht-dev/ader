@@ -347,6 +347,38 @@ fn non_error_throws_and_rejections_are_reported() {
     assert_eq!(with_fields.fields["code"], json!("E1"));
 }
 
+/// A promise chain that holds on to everything it created runs the runtime out of memory inside a
+/// promise job, where the failure is a rejection with no reason and the main promise stays pending.
+/// That is a memory failure, not a script that is waiting.
+#[test]
+fn memory_exhausted_inside_a_promise_job_is_a_memory_error() {
+    let limits = Limits { memory_bytes: 8 << 20, ..limits() };
+    for source in [
+        "const f = () => Promise.resolve().then(f); f(); await new Promise(() => {});",
+        "const keep = []; const f = () => { keep.push(new Array(64).fill(1)); return Promise.resolve().then(f); };
+         f(); await new Promise(() => {});",
+    ] {
+        let (outcome, _) = run_with(source, &limits, &mut Store::new());
+        assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Memory), "{source}: {outcome:?}");
+    }
+}
+
+/// A rejection with no reason is not a memory failure when the allocator has room.
+#[test]
+fn an_idle_script_is_not_a_memory_error_even_after_a_reasonless_rejection() {
+    for source in [
+        "await new Promise(() => {});",
+        "Promise.reject(null); await new Promise(() => {});",
+        "Promise.resolve().then(() => { throw null; }); await new Promise(() => {});",
+        "Promise.reject(undefined); await new Promise(() => {});",
+    ] {
+        let (outcome, _) = run_with(source, &limits(), &mut Store::new());
+        let error = outcome.error.expect(source);
+        assert_eq!(error.kind, ErrorKind::Thrown, "{source}: {error:?}");
+        assert!(error.message.contains("never finished"), "{source}: {error:?}");
+    }
+}
+
 #[test]
 fn a_script_that_never_settles_fails_instead_of_hanging() {
     let started = Instant::now();
@@ -372,7 +404,8 @@ fn endless_async_loops_hit_the_time_limit() {
     let limits = Limits { time: Duration::from_millis(200), ..limits() };
     for source in [
         "while (true) { await null; }",
-        "const f = () => Promise.resolve().then(f); f(); await new Promise(() => {});",
+        // Constant space: returning the chained promise would build a chain that runs out of memory.
+        "const f = () => { Promise.resolve().then(f); }; f(); await new Promise(() => {});",
         "while (true) { await tools.exec({}); }",
     ] {
         let started = Instant::now();

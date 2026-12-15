@@ -117,7 +117,15 @@ result is cut; only the host sets it.
 At run time, a provider result is cut to `hooks.truncate_kb`; its full text goes to a spill file
 only while the task's spill budget (256 MiB, shared with `exec` output) has room, else it is cut
 without `full_output`. A result is dropped, and a partial spill file deleted, when the script's
-deadline passes or the task is cancelled. Numbers that spell a registered secret, in either the
+deadline passes or the task is cancelled. A spill's budget is given back only when its bytes are
+provably gone: ader keeps the file's identity (device and inode), unlinks the name only while it
+still refers to that file, and refunds only when no link is left, so a hard link, a rename or a
+move keeps the bytes charged. At the end of the task ader deletes only the files it made, each by
+that same check, and removes the task directory only if it is empty and still the one ader
+created; a file or directory a program put there stays. The check and the unlink are two steps,
+so a process of the same user that swaps a name between them can still get its file deleted: ader
+does not isolate itself from other processes of the same user with access to the project.
+Numbers that spell a registered secret, in either the
 JSON or the JavaScript rendering, are redacted in results, in the audit log and in the generated
 `omitted_bytes`.
 

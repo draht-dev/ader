@@ -486,28 +486,6 @@ fn brief_hits_count_every_visited_element_and_poll_while_reading_required() {
 }
 
 #[test]
-fn discovery_is_not_a_success_when_masking_runs_past_the_deadline() {
-    // Rendering is quick; masking the answer against many secrets is not.
-    let secrets: Vec<String> = (0..20_000).map(|i| format!("never-in-text-{i:08}")).collect();
-    let redactor = Redactor::new(secrets);
-    let tools: Vec<_> = (0..16)
-        .map(|i| tool(&["m"], &format!("t{i}")).description(&"d".repeat(MAX_DESCRIPTION_BYTES)))
-        .collect();
-    let dir = tempfile::tempdir().unwrap();
-    let host = ToolHost::new(dir.path().to_path_buf(), &Config::default(), redactor.clone())
-        .unwrap()
-        .with_catalog(Arc::new(build(&redactor, Vec::new(), tools)))
-        .unwrap();
-    let names: Vec<_> = (0..16).map(|i| format!("m.t{i}")).collect();
-    let started = Instant::now();
-    let deadline = started + Duration::from_millis(150);
-    let result = call_with(&host, "@api", json!({ "names": names }), deadline, false);
-    assert!(started.elapsed() > Duration::from_millis(150), "the test needs masking to outlast the deadline");
-    let err = result.unwrap_err();
-    assert!(err.message.contains("deadline passed or the task was cancelled"), "{}", err.message);
-}
-
-#[test]
 fn exec_keeps_the_truncation_metadata_the_host_made_for_both_streams() {
     let plain = "head -c 1025 /dev/zero | tr '\\0' 'o'";
     let masked = "{ printf abcdefgh; head -c 1016 /dev/zero | tr '\\0' 'e'; }";

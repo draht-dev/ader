@@ -134,6 +134,10 @@ pub struct ToolHost {
     /// Runs after the budget step of every call, to hold a call there in tests.
     #[cfg(test)]
     after_budget: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Runs when the discovery answer is built, before it is redacted and checked against the
+    /// deadline, to let a test make the deadline pass or the task be cancelled at that point.
+    #[cfg(test)]
+    after_discovery: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl ToolHost {
@@ -174,6 +178,8 @@ impl ToolHost {
             lock: ProjectLock::for_root(&project_root),
             #[cfg(test)]
             after_budget: Mutex::new(None),
+            #[cfg(test)]
+            after_discovery: Mutex::new(None),
         })
     }
 
@@ -347,6 +353,10 @@ impl Host for ToolHost {
                         args["names"].as_array().ok_or_else(|| HostError::new("api() expects names"))?;
                     let (body, cut) = self.catalog.api_parts_until(names, &stop)?;
                     truncated.set(cut);
+                    #[cfg(test)]
+                    if let Some(hook) = &*self.after_discovery.lock().unwrap_or_else(|e| e.into_inner()) {
+                        hook();
+                    }
                     Ok(Value::String(body))
                 },
                 Until { stop: &stop, seq: ctx.seq },
@@ -681,6 +691,46 @@ mod tests {
             assert!(error.message.contains("was not started"), "{error:?}");
             assert!(!dir.path().join("out.txt").exists(), "cancel_comes={cancel_comes}");
         }
+    }
+
+    /// Redaction of the answer can take long; whatever comes due before it is done must fail the
+    /// call, and the answer must not be returned as a success. The hook stands for that time.
+    #[test]
+    fn discovery_is_not_a_success_when_the_deadline_or_a_cancel_comes_after_the_answer_is_built() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        for cancel_comes in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let host =
+                ToolHost::new(dir.path().to_path_buf(), &Config::default(), Redactor::default()).unwrap();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let near = Instant::now() + Duration::from_millis(300);
+            let deadline = if cancel_comes { Instant::now() + Duration::from_secs(60) } else { near };
+            let flag = cancel.clone();
+            *host.after_discovery.lock().unwrap() = Some(Box::new(move || {
+                if cancel_comes {
+                    flag.store(true, Ordering::SeqCst);
+                } else {
+                    while Instant::now() < near {
+                        std::thread::yield_now();
+                    }
+                }
+            }));
+            let ctx = CallContext::new(deadline, &cancel);
+            let error = host.call("@api", json!({"names": ["fs.read"]}), &ctx).unwrap_err();
+            assert!(
+                error.message.contains("deadline passed or the task was cancelled"),
+                "cancel_comes={cancel_comes}: {}",
+                error.message
+            );
+        }
+        // Without it the same call succeeds.
+        let dir = tempfile::tempdir().unwrap();
+        let host = ToolHost::new(dir.path().to_path_buf(), &Config::default(), Redactor::default()).unwrap();
+        let cancel = AtomicBool::new(false);
+        let ctx = CallContext::new(Instant::now() + Duration::from_secs(60), &cancel);
+        assert!(host.call("@api", json!({"names": ["fs.read"]}), &ctx).is_ok());
     }
 
     #[test]
