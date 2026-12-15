@@ -344,27 +344,53 @@ fn is_stale(dir: &Path) -> bool {
     }
 }
 
-/// Where a new file goes, and whether kg indexes it, per `draht-kg.cjs` (`gitFiles`, `walk`).
-const IN_GIT: &[(&str, &[(&str, &str)], bool)] = &[
-    ("a hidden directory is indexed", &[], true),
-    ("a dot-github directory is indexed", &[], true),
-    ("a file excluded by .ignore alone is indexed", &[(".ignore", "ignored/\n")], true),
-    ("a git-ignored directory is not indexed", &[(".gitignore", "ignored/\n")], false),
-    ("dist is indexed when git does not ignore it", &[], true),
+/// A new file in a git checkout: where it goes, the ignore file there is, and whether kg indexes it (per
+/// `draht-kg.cjs`: `gitFiles`).
+struct InGit {
+    what: &'static str,
+    path: &'static str,
+    ignore_file: Option<(&'static str, &'static str)>,
+    indexed: bool,
+}
+
+const IN_GIT: &[InGit] = &[
+    InGit { what: "a hidden directory is indexed", path: ".hidden/use.ts", ignore_file: None, indexed: true },
+    InGit {
+        what: "a .github directory is indexed",
+        path: ".github/use.ts",
+        ignore_file: None,
+        indexed: true,
+    },
+    InGit {
+        what: "a file excluded by .ignore alone is indexed",
+        path: "ignored/use.ts",
+        ignore_file: Some((".ignore", "ignored/\n")),
+        indexed: true,
+    },
+    InGit {
+        what: "a git-ignored directory is not indexed",
+        path: "ignored/use.ts",
+        ignore_file: Some((".gitignore", "ignored/\n")),
+        indexed: false,
+    },
+    InGit {
+        what: "dist is indexed when git does not ignore it",
+        path: "dist/use.ts",
+        ignore_file: None,
+        indexed: true,
+    },
 ];
 
 #[test]
 fn f08_in_a_git_checkout_the_inclusion_is_that_of_git() {
-    let paths = [".hidden/use.ts", ".github/use.ts", "ignored/use.ts", "ignored/use.ts", "dist/use.ts"];
-    for ((what, files, indexed), path) in IN_GIT.iter().zip(paths) {
+    for case in IN_GIT {
         let dir = project("fresh");
         git(dir.path(), &["init", "-q"]);
-        for (name, text) in *files {
+        if let Some((name, text)) = case.ignore_file {
             fs::write(dir.path().join(name), text).unwrap();
-            set_mtime(&dir.path().join(name), SystemTime::now() - Duration::from_secs(3600));
         }
-        add(dir.path(), path);
-        assert_eq!(is_stale(dir.path()), *indexed, "{what} ({path})");
+        add(dir.path(), case.path);
+        assert_eq!(is_stale(dir.path()), case.indexed, "{} ({})", case.what, case.path);
     }
 }
 
@@ -510,7 +536,7 @@ fn f09_an_unreadable_graph_file_is_invalid() {
     let dir = project("review");
     let graph = dir.path().join(DEFAULT_CODE_GRAPH);
     let h = host(dir.path(), |_| {});
-    fs::set_permissions(&graph, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&graph, fs::Permissions::from_mode(0o000)).unwrap();
     if File::open(&graph).is_ok() {
         eprintln!("skipped: permissions do not bind this user");
         return;
@@ -593,15 +619,13 @@ fn f12_an_oversized_source_is_a_budget_violation_not_source_unreadable() {
 
 #[test]
 fn the_narrowing_hint_fits_the_function() {
-    let dir = project("review");
+    let dir = project("t9");
     let h = host(dir.path(), |c| c.hooks.truncate_kb = 1);
     let err = call(&h, "code.exports", json!({})).unwrap_err();
     assert!(err.fields["hint"].as_str().unwrap().contains("`file`"), "{err:?}");
-    // `references` takes no `file` and `importers` already takes exactly one.
-    let provider_hint = |function: &str, args: Value| -> String {
-        let h = host(dir.path(), |c| c.hooks.truncate_kb = 1);
-        let _ = (&h, function, &args);
-        String::new()
-    };
-    let _ = provider_hint;
+    // `references` takes no `file`: telling the script to pass one would send it into another error.
+    let err = call(&h, "code.references", json!({ "symbol": "src/legacy.ts:oldLog" })).unwrap_err();
+    assert_eq!(err.name, "Violation", "{err:?}");
+    let hint = err.fields["hint"].as_str().unwrap();
+    assert!(!hint.contains("pass `file`") && hint.contains("code.importers"), "{hint}");
 }

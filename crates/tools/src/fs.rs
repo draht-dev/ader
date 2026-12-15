@@ -49,7 +49,7 @@ impl FileLimit {
         self.kb.saturating_mul(1024)
     }
 
-    fn violation(self, used_bytes: u64, message: String, hint: String) -> HostError {
+    pub(crate) fn violation(self, used_bytes: u64, message: String, hint: String) -> HostError {
         Violation {
             kind: ViolationKind::Budget,
             rule: "budget.max_file_kb".into(),
