@@ -74,6 +74,26 @@ node "$KIT/lib/check-cache.mjs" "$T/hash.jsonl" > "$T/hash.out"; check "c1 hash 
 check "c1 hash change: reported" "$(grep -c 'prefix hash differs' "$T/hash.out")" 1
 C1_THRESHOLD=0.95 node "$KIT/lib/check-cache.mjs" "$T/solve/results/"*/T1-fix-failing-test.ader.1.jsonl > /dev/null; check "c1 threshold 0.95 on a 0.909 run: exit" "$?" 1
 
+# aderc: the graph is built in the workdir and kept out of the diff, and tools.code.* is declared (plain ader: not).
+# Needs draht-tools; without it the check is skipped and says so.
+if command -v "${DRAHT_TOOLS:-draht-tools}" >/dev/null 2>&1; then
+  rm -rf "$T/solve"; scenario solve aderc
+  check "aderc: row" "$(col 1,2,4 | tr '\t' ' ')" "$TASK aderc PASS"
+  check "aderc: graph exists in the workdir" "$(test -s "$WD/.planning/codebase/graph.json" && echo yes || echo no)" yes
+  check "aderc: graph not in diff" "$(grep -c 'planning' "$R/$TASK.aderc.1.diffstat" || true)" 0
+  # shellcheck disable=SC2016
+  check "aderc: code.* declared" "$(node -e '
+const q=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").map(JSON.parse);
+console.log(JSON.stringify(q[0].body.system).includes("exports(args"))' "$T/solve/requests.jsonl")" true
+  rm -rf "$T/solve"; scenario solve ader
+  # shellcheck disable=SC2016
+  check "ader: code.* not declared" "$(node -e '
+const q=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").map(JSON.parse);
+console.log(JSON.stringify(q[0].body.system).includes("exports(args"))' "$T/solve/requests.jsonl")" false
+else
+  echo "SKIP aderc: draht-tools not found"
+fi
+
 # Draht modes skip the ader-only tasks with a line (DRAHT=true: nothing of draht is started, no row is written).
 SKIPOUT=$(DRAHT="$(command -v true)" SPIKE_WORK="$T/work" RESULTS_DIR="$T/skip" "$KIT/run.sh" anthropic/claude-haiku-5-5 std "B1-large-file B3-endless-loop B4-tiny-budget" 1.00 1 2>&1)
 check "skip: lines" "$(echo "$SKIPOUT" | grep -c '^skip B[134]-.* in mode std: ader-only task')" 3

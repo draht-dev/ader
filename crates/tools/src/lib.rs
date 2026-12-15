@@ -7,6 +7,7 @@
 
 mod args;
 mod catalog;
+mod code;
 mod discovery;
 mod exec;
 mod fs;
@@ -44,6 +45,10 @@ pub use catalog::{
     CatalogBuilder, CatalogError, Namespace, NamespaceInfo, SanitizedCatalog, Signature, Source, ToolCatalog,
     ToolEntry, MAX_CATALOG_TEXT_BYTES, MAX_DESCRIPTION_BYTES, MAX_INSTRUCTIONS_BYTES, MAX_NAMESPACE_DEPTH,
     MAX_SCHEMA_DEPTH,
+};
+pub use code::{
+    available as code_available, catalog as catalog_with_code, graph_path as code_graph_path,
+    register as register_code, CodeProvider, DEFAULT_GRAPH as DEFAULT_CODE_GRAPH,
 };
 pub use ranking::{rank_documents, tokenize, tool_search_text, SearchDocument};
 pub use schema::{schema_to_type, schema_work, schema_work_until};

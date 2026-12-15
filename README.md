@@ -113,6 +113,57 @@ deadline passes or the task is cancelled. Numbers that spell a registered secret
 JSON or the JavaScript rendering, are redacted in results, in the audit log and in the generated
 `omitted_bytes`.
 
+## Code graph (`tools.code.*`)
+
+When the project has a code graph, scripts get three functions for questions that otherwise cost
+a grep loop. Without a graph the namespace does not exist and the prompt prefix is byte-identical
+to a build without the feature (tested).
+
+| Call | Returns |
+| --- | --- |
+| `code.exports({ unused?, file? })` | `{ exports: [{ symbol, kind, line, status }], uncertain, skipped }`. `status` is `used`, `unused` or `uncertain`; `unused: true` keeps `unused`, `false` keeps `used`. `file` is one file or a directory. |
+| `code.references({ symbol })` | every import, call, instantiation, subclass and re-export of one symbol (barrels followed), plus `uncertain` importers |
+| `code.importers({ file })` | the files that import, re-export or `import()` one file |
+
+Symbols are always `file:name` (`src/gen/m007.ts:parseRow`), never a bare name: the graph has
+several nodes for many names (112 of 257 in the T9 measurement). A bare or unknown name throws
+`CodeError` with `code: "bad_symbol"` / `"unknown_symbol"` and a hint that lists the
+`file:name` addresses of that name. One call returns the whole list; if it would not fit in
+`hooks.truncate_kb` the call throws a `Violation` (rule `hooks.truncate_kb`) and says to pass
+`file`. A code result is never cut.
+
+**The graph** is the `graph.json` that `draht-tools kg build` writes, by default
+`.planning/codebase/graph.json`; `[code] graph = "path"` in `ader.toml` names another
+(project-relative, inside `allow.read`). ader only reads it, it never runs `draht-tools`: build
+it before the task, or from a script with `exec` if `draht-tools` is in `allow.exec`.
+`code.*` is registered when that file exists. **Staleness:** every call compares the graph's
+modification time with every file it describes and with the project's indexed source files (TS/JS, Go, Rust,
+Python, honouring `.gitignore`); a changed or missing file, or a new one, throws `CodeError` with `code: "graph_stale"`
+that names the files. An unreadable or malformed graph is `graph_invalid`, none at all `graph_missing`.
+(mtime, not a hash: a rebuild is the cure, so the cost of a false alarm is one build.)
+
+**What the graph lacks, and what ader does about it**
+
+| Gap in `graph.json` | Handling |
+| --- | --- |
+| No "exported" attribute | Closed for TS/JS in the adapter: read from the source (`export` at the start of the declaration line, `export { a as b }`, `export default name`). Other languages and CommonJS files are not derived: listed under `skipped` (counts and examples), or `CodeError` `unsupported` when `file` names one. |
+| Re-exports are file-to-file edges | Closed: the `export ... from` statement is read from the barrel, so named, aliased and `export *` re-exports count as use and are followed through chains of barrels in `code.references`. A statement the scan cannot read counts as re-exporting everything. |
+| Dynamic imports, `import * as`, `require` are file-to-file edges | Reported, not guessed: the exports of such a file that nothing else references are `uncertain`, not `unused`, and the file is named in `uncertain` with `dynamic_import` or `namespace_import`. |
+| Name lookup picks one node silently (112 of 257 names have several) | Closed: addresses are `file:name`. A name declared twice in one TS/JS file (overloads, merged declarations) is one symbol; elsewhere it is `ambiguous_symbol`. |
+
+Limits: exportedness comes from text, not a parser, so a block comment with a line that starts
+with `export` is read as code. The graph's own limits apply too (no tsconfig path aliases;
+a method is not an export). The rule for `unused` is the one that reproduces T9 36/36: no
+`imports`, `calls`, `instantiates`, `inherits`/`extends`/`implements` edge from another file and no
+re-export of it.
+
+Errors are `CodeError` with `code` and `hint` (`graph_missing`, `graph_stale`, `graph_invalid`,
+`unknown_file`, `unknown_symbol`, `bad_symbol`, `ambiguous_symbol`, `unsupported`, `source_unreadable`);
+`api("code")` shows the same list to the model only when the graph exists. The calls go through the
+same hook pipeline as `fs.*` (audit log, redaction, deadline) and read files only inside `allow.read`.
+
+A later backend (a language server) answers the same three functions.
+
 ## Develop
 
 ```sh
@@ -126,6 +177,8 @@ cargo run
 [`evals/spike0`](evals/spike0) holds the Spike 0 kit: 11 small coding tasks with
 objective checks (T9–T11 are the harder ones), run against draht with its 4 standard tools,
 with codemode only, and with codemode plus a prompt hint. It becomes ader's eval suite later.
+The live A/B for the code graph (T9 with and without `tools.code.*`, 3 runs per mode, tokens, turns and voluntary use):
+`evals/spike0/ab-code.sh anthropic/claude-haiku-5-5:low 3` (needs `ANTHROPIC_API_KEY`, the release binary and `draht-tools`).
 Results: [draht-dev/ops#198](https://github.com/draht-dev/ops/issues/198); raw data on the
 branch of [draht-dev/ader#20](https://github.com/draht-dev/ader/pull/20).
 

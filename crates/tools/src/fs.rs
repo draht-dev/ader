@@ -368,7 +368,7 @@ pub fn list_policy(sb: &Sandbox, args: &Value) -> Result<ListReq, HostError> {
 const IGNORE_FILES: [&str; 3] = [".gitignore", ".ignore", ".git/info/exclude"];
 
 /// Whether every ignore file of `dir` is missing or a regular file (not a link to one).
-fn ignore_files_are_safe(dir: &Path) -> bool {
+pub(crate) fn ignore_files_are_safe(dir: &Path) -> bool {
     IGNORE_FILES.iter().all(|name| match fs::symlink_metadata(dir.join(name)) {
         Ok(meta) => meta.is_file(),
         // `.git` of a submodule is a file: there is no `.git/info/exclude` below it.

@@ -110,3 +110,14 @@ The Spike 0 runs from 08–09.12.2026 (draht 2026.12.8-1, Haiku 5.5 and Sonnet 5
 ([draht-dev/ader#20](https://github.com/draht-dev/ader/pull/20), closed unmerged as the record).
 Findings and tables:
 [draht-dev/ops#198](https://github.com/draht-dev/ops/issues/198).
+
+### Code graph A/B (draht-dev/ader#22)
+
+| mode | settings |
+|---|---|
+| `aderc` | as `ader`, plus `tools.code.*`: `draht-tools kg build` runs in the workdir after the start commit (`.planning/` is excluded like `ader.toml`); `DRAHT_TOOLS` names the program |
+
+`./ab-code.sh <model[:level]> [repeats=3] [budget_usd=6.00]` runs T9 in `ader` and `aderc` and prints the per-mode table
+(pass, turns, tokens, cost) and the number of `code.*` calls the model made in each `aderc` run (from the audit log; nothing
+in the prompt asks for them, so this is voluntary use). The live runs are not part of the implementation; `selftest-ader.sh`
+checks the plumbing against the mock (graph built, kept out of the diff, `code.*` declared only in `aderc`).

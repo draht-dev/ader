@@ -7,6 +7,9 @@
 #   codeh = code + --append-system-prompt lib/codemode-hint.txt            ("compute in the script, no Node")
 #   ader  = the Rust agent of this repo ($ADER), default config (hooks.hint = true)
 #   ader0 = ader with hooks.hint = false
+#   aderc = ader with tools.code.* (draht-dev/ader#22): `draht-tools kg build` runs in the workdir after the start commit, so the
+#           graph is there and not part of the diff; the model is not told about it beyond the tool declarations. Needs
+#           draht-tools ($DRAHT_TOOLS, default: draht-tools on PATH).
 # Codemode itself is allowed via <workdir>/.draht/permissions.yml (see below).
 # Uses draht's normal login (agent dir untouched). Mode settings go to <workdir>/.draht/settings.json, trusted with -a.
 # ader modes write <workdir>/ader.toml before the run and need ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN);
@@ -36,7 +39,9 @@ for p in ${ADER_EXEC_WANT:-bun git grep rg}; do command -v "$p" >/dev/null 2>&1 
 EXEC_TOML=$(IFS=,; echo "${ADER_EXEC[*]-}"); EXEC_TOML="${EXEC_TOML//,/, }"
 MODEL="${1:?model, e.g. anthropic/claude-haiku-5-5:low}"; MODES="${2:-std code}"; TASKS="${3:-all}"; BUDGET="${4:-3.00}"; REPEATS="${5:-1}"
 [ -f "$KIT/lib/codemode-hint.txt" ] || { echo "missing lib/codemode-hint.txt" >&2; exit 1; }
-USE_ADER=; USE_DRAHT=; for m in $MODES; do case $m in ader|ader0) USE_ADER=1;; *) USE_DRAHT=1;; esac; done
+USE_ADER=; USE_DRAHT=; USE_CODE=; for m in $MODES; do case $m in ader|ader0|aderc) USE_ADER=1;; *) USE_DRAHT=1;; esac; [ "$m" = aderc ] && USE_CODE=1; done
+DRAHT_TOOLS="${DRAHT_TOOLS:-draht-tools}"
+if [ -n "$USE_CODE" ]; then command -v "$DRAHT_TOOLS" >/dev/null 2>&1 || { echo "mode aderc needs draht-tools (set DRAHT_TOOLS=...)" >&2; exit 1; }; fi
 if [ -n "$USE_ADER" ]; then
   [ -x "$ADER" ] || { echo "ader binary not found at $ADER; build it (cargo build --release -p ader) or set ADER=..." >&2; exit 1; }
   [ -n "${ANTHROPIC_API_KEY:-}${ANTHROPIC_AUTH_TOKEN:-}" ] || { echo "set ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN) for the ader modes" >&2; exit 1; }
@@ -54,16 +59,21 @@ OUT="${RESULTS_DIR:-$KIT/results}/$(date +%Y%m%d-%H%M%S)-${MODEL//[\/:]/_}"; mkd
 printf 'task\tmode\trep\tpass\twall_s\tturns\tinput\tcache_read\toutput\tcost_usd\ttools\tcodemode_failed\tstop\n' | tee "$OUT/results.tsv"
 [ -n "$USE_ADER" ] && printf 'task\tmode\trep\tc1\tshare\tcache_write\tshares\tnote\n' > "$OUT/cache.tsv"
 for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
-  case $m in ader|ader0) ;; *) [ -e "$KIT/tasks/$t/ader-only" ] && { echo "skip $t in mode $m: ader-only task" | tee -a "$OUT/skipped.txt"; continue; };; esac
+  case $m in ader|ader0|aderc) ;; *) [ -e "$KIT/tasks/$t/ader-only" ] && { echo "skip $t in mode $m: ader-only task" | tee -a "$OUT/skipped.txt"; continue; };; esac
   W="$WORK/$t-$m"; "$KIT/prepare.sh" "$t" "$W" >/dev/null
   ID="$t.$m.$rep"; EV="$OUT/$ID.jsonl"; S=$(date +%s.%N); RC=0
   case $m in
-  ader|ader0)
+  ader|ader0|aderc)
     # ader.toml and .ader/ stay out of the checks by being excluded in the workdir's git (like .draht/ in prepare.sh):
     # they are neither a change vs. start nor an untracked stray file, and the saved diff does not contain them.
     # The base commit stays the same for every mode. The run reads the config once at start, so a model that
     # edits ader.toml cannot change its own limits; the exclude hides such an edit from the check, which is acceptable.
     printf 'ader.toml\n.ader/\n' >> "$W/.git/info/exclude"
+    # The graph is written after the start commit and excluded like ader.toml: not a change, not a stray file.
+    if [ "$m" = aderc ]; then
+      printf '.planning/\n' >> "$W/.git/info/exclude"
+      (cd "$W" && "$DRAHT_TOOLS" kg build --quiet > "$OUT/$ID.kg.log" 2>&1) || { echo "draht-tools kg build failed, see $OUT/$ID.kg.log" >&2; exit 1; }
+    fi
     HINT=true; [ "$m" = ader0 ] && HINT=false
     printf '[allow]\nexec = [%s]\n\n[budget]\ntokens = %s\n\n[hooks]\nhint = %s\n' "$EXEC_TOML" "$ADER_TOKENS" "$HINT" > "$W/ader.toml"
     # Per-task fragment: its keys replace the same keys above (B4 sets budget.tokens, which beats ADER_TOKENS).
@@ -90,14 +100,14 @@ for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
   (cd "$W" && timeout 900 "$DRAHT" --no-session --no-mcp --mode json -a --model "$MODEL" --tools "$TOOLS" ${EXTRA[@]+"${EXTRA[@]}"} -p "$(cat "$KIT/tasks/$t/prompt.txt")" > "$EV" 2> "$OUT/$ID.err" < /dev/null);;
   esac
   WALL=$(node -e "console.log((($(date +%s.%N))-($S)).toFixed(1))")
-  CHECK_ENV=(); case $m in ader|ader0) CHECK_ENV=(ADER_SESSION="$EV" ADER_AUDIT="$OUT/$ID.audit.jsonl" ADER_FINAL="$OUT/$ID.out");; esac
+  CHECK_ENV=(); case $m in ader|ader0|aderc) CHECK_ENV=(ADER_SESSION="$EV" ADER_AUDIT="$OUT/$ID.audit.jsonl" ADER_FINAL="$OUT/$ID.out");; esac
   (cd "$W" && env ${CHECK_ENV[@]+"${CHECK_ENV[@]}"} bash "$KIT/tasks/$t/check.sh" > "$OUT/$ID.check" 2>&1); case $? in 0) P=PASS;; 3) P=SCRATCH;; *) P=FAIL;; esac
   (cd "$W" && git add -A >/dev/null 2>&1; git diff --cached --stat start > "$OUT/$ID.diffstat" 2>&1; git diff --cached --binary start > "$OUT/$ID.diff" 2>/dev/null)
-  case $m in ader|ader0) M=$(node "$KIT/lib/metrics-ader.mjs" "$EV");; *) M=$(node "$KIT/lib/metrics.mjs" "$EV");; esac
+  case $m in ader|ader0|aderc) M=$(node "$KIT/lib/metrics-ader.mjs" "$EV");; *) M=$(node "$KIT/lib/metrics.mjs" "$EV");; esac
   # stop column: draht's last stop reason; for ader the exit name when the run did not end normally (budget_exceeded, error, ...), "timeout" on rc 124.
   ROW=$(echo "$M" | RC=$RC node -e 'const r=JSON.parse(require("fs").readFileSync(0));const a=r.exit!==undefined;const stop=a?(process.env.RC==="124"?"timeout":r.exit==="ok"?r.stopReason:r.exit):r.stopReason;console.log([r.turns,r.input,r.cacheRead,r.output,r.costUsd,JSON.stringify(r.toolCalls),r.codemodeFailed,stop].join("\t"))')
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$t" "$m" "$rep" "$P" "$WALL" "$ROW" | tee -a "$OUT/results.tsv"
-  case $m in ader|ader0) printf '%s\t%s\t%s\t%s\n' "$t" "$m" "$rep" "$(node "$KIT/lib/check-cache.mjs" --row "$EV")" >> "$OUT/cache.tsv";; esac
+  case $m in ader|ader0|aderc) printf '%s\t%s\t%s\t%s\n' "$t" "$m" "$rep" "$(node "$KIT/lib/check-cache.mjs" --row "$EV")" >> "$OUT/cache.tsv";; esac
   TOTAL=$(echo "$M" | node -e "console.log(($TOTAL)+JSON.parse(require('fs').readFileSync(0)).costUsd)")
   node -e "process.exit(($TOTAL)>($BUDGET)?1:0)" || { echo "BUDGET STOP: \$$TOTAL > \$$BUDGET" | tee -a "$OUT/meta.txt"; exit 2; }
 done; done; done

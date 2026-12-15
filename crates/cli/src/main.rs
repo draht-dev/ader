@@ -125,7 +125,10 @@ fn run(options: Options) -> ExitCode {
         return fail("cannot install the signal handler");
     }
 
-    let agent = Agent::new(Box::new(client), Box::new(QuickJs));
+    let agent = match Agent::new(Box::new(client), Box::new(QuickJs)).with_code_graph(&root, &config) {
+        Ok(agent) => agent,
+        Err(e) => return fail(format!("cannot register the code graph: {e}")),
+    };
     let task = Task { prompt: &prompt, project_root: &root, config: &config, session: options.session };
     let report = agent.run(&task, &cancel, &mut |event| progress(&event));
     finish(&report, hangup.load(Ordering::Relaxed))

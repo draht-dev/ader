@@ -16,11 +16,12 @@ const FILE_NAME: &str = "ader.toml";
 /// Larger files are refused before they are parsed.
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
-const SECTIONS: &[&str] = &["model", "allow", "budget", "hooks"];
+const SECTIONS: &[&str] = &["model", "allow", "budget", "hooks", "code"];
 const MODEL_KEYS: &[&str] = &["use", "effort", "max_tokens"];
 const ALLOW_KEYS: &[&str] = &["read", "write", "exec"];
 const BUDGET_KEYS: &[&str] = &["max_file_kb", "script_s", "tokens", "declaration_tokens"];
 const HOOKS_KEYS: &[&str] = &["log", "truncate_kb", "hint"];
+const CODE_KEYS: &[&str] = &["graph"];
 /// Valid values of `model.effort`.
 pub const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
@@ -74,6 +75,7 @@ pub struct Config {
     pub allow: Allow,
     pub budget: Budget,
     pub hooks: Hooks,
+    pub code: Code,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -119,6 +121,14 @@ pub struct Hooks {
     pub hint: bool,
 }
 
+/// The code graph behind `tools.code.*` (draht-dev/ader#22).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Code {
+    /// Project-relative path of the `graph.json` that `draht-tools kg build` writes. `None`: the
+    /// default, `.planning/codebase/graph.json`. `code.*` exists only when that file does.
+    pub graph: Option<String>,
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -126,6 +136,7 @@ impl Default for Config {
             allow: Allow { read: vec![".".into()], write: vec![".".into()], exec: Vec::new() },
             budget: Budget { max_file_kb: 1024, script_s: 60, tokens: 200_000, declaration_tokens: 1200 },
             hooks: Hooks { log: true, truncate_kb: 256, hint: true },
+            code: Code::default(),
         }
     }
 }
@@ -206,6 +217,7 @@ impl Config {
                 "model" => src.model(table, &mut config.model)?,
                 "allow" => src.allow(table, &mut config.allow)?,
                 "budget" => src.budget(table, &mut config.budget)?,
+                "code" => src.code(table, &mut config.code)?,
                 _ => src.hooks(table, &mut config.hooks)?,
             }
         }
@@ -250,6 +262,7 @@ fn valid_keys(section: &str) -> &'static [&'static str] {
         "model" => MODEL_KEYS,
         "allow" => ALLOW_KEYS,
         "budget" => BUDGET_KEYS,
+        "code" => CODE_KEYS,
         _ => HOOKS_KEYS,
     }
 }
@@ -365,6 +378,22 @@ impl Source<'_> {
                         "expected a non-negative integer",
                     )
                 })?;
+        }
+        Ok(())
+    }
+
+    fn code(&self, table: &dyn TableLike, out: &mut Code) -> Result<(), ConfigError> {
+        if let Some(item) = table.get("graph") {
+            let raw = self.string(item, "code.graph")?;
+            let normalized = self.relative_path(&raw, item.span(), "code.graph")?;
+            if normalized == "." {
+                return Err(self.error(
+                    item.span(),
+                    Some("code.graph"),
+                    "must name a file, not the project root",
+                ));
+            }
+            out.graph = Some(normalized);
         }
         Ok(())
     }
@@ -491,37 +520,46 @@ impl Source<'_> {
         let mut out = Vec::with_capacity(raw.len());
         for (i, entry) in raw.iter().enumerate() {
             let span = array.and_then(|a| a.get(i)).and_then(|v| v.span());
-            if entry.trim().is_empty() || entry.contains(['\\', '\0']) {
-                return Err(self.error(
-                    span,
-                    Some(field),
-                    format!("path {entry:?} must not be blank or contain \"\\\" or NUL"),
-                ));
-            }
-            let mut parts = Vec::new();
-            for component in Path::new(entry).components() {
-                match component {
-                    Component::Normal(p) => parts.push(p.to_string_lossy().into_owned()),
-                    Component::CurDir => {}
-                    Component::ParentDir => {
-                        return Err(self.error(
-                            span,
-                            Some(field),
-                            format!("path {entry:?} must not contain \"..\""),
-                        ));
-                    }
-                    Component::RootDir | Component::Prefix(_) => {
-                        return Err(self.error(
-                            span,
-                            Some(field),
-                            format!("path {entry:?} must be relative to the project root"),
-                        ));
-                    }
-                }
-            }
-            out.push(if parts.is_empty() { ".".to_string() } else { parts.join("/") });
+            out.push(self.relative_path(entry, span, field)?);
         }
         Ok(out)
+    }
+
+    fn relative_path(
+        &self,
+        entry: &str,
+        span: Option<Range<usize>>,
+        field: &str,
+    ) -> Result<String, ConfigError> {
+        if entry.trim().is_empty() || entry.contains(['\\', '\0']) {
+            return Err(self.error(
+                span,
+                Some(field),
+                format!("path {entry:?} must not be blank or contain \"\\\" or NUL"),
+            ));
+        }
+        let mut parts = Vec::new();
+        for component in Path::new(entry).components() {
+            match component {
+                Component::Normal(p) => parts.push(p.to_string_lossy().into_owned()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    return Err(self.error(
+                        span,
+                        Some(field),
+                        format!("path {entry:?} must not contain \"..\""),
+                    ));
+                }
+                Component::RootDir | Component::Prefix(_) => {
+                    return Err(self.error(
+                        span,
+                        Some(field),
+                        format!("path {entry:?} must be relative to the project root"),
+                    ));
+                }
+            }
+        }
+        Ok(if parts.is_empty() { ".".to_string() } else { parts.join("/") })
     }
 }
 
