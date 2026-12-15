@@ -1,239 +1,339 @@
-//! One catalog for the stable prompt prefix and on-demand discovery. The order of
-//! overloads is significant (e.g. whole-file `fs.read` before a range read).
+//! `api()`: what a script can ask the catalog. Follows draht/packages/codemode/src/discovery.ts
+//! (`answerApi`): a namespace (signatures, or an index of its tool names when it is large), tools
+//! by name (their whole documentation), `{ query, namespace?, limit? }` (a ranked search) and
+//! `{ namespace }`. Names may be written in any spelling (see [`loose`]).
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::LazyLock;
+use std::collections::BTreeSet;
 
 use ader_engine::HostError;
-use serde::Deserialize;
 use serde_json::Value;
 
-use crate::schema::schema_to_type;
+use crate::catalog::{Namespace, ToolCatalog, ToolEntry};
+use crate::ranking::{rank_indices, tool_search_text, SearchDocument};
+use crate::render::{comment, first_sentence, signature, Detail};
 
-const MAX_TYPE_CHARS: usize = 16_000;
-const CHARS_PER_TOKEN: usize = 4;
-const MAX_LOOKUPS: usize = 32;
+const MAX_ARGS: usize = 32;
+const MAX_NAME_BYTES: usize = 256;
+const DEFAULT_SEARCH_LIMIT: usize = 6;
+const MAX_SEARCH_LIMIT: usize = 50;
+/// Search results after this many are one line each.
+const FULL_SEARCH_HITS: usize = 2;
+/// A namespace whose signatures are longer than this many characters is shown as an index.
+const NAMESPACE_BUDGET: usize = 6000;
+/// Namespace instructions longer than this are cut in answers.
+const INSTRUCTIONS_CHARS: usize = 400;
+/// Tools a bare name may mean (`get_me` for `mcp.github.get_me`) are listed up to this many.
+const MAX_NAME_MATCHES: usize = 5;
+const HINT: &str = "// api() takes tool and namespace names, { query, namespace?, limit? } and { namespace }";
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Signature {
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    input_schema: Value,
-    #[serde(default)]
-    output_schema: Value,
+/// A name as models write it: lowercase, `/` and `__` as `.`, characters invalid in
+/// identifiers as `_`, without a leading `tools.`. `GitHub/get_me` is `github.get_me`.
+fn loose(name: &str) -> String {
+    let dotted = name.trim().replace('/', ".").replace("__", ".").to_lowercase();
+    let cleaned: String = dotted
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.') { c } else { '_' })
+        .collect();
+    cleaned.strip_prefix("tools.").map_or_else(|| cleaned.clone(), str::to_owned)
 }
 
-impl Signature {
-    fn render(&self, name: &str) -> String {
-        let description = self.description.trim().replace("*/", "*\\/");
-        let doc = if description.is_empty() { String::new() } else { format!("/** {description} */\n") };
-        let input = schema_to_type(&self.input_schema, MAX_TYPE_CHARS);
-        let output = schema_to_type(&self.output_schema, MAX_TYPE_CHARS);
-        format!("{doc}{name}(args: {input}): Promise<{output}>;")
-    }
-}
-
-type Schemas = BTreeMap<String, Vec<Signature>>;
-
-struct Entry {
-    member: String,
-    lookup: String,
-}
-
-struct Catalog(BTreeMap<String, Entry>);
-
-static BUILTINS: LazyLock<Catalog> = LazyLock::new(|| {
-    let schemas = serde_json::from_str(include_str!("builtins.json")).expect("built-in tool schemas");
-    Catalog::new(schemas)
-});
-
-fn split(name: &str) -> (&str, &str) {
-    name.split_once('.').unwrap_or(("", name))
-}
-
-impl Catalog {
-    fn new(schemas: Schemas) -> Self {
-        Self(
-            schemas
-                .into_iter()
-                .map(|(name, overloads)| {
-                    let (_, method) = split(&name);
-                    let render =
-                        |id: &str| overloads.iter().map(|sig| sig.render(id)).collect::<Vec<_>>().join("\n");
-                    let entry = Entry { member: render(method), lookup: render(&format!("tools.{name}")) };
-                    (name, entry)
-                })
-                .collect(),
-        )
-    }
-
-    /// Like draht's codemodeSection: pay for whole declarations, cheapest per namespace
-    /// first, rotating among namespaces. The index and runtime globals are always present.
-    fn prompt(&self, mut budget: usize) -> String {
-        let mut groups: BTreeMap<&str, Vec<(usize, &str)>> = BTreeMap::new();
-        for (name, entry) in &self.0 {
-            let group = split(name).0;
-            let cost = entry.member.encode_utf16().count().div_ceil(CHARS_PER_TOKEN);
-            groups.entry(group).or_default().push((cost, name));
+/// The spellings of a path that name it: as scripts call it, as the source names it, and each
+/// without a leading `mcp.` (`github.get_me` for `mcp.github.get_me`).
+fn spellings(paths: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for path in paths {
+        let name = loose(path);
+        if let Some(rest) = name.strip_prefix("mcp.") {
+            out.push(rest.to_owned());
         }
-        for queue in groups.values_mut() {
-            queue.sort_unstable();
+        out.push(name);
+    }
+    out
+}
+
+fn tool_spellings(entry: &ToolEntry) -> Vec<String> {
+    let raw =
+        entry.namespace.iter().map(String::as_str).chain([entry.name.as_str()]).collect::<Vec<_>>().join(".");
+    spellings(&[entry.id(), &raw])
+}
+
+fn namespace_spellings(namespace: &Namespace) -> Vec<String> {
+    let raw = namespace.info.path.join(".");
+    let mut paths = vec![namespace.id.as_str(), raw.as_str()];
+    paths.extend(namespace.info.aliases.iter().map(String::as_str));
+    spellings(&paths)
+}
+
+impl ToolCatalog {
+    /// Answers one `api(...)` call. Looking things up does not run them or grant permission.
+    pub fn api(&self, args: &[Value]) -> Result<String, HostError> {
+        if args.len() > MAX_ARGS {
+            return Err(HostError::new(format!("api() accepts at most {MAX_ARGS} arguments")));
         }
-        let mut shown = BTreeSet::new();
-        for round in 0..groups.values().map(Vec::len).max().unwrap_or(0) {
-            for queue in groups.values() {
-                if let Some(&(cost, name)) = queue.get(round) {
-                    if cost <= budget {
-                        budget -= cost;
-                        shown.insert(name);
+        let mut answer = Answer { catalog: self, blocks: Vec::new(), headers: BTreeSet::new() };
+        for arg in args {
+            match arg {
+                Value::Object(object) => {
+                    let query = object.get("query").and_then(Value::as_str).map_or("", str::trim);
+                    let namespace = object.get("namespace").and_then(Value::as_str);
+                    let limit = object
+                        .get("limit")
+                        .and_then(Value::as_f64)
+                        .filter(|n| *n > 0.0)
+                        .map_or(DEFAULT_SEARCH_LIMIT, |n| (n.ceil() as usize).min(MAX_SEARCH_LIMIT));
+                    match (query, namespace) {
+                        ("", None) => answer.blocks.push(HINT.to_owned()),
+                        ("", Some(namespace)) => answer.namespace(namespace),
+                        (query, namespace) => answer.search(query, namespace, limit),
                     }
                 }
-            }
-        }
-        let mut lines = vec![include_str!("declarations.d.ts").to_owned()];
-        let omitted: Vec<_> =
-            self.0.keys().map(String::as_str).filter(|name| !shown.contains(name)).collect();
-        if !omitted.is_empty() {
-            lines.push(format!("// More tools (use api for signatures): {}", omitted.join(", ")));
-        }
-        if !shown.is_empty() {
-            lines.push("declare const tools: {".into());
-            for (group, entries) in groups {
-                let mut members = Vec::new();
-                for (_, name) in entries {
-                    if shown.contains(name) {
-                        let indent = if group.is_empty() { "  " } else { "    " };
-                        members.extend(self.0[name].member.lines().map(|line| format!("{indent}{line}")));
-                    }
+                Value::String(name) if !name.trim().is_empty() && name.len() <= MAX_NAME_BYTES => {
+                    answer.name(name);
                 }
-                if members.is_empty() {
-                    continue;
-                }
-                if !group.is_empty() {
-                    lines.push(format!("  {group}: {{"));
-                }
-                lines.extend(members);
-                if !group.is_empty() {
-                    lines.push("  };".into());
+                _ => {
+                    return Err(HostError::new(format!(
+                        "api() expects tool or namespace names (1–{MAX_NAME_BYTES} bytes) or \
+                         {{ query, namespace?, limit? }}"
+                    )))
                 }
             }
-            lines.push("};".into());
         }
-        lines.join("\n")
+        Ok(answer.blocks.join("\n\n"))
     }
 
-    fn lookup(&self, names: &[Value]) -> Result<String, HostError> {
-        if names.len() > MAX_LOOKUPS {
-            return Err(HostError::new("api() accepts at most 32 names"));
+    fn find_namespaces(&self, name: &str) -> Vec<&Namespace> {
+        let wanted = loose(name);
+        self.namespaces().iter().filter(|n| namespace_spellings(n).contains(&wanted)).collect()
+    }
+
+    /// The tool `name` names by its full path; else every tool whose path ends in it
+    /// (`list` for `notes.list`, `github.get_me` for `mcp.github.get_me`).
+    fn find_tools(&self, name: &str) -> Vec<&ToolEntry> {
+        let wanted = loose(name);
+        let named: Vec<_> = self.entries().iter().filter(|e| tool_spellings(e).contains(&wanted)).collect();
+        if !named.is_empty() {
+            return named;
         }
-        let mut selected = BTreeSet::new();
-        let mut unknown = Vec::new();
-        for arg in names {
-            let Some(raw) = arg.as_str().filter(|s| !s.trim().is_empty() && s.len() <= 256) else {
-                return Err(HostError::new("api() expects tool or namespace names (1–256 bytes)"));
-            };
-            let wanted = raw.trim().to_ascii_lowercase().replace("__", ".").replace('/', ".");
-            let wanted = wanted.strip_prefix("tools.").unwrap_or(&wanted);
-            if let Some((name, _)) = self.0.get_key_value(wanted) {
-                selected.insert(name);
-                continue;
-            }
-            let mut found = false;
-            for name in self.0.keys() {
-                let (group, method) = split(name);
-                if group == wanted || method == wanted {
-                    found = true;
-                    selected.insert(name);
-                }
-            }
-            if !found {
-                unknown.push(format!("// no namespace or tool named {arg}"));
-            }
-        }
-        let answers = selected.into_iter().map(|name| self.0[name].lookup.as_str());
-        Ok(answers.chain(unknown.iter().map(String::as_str)).collect::<Vec<_>>().join("\n"))
+        let suffix = format!(".{wanted}");
+        let matches = |e: &&ToolEntry| tool_spellings(e).iter().any(|s| s.ends_with(&suffix) || *s == wanted);
+        self.entries().iter().filter(matches).take(MAX_NAME_MATCHES).collect()
+    }
+
+    fn tools_under(&self, namespace: &Namespace) -> impl Iterator<Item = &ToolEntry> {
+        let prefix = format!("{}.", namespace.id);
+        self.entries().iter().filter(move |e| e.id().starts_with(&prefix))
+    }
+
+    fn namespace_of(&self, entry: &ToolEntry) -> Option<&Namespace> {
+        self.namespaces().iter().find(|n| n.id == entry.namespace_id())
     }
 }
 
-pub fn declarations(budget: usize) -> String {
-    BUILTINS.prompt(budget)
+/// One `api()` answer: its blocks and the namespace headers already shown.
+struct Answer<'a> {
+    catalog: &'a ToolCatalog,
+    blocks: Vec<String>,
+    headers: BTreeSet<String>,
 }
 
-pub(crate) fn discover(args: &Value) -> Result<Value, HostError> {
-    let names = args["names"].as_array().ok_or_else(|| HostError::new("api() expects names"))?;
-    BUILTINS.lookup(names).map(Value::String)
+fn all_signatures(entry: &ToolEntry, detail: Detail) -> String {
+    let name = format!("tools.{}", entry.id());
+    entry.signatures().map(|sig| signature(&sig, &name, detail)).collect::<Vec<_>>().join("\n")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{exec, fs, FUNCTIONS};
+/// `// <namespace>` and its instructions, the first time an answer mentions the namespace.
+fn header(catalog: &ToolCatalog, headers: &mut BTreeSet<String>, id: &str) -> String {
+    if id.is_empty() || !headers.insert(id.to_owned()) {
+        return String::new();
+    }
+    let title = format!("// {id}");
+    let instructions = catalog
+        .namespaces()
+        .iter()
+        .find(|n| n.id == id)
+        .map(|n| n.info.instructions.split_whitespace().collect::<Vec<_>>().join(" "))
+        .unwrap_or_default();
+    if instructions.is_empty() {
+        return title;
+    }
+    let shown = if instructions.chars().count() > INSTRUCTIONS_CHARS {
+        format!("{}…", instructions.chars().take(INSTRUCTIONS_CHARS).collect::<String>().trim_end())
+    } else {
+        instructions
+    };
+    format!("{title}\n// {}", comment(&shown))
+}
 
-    #[test]
-    fn builtin_names_and_argument_keys_match_the_host() {
-        let schemas: Schemas = serde_json::from_str(include_str!("builtins.json")).unwrap();
-        assert_eq!(schemas.keys().map(String::as_str).collect::<BTreeSet<_>>(), BTreeSet::from(FUNCTIONS));
-        for spec in [fs::READ, fs::WRITE, fs::LIST, fs::RENAME, fs::REMOVE, exec::EXEC] {
-            let keys: BTreeSet<_> = schemas[spec.function]
+impl<'a> Answer<'a> {
+    fn name(&mut self, name: &str) {
+        let namespaces = self.catalog.find_namespaces(name);
+        if !namespaces.is_empty() {
+            for namespace in namespaces {
+                self.namespace_view(namespace);
+            }
+            return;
+        }
+        let tools = self.catalog.find_tools(name);
+        if tools.is_empty() {
+            self.blocks.push(format!("// no namespace or tool named {name:?}; searching instead"));
+            self.search(name, None, DEFAULT_SEARCH_LIMIT);
+        } else {
+            let text: Vec<_> = tools
                 .iter()
-                .flat_map(|sig| sig.input_schema["properties"].as_object().unwrap().keys())
-                .map(String::as_str)
+                .map(|tool| {
+                    let head = header(self.catalog, &mut self.headers, tool.namespace_id());
+                    [head, all_signatures(tool, Detail::Full)]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
                 .collect();
-            assert_eq!(keys, spec.known.iter().copied().collect(), "{}", spec.function);
+            self.blocks.push(text.join("\n"));
         }
     }
 
-    // Adapted from draht's discovery.test.ts: dotted names are actual nested members in ader.
-    #[test]
-    fn namespace_aliases_and_multiple_matches() {
-        let catalog = Catalog::new(
-            serde_json::from_str(
-                r#"{
-            "books.list":[{}], "notes.list":[{}], "notes.read":[{}]
-        }"#,
-            )
-            .unwrap(),
-        );
-        for name in ["notes.list", "Notes/list", "notes__list", "tools.notes.list"] {
-            assert_eq!(
-                catalog.lookup(&[name.into()]).unwrap(),
-                "tools.notes.list(args: unknown): Promise<unknown>;"
-            );
+    fn namespace(&mut self, name: &str) {
+        let namespaces = self.catalog.find_namespaces(name);
+        if namespaces.is_empty() {
+            self.blocks.push(format!("// no namespace named {name:?}"));
         }
-        let both = catalog.lookup(&["list".into(), "notes.list".into()]).unwrap();
-        assert_eq!(both.matches(".list(").count(), 2);
-        assert!(!both.contains(".read("));
-        assert!(catalog.lookup(&["missing".into()]).unwrap().contains("no namespace or tool"));
-        assert!(catalog.lookup(&[true.into()]).is_err());
-        assert!(catalog.lookup(&vec!["list".into(); MAX_LOOKUPS + 1]).is_err());
+        for namespace in namespaces {
+            self.namespace_view(namespace);
+        }
     }
 
-    #[test]
-    fn round_robin_budget_is_stable_across_input_order() {
-        let first = Catalog::new(
-            serde_json::from_str(
-                r#"{
-            "a.long":[{"description":"longer"}], "a.x":[{}], "b.y":[{}], "a.z":[{}]
-        }"#,
-            )
-            .unwrap(),
+    /// A namespace: whole documentation when it fits the budget, else its signatures, else an
+    /// index of its tools.
+    fn namespace_view(&mut self, namespace: &Namespace) {
+        if self.fitting(namespace, Detail::Full) || self.fitting(namespace, Detail::Summary) {
+            return;
+        }
+        let head = header(self.catalog, &mut self.headers, &namespace.id);
+        let prefix = format!("{}.", namespace.id);
+        let tools: Vec<_> = self.catalog.tools_under(namespace).collect();
+        let names: Vec<_> = tools.iter().map(|t| t.id().strip_prefix(&prefix).unwrap_or(t.id())).collect();
+        let examples: Vec<_> = tools.iter().take(2).map(|t| format!("{:?}", t.id())).collect();
+        let note = format!(
+            "// {} tools, called as tools.{}.<name>(args). Signatures, several names at once: api({}); \
+             search: api({{ query: \"what you want to do\", namespace: {:?} }}).",
+            tools.len(),
+            namespace.id,
+            examples.join(", "),
+            namespace.id
         );
-        let second = Catalog::new(
-            serde_json::from_str(
-                r#"{
-            "a.z":[{}], "b.y":[{}], "a.x":[{}], "a.long":[{"description":"longer"}]
-        }"#,
-            )
-            .unwrap(),
-        );
-        let budget = 2 * "x(args: unknown): Promise<unknown>;".len().div_ceil(CHARS_PER_TOKEN);
-        let prompt = first.prompt(budget);
-        assert_eq!(prompt, second.prompt(budget));
-        assert!(prompt.contains("x(args:") && prompt.contains("y(args:"));
-        assert!(!prompt.contains("z(args:") && !prompt.contains("long(args:"));
-        assert!(prompt.contains("a.long, a.z"));
-        assert!(first.prompt(0).contains("a.long, a.x, a.z, b.y"));
+        let block = [head, note, names.join(", ")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>();
+        self.blocks.push(block.join("\n"));
     }
+
+    /// Adds the namespace's tools at `detail` when they fit the budget; whether they did.
+    fn fitting(&mut self, namespace: &Namespace, detail: Detail) -> bool {
+        let mut headers = self.headers.clone();
+        let mut parts = vec![header(self.catalog, &mut headers, &namespace.id)];
+        let mut size = 0;
+        for tool in self.catalog.tools_under(namespace) {
+            let text = all_signatures(tool, detail);
+            size += text.chars().count() + 1;
+            if size > NAMESPACE_BUDGET {
+                return false;
+            }
+            parts.push(text);
+        }
+        self.headers = headers;
+        self.blocks.push(parts.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n"));
+        true
+    }
+
+    /// The best matches: the first few as signatures, the rest one line each. Within a
+    /// namespace small enough to show whole, the namespace with its whole documentation instead:
+    /// as cheap, and a first sentence can leave out what a call must get right.
+    fn search(&mut self, query: &str, namespace: Option<&str>, limit: usize) {
+        let within = namespace.map(|n| self.catalog.find_namespaces(n));
+        if let Some(within) = within.as_ref().filter(|w| !w.is_empty()) {
+            let mut probe = Answer { catalog: self.catalog, blocks: Vec::new(), headers: BTreeSet::new() };
+            if within.iter().all(|n| probe.fitting(n, Detail::Full)) {
+                for n in within {
+                    self.fitting(n, Detail::Full);
+                }
+                return;
+            }
+        }
+        let place = namespace.map_or(String::new(), |n| format!(" in {n}"));
+        let found = match &within {
+            Some(w) if w.is_empty() => Vec::new(),
+            _ => self.rank(query, within.as_deref(), limit),
+        };
+        if found.is_empty() {
+            self.blocks.push(match &within {
+                Some(w) if w.is_empty() => {
+                    format!("// no namespace named {:?}", namespace.unwrap_or_default())
+                }
+                _ => format!("// nothing matches {query:?}{place}"),
+            });
+            return;
+        }
+        let mut lines = vec![format!("// best matches for {query:?}{place}")];
+        for (index, tool) in found.iter().enumerate() {
+            if index < FULL_SEARCH_HITS {
+                let head = header(self.catalog, &mut self.headers, tool.namespace_id());
+                if !head.is_empty() {
+                    lines.push(head);
+                }
+                lines.push(all_signatures(tool, Detail::Hit));
+            } else {
+                lines.push(brief(tool));
+            }
+        }
+        if found.len() > FULL_SEARCH_HITS {
+            lines.push("// full signatures: api(\"<name>\")".into());
+        }
+        self.blocks.push(lines.join("\n"));
+    }
+
+    /// BM25 over names, descriptions, parameters and namespace text. Within namespaces their own
+    /// text is left out: every candidate shares it, so its words would match every tool.
+    fn rank(&self, query: &str, within: Option<&[&Namespace]>, limit: usize) -> Vec<&'a ToolEntry> {
+        let catalog: &'a ToolCatalog = self.catalog;
+        let pool: Vec<&ToolEntry> = match within {
+            None => catalog.entries().iter().collect(),
+            Some(namespaces) => {
+                let mut ids = BTreeSet::new();
+                for namespace in namespaces {
+                    ids.extend(catalog.tools_under(namespace).map(ToolEntry::id));
+                }
+                catalog.entries().iter().filter(|e| ids.contains(e.id())).collect()
+            }
+        };
+        let documents: Vec<_> = pool
+            .iter()
+            .map(|tool| {
+                let text: Vec<_> = tool
+                    .signatures()
+                    .map(|sig| tool_search_text(&sig.description, &sig.input_schema))
+                    .collect();
+                let namespace_text = match within {
+                    None => catalog
+                        .namespace_of(tool)
+                        .map(|n| format!("{} {} {}", n.id, n.info.description, n.info.instructions)),
+                    Some(_) => None,
+                };
+                SearchDocument { name: tool.id().replace('.', "__"), text: text.join(" "), namespace_text }
+            })
+            .collect();
+        rank_indices(query, &documents, limit).into_iter().map(|i| pool[i]).collect()
+    }
+}
+
+/// A search hit past the first few: `name(a, b?) — summary`.
+fn brief(tool: &ToolEntry) -> String {
+    let schema = &tool.input_schema;
+    let required: BTreeSet<_> =
+        schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let mut names: Vec<_> = schema["properties"].as_object().into_iter().flat_map(|p| p.keys()).collect();
+    names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    let params: Vec<_> = names
+        .into_iter()
+        .map(|n| if required.contains(n.as_str()) { n.clone() } else { format!("{n}?") })
+        .collect();
+    format!("{}({}) — {}", tool.id(), params.join(", "), first_sentence(tool.description.trim()))
 }

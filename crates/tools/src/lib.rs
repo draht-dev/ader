@@ -6,16 +6,23 @@
 //! can do anything the user can.
 
 mod args;
+mod catalog;
 mod discovery;
 mod exec;
 mod fs;
 mod gitconfig;
+mod names;
 mod paths;
+mod prefix;
+mod ranking;
+mod render;
 mod schema;
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use ader_config::Config;
 use ader_engine::{CallContext, Host, HostError};
@@ -27,10 +34,18 @@ use crate::exec::{ExecEnv, Program, SpillBudget, DEFAULT_SPILL_BUDGET};
 use crate::fs::FileLimit;
 use crate::paths::Sandbox;
 
-pub use discovery::declarations;
+pub use catalog::{
+    CatalogBuilder, CatalogError, Namespace, NamespaceInfo, Signature, Source, ToolCatalog, ToolEntry,
+};
+pub use ranking::{rank_documents, tokenize, tool_search_text, SearchDocument};
 pub use schema::schema_to_type;
 
-const FUNCTIONS: [&str; 6] = ["fs.read", "fs.write", "fs.remove", "fs.rename", "fs.list", "exec"];
+/// Runs the tools of one [`Source`] that is not built in. Registered with [`ToolHost::with_provider`]
+/// next to the entries it serves in the catalog. A provider is called directly, not through the
+/// hook pipeline: it owns its policy, redaction and audit.
+pub trait ToolProvider: Send + Sync {
+    fn call(&self, tool: &ToolEntry, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError>;
+}
 
 /// `stdout` and `stderr` are cut separately; stderr's keys carry a `stderr_` prefix.
 const EXEC_TRUNCATE: [TruncateField<'static>; 2] =
@@ -42,6 +57,8 @@ pub struct ToolHost {
     limit: FileLimit,
     programs: Vec<Program>,
     spill: SpillBudget,
+    catalog: Arc<ToolCatalog>,
+    providers: BTreeMap<Source, Arc<dyn ToolProvider>>,
 }
 
 impl ToolHost {
@@ -69,6 +86,8 @@ impl ToolHost {
             limit: FileLimit { kb: config.budget.max_file_kb },
             programs,
             spill: SpillBudget::new(DEFAULT_SPILL_BUDGET),
+            catalog: ToolCatalog::builtin(),
+            providers: BTreeMap::new(),
         })
     }
 
@@ -77,6 +96,25 @@ impl ToolHost {
     pub fn with_spill_budget(mut self, bytes: u64) -> Self {
         self.spill = SpillBudget::new(bytes);
         self
+    }
+
+    /// Replaces the tools scripts can call (default: the built-in ones). The same catalog should
+    /// render the prompt prefix, so what the model is told is what can be called.
+    #[must_use]
+    pub fn with_catalog(mut self, catalog: Arc<ToolCatalog>) -> Self {
+        self.catalog = catalog;
+        self
+    }
+
+    /// Runs the catalog's tools of `source`.
+    #[must_use]
+    pub fn with_provider(mut self, source: Source, provider: Arc<dyn ToolProvider>) -> Self {
+        self.providers.insert(source, provider);
+        self
+    }
+
+    pub fn catalog(&self) -> &Arc<ToolCatalog> {
+        &self.catalog
     }
 
     /// Why the audit log is off for this run, if it is. The caller can report it once.
@@ -92,21 +130,45 @@ impl ToolHost {
 
 impl Host for ToolHost {
     fn functions(&self) -> Vec<String> {
-        FUNCTIONS.iter().map(|f| (*f).to_owned()).collect()
+        self.catalog.ids()
     }
 
     fn call(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError> {
+        // A discovery global, not another callable under `tools` or a provider tool.
+        if function == "api" {
+            return self.pipeline.run(
+                &Call { function, log_args: Value::Null, truncate: &[] },
+                || Ok(()),
+                |_| Ok(()),
+                |()| {
+                    let names =
+                        args["names"].as_array().ok_or_else(|| HostError::new("api() expects names"))?;
+                    self.catalog.api(names).map(Value::String)
+                },
+            );
+        }
+        let Some(entry) = self.catalog.get(function) else {
+            return Err(HostError::new(format!(
+                "unknown host function `{function}`. Available: {}",
+                self.catalog.ids().join(", ")
+            )));
+        };
+        if entry.source != Source::Builtin {
+            return match self.providers.get(&entry.source) {
+                Some(provider) => provider.call(entry, args, ctx),
+                None => Err(HostError::new(format!("no provider is registered for `{function}`"))),
+            };
+        }
+        self.call_builtin(function, args, ctx)
+    }
+}
+
+impl ToolHost {
+    fn call_builtin(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError> {
         let sb = &self.sandbox;
         let limit = self.limit;
         let call = |spec: &Spec, truncate| Call { function, log_args: args::log_args(spec, &args), truncate };
         match function {
-            // A discovery global, not another callable under `tools` or a provider tool.
-            "api" => self.pipeline.run(
-                &Call { function, log_args: Value::Null, truncate: &[] },
-                || Ok(()),
-                |_| Ok(()),
-                |()| discovery::discover(&args),
-            ),
             "fs.read" => self.pipeline.run(
                 &call(&fs::READ, &[]),
                 || fs::read_policy(sb, &args),
@@ -151,29 +213,47 @@ impl Host for ToolHost {
                     |r| exec::body(r, &env, ctx),
                 )
             }
-            other => Err(HostError::new(format!(
-                "unknown host function `{other}`. Available: {}",
-                FUNCTIONS.join(", ")
-            ))),
+            other => Err(HostError::new(format!("`{other}` has no built-in implementation"))),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     #[test]
     fn declarations_name_every_host_function() {
         let dir = tempfile::tempdir().unwrap();
         let host = ToolHost::new(dir.path().to_path_buf(), &Config::default(), Redactor::default()).unwrap();
-        let text = declarations(Config::default().budget.declaration_tokens);
+        let text = host.catalog().declarations(Config::default().budget.declaration_tokens);
         for name in host.functions() {
             let method = name.rsplit('.').next().unwrap_or(&name);
             assert!(text.contains(&format!("{method}(args")), "{name} is not declared");
             if let Some((object, _)) = name.split_once('.') {
                 assert!(text.contains(&format!("{object}: {{")), "{object} is not declared");
             }
+        }
+    }
+
+    #[test]
+    fn builtin_names_and_argument_keys_match_the_host() {
+        let catalog = ToolCatalog::builtin();
+        let ids: BTreeSet<_> = catalog.ids().into_iter().collect();
+        let expected = ["fs.read", "fs.write", "fs.remove", "fs.rename", "fs.list", "exec"];
+        assert_eq!(ids, expected.iter().map(|s| (*s).to_owned()).collect());
+        for spec in [fs::READ, fs::WRITE, fs::LIST, fs::RENAME, fs::REMOVE, exec::EXEC] {
+            let entry = catalog.get(spec.function).unwrap();
+            let keys: BTreeSet<_> = entry
+                .signatures()
+                .flat_map(|sig| {
+                    sig.input_schema["properties"].as_object().unwrap().keys().cloned().collect::<Vec<_>>()
+                })
+                .collect();
+            let known: BTreeSet<_> = spec.known.iter().map(|k| (*k).to_owned()).collect();
+            assert_eq!(keys, known, "{}", spec.function);
         }
     }
 }

@@ -14,7 +14,7 @@ use ader_hooks::{env_secrets, now_rfc3339, state_dir, BudgetState, Redactor, Tok
 use ader_llm::{
     cost_usd, LlmError, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage,
 };
-use ader_tools::ToolHost;
+use ader_tools::{Source, ToolCatalog, ToolHost, ToolProvider};
 use serde_json::{json, Value};
 
 use crate::prompt::{Prefix, TOOL_NAME};
@@ -112,6 +112,8 @@ pub struct Agent {
     engine: Box<dyn Engine>,
     redactor: Redactor,
     spill_allowance: u64,
+    catalog: Arc<ToolCatalog>,
+    providers: Vec<(Source, Arc<dyn ToolProvider>)>,
 }
 
 #[derive(Default)]
@@ -147,7 +149,29 @@ impl Agent {
     /// Redacts the values of secret-looking environment variables, in tool output and in the
     /// session log.
     pub fn new(provider: Box<dyn Provider>, engine: Box<dyn Engine>) -> Self {
-        Self { provider, engine, redactor: Redactor::new(env_secrets()), spill_allowance: SPILL_ALLOWANCE }
+        Self {
+            provider,
+            engine,
+            redactor: Redactor::new(env_secrets()),
+            spill_allowance: SPILL_ALLOWANCE,
+            catalog: ToolCatalog::builtin(),
+            providers: Vec::new(),
+        }
+    }
+
+    /// The tools of this agent's tasks. One catalog renders the prompt prefix and decides what
+    /// scripts can call, so register extra namespaces (MCP, code graph) here.
+    #[must_use]
+    pub fn with_catalog(mut self, catalog: Arc<ToolCatalog>) -> Self {
+        self.catalog = catalog;
+        self
+    }
+
+    /// Runs the catalog's tools of `source` that are not built in.
+    #[must_use]
+    pub fn with_provider(mut self, source: Source, provider: Arc<dyn ToolProvider>) -> Self {
+        self.providers.push((source, provider));
+        self
     }
 
     pub fn with_redactor(mut self, redactor: Redactor) -> Self {
@@ -165,7 +189,7 @@ impl Agent {
     /// provider or script behaviour.
     pub fn run(&self, task: &Task, cancel: &AtomicBool, on_event: &mut dyn FnMut(Event)) -> Report {
         let started = Instant::now();
-        let prefix = Prefix::new(task.config);
+        let prefix = Prefix::with_catalog(task.config, &self.catalog);
         let model = model_id(&task.config.model.use_).to_owned();
 
         // Everything ader keeps in the project goes through `state_dir`, which refuses a
@@ -258,7 +282,10 @@ impl Agent {
     ) -> Finish {
         let config = task.config;
         let host = match ToolHost::new(task.project_root.to_path_buf(), config, self.redactor.clone()) {
-            Ok(host) => Arc::new(host),
+            Ok(host) => {
+                let host = host.with_catalog(self.catalog.clone());
+                Arc::new(self.providers.iter().fold(host, |h, (s, p)| h.with_provider(s.clone(), p.clone())))
+            }
             Err(e) => {
                 return Finish::error(
                     String::new(),

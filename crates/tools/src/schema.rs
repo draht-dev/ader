@@ -20,16 +20,19 @@ pub fn schema_to_type(schema: &Value, max_chars: usize) -> String {
     "unknown".into()
 }
 
-fn resolve<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
-    if reference == "#" {
-        return Some(root);
+/// The subschema a local `$ref` (`#`, `#/$defs/Item`) names in `root`; `None` for remote
+/// references, references that name nothing and targets that are not a schema. Pointer segments
+/// are URI-decoded and unescaped (`~1` is `/`, `~0` is `~`).
+pub(crate) fn resolve<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
+    if reference != "#" && !reference.starts_with("#/") {
+        return None;
     }
     let mut node = root;
-    for part in reference.strip_prefix("#/")?.split('/') {
+    for part in reference.get(2..).unwrap_or_default().split('/').filter(|p| !p.is_empty()) {
         let key = percent_decode_str(part).decode_utf8().ok()?.replace("~1", "/").replace("~0", "~");
-        node = node.get(key)?;
+        node = node.as_object()?.get(&key)?;
     }
-    Some(node)
+    (node.is_object() || node.is_boolean()).then_some(node)
 }
 
 fn union(types: impl Iterator<Item = String>) -> String {

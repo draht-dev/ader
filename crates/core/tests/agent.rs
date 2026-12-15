@@ -11,8 +11,10 @@ use std::time::Duration;
 use ader_config::Config;
 use ader_core::{tool_description, Agent, Event, Exit, Prefix, Report, Task, CODEMODE, HINT};
 use ader_engine::QuickJs;
+use ader_engine::{CallContext, HostError};
 use ader_hooks::Redactor;
 use ader_llm::{LlmError, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage};
+use ader_tools::{CatalogBuilder, NamespaceInfo, Source, ToolCatalog, ToolEntry, ToolProvider};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
@@ -84,6 +86,7 @@ struct Harness {
     config: Config,
     redactor: Option<Redactor>,
     spill_allowance: Option<u64>,
+    tools: Option<(Arc<ToolCatalog>, Arc<dyn ToolProvider>)>,
 }
 
 struct Run {
@@ -99,6 +102,7 @@ impl Harness {
             config: Config::default(),
             redactor: None,
             spill_allowance: None,
+            tools: None,
         }
     }
 
@@ -119,6 +123,9 @@ impl Harness {
         }
         if let Some(bytes) = self.spill_allowance {
             agent = agent.with_spill_allowance(bytes);
+        }
+        if let Some((catalog, provider)) = &self.tools {
+            agent = agent.with_catalog(catalog.clone()).with_provider(Source::Mcp, provider.clone());
         }
         let task = Task { prompt: "do the task", project_root: self.path(), config: &self.config, session };
         let mut events = Vec::new();
@@ -1068,4 +1075,121 @@ fn scripts_of_one_task_share_a_spill_allowance_that_resets_per_task() {
 
     let run = h.run(replies());
     assert!(note(&run, 1).contains("Full output: .ader/tmp/"), "{}", note(&run, 1));
+}
+
+/// `value` as JSON text with every object's keys in reverse order. Parsing it back gives the
+/// schema as a server that writes its keys in another order would send it. serde_json keeps
+/// parsed keys sorted unless its `preserve_order` feature is on somewhere in the build; the
+/// renderers sort explicitly, so the result is the same either way.
+fn written_backwards(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let members: Vec<_> = map
+                .iter()
+                .rev()
+                .map(|(k, v)| format!("{}:{}", Value::from(k.as_str()), written_backwards(v)))
+                .collect();
+            format!("{{{}}}", members.join(","))
+        }
+        Value::Array(items) => {
+            format!("[{}]", items.iter().map(written_backwards).collect::<Vec<_>>().join(","))
+        }
+        other => other.to_string(),
+    }
+}
+
+fn reparsed(value: &Value) -> Value {
+    serde_json::from_str(&written_backwards(value)).unwrap()
+}
+
+fn github_schema(i: usize) -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "zeta": {"type": "integer", "minimum": 1, "description": "Last"},
+            "alpha": {"$ref": "#/$defs/Item"},
+            "mode": {"enum": ["a", "b", i.to_string()]},
+        },
+        "required": ["alpha"],
+        "$defs": {"Item": {"type": "object", "properties": {"id": {"type": "string"}, "n": {"type": "number"}}}}
+    })
+}
+
+/// Built-ins plus twelve MCP tools; `shuffled` registers them in reverse order with every schema
+/// written in the opposite key order.
+fn catalog_with_mcp(shuffled: bool) -> Arc<ToolCatalog> {
+    let mut tools: Vec<_> = (0..12)
+        .map(|i| {
+            let schema = if shuffled { reparsed(&github_schema(i)) } else { github_schema(i) };
+            ToolEntry::new(
+                &["mcp", if i % 2 == 0 { "github" } else { "dev-radius" }],
+                &format!("tool_{i}"),
+                Source::Mcp,
+            )
+            .description(&format!("Does thing {i}."))
+            .input_schema(schema.clone())
+            .output_schema(schema)
+        })
+        .collect();
+    if shuffled {
+        tools.reverse();
+    }
+    let mut builder = CatalogBuilder::with_builtins();
+    builder.add_namespace(NamespaceInfo::new(&["mcp", "github"]).description("GitHub"));
+    for tool in tools {
+        builder.add_tool(tool);
+    }
+    Arc::new(builder.build().unwrap())
+}
+
+#[test]
+fn the_prefix_is_byte_identical_for_shuffled_registration_and_permuted_schema_keys() {
+    let (a, b) = (catalog_with_mcp(false), catalog_with_mcp(true));
+    // Not vacuous: the shuffled catalog was fed schemas written in the opposite key order.
+    let schema = github_schema(0);
+    assert_ne!(written_backwards(&schema), schema.to_string());
+    for declaration_tokens in [0, 100, 1200, 50_000] {
+        let mut config = Config::default();
+        config.budget.declaration_tokens = declaration_tokens;
+        let (pa, pb) = (Prefix::with_catalog(&config, &a), Prefix::with_catalog(&config, &b));
+        assert_eq!(pa.system, pb.system, "budget {declaration_tokens}");
+        assert_eq!(pa.tool, pb.tool);
+        assert_eq!(pa.hash, pb.hash, "budget {declaration_tokens}");
+        assert_eq!(pa.hash.len(), 64);
+    }
+    // A different tool set is a different prefix.
+    assert_ne!(Prefix::with_catalog(&Config::default(), &a).hash, Prefix::new(&Config::default()).hash);
+}
+
+struct Echo;
+
+impl ToolProvider for Echo {
+    fn call(&self, tool: &ToolEntry, args: Value, _ctx: &CallContext<'_>) -> Result<Value, HostError> {
+        Ok(json!({"tool": tool.id(), "args": args}))
+    }
+}
+
+#[test]
+fn an_extra_namespace_is_in_the_prefix_discoverable_and_callable_without_changing_the_prefix() {
+    let mut h = Harness::new();
+    h.config.budget.declaration_tokens = 0;
+    let catalog = catalog_with_mcp(false);
+    h.tools = Some((catalog.clone(), Arc::new(Echo)));
+    let prefix = Prefix::with_catalog(&h.config, &catalog);
+    assert!(prefix.system[0].text.contains("mcp.dev_radius.tool_1"));
+    let code = "return [Object.keys(tools.mcp), await tools.mcp.dev_radius.tool_1({ alpha: { id: 'x' } }), \
+                await api({ query: 'thing 4', limit: 1 }), await api('dev-radius').then(t => t.includes('tools.mcp.dev_radius.tool_3('))]";
+    let run = h.run(vec![ok(script("t1", code)), ok(done("ok"))]);
+    assert_eq!(run.report.scripts_failed, 0, "{:?}", run.report);
+    for request in &run.requests {
+        assert_eq!(request.system, prefix.system);
+        assert_eq!(request.tool, prefix.tool);
+    }
+    let output = last_tool_results(&run.requests[1])[0].1;
+    let (_, json) = output.split_once('\n').unwrap();
+    let result: Value = serde_json::from_str(json).unwrap();
+    assert_eq!(result[0], json!(["dev_radius", "github"]));
+    assert_eq!(result[1], json!({"tool": "mcp.dev_radius.tool_1", "args": {"alpha": {"id": "x"}}}));
+    assert!(result[2].as_str().unwrap().contains("tools.mcp.github.tool_4("));
+    assert_eq!(result[3], true);
 }
