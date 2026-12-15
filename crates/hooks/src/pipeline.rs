@@ -490,8 +490,7 @@ fn write_spill(bytes: &[u8], size: u64, spills: &TaskSpills, stop: &dyn Fn() -> 
     match written {
         Ok(()) => Ok(path),
         Err(e) => {
-            drop(file);
-            if spills.remove_file(&path) {
+            if spills.remove_file(&path, &file) {
                 spills.budget().release(size);
             }
             Err(e)

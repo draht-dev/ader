@@ -418,8 +418,8 @@ impl<'a> Stream<'a> {
             }
         }
         if !fits {
-            // Space still held by a file that could not be deleted stays charged.
-            let removed = self.spill.take().is_none_or(|(_, path)| self.files.remove_file(&path));
+            // Space still held by a file that survives (undeletable, linked or moved) stays charged.
+            let removed = self.spill.take().is_none_or(|(file, path)| self.files.remove_file(&path, &file));
             let held = std::mem::take(&mut self.reserved);
             if removed {
                 budget.release(held);

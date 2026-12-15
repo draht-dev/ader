@@ -56,3 +56,72 @@ fn converted_text_shares_the_budget_across_parallel_calls() {
     assert!(sizes.iter().sum::<u64>() <= 5000, "{sizes:?}");
     assert_eq!(sizes.len(), 2, "{sizes:?}");
 }
+
+/// Runs `sh -c script` in a project whose spill budget is 4096 bytes and truncation 1 KiB;
+/// the script runs while the first `exec` is streaming.
+fn exec_sh(host: &ToolHost, script: &str) -> serde_json::Value {
+    let cancel = AtomicBool::new(false);
+    let ctx = CallContext::new(Instant::now() + Duration::from_secs(30), &cancel);
+    host.call("exec", json!({"cmd": "sh", "args": ["-c", script]}), &ctx).unwrap()
+}
+
+fn sh_host(dir: &std::path::Path) -> ToolHost {
+    let mut config = Config::default();
+    config.allow.exec = vec!["sh".into()];
+    config.hooks.truncate_kb = 1;
+    ToolHost::new(dir.to_owned(), &config, Redactor::default()).unwrap().with_spill_budget(4096)
+}
+
+/// 2048 bytes make a spill, `tamper` runs while it is open, then output that exhausts the budget
+/// makes the stream delete it.
+fn tampered_script(tamper: &str) -> String {
+    format!(
+        "head -c 2048 /dev/zero | tr '\\000' x; sleep 0.5; f=$(ls .ader/tmp/*/out-*); {tamper}; \
+         head -c 8192 /dev/zero | tr '\\000' x"
+    )
+}
+
+fn bytes_on_disk(host: &ToolHost) -> u64 {
+    let dir = host.spills().path().unwrap().parent().unwrap().to_owned();
+    fn sum(dir: &std::path::Path) -> u64 {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .map(
+                |e| {
+                    if e.file_type().unwrap().is_dir() {
+                        sum(&e.path())
+                    } else {
+                        e.metadata().unwrap().len()
+                    }
+                },
+            )
+            .sum()
+    }
+    sum(&dir)
+}
+
+#[test]
+fn a_hard_linked_spill_is_not_refunded_when_the_stream_deletes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = sh_host(dir.path());
+    exec_sh(&host, &tampered_script("ln \"$f\" \"$f.link\""));
+    // The link keeps 2048 bytes: a second 4096-byte spill must not fit.
+    let second = exec_sh(&host, "head -c 4096 /dev/zero | tr '\\000' x");
+    assert_eq!(second["truncated"], true, "{second}");
+    assert!(bytes_on_disk(&host) <= 4096, "{} bytes on disk", bytes_on_disk(&host));
+}
+
+#[test]
+fn a_renamed_and_replaced_spill_keeps_its_bytes_charged_and_the_replacement_alive() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = sh_host(dir.path());
+    exec_sh(&host, &tampered_script("mv \"$f\" \"$f.kept\"; echo foreign > \"$f\""));
+    let spill_dir = host.spills().path().unwrap().to_owned();
+    let names: Vec<_> = fs::read_dir(&spill_dir).unwrap().map(|e| e.unwrap().path()).collect();
+    let replacement = names.iter().find(|p| p.extension().is_none_or(|e| e != "kept")).unwrap();
+    assert_eq!(fs::read_to_string(replacement).unwrap(), "foreign\n", "{names:?}");
+    let second = exec_sh(&host, "head -c 4096 /dev/zero | tr '\\000' x");
+    assert_eq!(second["truncated"], true, "{second}");
+    assert!(bytes_on_disk(&host) <= 4096 + 8, "{} bytes on disk", bytes_on_disk(&host));
+}

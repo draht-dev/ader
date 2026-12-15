@@ -106,6 +106,7 @@ impl TokenBudget {
 mod tests {
     use std::cell::RefCell;
     use std::fs;
+    use std::path::Path;
 
     use super::*;
 
@@ -293,9 +294,9 @@ mod tests {
         assert!(spills.budget().reserve(size as u64), "the reservation was given back");
     }
 
-    /// A missing pathname does not prove the bytes are gone: the file may live on under another name.
-    #[test]
-    fn a_renamed_spill_file_keeps_its_reservation_when_the_spill_is_stopped() {
+    /// Stops a provider-result spill on its third piece, after `tamper(spill, project)` changed what
+    /// the spill's name refers to. Returns the task's spills, its budget and the result's size.
+    fn stopped_spill_after(tamper: impl Fn(&Path, &Path)) -> (TaskSpills, u64, usize, tempfile::TempDir) {
         use std::cell::Cell;
 
         let dir = tempfile::tempdir().unwrap();
@@ -309,28 +310,73 @@ mod tests {
             polls.set(polls.get() + 1);
             if polls.get() == 3 {
                 let file = fs::read_dir(spills.path().unwrap()).unwrap().next().unwrap().unwrap().path();
-                fs::rename(&file, file.with_file_name("kept.txt")).unwrap();
+                tamper(&file, dir.path());
             }
             polls.get() > 3
         };
         let err = truncate_field_until(&mut v, "s", "", 1024, &spills, &stop).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+        (spills, budget, size, dir)
+    }
+
+    /// A missing or replaced pathname does not prove the bytes are gone: they may live on under
+    /// another name, so the reservation stays.
+    fn assert_reservation_kept(spills: &TaskSpills, budget: u64, size: usize) {
+        assert!(!spills.budget().reserve(budget - size as u64 + 1), "the surviving bytes were refunded");
+        assert!(spills.budget().reserve(budget - size as u64));
+    }
+
+    #[test]
+    fn a_spill_renamed_in_the_task_directory_keeps_its_reservation_when_stopped() {
+        let (spills, budget, size, _dir) =
+            stopped_spill_after(|file, _| fs::rename(file, file.with_file_name("kept.txt")).unwrap());
         assert_eq!(
             fs::read_dir(spills.path().unwrap()).unwrap().count(),
             1,
             "the renamed file is still there"
         );
-        assert!(!spills.budget().reserve(budget - size as u64 + 1), "the renamed file's bytes were refunded");
-        assert!(spills.budget().reserve(budget - size as u64));
+        assert_reservation_kept(&spills, budget, size);
+    }
+
+    #[test]
+    fn a_spill_moved_elsewhere_keeps_its_reservation_when_stopped() {
+        let elsewhere = tempfile::tempdir().unwrap();
+        let (spills, budget, size, _dir) =
+            stopped_spill_after(|file, _| fs::rename(file, elsewhere.path().join("moved.txt")).unwrap());
+        assert!(elsewhere.path().join("moved.txt").exists());
+        assert_reservation_kept(&spills, budget, size);
+    }
+
+    #[test]
+    fn a_hard_linked_spill_keeps_its_reservation_when_stopped() {
+        let elsewhere = tempfile::tempdir().unwrap();
+        let (spills, budget, size, _dir) =
+            stopped_spill_after(|file, _| fs::hard_link(file, elsewhere.path().join("link.txt")).unwrap());
+        assert!(elsewhere.path().join("link.txt").exists());
+        assert_reservation_kept(&spills, budget, size);
+    }
+
+    #[test]
+    fn a_replaced_spill_name_is_not_deleted_and_the_reservation_stays_when_stopped() {
+        let (spills, budget, size, _dir) = stopped_spill_after(|file, _| {
+            fs::rename(file, file.with_file_name("kept.txt")).unwrap();
+            fs::write(file, "not ours").unwrap();
+        });
+        let names: Vec<_> =
+            fs::read_dir(spills.path().unwrap()).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        let replacement = names.iter().find(|p| p.file_name().unwrap() != "kept.txt").unwrap();
+        assert_eq!(fs::read_to_string(replacement).unwrap(), "not ours");
+        assert_reservation_kept(&spills, budget, size);
     }
 
     #[test]
     fn remove_file_does_not_count_a_missing_name_as_gone() {
         let dir = tempfile::tempdir().unwrap();
         let spills = TaskSpills::new(dir.path());
-        let (_file, rel) = spills.create_file().unwrap();
-        assert!(spills.remove_file(&rel));
-        assert!(!spills.remove_file(&rel));
+        let (file, rel) = spills.create_file().unwrap();
+        assert!(spills.remove_file(&rel, &file));
+        assert!(!spills.remove_file(&rel, &file));
     }
 
     #[test]

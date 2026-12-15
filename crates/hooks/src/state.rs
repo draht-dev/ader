@@ -4,7 +4,7 @@ use std::collections::hash_map::RandomState;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -148,15 +148,24 @@ impl TaskSpills {
         Ok((file, rel.to_string_lossy().into_owned()))
     }
 
-    /// Deletes a file of this task; whether it is gone, so a caller refunds its budget only then.
-    pub fn remove_file(&self, relative: &str) -> bool {
+    /// Deletes the spill `file` (opened by `create_file`) that `relative` named; true only when its
+    /// bytes are provably gone, so a caller refunds its budget only then.
+    ///
+    /// The name is unlinked only while it still refers to `file`'s inode: a program may have renamed
+    /// the spill and put a file of its own there, which is not ours to delete. After the unlink the
+    /// descriptor must report no link left; a hard link, a rename, a move or a failed deletion keeps
+    /// the bytes on disk, so the reservation stays.
+    pub fn remove_file(&self, relative: &str, file: &File) -> bool {
         let path = self.root.join(relative);
         if self.relative_path(&path).is_none() || self.path().is_err() {
             return false;
         }
-        // A missing name proves nothing about the bytes: the file may live on under another name
-        // (a program renamed it), so only a deletion that happened here counts.
-        fs::remove_file(path).is_ok()
+        let Ok(ours) = file.metadata() else { return false };
+        match fs::symlink_metadata(&path) {
+            Ok(named) if named.dev() == ours.dev() && named.ino() == ours.ino() => {}
+            _ => return false,
+        }
+        fs::remove_file(&path).is_ok() && file.metadata().is_ok_and(|after| after.nlink() == 0)
     }
 
     /// The space all spill files of this task share.
