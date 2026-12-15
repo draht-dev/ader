@@ -31,6 +31,11 @@ const EXIT_HANGUP: i32 = 129;
 const MAX_ERROR_LINE_CHARS: usize = 300;
 
 fn main() -> ExitCode {
+    // The sandbox helper roles are this binary started again; they must not see the normal
+    // argument parsing, config or signal handling.
+    if let Some(code) = ader_sandbox::dispatch(std::env::args_os()) {
+        return code;
+    }
     // Nothing but argument parsing happens before this match, so `--version` and `--help`
     // never touch config, TLS or the script engine.
     let options = match args::parse(std::env::args_os().skip(1)) {
@@ -102,12 +107,15 @@ fn run(options: Options) -> ExitCode {
 
     let root = options.root.unwrap_or_else(|| PathBuf::from("."));
     let root = std::path::absolute(&root).unwrap_or(root);
-    let global = ader_config::global_config_file(|name| std::env::var_os(name));
+    let global = match ader_config::global_config_file(|name| std::env::var_os(name)) {
+        Ok(global) => global,
+        Err(e) => return die(mode, USAGE_ERROR, &e, &e),
+    };
     let mut config = match Config::load_layered(global.as_deref(), &root) {
         Ok(config) => config,
-        // A project file that loosens the global one is a usage error; one that cannot be read
-        // or parsed keeps exit 1.
-        Err(e) => return die(mode, if e.loosens { USAGE_ERROR } else { 1 }, &e, &e),
+        // A project file that loosens the global one, or a global file that cannot be looked up, is a
+        // usage error; one that cannot be read or parsed keeps exit 1.
+        Err(e) => return die(mode, if e.loosens || e.global_lookup { USAGE_ERROR } else { 1 }, &e, &e),
     };
     // The merge compared names; this compares the paths they resolve to (symlinks).
     if let Err(message) = ToolHost::check_floor(&root, &config) {
