@@ -248,3 +248,22 @@ impl Sink<'_> {
         (self.f)(ev);
     }
 }
+
+/// `text` with every secret (and its whitespace-trimmed form) replaced by `[redacted]`. Error
+/// bodies come from the server, which can echo request headers back.
+pub(crate) fn redact_secrets(text: &str, secrets: &[String]) -> String {
+    let mut forms: Vec<&str> =
+        secrets.iter().flat_map(|s| [s.as_str(), s.trim()]).filter(|s| !s.is_empty()).collect();
+    forms.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    forms.dedup();
+    let mut out = text.to_owned();
+    for s in forms {
+        out = out.replace(s, "[redacted]");
+    }
+    out
+}
+
+/// The values to remove from errors for a credential as the environment held it.
+pub(crate) fn secret_forms(raw: &str) -> Vec<String> {
+    vec![raw.to_owned(), raw.trim().to_owned()]
+}

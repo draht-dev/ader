@@ -100,12 +100,26 @@ pub fn is_secret_name(name: &str) -> bool {
     ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|word| upper.contains(word))
 }
 
+/// The values of the secret-looking variables among `vars`, each also in its whitespace-trimmed
+/// form: a key set with a trailing newline is sent trimmed, so the untrimmed value never matches.
+fn secret_values(vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> Vec<String> {
+    let mut out = Vec::new();
+    for (name, value) in vars {
+        let (Some(name), Ok(value)) = (name.to_str(), value.into_string()) else { continue };
+        if !is_secret_name(name) {
+            continue;
+        }
+        if value.trim() != value {
+            out.push(value.trim().to_owned());
+        }
+        out.push(value);
+    }
+    out
+}
+
 /// Values of the secret-looking variables of this process.
 pub fn env_secrets() -> Vec<String> {
-    std::env::vars_os()
-        .filter(|(name, _)| name.to_str().is_some_and(is_secret_name))
-        .filter_map(|(_, value)| value.into_string().ok())
-        .collect()
+    secret_values(std::env::vars_os())
 }
 
 #[cfg(test)]
@@ -121,6 +135,16 @@ mod tests {
             json!({"a": "x supersecret-1 y supersecret-1", "b": ["short", {"c": "supersecret-1"}], "n": 3});
         r.redact_value(&mut v);
         assert_eq!(v, json!({"a": "x [redacted] y [redacted]", "b": ["short", {"c": "[redacted]"}], "n": 3}));
+    }
+
+    #[test]
+    fn secrets_from_the_environment_include_their_trimmed_form() {
+        let vars = [("OPENAI_API_KEY", "  sk-secret-value-123\n"), ("PATH", "/bin")]
+            .map(|(k, v)| (k.into(), v.into()));
+        let secrets = secret_values(vars.into_iter());
+        let r = Redactor::new(secrets);
+        assert_eq!(r.redact_str("echo sk-secret-value-123 end"), "echo [redacted] end");
+        assert_eq!(r.redact_str("/bin"), "/bin");
     }
 
     #[test]

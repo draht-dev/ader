@@ -9,15 +9,17 @@
 //! nothing is padded to reach a cache threshold).
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
 use crate::error::LlmError;
-use crate::http::{new_agent, with_retries, Call, Chunks, Failure, Sink};
+use crate::http::{new_agent, redact_secrets, secret_forms, with_retries, Call, Chunks, Failure, Sink};
 use crate::sse::SseParser;
-use crate::{Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage, UsageKnown};
+use crate::{
+    Billing, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage, UsageKnown,
+};
 
 pub(crate) const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 pub(crate) const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
@@ -25,7 +27,7 @@ pub(crate) const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 /// What the server behind the base URL is known to accept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenAiFlavor {
-    /// api.openai.com: `max_completion_tokens`, `reasoning_effort`.
+    /// api.openai.com: `max_completion_tokens`, `reasoning_effort` (reasoning models only).
     OpenAi,
     /// OpenRouter: `max_tokens`, `reasoning: {effort}`, reports `usage.cost`.
     OpenRouter,
@@ -35,13 +37,19 @@ pub enum OpenAiFlavor {
 
 pub struct OpenAi {
     agent: ureq::Agent,
+    /// Validated by the caller: no userinfo, query or fragment, so it is safe to print.
     url: String,
     /// Sent as `Authorization: Bearer`. Never printed.
     key: Option<String>,
+    /// The key as the environment held it and trimmed: removed from every error text.
+    secrets: Vec<String>,
     flavor: OpenAiFlavor,
     /// The price table applies only to the real OpenAI API; a local server may serve any model.
     priced: bool,
     backoff: Duration,
+    /// Numbers the ids ader makes up for calls a server sent without one, so that no two
+    /// calls of a conversation share an id.
+    next_id: AtomicU64,
 }
 
 impl fmt::Debug for OpenAi {
@@ -56,16 +64,18 @@ impl fmt::Debug for OpenAi {
 
 impl OpenAi {
     /// `base_url` is the API root, such as `https://api.openai.com/v1`; the endpoint is
-    /// `<base_url>/chat/completions`.
+    /// `<base_url>/chat/completions`. It must not carry credentials (see `provider::select`).
     pub fn new(flavor: OpenAiFlavor, base_url: String, key: Option<String>) -> Self {
         let base = base_url.trim_end_matches('/');
         Self {
             agent: new_agent(),
             url: format!("{base}/chat/completions"),
-            key,
+            secrets: key.as_deref().map(secret_forms).unwrap_or_default(),
+            key: key.map(|k| k.trim().to_owned()),
             flavor,
             priced: flavor == OpenAiFlavor::OpenAi && base == OPENAI_BASE_URL,
             backoff: Duration::from_millis(500),
+            next_id: AtomicU64::new(1),
         }
     }
 
@@ -83,7 +93,7 @@ impl OpenAi {
         }
         let call = Call { agent: self.agent.clone(), url: self.url.clone(), headers, body: body.to_vec() };
         let chunks = Chunks::open(call, cancel, http_error)?;
-        read_stream(&chunks, cancel, sink).map_err(Failure::from)
+        read_stream(&chunks, cancel, sink, &self.next_id).map_err(Failure::from)
     }
 }
 
@@ -96,7 +106,9 @@ impl Provider for OpenAi {
     ) -> Result<Response, LlmError> {
         let body = build_body(req, self.flavor);
         let mut sink = Sink { f: on_event, count: 0 };
+        // A server can echo the request headers in an error body or an error event.
         with_retries(self.backoff, cancel, &mut sink, |sink| self.attempt(&body, cancel, sink))
+            .map_err(|e| e.redact(&|text| redact_secrets(text, &self.secrets)))
     }
 
     fn price(&self, model: &str, usage: &Usage) -> Option<f64> {
@@ -108,27 +120,33 @@ impl Provider for OpenAi {
     }
 }
 
-/// (input, cached input, output) in USD per million tokens.
+/// (input, cached input, output) in USD per million tokens, for the aliases and the dated
+/// snapshots known to cost the same.
 fn openai_prices(model: &str) -> Option<(f64, f64, f64)> {
-    // A dated snapshot (`gpt-4o-2024-08-06`) costs what its alias costs.
-    let bytes = model.as_bytes();
-    let base = match bytes.len().checked_sub(11) {
-        Some(at)
-            if bytes[at] == b'-'
-                && model[at + 1..].split('-').all(|p| p.bytes().all(|b| b.is_ascii_digit())) =>
-        {
-            &model[..at]
-        }
-        _ => model,
-    };
-    match base {
-        "gpt-4o" => Some((2.50, 1.25, 10.00)),
-        "gpt-4o-mini" => Some((0.15, 0.075, 0.60)),
-        "gpt-4.1" => Some((2.00, 0.50, 8.00)),
-        "gpt-4.1-mini" => Some((0.40, 0.10, 1.60)),
-        "gpt-4.1-nano" => Some((0.10, 0.025, 0.40)),
+    match model {
+        "gpt-4o" | "gpt-4o-2024-08-06" | "gpt-4o-2024-11-20" => Some((2.50, 1.25, 10.00)),
+        "gpt-4o-mini" | "gpt-4o-mini-2024-07-18" => Some((0.15, 0.075, 0.60)),
+        "gpt-4.1" | "gpt-4.1-2025-04-14" => Some((2.00, 0.50, 8.00)),
+        "gpt-4.1-mini" | "gpt-4.1-mini-2025-04-14" => Some((0.40, 0.10, 1.60)),
+        "gpt-4.1-nano" | "gpt-4.1-nano-2025-04-14" => Some((0.10, 0.025, 0.40)),
         _ => None,
     }
+}
+
+/// Most completion tokens the API accepts for a model, where known; a larger request is a 400.
+fn openai_completion_cap(model: &str) -> Option<u32> {
+    if model.starts_with("gpt-4o") {
+        Some(16_384)
+    } else if model.starts_with("gpt-4.1") {
+        Some(32_768)
+    } else {
+        None
+    }
+}
+
+/// Models that take `reasoning_effort`; the others answer a 400 to it.
+fn takes_reasoning_effort(model: &str) -> bool {
+    ["o1", "o3", "o4", "gpt-5"].iter().any(|p| model.starts_with(p))
 }
 
 /// Cost of one response in USD at OpenAI's list prices, or `None` for a model not in the
@@ -191,14 +209,19 @@ fn classify(
     }
 }
 
-fn read_stream(chunks: &Chunks, cancel: &AtomicBool, sink: &mut Sink<'_>) -> Result<Response, LlmError> {
+fn read_stream(
+    chunks: &Chunks,
+    cancel: &AtomicBool,
+    sink: &mut Sink<'_>,
+    ids: &AtomicU64,
+) -> Result<Response, LlmError> {
     let mut parser = SseParser::default();
     let mut acc = Accumulator::default();
     loop {
         let chunk = match chunks.next(cancel) {
             Ok(Some(c)) => c,
             // Some servers close the connection without `[DONE]`; what matters is `finish_reason`.
-            Ok(None) if acc.finish.is_some() => return acc.finish(),
+            Ok(None) if acc.finish.is_some() => return acc.finish(ids),
             Ok(None) => {
                 return Err(acc.fail(LlmError::Stream("connection closed before finish_reason".into())))
             }
@@ -215,7 +238,7 @@ fn read_stream(chunks: &Chunks, cancel: &AtomicBool, sink: &mut Sink<'_>) -> Res
                 return Err(acc.fail(LlmError::Cancelled));
             }
             match acc.handle(&data, sink) {
-                Ok(true) => return acc.finish(),
+                Ok(true) => return acc.finish(ids),
                 Ok(false) => {}
                 Err(e) => return Err(acc.fail(e)),
             }
@@ -238,17 +261,24 @@ struct Accumulator {
     id: String,
     model: String,
     text: String,
+    refusal: String,
     calls: Vec<PartialCall>,
+    /// OpenRouter's opaque reasoning blocks, in the order received.
+    reasoning_details: Vec<Value>,
     finish: Option<String>,
     usage: Option<Value>,
 }
 
 impl Accumulator {
-    /// The API bills what it streamed; usage arrives only in the last chunk, so an error
-    /// before it carries none.
+    /// What was billed so far. Usage arrives only in the last chunk, so an error before it
+    /// carries none.
+    fn billing(&self) -> Option<Billing> {
+        self.usage.as_ref().map(|u| normalize_usage(u).billing())
+    }
+
     fn fail(&self, e: LlmError) -> LlmError {
-        match &self.usage {
-            Some(u) => e.with_usage(normalize_usage(u).0),
+        match self.billing() {
+            Some(b) => e.with_billing(b),
             None => e,
         }
     }
@@ -289,11 +319,20 @@ impl Accumulator {
                 self.text.push_str(t);
                 sink.emit(StreamEvent::TextDelta(t));
             }
+            if let Some(t) = delta.get("refusal").and_then(Value::as_str).filter(|t| !t.is_empty()) {
+                self.refusal.push_str(t);
+                sink.emit(StreamEvent::TextDelta(t));
+            }
+            if let Some(details) = delta.get("reasoning_details").and_then(Value::as_array) {
+                for d in details {
+                    self.reasoning_detail(d);
+                }
+            }
             match delta.get("tool_calls") {
                 None | Some(Value::Null) => {}
                 Some(Value::Array(fragments)) => {
                     for f in fragments {
-                        self.fragment(f, sink)?;
+                        self.fragment(f, sink);
                     }
                 }
                 Some(_) => {
@@ -304,49 +343,94 @@ impl Accumulator {
             }
         }
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
-            self.finish = Some(reason.to_owned());
+            // A later chunk must not turn a cut-off or failed turn into a successful one.
+            match &self.finish {
+                Some(first) if first != reason => {
+                    return Err(LlmError::Stream(format!(
+                        "conflicting finish_reason: `{first}`, then `{reason}`"
+                    )))
+                }
+                _ => self.finish = Some(reason.to_owned()),
+            }
         }
         Ok(false)
     }
 
+    /// A reasoning block arrives in fragments that share an `index` and `type`; their text
+    /// is joined and the last signature wins. Order and every other field stay as sent,
+    /// because OpenRouter wants the blocks back unmodified.
+    fn reasoning_detail(&mut self, d: &Value) {
+        let key = |v: &Value| (v.get("index").and_then(Value::as_u64), v.get("type").cloned());
+        let same =
+            d.get("index").is_some().then(|| self.reasoning_details.iter().rposition(|e| key(e) == key(d)));
+        if let (Some(Some(at)), Some(new)) = (same, d.as_object()) {
+            if let Some(old) = self.reasoning_details[at].as_object_mut() {
+                for (k, v) in new {
+                    match (old.get_mut(k), v) {
+                        (Some(Value::String(a)), Value::String(b))
+                            if matches!(k.as_str(), "text" | "summary" | "data") =>
+                        {
+                            a.push_str(b);
+                        }
+                        _ => {
+                            old.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+        } else {
+            self.reasoning_details.push(d.clone());
+        }
+    }
+
+    /// Which call a `tool_calls` entry belongs to. `index` is authoritative. Without it the
+    /// `id` finds the call wherever it is (ids may repeat in every fragment and interleave).
+    /// With neither, the fragment continues the last call, unless it opens a new one: a
+    /// complete object-valued call, or a named call after one whose arguments are complete.
+    fn slot(&self, index: Option<u64>, id: Option<&str>, name: Option<&str>, whole: bool) -> Option<usize> {
+        if let Some(i) = index {
+            return self.calls.iter().position(|c| c.index == Some(i));
+        }
+        if let Some(id) = id {
+            return self.calls.iter().position(|c| c.id == id);
+        }
+        let last = self.calls.len().checked_sub(1)?;
+        let c = &self.calls[last];
+        let finished = !c.name.is_empty() && !c.args.trim().is_empty() && parse_input(&c.args).is_ok();
+        let opens_new = whole || (name.is_some() && finished);
+        (!opens_new).then_some(last)
+    }
+
     /// One `tool_calls` entry of a delta. The first fragment of a call has its `id` and
-    /// `function.name`; later ones only carry `function.arguments`, addressed by `index`.
-    fn fragment(&mut self, f: &Value, sink: &mut Sink<'_>) -> Result<(), LlmError> {
+    /// `function.name`; later ones only carry `function.arguments`.
+    fn fragment(&mut self, f: &Value, sink: &mut Sink<'_>) {
         let index = f.get("index").and_then(Value::as_u64);
         let id = f.get("id").and_then(Value::as_str).filter(|s| !s.is_empty());
-        let slot = match index {
-            Some(i) => self.calls.iter().position(|c| c.index == Some(i)),
-            // Servers without `index`: a new `id` starts a call, anything else continues the last.
-            None => {
-                self.calls.len().checked_sub(1).filter(|&last| id.is_none_or(|id| self.calls[last].id == id))
-            }
-        };
-        let slot = match slot {
-            Some(s) => s,
+        let function = f.get("function");
+        let name = function.and_then(|x| x.get("name")).and_then(Value::as_str).filter(|n| !n.is_empty());
+        let arguments = function.and_then(|x| x.get("arguments"));
+        // A few servers send the finished arguments as an object, not as JSON text.
+        let whole = matches!(arguments, Some(Value::Object(_)));
+        let at = match self.slot(index, id, name, whole) {
+            Some(at) => at,
             None => {
                 self.calls.push(PartialCall { index, ..PartialCall::default() });
                 self.calls.len() - 1
             }
         };
-        let call = &mut self.calls[slot];
+        let call = &mut self.calls[at];
         if let Some(id) = id.filter(|_| call.id.is_empty()) {
             call.id = id.to_owned();
         }
-        let function = f.get("function");
         // Some servers repeat the name in every fragment; the first one counts.
-        if let Some(name) =
-            function.and_then(|x| x.get("name")).and_then(Value::as_str).filter(|n| !n.is_empty())
-        {
-            if call.name.is_empty() {
-                call.name = name.to_owned();
-            }
+        if let Some(name) = name.filter(|_| call.name.is_empty()) {
+            call.name = name.to_owned();
         }
         if !call.announced && !call.name.is_empty() {
             call.announced = true;
             sink.emit(StreamEvent::ToolUseStart { name: &call.name });
         }
-        // `arguments` is a string of JSON fragments; a few servers send the finished object.
-        let args = match function.and_then(|x| x.get("arguments")) {
+        let args = match arguments {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) => Some(s.clone()),
             Some(other) => Some(other.to_string()),
@@ -355,7 +439,6 @@ impl Accumulator {
             call.args.push_str(&a);
             sink.emit(StreamEvent::ToolInputDelta(&a));
         }
-        Ok(())
     }
 
     /// Before any output the error may be transient and retryable, so classify it like an
@@ -373,11 +456,11 @@ impl Accumulator {
         }
     }
 
-    fn finish(mut self) -> Result<Response, LlmError> {
-        self.build().map_err(|e| self.fail(e))
+    fn finish(mut self, ids: &AtomicU64) -> Result<Response, LlmError> {
+        self.build(ids).map_err(|e| self.fail(e))
     }
 
-    fn build(&mut self) -> Result<Response, LlmError> {
+    fn build(&mut self, ids: &AtomicU64) -> Result<Response, LlmError> {
         let Some(finish) = self.finish.clone() else {
             return Err(LlmError::Stream("stream ended without finish_reason".into()));
         };
@@ -386,19 +469,32 @@ impl Accumulator {
             "tool_calls" | "function_call" => StopReason::ToolUse,
             "length" => StopReason::MaxTokens,
             "content_filter" => StopReason::Refusal,
+            // A failed turn is no turn: its tool calls must not run.
+            "error" => {
+                return Err(LlmError::Stream("the provider ended the turn with finish_reason `error`".into()))
+            }
+            _ if !self.calls.is_empty() => {
+                return Err(LlmError::Stream(format!(
+                    "unknown finish_reason `{finish}` in a turn with tool calls"
+                )))
+            }
             other => StopReason::Other(other.to_owned()),
         };
+        let stop_reason = if self.refusal.is_empty() { stop_reason } else { StopReason::Refusal };
         let refused = stop_reason == StopReason::Refusal;
+        self.text.push_str(&self.refusal);
         let mut blocks = Vec::new();
+        if !self.reasoning_details.is_empty() {
+            blocks.push(json!({"type": "reasoning_details", "details": self.reasoning_details}));
+        }
         if !self.text.is_empty() {
             blocks.push(json!({"type": "text", "text": self.text}));
         }
         let mut tool_uses = Vec::new();
         // A refusal can cut a call off mid-input and the partial output is to be discarded.
-        for (i, call) in self.calls.iter().enumerate().filter(|_| !refused) {
+        for call in self.calls.iter().filter(|_| !refused) {
             let id = if call.id.is_empty() {
-                // A server without ids: stable and unique within the conversation.
-                format!("call_{}_{i}", if self.id.is_empty() { "x" } else { &self.id })
+                format!("call_ader_{}", ids.fetch_add(1, Ordering::Relaxed))
             } else {
                 call.id.clone()
             };
@@ -418,10 +514,12 @@ impl Accumulator {
                 "max_tokens reached in a turn with a tool call; its input may be truncated".into(),
             ));
         }
-        let (usage, known, reported_cost_usd) = match &self.usage {
-            Some(u) => normalize_usage(u),
-            None => (Usage::default(), UsageKnown::NONE, None),
-        };
+        let billing = self.billing().unwrap_or(Billing {
+            usage: Usage::default(),
+            known: UsageKnown::NONE,
+            reported_cost_usd: None,
+            total_tokens: None,
+        });
         Ok(Response {
             id: std::mem::take(&mut self.id),
             model: std::mem::take(&mut self.model),
@@ -429,9 +527,10 @@ impl Accumulator {
             text: std::mem::take(&mut self.text),
             tool_uses,
             stop_reason,
-            usage,
-            known,
-            reported_cost_usd,
+            usage: billing.usage,
+            known: billing.known,
+            reported_cost_usd: billing.reported_cost_usd,
+            total_tokens: billing.total_tokens,
         })
     }
 }
@@ -447,6 +546,27 @@ fn parse_input(partial: &str) -> Result<Value, String> {
     }
 }
 
+/// The usage object of the last chunk, normalised.
+pub(crate) struct Normalized {
+    pub(crate) usage: Usage,
+    pub(crate) known: UsageKnown,
+    /// OpenRouter's `usage.cost` (USD).
+    pub(crate) cost: Option<f64>,
+    /// `total_tokens`, for when the parts are missing.
+    pub(crate) total: Option<u64>,
+}
+
+impl Normalized {
+    fn billing(&self) -> Billing {
+        Billing {
+            usage: self.usage,
+            known: self.known,
+            reported_cost_usd: self.cost,
+            total_tokens: self.total,
+        }
+    }
+}
+
 /// Splits the API's usage object into the four counts ader tracks, without counting a token
 /// twice, and says which of them the server reported.
 ///
@@ -454,19 +574,25 @@ fn parse_input(partial: &str) -> Result<Value, String> {
 /// DeepSeek's `prompt_cache_hit_tokens`) and, on OpenRouter, the part written to the cache
 /// (`prompt_tokens_details.cache_write_tokens`). `input` is what is left, the uncached prompt,
 /// like Anthropic's `input_tokens`. `completion_tokens` already includes reasoning tokens.
-/// OpenAI reports no cache writes, so `cache_write` stays unknown there. A missing field is
-/// unknown, never 0. The last value is OpenRouter's `usage.cost` (USD).
-pub(crate) fn normalize_usage(u: &Value) -> (Usage, UsageKnown, Option<f64>) {
+/// A server that sends `total_tokens` and only one of the two parts gets the other derived
+/// from it. OpenAI reports no cache writes, so `cache_write` stays unknown there. A missing
+/// field is unknown, never 0. Input and output are tracked separately.
+pub(crate) fn normalize_usage(u: &Value) -> Normalized {
     let num = |v: Option<&Value>| v.and_then(Value::as_u64);
     let details = u.get("prompt_tokens_details");
-    let prompt = num(u.get("prompt_tokens"));
-    let completion = num(u.get("completion_tokens"));
+    let total = num(u.get("total_tokens"));
+    let (prompt, completion) = match (num(u.get("prompt_tokens")), num(u.get("completion_tokens")), total) {
+        (Some(p), None, Some(t)) => (Some(p), Some(t.saturating_sub(p))),
+        (None, Some(c), Some(t)) => (Some(t.saturating_sub(c)), Some(c)),
+        (p, c, _) => (p, c),
+    };
     let read =
         num(details.and_then(|d| d.get("cached_tokens"))).or_else(|| num(u.get("prompt_cache_hit_tokens")));
     let write = num(details.and_then(|d| d.get("cache_write_tokens")))
         .or_else(|| num(details.and_then(|d| d.get("cache_write"))));
     let known = UsageKnown {
-        tokens: prompt.is_some() && completion.is_some(),
+        input: prompt.is_some(),
+        output: completion.is_some(),
         cache_read: read.is_some(),
         cache_write: write.is_some(),
     };
@@ -477,13 +603,14 @@ pub(crate) fn normalize_usage(u: &Value) -> (Usage, UsageKnown, Option<f64>) {
         cache_write: write.unwrap_or(0),
     };
     let cost = u.get("cost").and_then(Value::as_f64).filter(|c| c.is_finite() && *c >= 0.0);
-    (usage, known, cost)
+    Normalized { usage, known, cost, total }
 }
 
 /// The assistant history entry back to a Chat Completions message.
 fn assistant_message(blocks: &[Value]) -> Value {
     let mut text = String::new();
     let mut calls = Vec::new();
+    let mut details = None;
     for b in blocks {
         match b.get("type").and_then(Value::as_str) {
             Some("text") => text.push_str(b.get("text").and_then(Value::as_str).unwrap_or_default()),
@@ -496,7 +623,8 @@ fn assistant_message(blocks: &[Value]) -> Value {
                     "arguments": b.get("input").cloned().unwrap_or_else(|| json!({})).to_string(),
                 },
             })),
-            // Thinking and unknown block types have no Chat Completions counterpart.
+            Some("reasoning_details") => details = b.get("details").cloned(),
+            // Anthropic thinking and unknown block types have no Chat Completions counterpart.
             _ => {}
         }
     }
@@ -504,6 +632,9 @@ fn assistant_message(blocks: &[Value]) -> Value {
     let mut message = json!({"role": "assistant", "content": content});
     if !calls.is_empty() {
         message["tool_calls"] = Value::Array(calls);
+    }
+    if let Some(details) = details {
+        message["reasoning_details"] = details;
     }
     message
 }
@@ -525,26 +656,28 @@ fn body_value(req: &Request, flavor: OpenAiFlavor) -> Vec<(&'static str, Value)>
             Message::Assistant { blocks } => assistant_message(blocks),
         });
     }
+    let mut max = req.max_tokens;
+    if flavor == OpenAiFlavor::OpenAi {
+        // The configured limit is a default for Anthropic's models; OpenAI rejects more than a model allows.
+        max = openai_completion_cap(&req.model).map_or(max, |cap| max.min(cap));
+    }
     let mut body: Vec<(&'static str, Value)> = vec![
         ("model", json!(req.model)),
         ("stream", json!(true)),
         ("stream_options", json!({"include_usage": true})),
-        (
-            if flavor == OpenAiFlavor::OpenAi { "max_completion_tokens" } else { "max_tokens" },
-            json!(req.max_tokens),
-        ),
+        (if flavor == OpenAiFlavor::OpenAi { "max_completion_tokens" } else { "max_tokens" }, json!(max)),
     ];
     if let Some(effort) = &req.effort {
         match flavor {
             // OpenAI knows low, medium and high everywhere; the levels above map to high.
-            OpenAiFlavor::OpenAi => {
+            OpenAiFlavor::OpenAi if takes_reasoning_effort(&req.model) => {
                 let level = if matches!(effort.as_str(), "xhigh" | "max") { "high" } else { effort };
                 body.push(("reasoning_effort", json!(level)));
             }
             OpenAiFlavor::OpenRouter => {
                 body.push(("reasoning", json!({"effort": if effort == "max" { "xhigh" } else { effort }})));
             }
-            OpenAiFlavor::Compatible => {}
+            OpenAiFlavor::OpenAi | OpenAiFlavor::Compatible => {}
         }
     }
     body.push((
@@ -576,37 +709,44 @@ pub(crate) fn build_body(req: &Request, flavor: OpenAiFlavor) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    fn norm(u: Value) -> (Usage, UsageKnown, Option<f64>, Option<u64>) {
+        let n = normalize_usage(&u);
+        (n.usage, n.known, n.cost, n.total)
+    }
+
+    const KNOWN_NO_WRITE: UsageKnown =
+        UsageKnown { input: true, output: true, cache_read: true, cache_write: false };
+
     #[test]
-    fn dated_snapshots_use_the_alias_price() {
+    fn only_listed_snapshots_use_an_alias_price() {
         assert_eq!(openai_prices("gpt-4o-2024-08-06"), openai_prices("gpt-4o"));
         assert_eq!(openai_prices("gpt-4.1-mini-2025-04-14"), openai_prices("gpt-4.1-mini"));
         assert_eq!(openai_prices("gpt-4o-mini"), Some((0.15, 0.075, 0.60)));
+        // gpt-4o-2024-05-13 has its own, higher price; an unlisted date is not guessed.
+        assert_eq!(openai_prices("gpt-4o-2024-05-13"), None);
+        assert_eq!(openai_prices("gpt-4o-2099-01-01"), None);
         assert_eq!(openai_prices("gpt-4o-x"), None);
         assert_eq!(openai_prices("o3"), None);
-    }
-
-    fn norm(u: Value) -> (Usage, UsageKnown, Option<f64>) {
-        normalize_usage(&u)
     }
 
     #[test]
     fn openai_usage_does_not_count_cached_tokens_twice() {
         // prompt_tokens includes the 1920 cached ones; completion_tokens includes the reasoning ones.
-        let (usage, known, cost) = norm(json!({
+        let (usage, known, cost, total) = norm(json!({
             "prompt_tokens": 2006, "completion_tokens": 300, "total_tokens": 2306,
             "prompt_tokens_details": {"cached_tokens": 1920, "audio_tokens": 0},
             "completion_tokens_details": {"reasoning_tokens": 128}
         }));
         assert_eq!(usage, Usage { input: 86, output: 300, cache_read: 1920, cache_write: 0 });
         // OpenAI reports no cache writes: unknown, not 0.
-        assert_eq!(known, UsageKnown { tokens: true, cache_read: true, cache_write: false });
-        assert_eq!(cost, None);
+        assert_eq!(known, KNOWN_NO_WRITE);
+        assert_eq!((cost, total), (None, Some(2306)));
         assert_eq!(usage.input + usage.cache_read, 2006);
     }
 
     #[test]
     fn openrouter_usage_with_cache_write_and_cost() {
-        let (usage, known, cost) = norm(json!({
+        let (usage, known, cost, _) = norm(json!({
             "prompt_tokens": 1500, "completion_tokens": 40, "total_tokens": 1540, "cost": 0.000215,
             "prompt_tokens_details": {"cached_tokens": 1000, "cache_write_tokens": 400}
         }));
@@ -617,18 +757,33 @@ mod tests {
 
     #[test]
     fn missing_fields_are_unknown_not_zero() {
-        let (usage, known, cost) = norm(json!({"prompt_tokens": 10, "completion_tokens": 2}));
+        let (usage, known, cost, total) = norm(json!({"prompt_tokens": 10, "completion_tokens": 2}));
         assert_eq!(usage, Usage { input: 10, output: 2, cache_read: 0, cache_write: 0 });
-        assert_eq!(known, UsageKnown { tokens: true, cache_read: false, cache_write: false });
-        assert_eq!(cost, None);
-        let (_, known, _) = norm(json!({"prompt_tokens": 10}));
-        assert!(!known.tokens);
-        let (_, known, _) = norm(json!({}));
-        assert_eq!(known, UsageKnown::NONE);
+        assert_eq!(known, UsageKnown { input: true, output: true, cache_read: false, cache_write: false });
+        assert_eq!((cost, total), (None, None));
+        assert_eq!(norm(json!({})).1, UsageKnown::NONE);
         // An explicit 0 is a reported 0.
-        let (_, known, _) = norm(json!({"prompt_tokens": 1, "completion_tokens": 1,
-            "prompt_tokens_details": {"cached_tokens": 0}}));
+        let (_, known, ..) = norm(
+            json!({"prompt_tokens": 1, "completion_tokens": 1, "prompt_tokens_details": {"cached_tokens": 0}}),
+        );
         assert!(known.cache_read);
+    }
+
+    #[test]
+    fn input_and_output_are_tracked_separately_and_derived_from_the_total() {
+        // Prompt and cache known, completion missing: the share can still be computed.
+        let (usage, known, _, _) = norm(json!({
+            "prompt_tokens": 1000, "prompt_tokens_details": {"cached_tokens": 800}}));
+        assert_eq!(usage.input, 200);
+        assert_eq!((known.input, known.output, known.cache_read), (true, false, true));
+        // With total_tokens the missing part is its difference.
+        let (usage, known, _, total) = norm(json!({"prompt_tokens": 1000, "total_tokens": 1030}));
+        assert_eq!((usage.output, known.output, total), (30, true, Some(1030)));
+        let (usage, known, ..) = norm(json!({"completion_tokens": 30, "total_tokens": 1030}));
+        assert_eq!((usage.input, known.input), (1000, true));
+        // Only a total: the parts stay unknown, the total is kept for the budget.
+        let (_, known, _, total) = norm(json!({"total_tokens": 77}));
+        assert_eq!((known, total), (UsageKnown::NONE, Some(77)));
     }
 
     #[test]
@@ -653,26 +808,68 @@ mod tests {
         assert_eq!(real.price("claude-haiku-5-5", &usage), None);
     }
 
-    #[test]
-    fn effort_maps_per_flavor() {
-        let req = |effort: &str| Request {
-            model: "m".into(),
+    fn req(model: &str, effort: Option<&str>, max_tokens: u32) -> Request {
+        Request {
+            model: model.into(),
             system: vec![],
             tool: crate::Tool { name: "codemode".into(), description: "d".into(), input_schema: json!({}) },
             messages: vec![],
-            max_tokens: 7,
-            effort: Some(effort.into()),
-        };
-        let body = |flavor, effort: &str| -> Value {
-            serde_json::from_slice(&build_body(&req(effort), flavor)).unwrap()
-        };
-        assert_eq!(body(OpenAiFlavor::OpenAi, "low")["reasoning_effort"], "low");
-        assert_eq!(body(OpenAiFlavor::OpenAi, "max")["reasoning_effort"], "high");
-        assert_eq!(body(OpenAiFlavor::OpenAi, "low")["max_completion_tokens"], 7);
-        assert_eq!(body(OpenAiFlavor::OpenRouter, "xhigh")["reasoning"]["effort"], "xhigh");
-        assert_eq!(body(OpenAiFlavor::OpenRouter, "max")["reasoning"]["effort"], "xhigh");
-        assert_eq!(body(OpenAiFlavor::OpenRouter, "medium")["max_tokens"], 7);
-        let plain = body(OpenAiFlavor::Compatible, "high");
+            max_tokens,
+            effort: effort.map(Into::into),
+        }
+    }
+
+    fn body(flavor: OpenAiFlavor, model: &str, effort: &str, max: u32) -> Value {
+        serde_json::from_slice(&build_body(&req(model, Some(effort), max), flavor)).unwrap()
+    }
+
+    #[test]
+    fn effort_maps_per_flavor() {
+        assert_eq!(body(OpenAiFlavor::OpenAi, "o3", "low", 7)["reasoning_effort"], "low");
+        assert_eq!(body(OpenAiFlavor::OpenAi, "gpt-5", "max", 7)["reasoning_effort"], "high");
+        assert_eq!(body(OpenAiFlavor::OpenAi, "o3", "low", 7)["max_completion_tokens"], 7);
+        assert_eq!(body(OpenAiFlavor::OpenRouter, "v/m", "xhigh", 7)["reasoning"]["effort"], "xhigh");
+        assert_eq!(body(OpenAiFlavor::OpenRouter, "v/m", "max", 7)["reasoning"]["effort"], "xhigh");
+        assert_eq!(body(OpenAiFlavor::OpenRouter, "v/m", "medium", 7)["max_tokens"], 7);
+        let plain = body(OpenAiFlavor::Compatible, "m", "high", 7);
         assert!(plain.get("reasoning").is_none() && plain.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn non_reasoning_openai_models_get_no_reasoning_parameter() {
+        for model in ["gpt-4o", "gpt-4o-mini", "gpt-4.1"] {
+            let b = body(OpenAiFlavor::OpenAi, model, "high", 7);
+            assert!(b.get("reasoning_effort").is_none(), "{model}");
+        }
+    }
+
+    #[test]
+    fn the_completion_limit_is_capped_to_what_the_model_accepts() {
+        // The default model.max_tokens is 32000; gpt-4o and gpt-4o-mini take at most 16384.
+        assert_eq!(body(OpenAiFlavor::OpenAi, "gpt-4o-mini", "low", 32_000)["max_completion_tokens"], 16_384);
+        assert_eq!(body(OpenAiFlavor::OpenAi, "gpt-4o", "low", 32_000)["max_completion_tokens"], 16_384);
+        assert_eq!(body(OpenAiFlavor::OpenAi, "gpt-4.1", "low", 32_000)["max_completion_tokens"], 32_000);
+        assert_eq!(body(OpenAiFlavor::OpenAi, "gpt-4o", "low", 1000)["max_completion_tokens"], 1000);
+        // Other servers get what was asked for.
+        assert_eq!(body(OpenAiFlavor::OpenRouter, "openai/gpt-4o", "low", 32_000)["max_tokens"], 32_000);
+        assert_eq!(body(OpenAiFlavor::OpenAi, "o3", "low", 32_000)["max_completion_tokens"], 32_000);
+    }
+
+    #[test]
+    fn reasoning_details_are_replayed_in_order_and_unmodified() {
+        let details = json!([
+            {"type": "reasoning.text", "text": "first", "signature": "sig1", "index": 0, "format": "x"},
+            {"type": "reasoning.encrypted", "data": "AAAA", "index": 1}
+        ]);
+        let mut r = req("v/m", None, 5);
+        r.messages = vec![crate::Message::Assistant {
+            blocks: vec![
+                json!({"type": "reasoning_details", "details": details}),
+                json!({"type": "tool_use", "id": "c1", "name": "codemode", "input": {}}),
+            ],
+        }];
+        let b: Value = serde_json::from_slice(&build_body(&r, OpenAiFlavor::OpenRouter)).unwrap();
+        assert_eq!(b["messages"][0]["reasoning_details"], details);
+        assert_eq!(b["messages"][0]["tool_calls"][0]["id"], "c1");
     }
 }

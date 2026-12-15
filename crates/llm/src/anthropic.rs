@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 
 use crate::error::LlmError;
-use crate::http::{new_agent, with_retries, Call, Chunks, Failure, Sink};
+use crate::http::{new_agent, redact_secrets, secret_forms, with_retries, Call, Chunks, Failure, Sink};
 #[cfg(test)]
 use crate::http::{parse_retry_after, MAX_RETRY_AFTER_SECS};
 use crate::sse::SseParser;
@@ -117,7 +117,11 @@ impl Provider for Anthropic {
         let body = serde_json::to_vec(&build_body(req, self.eager))
             .map_err(|e| LlmError::InvalidRequest(e.to_string()))?;
         let mut sink = Sink { f: on_event, count: 0 };
+        let secrets = match &self.auth {
+            Auth::ApiKey(k) | Auth::BearerToken(k) => secret_forms(k),
+        };
         with_retries(self.backoff, cancel, &mut sink, |sink| self.attempt(&body, cancel, sink))
+            .map_err(|e| e.redact(&|text| redact_secrets(text, &secrets)))
     }
 }
 
@@ -412,6 +416,7 @@ impl Accumulator {
             usage: self.usage,
             known: UsageKnown::ALL,
             reported_cost_usd: None,
+            total_tokens: None,
         })
     }
 }

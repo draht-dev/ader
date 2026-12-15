@@ -66,6 +66,7 @@ fn response(text: &str, tool_uses: Vec<ToolUse>, stop: StopReason, usage: Usage)
         usage,
         known: ader_llm::UsageKnown::ALL,
         reported_cost_usd: None,
+        total_tokens: None,
     }
 }
 
@@ -1101,7 +1102,7 @@ fn unreported_usage_is_null_in_the_log_and_unknown_in_the_report() {
 #[test]
 fn cache_fields_the_provider_does_not_report_stay_null_while_the_rest_is_counted() {
     // OpenAI style: tokens and cache reads, no cache writes.
-    let known = ader_llm::UsageKnown { tokens: true, cache_read: true, cache_write: false };
+    let known = ader_llm::UsageKnown { input: true, output: true, cache_read: true, cache_write: false };
     let u = Usage { input: 100, output: 10, cache_read: 900, cache_write: 0 };
     let (report, lines) =
         run_priced("local-model", vec![unknown(response("x", vec![], StopReason::EndTurn, u), known, None)]);
@@ -1135,4 +1136,135 @@ fn cost_comes_from_the_price_table_then_from_the_provider() {
         unknown(done("x"), ader_llm::UsageKnown::ALL, None),
     ];
     assert_eq!(run_priced("other-model", replies).0.cost_usd, None);
+}
+
+fn haiku_call(tool: Option<&str>) -> Response {
+    let u = Usage { input: 60_000, output: 50, cache_read: 0, cache_write: 0 };
+    match tool {
+        Some(id) => {
+            response("", vec![tool_use(id, "codemode", json!({"code": "return 1"}))], StopReason::ToolUse, u)
+        }
+        None => response("end", vec![], StopReason::EndTurn, u),
+    }
+}
+
+#[test]
+fn the_task_cost_is_the_sum_of_the_calls_priced_one_by_one() {
+    // Haiku 5.5 prices a call up to a 100K-token prompt at $0.10 / $0.50 per million. Two calls of
+    // 60,000 input and 50 output tokens cost $0.006025 each; priced as one call of 120,000 prompt
+    // tokens they would fall into the $0.50 / $2.50 tier and cost $0.06025.
+    let h = Harness::new();
+    let run = h.run(vec![ok(haiku_call(Some("t1"))), ok(haiku_call(None))]);
+    let turn_costs: Vec<f64> = run
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Turn { cost_usd, .. } => *cost_usd,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(turn_costs.len(), 2);
+    assert!((turn_costs[0] - 0.006025).abs() < 1e-12, "{turn_costs:?}");
+    let total = run.report.cost_usd.unwrap();
+    assert!((total - 0.01205).abs() < 1e-12, "{total}");
+    let lines = session_lines(&run.report);
+    let summary = lines.iter().find(|l| l["type"] == "summary").unwrap();
+    assert!((summary["cost_usd"].as_f64().unwrap() - 0.01205).abs() < 1e-12);
+    assert_eq!((summary["calls"].clone(), summary["cost_unknown_calls"].clone()), (json!(2), json!(0)));
+    let per_call: Vec<f64> =
+        lines.iter().filter(|l| l["type"] == "assistant").map(|l| l["cost_usd"].as_f64().unwrap()).collect();
+    assert_eq!(per_call.len(), 2);
+}
+
+fn billed_error(usage: Usage, cost: Option<f64>) -> LlmError {
+    LlmError::Billed {
+        error: Box::new(LlmError::Stream("cut".into())),
+        billing: ader_llm::Billing {
+            usage,
+            known: ader_llm::UsageKnown::ALL,
+            reported_cost_usd: cost,
+            total_tokens: None,
+        },
+    }
+}
+
+#[test]
+fn a_billed_failed_call_has_its_own_record_and_cost() {
+    let h = Harness::new();
+    let failed = Usage { input: 1_000, output: 10, cache_read: 0, cache_write: 0 };
+    let run = h.run(vec![ok(haiku_call(Some("t1"))), Err(billed_error(failed, None))]);
+    assert_eq!(run.report.exit, Exit::Error);
+    let lines = session_lines(&run.report);
+    let record = lines.iter().find(|l| l["type"] == "failed_call").unwrap();
+    assert_eq!(record["usage"], json!({"input": 1000, "output": 10, "cache_read": 0, "cache_write": 0}));
+    // 1000 * 0.10 + 10 * 0.50 per million.
+    assert!((record["cost_usd"].as_f64().unwrap() - 0.000105).abs() < 1e-12, "{record}");
+    let summary = lines.iter().find(|l| l["type"] == "summary").unwrap();
+    assert_eq!(summary["calls"], 2);
+    assert!((summary["cost_usd"].as_f64().unwrap() - (0.006025 + 0.000105)).abs() < 1e-12);
+    assert_eq!(run.report.usage.input, 61_000);
+}
+
+#[test]
+fn a_billed_call_of_unknown_cost_makes_the_total_unknown_and_is_counted() {
+    let (report, lines) = run_priced(
+        "other-model",
+        vec![
+            unknown(script("t1", "return 1"), ader_llm::UsageKnown::ALL, Some(0.25)),
+            Err(billed_error(Usage { input: 5, output: 1, cache_read: 0, cache_write: 0 }, None)),
+        ],
+    );
+    assert_eq!(report.cost_usd, None);
+    let summary = lines.iter().find(|l| l["type"] == "summary").unwrap();
+    assert_eq!(
+        (summary["cost_known"].clone(), summary["cost_unknown_calls"].clone()),
+        (json!(false), json!(1))
+    );
+    assert_eq!(lines.iter().find(|l| l["type"] == "failed_call").unwrap()["cost_usd"], Value::Null);
+}
+
+#[test]
+fn unknown_usage_stops_before_the_next_script_and_keeps_the_measurements_null() {
+    let mut h = Harness::new();
+    h.config.budget.tokens = 1;
+    let none = ader_llm::UsageKnown::NONE;
+    // Four scripts are on offer; only the first call may happen, and no script may run.
+    let replies = (0..4).map(|i| unknown(script(&format!("t{i}"), "return 1"), none, None)).collect();
+    let run = h.run(replies);
+    assert_eq!(run.report.exit, Exit::BudgetExceeded);
+    assert_eq!((run.report.turns, run.report.scripts), (1, 0));
+    assert_eq!(run.requests.len(), 1);
+    let error = run.report.error.clone().unwrap();
+    assert!(error.contains("token usage is unknown") && error.contains("cannot be enforced"), "{error}");
+    let summary = session_lines(&run.report).into_iter().find(|l| l["type"] == "summary").unwrap();
+    assert_eq!(summary["usage"]["input"], Value::Null);
+    assert_eq!(
+        (summary["exit"].clone(), summary["unmetered_calls"].clone()),
+        (json!("budget_exceeded"), json!(1))
+    );
+    // A final answer needs no further call and is delivered.
+    let run = h.run(vec![unknown(done("fine"), none, None)]);
+    assert_eq!((run.report.exit, run.report.final_text.as_str()), (Exit::Ok, "fine"));
+}
+
+#[test]
+fn a_provider_total_counts_against_the_budget_when_the_parts_are_missing() {
+    let mut h = Harness::new();
+    h.config.budget.tokens = 100;
+    let mut first = script("t1", "return 1");
+    first.total_tokens = Some(150);
+    let run = h.run(vec![unknown(first, ader_llm::UsageKnown::NONE, None), ok(done("x"))]);
+    assert_eq!(run.report.exit, Exit::BudgetExceeded);
+    assert_eq!(run.report.scripts, 0);
+    let summary = session_lines(&run.report).into_iter().find(|l| l["type"] == "summary").unwrap();
+    assert_eq!(
+        (summary["tokens_used"].clone(), summary["budget_exceeded"].clone()),
+        (json!(150), json!(true))
+    );
+    // Under the limit the task goes on, and the usage fields stay null.
+    h.config.budget.tokens = 1000;
+    let mut first = script("t1", "return 1");
+    first.total_tokens = Some(150);
+    let run = h.run(vec![unknown(first, ader_llm::UsageKnown::NONE, None), ok(done("x"))]);
+    assert_eq!((run.report.exit, run.report.scripts), (Exit::Ok, 1));
 }

@@ -12,7 +12,8 @@ use ader_config::Config;
 use ader_engine::{render, Engine, ErrorKind, Limits, Outcome, Store};
 use ader_hooks::{env_secrets, now_rfc3339, state_dir, BudgetState, Redactor, TokenBudget};
 use ader_llm::{
-    LlmError, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage, UsageKnown,
+    Billing, LlmError, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage,
+    UsageKnown,
 };
 use ader_tools::ToolHost;
 use serde_json::{json, Value};
@@ -121,8 +122,16 @@ struct Stats {
     usage: Usage,
     /// What every response so far reported.
     known: UsageKnown,
-    /// Sum of the costs the provider reported; `None` once a response came without one.
-    reported_cost: Option<f64>,
+    /// Provider calls that were billed: every response, and every failed call that reported usage.
+    calls: u32,
+    /// Sum of the costs of the calls whose cost is known; each call is priced on its own.
+    cost: f64,
+    /// Billed calls with no known cost: the total is unknown while there is one.
+    cost_unknown_calls: u32,
+    /// Tokens counted against `budget.tokens`.
+    billed_tokens: u64,
+    /// Billed calls whose token count the provider did not give at all.
+    unmetered_calls: u32,
     scripts: u32,
     scripts_failed: u32,
     audit_warned: bool,
@@ -134,7 +143,11 @@ impl Stats {
             turns: 0,
             usage: Usage::default(),
             known: UsageKnown::ALL,
-            reported_cost: Some(0.0),
+            calls: 0,
+            cost: 0.0,
+            cost_unknown_calls: 0,
+            billed_tokens: 0,
+            unmetered_calls: 0,
             scripts: 0,
             scripts_failed: 0,
             audit_warned: false,
@@ -180,18 +193,30 @@ impl Agent {
         self
     }
 
-    /// The provider's price table first, then the cost the provider reported; `None` when
-    /// there is neither. Tokens the provider did not report cannot be priced.
-    fn turn_cost(&self, model: &str, response: &Response) -> Option<f64> {
-        let priced = response.known.tokens.then(|| self.provider.price(model, &response.usage)).flatten();
-        priced.or(response.reported_cost_usd)
+    /// One call's cost: the provider's price table first, then the cost the provider reported;
+    /// `None` when there is neither. Counts the provider did not report cannot be priced.
+    fn call_cost(&self, model: &str, b: &Billing) -> Option<f64> {
+        let priced =
+            (b.known.input && b.known.output).then(|| self.provider.price(model, &b.usage)).flatten();
+        priced.or(b.reported_cost_usd)
     }
 
-    /// As [`Self::turn_cost`] for the whole task. Priced on the summed usage, as the table
-    /// tiers are per call; the reported costs are summed.
-    fn total_cost(&self, model: &str, stats: &Stats) -> Option<f64> {
-        let priced = stats.known.tokens.then(|| self.provider.price(model, &stats.usage)).flatten();
-        priced.or(if stats.turns > 0 { stats.reported_cost } else { None })
+    /// Books one billed call and returns its cost. The task's cost is the sum of the calls' own
+    /// costs, because price tiers (Haiku's 100K-token prompt tier) apply to a call, not to a total.
+    fn account(&self, stats: &mut Stats, model: &str, b: &Billing) -> Option<f64> {
+        let cost = self.call_cost(model, b);
+        stats.calls += 1;
+        add(&mut stats.usage, &b.usage);
+        stats.known = stats.known.and(b.known);
+        match cost {
+            Some(c) => stats.cost += c,
+            None => stats.cost_unknown_calls += 1,
+        }
+        match b.budget_tokens() {
+            Some(n) => stats.billed_tokens = stats.billed_tokens.saturating_add(n),
+            None => stats.unmetered_calls += 1,
+        }
+        cost
     }
 
     /// Runs the task to its end. Every failure ends up in the [`Report`]; nothing panics on
@@ -241,9 +266,9 @@ impl Agent {
         let mut stats = Stats::new();
         let finish = self.drive(task, &prefix, &model, cancel, on_event, &mut session, &mut stats);
 
-        let cost = self.total_cost(&model, &stats);
+        let cost = (stats.cost_unknown_calls == 0).then_some(stats.cost);
         let hit_rate = cache_hit_rate(&stats.usage, stats.known);
-        let used = tokens(&stats.usage);
+        let used = stats.billed_tokens;
         log(
             &mut session,
             on_event,
@@ -256,6 +281,9 @@ impl Agent {
                 "usage": usage_json(&stats.usage, stats.known),
                 "cost_usd": cost,
                 "cost_known": cost.is_some(),
+                "calls": stats.calls,
+                "cost_unknown_calls": stats.cost_unknown_calls,
+                "unmetered_calls": stats.unmetered_calls,
                 "tokens_used": used,
                 "budget_exceeded": used > task.config.budget.tokens,
                 "scripts": stats.scripts,
@@ -342,10 +370,25 @@ impl Agent {
                     // The API bills what it streamed before failing.
                     // The failure is the reason the task stopped (exit 1), so crossing the budget
                     // here raises no `BudgetExceeded` event; the error text carries it as a note.
-                    let over_budget = e.usage().is_some_and(|billed| {
-                        add(&mut stats.usage, billed);
-                        budget.add(tokens(billed)) == BudgetState::Exceeded
-                    });
+                    let mut over_budget = false;
+                    if let Some(billed) = e.billing() {
+                        let cost = self.account(stats, model, &billed);
+                        let counted = billed.budget_tokens();
+                        over_budget = counted.is_some_and(|n| budget.add(n) == BudgetState::Exceeded);
+                        log(
+                            session,
+                            on_event,
+                            json!({
+                                "type": "failed_call",
+                                "time": now_rfc3339(),
+                                "error": e.to_string(),
+                                "usage": usage_json(&billed.usage, billed.known),
+                                "total_tokens": billed.total_tokens,
+                                "billed_tokens": counted,
+                                "cost_usd": cost,
+                            }),
+                        );
+                    }
                     let mut finish = match e.kind() {
                         LlmError::Cancelled => return Finish::cancelled(),
                         LlmError::ToolInput(detail) => Finish::error(
@@ -377,11 +420,9 @@ impl Agent {
             };
 
             stats.turns += 1;
-            add(&mut stats.usage, &response.usage);
-            stats.known = stats.known.and(response.known);
-            stats.reported_cost = stats.reported_cost.zip(response.reported_cost_usd).map(|(a, b)| a + b);
+            let billing = response.billing();
+            let cost = self.account(stats, model, &billing);
             let hit_rate = cache_hit_rate(&response.usage, response.known);
-            let cost = self.turn_cost(model, &response);
             on_event(Event::Turn {
                 turn: stats.turns,
                 usage: response.usage,
@@ -398,6 +439,8 @@ impl Agent {
                     "blocks": response.blocks,
                     "stop_reason": stop_reason_name(&response.stop_reason),
                     "usage": usage_json(&response.usage, response.known),
+                    "total_tokens": response.total_tokens,
+                    "billed_tokens": billing.budget_tokens(),
                     "cost_usd": cost,
                     "prefix_hash": prefix.hash,
                     "cache_hit_rate": hit_rate,
@@ -406,7 +449,23 @@ impl Agent {
 
             // A final answer needs no further call, so crossing the budget with it is no failure.
             let final_answer = response.stop_reason == StopReason::EndTurn && response.tool_uses.is_empty();
-            if budget.add(tokens(&response.usage)) == BudgetState::Exceeded && !final_answer {
+            // A call whose tokens the provider did not report cannot be counted, so `budget.tokens` could
+            // not stop the task. It fails closed: nothing more runs. The measurements stay null.
+            let Some(counted) = billing.budget_tokens() else {
+                if final_answer {
+                    return Finish::ok(response.text);
+                }
+                return Finish {
+                    exit: Exit::BudgetExceeded,
+                    final_text: budget_text(&budget, stats, &response),
+                    error: Some(format!(
+                        "token usage is unknown: the provider reported no token counts for this call, so the \
+                         token budget of {} tokens cannot be enforced; stopped before running anything more",
+                        budget.limit()
+                    )),
+                };
+            };
+            if budget.add(counted) == BudgetState::Exceeded && !final_answer {
                 on_event(Event::BudgetExceeded { used: budget.used(), limit: budget.limit() });
                 return Finish {
                     exit: Exit::BudgetExceeded,
@@ -592,14 +651,6 @@ struct ToolRun {
     cancelled: bool,
 }
 
-fn tokens(usage: &Usage) -> u64 {
-    usage
-        .input
-        .saturating_add(usage.cache_read)
-        .saturating_add(usage.cache_write)
-        .saturating_add(usage.output)
-}
-
 /// The engine reports a timeout as a plain error; the model should see it as the violation
 /// of `budget.script_s` it is, with a way out.
 fn name_time_limit(outcome: &mut Outcome, script_s: u64) {
@@ -681,7 +732,7 @@ fn add(total: &mut Usage, more: &Usage) {
 }
 
 fn cache_hit_rate(usage: &Usage, known: UsageKnown) -> Option<f64> {
-    if !known.tokens || !known.cache_read {
+    if !known.input || !known.cache_read {
         return None;
     }
     let total = usage.cache_read.saturating_add(usage.cache_write).saturating_add(usage.input);
@@ -692,8 +743,8 @@ fn cache_hit_rate(usage: &Usage, known: UsageKnown) -> Option<f64> {
 fn usage_json(usage: &Usage, known: UsageKnown) -> Value {
     let field = |known: bool, n: u64| if known { json!(n) } else { Value::Null };
     json!({
-        "input": field(known.tokens, usage.input),
-        "output": field(known.tokens, usage.output),
+        "input": field(known.input, usage.input),
+        "output": field(known.output, usage.output),
         "cache_read": field(known.cache_read, usage.cache_read),
         "cache_write": field(known.cache_write, usage.cache_write),
     })

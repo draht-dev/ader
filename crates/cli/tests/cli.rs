@@ -570,3 +570,29 @@ fn a_base_url_in_ader_toml_is_not_a_setting() {
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("base_url"), "{}", stderr(&out));
 }
+
+#[test]
+fn a_provider_error_echoing_the_key_does_not_reach_stderr_or_the_session_log() {
+    let spaced = format!(" {KEY}\n");
+    let body = |what: &str| format!("{{\"error\":{{\"message\":\"{what} Authorization: Bearer {KEY}\"}}}}");
+    for (status, model, key_var, base_var) in [
+        (401, "openai/gpt-4o-mini", "OPENAI_API_KEY", "OPENAI_BASE_URL"),
+        (400, "openrouter/a/b", "OPENROUTER_API_KEY", "OPENROUTER_BASE_URL"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let api = mock(vec![(status, "application/json".into(), body("bad").into_bytes())]);
+        let out = ader(dir.path())
+            .env(base_var, &api.url)
+            .env(key_var, &spaced)
+            .args(["-p", "task", "--model", model])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{model}");
+        let mut everything = stderr(&out) + &stdout(&out);
+        for entry in fs::read_dir(dir.path().join(".ader/sessions")).unwrap() {
+            everything += &fs::read_to_string(entry.unwrap().path()).unwrap();
+        }
+        assert!(!everything.contains(KEY), "{model}: {everything}");
+        assert!(everything.contains("[redacted]"), "{model}: {everything}");
+    }
+}

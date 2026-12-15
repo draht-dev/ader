@@ -50,7 +50,23 @@ cache write and output without counting a token twice (`prompt_tokens` includes 
 `cache_write_tokens`). What a provider does not report is unknown: `null` in the session log, `?` in the summary line,
 never 0. OpenAI reports no cache writes. Cost is taken from ader's price table where it knows the model (a few OpenAI
 models, only at api.openai.com), else from the cost the provider reports (OpenRouter `usage.cost`), else it is unknown.
-A run whose provider reports no usage cannot be stopped by `budget.tokens` (nothing is counted).
+
+Credentials in errors: every error text of the OpenAI-compatible and Anthropic providers has the key (as set and
+whitespace-trimmed) replaced by `[redacted]` before it is built, the session redactor also knows trimmed forms, and
+a base URL with userinfo, a query or a fragment is refused (and never quoted). `OpenAi`'s `Debug` omits the key.
+
+Accounting is per call: every provider call (each response, and each failed or cut-off call that reported usage) gets
+its own record in the session log (`assistant` or `failed_call`, with usage, `cost_usd` and `billed_tokens`). The task
+cost is the sum of the calls' own costs (price tiers apply per call), and is null only if a billed call's cost is
+unknown (`cost_unknown_calls` in the summary says how many). Token budget: a provider that sends only `total_tokens`
+is counted by it; a call with no usable count at all **fails closed**: ader stops before running anything more
+(exit 3, `budget_exceeded`, "token usage is unknown"), because `budget.tokens` could not be enforced. The measurements
+stay null. A final answer without usage is still delivered.
+
+A turn whose `finish_reason` is `error`, unknown (with tool calls) or changes later (`length` then `stop`) never runs
+its tool calls; `delta.refusal` is a refusal. OpenRouter's `reasoning_details` are kept in order and replayed on the
+assistant message. For api.openai.com the completion limit is capped per model (gpt-4o: 16384) and `reasoning_effort`
+is sent only to o-series and gpt-5 models.
 
 ## Develop
 

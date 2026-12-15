@@ -26,12 +26,19 @@ pub fn from_env(model_use: &str) -> Result<Box<dyn Provider>, LlmError> {
 fn select(model_use: &str, get: impl Fn(&str) -> Option<String>) -> Result<Box<dyn Provider>, LlmError> {
     let provider = model_use.split_once('/').map_or("", |(p, _)| p);
     let var = |k: &str| get(k).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    // The key as the environment holds it: the provider also redacts its untrimmed form.
+    let raw = |k: &str| get(k).filter(|v| !v.trim().is_empty());
     let need = |k: &str| var(k).ok_or_else(|| LlmError::Setup(format!("no credentials: set {k}")));
     Ok(match provider {
-        "anthropic" => Box::new(Anthropic::from_lookup(&get)?),
+        "anthropic" => {
+            if let Some(base) = var("ANTHROPIC_BASE_URL") {
+                checked_base("ANTHROPIC_BASE_URL", &base)?;
+            }
+            Box::new(Anthropic::from_lookup(&get)?)
+        }
         "openai" => {
             let base = var("OPENAI_BASE_URL");
-            let key = match (&base, var("OPENAI_API_KEY")) {
+            let key = match (&base, raw("OPENAI_API_KEY")) {
                 (_, Some(key)) => Some(key),
                 (Some(_), None) => None,
                 (None, None) => return Err(LlmError::Setup("no credentials: set OPENAI_API_KEY".into())),
@@ -40,12 +47,12 @@ fn select(model_use: &str, get: impl Fn(&str) -> Option<String>) -> Result<Box<d
             Box::new(OpenAi::new(OpenAiFlavor::OpenAi, checked_base("OPENAI_BASE_URL", &base)?, key))
         }
         "openrouter" => {
-            let key = need("OPENROUTER_API_KEY")?;
+            need("OPENROUTER_API_KEY")?;
             let base = var("OPENROUTER_BASE_URL").unwrap_or_else(|| OPENROUTER_BASE_URL.to_owned());
             Box::new(OpenAi::new(
                 OpenAiFlavor::OpenRouter,
                 checked_base("OPENROUTER_BASE_URL", &base)?,
-                Some(key),
+                raw("OPENROUTER_API_KEY"),
             ))
         }
         "openai-compat" => {
@@ -55,7 +62,7 @@ fn select(model_use: &str, get: impl Fn(&str) -> Option<String>) -> Result<Box<d
             Box::new(OpenAi::new(
                 OpenAiFlavor::Compatible,
                 checked_base("OPENAI_COMPAT_BASE_URL", &base)?,
-                var("OPENAI_COMPAT_API_KEY"),
+                raw("OPENAI_COMPAT_API_KEY"),
             ))
         }
         other => {
@@ -66,10 +73,16 @@ fn select(model_use: &str, get: impl Fn(&str) -> Option<String>) -> Result<Box<d
     })
 }
 
+/// A base URL is `http(s)://host[:port][/path]`. Userinfo, a query or a fragment could carry
+/// a credential into logs and error texts, so they are refused (the message does not quote the URL).
 fn checked_base(name: &str, url: &str) -> Result<String, LlmError> {
+    let authority = url.split_once("://").map_or("", |(_, rest)| rest.split('/').next().unwrap_or(""));
+    if url.contains('?') || url.contains('#') || authority.contains('@') {
+        return Err(LlmError::Setup(format!("{name} must not contain credentials, a query or a fragment")));
+    }
     let ok = (url.starts_with("http://") || url.starts_with("https://"))
         && !url.contains(char::is_whitespace)
-        && url.split_once("://").is_some_and(|(_, rest)| !rest.is_empty());
+        && !authority.is_empty();
     if ok {
         Ok(url.trim_end_matches('/').to_owned())
     } else {
@@ -108,6 +121,22 @@ mod tests {
             ("openai-compat/m", &[("OPENAI_COMPAT_BASE_URL", "http://127.0.0.1:1/v1")][..]),
         ] {
             assert!(select(model, env(pairs)).is_ok(), "{model}");
+        }
+    }
+
+    #[test]
+    fn a_base_url_with_userinfo_query_or_fragment_is_refused_without_quoting_it() {
+        for bad in [
+            "https://user:s3cret@host/v1",
+            "https://host/v1?key=s3cret",
+            "https://host/v1#s3cret",
+            "http://a@b",
+        ] {
+            for (model, var) in [("openai/m", "OPENAI_BASE_URL"), ("anthropic/m", "ANTHROPIC_BASE_URL")] {
+                let e = err(model, &[("OPENAI_API_KEY", "k"), ("ANTHROPIC_API_KEY", "k"), (var, bad)]);
+                assert!(e.contains("must not contain credentials"), "{bad}: {e}");
+                assert!(!e.contains("s3cret"), "{e}");
+            }
         }
     }
 

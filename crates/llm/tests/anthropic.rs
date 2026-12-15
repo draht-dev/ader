@@ -1090,3 +1090,24 @@ fn huge_token_counts_from_the_server_do_not_overflow() {
         assert!(cost_usd(model, &r.usage).unwrap().is_finite());
     }
 }
+
+#[test]
+fn credentials_echoed_in_an_error_are_redacted() {
+    for status in [400, 401, 500] {
+        for (auth, secret) in
+            [(Auth::ApiKey(format!(" {KEY} ")), KEY), (Auth::BearerToken(TOKEN.into()), TOKEN)]
+        {
+            let echoed = format!("invalid credential: {secret}");
+            let replies = (0..3)
+                .map(|_| {
+                    Reply::error(status, "invalid_request_error", &echoed).with_header("retry-after", "0")
+                })
+                .collect();
+            let mock = Mock::start(replies);
+            let e = run(&mock.client(auth), &request()).0.unwrap_err();
+            let text = format!("{e} | {e:?}");
+            assert!(!text.contains("SECRET"), "{status}: {text}");
+            assert!(text.contains("[redacted]"), "{status}: {text}");
+        }
+    }
+}

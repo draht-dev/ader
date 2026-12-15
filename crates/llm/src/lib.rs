@@ -104,24 +104,55 @@ pub struct Usage {
     pub cache_write: u64,
 }
 
+/// What one provider call billed: the counts, which of them were reported, and the cost.
+/// Failed calls carry it too ([`LlmError::billing`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Billing {
+    pub usage: Usage,
+    pub known: UsageKnown,
+    /// Cost in USD as the provider reports it (OpenRouter `usage.cost`), if it does.
+    pub reported_cost_usd: Option<f64>,
+    /// The provider's own total, for when the parts are missing.
+    pub total_tokens: Option<u64>,
+}
+
+impl Billing {
+    /// Anthropic reports every count and no cost.
+    pub fn anthropic(usage: Usage) -> Self {
+        Self { usage, known: UsageKnown::ALL, reported_cost_usd: None, total_tokens: None }
+    }
+
+    /// Tokens this call counts against a token budget: input, cache and output when the
+    /// provider reported input and output, else its own total, else unknown.
+    pub fn budget_tokens(&self) -> Option<u64> {
+        if self.known.input && self.known.output {
+            let u = &self.usage;
+            Some(u.input.saturating_add(u.cache_read).saturating_add(u.cache_write).saturating_add(u.output))
+        } else {
+            self.total_tokens
+        }
+    }
+}
+
 /// Which parts of a [`Usage`] the provider actually reported. A field it did not report is
 /// unknown, which is not the same as 0: logs and tables show it as null.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UsageKnown {
-    /// `input` and `output`.
-    pub tokens: bool,
+    pub input: bool,
+    pub output: bool,
     pub cache_read: bool,
     pub cache_write: bool,
 }
 
 impl UsageKnown {
-    pub const ALL: Self = Self { tokens: true, cache_read: true, cache_write: true };
-    pub const NONE: Self = Self { tokens: false, cache_read: false, cache_write: false };
+    pub const ALL: Self = Self { input: true, output: true, cache_read: true, cache_write: true };
+    pub const NONE: Self = Self { input: false, output: false, cache_read: false, cache_write: false };
 
     /// Known only where both are.
     pub fn and(self, other: Self) -> Self {
         Self {
-            tokens: self.tokens && other.tokens,
+            input: self.input && other.input,
+            output: self.output && other.output,
             cache_read: self.cache_read && other.cache_read,
             cache_write: self.cache_write && other.cache_write,
         }
@@ -149,6 +180,19 @@ pub struct Response {
     pub known: UsageKnown,
     /// Cost in USD as the provider reports it (OpenRouter `usage.cost`), if it does.
     pub reported_cost_usd: Option<f64>,
+    /// The provider's own total, for when the parts are missing.
+    pub total_tokens: Option<u64>,
+}
+
+impl Response {
+    pub fn billing(&self) -> Billing {
+        Billing {
+            usage: self.usage,
+            known: self.known,
+            reported_cost_usd: self.reported_cost_usd,
+            total_tokens: self.total_tokens,
+        }
+    }
 }
 
 /// Incremental output, delivered while the response streams in.

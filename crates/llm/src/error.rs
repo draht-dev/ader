@@ -1,7 +1,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use crate::Usage;
+use crate::{Billing, Usage};
 
 /// Everything a provider call can fail with. No variant ever carries a credential.
 #[derive(Debug, Clone, PartialEq)]
@@ -36,6 +36,9 @@ pub enum LlmError {
     ToolInput(String),
     /// The `cancel` flag was set.
     Cancelled,
+    /// As [`LlmError::WithUsage`], for providers that also report which counts they sent and
+    /// what the call cost (a billed call is accounted for even though it failed).
+    Billed { error: Box<LlmError>, billing: Billing },
     /// Wraps any error that happened after `message_start`, with the usage seen up to
     /// then: the API bills those tokens. Match on [`LlmError::kind`] to classify.
     /// Errors before `message_start` (HTTP errors, connection failures) are never wrapped.
@@ -62,7 +65,7 @@ impl fmt::Display for LlmError {
             Self::Stream(m) => write!(f, "stream error: {m}"),
             Self::ToolInput(m) => write!(f, "bad tool input: {m}"),
             Self::Cancelled => f.write_str("cancelled"),
-            Self::WithUsage { error, .. } => error.fmt(f),
+            Self::WithUsage { error, .. } | Self::Billed { error, .. } => error.fmt(f),
         }
     }
 }
@@ -74,6 +77,7 @@ impl LlmError {
     pub fn usage(&self) -> Option<&Usage> {
         match self {
             Self::WithUsage { usage, .. } => Some(usage),
+            Self::Billed { billing, .. } => Some(&billing.usage),
             _ => None,
         }
     }
@@ -81,7 +85,41 @@ impl LlmError {
     /// The underlying error with any usage wrapper removed.
     pub fn kind(&self) -> &LlmError {
         match self {
-            Self::WithUsage { error, .. } => error.kind(),
+            Self::WithUsage { error, .. } | Self::Billed { error, .. } => error.kind(),
+            other => other,
+        }
+    }
+
+    /// What the failed call billed, which counts were reported and its cost, if any of it is
+    /// known. A plain [`LlmError::WithUsage`] means the Anthropic shape: all counts known, no cost.
+    pub fn billing(&self) -> Option<Billing> {
+        match self {
+            Self::Billed { billing, .. } => Some(*billing),
+            Self::WithUsage { usage, .. } => Some(Billing::anthropic(*usage)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn with_billing(self, billing: Billing) -> Self {
+        match self {
+            Self::WithUsage { .. } | Self::Billed { .. } => self,
+            error => Self::Billed { error: Box::new(error), billing },
+        }
+    }
+
+    /// Applies `f` to every text the error carries (used to remove credentials).
+    pub(crate) fn redact(self, f: &dyn Fn(&str) -> String) -> Self {
+        match self {
+            Self::Auth(m) => Self::Auth(f(&m)),
+            Self::SpendLimitReached(m) => Self::SpendLimitReached(f(&m)),
+            Self::InvalidRequest(m) => Self::InvalidRequest(f(&m)),
+            Self::Api { status, kind, message } => Self::Api { status, kind: f(&kind), message: f(&message) },
+            Self::Network(m) => Self::Network(f(&m)),
+            Self::Stream(m) => Self::Stream(f(&m)),
+            Self::ToolInput(m) => Self::ToolInput(f(&m)),
+            Self::Setup(m) => Self::Setup(f(&m)),
+            Self::WithUsage { error, usage } => Self::WithUsage { error: Box::new(error.redact(f)), usage },
+            Self::Billed { error, billing } => Self::Billed { error: Box::new(error.redact(f)), billing },
             other => other,
         }
     }

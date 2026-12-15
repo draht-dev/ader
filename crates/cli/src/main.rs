@@ -183,10 +183,10 @@ fn summary(report: &Report) -> String {
         report.turns,
         report.scripts,
         report.scripts_failed,
-        n(k.tokens, u.input),
+        n(k.input, u.input),
         n(k.cache_read, u.cache_read),
         n(k.cache_write, u.cache_write),
-        n(k.tokens, u.output)
+        n(k.output, u.output)
     );
     if let Some(rate) = report.cache_hit_rate {
         line.push_str(&format!(", cache hit {:.0}%", rate * 100.0));

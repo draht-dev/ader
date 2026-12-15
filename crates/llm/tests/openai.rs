@@ -217,7 +217,7 @@ fn streams_text_and_reads_the_terminal_usage_chunk() {
     assert_eq!(events, ["text:Hel", "text:lo"]);
     // prompt_tokens includes the cached part: no double counting.
     assert_eq!(r.usage, Usage { input: 86, output: 7, cache_read: 1920, cache_write: 0 });
-    assert_eq!(r.known, UsageKnown { tokens: true, cache_read: true, cache_write: false });
+    assert_eq!(r.known, UsageKnown { input: true, output: true, cache_read: true, cache_write: false });
     assert_eq!(r.reported_cost_usd, None);
 }
 
@@ -329,26 +329,6 @@ fn multiple_tool_calls_keep_ids_and_order() {
     assert_eq!(got, [("call_a", "return 1"), ("call_b", "return 2")]);
     assert_eq!(r.text, "two scripts");
     assert_eq!(r.blocks.len(), 3);
-}
-
-#[test]
-fn a_server_without_indexes_or_ids_still_gets_distinct_calls() {
-    // Ollama-style: the whole call in one fragment, no `index`.
-    let whole = |code: &str| {
-        chunk(
-            json!({"tool_calls": [{"id": "", "function": {"name": "codemode", "arguments": {"code": code}}}]}),
-            None,
-        )
-    };
-    let ev = vec![whole("1"), whole("2"), chunk(json!({}), Some("stop"))];
-    let mock = Mock::start(vec![Reply::sse(vec![data(&ev), done()])]);
-    let r = run(&mock.client(), &request()).0.unwrap();
-    // Without ids and indexes the fragments are one call that continues; two objects in a row
-    // cannot be valid JSON together, which the model hears about.
-    assert_eq!(r.tool_uses.len(), 1);
-    assert!(r.tool_uses[0].invalid.is_some());
-    // The id is generated, stable and non-empty.
-    assert!(!r.tool_uses[0].id.is_empty());
 }
 
 #[test]
@@ -805,6 +785,7 @@ fn the_same_history_always_gives_the_same_bytes() {
 #[test]
 fn reasoning_effort_goes_where_the_api_supports_it() {
     let mut req = request();
+    req.model = "o3".into();
     req.effort = Some("low".into());
     for (flavor, check) in [
         (OpenAiFlavor::OpenAi, "reasoning_effort"),
@@ -821,4 +802,222 @@ fn reasoning_effort_goes_where_the_api_supports_it() {
             _ => assert!(body.get("reasoning").is_none() && body.get("reasoning_effort").is_none()),
         }
     }
+}
+
+fn one_stream(events: Vec<Value>) -> Mock {
+    Mock::start(vec![Reply::sse(vec![data(&events), done()])])
+}
+
+#[test]
+fn unindexed_object_valued_calls_without_ids_are_separate_calls() {
+    // Ollama-style: each call whole in one fragment, no `index`, no id.
+    let whole = |code: &str| {
+        chunk(json!({"tool_calls": [{"function": {"name": "codemode", "arguments": {"code": code}}}]}), None)
+    };
+    let mock = one_stream(vec![whole("1"), whole("2"), chunk(json!({}), Some("stop"))]);
+    let r = run(&mock.client(), &request()).0.unwrap();
+    let codes: Vec<_> = r.tool_uses.iter().map(|t| t.input["code"].clone()).collect();
+    assert_eq!(codes, [json!("1"), json!("2")]);
+    assert!(r.tool_uses.iter().all(|t| t.invalid.is_none()));
+    assert_ne!(r.tool_uses[0].id, r.tool_uses[1].id);
+}
+
+#[test]
+fn unindexed_fragments_interleaved_by_id_are_matched_by_id() {
+    // No index; every fragment repeats its call's id: a, b, a, b.
+    let frag = |id: &str, args: &str| {
+        chunk(json!({"tool_calls": [{"id": id, "function": {"name": "codemode", "arguments": args}}]}), None)
+    };
+    let mock = one_stream(vec![
+        frag("a", "{\"code\":"),
+        frag("b", "{\"code\":"),
+        frag("a", "\"one\"}"),
+        frag("b", "\"two\"}"),
+        chunk(json!({}), Some("tool_calls")),
+    ]);
+    let r = run(&mock.client(), &request()).0.unwrap();
+    let got: Vec<_> = r.tool_uses.iter().map(|t| (t.id.as_str(), t.input["code"].as_str())).collect();
+    assert_eq!(got, [("a", Some("one")), ("b", Some("two"))]);
+    assert!(r.tool_uses.iter().all(|t| t.invalid.is_none()));
+}
+
+#[test]
+fn a_named_fragment_after_a_complete_call_opens_a_new_one_without_index_or_id() {
+    let named = |args: &str| {
+        chunk(json!({"tool_calls": [{"function": {"name": "codemode", "arguments": args}}]}), None)
+    };
+    let mock = one_stream(vec![
+        named("{\"code\":\"1\"}"),
+        named("{\"code\":\"2\"}"),
+        chunk(json!({}), Some("stop")),
+    ]);
+    let r = run(&mock.client(), &request()).0.unwrap();
+    assert_eq!(r.tool_uses.len(), 2);
+    assert!(r.tool_uses.iter().all(|t| t.invalid.is_none()));
+}
+
+#[test]
+fn made_up_ids_are_unique_across_the_turns_of_a_conversation() {
+    let whole = || {
+        chunk(
+            json!({"tool_calls": [{"index": 0, "function": {"name": "codemode", "arguments": "{}"}}]}),
+            None,
+        )
+    };
+    let mock = Mock::start(
+        (0..2)
+            .map(|_| Reply::sse(vec![data(&[whole(), chunk(json!({}), Some("tool_calls"))]), done()]))
+            .collect(),
+    );
+    let client = mock.client();
+    let first = run(&client, &request()).0.unwrap();
+    let second = run(&client, &request()).0.unwrap();
+    assert!(first.tool_uses[0].id.starts_with("call_ader_"));
+    assert_ne!(first.tool_uses[0].id, second.tool_uses[0].id);
+}
+
+#[test]
+fn a_failed_turn_never_yields_tool_calls() {
+    let call = || chunk(call_fragment(0, Some("c1"), Some("codemode"), "{\"code\":\"1\"}"), None);
+    // finish_reason "error" without a top-level error object.
+    let mock = one_stream(vec![call(), chunk(json!({}), Some("error"))]);
+    let e = run(&mock.client(), &request()).0.unwrap_err();
+    assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("finish_reason `error`")), "{e:?}");
+    // A later chunk changing length into stop.
+    let mock = one_stream(vec![call(), chunk(json!({}), Some("length")), chunk(json!({}), Some("stop"))]);
+    let e = run(&mock.client(), &request()).0.unwrap_err();
+    assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("conflicting finish_reason")), "{e:?}");
+    // An unknown reason in a turn with calls is not success either; without calls it is only reported.
+    let mock = one_stream(vec![call(), chunk(json!({}), Some("weird"))]);
+    assert!(matches!(run(&mock.client(), &request()).0.unwrap_err().kind(), LlmError::Stream(_)));
+    // The same reason twice is fine.
+    let mock =
+        one_stream(vec![call(), chunk(json!({}), Some("tool_calls")), chunk(json!({}), Some("tool_calls"))]);
+    assert_eq!(run(&mock.client(), &request()).0.unwrap().tool_uses.len(), 1);
+}
+
+#[test]
+fn a_delta_refusal_is_a_refusal_not_an_empty_success() {
+    let mock = one_stream(vec![
+        chunk(json!({"refusal": "I can't "}), None),
+        chunk(json!({"refusal": "help with that."}), None),
+        chunk(json!({}), Some("stop")),
+    ]);
+    let (r, events) = run(&mock.client(), &request());
+    let r = r.unwrap();
+    assert_eq!(r.stop_reason, StopReason::Refusal);
+    assert_eq!(r.text, "I can't help with that.");
+    assert_eq!(events, ["text:I can't ", "text:help with that."]);
+    assert!(r.tool_uses.is_empty());
+}
+
+#[test]
+fn opaque_reasoning_details_are_collected_in_order() {
+    let mock = one_stream(vec![
+        chunk(
+            json!({"reasoning_details": [{"type": "reasoning.text", "text": "Let me ", "index": 0}]}),
+            None,
+        ),
+        chunk(
+            json!({"reasoning_details": [
+                {"type": "reasoning.text", "text": "think.", "signature": "sig", "index": 0},
+                {"type": "reasoning.encrypted", "data": "ENC", "index": 1}]}),
+            None,
+        ),
+        chunk(json!({"content": "ok"}), None),
+        chunk(json!({}), Some("stop")),
+    ]);
+    let r = run(&mock.client(), &request()).0.unwrap();
+    assert_eq!(
+        r.blocks[0],
+        json!({"type": "reasoning_details", "details": [
+            {"type": "reasoning.text", "text": "Let me think.", "signature": "sig", "index": 0},
+            {"type": "reasoning.encrypted", "data": "ENC", "index": 1}]})
+    );
+    // And they go back on the assistant message of the next request.
+    let mut req = request();
+    req.messages.push(Message::Assistant { blocks: r.blocks.clone() });
+    req.messages.push(Message::User { text: "go on".into(), cache: false });
+    let mock = one_stream(text_stream(&["x"]));
+    let client = OpenAi::new(OpenAiFlavor::OpenRouter, mock.url.clone(), None);
+    run(&client, &req).0.unwrap();
+    let sent = &mock.nth(0).1["messages"][1];
+    assert_eq!(sent["reasoning_details"][0]["text"], "Let me think.");
+    assert_eq!(sent["reasoning_details"][1]["data"], "ENC");
+}
+
+#[test]
+fn a_total_without_parts_is_kept_for_the_budget() {
+    let ev = vec![
+        chunk(json!({"content": "x"}), None),
+        chunk(json!({}), Some("stop")),
+        usage_chunk(json!({"total_tokens": 321})),
+    ];
+    let r = run(&one_stream(ev).client(), &request()).0.unwrap();
+    assert_eq!(r.known, UsageKnown::NONE);
+    assert_eq!(r.total_tokens, Some(321));
+    assert_eq!(r.billing().budget_tokens(), Some(321));
+}
+
+#[test]
+fn a_failed_call_carries_what_it_billed() {
+    let mut ev = text_stream(&["x"]);
+    *ev.last_mut().unwrap() = usage_chunk(json!({
+        "prompt_tokens": 100, "completion_tokens": 9, "cost": 0.5,
+        "prompt_tokens_details": {"cached_tokens": 60}}));
+    ev.push(json!({"error": {"message": "died"}}));
+    let e = run(&one_stream(ev).client(), &request()).0.unwrap_err();
+    let b = e.billing().unwrap();
+    assert_eq!(b.usage, Usage { input: 40, output: 9, cache_read: 60, cache_write: 0 });
+    assert_eq!(b.reported_cost_usd, Some(0.5));
+    assert_eq!(b.known, UsageKnown { input: true, output: true, cache_read: true, cache_write: false });
+}
+
+const SECRET: &str = "sk-SECRET-never-print-0123456789";
+
+fn assert_no_secret(e: &LlmError) {
+    let text = format!("{e} | {e:?}");
+    assert!(!text.contains("SECRET-never-print"), "{text}");
+    assert!(!text.contains("0123456789"), "{text}");
+}
+
+#[test]
+fn credentials_echoed_by_the_server_are_redacted_from_every_error() {
+    // The key as the environment held it: with surrounding whitespace.
+    let spaced = format!("  {SECRET}\n");
+    for status in [401, 400, 404, 429, 500] {
+        let body = json!({"error": {"message": format!("bad header Authorization: Bearer {SECRET}"),
+            "type": format!("t-{SECRET}"), "code": "invalid_api_key"}});
+        let mock = Mock::start(
+            (0..3).map(|_| Reply::error(status, body.clone()).with_header("retry-after", "0")).collect(),
+        );
+        let client = OpenAi::new(OpenAiFlavor::OpenAi, mock.url.clone(), Some(spaced.clone()))
+            .with_retry_backoff(Duration::from_millis(1));
+        let e = run(&client, &request()).0.unwrap_err();
+        assert_no_secret(&e);
+        assert!(
+            format!("{e}").contains("[redacted]")
+                || matches!(e, LlmError::RateLimited { .. } | LlmError::Overloaded),
+            "{status}: {e}"
+        );
+    }
+    // A non-JSON body.
+    let mut reply = Reply::error(401, json!(null));
+    reply.chunks = vec![format!("Authorization: Bearer {SECRET}").into_bytes()];
+    let mock = Mock::start(vec![reply]);
+    let client = OpenAi::new(OpenAiFlavor::OpenAi, mock.url.clone(), Some(spaced.clone()));
+    assert_no_secret(&run(&client, &request()).0.unwrap_err());
+    // An error event inside the stream, after output and before.
+    for lead in [true, false] {
+        let mut ev = if lead { vec![chunk(json!({"content": "hi"}), None)] } else { vec![] };
+        ev.push(json!({"error": {"message": format!("key {SECRET} is invalid"), "code": 500}}));
+        let replies = (0..3).map(|_| Reply::sse(vec![data(&ev)])).collect();
+        let mock = Mock::start(replies);
+        let client = OpenAi::new(OpenAiFlavor::OpenAi, mock.url.clone(), Some(spaced.clone()))
+            .with_retry_backoff(Duration::from_millis(1));
+        assert_no_secret(&run(&client, &request()).0.unwrap_err());
+    }
+    // Debug of the client.
+    let client = OpenAi::new(OpenAiFlavor::OpenAi, "http://127.0.0.1:1/v1".into(), Some(spaced));
+    assert!(!format!("{client:?}").contains("SECRET"));
 }
