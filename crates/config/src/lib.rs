@@ -21,7 +21,7 @@ const MODEL_KEYS: &[&str] = &["use", "effort", "max_tokens"];
 const ALLOW_KEYS: &[&str] = &["read", "write", "exec"];
 const BUDGET_KEYS: &[&str] = &["max_file_kb", "script_s", "tokens"];
 const HOOKS_KEYS: &[&str] = &["log", "truncate_kb", "hint"];
-const SANDBOX_KEYS: &[&str] = &["backend"];
+const SANDBOX_KEYS: &[&str] = &["backend", "bwrap_path"];
 /// Valid values of `sandbox.backend`.
 pub const SANDBOX_BACKENDS: [&str; 4] = ["auto", "landlock", "bwrap", "off"];
 /// Valid values of `model.effort`.
@@ -125,6 +125,9 @@ pub struct Hooks {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sandbox {
     pub backend: SandboxBackend,
+    /// Absolute path of the `bwrap` to use. Without it only fixed system locations are tried,
+    /// never `PATH` (a project must not be able to put its own `bwrap` there).
+    pub bwrap_path: Option<PathBuf>,
 }
 
 /// Which mechanism confines `exec`'d programs. `Off` is the only value that lets a program run
@@ -145,7 +148,7 @@ impl Default for Config {
             allow: Allow { read: vec![".".into()], write: vec![".".into()], exec: Vec::new() },
             budget: Budget { max_file_kb: 1024, script_s: 60, tokens: 200_000 },
             hooks: Hooks { log: true, truncate_kb: 256, hint: true },
-            sandbox: Sandbox { backend: SandboxBackend::Auto },
+            sandbox: Sandbox { backend: SandboxBackend::Auto, bwrap_path: None },
         }
     }
 }
@@ -410,6 +413,17 @@ impl Source<'_> {
                     ))
                 }
             };
+        }
+        if let Some(item) = table.get("bwrap_path") {
+            let value = self.string(item, "sandbox.bwrap_path")?;
+            if !Path::new(&value).is_absolute() || value.contains('\0') {
+                return Err(self.error(
+                    item.span(),
+                    Some("sandbox.bwrap_path"),
+                    format!("expected an absolute path, got {}", describe(item)),
+                ));
+            }
+            out.bwrap_path = Some(PathBuf::from(value));
         }
         Ok(())
     }

@@ -98,7 +98,10 @@ impl Harness {
             dir: tempfile::tempdir().unwrap(),
             // The helper of the sandbox is the `ader` binary, which these tests are not; the
             // sandbox has its own tests in `ader-tools` and `ader-sandbox`.
-            config: Config { sandbox: Sandbox { backend: SandboxBackend::Off }, ..Config::default() },
+            config: Config {
+                sandbox: Sandbox { backend: SandboxBackend::Off, bwrap_path: None },
+                ..Config::default()
+            },
             redactor: None,
             spill_allowance: None,
         }

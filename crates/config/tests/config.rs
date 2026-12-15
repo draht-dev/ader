@@ -375,3 +375,11 @@ fn sandbox_backend_rejects_unknown_values_and_keys() {
     assert_at("[sandbox]\nbackend = 1\n", Some(2), Some("sandbox.backend"));
     assert_at("[sandbox]\nnetwork = true\n", Some(2), Some("sandbox.network"));
 }
+
+#[test]
+fn sandbox_bwrap_path_must_be_absolute() {
+    let c = parse("[sandbox]\nbwrap_path = \"/usr/bin/bwrap\"\n").unwrap();
+    assert_eq!(c.sandbox.bwrap_path.as_deref(), Some(Path::new("/usr/bin/bwrap")));
+    assert_eq!(parse("").unwrap().sandbox.bwrap_path, None);
+    assert_at("[sandbox]\nbwrap_path = \"bwrap\"\n", Some(2), Some("sandbox.bwrap_path"));
+}
