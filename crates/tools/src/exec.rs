@@ -21,6 +21,7 @@ use serde_json::{json, Map, Value};
 use crate::args::{Args, Spec};
 use crate::paths::Sandbox;
 use crate::sandbox::{self, Chosen, Run, SandboxRuntime};
+use crate::stage::Stop;
 
 const DEFAULT_TIMEOUT_S: u64 = 120;
 const MAX_TIMEOUT_S: u64 = 600;
@@ -193,7 +194,8 @@ pub struct ExecEnv<'a> {
 /// process group is out of the group's reach.
 pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Value, HostError> {
     let start = Instant::now();
-    let deadline = (start + req.timeout).min(ctx.deadline);
+    let command_deadline = start + req.timeout;
+    let deadline = command_deadline.min(ctx.deadline);
     if start >= deadline {
         return Err(HostError::new("exec: the script's time limit is already over"));
     }
@@ -306,15 +308,19 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
     if let Some(job) = &mut job {
         let ended_normally = !timed_out && !out.cap_hit && !err.cap_hit;
         let alive = || {
+            // Looked at while the changes are validated and prepared, never during the commit.
             if ctx.cancel.load(Ordering::Relaxed) {
-                Err("the call was cancelled".to_owned())
+                Err(Stop::Cancelled)
             } else if Instant::now() >= ctx.deadline {
-                Err("the script's time limit is over".to_owned())
+                Err(Stop::ScriptDeadline)
+            } else if Instant::now() >= command_deadline {
+                Err(Stop::CommandTimeout)
             } else {
                 Ok(())
             }
         };
         outcome = job.finish(ended_normally, status.code(), &err.head, &alive)?;
+        timed_out |= outcome.timed_out;
     }
 
     let mut result = Map::new();

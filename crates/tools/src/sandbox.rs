@@ -31,7 +31,7 @@ use rustix::fs::{flock, FlockOperation};
 use crate::gitconfig::{self, GitPaths};
 use crate::paths::Sandbox;
 use crate::reopen;
-use crate::stage::{self, remove_tree, Policy, Stop};
+use crate::stage::{self, remove_tree, CollectError, Home, Policy, Stop};
 
 /// Directory entries one search of a write root may look at. A tree this big is refused by
 /// the native backend (it cannot show that nothing protected is in it) and cut short for
@@ -73,6 +73,13 @@ pub struct SandboxRuntime {
     bwrap: OnceLock<Result<PathBuf, String>>,
     seq: AtomicU64,
     reclaimed: Once,
+}
+
+/// Whether `name` is one that [`SandboxRuntime::call_dir`] generates: `call-<pid>-<n>-<nanos>`.
+fn is_job_name(name: &OsStr) -> bool {
+    let Some(rest) = name.to_str().and_then(|n| n.strip_prefix("call-")) else { return false };
+    let parts: Vec<&str> = rest.split('-').collect();
+    parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn violation(message: String, hint: &str) -> Violation {
@@ -215,24 +222,30 @@ impl SandboxRuntime {
 
     /// Removes the job directories of ader processes that were killed in mid-call. A directory
     /// belongs to a live call while its owner holds the `flock` on its `lock` file (a pid alone
-    /// can be reused); one without a lock file is only touched when it is old.
+    /// can be reused). Only what ader itself made is touched: the full generated name, a real
+    /// directory of this user, and a regular `lock` file of this user that nobody holds. A
+    /// missing lock, or any error while inspecting, means "not proven": nothing is deleted.
     fn reclaim_stale(&self) {
         self.reclaimed.call_once(|| {
             let Ok(entries) = fs::read_dir(&self.stage_root) else { return };
+            let me = rustix::process::geteuid().as_raw();
             for entry in entries.flatten() {
                 let dir = entry.path();
-                if !entry.file_name().to_string_lossy().starts_with("call-") {
+                if !is_job_name(&entry.file_name()) {
                     continue;
                 }
-                let stale = match File::open(dir.join("lock")) {
-                    Ok(lock) => flock(&lock, FlockOperation::NonBlockingLockExclusive).is_ok(),
-                    Err(_) => fs::metadata(&dir)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|age| age.as_secs() > 3600),
-                };
-                if stale {
+                if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && m.uid() == me) {
+                    continue;
+                }
+                let lock = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                    .open(dir.join("lock"));
+                let Ok(lock) = lock else { continue };
+                if !lock.metadata().is_ok_and(|m| m.is_file() && m.uid() == me) {
+                    continue;
+                }
+                if flock(&lock, FlockOperation::NonBlockingLockExclusive).is_ok() {
                     let _ = remove_tree(&dir);
                 }
             }
@@ -338,6 +351,11 @@ impl SandboxRuntime {
                     for d in [&upper, &work] {
                         DirBuilder::new().mode(0o700).create(d).map_err(|e| fail("overlay directory", &e))?;
                     }
+                    // The overlay's root shows the mode of its upper directory: start from the live one, so
+                    // that a difference at the end is the program's own change.
+                    let live = fs::symlink_metadata(dest).map_err(|e| fail("write root", &e))?;
+                    fs::set_permissions(&upper, fs::Permissions::from_mode(live.mode() & 0o7777))
+                        .map_err(|e| fail("overlay directory", &e))?;
                     spec.overlays.push(Overlay {
                         dest: Os::new(dest),
                         upper: Os::new(&upper),
@@ -415,6 +433,9 @@ enum Plan {
 pub struct Outcome {
     /// Staged changes applied to the project.
     pub applied: usize,
+    /// The command's time limit passed while its changes were being checked or prepared, so none
+    /// were applied.
+    pub timed_out: bool,
     /// Staged changes thrown away because the call did not end normally.
     pub discarded: usize,
     pub hint: Option<String>,
@@ -570,13 +591,27 @@ fn finish_staged(
             "exec: the program's changes were NOT applied ({why}); nothing was changed in the project"
         ))
     };
-    let io = |e: std::io::Error| HostError::new(format!("exec: cannot read the staged changes: {e}"));
+    // The command's own timeout is a result (`timed_out`), like a program that was killed for it;
+    // a cancel or the script's limit ends the whole call. Either way nothing was applied.
+    let stopped = |stop: Stop, discarded: usize| match stop {
+        Stop::CommandTimeout => Ok(Outcome { discarded, timed_out: true, ..Outcome::default() }),
+        other => Err(not_applied(&other.to_string())),
+    };
     let mut changes = Vec::new();
     let mut refused: Vec<(PathBuf, String)> = Vec::new();
+    // A call that is discarded anyway has no use for the clock.
+    let never = || Ok(());
     for (dest, upper) in overlays {
-        let found = stage::collect(dest, upper).map_err(io)?;
-        refused.extend(found.unsupported);
-        changes.extend(found.changes);
+        match stage::collect(dest, upper, if apply { alive } else { &never }) {
+            Ok(found) => {
+                refused.extend(found.unsupported);
+                changes.extend(found.changes);
+            }
+            Err(CollectError::Stop(stop)) => return stopped(stop, 0),
+            Err(CollectError::Io(e)) => {
+                return Err(HostError::new(format!("exec: cannot read the staged changes: {e}")))
+            }
+        }
     }
     let top = changes.iter().filter(|c| !c.inside).count();
     if !apply {
@@ -588,7 +623,7 @@ fn finish_staged(
         match policy.refuse(change) {
             Ok(Some(why)) => refused.push((change.path.clone(), why)),
             Ok(None) => {}
-            Err(stop) => return Err(not_applied(&stop)),
+            Err(stop) => return stopped(stop, top),
         }
     }
     if !refused.is_empty() {
@@ -605,20 +640,23 @@ fn finish_staged(
     }
     // New content and replaced originals go to a directory on the roots' own file system.
     let id = job_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let homes: Vec<(PathBuf, PathBuf)> = roots
+    let homes: Vec<Home> = roots
         .iter()
         .map(|root| {
-            let home = if root.starts_with(sb.root()) || sb.root().starts_with(root) {
-                sb.root().join(".ader").join("tmp").join(format!("apply-{id}"))
+            let (base, dir) = if root.starts_with(sb.root()) || sb.root().starts_with(root) {
+                (sb.root().to_owned(), sb.root().join(".ader").join("tmp").join(format!("apply-{id}")))
             } else {
-                root.join(format!(".ader-apply-{id}"))
+                (root.clone(), root.join(format!(".ader-apply-{id}")))
             };
-            (root.clone(), home)
+            Home { root: root.clone(), base, dir }
         })
         .collect();
     match stage::apply(&changes, &homes, alive) {
         Ok(applied) => Ok(Outcome { applied, ..Outcome::default() }),
-        Err(e) if e.restored => Err(not_applied(&e.message)),
+        Err(e) if e.restored => match e.stopped {
+            Some(stop) => stopped(stop, top),
+            None => Err(not_applied(&e.message)),
+        },
         Err(e) => Err(HostError::new(format!(
             "exec: applying the program's changes failed and could not be undone: {}. Moved-aside originals are in: {}",
             e.message,
@@ -777,7 +815,9 @@ impl Walk<'_> {
         for entry in entries {
             let path = entry.path();
             let Ok(kind) = entry.file_type() else {
+                // What cannot be classified cannot be granted, and might hide a protected entry.
                 whole = false;
+                self.incomplete(format!("cannot examine {}", path.display()));
                 continue;
             };
             if protected_name(&entry.file_name()) {
@@ -794,8 +834,14 @@ impl Walk<'_> {
                     parts.extend(sub);
                 }
             } else if kind.is_file() {
-                if let Ok(meta) = entry.metadata() {
-                    self.count_link(&path, &meta);
+                // Without the metadata the link count is unknown: not "no links" but "cannot tell".
+                if self.links.is_some() {
+                    match entry.metadata() {
+                        Ok(meta) => self.count_link(&path, &meta),
+                        Err(e) => {
+                            self.incomplete(format!("cannot examine {}: {e}", path.display()));
+                        }
+                    }
                 }
                 parts.push(path);
             }
@@ -837,6 +883,33 @@ mod tests {
 
     fn allow(write: &[&str]) -> Allow {
         Allow { read: vec![".".into()], write: write.iter().map(|s| (*s).to_owned()).collect(), exec: vec![] }
+    }
+
+    #[test]
+    fn a_command_timeout_before_the_commit_is_a_result_and_the_other_stops_are_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (upper, job) = (root.join("upper"), root.join("call-1-0-0"));
+        fs::create_dir_all(&upper).unwrap();
+        fs::create_dir_all(&job).unwrap();
+        fs::write(upper.join("new"), "x").unwrap();
+        let sb = Sandbox::new(&root, &allow(&["."])).unwrap();
+        let overlays = vec![(root.clone(), upper)];
+        let outcome = finish_staged(&sb, &overlays, &job, true, &|| Err(Stop::CommandTimeout)).unwrap();
+        assert!(outcome.timed_out && outcome.applied == 0, "{outcome:?}");
+        for stop in [Stop::Cancelled, Stop::ScriptDeadline] {
+            let e = finish_staged(&sb, &overlays, &job, true, &|| Err(stop)).unwrap_err();
+            assert!(e.message.contains("NOT applied"), "{e:?}");
+        }
+        assert!(!root.join("new").exists());
+    }
+
+    #[test]
+    fn only_generated_job_names_are_job_directories() {
+        let job = |n: &str| is_job_name(OsStr::new(n));
+        assert!(job("call-123-0-456") && job("call-1-17-0"));
+        assert!(!job("call-notes") && !job("call-1-2") && !job("call-1-2-3-4") && !job("call--1-2"));
+        assert!(!job("call-1-x-3") && !job("xcall-1-2-3") && !job("call-1-2-3 "));
     }
 
     #[test]

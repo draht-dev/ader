@@ -424,3 +424,109 @@ fn auto_finds_the_compiled_in_bubblewrap_and_stages_without_any_path_help() {
         Err(e) => panic!("auto did not pick a working backend: {e:?}"),
     }
 }
+
+// ---- review round 3: scan failures, reclaim, two roots, directory modes ----
+
+/// A directory that can be listed but not searched hides the metadata of its entries: that is
+/// "cannot tell", which must refuse the native backend, not skip the hard-link check.
+#[test]
+fn an_unsearchable_directory_does_not_hide_a_hard_link_from_the_native_scan() {
+    if rustix::process::geteuid().is_root() {
+        return eprintln!("SKIPPED: root ignores directory permissions");
+    }
+    landlock_only(|| {
+        let f = Fixture::new();
+        fs::create_dir_all(f.root().join("src/docs")).unwrap();
+        fs::hard_link(f.root().join("notes.txt"), f.root().join("src/docs/alias.txt")).unwrap();
+        let h = host(f.root(), SandboxBackend::Landlock, |c| c.allow.write = vec!["src".into()]);
+        for mode in [0o444, 0o555] {
+            fs::set_permissions(f.root().join("src/docs"), fs::Permissions::from_mode(mode)).unwrap();
+            let result = run(&h, "true");
+            fs::set_permissions(f.root().join("src/docs"), fs::Permissions::from_mode(0o755)).unwrap();
+            let e = violation(result, "sandbox");
+            assert!(e.message.contains("refused"), "mode {mode:o}: {}", e.message);
+        }
+    });
+}
+
+fn age(path: &Path) {
+    let old = std::time::SystemTime::now() - Duration::from_secs(3 * 3600);
+    fs::File::open(path).unwrap().set_modified(old).unwrap();
+}
+
+#[test]
+fn only_real_job_directories_with_a_free_lock_are_reclaimed() {
+    each_backend(|backend| {
+        let stage = TempDir::new().unwrap();
+        let unrelated = stage.path().join("call-notes");
+        fs::create_dir_all(&unrelated).unwrap();
+        fs::write(unrelated.join("agenda.txt"), "keep").unwrap();
+        // The right name but nothing that proves ader made it: no lock file.
+        let unlocked = stage.path().join("call-1-0-0");
+        fs::create_dir_all(unlocked.join("upper-0")).unwrap();
+        // A lock file that is a link is no evidence either.
+        let linked = stage.path().join("call-2-0-0");
+        fs::create_dir_all(&linked).unwrap();
+        fs::write(stage.path().join("elsewhere"), "").unwrap();
+        std::os::unix::fs::symlink(stage.path().join("elsewhere"), linked.join("lock")).unwrap();
+        let dead = stage.path().join("call-3-0-0");
+        fs::create_dir_all(dead.join("upper-0")).unwrap();
+        fs::write(dead.join("lock"), "").unwrap();
+        for dir in [&unrelated, &unlocked, &linked, &dead] {
+            age(dir);
+        }
+        let f = Fixture::new();
+        let h = host(f.root(), backend, |_| {}).with_stage_root(stage.path().to_path_buf());
+        let r = run(&h, "true").unwrap();
+        assert_eq!(code(&r), 0, "{r}");
+        assert!(unrelated.join("agenda.txt").exists(), "{backend:?}: an unrelated directory was deleted");
+        assert!(unlocked.exists() && linked.exists(), "{backend:?}: no proof of ownership, no deletion");
+        assert!(!dead.exists(), "{backend:?}: the directory of a dead call was kept");
+    });
+}
+
+#[test]
+fn several_write_roots_can_be_staged_and_applied_together() {
+    bwrap_only(|| {
+        let f = Fixture::new();
+        fs::create_dir_all(f.root().join("out")).unwrap();
+        let h = host(f.root(), SandboxBackend::Bwrap, |c| c.allow.write = vec!["src".into(), "out".into()]);
+        let r = run(&h, "true").unwrap();
+        assert_eq!(code(&r), 0, "{r}");
+        let r = run(&h, "echo x > out/f && echo y > src/g").unwrap();
+        assert_eq!(code(&r), 0, "{r}");
+        assert_eq!((f.read("out/f"), f.read("src/g")), ("x\n".into(), "y\n".into()));
+    });
+}
+
+#[test]
+fn a_directory_that_ends_read_only_is_applied_after_what_is_inside_it() {
+    bwrap_only(|| {
+        let f = Fixture::new();
+        fs::create_dir_all(f.root().join("dist/doc")).unwrap();
+        fs::write(f.root().join("dist/doc/f"), "old\n").unwrap();
+        let h = host(f.root(), SandboxBackend::Bwrap, |_| {});
+        let r = run(&h, "rm -rf dist/doc && mkdir dist/doc && echo new > dist/doc/f && chmod 555 dist");
+        let mode = fs::metadata(f.root().join("dist")).unwrap().permissions().mode() & 0o7777;
+        fs::set_permissions(f.root().join("dist"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(code(&r.unwrap()), 0);
+        assert_eq!((f.read("dist/doc/f"), mode), ("new\n".into(), 0o555));
+    });
+}
+
+#[test]
+fn a_mode_change_of_the_write_root_itself_is_applied() {
+    bwrap_only(|| {
+        let f = Fixture::new();
+        let h = host(f.root(), SandboxBackend::Bwrap, |c| c.allow.write = vec!["src".into()]);
+        let r = run(&h, "chmod 555 src");
+        let mode = fs::metadata(f.root().join("src")).unwrap().permissions().mode() & 0o7777;
+        fs::set_permissions(f.root().join("src"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(code(&r.unwrap()), 0);
+        assert_eq!(mode, 0o555, "the live mode of the write root");
+        // A call that changes nothing leaves the root alone.
+        let r = run(&h, "true").unwrap();
+        assert_eq!(code(&r), 0, "{r}");
+        assert_eq!(fs::metadata(f.root().join("src")).unwrap().permissions().mode() & 0o7777, 0o755);
+    });
+}

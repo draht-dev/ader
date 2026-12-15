@@ -202,15 +202,26 @@ configuration names (`gitconfig.rs`).
    directory that cannot be read counts as protected. Cancel and deadline are checked throughout.
 4. **Two-phase apply** (`crates/tools/src/stage.rs`). *Prepare*: all new content is built in a
    private directory `.ader/tmp/apply-<id>/` of the project (or `<root>/.ader-apply-<id>` for a
-   root outside it), so on the project's own file system, every entry created exclusively and
-   without following links; mode and modification time are set through the open file
+   root outside it; roots that share a directory share one, created once), so on the project's
+   own file system. Each path component is created with `mkdirat` and opened with `O_NOFOLLOW`:
+   a symlinked `.ader` or `.ader/tmp` is refused, and the directory is then used only through
+   its open descriptor. Every entry is created exclusively and without following links, and
+   written files are `fsync`ed (an error aborts before the commit); mode and modification time are set through the open file
    descriptor (a read-only file is no obstacle), set-id bits are dropped, hard links made in the
    same call stay links. *Commit*: only renames. An original that is replaced or removed is
    moved aside into the same directory, not deleted; a journal records each step. Any error
    rolls everything back. Only after the whole batch succeeded are the moved-aside originals
-   deleted. Directory modes (including sticky) are set last. If rolling back itself fails, the
+   deleted. Directory mode changes, including that of a write root itself, are journaled with the complete
+   original mode (set-id and sticky bits too) and come around the content: a directory that
+   ends up read-only is made so after what is inside it is in place (deepest first), one that
+   becomes fully accessible before it. New directories get their mode last. If rolling back itself fails, the
    error says so and names the directory that still holds the originals, which is then kept.
-5. Cancel or the deadline before the commit starts: nothing was changed, the result says so.
+5. Cancel or a deadline before the commit starts: nothing was changed, the result says so. The
+   clock is looked at while reading the upper directory, while checking, and while preparing
+   (every few files and every 1 MiB of a copied file). The effective limit is the command's
+   `timeout_s` or the script's deadline, whichever is first. The command's timeout yields a
+   result with `timed_out: true` and `discarded_changes`; a cancel or the script's limit ends the
+   call with an error.
    Once the commit has started it is finished or rolled back, never abandoned.
 6. A rejected, failed or cancelled batch is never silent: a `Violation` (rule `protected`) names
    the paths and says "NOT applied", or a host error says that nothing was changed (or what
@@ -224,8 +235,10 @@ start to the end of the apply.
 copy-up of every file it modified) until the call ends: it needs that much space on the file
 system of `$XDG_CACHE_HOME`. A directory of an ader that was killed mid-call is reclaimed by the
 next call (once per process): each job directory holds a `lock` file on which the owner keeps an
-`flock`, so a directory is only removed when its lock is free (a pid alone could be reused); one
-without a lock file is left alone for an hour. `apply-<id>` directories in `.ader/tmp/` are
+`flock`, so a directory is only removed when its lock is free (a pid alone could be reused). Only
+what ader made is touched: the name must be exactly `call-<pid>-<n>-<nanos>`, the entry a real
+directory of this user, and `lock` a regular file of this user (opened without following links).
+A missing lock or any inspection error means "not proven" and nothing is deleted, however old. `apply-<id>` directories in `.ader/tmp/` are
 never removed automatically: after a crash in the middle of a commit they may hold the only copy
 of an original.
 
@@ -250,7 +263,9 @@ covers it minus the protected ones (`crates/tools/src/sandbox.rs`).
   outside them, or inside `.git`) would let a program change that other file. The native
   backend **refuses to run** then (a `Violation`, rule `sandbox`, naming the file), also when the
   scan is incomplete. Links cannot be enumerated cheaply, so the rule is: `nlink > 1` is refused unless
-  the scan found every link inside the write roots. Bubblewrap staging copies instead of linking
+  the scan found every link inside the write roots. An entry whose type or link count cannot be
+  read (a directory without search permission, say) makes the scan incomplete and is refused,
+  never skipped. Bubblewrap staging copies instead of linking
   and is not affected: committing a staged regular file renames a new file over the path, never
   writing through the old inode, so other names of it keep their content. Bubblewrap cannot stage
   a lone file, so `auto` uses the native backend for such a write root, and this refusal applies.
