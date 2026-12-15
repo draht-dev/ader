@@ -16,11 +16,14 @@ const FILE_NAME: &str = "ader.toml";
 /// Larger files are refused before they are parsed.
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
-const SECTIONS: &[&str] = &["model", "allow", "budget", "hooks"];
+const SECTIONS: &[&str] = &["model", "allow", "budget", "hooks", "sandbox"];
 const MODEL_KEYS: &[&str] = &["use", "effort", "max_tokens"];
 const ALLOW_KEYS: &[&str] = &["read", "write", "exec"];
 const BUDGET_KEYS: &[&str] = &["max_file_kb", "script_s", "tokens"];
 const HOOKS_KEYS: &[&str] = &["log", "truncate_kb", "hint"];
+const SANDBOX_KEYS: &[&str] = &["backend"];
+/// Valid values of `sandbox.backend`.
+pub const SANDBOX_BACKENDS: [&str; 4] = ["auto", "landlock", "bwrap", "off"];
 /// Valid values of `model.effort`.
 pub const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
@@ -74,6 +77,7 @@ pub struct Config {
     pub allow: Allow,
     pub budget: Budget,
     pub hooks: Hooks,
+    pub sandbox: Sandbox,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -117,6 +121,23 @@ pub struct Hooks {
     pub hint: bool,
 }
 
+/// OS sandbox for programs started by `exec` (draht-dev/ader#13).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sandbox {
+    pub backend: SandboxBackend,
+}
+
+/// Which mechanism confines `exec`'d programs. `Off` is the only value that lets a program run
+/// without confinement; every other value refuses `exec` when its mechanism does not work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxBackend {
+    /// Landlock + seccomp where the kernel has them, else bubblewrap, else `exec` is refused.
+    Auto,
+    Landlock,
+    Bwrap,
+    Off,
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -124,6 +145,7 @@ impl Default for Config {
             allow: Allow { read: vec![".".into()], write: vec![".".into()], exec: Vec::new() },
             budget: Budget { max_file_kb: 1024, script_s: 60, tokens: 200_000 },
             hooks: Hooks { log: true, truncate_kb: 256, hint: true },
+            sandbox: Sandbox { backend: SandboxBackend::Auto },
         }
     }
 }
@@ -204,6 +226,7 @@ impl Config {
                 "model" => src.model(table, &mut config.model)?,
                 "allow" => src.allow(table, &mut config.allow)?,
                 "budget" => src.budget(table, &mut config.budget)?,
+                "sandbox" => src.sandbox(table, &mut config.sandbox)?,
                 _ => src.hooks(table, &mut config.hooks)?,
             }
         }
@@ -248,6 +271,7 @@ fn valid_keys(section: &str) -> &'static [&'static str] {
         "model" => MODEL_KEYS,
         "allow" => ALLOW_KEYS,
         "budget" => BUDGET_KEYS,
+        "sandbox" => SANDBOX_KEYS,
         _ => HOOKS_KEYS,
     }
 }
@@ -366,6 +390,26 @@ impl Source<'_> {
         }
         if let Some(item) = table.get("hint") {
             out.hint = self.boolean(item, "hooks.hint")?;
+        }
+        Ok(())
+    }
+
+    fn sandbox(&self, table: &dyn TableLike, out: &mut Sandbox) -> Result<(), ConfigError> {
+        if let Some(item) = table.get("backend") {
+            let value = self.string(item, "sandbox.backend")?;
+            out.backend = match value.as_str() {
+                "auto" => SandboxBackend::Auto,
+                "landlock" => SandboxBackend::Landlock,
+                "bwrap" => SandboxBackend::Bwrap,
+                "off" => SandboxBackend::Off,
+                _ => {
+                    return Err(self.error(
+                        item.span(),
+                        Some("sandbox.backend"),
+                        format!("expected one of {}, got {}", SANDBOX_BACKENDS.join(", "), describe(item)),
+                    ))
+                }
+            };
         }
         Ok(())
     }

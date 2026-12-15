@@ -358,3 +358,20 @@ fn a_file_above_one_mebibyte_is_refused() {
     fs::remove_dir_all(dir).expect("cleanup");
     assert!(e.message.contains("1 MiB"), "{e}");
 }
+
+#[test]
+fn sandbox_backend_defaults_to_auto_and_accepts_the_four_values() {
+    use ader_config::SandboxBackend::{Auto, Bwrap, Landlock, Off};
+    assert_eq!(parse("").unwrap().sandbox.backend, Auto);
+    for (value, want) in [("auto", Auto), ("landlock", Landlock), ("bwrap", Bwrap), ("off", Off)] {
+        assert_eq!(parse(&format!("[sandbox]\nbackend = \"{value}\"\n")).unwrap().sandbox.backend, want);
+    }
+}
+
+#[test]
+fn sandbox_backend_rejects_unknown_values_and_keys() {
+    let message = assert_at("[sandbox]\nbackend = \"docker\"\n", Some(2), Some("sandbox.backend"));
+    assert!(message.contains("auto, landlock, bwrap, off"), "{message}");
+    assert_at("[sandbox]\nbackend = 1\n", Some(2), Some("sandbox.backend"));
+    assert_at("[sandbox]\nnetwork = true\n", Some(2), Some("sandbox.network"));
+}
