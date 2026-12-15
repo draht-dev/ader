@@ -73,9 +73,14 @@ and everything downstream only sees bounded data. When the catalog is built:
 | All of those texts of one catalog together | 8 MiB (`MAX_CATALOG_TEXT_BYTES`); later texts are dropped |
 | Nesting of a schema | 64 levels (`MAX_SCHEMA_DEPTH`) |
 
-Longer text is cut on a character boundary and ends with `… [truncated]`. Secrets are replaced
-first, so a cut never leaves part of one. One `api()` answer is at most 64 KiB (UTF-16 code
-units), measured after redaction, and a cut answer always ends with the truncation marker.
+Longer text is cut on a character boundary and ends with `… [truncated]`. The task's secrets
+are replaced first, so a cut never leaves part of one; a catalog built without them keeps its
+texts whole until it is sanitized for the task. The last step before anything leaves the host
+(to the model, a script or the audit log) is redaction, then the size cap: one `api()` answer
+is at most 64 KiB (UTF-16 code units) after redaction, and a cut answer ends with the
+truncation marker, which the host adds after redaction. The audit line is redacted as a whole,
+`result_bytes` and `duration_ms` included. A provider's own `full_output` key is dropped when a
+result is cut; only the host sets it.
 
 At run time, a provider result is cut to `hooks.truncate_kb`; its full text goes to a spill file
 only while the task's spill budget (256 MiB, shared with `exec` output) has room, else it is cut

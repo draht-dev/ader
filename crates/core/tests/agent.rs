@@ -1386,3 +1386,24 @@ fn a_task_cancelled_before_it_starts_skips_the_catalog_work() {
     let r = h.run_with(task_of(1), &AtomicBool::new(true), false);
     assert_eq!((r.report.exit, r.requests.len()), (Exit::Cancelled, 0));
 }
+
+#[test]
+fn a_secret_at_the_cut_of_a_plain_catalogs_text_never_reaches_the_prompt() {
+    // The plain build does not know the task's secret, so it must not cut before the agent
+    // replaces it: a cut inside the secret would leave its start in the prompt.
+    let secret = "SECRET-TOKEN-VALUE-0123456789";
+    let mut h = Harness::new();
+    h.config.budget.declaration_tokens = 100_000;
+    let mut builder = CatalogBuilder::with_builtins();
+    builder.add_tool(ToolEntry::new(&["mcp", "srv"], "go", Source::Mcp).description(&format!(
+        "{}{secret}{}",
+        "x".repeat(4_060),
+        "y".repeat(100)
+    )));
+    h.tools = Some((Arc::new(builder.build().unwrap()), Arc::new(Leaky)));
+    h.redactor = Some(Redactor::new([secret.to_owned()]));
+    let run = h.run(vec![ok(done("ok"))]);
+    let prompt: String = run.requests[0].system.iter().map(|b| b.text.as_str()).collect();
+    assert!(prompt.contains("xxxx[redacted]"), "the description is in the prompt");
+    assert!(!prompt.contains("SECRET-TOK"), "a fragment of the secret reached the prompt");
+}

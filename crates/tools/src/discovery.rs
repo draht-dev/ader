@@ -10,7 +10,9 @@ use ader_engine::HostError;
 use serde_json::Value;
 
 use crate::catalog::{Namespace, ToolCatalog, ToolEntry, MAX_ID_BYTES};
-use crate::ranking::{rank_indices, tool_search_text_until, SearchDocument, MAX_TEXT_BYTES};
+use crate::ranking::{
+    rank_indices, tool_search_text_until, SearchDocument, MAX_TEXT_BYTES, MAX_TEXT_NODES, POLL_EVERY,
+};
 use crate::render::{comment, cut_units, first_sentence, signature, units, Detail};
 
 const MAX_ARGS: usize = 32;
@@ -86,6 +88,17 @@ impl ToolCatalog {
     /// deadline passed or it was cancelled). Checked between arguments and while ranking and
     /// rendering.
     pub fn api_until(&self, args: &[Value], stop: &dyn Fn() -> bool) -> Result<String, HostError> {
+        self.api_parts_until(args, stop).map(|(body, truncated)| fit_answer(&body, truncated))
+    }
+
+    /// The answer without its truncation marker, at most [`MAX_ANSWER_UNITS`] units, and whether
+    /// it was cut. The caller redacts the text, then makes the final answer with [`fit_answer`]: the
+    /// marker is host text, added after redaction, and the limit holds for what is sent.
+    pub(crate) fn api_parts_until(
+        &self,
+        args: &[Value],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(String, bool), HostError> {
         if args.len() > MAX_ARGS {
             return Err(HostError::new(format!("api() accepts at most {MAX_ARGS} arguments")));
         }
@@ -133,7 +146,7 @@ impl ToolCatalog {
                 "api() stopped: the script deadline passed or the task was cancelled",
             ));
         }
-        Ok(fit_answer(&answer.blocks.join("\n\n"), answer.truncated))
+        Ok((answer.blocks.join("\n\n"), answer.truncated))
     }
 
     /// The namespace whose identifier `name` is; else every namespace it names in any spelling.
@@ -168,24 +181,16 @@ impl ToolCatalog {
     }
 }
 
-/// `body` as an answer of at most [`MAX_ANSWER_UNITS`] UTF-16 code units. A body that is `marked`
-/// as cut, or is too long, is cut and ends with the truncation marker, which is part of the limit.
+/// `body` (already redacted) as an answer of at most [`MAX_ANSWER_UNITS`] UTF-16 code units. A
+/// body that is `marked` as cut, or is too long, is cut and ends with the truncation marker, which
+/// is part of the limit. The last step before an answer leaves the host: nothing redacts or cuts
+/// after it, so the marker is never redacted.
 pub(crate) fn fit_answer(body: &str, marked: bool) -> String {
     if !marked && units(body) <= MAX_ANSWER_UNITS {
         return body.to_owned();
     }
     let marker = format!("\n\n{TRUNCATED}");
     format!("{}{marker}", cut_units(body, MAX_ANSWER_UNITS.saturating_sub(units(&marker))))
-}
-
-/// An answer after a pass that can make it longer (secret redaction): held to the limit again,
-/// keeping the truncation marker at its end.
-pub(crate) fn refit_answer(text: String) -> String {
-    if units(&text) <= MAX_ANSWER_UNITS {
-        return text;
-    }
-    let body = text.strip_suffix(TRUNCATED).map_or(text.as_str(), |b| b.strip_suffix("\n\n").unwrap_or(b));
-    fit_answer(body, true)
 }
 
 /// One `api()` answer: its blocks and the namespace headers already shown.
@@ -439,7 +444,11 @@ impl<'a> Answer<'a> {
                 }
                 lines.push(all_signatures(tool, Detail::Hit, self.stop));
             } else {
-                lines.push(brief(tool));
+                let Some(line) = brief(tool, self.stop) else {
+                    self.stopped = true;
+                    return;
+                };
+                lines.push(line);
             }
         }
         if found.len() > FULL_SEARCH_HITS {
@@ -500,18 +509,39 @@ impl<'a> Answer<'a> {
     }
 }
 
-/// A search hit past the first few: `name(a, b?) — summary`.
-fn brief(tool: &ToolEntry) -> String {
+/// A search hit past the first few: `name(a, b?) — summary`. Parameters are read only as far as
+/// the search's node budget goes, polling `stop`; `None` once it fired.
+fn brief(tool: &ToolEntry, stop: &dyn Fn() -> bool) -> Option<String> {
     let schema = &tool.input_schema;
-    let required: BTreeSet<_> =
-        schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    let mut names: Vec<_> = schema["properties"].as_object().into_iter().flat_map(|p| p.keys()).collect();
+    let mut required = BTreeSet::new();
+    for (i, name) in schema["required"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .take(MAX_TEXT_NODES)
+        .enumerate()
+    {
+        if i % POLL_EVERY == 0 && stop() {
+            return None;
+        }
+        required.insert(name);
+    }
+    let mut names: Vec<&String> = Vec::new();
+    for (i, name) in
+        schema["properties"].as_object().into_iter().flat_map(|p| p.keys()).take(MAX_TEXT_NODES).enumerate()
+    {
+        if i % POLL_EVERY == 0 && stop() {
+            return None;
+        }
+        names.push(name);
+    }
     names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
     let params: Vec<_> = names
         .into_iter()
         .map(|n| if required.contains(n.as_str()) { n.clone() } else { format!("{n}?") })
         .collect();
-    format!("{}({}) — {}", tool.id(), params.join(", "), first_sentence(tool.description.trim()))
+    Some(format!("{}({}) — {}", tool.id(), params.join(", "), first_sentence(tool.description.trim())))
 }
 
 #[cfg(test)]
@@ -551,25 +581,23 @@ mod tests {
     }
 
     #[test]
-    fn redaction_that_lengthens_a_marked_answer_is_cut_again_and_keeps_the_marker() {
-        let redactor = Redactor::new(["abcdefgh".to_owned()]);
+    fn the_final_step_redacts_then_cuts_and_adds_the_marker_unredacted() {
+        // A secret that spells part of the marker must not mangle it, and one that lengthens the
+        // text must not push the answer over the limit.
+        let redactor = Redactor::new(["abcdefgh".to_owned(), "its size".to_owned()]);
         let body = "abcdefgh".repeat(MAX_ANSWER_UNITS / 8);
-        let marked = fit_answer(&body, true);
-        assert!(units(&marked) <= MAX_ANSWER_UNITS);
-        let redacted = redactor.redact_str(&marked).into_owned();
+        let redacted = redactor.redact_str(&body).into_owned();
         assert!(units(&redacted) > MAX_ANSWER_UNITS, "the test needs the redaction to lengthen the text");
-        let fitted = refit_answer(redacted);
-        assert!(units(&fitted) <= MAX_ANSWER_UNITS, "{} units", units(&fitted));
-        assert!(fitted.ends_with(TRUNCATED) && !fitted.contains("abcdefgh"));
-        // An unmarked answer that grew is marked.
-        let grown =
-            refit_answer(redactor.redact_str(&"abcdefgh".repeat(MAX_ANSWER_UNITS / 8 - 1)).into_owned());
+        let answer = fit_answer(&redacted, true);
+        assert!(units(&answer) <= MAX_ANSWER_UNITS, "{} units", units(&answer));
+        assert!(answer.ends_with(TRUNCATED), "the marker is intact");
+        // An answer that only grew past the limit is marked too.
+        let grown = fit_answer(&redactor.redact_str(&"abcdefgh".repeat(MAX_ANSWER_UNITS / 8 - 1)), false);
         assert!(units(&grown) <= MAX_ANSWER_UNITS && grown.ends_with(TRUNCATED));
     }
 
     #[test]
     fn a_small_answer_is_left_alone() {
-        assert_eq!(refit_answer("short".into()), "short");
         assert_eq!(fit_answer("short", false), "short");
     }
 }

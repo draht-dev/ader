@@ -1,5 +1,6 @@
 //! Append-only audit log of host calls: `<project>/.ader/audit.jsonl`.
 
+use std::borrow::Cow;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -8,9 +9,9 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Map, Number, Value};
 
-use crate::redact::Redactor;
+use crate::redact::{Redactor, MARKER};
 use crate::state::{open_regular, state_dir};
 
 /// One line of the audit log.
@@ -36,6 +37,41 @@ pub enum Outcome {
     Ok,
     Violation,
     Error,
+}
+
+/// An [`AuditEntry`] as written: same fields in the same order, redacted.
+#[derive(Serialize)]
+struct Line<'a> {
+    time: Cow<'a, str>,
+    function: Cow<'a, str>,
+    args: &'a Value,
+    outcome: Outcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule: Option<Cow<'a, str>>,
+    duration_ms: Value,
+    result_bytes: Value,
+}
+
+impl<'a> Line<'a> {
+    fn new(entry: &'a AuditEntry, redactor: &Redactor) -> Self {
+        let number = |n: u64| {
+            let n = Number::from(n);
+            if redactor.number_has_secret(&n) {
+                Value::String(MARKER.to_owned())
+            } else {
+                Value::Number(n)
+            }
+        };
+        Self {
+            time: redactor.redact_str(&entry.time),
+            function: redactor.redact_str(&entry.function),
+            args: &entry.args,
+            outcome: entry.outcome,
+            rule: entry.rule.as_deref().map(|r| redactor.redact_str(r)),
+            duration_ms: number(entry.duration_ms),
+            result_bytes: number(entry.result_bytes),
+        }
+    }
 }
 
 /// Writes [`AuditEntry`] lines. The file and its directory are created on the first write.
@@ -96,11 +132,18 @@ impl AuditLog {
     /// Nothing is written when `.ader` or the log is a symlink or not a regular file (that
     /// switches the log off for the run, see [`AuditLog::disabled`]), nor past the size limit.
     pub fn record(&self, entry: &AuditEntry) {
-        let Ok(mut line) = serde_json::to_string(entry) else { return };
+        self.record_with(entry, &Redactor::default());
+    }
+
+    /// [`AuditLog::record`] with every field of the finished line checked against `redactor`'s
+    /// secrets: the strings and the numbers the host generated (`duration_ms`, `result_bytes`)
+    /// too, as the last step before the line is written.
+    pub fn record_with(&self, entry: &AuditEntry, redactor: &Redactor) {
+        let Ok(mut line) = serde_json::to_string(&Line::new(entry, redactor)) else { return };
         if line.len() > MAX_ENTRY_BYTES {
             let mut slim = entry.clone();
             slim.args = json!({"omitted": "arguments too large to log"});
-            let Ok(slim_line) = serde_json::to_string(&slim) else { return };
+            let Ok(slim_line) = serde_json::to_string(&Line::new(&slim, redactor)) else { return };
             line = slim_line;
         }
         line.push('\n');

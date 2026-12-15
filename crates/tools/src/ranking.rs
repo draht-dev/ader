@@ -254,10 +254,10 @@ fn is_exact_name_query(query: &str, name: &str) -> bool {
 
 /// Limits on reading one schema for search: nodes visited, references followed and bytes of text
 /// kept. Past them the rest of the schema is not read.
-const MAX_TEXT_NODES: usize = 5_000;
+pub(crate) const MAX_TEXT_NODES: usize = 5_000;
 const MAX_TEXT_REFS: usize = 32;
 /// The stop signal is polled each time this many nodes were visited.
-const POLL_EVERY: usize = 64;
+pub(crate) const POLL_EVERY: usize = 64;
 pub(crate) const MAX_TEXT_BYTES: usize = 32 * 1024;
 
 /// Search text of a tool: its description and its parameters' names and descriptions, following
