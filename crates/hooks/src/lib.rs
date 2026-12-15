@@ -15,8 +15,8 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 pub use audit::{now_rfc3339, AuditEntry, AuditLog, Outcome};
-pub use pipeline::{truncate_field, Call, Pipeline, TruncateField};
-pub use redact::{env_secrets, is_secret_name, Redactor, MARKER};
+pub use pipeline::{truncate_field, Call, Pipeline, Prepared, TruncateField};
+pub use redact::{env_secrets, is_secret_name, KeyCollision, Redactor, MARKER};
 pub use state::{open_nonblocking, open_regular, spill_dir, state_dir, TaskSpills};
 
 /// Why a host call was refused. Reaches the script as a thrown error with exactly these fields.
@@ -266,6 +266,83 @@ mod tests {
         assert_eq!(small, json!({"s": "abc"}));
     }
 
+    #[test]
+    fn the_audit_function_field_is_redacted_on_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Call { function: "mcp.topsecret-value.go", log_args: Value::Null, truncate: &[] };
+        let _ = pipeline(dir.path(), 1).run(&c, || Ok(()), |()| Ok(()), |()| Ok(json!(1)));
+        let raw = fs::read_to_string(dir.path().join(".ader/audit.jsonl")).unwrap();
+        assert!(!raw.contains("topsecret-value") && raw.contains("mcp.[redacted].go"), "{raw}");
+    }
+
+    #[test]
+    fn a_descriptor_that_spells_a_secret_in_its_keys_is_refused_before_the_call_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        // A secret made of key characters passes the character check and must fail the key check.
+        let p = Pipeline::new(
+            dir.path(),
+            Redactor::new(["abcdefgh".to_string()]),
+            Some(AuditLog::new(dir.path())),
+            1,
+        );
+        let ran = RefCell::new(false);
+        for fields in [
+            [TruncateField { field: "out", prefix: "abcdefgh" }],
+            [TruncateField { field: "out", prefix: "bad-prefix" }],
+            [TruncateField { field: "", prefix: "" }],
+        ] {
+            let err = p
+                .run(
+                    &call(&fields),
+                    || Ok(()),
+                    |()| Ok(()),
+                    |()| {
+                        *ran.borrow_mut() = true;
+                        Ok(json!({"out": "x".repeat(5000)}))
+                    },
+                )
+                .unwrap_err();
+            assert!(err.message.contains("invalid truncation field"), "{}", err.message);
+        }
+        assert!(!*ran.borrow());
+        assert_eq!(log_lines(dir.path()).len(), 3);
+    }
+
+    #[test]
+    fn a_truncation_field_named_after_a_secret_is_still_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "key-topsecret-value";
+        let fields = [TruncateField { field: name, prefix: "" }];
+        let result = pipeline(dir.path(), 1)
+            .run(&call(&fields), || Ok(()), |()| Ok(()), |()| Ok(json!({ name: "z".repeat(222_222) })))
+            .unwrap();
+        let text = result.to_string();
+        assert!(!text.contains("topsecret-value") && text.len() < 4096, "{} bytes", text.len());
+        assert_eq!(result["truncated"], true);
+        assert_eq!(result["key-[redacted]"].as_str().unwrap().len(), 1024);
+    }
+
+    #[test]
+    fn a_panic_while_preparing_is_an_audited_error_and_nothing_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = RefCell::new(false);
+        let err = pipeline(dir.path(), 1)
+            .run_prepared::<()>(
+                "t.f",
+                || panic!("payload topsecret-value"),
+                || {
+                    *ran.borrow_mut() = true;
+                    Ok(())
+                },
+                |()| Ok(()),
+                |()| Ok(json!(1)),
+            )
+            .unwrap_err();
+        assert_eq!(err.message, "host function `t.f` panicked");
+        assert!(!*ran.borrow());
+        let lines = log_lines(dir.path());
+        assert_eq!((lines.len(), lines[0]["outcome"].clone()), (1, json!("error")));
+    }
     #[test]
     fn audit_log_disabled_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();

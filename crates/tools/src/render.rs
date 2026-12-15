@@ -7,7 +7,7 @@ use crate::schema::schema_to_type_until;
 
 /// Largest rendered input or output type, in characters, before it becomes `unknown`.
 pub(crate) const MAX_TYPE_CHARS: usize = 16_000;
-/// A search hit's description up to this many characters is shown whole.
+/// A search hit's description up to this many UTF-16 code units is shown whole.
 const HIT_DESCRIPTION_CHARS: usize = 600;
 
 /// How much of a description a signature shows. `Summary`: the first sentence. `Hit`: the whole
@@ -66,8 +66,8 @@ fn type_of(schema: &Value, stop: &dyn Fn() -> bool) -> String {
 pub(crate) fn signature(sig: SigRef<'_>, name: &str, detail: Detail, stop: &dyn Fn() -> bool) -> String {
     let description = sig.description.trim();
     let first = first_sentence(description);
-    let whole = detail == Detail::Full
-        || (detail == Detail::Hit && description.chars().count() <= HIT_DESCRIPTION_CHARS);
+    let whole =
+        detail == Detail::Full || (detail == Detail::Hit && units(description) <= HIT_DESCRIPTION_CHARS);
     let shown = if whole {
         description.to_owned()
     } else if first.len() < description.len() {
@@ -81,4 +81,21 @@ pub(crate) fn signature(sig: SigRef<'_>, name: &str, detail: Detail, stop: &dyn 
         doc_comment(&shown, ""),
         type_of(sig.input_schema, stop)
     )
+}
+
+/// Length in UTF-16 code units, the unit of every size limit of the prompt and of `api()`.
+pub(crate) fn units(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+/// The longest prefix of `text` of at most `max` UTF-16 code units, cut between characters.
+pub(crate) fn cut_units(text: &str, max: usize) -> &str {
+    let mut used = 0;
+    for (at, c) in text.char_indices() {
+        used += c.len_utf16();
+        if used > max {
+            return &text[..at];
+        }
+    }
+    text
 }
