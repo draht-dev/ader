@@ -63,6 +63,9 @@ pub(crate) fn narrow(
     if let Some(v) = m.pick("budget.tokens", |c| &c.budget.tokens, at_most)? {
         out.budget.tokens = v;
     }
+    if let Some(v) = m.pick("budget.declaration_tokens", |c| &c.budget.declaration_tokens, at_most)? {
+        out.budget.declaration_tokens = v;
+    }
     if let Some(v) = m.pick("hooks.log", |c| &c.hooks.log, stays_on)? {
         out.hooks.log = v;
     }
