@@ -24,7 +24,9 @@
 //! export, no file imports the file. The guard runs under the script's deadline: a call that cannot
 //! finish it fails, it does not answer. Where the exports of a file are not known (a destructuring pattern or
 //! a declarator list that is not understood, an export clause naming nothing the file declares) none of its
-//! exports is `unreferenced`: they are `uncertain`, reason `unparsed_exports`.
+//! exports is `unreferenced`: they are `uncertain`, reason `unparsed_exports`, and so are the exports of a
+//! file that does not parse, with the reason `parse_error`; both are said of the file even when all that is
+//! known of it is used.
 //!
 //! Only files the project's `allow.read` covers exist here. The graph is cut down to them as it is
 //! read, so no result, hint or error can name another path, and a symbol of such a file is unknown.
@@ -40,8 +42,8 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::hash::{DefaultHasher, Hasher};
-use std::io::Read;
-use std::os::unix::fs::MetadataExt;
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -56,7 +58,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use self::graph::{address, FileEdgeKind, Graph, Reference};
 use self::script::{
-    has_jsx, is_script, resolve, DeclaredExport, Import, Probe, Reexport, Resolution, Source as Script,
+    is_script, resolve, DeclaredExport, Import, Probe, Reexport, Resolution, Source as Script,
 };
 use crate::args::{Args, Spec};
 use crate::fs::{ignore_files_are_safe, FileLimit};
@@ -100,6 +102,7 @@ const KG_IGNORES: [&str; 25] = [
 const MAX_LISTED: usize = 20;
 /// Where ader keeps what its visits saw (see `Seen`), relative to the project root.
 const SEEN: &str = ".ader/code-seen.json";
+const STATE: &str = ".ader";
 const SEEN_MAX: u64 = 64 << 20;
 /// `draht-tools kg build` leaves out, silently, a file of more characters than this.
 const KG_MAX_CHARS: u64 = 2_000_000;
@@ -177,7 +180,8 @@ pub fn register(builder: &mut CatalogBuilder) {
                             "unresolved_import",
                             "name_mentioned",
                             "coverage_incomplete",
-                            "unparsed_exports"
+                            "unparsed_exports",
+                            "parse_error"
                         ]
                     }
                 },
@@ -784,6 +788,10 @@ impl CodeProvider {
     /// The seals of an earlier visit to this graph, when the graph is the one they are of.
     fn read_seen(&self, graph: (u64, SystemTime)) -> Seen {
         let path = self.sandbox.root().join(SEEN);
+        // The directory has to be the one ader keeps, not a link to another: nothing is read through one.
+        if !fs::symlink_metadata(self.sandbox.root().join(STATE)).is_ok_and(|m| m.is_dir()) {
+            return Seen::default();
+        }
         let Ok(file) = open_regular(OpenOptions::new().read(true), &path) else { return Seen::default() };
         let mut bytes = Vec::new();
         if file.take(SEEN_MAX).read_to_end(&mut bytes).is_err() {
@@ -821,11 +829,20 @@ impl CodeProvider {
             .collect();
         let document =
             json!({ "graph": [loaded.stamp.0, since.as_secs(), since.subsec_nanos()], "files": files });
+        // `state_dir` refuses a link in place of the directory. The temporary file is made exclusively, and
+        // `open_regular` does not follow a link either, so a name a script planted there is not written through;
+        // a link at the final name is not replaced.
         let Ok(dir) = state_dir(self.sandbox.root()) else { return };
         let temporary = dir.join(format!("code-seen.{}.tmp", std::process::id()));
-        let written = serde_json::to_vec(&document).ok().is_some_and(|bytes| {
-            fs::write(&temporary, bytes).is_ok() && fs::rename(&temporary, dir.join("code-seen.json")).is_ok()
-        });
+        let finished = dir.join("code-seen.json");
+        let Ok(mut file) = open_regular(OpenOptions::new().write(true).create_new(true).mode(0o600), &temporary)
+        else {
+            return;
+        };
+        let plain = || fs::symlink_metadata(&finished).map_or(true, |m| m.is_file());
+        let written = serde_json::to_vec(&document)
+            .ok()
+            .is_some_and(|bytes| file.write_all(&bytes).is_ok() && plain() && fs::rename(&temporary, &finished).is_ok());
         if written {
             seen.dirty = false;
         } else {
@@ -997,11 +1014,18 @@ impl CodeProvider {
                     }
                 }
             }
-            // An input that an earlier visit saw is gone.
+            // An input that an earlier visit saw is gone. The seals may be of a visit under another read policy: a
+            // path the caller may not read now is never named, and is a file this answer does not cover, whose
+            // content may have told what a name stands for.
             for rel in seen.files.keys() {
                 let name = rel.rsplit('/').next().unwrap_or(rel);
                 if INPUTS.contains(&name) && !inputs.contains_key(rel) {
-                    stale.push(format!("`{rel}` is gone"));
+                    if self.sandbox.check_read(rel).is_ok() {
+                        stale.push(format!("`{rel}` is gone"));
+                    } else {
+                        coverage.unreadable += 1;
+                        aliases.any = true;
+                    }
                 }
             }
         }
@@ -1114,7 +1138,7 @@ impl CodeProvider {
             let mut seen = loaded.seen.lock().unwrap_or_else(PoisonError::into_inner);
             seen.record(file, bytes.len() as u64, modified, hash_of(&bytes));
         }
-        let parsed = Arc::new(Script::parse(&String::from_utf8_lossy(&bytes), has_jsx(file)));
+        let parsed = Arc::new(Script::parse(file, &String::from_utf8_lossy(&bytes)));
         loaded
             .sources
             .lock()
@@ -1200,18 +1224,17 @@ impl CodeProvider {
             index.scripts.push((file.clone(), source));
         }
         index.resolved = resolved;
-        // The graph says that a file imports another, and the only statements of the importer that could be that
-        // import name a package that no manifest or config here answers to now: what made the edge is gone.
-        // Only an importer none of whose statements names a file of the project is judged so: kg also links files
-        // by guesses of its own, which an importer with statements of the project's files may have.
-        let resolving: BTreeSet<&String> = index.by_target.values().flatten().map(|(f, _)| f).collect();
+        // The graph says that a file imports another, no statement of the importer names that file, and the
+        // statements that could have are of a package that no manifest or config here answers to now: what made
+        // the edge is gone. Judged per edge: an importer that also has a relative import of another file of the
+        // project is no less in doubt about this one.
         let mut gone: Vec<String> = Vec::new();
         for (target, edges) in &loaded.graph.file_in {
             for edge in edges.iter().filter(|e| {
                 e.file != *target
                     && index.external.contains(&e.file)
                     && !index.linkable.contains(&e.file)
-                    && !resolving.contains(&e.file)
+                    && !index.by_target.get(target).is_some_and(|uses| uses.iter().any(|(f, _)| *f == e.file))
             }) {
                 gone.push(format!(
                     "`{target}` is imported by `{}` through a name that nothing here resolves now (a manifest or a config may be gone)",
@@ -1534,10 +1557,12 @@ impl CodeProvider {
             }
             let mut opaque: Option<BTreeMap<String, BTreeSet<&'static str>>> = None;
             let mut reach: Option<Reach> = None;
+            // A file that is not a program says nothing of what it exports: what the graph has of it is listed.
+            let broken = parsed.parse_error;
             for (name, nodes) in groups {
                 due(ctx)?;
                 let names = self.export_names(loaded, file, &name)?;
-                if names.is_empty() {
+                if names.is_empty() && !broken {
                     continue;
                 }
                 let (kind, line) = match (nodes.first(), derived.get(&name)) {
@@ -1555,13 +1580,15 @@ impl CodeProvider {
                     (None, None) => continue,
                 };
                 let mut why: Option<(&'static str, Option<String>)> = None;
-                let status = if !Self::uses(loaded, index, file, &nodes, &names, false).is_empty() {
+                let status = if !broken && !Self::uses(loaded, index, file, &nodes, &names, false).is_empty() {
                     "used"
                 } else {
                     let opaque = opaque.get_or_insert_with(|| self.opaque_importers(loaded, index, file));
                     let reasons: BTreeSet<&'static str> = opaque.values().flatten().copied().collect();
                     // The exports of the file are not all known, so none of them is called unreferenced.
-                    if parsed.unparsed {
+                    if broken {
+                        why = Some(("parse_error", None));
+                    } else if parsed.unparsed {
                         why = Some(("unparsed_exports", None));
                     } else if let Some(reason) = reasons.iter().next() {
                         why = Some((*reason, None));
@@ -1599,6 +1626,11 @@ impl CodeProvider {
                     }
                     entries.push((file.clone(), line, item));
                 }
+            }
+            // Even when every export that is known is used, the file says it may have more.
+            if parsed.parse_error || parsed.unparsed {
+                let reason = if parsed.parse_error { "parse_error" } else { "unparsed_exports" };
+                uncertain.entry(file.clone()).or_default().0.insert(reason);
             }
         }
         entries.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
@@ -1706,14 +1738,18 @@ impl CodeProvider {
         // CommonJS file says nothing either way.
         let mut exported = None;
         let mut names = BTreeSet::new();
-        let mut unparsed = false;
+        let mut unparsed = None;
         let mut kind = kind;
         if is_script(file) && !self.source(loaded, file)?.commonjs {
             let parsed = self.source(loaded, file)?;
             names = self.export_names(loaded, file, name)?;
-            // A file whose exports are not all known cannot say that this name is not one of them.
-            unparsed = parsed.unparsed;
-            exported = (!unparsed || !names.is_empty()).then_some(!names.is_empty());
+            // A file whose exports are not all known says nothing of them, this one included.
+            unparsed = if parsed.parse_error {
+                Some("parse_error")
+            } else {
+                parsed.unparsed.then_some("unparsed_exports")
+            };
+            exported = unparsed.is_none().then_some(!names.is_empty());
             if let Some(real) = parsed.kind_of(name) {
                 kind = real.to_owned();
             }
@@ -1727,8 +1763,8 @@ impl CodeProvider {
                 .flat_map(|(f, reasons)| reasons.into_iter().map(move |r| json!({ "file": f, "reason": r })))
                 .collect()
         };
-        if unparsed {
-            uncertain.push(json!({ "file": file, "reason": "unparsed_exports" }));
+        if let Some(reason) = unparsed {
+            uncertain.push(json!({ "file": file, "reason": reason }));
         }
         // The graph keeps one call, and one instantiation, per calling function.
         let incomplete: &[&str] = if references.iter().any(|r| r.kind == "call" || r.kind == "instantiate") {

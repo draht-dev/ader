@@ -26,19 +26,6 @@ fn set_mtime(path: &Path, when: SystemTime) {
     File::options().write(true).open(path).unwrap().set_modified(when).unwrap();
 }
 
-fn copy_dir(from: &Path, to: &Path) {
-    fs::create_dir_all(to).unwrap();
-    for entry in fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_dir(&entry.path(), &target);
-        } else {
-            fs::copy(entry.path(), target).unwrap();
-        }
-    }
-}
-
 /// The fixture `r2/<name>`: its sources, and its graph written after every source.
 fn fixture(name: &str) -> TempDir {
     let dir = tempfile::tempdir().unwrap();

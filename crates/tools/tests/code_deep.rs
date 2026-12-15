@@ -43,12 +43,13 @@ fn r02_deeply_nested_templates_do_not_overflow_the_stack() {
     let host = Arc::new(host.with_catalog(catalog).unwrap().with_provider(Source::Code, Arc::new(provider)));
     let cancel = AtomicBool::new(false);
     let ctx = CallContext { deadline: Instant::now() + Duration::from_secs(60), cancel: &cancel };
-    for file in ["lib.ts", "deep.ts"] {
-        let result: Value = host.call("code.exports", json!({ "file": file }), &ctx).unwrap();
-        let statuses: Vec<&str> =
-            result["exports"].as_array().unwrap().iter().map(|e| e["status"].as_str().unwrap()).collect();
-        assert_eq!(statuses.len(), 1, "{result}");
-    }
+    // Nesting that deep is not read: the file is uncertain as a whole, and nothing of it is unreferenced.
+    let deep: Value = host.call("code.exports", json!({ "file": "deep.ts" }), &ctx).unwrap();
+    assert_eq!(deep["uncertain"][0]["reasons"], json!(["parse_error"]), "{deep}");
+    assert!(
+        deep["exports"].as_array().unwrap().iter().all(|e| e["status"] == "uncertain" && e["reason"] == "parse_error"),
+        "{deep}"
+    );
     let lib: Value = host.call("code.exports", json!({ "file": "lib.ts" }), &ctx).unwrap();
     assert_eq!(lib["exports"][0]["status"], "used", "{lib}");
 }

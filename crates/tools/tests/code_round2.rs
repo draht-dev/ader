@@ -613,20 +613,17 @@ fn commonjs_files_do_not_claim_to_have_no_exports() {
 // The name guard: a reader that is wrong cannot make an export `unused`.
 
 #[test]
-fn b_a_statement_both_readers_miss_still_stops_the_unused_answer() {
-    // After a regular expression that follows `)`, which the reader takes for a division, the import
-    // is read as nested; kg misses `import{foo}from"./lib"` as well. The name is spelled in a file that
-    // names the module, so `foo` is not unused.
+fn b_a_statement_kg_misses_is_read_by_the_parser() {
+    // After a regular expression that follows `)` an import is a statement like any other; kg misses
+    // `import{foo}from"./lib"`, and a lexer that took the regular expression for a division missed it too.
     let dir = project("guard");
     let h = host(dir.path(), |_| {});
     let result = exports(&h, "lib.ts");
     assert_complete(&result);
-    assert_eq!(status_of(&result, "lib.ts:foo"), "uncertain", "{result}");
-    assert_eq!(result["exports"][0]["reason"], "name_mentioned");
-    assert_eq!(result["exports"][0]["at"], "use.js:2");
+    assert_eq!(status_of(&result, "lib.ts:foo"), "used", "{result}");
     assert_eq!(status_of(&result, "lib.ts:other"), "unreferenced", "a name spelled nowhere is still unused");
     let only_unused = call(&h, "code.exports", json!({ "unreferenced": true })).unwrap();
-    assert_eq!(symbols(&only_unused), ["lib.ts:other"]);
+    assert_eq!(symbols(&only_unused), ["lib.ts:other", "use.js:x"]);
 }
 
 // Round 3: the verdict is evidence, and the bugs that were left.
@@ -759,17 +756,16 @@ fn r4_destructuring_gives_the_bound_names_with_renames() {
 }
 
 #[test]
-fn r4_a_statement_that_cannot_be_split_makes_the_file_uncertain() {
+fn r4_a_generic_in_a_declarator_does_not_invent_an_export() {
     let dir = project_in("r4", "gen");
     let h = host(dir.path(), |_| {});
     let all = exports(&h, "lib.ts");
     assert_eq!(symbols(&all), ["lib.ts:items", "lib.ts:other"], "no export `number` is invented: {all}");
+    // The parser tells a generic from a comparison, so nothing of the file is in doubt.
     for symbol in ["lib.ts:items", "lib.ts:other"] {
-        assert_eq!(status_of(&all, symbol), "uncertain", "{all}");
+        assert_eq!(status_of(&all, symbol), "unreferenced", "{all}");
     }
-    assert!(all["exports"].as_array().unwrap().iter().all(|e| e["reason"] == "unparsed_exports"), "{all}");
-    let only = call(&h, "code.exports", json!({ "unreferenced": true })).unwrap();
-    assert_eq!(only["exports"], json!([]), "{only}");
+    assert_eq!(all["uncertain"], json!([]), "{all}");
 }
 
 #[test]
