@@ -49,6 +49,8 @@ pub struct OpenAi {
     /// The key as the environment held it and trimmed: removed from every error text.
     secrets: Vec<String>,
     flavor: OpenAiFlavor,
+    /// Why every request is refused: a key the redactor could not mask (see `Anthropic`).
+    refused: Option<String>,
     /// The price table applies only to the real OpenAI API; a local server may serve any model.
     priced: bool,
     backoff: Duration,
@@ -98,6 +100,7 @@ impl OpenAi {
         Self {
             agent: new_agent(),
             url: format!("{base}/chat/completions"),
+            refused: key.as_deref().and_then(|k| ader_credentials::check_key("the API key", k).err()),
             secrets: key.as_deref().map(secret_forms).unwrap_or_default(),
             key: key.map(|k| k.trim().to_owned()),
             flavor,
@@ -134,6 +137,9 @@ impl Provider for OpenAi {
         cancel: &AtomicBool,
         on_event: &mut dyn FnMut(StreamEvent<'_>),
     ) -> Result<Response, LlmError> {
+        if let Some(why) = &self.refused {
+            return Err(LlmError::Setup(why.clone()));
+        }
         let body = build_body(req, self.flavor);
         for message in &req.messages {
             if let Message::Assistant { blocks } = message {

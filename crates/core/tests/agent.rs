@@ -1733,6 +1733,53 @@ fn a_credential_in_the_user_prompt_never_reaches_the_provider_or_the_logs() {
 }
 
 #[test]
+fn a_tool_call_id_holding_a_credential_is_masked_the_same_way_in_the_call_and_its_result() {
+    let h = two_keys();
+    let id = format!("call_{KEY_OTHER}");
+    let run = h.run(vec![ok(script(&id, "return 1")), ok(done("done"))]);
+    assert_eq!(run.report.exit, Exit::Ok, "{:?}", run.report);
+    let sent = run.requests[1].messages.clone();
+    let call_id = sent
+        .iter()
+        .find_map(|m| match m {
+            Message::Assistant { blocks } => blocks.iter().find_map(|b| b["id"].as_str().map(str::to_owned)),
+            _ => None,
+        })
+        .expect("the replayed call");
+    let result_id = last_tool_results(&run.requests[1])[0].0.to_owned();
+    assert!(!call_id.contains(KEY_OTHER) && !result_id.contains(KEY_OTHER), "{call_id} {result_id}");
+    assert_eq!(call_id, result_id, "the provider must be able to pair the result with its call");
+    let all = everything(&run, &h);
+    assert!(!all.contains(KEY_OTHER), "{all}");
+}
+
+#[test]
+fn every_word_ader_writes_into_a_session_record_is_shorter_than_a_credential_can_be() {
+    // A credential is at least 16 bytes. The record types, field values that name a state and the
+    // exits are ader's own words; one that a credential could equal would be rewritten by masking.
+    let h = Harness::new();
+    let run = h.run(vec![
+        ok(script("t1", "return 1")),
+        ok(script("t2", "throw new Error('boom')")),
+        ok(done("done")),
+    ]);
+    let mut words = Vec::new();
+    for line in session_lines(&run.report) {
+        for key in ["type", "stop_reason", "exit", "engine"] {
+            words.extend(line[key].as_str().map(str::to_owned));
+        }
+        for block in line["blocks"].as_array().into_iter().flatten() {
+            words.extend(block["type"].as_str().map(str::to_owned));
+        }
+    }
+    words.extend([Exit::Ok, Exit::Error, Exit::BudgetExceeded, Exit::Cancelled].map(|e| e.name().to_owned()));
+    assert!(words.len() > 10, "{words:?}");
+    for word in words {
+        assert!(word.len() < ader_hooks::MIN_CREDENTIAL_BYTES, "{word}");
+    }
+}
+
+#[test]
 fn a_script_replayed_in_a_later_request_is_masked() {
     let h = two_keys();
     let code = format!("const k = '{KEY_OTHER}'; return 1");

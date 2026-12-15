@@ -19,13 +19,9 @@ use crate::http::checked_base;
 use crate::openai::{OpenAi, OpenAiFlavor, OPENAI_BASE_URL, OPENROUTER_BASE_URL};
 use crate::Provider;
 
-/// The shortest key ader accepts. It must equal `ader_hooks::MIN_CREDENTIAL_BYTES`, the shortest
-/// key the redactor masks (the cli tests run a key of exactly this length through both).
-const MIN_KEY_BYTES: usize = 16;
-
 /// The provider for `model_use` (`provider/model`), configured from the process environment.
 pub fn from_env(model_use: &str) -> Result<Box<dyn Provider>, LlmError> {
-    select(model_use, |k| std::env::var(k).ok())
+    select(model_use, ader_credentials::var)
 }
 
 fn select(model_use: &str, get: impl Fn(&str) -> Option<String>) -> Result<Box<dyn Provider>, LlmError> {
@@ -33,20 +29,7 @@ fn select(model_use: &str, get: impl Fn(&str) -> Option<String>) -> Result<Box<d
     let var = |k: &str| get(k).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     // The key as the environment holds it: the provider also redacts its untrimmed form.
     let raw = |k: &str| get(k).filter(|v| !v.trim().is_empty());
-    let short = match provider {
-        "anthropic" => &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"][..],
-        "openai" => &["OPENAI_API_KEY"][..],
-        "openrouter" => &["OPENROUTER_API_KEY"][..],
-        "openai-compat" => &["OPENAI_COMPAT_API_KEY"][..],
-        _ => &[][..],
-    };
-    for name in short {
-        if get(name).is_some_and(|v| !v.trim().is_empty() && v.trim().len() < MIN_KEY_BYTES) {
-            return Err(LlmError::Setup(format!(
-                "{name} must be at least {MIN_KEY_BYTES} bytes: ader masks the key in everything it writes, and a shorter value would mask ordinary text; for a keyless local server leave {name} unset"
-            )));
-        }
-    }
+    ader_credentials::check_lengths(&get).map_err(LlmError::Setup)?;
     let need = |k: &str| var(k).ok_or_else(|| LlmError::Setup(format!("no credentials: set {k}")));
     Ok(match provider {
         "anthropic" => {
@@ -119,7 +102,7 @@ mod tests {
     }
 
     #[test]
-    fn a_key_the_redactor_could_not_mask_is_refused_for_the_active_provider_only() {
+    fn a_key_the_redactor_could_not_mask_is_refused_for_every_provider_active_or_not() {
         for (model, var) in [
             ("anthropic/m", "ANTHROPIC_API_KEY"),
             ("anthropic/m", "ANTHROPIC_AUTH_TOKEN"),
@@ -144,8 +127,11 @@ mod tests {
                 pairs.pop();
             }
         }
-        // Another provider's short key is not this run's concern; 16 bytes are enough.
-        let ok = [("OPENAI_API_KEY", "ab"), ("ANTHROPIC_API_KEY", "abcdefghijklmnop")];
+        // An inactive provider's short key is refused too: it would be masked in the prompt.
+        let inactive = [("OPENAI_API_KEY", "assistant"), ("ANTHROPIC_API_KEY", "abcdefghijklmnop")];
+        let e = err("anthropic/m", &inactive);
+        assert!(e.contains("OPENAI_API_KEY") && e.contains("unset"), "{e}");
+        let ok = [("OPENAI_API_KEY", "abcdefghijklmnop"), ("ANTHROPIC_API_KEY", "abcdefghijklmnop")];
         assert!(select("anthropic/m", env(&ok)).is_ok());
         // No key at all stays possible where the provider allows it (a local server).
         for blank in ["", "  \n"] {

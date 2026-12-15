@@ -1664,3 +1664,207 @@ fn a_turn_without_cache_counts_makes_the_sum_of_a_mixed_run_null() {
     let end = all.iter().find(|e| e["type"] == "task_end").unwrap();
     assert_eq!(end["usage"], json!({"input": 20, "output": 27, "cache_read": null, "cache_write": null}));
 }
+
+// ---- the sinks: every byte ader writes is masked where it leaves the process ----
+
+const SINK_KEY: &str = "sk-sink-key-0123456789";
+
+#[test]
+fn an_unknown_model_error_never_quotes_a_credential() {
+    let dir = tempfile::tempdir().unwrap();
+    for mode in ["text", "json"] {
+        let out = with_mock(dir.path(), &mock(vec![]))
+            .env("ANTHROPIC_API_KEY", SINK_KEY)
+            .args(["--mode", mode, "-p", "go", "--model", &format!("bogus/{SINK_KEY}")])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{mode}");
+        let all = stdout(&out) + &stderr(&out);
+        assert!(all.contains("unknown provider `bogus`") && all.contains("[redacted]"), "{mode}: {all}");
+        assert!(!all.contains(SINK_KEY), "{mode}: {all}");
+    }
+}
+
+#[test]
+fn a_usage_error_never_quotes_a_credential() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = ader(dir.path()).env("OPENAI_API_KEY", SINK_KEY).args(["--bogus", SINK_KEY]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!stderr(&out).contains(SINK_KEY), "{}", stderr(&out));
+}
+
+#[test]
+fn a_credential_in_the_project_directory_name_is_masked_in_task_end_and_on_stderr() {
+    let parent = tempfile::tempdir().unwrap();
+    let dir = parent.path().join(format!("proj-{SINK_KEY}"));
+    fs::create_dir(&dir).unwrap();
+    let api = mock(vec![text_reply("done", 10)]);
+    let out = with_mock(&dir, &api)
+        .env("ANTHROPIC_API_KEY", SINK_KEY)
+        .args(["--mode", "json", "-p", "go"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let all = stdout(&out) + &stderr(&out);
+    assert!(!all.contains(SINK_KEY), "{all}");
+    let end = events(&out).into_iter().find(|e| e["type"] == "task_end").unwrap();
+    assert!(end["session"].as_str().unwrap().contains("proj-[redacted]"), "{end}");
+}
+
+#[test]
+fn an_rpc_request_id_holding_a_credential_is_masked_in_every_line_that_echoes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = mock(vec![text_reply("done", 10)]);
+    let mut cmd = with_mock(dir.path(), &api);
+    cmd.env("ANTHROPIC_API_KEY", SINK_KEY).args(["--mode", "rpc", "--no-session"]);
+    let mut rpc = Rpc::spawn(cmd);
+    let id = format!("req-{SINK_KEY}");
+    rpc.send(&json!({"id": id, "type": "prompt", "message": "go"}).to_string());
+    rpc.until("task_end", |v| v["type"] == "task_end");
+    rpc.send(&json!({"id": "bye", "type": "shutdown"}).to_string());
+    rpc.response("bye");
+    let seen = serde_json::to_string(&rpc.seen).unwrap();
+    assert!(!seen.contains(SINK_KEY), "{seen}");
+    assert!(seen.contains("req-[redacted]"), "{seen}");
+    let out = rpc.finish();
+    assert!(!stderr(&out).contains(SINK_KEY), "{}", stderr(&out));
+}
+
+/// Every write to stdout or stderr is in `sink.rs`; a source that prints on its own bypasses the
+/// masking, however carefully it masks what it knows.
+#[test]
+fn nothing_but_the_sink_writes_to_stdout_or_stderr() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut checked = 0;
+    for entry in fs::read_dir(&src).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().unwrap() == "sink.rs" || path.extension().is_none_or(|e| e != "rs") {
+            continue;
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        // Doc and line comments may name them.
+        let code: String =
+            text.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        for needle in ["println!", "print!", "eprintln!", "eprint!", "stdout()", "stderr()", "libc::write"] {
+            assert!(!code.contains(needle), "{} writes with `{needle}` outside sink.rs", path.display());
+        }
+        checked += 1;
+    }
+    assert!(checked >= 4, "the sources were not found");
+}
+
+#[test]
+fn the_first_thing_main_does_is_to_make_the_process_non_dumpable() {
+    let main = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs")).unwrap();
+    let body = main.split_once("fn main() -> ExitCode {").expect("fn main").1;
+    let first = body.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("//")).unwrap();
+    assert_eq!(first, "make_non_dumpable();");
+}
+
+// ---- credentials on an inherited descriptor: ader's own environment never holds them ----
+
+/// Runs ader with `entries` (the bytes of the handover) on descriptor 3 and `ADER_CREDENTIALS_FD=3`
+/// as the only mention of them in the environment, and returns what a same-user observer could
+/// read from `/proc/<pid>/environ` while it ran.
+#[cfg(target_os = "linux")]
+fn run_with_descriptor(
+    dir: &Path,
+    entries: &[u8],
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> (Output, Vec<String>) {
+    let file = dir.join("handover");
+    fs::write(&file, entries).unwrap();
+    let mut cmd = Command::new("bash");
+    cmd.current_dir(dir)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .envs(envs.iter().copied())
+        .args(["-c", r#"exec 3<"$1"; shift; ADER_CREDENTIALS_FD=3 exec "$@""#, "bash", "handover"])
+        .arg(env!("CARGO_BIN_EXE_ader"))
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = cmd.spawn().unwrap();
+    let pid = child.id();
+    let samples = Arc::new(Mutex::new(Vec::new()));
+    let (stop, seen) = (Arc::new(std::sync::atomic::AtomicBool::new(false)), samples.clone());
+    let flag = stop.clone();
+    let sampler = thread::spawn(move || {
+        while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Ok(bytes) = fs::read(format!("/proc/{pid}/environ")) {
+                seen.lock().unwrap().push(String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+    });
+    let out = child.wait_with_output().unwrap();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    sampler.join().unwrap();
+    let samples = samples.lock().unwrap().clone();
+    (out, samples)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_credential_on_the_descriptor_works_and_is_never_in_the_environment_of_ader() {
+    let dir = tempfile::tempdir().unwrap();
+    let entries = format!("ANTHROPIC_API_KEY={SINK_KEY}\0ANTHROPIC_BASE_URL=");
+    for (mode, args) in
+        [("version", &["--version"][..]), ("json", &["--mode", "json", "-p", "key is KEY"][..])]
+    {
+        let api = mock(vec![text_reply("done", 10)]);
+        let mut bytes = entries.clone().into_bytes();
+        bytes.extend_from_slice(api.url.as_bytes());
+        bytes.push(0);
+        let args: Vec<String> = args.iter().map(|a| a.replace("KEY", SINK_KEY)).collect();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (out, samples) = run_with_descriptor(dir.path(), &bytes, &args, &[]);
+        assert_eq!(out.status.code(), Some(0), "{mode}: {}", stderr(&out));
+        for sample in &samples {
+            assert!(!sample.contains(SINK_KEY), "{mode}: the key was readable in the environment");
+        }
+        if mode == "json" {
+            // The held key is known to the masking and reached the provider.
+            let body = api.bodies.lock().unwrap()[0].to_string();
+            assert!(body.contains("key is [redacted]") && !body.contains(SINK_KEY), "{body}");
+            assert!(!(stdout(&out) + &stderr(&out)).contains(SINK_KEY));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_partial_or_malformed_handover_stops_the_run_before_any_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = format!("ANTHROPIC_API_KEY={SINK_KEY}\0");
+    for (why, bytes) in [
+        ("unterminated final entry", format!("ANTHROPIC_API_KEY={SINK_KEY}")),
+        ("valid then unterminated", format!("{good}ANTHROPIC_BASE_URL=http://127.0.0.1:9")),
+        ("not NAME=value", "novalue\0".to_owned()),
+    ] {
+        let (out, _) = run_with_descriptor(dir.path(), bytes.as_bytes(), &["-p", "go"], &[]);
+        assert_eq!(out.status.code(), Some(1), "{why}: {}", stderr(&out));
+        assert!(stderr(&out).contains("ADER_CREDENTIALS_FD: "), "{why}: {}", stderr(&out));
+        assert!(!stderr(&out).contains(SINK_KEY), "{why}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_short_credential_of_any_provider_is_refused_at_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = mock(vec![]);
+    // Inactive provider, short value: the prompt would have it masked, and so would the session log.
+    let out =
+        with_mock(dir.path(), &api).env("OPENAI_API_KEY", "assistant").args(["-p", "go"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(err.contains("OPENAI_API_KEY must be at least 16 bytes") && err.contains("unset"), "{err}");
+    assert!(!err.contains("assistant"), "{err}");
+    assert!(api.bodies.lock().unwrap().is_empty());
+    // The same through the descriptor.
+    let (out, _) = run_with_descriptor(dir.path(), b"OPENAI_API_KEY=assistant\0", &["-p", "go"], &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("OPENAI_API_KEY must be at least 16 bytes"), "{}", stderr(&out));
+}

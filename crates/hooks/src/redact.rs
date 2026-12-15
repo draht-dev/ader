@@ -14,20 +14,9 @@ pub const MARKER: &str = "[redacted]";
 /// has its own minimum.
 const MIN_SECRET_BYTES: usize = 8;
 
-/// A provider credential of at least this many bytes is masked exactly. A real key is longer; a
-/// shorter value would mask ordinary words and could equal a field name of ader's own records.
-/// ader refuses to start with a shorter key for the active provider (`MIN_KEY_BYTES` in
-/// `ader_llm`, which must equal this; the cli tests check both).
-pub const MIN_CREDENTIAL_BYTES: usize = 16;
-
-/// The variables the providers read their credential from (`crates/llm/src/provider.rs`).
-pub const CREDENTIAL_VARS: [&str; 5] = [
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "OPENAI_API_KEY",
-    "OPENROUTER_API_KEY",
-    "OPENAI_COMPAT_API_KEY",
-];
+/// The credential minimum and variable names live in one place, `ader_credentials`, which the
+/// providers use too: they refuse a key shorter than the redactor masks.
+pub use ader_credentials::{CREDENTIAL_VARS, MIN_CREDENTIAL_BYTES};
 
 /// The longest text a JSON number is written as.
 const MAX_NUMBER_TEXT: usize = 32;
@@ -80,14 +69,45 @@ impl Redactor {
         Self { secrets, numeric }
     }
 
+    /// Every secret occurrence replaced; occurrences that overlap or touch (two credentials that
+    /// share bytes, a key twice in a row) become one [`MARKER`], so no fragment of either survives.
     pub fn redact_str<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        let mut out = Cow::Borrowed(text);
+        let ranges = self.match_ranges(text);
+        if ranges.is_empty() {
+            return Cow::Borrowed(text);
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut pos = 0;
+        for r in ranges {
+            out.push_str(&text[pos..r.start]);
+            out.push_str(MARKER);
+            pos = r.end;
+        }
+        out.push_str(&text[pos..]);
+        Cow::Owned(out)
+    }
+
+    /// The byte ranges of all occurrences of all secrets in `text` (each secret also where it
+    /// overlaps itself), merged where they overlap or touch.
+    fn match_ranges(&self, text: &str) -> Vec<Range<usize>> {
+        let mut hits: Vec<Range<usize>> = Vec::new();
         for secret in &self.secrets {
-            if out.contains(secret.as_str()) {
-                out = Cow::Owned(out.replace(secret.as_str(), MARKER));
+            let mut from = 0;
+            while let Some(at) = text[from..].find(secret.as_str()) {
+                let start = from + at;
+                hits.push(start..start + secret.len());
+                from = start + text[start..].chars().next().map_or(1, char::len_utf8);
             }
         }
-        out
+        hits.sort_by_key(|r| r.start);
+        let mut merged: Vec<Range<usize>> = Vec::with_capacity(hits.len());
+        for hit in hits {
+            match merged.last_mut() {
+                Some(last) if hit.start <= last.end => last.end = last.end.max(hit.end),
+                _ => merged.push(hit),
+            }
+        }
+        merged
     }
 
     /// Length in bytes of the longest secret; 0 when there are none.
@@ -214,9 +234,10 @@ impl Redactor {
     }
 }
 
-/// Masks streamed text. A secret can arrive split over several deltas, so the last
-/// `max_secret_len() - 1` bytes are held back until more text (or [`StreamMasker::finish`])
-/// shows whether they start a secret.
+/// Masks streamed text. A secret can arrive split over several deltas, so the end of the text
+/// that could still turn into (part of) a secret is held back until more text, or
+/// [`StreamMasker::finish`], shows what it is. What is held back never exceeds the longest secret
+/// minus one byte, plus any complete occurrence that touches it (it may merge with what follows).
 pub struct StreamMasker<'a> {
     redactor: &'a Redactor,
     pending: String,
@@ -230,16 +251,7 @@ impl<'a> StreamMasker<'a> {
     /// The part of the text so far that can no longer change, masked.
     pub fn push(&mut self, delta: &str) -> String {
         self.pending.push_str(delta);
-        let hold = self.redactor.max_secret_len().saturating_sub(1);
-        let mut cut = self.pending.len().saturating_sub(hold);
-        while !self.pending.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        // An occurrence that starts before the cut is complete (it would have to start at or after
-        // the cut to need more text), but may end after it: keep it whole.
-        while let Some(end) = self.straddling(cut) {
-            cut = end;
-        }
+        let cut = self.safe_cut();
         self.take(cut)
     }
 
@@ -248,16 +260,27 @@ impl<'a> StreamMasker<'a> {
         self.take(self.pending.len())
     }
 
-    /// End of an occurrence that starts before `cut` and ends after it.
-    fn straddling(&self, cut: usize) -> Option<usize> {
-        self.redactor
-            .secrets
-            .iter()
-            .flat_map(|s| self.pending.match_indices(s.as_str()))
-            .map(|(at, m)| (at, at + m.len()))
-            .filter(|&(start, end)| start < cut && end > cut)
-            .map(|(_, end)| end)
-            .max()
+    /// Where the text stops being final: before the longest end that begins a secret, and before
+    /// every occurrence that reaches that point or the end (it can still merge with more).
+    fn safe_cut(&self) -> usize {
+        let text = &self.pending;
+        let mut cut = text.len();
+        for secret in &self.redactor.secrets {
+            let longest = secret.len().saturating_sub(1).min(text.len());
+            for keep in (1..=longest).rev() {
+                let start = text.len() - keep;
+                if text.is_char_boundary(start) && secret.as_bytes().starts_with(&text.as_bytes()[start..]) {
+                    cut = cut.min(start);
+                    break;
+                }
+            }
+        }
+        for r in self.redactor.match_ranges(text) {
+            if r.start < cut && r.end >= cut {
+                cut = r.start;
+            }
+        }
+        cut
     }
 
     fn take(&mut self, cut: usize) -> String {
@@ -349,12 +372,12 @@ pub fn credential_values(
 
 /// The provider credentials of this process, for [`Redactor::with_credentials`].
 pub fn env_credentials() -> Vec<String> {
-    credential_values(std::env::vars_os())
+    credential_values(ader_credentials::vars().into_iter())
 }
 
 /// Values of the secret-looking variables of this process.
 pub fn env_secrets() -> Vec<String> {
-    secret_values(std::env::vars_os())
+    secret_values(ader_credentials::vars().into_iter())
 }
 
 #[cfg(test)]
@@ -606,11 +629,52 @@ mod credential_tests {
         assert_eq!(streamed(&r, &refs).1, "use [redacted] and [redacted], then [redacted]");
     }
 
+    // Two credentials that share bytes: the second starts with the last byte of the first.
+    const OVER_A: &str = "Z12345678901234A";
+    const OVER_B: &str = "Asecret-ending12";
+
+    #[test]
+    fn overlapping_and_adjacent_credentials_become_one_marker() {
+        let r = Redactor::with_credentials([], [OVER_A.to_owned(), OVER_B.to_owned()]);
+        let overlapping = format!("x {OVER_A}{} y", &OVER_B[1..]);
+        assert_eq!(r.redact_str(&overlapping), "x [redacted] y");
+        assert_eq!(r.redact_str(&format!("{OVER_A}{OVER_A}")), "[redacted]");
+        assert_eq!(r.redact_str(&format!("{OVER_A} {OVER_B}")), "[redacted] [redacted]");
+        // The same secret overlapping itself.
+        let same = Redactor::with_credentials([], ["abababababababab".to_owned()]);
+        assert_eq!(same.redact_str("abababababababababab!"), "[redacted]!");
+    }
+
+    #[test]
+    fn overlapping_credentials_in_a_stream_leak_nothing_at_any_split() {
+        let r = Redactor::with_credentials([], [OVER_A.to_owned(), OVER_B.to_owned()]);
+        for text in [
+            format!("<{OVER_A}{}>", &OVER_B[1..]),
+            format!("<{OVER_A}{OVER_A}>"),
+            format!("<{OVER_B}{OVER_A}{OVER_B}>"),
+            format!("<{OVER_A}> <{OVER_B}>"),
+        ] {
+            let whole = r.redact_str(&text).into_owned();
+            for at in 0..=text.len() {
+                let (parts, all) = streamed(&r, &[&text[..at], &text[at..]]);
+                assert_eq!(all, whole, "split {at} of {text}");
+                assert!(
+                    parts.iter().all(|p| !p.contains("secret-ending") && !p.contains("Z1234")),
+                    "{parts:?}"
+                );
+            }
+            // The probe of the review: the first credential, then the rest of the second one.
+            let bytes: Vec<String> = text.chars().map(String::from).collect();
+            let refs: Vec<&str> = bytes.iter().map(String::as_str).collect();
+            assert_eq!(streamed(&r, &refs).1, whole, "{text}");
+        }
+    }
+
     #[test]
     fn streamed_text_without_a_secret_is_unchanged_and_the_tail_is_flushed() {
         let r = Redactor::with_credentials([], [KEY_A.to_owned()]);
-        let (parts, all) = streamed(&r, &["héllo wörld ", "☃ and a sk-live-aaa prefix"]);
-        assert_eq!(all, "héllo wörld ☃ and a sk-live-aaa prefix");
+        let (parts, all) = streamed(&r, &["héllo wörld ", "☃ and a sk-live-aaa"]);
+        assert_eq!(all, "héllo wörld ☃ and a sk-live-aaa");
         assert!(parts.last().is_some_and(|p| !p.is_empty()), "the held-back tail comes out at the end");
         // Without secrets nothing is held back.
         let none = Redactor::default();

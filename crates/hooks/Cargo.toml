@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+ader-credentials.workspace = true
 ader-config.workspace = true
 serde.workspace = true
 serde_json.workspace = true

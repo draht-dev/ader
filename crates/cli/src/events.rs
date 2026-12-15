@@ -1,13 +1,14 @@
 //! The JSONL event stream of `--mode json` and `--mode rpc`, schema version 1.
 //! Documented in docs/events.md; every change to a line here changes that document.
 
-use std::io::{self, Write};
 use std::sync::atomic::AtomicBool;
 
 use ader_core::{Agent, Event, Report, Task};
 use ader_hooks::now_rfc3339;
 use ader_llm::{Usage, UsageKnown};
 use serde_json::{json, Value};
+
+use crate::sink;
 
 /// Schema version, in every line as `"v"`. It changes only for incompatible changes; new
 /// event types and new fields do not count, so readers must ignore what they do not know.
@@ -27,11 +28,9 @@ pub fn error(message: &str, exit_code: i32) -> Value {
     line("error", json!({"message": message, "exit_code": exit_code}))
 }
 
-/// Writes one record to stdout, whole: a line is never interleaved with another. A closed
-/// stdout (broken pipe) is ignored, as in text mode.
+/// Writes one record to stdout, masked, through the sink.
 pub fn write_line(record: &Value) {
-    let mut stdout = io::stdout().lock();
-    let _ = writeln!(stdout, "{record}").and_then(|()| stdout.flush());
+    sink::json_line(record);
 }
 
 /// Runs `task` and hands every event to `emit`, ending with `final_answer`, `error` (when the

@@ -47,6 +47,9 @@ pub struct Anthropic {
     /// Only the real API is known to accept `eager_input_streaming`; proxies may reject it.
     eager: bool,
     backoff: Duration,
+    /// Why every request is refused: a key the redactor could not mask. Checked here and not only
+    /// in `from_env`, so that no constructor yields a client that writes an unmasked key.
+    refused: Option<String>,
 }
 
 impl fmt::Debug for Anthropic {
@@ -62,10 +65,11 @@ impl Anthropic {
     /// Credentials and base URL from `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` /
     /// `ANTHROPIC_BASE_URL`.
     pub fn from_env() -> Result<Self, LlmError> {
-        Self::from_lookup(|k| std::env::var(k).ok())
+        Self::from_lookup(ader_credentials::var)
     }
 
     pub(crate) fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, LlmError> {
+        ader_credentials::check_lengths(&get).map_err(LlmError::Setup)?;
         let non_empty = |k: &str| get(k).filter(|v| !v.trim().is_empty());
         let auth = match (non_empty("ANTHROPIC_API_KEY"), non_empty("ANTHROPIC_AUTH_TOKEN")) {
             (Some(key), _) => Auth::ApiKey(key),
@@ -79,9 +83,11 @@ impl Anthropic {
 
     pub fn new(base_url: String, auth: Auth) -> Self {
         let base = base_url.trim_end_matches('/');
+        let (Auth::ApiKey(key) | Auth::BearerToken(key)) = &auth;
         Self {
             agent: new_agent(),
             url: format!("{base}/v1/messages"),
+            refused: ader_credentials::check_key("the Anthropic credential", key).err(),
             auth,
             eager: base == DEFAULT_BASE_URL,
             backoff: Duration::from_millis(500),
@@ -131,6 +137,9 @@ impl Provider for Anthropic {
         cancel: &AtomicBool,
         on_event: &mut dyn FnMut(StreamEvent<'_>),
     ) -> Result<Response, LlmError> {
+        if let Some(why) = &self.refused {
+            return Err(LlmError::Setup(why.clone()));
+        }
         validate(req)?;
         let body = serde_json::to_vec(&build_body(req, self.eager))
             .map_err(|e| LlmError::InvalidRequest(e.to_string()))?;
@@ -602,17 +611,17 @@ mod tests {
     #[test]
     fn api_key_wins_over_token_and_base_url_overrides() {
         let c = Anthropic::from_lookup(env(&[
-            ("ANTHROPIC_API_KEY", "k"),
-            ("ANTHROPIC_AUTH_TOKEN", "t"),
+            ("ANTHROPIC_API_KEY", "key-1234-abcdefgh"),
+            ("ANTHROPIC_AUTH_TOKEN", "token-1234-abcdefgh"),
             ("ANTHROPIC_BASE_URL", "http://proxy.local/"),
         ]))
         .unwrap();
-        assert!(matches!(c.auth, Auth::ApiKey(ref k) if k == "k"));
+        assert!(matches!(c.auth, Auth::ApiKey(ref k) if k == "key-1234-abcdefgh"));
         assert_eq!(c.url, "http://proxy.local/v1/messages");
         assert!(!c.eager);
 
-        let c = Anthropic::from_lookup(env(&[("ANTHROPIC_AUTH_TOKEN", "t")])).unwrap();
-        assert!(matches!(c.auth, Auth::BearerToken(ref t) if t == "t"));
+        let c = Anthropic::from_lookup(env(&[("ANTHROPIC_AUTH_TOKEN", "token-1234-abcdefgh")])).unwrap();
+        assert!(matches!(c.auth, Auth::BearerToken(ref t) if t == "token-1234-abcdefgh"));
         assert_eq!(c.url, "https://api.anthropic.com/v1/messages");
         assert!(c.eager);
     }
@@ -644,14 +653,16 @@ mod base_url_tests {
     #[test]
     fn a_base_url_with_a_credential_is_refused_and_never_printed() {
         let get = |k: &str| match k {
-            "ANTHROPIC_API_KEY" => Some("k".to_owned()),
+            "ANTHROPIC_API_KEY" => Some("key-1234-abcdefgh".to_owned()),
             "ANTHROPIC_BASE_URL" => Some("https://proxy.local/v1?key=QUERYSECRET".to_owned()),
             _ => None,
         };
         let e = Anthropic::from_lookup(get).expect_err("refused");
         assert!(!format!("{e} {e:?}").contains("QUERYSECRET"));
-        let client =
-            Anthropic::new("https://u:USERSECRET@proxy.local/v1?key=QS".into(), Auth::ApiKey("k".into()));
+        let client = Anthropic::new(
+            "https://u:USERSECRET@proxy.local/v1?key=QS".into(),
+            Auth::ApiKey("key-1234-abcdefgh".into()),
+        );
         let shown = format!("{client:?}");
         assert!(!shown.contains("USERSECRET") && !shown.contains("QS"), "{shown}");
     }

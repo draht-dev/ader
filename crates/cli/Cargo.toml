@@ -15,6 +15,7 @@ name = "ader"
 path = "src/main.rs"
 
 [dependencies]
+ader-credentials.workspace = true
 ader-config.workspace = true
 ader-core.workspace = true
 ader-engine.workspace = true

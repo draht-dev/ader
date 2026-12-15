@@ -11,6 +11,7 @@ publish = false
 
 [workspace.dependencies]
 ader-config = { path = "crates/config" }
+ader-credentials = { path = "crates/credentials" }
 ader-hooks = { path = "crates/hooks" }
 ader-engine = { path = "crates/engine" }
 ader-tools = { path = "crates/tools" }

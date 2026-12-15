@@ -1176,7 +1176,7 @@ fn an_unknown_stop_reason_is_never_echoed() {
 
 #[test]
 fn an_unknown_stop_reason_is_always_the_placeholder_even_when_it_is_the_key() {
-    let key = "review-secret";
+    let key = "review-secret-0123";
     for reason in [key, "weird-reason"] {
         let mut ev = text_stream(&["x"]);
         let at = ev.iter().position(|e| e["type"] == "message_delta").unwrap();
@@ -1188,10 +1188,19 @@ fn an_unknown_stop_reason_is_always_the_placeholder_even_when_it_is_the_key() {
 }
 
 #[test]
-fn a_short_key_is_redacted_wherever_it_occurs() {
-    let mock = Mock::start(vec![Reply::error(401, "authentication_error", "bad token_abcxyz_suffix")]);
-    let e = run(&mock.client(Auth::ApiKey("abcxyz".into())), &request()).0.unwrap_err();
-    assert!(!format!("{e} | {e:?}").contains("abcxyz"), "{e}");
+fn a_short_key_is_refused_by_the_constructor_before_any_request() {
+    for auth in [
+        Auth::ApiKey("abcxyz".into()),
+        Auth::BearerToken(" abcdefghijklmno\n".into()),
+        Auth::ApiKey("type".into()),
+    ] {
+        let mock = Mock::start(vec![Reply::error(401, "authentication_error", "no")]);
+        let e = run(&mock.client(auth), &request()).0.unwrap_err();
+        assert!(matches!(e, LlmError::Setup(_)), "{e:?}");
+        assert!(e.to_string().contains("at least 16 bytes"), "{e}");
+        assert!(!format!("{e} | {e:?}").contains("abcxyz"), "{e}");
+        assert_eq!(mock.requests(), 0);
+    }
 }
 
 #[test]

@@ -8,6 +8,7 @@ version = "0.0.1"
 dependencies = [
  "ader-config",
  "ader-core",
+ "ader-credentials",
  "ader-engine",
  "ader-hooks",
  "ader-llm",
@@ -47,6 +48,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ader-credentials"
+version = "0.0.1"
+
+[[package]]
 name = "ader-engine"
 version = "0.0.1"
 dependencies = [
@@ -63,6 +68,7 @@ name = "ader-hooks"
 version = "0.0.1"
 dependencies = [
  "ader-config",
+ "ader-credentials",
  "ader-engine",
  "rustix",
  "serde",
@@ -74,6 +80,7 @@ dependencies = [
 name = "ader-llm"
 version = "0.0.1"
 dependencies = [
+ "ader-credentials",
  "rustls",
  "serde",
  "serde_json",

@@ -243,6 +243,37 @@ impl Agent {
         self
     }
 
+    /// The request sink: `request` with every credential masked in every string of the conversation,
+    /// the ids that pair a call with its result included, so that they stay equal. The system text and
+    /// the tool were masked when the catalog was built, and must keep the bytes their hash covers.
+    fn mask_request(&self, request: &Request) -> Request {
+        let mask = |text: &str| self.redactor.redact_str(text).into_owned();
+        let messages = request
+            .messages
+            .iter()
+            .map(|message| match message {
+                Message::User { text, cache } => Message::User { text: mask(text), cache: *cache },
+                Message::Assistant { blocks } => Message::Assistant {
+                    blocks: blocks
+                        .iter()
+                        .cloned()
+                        .map(|mut block| {
+                            self.redactor.redact_strings(&mut block);
+                            block
+                        })
+                        .collect(),
+                },
+                Message::ToolResult { tool_use_id, content, is_error, cache } => Message::ToolResult {
+                    tool_use_id: mask(tool_use_id),
+                    content: mask(content),
+                    is_error: *is_error,
+                    cache: *cache,
+                },
+            })
+            .collect();
+        Request { messages, ..request.clone() }
+    }
+
     /// `event` with every configured credential replaced. Text deltas are masked on their way in
     /// (a key can span deltas), so they pass unchanged.
     fn mask_event(&self, event: Event) -> Event {
@@ -483,10 +514,10 @@ impl Agent {
         let mut store = Store::new();
         let mut pauses = 0u32;
 
-        // The model never gets a credential, not even one the user pasted into the task.
-        let prompt = self.redactor.redact_str(task.prompt).into_owned();
-        let mut history = vec![Message::User { text: prompt.clone(), cache: false }];
-        log(session, on_event, json!({"type": "user", "time": now_rfc3339(), "text": prompt}));
+        // The history keeps what happened; what leaves is masked at the sinks (the request below, the
+        // session log, the events), so that one value is masked the same way wherever it is written.
+        let mut history = vec![Message::User { text: task.prompt.to_owned(), cache: false }];
+        log(session, on_event, json!({"type": "user", "time": now_rfc3339(), "text": task.prompt}));
         let mut previous_last: Option<usize> = None;
 
         loop {
@@ -507,7 +538,8 @@ impl Agent {
 
             // A key can arrive split over several deltas: the masker holds back the end of the text.
             let mut masker = StreamMasker::new(&self.redactor);
-            let sent = self.provider.send(&request, cancel, &mut |event| {
+            let outbound = self.mask_request(&request);
+            let sent = self.provider.send(&outbound, cancel, &mut |event| {
                 if let StreamEvent::TextDelta(text) = event {
                     let safe = masker.push(text);
                     if !safe.is_empty() {
@@ -597,10 +629,7 @@ impl Agent {
                 cache_hit_rate: hit_rate,
                 cost_usd: cost,
             });
-            // What is replayed to the provider is masked like everything else.
-            let mut replay = response.blocks.clone();
-            replay.iter_mut().for_each(|block| self.redactor.redact_strings(block));
-            history.push(Message::Assistant { blocks: replay });
+            history.push(Message::Assistant { blocks: response.blocks.clone() });
             log(
                 session,
                 on_event,
@@ -815,7 +844,7 @@ impl Agent {
             error: (!outcome.ok).then_some(error_line),
         });
         ToolRun {
-            content: self.redactor.redact_str(&render(&outcome)).into_owned(),
+            content: render(&outcome),
             is_error: !outcome.ok,
             duration: Some(outcome.duration),
             cancelled: outcome.error.as_ref().is_some_and(|e| e.kind == ErrorKind::Cancelled),

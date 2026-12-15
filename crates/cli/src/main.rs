@@ -4,8 +4,9 @@ mod args;
 mod events;
 mod rpc;
 mod sanitize;
+mod sink;
 
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,6 +15,7 @@ use std::sync::Arc;
 use ader_config::Config;
 use ader_core::{Agent, Event, Report, Task};
 use ader_engine::QuickJs;
+use ader_hooks::{env_credentials, env_secrets, Redactor};
 use ader_llm::provider_from_env;
 use ader_tools::ToolHost;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
@@ -31,22 +33,39 @@ const EXIT_HANGUP: i32 = 129;
 const MAX_ERROR_LINE_CHARS: usize = 300;
 
 fn main() -> ExitCode {
+    // First, before any argument is read: from here on the process cannot be read through /proc.
+    make_non_dumpable();
+    let handover = take_credentials();
+    sink::install(Redactor::with_credentials(env_secrets(), env_credentials()));
     // Nothing but argument parsing happens before this match, so `--version` and `--help`
     // never touch config, TLS or the script engine.
     let options = match args::parse(std::env::args_os().skip(1)) {
         Ok(Command::Version) => {
-            println!("ader {}", env!("CARGO_PKG_VERSION"));
+            sink::print_static(&format!("ader {}", env!("CARGO_PKG_VERSION")));
             return ExitCode::SUCCESS;
         }
         Ok(Command::Help) => {
-            println!("{USAGE}");
+            sink::print_static(USAGE);
             return ExitCode::SUCCESS;
         }
         Ok(Command::Run(options)) => options,
         Err(message) => return usage_error(&message),
     };
-    make_non_dumpable();
+    // A partial handover, or a key too short to be masked, ends the run before it starts.
+    if let Err(message) = handover.and_then(|()| ader_credentials::check_lengths(&ader_credentials::var)) {
+        return fail(options.mode, message);
+    }
     run(options)
+}
+
+/// Takes the credentials a launcher handed over on the descriptor `ADER_CREDENTIALS_FD` names.
+/// They are held in memory and never enter the environment of this process or of its children.
+fn take_credentials() -> Result<(), String> {
+    let Some(fd) = std::env::var_os(ader_credentials::FD_VAR) else { return Ok(()) };
+    let name = ader_credentials::FD_VAR;
+    let fd = fd.to_str().and_then(|v| v.parse::<i32>().ok()).filter(|fd| *fd > 2);
+    let fd = fd.ok_or_else(|| format!("{name} must be the number of a descriptor above 2"))?;
+    ader_credentials::install_from_fd(fd).map_err(|e| format!("{name}: {e}"))
 }
 
 /// A process that is not dumpable cannot be read through `/proc/<pid>/` by its own children
@@ -61,7 +80,7 @@ fn make_non_dumpable() {
 }
 
 fn usage_error(message: &str) -> ExitCode {
-    eprintln!("ader: {message}\n{USAGE}");
+    sink::say_usage(message, USAGE);
     ExitCode::from(USAGE_ERROR)
 }
 
@@ -163,10 +182,9 @@ fn run(options: Options) -> ExitCode {
     finish(&report, hangup.load(Ordering::Relaxed), mode == Mode::Text)
 }
 
-/// One line on stderr. Whatever it quotes (script errors, provider messages, paths) may carry
-/// terminal control sequences, so every line passes the filter, terminal or not.
+/// One line on stderr, through the sink.
 fn say(line: impl std::fmt::Display) {
-    eprintln!("{}", sanitize(&line.to_string()));
+    sink::say(line);
 }
 
 fn progress(event: &Event) {
@@ -196,18 +214,9 @@ fn progress(event: &Event) {
 
 /// `print_answer`: text mode prints the final answer; in json mode it is a `final_answer` event.
 fn finish(report: &Report, hangup: bool, print_answer: bool) -> ExitCode {
-    // A closed stdout (broken pipe) must not turn into a panic or change the exit code.
-    let mut stdout = io::stdout().lock();
     if print_answer && !report.final_text.is_empty() {
-        // A terminal gets text without control sequences; a pipe consumer gets the exact bytes.
-        let text = report.final_text.trim_end();
-        let _ = if stdout.is_terminal() {
-            writeln!(stdout, "{}", sanitize(text))
-        } else {
-            writeln!(stdout, "{text}")
-        };
+        sink::answer(report.final_text.trim_end());
     }
-    let _ = stdout.flush();
     if let Some(error) = &report.error {
         say(format_args!("ader: {error}"));
     }

@@ -9,6 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use ureq::tls::TlsConfig;
+use ureq::Proxy;
 
 use crate::error::LlmError;
 use crate::{Billing, Response, StreamEvent};
@@ -34,8 +35,36 @@ pub(crate) fn new_agent() -> ureq::Agent {
         .max_redirects(0)
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_per_read(Some(Duration::from_secs(60)))
+        .proxy(proxy_from(&ader_credentials::var))
         .build()
         .new_agent()
+}
+
+/// The proxy the environment names, in the order ureq reads it, but through the credential store:
+/// a launcher may hand the proxy (which can carry a password) over a descriptor and not in the
+/// environment, and ureq itself would only look at the environment.
+fn proxy_from(get: &dyn Fn(&str) -> Option<String>) -> Option<Proxy> {
+    let no_proxy = get("NO_PROXY").or_else(|| get("no_proxy")).unwrap_or_default();
+    ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]
+        .into_iter()
+        .filter_map(get)
+        .find_map(|url| {
+            let parsed = Proxy::new(&url).ok()?;
+            let mut b = Proxy::builder(parsed.protocol())
+                .host(parsed.host())
+                .port(parsed.port())
+                .resolve_target(parsed.resolve_target());
+            if let Some(user) = parsed.username() {
+                b = b.username(user);
+            }
+            if let Some(password) = parsed.password() {
+                b = b.password(password);
+            }
+            for expr in no_proxy.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+                b = b.no_proxy(expr);
+            }
+            b.build().ok()
+        })
 }
 
 /// A failed attempt plus the server's `retry-after` hint, which applies to 429, 529 and 5xx.
@@ -344,5 +373,33 @@ pub(crate) fn known_reason(s: &str) -> String {
         s.to_owned()
     } else {
         "<unrecognized>".to_owned()
+    }
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::*;
+
+    fn get<'a>(pairs: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_owned())
+    }
+
+    #[test]
+    fn the_proxy_comes_from_the_lookup_in_the_order_ureq_reads_it() {
+        let p = proxy_from(&get(&[
+            ("http_proxy", "http://low.example:1"),
+            ("HTTPS_PROXY", "http://user:pass@mid.example:2"),
+            ("NO_PROXY", "localhost, .internal"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            (p.host(), p.port(), p.username(), p.password()),
+            ("mid.example", 2, Some("user"), Some("pass"))
+        );
+        let p =
+            proxy_from(&get(&[("HTTPS_PROXY", "http://a.example:2"), ("ALL_PROXY", "http://all.example:3")]));
+        assert_eq!(p.unwrap().host(), "all.example");
+        assert!(proxy_from(&get(&[("HTTP_PROXY", "not a url")])).is_none());
+        assert!(proxy_from(&get(&[])).is_none());
     }
 }
