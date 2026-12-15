@@ -303,6 +303,31 @@ echo "something else"
 '
 expect_kept "unrelated output rejected" "$work/noise" "expected 'ader 9.9.9'"
 
+# 17b. An empty pin (argument or ADER_VERSION) never means "latest" and keeps the old binary.
+expect_kept_args() { # expect_kept_args <description> <expected error fragment> <VAR=value|-> [args...]
+    desc=$1 want=$2 extra=$3
+    shift 3
+    [ "$extra" != - ] || extra=ADER_UNUSED=
+    bin="$work/keep2/bin"
+    rm -rf "$work/keep2"
+    mkdir -p "$bin"
+    printf '#!/bin/sh\necho "ader old"\n' > "$bin/ader"
+    chmod 755 "$bin/ader"
+    if out=$(env PATH="$fake:$PATH" ADER_INSTALL_DIR="$bin" ADER_RELEASE_BASE_URL="file://$release" HOME="$work/keep2" "$extra" sh "$root/install.sh" "$@" 2>&1); then
+        bad "$desc: accepted"
+    elif [ "$("$bin/ader")" != "ader old" ]; then
+        bad "$desc: old binary replaced"
+    else
+        case "$out" in *"$want"*) pass "$desc" ;; *) bad "$desc: wrong error: $out" ;; esac
+    fi
+}
+expect_kept_args "empty VERSION argument rejected" "argument is empty" - ""
+expect_kept_args "empty ADER_VERSION rejected" "ADER_VERSION is set but empty" ADER_VERSION=
+# Non-ASCII prerelease identifiers are invalid SemVer in every locale.
+for loc in C.UTF-8 en_US.UTF-8; do
+    LC_ALL=$loc fail_install "non-ASCII prerelease rejected under LC_ALL=$loc" "invalid version" "$release" "$(printf '1.2.3-caf\303\251')"
+done
+
 # 18. SIGHUP removes the temporary directory.
 hup_tmp="$work/hup-tmp"
 mkdir -p "$hup_tmp"
