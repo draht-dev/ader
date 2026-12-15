@@ -315,60 +315,77 @@ fn end_task(state: &Mutex<State>, task_end: &Value) {
 }
 
 /// Splits stdin on LF only (not on Unicode line separators, which may appear in JSON strings),
-/// strips a CR before it and skips blank lines. A line over [`MAX_LINE_BYTES` (CR and LF not
-/// counted)] is dropped without being buffered.
+/// strips a CR before it and skips blank lines. A line over [`MAX_LINE_BYTES`] (CR and LF not
+/// counted) is dropped without being buffered.
+///
+/// Every complete line of a buffer is split out and counted at once, before the first is sent,
+/// so `read` covers all lines that have left the pipe. Sending can wait for the receiver; what
+/// waits is at most one buffer's worth of lines.
 fn read_commands(tx: &SyncSender<Msg>, read: &AtomicU64) {
     let mut input = io::stdin().lock();
     let mut line = Vec::new();
     let mut too_long = false;
+    let mut ready: Vec<Msg> = Vec::new();
     while let Ok(chunk) = input.fill_buf() {
-        if chunk.is_empty() {
+        let size = chunk.len();
+        if size == 0 {
             // An unterminated last line still counts.
-            if (!line.is_empty() || too_long) && !deliver(tx, read, &mut line, too_long) {
-                return;
+            if !line.is_empty() || too_long {
+                ready.extend(finish(&mut line, &mut too_long));
+            }
+            read.fetch_add(ready.len() as u64, Ordering::SeqCst);
+            for msg in ready {
+                if tx.send(msg).is_err() {
+                    return;
+                }
             }
             break;
         }
-        let end = chunk.iter().position(|b| *b == b'\n');
-        let part = &chunk[..end.unwrap_or(chunk.len())];
-        if !too_long {
-            // One byte of slack for a CR that is not part of the payload.
-            if line.len() + part.len() > MAX_LINE_BYTES + 1 {
-                too_long = true;
-                line = Vec::new();
-            } else {
-                line.extend_from_slice(part);
+        let mut rest = chunk;
+        while !rest.is_empty() {
+            let end = rest.iter().position(|b| *b == b'\n');
+            let part = &rest[..end.unwrap_or(rest.len())];
+            if !too_long {
+                // One byte of slack for a CR that is not part of the payload.
+                if line.len() + part.len() > MAX_LINE_BYTES + 1 {
+                    too_long = true;
+                    line = Vec::new();
+                } else {
+                    line.extend_from_slice(part);
+                }
+            }
+            match end {
+                Some(i) => {
+                    ready.extend(finish(&mut line, &mut too_long));
+                    rest = &rest[i + 1..];
+                }
+                None => rest = &[],
             }
         }
-        let consumed = end.map_or(chunk.len(), |i| i + 1);
-        let complete = end.is_some();
-        // Counted before it is sent, and before the bytes are consumed.
-        if complete && !deliver(tx, read, &mut line, too_long) {
-            return;
-        }
-        input.consume(consumed);
-        if complete {
-            too_long = false;
+        input.consume(size);
+        read.fetch_add(ready.len() as u64, Ordering::SeqCst);
+        for msg in ready.drain(..) {
+            if tx.send(msg).is_err() {
+                return;
+            }
         }
     }
     let _ = tx.send(Msg::Eof);
 }
 
-/// Hands one finished line over; `false` when the receiver is gone. Blank lines vanish.
-fn deliver(tx: &SyncSender<Msg>, read: &AtomicU64, line: &mut Vec<u8>, too_long: bool) -> bool {
+/// The message for a finished line, if any: blank lines vanish. Resets the line state.
+fn finish(line: &mut Vec<u8>, too_long: &mut bool) -> Option<Msg> {
     let mut bytes = std::mem::take(line);
     if bytes.ends_with(b"\r") {
         bytes.pop();
     }
-    let msg = if too_long || bytes.len() > MAX_LINE_BYTES {
-        Msg::TooLong
+    if std::mem::take(too_long) || bytes.len() > MAX_LINE_BYTES {
+        Some(Msg::TooLong)
     } else if bytes.iter().all(u8::is_ascii_whitespace) {
-        return true;
+        None
     } else {
-        Msg::Line(bytes)
-    };
-    read.fetch_add(1, Ordering::SeqCst);
-    tx.send(msg).is_ok()
+        Some(Msg::Line(bytes))
+    }
 }
 
 struct Command {
