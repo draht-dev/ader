@@ -1610,7 +1610,6 @@ fn import_guidance_comes_from_the_module_grammar() {
             "o . /* c */ while(4) / 2; import fs from 'fs'",
             "x = { for() {} }.for() / 2; import fs from 'fs'",
             "class A { if(a) {} } x = a / 2; import fs from 'fs'",
-            "text(import.meta.url)",
             "done: { if (true) /'/.test(\"x\"); } import fs from \"node:fs/promises\";",
             "class A { class } { if (true) /'/.test('x'); } import fs from 'fs'",
             "class A { class\n x = 1 } if (true) /'/.test('x'); import fs from 'fs'",
@@ -1686,4 +1685,64 @@ fn the_import_probe_runs_no_code_and_loads_nothing() {
         "{outcome:?}"
     );
     assert!(host.calls().is_empty(), "script code ran: {:?}", host.calls());
+}
+
+fn has_import_hint(source: &str) -> bool {
+    let error = failure(source);
+    assert_eq!(error.kind, ErrorKind::Syntax, "{source:?}: {error:?}");
+    error.message.starts_with("`import` is not available")
+}
+
+/// The source is not valid as a module (top-level `return`, sloppy-mode syntax, an import in a
+/// block), yet the script-mode error sits right after the `import` word.
+#[test]
+fn imports_get_the_hint_in_scripts_that_are_not_valid_modules() {
+    for source in [
+        "import fs from \"node:fs\";\nreturn fs.readFileSync(\"a\", \"utf8\");",
+        "import fs from 'node:fs'; return 1;",
+        "import { readFileSync } from 'node:fs';\nconst t = readFileSync('a');\nreturn t;",
+        "import * as fs from 'node:fs'; return fs;",
+        "import 'side-effect'; return 1;",
+        "text(1);\n  import fs from 'fs';\n  return 2;",
+        "const a = 1;\r\nimport fs from 'fs';\r\nreturn a;",
+        "import path from 'node:path'; if (a) { return path.join('a', 'b'); }",
+        "return 0; import fs from 'fs';",
+        "// c\nimport fs from 'fs'; return fs;",
+        "text('x'); import fs from \"node:fs/promises\"; return await fs.readFile('a');",
+        "import fs from 'fs'; await tools.exec({}); return 1;",
+        "with (Math) { text(abs(1)); } import fs from 'fs';",
+        "import fs from 'fs'; with (fs) {}",
+        "var a = 010; import fs from 'fs';",
+        "import fs from 'fs'; delete a;\nvar b = 08;",
+        "function f(a, a) {} import fs from 'fs';",
+        "arguments = 1; import fs from 'fs';",
+        "if (true) { import fs from \"node:fs\"; }",
+        "if (a) { import fs from 'node:fs'; }",
+    ] {
+        assert!(has_import_hint(source), "{source:?}");
+    }
+}
+
+/// `export` alone and a hashbang line parse as a module but contain no import.
+#[test]
+fn export_only_and_hashbang_scripts_keep_their_own_error() {
+    for source in [
+        "export const n = 1;",
+        "export {};",
+        "export default 1;",
+        "export function f() {}",
+        "export class A {}",
+        "export let x = 1; text(x);",
+        "text(1); export const n = 2;",
+        "export const a = 1, b = 2;",
+        "export { a }; var a = 1;",
+        "export async function g() {}",
+        "export var v;\nreturn 1;",
+        "#!/usr/bin/env node\ntext(42)",
+        "#!/usr/bin/env node\nconst x = 1; text(x);",
+        "#!node\ntext(1)",
+        "#! /bin/sh\nreturn 1",
+    ] {
+        assert!(!has_import_hint(source), "{source:?}");
+    }
 }

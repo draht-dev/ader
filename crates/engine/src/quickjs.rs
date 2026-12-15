@@ -819,10 +819,22 @@ fn compile<'js>(
     let options = eval_options(SCRIPT_FILE);
     let wrapped = format!("(async () => {{{code}\n}})");
     ctx.eval_with_options(wrapped, options).map_err(|e| {
-        let mut error = from_js_error(Some(ctx), &e, shared);
+        let caught = matches!(e, JsError::Exception).then(|| ctx.catch());
+        let stack = caught
+            .as_ref()
+            .and_then(JsValue::as_object)
+            .and_then(|o| o.get::<_, Option<String>>("stack").ok().flatten())
+            .unwrap_or_default();
+        let mut error = match (shared.stopped(), &caught) {
+            (Some(stopped), _) => stopped,
+            (None, Some(value)) => describe_value(value),
+            (None, None) => from_js_error(Some(ctx), &e, shared),
+        };
         if error.kind == ErrorKind::Thrown {
             error.kind = ErrorKind::Syntax;
-            if parses_as_module(ctx, code, modules) {
+            if probe_affordable(code.len(), shared.deadline.saturating_duration_since(Instant::now()))
+                && names_an_import(ctx, code, &stack, modules)
+            {
                 error.message = format!("`import` is not available: this script is not Node. {hint}");
             }
         }
@@ -830,17 +842,80 @@ fn compile<'js>(
     })
 }
 
-/// Whether `code` is valid as an ES module, so the script's syntax error comes from `import` or
-/// `export` and not from a mistake of its own. The module is only declared: compiled, never
-/// evaluated, so no code runs and nothing is loaded.
-fn parses_as_module(ctx: &Ctx<'_>, code: &str, modules: &NoModules) -> bool {
+/// Sources above this size are not probed: parsing them a second time costs time the script's
+/// deadline may not have.
+const PROBE_MAX_SOURCE_BYTES: usize = 256 * 1024;
+/// The probe is skipped when less than this is left of the deadline.
+const PROBE_MIN_TIME_LEFT: Duration = Duration::from_millis(100);
+
+fn probe_affordable(source_bytes: usize, time_left: Duration) -> bool {
+    source_bytes <= PROBE_MAX_SOURCE_BYTES && time_left >= PROBE_MIN_TIME_LEFT
+}
+
+/// Whether the script that failed to compile (with `stack` as the error's trace) contains an
+/// `import`. Either the source is a module that imports something, which the real parser shows
+/// by asking the resolver, or it is not valid as a module for another reason (a top-level
+/// `return`, sloppy-mode syntax) and the script-mode error sits right after the `import` word.
+/// `export` alone or a hashbang line is not an import.
+///
+/// The module is only declared: compiled, never evaluated, so no code runs and nothing is loaded.
+fn names_an_import(ctx: &Ctx<'_>, code: &str, stack: &str, modules: &NoModules) -> bool {
     modules.asked.store(false, Ordering::SeqCst);
     let declared = Module::declare(ctx.clone(), "import-probe", code).is_ok();
     // A failed compile leaves its exception pending.
     drop(ctx.catch());
-    // Declaring resolves the module's imports after parsing it, and the resolver refuses: that
-    // refusal is the proof that the code parsed as a module.
-    declared || modules.asked.load(Ordering::SeqCst)
+    // Declaring resolves the module's imports after parsing it, and the resolver refuses.
+    if modules.asked.load(Ordering::SeqCst) {
+        return true;
+    }
+    !declared && error_follows_import(code, stack)
+}
+
+/// Whether the error at the position in `stack` is the token right after a standalone `import`
+/// word: an identifier, `{`, `*` or a string.
+fn error_follows_import(code: &str, stack: &str) -> bool {
+    let Some((line, column)) = position_from_stack(stack) else { return false };
+    // The script sits behind `(async () => {` on its first line.
+    let column = if line == 1 { column.saturating_sub(WRAPPER_PREFIX_CHARS) } else { column };
+    let Some(column) = column.checked_sub(1) else { return false };
+    let chars: Vec<char> = code.chars().collect();
+    let mut at = 0;
+    let mut current = 1;
+    while current < line {
+        match chars.get(at) {
+            None => return false,
+            Some('\r') if chars.get(at + 1) == Some(&'\n') => {
+                at += 1;
+                current += 1;
+            }
+            Some('\n' | '\r' | '\u{2028}' | '\u{2029}') => current += 1,
+            Some(_) => {}
+        }
+        at += 1;
+    }
+    let at = at + column as usize;
+    let Some(&token) = chars.get(at) else { return false };
+    if !(token.is_alphabetic() || matches!(token, '_' | '$' | '{' | '*' | '"' | '\'')) {
+        return false;
+    }
+    let before: String = chars[..at].iter().collect();
+    let before = before.trim_end();
+    let Some(head) = before.strip_suffix("import") else { return false };
+    !head.chars().next_back().is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))
+}
+
+/// `(async () => {`, which the script is wrapped in.
+const WRAPPER_PREFIX_CHARS: u32 = 14;
+
+/// Line and column (both 1-based) of the first script frame in a QuickJS stack.
+fn position_from_stack(stack: &str) -> Option<(u32, u32)> {
+    let marker = format!("{SCRIPT_FILE}:");
+    stack.lines().find_map(|frame| {
+        let after = &frame[frame.find(&marker)? + marker.len()..];
+        let (line, column) = after.split_once(':')?;
+        let column: String = column.chars().take_while(char::is_ascii_digit).collect();
+        Some((line.parse().ok()?, column.parse().ok()?))
+    })
 }
 
 /// Runs the script and the job queue until its promise settles, the script is stopped, or
@@ -1354,6 +1429,7 @@ mod tests {
         assert_eq!(texts, vec!["{}".to_owned(); 16]);
         assert_eq!(outstanding.load(Ordering::SeqCst), 1);
     }
+
     /// Declaring the module for the diagnostic runs none of its code and loads nothing: the
     /// resolver is asked once and refuses.
     #[test]
@@ -1364,13 +1440,34 @@ mod tests {
         let context = Context::full(&runtime).unwrap();
         context.with(|ctx| {
             ctx.globals().set("ran", false).unwrap();
-            assert!(parses_as_module(&ctx, "globalThis.ran = true; import fs from 'node:fs';", &denied));
+            assert!(names_an_import(&ctx, "globalThis.ran = true; import fs from 'node:fs';", "", &denied));
             assert!(!ctx.globals().get::<_, bool>("ran").unwrap(), "module code ran");
             assert!(denied.asked.load(Ordering::SeqCst));
             assert_eq!(denied.loads.load(Ordering::SeqCst), 0);
-            assert!(!parses_as_module(&ctx, "let = ;", &denied));
-            assert!(!parses_as_module(&ctx, "import fs from 'x'; let = ;", &denied));
+            assert!(!names_an_import(&ctx, "let = ;", "", &denied));
+            assert!(!names_an_import(&ctx, "import fs from 'x'; let = ;", "", &denied));
             assert!(!denied.asked.load(Ordering::SeqCst), "a module that does not parse is never resolved");
         });
+    }
+    #[test]
+    fn the_probe_is_skipped_for_big_sources_and_short_deadlines() {
+        let long = Duration::from_secs(10);
+        assert!(probe_affordable(PROBE_MAX_SOURCE_BYTES, long));
+        assert!(!probe_affordable(PROBE_MAX_SOURCE_BYTES + 1, long));
+        assert!(!probe_affordable(10, PROBE_MIN_TIME_LEFT - Duration::from_millis(1)));
+        assert!(probe_affordable(10, PROBE_MIN_TIME_LEFT));
+    }
+
+    #[test]
+    fn the_error_position_rule_needs_a_standalone_import_before_the_token() {
+        // Line 1 is shifted by the wrapper; later lines are not.
+        let at = |line: u32, column: u32| format!("    at script:{line}:{column}\n");
+        assert!(error_follows_import("import fs from 'a'; return 1", &at(1, 22)));
+        assert!(error_follows_import("x;\n  import {a} from 'a'", &at(2, 10)));
+        assert!(error_follows_import("x;\r\nimport 'a'", &at(2, 8)));
+        assert!(!error_follows_import("x.import fs", &at(1, 22)));
+        assert!(!error_follows_import("reimport fs", &at(1, 21)));
+        assert!(!error_follows_import("import fs", ""));
+        assert!(!error_follows_import("let = ;", &at(1, 20)));
     }
 }
