@@ -21,6 +21,7 @@
 # (lib/dollars.mjs), so display rounding never decides anything. A run starts only while the budget left is positive and at
 # least as large as the dearest run so far; the first run needs a positive budget, as no run has shown what one costs. When it
 # cannot be shown that the budget covers another run, run.sh stops with BUDGET STOP (exit 2) instead of starting it.
+# PRIOR_MAX_NANO (nano-dollars, default 0) seeds "the dearest run so far" with the dearest run of an earlier stage.
 set -uo pipefail
 KIT="$(cd "$(dirname "$0")" && pwd)"; export KIT
 . "$KIT/lib/provider-env.sh"
@@ -44,6 +45,8 @@ EXEC_TOML=$(IFS=,; echo "${ADER_EXEC[*]-}"); EXEC_TOML="${EXEC_TOML//,/, }"
 MODEL="${1:?model, e.g. anthropic/claude-haiku-5-5:low}"; MODES="${2:-std code}"; TASKS="${3:-all}"; BUDGET="${4:-3.00}"; REPEATS="${5:-1}"
 BUDGET_N=$(node "$KIT/lib/dollars.mjs" budget "$BUDGET") || { echo "budget_usd must be a plain decimal number of dollars such as 3.00, not '$BUDGET'" >&2; exit 1; }
 usd() { node "$KIT/lib/dollars.mjs" format "$1"; }
+# PRIOR_MAX_NANO: the dearest run of an earlier stage of the same job (gate.sh sets it), so that the rule below holds across stages.
+PRIOR_MAX_NANO="${PRIOR_MAX_NANO:-0}"; case $PRIOR_MAX_NANO in ''|*[!0-9]*) echo "PRIOR_MAX_NANO must be an integer number of nano-dollars" >&2; exit 1;; esac
 [ -f "$KIT/lib/codemode-hint.txt" ] || { echo "missing lib/codemode-hint.txt" >&2; exit 1; }
 USE_ADER=; USE_DRAHT=; for m in $MODES; do case $m in ader|ader0) USE_ADER=1;; *) USE_DRAHT=1;; esac; done
 if [ -n "$USE_ADER" ]; then
@@ -57,7 +60,7 @@ strip_args "$AMODEL"   # STRIP_ALL / STRIP_OTHERS, see lib/provider-env.sh
 UNMETERED_WARNED=
 [ "$TASKS" = all ] && TASKS="$(ls "$KIT/tasks")"
 WORK="${SPIKE_WORK:-${TMPDIR:-/tmp}/ader-spike0}"
-OUT="${RESULTS_DIR:-$KIT/results}/$(date +%Y%m%d-%H%M%S)-${MODEL//[\/:]/_}"; mkdir -p "$OUT"; TOTAL_N=0; MAX_RUN_N=0
+OUT="${RESULTS_DIR:-$KIT/results}/$(date +%Y%m%d-%H%M%S)-${MODEL//[\/:]/_}"; mkdir -p "$OUT"; TOTAL_N=0; MAX_RUN_N=$PRIOR_MAX_NANO
 { echo "model=$MODEL modes=$MODES repeats=$REPEATS budget=$BUDGET"
   [ -n "$USE_DRAHT" ] && echo "draht=$("$DRAHT" --version)"
   [ -n "$USE_ADER" ] && echo "ader=$("$ADER" --version) tokens=$ADER_TOKENS exec=[$EXEC_TOML] effort=${AEFFORT:-none}"

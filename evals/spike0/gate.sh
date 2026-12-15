@@ -36,7 +36,7 @@ MODEL_ENV=$(provider_env_check "$MODEL") || { echo "gate: $MODEL_ENV; refusing t
 ADER="${ADER:-$KIT/../../target/release/ader}"; [ -x "$ADER" ] || { echo "gate: ader binary not found at $ADER; build it (cargo build --release -p ader) or set ADER=..." >&2; exit 1; }
 export SPIKE_WORK="${SPIKE_WORK:-$G/work}"
 run() { # $1 modes, $2 tasks, $3 budget, $4 label; prints the results.tsv path (the part is skipped if run.sh made none)
-  RESULTS_DIR="$G/$4" "$KIT/run.sh" "$MODEL" "$1" "$2" "$3" "$REPEATS" > "$G/$4.log" 2>&1; local rc=$?
+  RESULTS_DIR="$G/$4" PRIOR_MAX_NANO="${5:-0}" "$KIT/run.sh" "$MODEL" "$1" "$2" "$3" "$REPEATS" > "$G/$4.log" 2>&1; local rc=$?
   echo "$rc" > "$G/$4.rc"
   grep -E '^(BUDGET STOP|UNMETERED|cannot)' "$G/$4.log" >&2
   [ "$rc" = 0 ] || echo "gate: run.sh ($4) ended with exit $rc; the table shows what ran" >&2
@@ -53,7 +53,7 @@ MAIN_RC=$(cat "$G/main.rc" 2>/dev/null); B_RC=
 STOPPED=; [ "$MAIN_RC" = 4 ] && STOPPED=1
 # No paid run starts once a stage has stopped on the budget or the money is gone.
 B=; SKIPPED_B=
-if [ -n "$STOPPED" ] || [ "$MAIN_RC" = 2 ] || [ "$LEFT_N" -le 0 ] || [ "$LEFT_N" -lt "$MAX_RUN_N" ]; then SKIPPED_B=1; else B=$(run ader "$B_TASKS" "$LEFT" b); B_RC=$(cat "$G/b.rc" 2>/dev/null); fi
+if [ -n "$STOPPED" ] || [ "$MAIN_RC" = 2 ] || [ "$LEFT_N" -le 0 ] || [ "$LEFT_N" -lt "$MAX_RUN_N" ]; then SKIPPED_B=1; else B=$(run ader "$B_TASKS" "$LEFT" b "$MAX_RUN_N"); B_RC=$(cat "$G/b.rc" 2>/dev/null); fi
 [ "$B_RC" = 4 ] && STOPPED=1
 echo
 node "$KIT/lib/gate-table.mjs" "$A" ${B:+"$B"}
@@ -61,7 +61,7 @@ echo
 echo "model $MODEL, repeats $REPEATS. answer ok = PASS or SCRATCH, strict pass = PASS; Spike 0 tokens = input + cache read + output; budget tokens are what ader counted against budget.tokens (cache writes, provider totals); cache-read share = cache read / prompt tokens from turn 2 on."
 # Keep the raw rows: the temp dir goes away, the results do not.
 KEEP="${GATE_RESULTS:-$KIT/results/gate-$(date +%Y%m%d-%H%M%S)}"; mkdir -p "$KEEP" && { cp -R "$G/main" "$KEEP/" 2>/dev/null; [ ! -d "$G/b" ] || cp -R "$G/b" "$KEEP/" 2>/dev/null; echo "raw results: $KEEP"; }
-[ -z "$STOPPED" ] || { echo "gate: STOPPED after the first paid run: the cost of $MODEL is unknown, so the dollar budget of \$$BUDGET cannot be enforced (ALLOW_UNMETERED_COST=1 runs on without it)" >&2; exit 2; }
+[ -z "$STOPPED" ] || { echo "gate: INCOMPLETE: the cost of $MODEL is unknown, so the stages after the first paid run did not start" >&2; echo "gate: STOPPED after the first paid run: the cost of $MODEL is unknown, so the dollar budget of \$$BUDGET cannot be enforced (ALLOW_UNMETERED_COST=1 runs on without it)" >&2; exit 2; }
 WHY=
 [ -z "$SKIPPED_B" ] || { echo "gate: the B tasks were not run: the budget left (\$$LEFT) does not cover another run (the dearest main run cost \$$(node "$KIT/lib/dollars.mjs" format "$MAX_RUN_N"))" >&2; WHY="$WHY the B tasks were not run;"; }
 # A stage that ended on a stop (budget, error) leaves the gate incomplete, and so does any run missing from its table.

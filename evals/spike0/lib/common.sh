@@ -1,7 +1,8 @@
 # Sourced by check.sh scripts. Runs inside the task workdir; START is the initial commit.
 # A check runs the project's code (bun test), which the model may have edited: no provider credential or endpoint may be
 # in its environment, whatever the caller exported.
-while IFS= read -r -d '' v; do case "${v%%=*}" in ANTHROPIC_*|OPENAI_*|OPENROUTER_*) unset "${v%%=*}";; esac; done < <(env -0); unset v
+for v in "${!ANTHROPIC_@}" "${!OPENAI_@}" "${!OPENROUTER_@}"; do unset "$v"; done; unset v
+[ -z "${!ANTHROPIC_@}${!OPENAI_@}${!OPENROUTER_@}" ] || { echo "FAIL: a provider credential could not be removed from the check's environment"; exit 1; }
 START=start
 fail() { echo "FAIL: $*"; exit 1; }
 ok() { echo "ok: $*"; }

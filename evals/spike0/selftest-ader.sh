@@ -249,13 +249,31 @@ check "rescore keeps the empty trailing cell (14 fields)" "$(sed -n 2p "$STUB/re
 # rescore.sh replays a passing, nonempty T1 reference diff to PASS, and no provider credential reaches the task setup,
 # git apply or the check (the shims of the check-env tests above record the environment of every bun and git start).
 REF="$T/ref/20000101-000000-ref"; mkdir -p "$REF"
-"$KIT/prepare.sh" "$TASK" "$T/refwork" > /dev/null
-(cd "$T/refwork" && bash "$KIT/tasks/$TASK/solution.sh" && git add -A && git diff --cached --binary start > "$REF/$TASK.std.1.diff")
+# A `env` that rejects -0 (not every env has it) and one that ignores -u: stripping must not depend on the first and must
+# notice the second.
+REALENV="$(command -v env)"; mkdir -p "$T/shim-noenv0" "$T/shim-ignoreu"
+{ echo '#!/bin/sh'; echo 'for a in "$@"; do [ "$a" = -0 ] && { echo "env: invalid option -- 0" >&2; exit 125; }; done'; echo "exec $REALENV \"\$@\""; } > "$T/shim-noenv0/env"
+{ echo '#!/bin/sh'; echo 'args=; while [ "$1" = -u ]; do shift 2; done'; echo "exec $REALENV \"\$@\""; } > "$T/shim-ignoreu/env"
+chmod +x "$T/shim-noenv0/env" "$T/shim-ignoreu/env"
+CREDS=(OPENAI_API_KEY=leak-openai ANTHROPIC_API_KEY=leak-anthropic OPENROUTER_API_KEY=leak-or OPENAI_COMPAT_API_KEY=leak-compat OPENAI_BASE_URL=http://leak.invalid)
+# The reference diff is prepared, solved and diffed with the credentials exported and the shims watching, stripped like the kit does.
+for V in "" "$T/shim-noenv0:"; do
+  : > "$T/git-leak.txt"; : > "$T/git-calls.txt"; : > "$T/bun-leak.txt"; : > "$T/bun-calls.txt"; : > "$T/env-leak.txt"
+  ( export PATH="$V$T/shim:$PATH" "${CREDS[@]}"; strip_args
+    run() { env ${STRIP_ALL[@]+"${STRIP_ALL[@]}"} "$@"; }
+    run "$KIT/prepare.sh" "$TASK" "$T/refwork" > /dev/null
+    cd "$T/refwork" && run bash "$KIT/tasks/$TASK/solution.sh" && run git add -A && run git diff --cached --binary start > "$REF/$TASK.std.1.diff" )
+  check "reference prep${V:+ (env -0 fails)}: git ran under the shim" "$(test -s "$T/git-calls.txt" && echo yes || echo no)" yes
+  check "reference prep${V:+ (env -0 fails)}: no provider variable reached git" "$(grep -c . "$T/git-leak.txt")" 0
+done
+( export PATH="$T/shim-ignoreu:$PATH" OPENAI_API_KEY=leak-openai; strip_args ) > /dev/null 2> "$T/ignoreu.err"; check "strip_args refuses to go on when -u does not remove a credential" "$?/$(grep -c 'cannot remove' "$T/ignoreu.err")" "1/1"
 check "rescore: the reference diff is not empty" "$(test -s "$REF/$TASK.std.1.diff" && echo yes || echo no)" yes
 cp "$STUB/results.tsv" "$REF/results.tsv"; sed -i '2s/FAIL/PASS/' "$REF/results.tsv"
 : > "$T/git-leak.txt"; : > "$T/git-calls.txt"; : > "$T/bun-leak.txt"; : > "$T/bun-calls.txt"
 PATH="$T/shim:$PATH" OPENAI_API_KEY=leak-openai ANTHROPIC_API_KEY=leak-anthropic OPENROUTER_API_KEY=leak-or OPENAI_COMPAT_API_KEY=leak-compat OPENAI_BASE_URL=http://leak.invalid SPIKE_WORK="$T/work" "$KIT/rescore.sh" "$REF" > "$T/rescore-ref.out" 2>&1
 check "rescore: exit" "$?" 0
+env PATH="$T/shim-noenv0:$T/shim:$PATH" "${CREDS[@]}" SPIKE_WORK="$T/work" "$KIT/rescore.sh" "$REF" > "$T/rescore-ref0.out" 2>&1
+check "rescore with env -0 failing: exit and no provider variable reached git or bun" "$?/$(cat "$T/git-leak.txt" "$T/bun-leak.txt" | grep -c .)" "0/0"
 check "rescore: the passing T1 reference diff scores PASS" "$(sed -n 2p "$REF/results.tsv.rescored" | cut -f4)" PASS
 check "rescore: git and bun ran under the shims" "$(test -s "$T/git-calls.txt" && test -s "$T/bun-calls.txt" && echo yes || echo no)" yes
 check "rescore: no provider variable reached git (setup, apply, check) or bun" "$(cat "$T/git-leak.txt" "$T/bun-leak.txt" | grep -c .)" 0
@@ -300,6 +318,7 @@ GATE_DRY=1 GATE_RESULTS="$T/gate/raw-oa" "$KIT/gate.sh" openai/gpt-4o-mini:low >
 check "gate unmetered: warns that the dollar budget cannot be enforced" "$(grep -c '^UNMETERED: the cost of openai/gpt-4o-mini:low is unknown' "$T/gate/out-oa.md")" 1
 check "gate unmetered: one run, the B tasks never started" "$(grep -cE '^\| [TB][0-9]+-' "$T/gate/out-oa.md")" 1
 check "gate unmetered: says so at the end" "$(grep -c '^gate: STOPPED' "$T/gate/out-oa.md")" 1
+check "gate unmetered: and is labelled INCOMPLETE" "$(grep -c '^gate: INCOMPLETE' "$T/gate/out-oa.md")" 1
 ALLOW_UNMETERED_COST=1 GATE_DRY=1 GATE_RESULTS="$T/gate/raw-oa2" "$KIT/gate.sh" openai/gpt-4o-mini:low > "$T/gate/out-oa2.md" 2>&1; check "gate unmetered with the override: exit" "$?" 0
 check "gate unmetered with the override: all 17 runs, cost shown as -" "$(grep -E '^\| [TB][0-9]+-' "$T/gate/out-oa2.md" | cut -d'|' -f9 | tr -d ' ' | sort -u | tr '\n' ',')/$(grep -cE '^\| [TB][0-9]+-' "$T/gate/out-oa2.md")" "-,/17"
 
@@ -315,6 +334,9 @@ GATE_DRY=1 GATE_RESULTS="$T/gate/raw-e1" "$KIT/gate.sh" openrouter/x/y 1 0.00150
 check "gate budget 0.001505: 7 runs, then INCOMPLETE" "$(grep -c . "$T"/gate/raw-e1/main/*/results.tsv)/$(grep -c '^gate: INCOMPLETE' "$T/gate/out-e1.md")" "8/1"
 GATE_DRY=1 GATE_RESULTS="$T/gate/raw-e2" "$KIT/gate.sh" openrouter/x/y 1 0.00301 > "$T/gate/out-e2.md" 2>&1; check "gate budget 0.00301: all main runs used it up, the B tasks are skipped, exit 2" "$?" 2
 check "gate budget 0.00301: 14 main rows, no B row, INCOMPLETE says so" "$(grep -c . "$T"/gate/raw-e2/main/*/results.tsv)/$(grep -cE '^\| B[0-9]+-' "$T/gate/out-e2.md")/$(grep -c '^gate: INCOMPLETE.*B tasks' "$T/gate/out-e2.md")" "15/0/1"
+# The dearest run counts for the whole gate: 14 main runs at 0.001 leave 0.001, B1 costs 0.0002, and B3 (0.001) must not start with 0.0008 left.
+MOCK_TURN1_COST=noop=0.000955,solve=0.000955,b1-pass=0.00014,b3-pass=0.000866 GATE_DRY=1 GATE_RESULTS="$T/gate/raw-e3" "$KIT/gate.sh" openrouter/x/y 1 0.015 > "$T/gate/out-e3.md" 2>&1; check "gate dearest run carries into the B stage: exit 2" "$?" 2
+check "gate dearest run carries into the B stage: 14 main rows, B1 only, INCOMPLETE" "$(grep -c . "$T"/gate/raw-e3/main/*/results.tsv)/$(grep -c . "$T"/gate/raw-e3/b/*/results.tsv)/$(grep -c '^gate: INCOMPLETE' "$T/gate/out-e3.md")" "15/2/1"
 # The first charge is 0.0002154: a metrics rounding of it to 0.000215 would leave room for a second run.
 SMODEL=openrouter/anthropic/claude-haiku-5-5:low
 MOCK_TURN1_COST=0.0001704 SBUDGET=0.0002154 EXPECT_RC=2 scenario solve "ader ader0"

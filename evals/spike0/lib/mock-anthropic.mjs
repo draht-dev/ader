@@ -20,7 +20,8 @@
 //   auth401  HTTP 401 whose message embeds token_abcxyz_suffix (selftest sets the key to abcxyz)
 //   billed503  HTTP 503 whose body reports 200 input + 20 output tokens (Messages API shape)
 //   billedoverload  an `overloaded_error` stream event that reports 200 input + 20 output tokens (Messages API shape)
-// $MOCK_TURN1_COST replaces the cost the OpenRouter shape reports for the first turn (a decimal, e.g. 0.0001704).
+// $MOCK_TURN1_COST replaces the cost the OpenRouter shape reports for the first turn: a decimal (e.g. 0.0001704) for every
+// scenario, or <scenario>=<decimal> pairs separated by commas (e.g. noop=0.000955,b3-pass=0.000866; gate routes by scenario).
 //   gate     routes by the task prompt (T1 solve, B1 b1-pass, B3 b3-pass, B4 b4-pass, anything else noop)
 // The Chat Completions side serves the same scenarios (the same scripts and usage numbers) in OpenAI's streaming format:
 // tool call arguments in two fragments, a usage chunk after finish_reason, [DONE]. The usage shape follows the model
@@ -99,10 +100,15 @@ const reply = (t) => t.script !== undefined
 // Chat Completions flavour of a turn. `model` is the id of the request (see the header for the usage shape).
 const data = (events) => events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("") + "data: [DONE]\n\n";
 const cchunk = (delta, finish = null) => ({ id: "chatcmpl-mock", object: "chat.completion.chunk", model: "mock-model", choices: [{ index: 0, delta, finish_reason: finish }] });
+const turn1Cost = (name) => {
+  const v = process.env.MOCK_TURN1_COST; if (!v) return undefined;
+  if (!v.includes("=")) return Number(v);
+  const hit = v.split(",").map((p) => p.split("=")).find(([k]) => k === name); return hit ? Number(hit[1]) : undefined;
+};
 const chatUsage = (t, model) => {
   const [input, write, read, out] = [t.usage.input_tokens, t.usage.cache_creation_input_tokens, t.usage.cache_read_input_tokens, t.out];
   if (!String(model).includes("/")) return { prompt_tokens: input + write + read, completion_tokens: out, total_tokens: input + write + read + out, prompt_tokens_details: { cached_tokens: read } };
-  const cost = t.first && process.env.MOCK_TURN1_COST ? Number(process.env.MOCK_TURN1_COST) : Math.round((input * 0.10 + write * 0.125 + read * 0.01 + out * 0.50) * 1e3) / 1e9;
+  const cost = t.first && turn1Cost(t.scenario) !== undefined ? turn1Cost(t.scenario) : Math.round((input * 0.10 + write * 0.125 + read * 0.01 + out * 0.50) * 1e3) / 1e9;
   return { prompt_tokens: input + write + read, completion_tokens: out, total_tokens: input + write + read + out, cost, prompt_tokens_details: { cached_tokens: read, cache_write_tokens: write } };
 };
 const chatReply = (t, model) => {
@@ -133,7 +139,7 @@ const server = createServer((req, res) => {
     if (turn.overloadedWithUsage) return res.end(sse([{ type: "error", error: { type: "overloaded_error", message: "Overloaded" }, usage: { input_tokens: 200, output_tokens: 20 } }]));
     if (turn.cut) { res.write(data([cchunk({ role: "assistant", content: "" }), cchunk({ content: turn.text })]).replace("data: [DONE]\n\n", "")); return setTimeout(() => res.destroy(), 100); }
     // The first turn of a conversation is the one MOCK_TURN1_COST prices.
-    res.end(chat ? chatReply({ ...turn, first: messages.every((m) => m.role !== "assistant") }, body?.model) : reply(turn));
+    res.end(chat ? chatReply({ ...turn, first: messages.every((m) => m.role !== "assistant"), scenario: name }, body?.model) : reply(turn));
   });
 });
 server.listen(0, "127.0.0.1", () => writeFileSync(`${dir}/port`, String(server.address().port)));

@@ -40,11 +40,11 @@ provider_env_mock() {
 
 # Provider credentials and endpoints in this environment: every ANTHROPIC_*, OPENAI_* (incl. OPENAI_COMPAT_*) and
 # OPENROUTER_* variable.
-# Not `compgen -e`: a bash built without readline (the one nix develop provides) has no compgen, and the stripping would
-# silently do nothing.
+# Pure bash: prefix expansion works in a bash without readline (the one nix develop provides has no compgen) and needs no
+# particular `env`. OPENAI_ also covers OPENAI_COMPAT_.
 credential_vars() {
-  local kv
-  while IFS= read -r -d '' kv; do case "${kv%%=*}" in ANTHROPIC_*|OPENAI_*|OPENROUTER_*) echo "${kv%%=*}";; esac; done < <(env -0)
+  local v
+  for v in "${!ANTHROPIC_@}" "${!OPENAI_@}" "${!OPENROUTER_@}"; do echo "$v"; done
 }
 
 # Fill STRIP_ALL (env -u arguments removing every one of them) and, with a model, STRIP_OTHERS (all except the variables
@@ -52,7 +52,7 @@ credential_vars() {
 # workdir can run a configured filter or fsmonitor) get STRIP_ALL: the model can edit that code, and a key in its
 # environment is a key it can read. Only the ader invocation gets its provider's variables, via STRIP_OTHERS.
 strip_args() {
-  local keep v
+  local keep v left
   case "$(provider_of "${1:-none}")" in
     anthropic) keep=" ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL ";;
     openai) keep=" OPENAI_API_KEY OPENAI_BASE_URL ";;
@@ -65,4 +65,8 @@ strip_args() {
     STRIP_ALL+=(-u "$v")
     case "$keep" in *" $v "*) ;; *) STRIP_OTHERS+=(-u "$v");; esac
   done < <(credential_vars)
+  # Fail closed: a child started with STRIP_ALL must see none of them. If it does (or cannot be asked), nothing that runs
+  # project code may go on.
+  left=$(env ${STRIP_ALL[@]+"${STRIP_ALL[@]}"} bash -c 'for v in "${!ANTHROPIC_@}" "${!OPENAI_@}" "${!OPENROUTER_@}"; do echo "$v"; done; echo END' 2>/dev/null) || left=failed
+  [ "$left" = END ] || { echo "provider-env: cannot remove the provider credentials from the environment of project code; refusing to go on" >&2; exit 1; }
 }
