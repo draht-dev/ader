@@ -160,19 +160,10 @@ impl Engine for QuickJs {
                                 // Without a single worker nobody would answer this call.
                                 Err(e) if workers == 0 => {
                                     active.fetch_sub(1, Ordering::SeqCst);
-                                    // This thread is the only worker there is, so it takes the same turn at
-                                    // the reply budget that a worker would.
-                                    while outstanding.load(Ordering::SeqCst) >= pool.max_pending_replies
-                                        && !pool.halted()
-                                        && !spawned.is_finished()
-                                    {
-                                        thread::sleep(WAIT_FOR_ROOM);
-                                    }
-                                    let text = failure_reply(
-                                        &format!("cannot start a host call thread: {e}"),
-                                        pool.max_reply,
-                                    );
-                                    send_reply(&outstanding, &answers, Reply { id, text });
+                                    let message = format!("cannot start a host call thread: {e}");
+                                    pool.answer_without_worker(&answers, id, &message, || {
+                                        spawned.is_finished()
+                                    });
                                     continue;
                                 }
                                 Err(_) => {}
@@ -289,6 +280,27 @@ impl Pool<'_> {
         while self.outstanding.load(Ordering::SeqCst) >= self.max_pending_replies && !self.halted() {
             thread::sleep(WAIT_FOR_ROOM);
         }
+    }
+
+    /// Answers a call no worker can take. The caller thread is the only worker there is, so
+    /// its reply takes the same turn at the reply budget a worker's would. Once the run is
+    /// halted the script is over, so the reply is the empty one skipped calls get, not an error
+    /// that would be charged past the budget.
+    fn answer_without_worker(
+        &self,
+        answers: &mpsc::Sender<Reply>,
+        id: u32,
+        message: &str,
+        script_over: impl Fn() -> bool,
+    ) {
+        while self.outstanding.load(Ordering::SeqCst) >= self.max_pending_replies
+            && !self.halted()
+            && !script_over()
+        {
+            thread::sleep(WAIT_FOR_ROOM);
+        }
+        let text = if self.halted() { "{}".to_owned() } else { failure_reply(message, self.max_reply) };
+        send_reply(self.outstanding, answers, Reply { id, text });
     }
 
     /// Runs one call unless the run is halted, and checks again once it returns, so a cancel
@@ -1238,5 +1250,36 @@ mod tests {
         assert!(outcome.ok, "{outcome:?}");
         assert!(outcome.output.starts_with("the reply of `big` is "), "{}", outcome.output);
         assert!(outcome.output.len() <= MIN_REPLY_BYTES, "{}", outcome.output);
+    }
+    /// With the run halted, nothing may make a worker-less call's answer wait for room or grow:
+    /// each answer is the 2-byte empty reply, however full the budget is.
+    #[test]
+    fn a_halted_run_answers_unstarted_calls_with_the_empty_reply() {
+        let host = Plain;
+        let (_tasks, queue) = mpsc::channel::<Task>();
+        let queue = Mutex::new(queue);
+        let (active, outstanding) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let (cancel, stop) = (AtomicBool::new(false), AtomicBool::new(true));
+        let pool = Pool {
+            queue: &queue,
+            active: &active,
+            outstanding: &outstanding,
+            host: &host,
+            deadline: Instant::now() + Duration::from_secs(60),
+            cancel: &cancel,
+            stop: &stop,
+            output_cap: 4096,
+            max_reply: 512,
+            max_pending_replies: 1,
+        };
+        let (answers, replies) = mpsc::channel::<Reply>();
+        // A budget that is already full must not hold the answer back either.
+        outstanding.store(1, Ordering::SeqCst);
+        for id in 0..16 {
+            pool.answer_without_worker(&answers, id, "cannot start a host call thread: x", || false);
+        }
+        let texts: Vec<String> = replies.try_iter().map(|r| r.text).collect();
+        assert_eq!(texts, vec!["{}".to_owned(); 16]);
+        assert_eq!(outstanding.load(Ordering::SeqCst), 1 + 16 * 2);
     }
 }

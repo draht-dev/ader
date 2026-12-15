@@ -127,7 +127,8 @@ fn lex(code: &str) -> Vec<Tok> {
     // One entry per open `{`: whether it holds members (object literal, class body), where `if (` is
     // a method name and not a statement.
     let mut members: Vec<bool> = Vec::new();
-    let mut class_pending = false;
+    // Where the heading of a class that has not opened its body yet began.
+    let mut class_heading: Option<usize> = None;
     let mut closed_control = false;
     let mut i = 0;
     while i < chars.len() {
@@ -164,7 +165,9 @@ fn lex(code: &str) -> Vec<Tok> {
                 i += 1;
             }
             let word: String = chars[start..i].iter().collect();
-            class_pending |= word == "class" && toks.last() != Some(&Tok::Punct('.'));
+            if word == "class" && toks.last() != Some(&Tok::Punct('.')) {
+                class_heading = Some(toks.len());
+            }
             toks.push(Tok::Word(word));
         } else if c.is_ascii_digit() {
             while chars.get(i).is_some_and(|c| is_word_part(*c) || *c == '.') {
@@ -192,18 +195,23 @@ fn lex(code: &str) -> Vec<Tok> {
                         }
                         _ => false,
                     };
+                    // `class(` is a name, not a heading.
+                    if class_heading.is_some_and(|at| at + 1 == toks.len()) {
+                        class_heading = None;
+                    }
                     parens.push(control);
                 }
                 ')' => closes_control = parens.pop().unwrap_or(false),
                 '{' => {
-                    members.push(opens_members(toks.last(), class_pending));
-                    class_pending = false;
+                    members.push(class_heading.take().is_some() || opens_members(&toks));
                     braces.push(false);
                 }
                 '}' => {
                     braces.pop();
                     members.pop();
                 }
+                // A `class` that is a key or a name, not a heading.
+                ';' | '=' | ':' => class_heading = None,
                 _ => {}
             }
             toks.push(Tok::Punct(c));
@@ -217,17 +225,17 @@ fn lex(code: &str) -> Vec<Tok> {
     toks
 }
 
-/// Whether a `{` after `previous` opens an object literal (or, with `class` pending, a class body)
-/// rather than a block.
-fn opens_members(previous: Option<&Tok>, class_pending: bool) -> bool {
-    class_pending
-        || match previous {
-            Some(Tok::Word(word)) => {
-                REGEX_AFTER.contains(&word.as_str()) && !matches!(word.as_str(), "else" | "do")
-            }
-            Some(Tok::Punct(p)) => !matches!(p, ')' | ';' | '{' | '}'),
-            _ => false,
+/// Whether a `{` after `toks` opens an object literal rather than a block. Class bodies are found
+/// from their heading instead.
+fn opens_members(toks: &[Tok]) -> bool {
+    match toks {
+        [.., Tok::Punct('='), Tok::Punct('>')] => false,
+        [.., Tok::Word(word)] => {
+            REGEX_AFTER.contains(&word.as_str()) && !matches!(word.as_str(), "else" | "do")
         }
+        [.., Tok::Punct(p)] => !matches!(p, ')' | ';' | '{' | '}'),
+        _ => false,
+    }
 }
 
 /// Index of the `)` matching the `(` at `open`.
@@ -295,6 +303,15 @@ mod tests {
             "while (a) /* c */ /['\"]/.test(b); import fs from 'fs'",
             "for await (const x of y) /['\"]/.test(x); import fs from 'fs'",
             "text(`${await import('node:fs')}`)",
+            "const f = () => { if (true) /'/.test(\"x\"); }; import fs from \"node:fs\";",
+            "class A { x = 1; } if (true) /'/.test('x'); import fs from 'fs'",
+            "const o = { class: 1 }; if (true) /'/.test('x'); import fs from 'fs'",
+            "class A { class = 1; m() { if (a) /'/.test(b); } } import fs from 'fs'",
+            "class A { m() { const g = () => { while (a) /'/.test(b); }; } } import fs from 'fs'",
+            "class A { get x() { if (a) /'/.test(b); return 1; } set x(v) { for (;;) /'/.test(b); } } import fs from 'fs'",
+            "const f = () => ({ if: 1 }); if (a) /'/.test(b); import fs from 'fs'",
+            "const o = { m() { if (a) /'/.test(b); } }; import fs from 'fs'",
+            "class A extends B.C { if(a) {} } x = a / 2; import fs from 'fs'",
             "o.if(4) / 2; import fs from \"node:fs/promises\";",
             "o . /* c */ while(4) / 2; import fs from 'fs'",
             "x = { for() {} }.for() / 2; import fs from 'fs'",
@@ -329,6 +346,12 @@ mod tests {
             "const r = /[/]import/; let = ;",
             "if (true) /import fs/.test(\"x\"); let = ;",
             "const d = (a) / 2 / import_; let = ;",
+            "const f = () => { if (true) /import fs/.test(\"x\"); }; let = ;",
+            "class A { class = 1; m() { if (a) /import fs/.test(b); } } let = ;",
+            "const o = { class: 1 }; if (true) /import fs/.test('x'); let = ;",
+            "const f = () => ({ if: 1 }) / 2 / import_; let = ;",
+            "const o = { get if() { return 1; }, set for(v) {} }.if / 2 / import_; let = ;",
+            "class A { m() { const g = () => { while (a) /import fs/.test(b); }; } } let = ;",
             "o.if(4) / 2 / import_; let = ;",
             "x = { for() {} }.for() / 2; / import fs/.test(\"x\"); let = ;",
             "class A { if(a) {} } x = a / 2; / import fs/.test(b); let = ;",
