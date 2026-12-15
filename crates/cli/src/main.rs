@@ -28,6 +28,11 @@ const EXIT_HANGUP: i32 = 129;
 const MAX_ERROR_LINE_CHARS: usize = 300;
 
 fn main() -> ExitCode {
+    // The sandbox helper roles are this binary started again; they must not see the normal
+    // argument parsing, config or signal handling.
+    if let Some(code) = ader_sandbox::dispatch(std::env::args_os()) {
+        return code;
+    }
     // Nothing but argument parsing happens before this match, so `--version` and `--help`
     // never touch config, TLS or the script engine.
     let options = match args::parse(std::env::args_os().skip(1)) {

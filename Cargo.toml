@@ -13,6 +13,7 @@ publish = false
 ader-config = { path = "crates/config" }
 ader-hooks = { path = "crates/hooks" }
 ader-engine = { path = "crates/engine" }
+ader-sandbox = { path = "crates/sandbox" }
 ader-tools = { path = "crates/tools" }
 ader-llm = { path = "crates/llm" }
 ader-core = { path = "crates/core" }

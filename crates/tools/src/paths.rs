@@ -45,6 +45,14 @@ impl Sandbox {
         Ok(sandbox)
     }
 
+    pub fn read_roots(&self) -> &[PathBuf] {
+        &self.read
+    }
+
+    pub fn write_roots(&self) -> &[PathBuf] {
+        &self.write
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -138,7 +146,7 @@ impl Sandbox {
     /// the `config` of one that exists; nothing depends on what git accepts for the other
     /// parts. The price: a project file literally named `HEAD` is read-only for scripts, and
     /// so is every directory that holds one.
-    fn is_protected(&self, path: &Path) -> bool {
+    pub(crate) fn is_protected(&self, path: &Path) -> bool {
         // ASCII case-insensitive: on a case-insensitive file system `.GIT` is `.git`.
         let is =
             |c: Component, name: &str| c.as_os_str().to_str().is_some_and(|s| s.eq_ignore_ascii_case(name));

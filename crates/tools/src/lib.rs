@@ -2,14 +2,15 @@
 //! `fs.rename`, `fs.list` and `exec`, each behind the [`ader_hooks::Pipeline`].
 //!
 //! A function returns complete data or a typed error; partial data only when the script asked
-//! for a part, and then marked in a field. There is no OS sandbox yet: an allowed program
-//! can do anything the user can.
+//! for a part, and then marked in a field. Programs started by `exec` run in an OS sandbox
+//! (see the `ader-sandbox` crate) unless `[sandbox] backend = "off"`.
 
 mod args;
 mod exec;
 mod fs;
 mod gitconfig;
 mod paths;
+mod sandbox;
 
 use std::ffi::OsStr;
 use std::io;
@@ -24,6 +25,7 @@ use crate::args::Spec;
 use crate::exec::{ExecEnv, Program, SpillBudget, DEFAULT_SPILL_BUDGET};
 use crate::fs::FileLimit;
 use crate::paths::Sandbox;
+use crate::sandbox::SandboxRuntime;
 
 /// TypeScript declarations of the host functions, for the system prompt. Hand-written; the
 /// test below only checks that every function is named.
@@ -41,11 +43,17 @@ pub struct ToolHost {
     limit: FileLimit,
     programs: Vec<Program>,
     spill: SpillBudget,
+    confinement: SandboxRuntime,
+    exec_allowed: bool,
 }
 
 impl ToolHost {
     /// Fails when `project_root` cannot be resolved or an `allow` path cannot be resolved.
     /// `allow.exec` names are resolved against this process's `PATH` now, once.
+    ///
+    /// Programs run in an OS sandbox whose helper is this executable: its `main` must call
+    /// [`ader_sandbox::dispatch`] first. Embedders that are not `ader` use
+    /// [`ToolHost::with_sandbox_helper`].
     pub fn new(project_root: PathBuf, config: &Config, redactor: Redactor) -> io::Result<Self> {
         let search_path = std::env::var_os("PATH").unwrap_or_default();
         Self::with_search_path(project_root, config, redactor, &search_path)
@@ -53,6 +61,7 @@ impl ToolHost {
 
     /// Like [`ToolHost::new`] with an explicit PATH value. Entries that are empty, relative or
     /// inside the project are ignored, so a script cannot plant a program there and have it run.
+    /// The programs get the same filtered list as their `PATH`.
     pub fn with_search_path(
         project_root: PathBuf,
         config: &Config,
@@ -61,13 +70,42 @@ impl ToolHost {
     ) -> io::Result<Self> {
         let sandbox = Sandbox::new(&project_root, &config.allow)?;
         let pipeline = Pipeline::from_config(sandbox.root(), &config.hooks, redactor);
-        let programs = exec::resolve_programs(&config.allow.exec, search_path, sandbox.root());
+        let dirs = exec::search_dirs(search_path, sandbox.root());
+        let programs = exec::resolve_programs(&config.allow.exec, &dirs, sandbox.root());
+        let helper = std::env::current_exe().unwrap_or_default();
         Ok(Self {
             sandbox,
             pipeline,
             limit: FileLimit { kb: config.budget.max_file_kb },
             programs,
             spill: SpillBudget::new(DEFAULT_SPILL_BUDGET),
+            confinement: SandboxRuntime::new(config.sandbox.backend, helper, search_path.to_owned(), dirs),
+            exec_allowed: !config.allow.exec.is_empty(),
+        })
+    }
+
+    /// Runs programs through `helper` instead of the current executable. `helper` must run
+    /// [`ader_sandbox::dispatch`]; the `ader-sandbox-helper` binary of this crate does.
+    #[must_use]
+    pub fn with_sandbox_helper(mut self, helper: PathBuf) -> Self {
+        self.confinement.set_helper(helper);
+        self
+    }
+
+    /// Uses this bubblewrap instead of looking for `bwrap` on `PATH`.
+    #[must_use]
+    pub fn with_bwrap(mut self, bwrap: PathBuf) -> Self {
+        self.confinement.set_bwrap(bwrap);
+        self
+    }
+
+    /// Set when programs may run but the sandbox is switched off (`[sandbox] backend = "off"`).
+    /// The caller should show it to the user.
+    pub fn sandbox_warning(&self) -> Option<String> {
+        (self.exec_allowed && self.confinement.is_off()).then(|| {
+            "the OS sandbox is off ([sandbox] backend = \"off\"): programs started by exec can read and \
+             write whatever you can, use the network and outlive the call"
+                .to_owned()
         })
     }
 
@@ -135,10 +173,12 @@ impl Host for ToolHost {
                     redactor: self.pipeline.redactor(),
                     truncate_bytes: self.pipeline.truncate_bytes(),
                     spill: &self.spill,
+                    sb,
+                    sandbox: &self.confinement,
                 };
                 self.pipeline.run(
                     &call(&exec::EXEC, &EXEC_TRUNCATE),
-                    || exec::policy(sb, &self.programs, &args),
+                    || exec::policy(sb, &self.programs, &self.confinement, &args),
                     |_| Ok(()),
                     |r| exec::body(r, &env, ctx),
                 )

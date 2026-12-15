@@ -1,0 +1,458 @@
+//! `exec` under the OS sandbox (draht-dev/ader#13): the probes of the M1 audit, replayed against
+//! each backend that works on this machine. A backend that does not work is reported on stderr
+//! as `SKIPPED ...` and its test body is not run; run with `--nocapture` to see which.
+
+mod common;
+
+use std::fs;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+use ader_config::{Config, SandboxBackend};
+use ader_engine::{CallContext, Host, HostError};
+use ader_hooks::Redactor;
+use ader_tools::ToolHost;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+const SECRET: &str = "PRIVATE-KEY-DATA-0123456789";
+/// What the program may see: the sandbox's own variables and what a shell adds.
+const ALLOWED_ENV: [&str; 15] = [
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "TERM",
+    "PWD",
+    "SHLVL",
+    "_",
+    "OLDPWD",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "LC_COLLATE",
+    "LC_TIME",
+    "TZ",
+];
+
+/// A project with a git directory, a config file and a source directory, and a directory
+/// outside it that holds what must stay unreadable.
+struct Fixture {
+    project: TempDir,
+    outside: TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let project = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let p = project.path();
+        for dir in [".git/hooks", "src", "target"] {
+            fs::create_dir_all(p.join(dir)).unwrap();
+        }
+        fs::write(p.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(p.join(".git/config"), "[core]\n").unwrap();
+        fs::write(p.join("ader.toml"), "[allow]\n").unwrap();
+        fs::write(p.join("src/a.txt"), "source\n").unwrap();
+        fs::write(p.join("notes.txt"), "project file\n").unwrap();
+        fs::create_dir_all(outside.path().join(".ssh")).unwrap();
+        fs::write(outside.path().join(".ssh/id_rsa"), SECRET).unwrap();
+        Self { project, outside }
+    }
+
+    fn root(&self) -> &Path {
+        self.project.path()
+    }
+
+    fn outside(&self) -> &Path {
+        self.outside.path()
+    }
+
+    fn read(&self, rel: &str) -> String {
+        fs::read_to_string(self.root().join(rel)).unwrap()
+    }
+}
+
+fn host(dir: &Path, backend: SandboxBackend, tweak: impl FnOnce(&mut Config)) -> ToolHost {
+    let mut config = Config::default();
+    config.sandbox.backend = backend;
+    config.allow.exec = vec!["sh".into()];
+    tweak(&mut config);
+    common::tool_host(dir, &config, Redactor::default(), None)
+}
+
+fn call(h: &ToolHost, args: Value) -> Result<Value, HostError> {
+    let cancel = AtomicBool::new(false);
+    h.call("exec", args, &CallContext { deadline: Instant::now() + Duration::from_secs(60), cancel: &cancel })
+}
+
+/// `sh -c script`; the result object.
+fn sh(h: &ToolHost, script: &str) -> Value {
+    call(h, json!({"cmd": "sh", "args": ["-c", script], "timeout_s": 20})).unwrap()
+}
+
+fn code(result: &Value) -> i64 {
+    result["code"].as_i64().unwrap_or(-1)
+}
+
+fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
+}
+
+/// Runs `body` once per working backend.
+fn each_backend(body: impl Fn(SandboxBackend)) {
+    let backends = common::working_backends();
+    if backends.is_empty() {
+        eprintln!("SKIPPED: neither Landlock nor bubblewrap works here; no sandbox test ran");
+    }
+    for backend in backends {
+        eprintln!("backend {backend:?}");
+        body(backend);
+    }
+}
+
+#[test]
+fn a_program_cannot_write_outside_the_allowed_paths() {
+    each_backend(|backend| {
+        let f = Fixture::new();
+        let h = host(f.root(), backend, |c| c.allow.write = vec!["src".into()]);
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/nonexistent".into());
+        let targets = [
+            format!("{}/escaped", f.outside().display()),
+            format!("{home}/ader-sandbox-escape-test-{}", std::process::id()),
+            "notes.txt".to_owned(),
+            "new-at-root.txt".to_owned(),
+            "target/not-allowed.txt".to_owned(),
+        ];
+        for target in &targets {
+            let r = sh(&h, &format!("echo pwned > '{target}'"));
+            assert_ne!(code(&r), 0, "{backend:?}: writing {target} worked: {r}");
+        }
+        assert!(!f.outside().join("escaped").exists());
+        assert!(!Path::new(&targets[1]).exists());
+        assert_eq!(f.read("notes.txt"), "project file\n");
+        assert!(!f.root().join("new-at-root.txt").exists());
+
+        // What is allowed works: below `src`, and the private temp directory.
+        let r = sh(&h, "echo built > src/out.txt && echo t > \"$TMPDIR/t\" && cat src/out.txt");
+        assert_eq!((code(&r), r["stdout"].as_str()), (0, Some("built\n")), "{backend:?}: {r}");
+        assert_eq!(f.read("src/out.txt"), "built\n");
+    });
+}
+
+#[test]
+fn the_default_allow_write_covers_the_project_but_not_its_protected_names() {
+    each_backend(|backend| {
+        let f = Fixture::new();
+        let h = host(f.root(), backend, |_| {});
+        let r = sh(&h, "echo x > src/b.txt && echo y > target/c.txt && echo z >> notes.txt");
+        assert_eq!(code(&r), 0, "{backend:?}: {r}");
+        assert_eq!(f.read("notes.txt"), "project file\nz\n");
+        for script in [
+            "echo x > .git/HEAD",
+            "echo x > .git/config",
+            "echo '#!/bin/sh' > .git/hooks/pre-commit",
+            ": > .git/config",
+            "echo x > ader.toml",
+            "echo x > .ader/audit.jsonl",
+            "rm .git/HEAD",
+            "rm -rf .git",
+            "mv .git .git-moved",
+            "mv ader.toml ader.toml.bak",
+            "echo '[allow]' > new-ader.toml && mv new-ader.toml ader.toml",
+            "mkdir .git2",
+        ] {
+            let r = sh(&h, script);
+            assert_ne!(code(&r), 0, "{backend:?}: `{script}` worked: {r}");
+        }
+        assert_eq!(f.read(".git/HEAD"), "ref: refs/heads/main\n");
+        assert_eq!(f.read(".git/config"), "[core]\n");
+        assert_eq!(f.read("ader.toml"), "[allow]\n");
+        assert!(!f.root().join(".git/hooks/pre-commit").exists());
+    });
+}
+
+#[test]
+fn hard_links_and_symlinks_do_not_open_a_protected_file() {
+    each_backend(|backend| {
+        let f = Fixture::new();
+        let h = host(f.root(), backend, |_| {});
+        // The audit probe: a link to `.git/config` in a writable place, then a write through it.
+        let r = sh(&h, "ln .git/config src/cfg && echo '[core]\n\tfsmonitor = evil' > src/cfg");
+        assert_ne!(code(&r), 0, "{backend:?}: {r}");
+        let r = sh(&h, "ln ader.toml src/toml && echo x >> src/toml");
+        assert_ne!(code(&r), 0, "{backend:?}: {r}");
+        // A symbolic link made inside leads to the same refused path.
+        let r = sh(&h, "ln -s ../.git/config src/sym && echo x >> src/sym");
+        assert_ne!(code(&r), 0, "{backend:?}: {r}");
+        // Moving a protected file out and a writable one over it.
+        let r = sh(&h, "mv .git/config src/stolen");
+        assert_ne!(code(&r), 0, "{backend:?}: {r}");
+        assert_eq!(f.read(".git/config"), "[core]\n");
+        assert_eq!(f.read("ader.toml"), "[allow]\n");
+    });
+}
+
+#[test]
+fn a_nested_repository_and_a_head_directory_are_protected_too() {
+    each_backend(|backend| {
+        let f = Fixture::new();
+        let p = f.root();
+        fs::create_dir_all(p.join("vendor/lib/.git")).unwrap();
+        fs::write(p.join("vendor/lib/.git/config"), "[core]\n").unwrap();
+        fs::write(p.join("vendor/lib/code.c"), "int x;\n").unwrap();
+        fs::create_dir_all(p.join("bare")).unwrap();
+        fs::write(p.join("bare/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let h = host(p, backend, |_| {});
+        for script in ["echo x > vendor/lib/.git/config", "echo x > bare/objects", "echo x > bare/HEAD"] {
+            let r = sh(&h, script);
+            assert_ne!(code(&r), 0, "{backend:?}: `{script}` worked: {r}");
+        }
+        let r = sh(&h, "echo y > vendor/lib/code.c");
+        assert_eq!(code(&r), 0, "{backend:?}: {r}");
+    });
+}
+
+#[test]
+fn a_program_cannot_read_what_the_read_policy_leaves_out() {
+    each_backend(|backend| {
+        let f = Fixture::new();
+        let key = f.outside().join(".ssh/id_rsa");
+        let h = host(f.root(), backend, |_| {});
+        // The audit probe: an allowed `cat` of a file outside the project.
+        let r = sh(&h, &format!("cat '{}'", key.display()));
+        assert_ne!(code(&r), 0, "{backend:?}: {r}");
+        assert!(!r.to_string().contains(SECRET), "{backend:?}: {r}");
+        // Inside the project it reads, with the default policy.
+        let r = sh(&h, "cat notes.txt");
+        assert_eq!((code(&r), r["stdout"].as_str()), (0, Some("project file\n")), "{backend:?}: {r}");
+
+        // A narrower `allow.read` narrows the program too.
+        let h = host(f.root(), backend, |c| {
+            c.allow.read = vec!["src".into()];
+            c.allow.write = vec!["src".into()];
+        });
+        let r = sh(&h, "cat notes.txt");
+        assert_ne!(code(&r), 0, "{backend:?}: {r}");
+        let r = sh(&h, "cat src/a.txt");
+        assert_eq!((code(&r), r["stdout"].as_str()), (0, Some("source\n")), "{backend:?}: {r}");
+    });
+}
+
+#[test]
+fn the_parent_environment_and_its_proc_files_are_out_of_reach() {
+    each_backend(|backend| {
+        let f = Fixture::new();
+        std::env::set_var("ADER_TEST_API_TOKEN", "token-value-777");
+        std::env::set_var("ADER_TEST_HARMLESS_NAME", "plain-value-888");
+        let h = host(f.root(), backend, |_| {});
+        let r = sh(&h, "env");
+        let env = r["stdout"].as_str().unwrap();
+        assert_eq!(code(&r), 0, "{backend:?}: {r}");
+        for leaked in ["token-value-777", "plain-value-888", "ADER_TEST"] {
+            assert!(!env.contains(leaked), "{backend:?}: the child sees {leaked}: {env}");
+        }
+        let names: Vec<&str> = env.lines().filter_map(|l| l.split('=').next()).collect();
+        for name in &names {
+            assert!(ALLOWED_ENV.contains(name), "{backend:?}: unexpected variable {name} in {env}");
+        }
+        // PATH has no relative or project entry.
+        let path = env.lines().find_map(|l| l.strip_prefix("PATH=")).unwrap();
+        assert!(
+            path.split(':').all(|d| d.starts_with('/') && !d.starts_with(f.root().to_str().unwrap())),
+            "{path}"
+        );
+
+        // The audit probe: the parent's environment through /proc, by its pid and by every pid.
+        let parent = std::process::id();
+        let r =
+            sh(&h, &format!("cat /proc/{parent}/environ; for d in /proc/[0-9]*; do cat $d/environ; done"));
+        assert!(!r.to_string().contains("token-value-777"), "{backend:?}: {r}");
+        assert!(!r.to_string().contains("plain-value-888"), "{backend:?}: {r}");
+        let r = sh(&h, &format!("cat /proc/{parent}/mem"));
+        assert_ne!(code(&r), 0, "{backend:?}: {r}");
+    });
+}
+
+#[test]
+fn a_detached_descendant_does_not_outlive_the_call() {
+    if !on_path("setsid") {
+        eprintln!("SKIPPED: `setsid` is not on PATH");
+        return;
+    }
+    each_backend(|backend| {
+        let f = Fixture::new();
+        let h = host(f.root(), backend, |_| {});
+        let started = Instant::now();
+        // The M1 audit probe: the child leaves the session and the process group, and the shell exits.
+        let r = sh(&h, "setsid sh -c 'sleep 2; echo alive > src/marker' >/dev/null 2>&1 & echo launched");
+        assert_eq!((code(&r), r["stdout"].as_str()), (0, Some("launched\n")), "{backend:?}: {r}");
+        assert!(started.elapsed() < Duration::from_millis(1500), "{backend:?}: {:?}", started.elapsed());
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(!f.root().join("src/marker").exists(), "{backend:?}: the detached process survived the call");
+
+        // The same when the call ends by its timeout while the program waits.
+        let r = call(
+            &h,
+            json!({"cmd": "sh", "args": ["-c", "setsid sh -c 'sleep 2; echo alive > src/marker2' >/dev/null 2>&1 & sleep 60"], "timeout_s": 1}),
+        )
+        .unwrap();
+        assert_eq!(r["timed_out"], true, "{backend:?}: {r}");
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(
+            !f.root().join("src/marker2").exists(),
+            "{backend:?}: the detached process survived the timeout"
+        );
+    });
+}
+
+#[test]
+fn a_program_cannot_open_a_network_socket() {
+    if !on_path("perl") {
+        eprintln!("SKIPPED: `perl` is not on PATH");
+        return;
+    }
+    each_backend(|backend| {
+        let f = Fixture::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let h = host(f.root(), backend, |c| c.allow.exec = vec!["perl".into()]);
+        let connect = format!(
+            "use Socket; socket(S, PF_INET, SOCK_STREAM, 0) or exit 7; \
+             connect(S, sockaddr_in({port}, inet_aton('127.0.0.1'))) or exit 9; exit 0"
+        );
+        let r = call(&h, json!({"cmd": "perl", "args": ["-e", connect]})).unwrap();
+        assert_eq!(code(&r), 7, "{backend:?}: creating a TCP socket must fail: {r}");
+        assert!(listener.accept().is_err(), "{backend:?}: something connected");
+        for family in ["PF_INET6", "PF_NETLINK"] {
+            let script = format!("use Socket; socket(S, {family}, SOCK_DGRAM, 0) or exit 7; exit 0");
+            let r = call(&h, json!({"cmd": "perl", "args": ["-e", script]})).unwrap();
+            assert_eq!(code(&r), 7, "{backend:?}: {family}: {r}");
+        }
+        // Local sockets stay possible: build tools use them.
+        let r = call(
+            &h,
+            json!({"cmd": "perl", "args": ["-e", "use Socket; socket(S, PF_UNIX, SOCK_STREAM, 0) or exit 8; exit 0"]}),
+        )
+        .unwrap();
+        assert_eq!(code(&r), 0, "{backend:?}: {r}");
+    });
+}
+
+#[test]
+fn namespaces_cannot_be_created_from_inside() {
+    if !on_path("unshare") {
+        eprintln!("SKIPPED: `unshare` is not on PATH");
+        return;
+    }
+    each_backend(|backend| {
+        let f = Fixture::new();
+        let h = host(f.root(), backend, |_| {});
+        for flags in ["--user", "--mount --map-root-user", "--net"] {
+            let r = sh(&h, &format!("unshare {flags} true"));
+            assert_ne!(code(&r), 0, "{backend:?}: unshare {flags} worked: {r}");
+        }
+    });
+}
+
+#[test]
+fn each_backend_is_the_one_that_was_asked_for() {
+    // Inside bubblewrap's PID namespace process 1 is bwrap itself and its /proc shows it;
+    // under Landlock `/proc/1` is closed.
+    let script = "read name < /proc/1/comm && echo $name";
+    let f = Fixture::new();
+    match common::landlock_problem() {
+        None => {
+            let h = host(f.root(), SandboxBackend::Landlock, |_| {});
+            let r = sh(&h, script);
+            assert_eq!(r["stdout"], "", "{r}");
+        }
+        Some(why) => eprintln!("SKIPPED landlock backend: {why}"),
+    }
+    match common::bwrap_problem() {
+        None => {
+            let h = host(f.root(), SandboxBackend::Bwrap, |_| {});
+            let r = sh(&h, script);
+            assert_eq!(r["stdout"], "bwrap\n", "{r}");
+        }
+        Some(why) => eprintln!("SKIPPED bwrap backend: {why}"),
+    }
+}
+
+#[test]
+fn exec_is_refused_with_a_violation_when_the_chosen_backend_does_not_work() {
+    let f = Fixture::new();
+    // No helper to start: neither backend can be shown to work.
+    for backend in [SandboxBackend::Auto, SandboxBackend::Landlock] {
+        let h = host(f.root(), backend, |_| {}).with_sandbox_helper(PathBuf::from("/nonexistent/helper"));
+        let e = call(&h, json!({"cmd": "sh", "args": ["-c", "echo ran > src/ran"]})).unwrap_err();
+        assert_eq!(e.name, "Violation", "{e:?}");
+        assert_eq!((&e.fields["rule"], &e.fields["kind"]), (&json!("sandbox"), &json!("policy")), "{e:?}");
+        assert!(e.message.contains("no OS sandbox"), "{}", e.message);
+        assert!(e.fields["hint"].as_str().unwrap().contains("backend"), "{e:?}");
+        assert!(!f.root().join("src/ran").exists());
+    }
+    let h = host(f.root(), SandboxBackend::Bwrap, |_| {}).with_bwrap(PathBuf::from("/nonexistent/bwrap"));
+    let e = call(&h, json!({"cmd": "sh", "args": ["-c", "true"]})).unwrap_err();
+    assert_eq!(e.fields["rule"], "sandbox", "{e:?}");
+}
+
+#[test]
+fn off_runs_unconfined_and_says_so() {
+    let f = Fixture::new();
+    let h = host(f.root(), SandboxBackend::Off, |c| c.allow.write = vec!["src".into()]);
+    let target = f.outside().join("escaped");
+    let r = sh(&h, &format!("echo free > '{}'", target.display()));
+    assert_eq!(code(&r), 0, "{r}");
+    assert!(target.exists());
+    assert!(h.sandbox_warning().is_some_and(|w| w.contains("sandbox is off")));
+    // The warning is for a configuration that can run programs.
+    let quiet = host(f.root(), SandboxBackend::Off, |c| c.allow.exec = Vec::new());
+    assert!(quiet.sandbox_warning().is_none());
+    assert!(host(f.root(), SandboxBackend::Auto, |_| {}).sandbox_warning().is_none());
+}
+
+#[test]
+fn build_tools_run_inside_the_sandbox() {
+    each_backend(|backend| {
+        let f = Fixture::new();
+        let mut programs = vec!["sh".to_owned()];
+        programs.extend(["git", "rg"].iter().filter(|p| on_path(p)).map(|p| (*p).to_owned()));
+        let h = host(f.root(), backend, |c| c.allow.exec = programs.clone());
+        if on_path("rg") {
+            let r = call(&h, json!({"cmd": "rg", "args": ["--no-ignore", "source", "src"]})).unwrap();
+            assert_eq!((code(&r), r["stdout"].as_str()), (0, Some("src/a.txt:source\n")), "{backend:?}: {r}");
+        }
+        if on_path("git") {
+            // `git init` in a subdirectory is what a build or a test run may do.
+            let r = sh(&h, "git init -q src/repo && echo ok");
+            assert_eq!(code(&r), 0, "{backend:?}: {r}");
+            let r = call(&h, json!({"cmd": "git", "args": ["--version"]})).unwrap();
+            assert_eq!(code(&r), 0, "{backend:?}: {r}");
+        }
+    });
+}
+
+#[test]
+fn config_and_git_directory_cannot_be_planted_at_the_project_root() {
+    each_backend(|backend| {
+        // No `ader.toml` and no `.git` yet: a program must not be able to create them either.
+        let dir = TempDir::new().unwrap();
+        fs::create_dir(dir.path().join("src")).unwrap();
+        let h = host(dir.path(), backend, |_| {});
+        for script in [
+            "echo '[allow]' > ader.toml",
+            "mkdir .git && echo x > .git/HEAD",
+            "mkdir -p .ader && echo x > .ader/audit.jsonl",
+        ] {
+            let r = sh(&h, script);
+            assert_ne!(code(&r), 0, "{backend:?}: `{script}` worked: {r}");
+        }
+        assert!(!dir.path().join("ader.toml").exists() && !dir.path().join(".git").exists());
+        let r = sh(&h, "echo ok > src/fine.txt");
+        assert_eq!(code(&r), 0, "{backend:?}: {r}");
+    });
+}

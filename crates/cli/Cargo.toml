@@ -20,6 +20,7 @@ ader-core.workspace = true
 ader-engine.workspace = true
 ader-hooks.workspace = true
 ader-llm.workspace = true
+ader-sandbox.workspace = true
 lexopt = "0.3"
 signal-hook = { version = "0.3", default-features = false }
 

@@ -265,6 +265,9 @@ impl Agent {
                 )
             }
         };
+        if let Some(warning) = host.sandbox_warning() {
+            on_event(Event::SessionError(warning));
+        }
         let mut limits = Limits {
             memory_bytes: SCRIPT_MEMORY_BYTES,
             time: Duration::from_secs(config.budget.script_s),

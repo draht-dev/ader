@@ -1,0 +1,76 @@
+//! Landlock: the file-system and network rules of the native backend.
+
+use std::path::{Path, PathBuf};
+
+use landlock::{
+    make_bitflags, Access, AccessFs, AccessNet, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset,
+    RulesetAttr, RulesetCreatedAttr, RulesetStatus, Scope, ABI,
+};
+
+use crate::spec::Spec;
+use crate::{DEVICE_FILES, PROC_FILES, SYSTEM_READ};
+
+/// The oldest Landlock ABI the native backend accepts. V3 (Linux 6.2) is the first that can
+/// deny `truncate(2)` (without it a file that the program may not write can still be emptied)
+/// and, since V2, `refer` (without it a hard link makes a protected file writable under
+/// another name).
+pub const MIN_ABI: ABI = ABI::V3;
+
+/// Restricts the calling thread, and everything it starts, to the rules of `spec`. Fails when
+/// the kernel is older than [`MIN_ABI`].
+pub fn restrict(spec: &Spec) -> Result<(), String> {
+    let all = AccessFs::from_all(MIN_ABI);
+    // Newer features are used when the kernel has them: pathname UNIX sockets (V9), TCP (V4),
+    // signals to and abstract sockets of processes outside the sandbox (V6).
+    let mut ruleset = Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .handle_access(all)
+        .map_err(|e| format!("Landlock ABI 3 (Linux 6.2) or newer is required: {e}"))?
+        .set_compatibility(CompatLevel::BestEffort)
+        .handle_access(AccessFs::ResolveUnix)
+        .and_then(|r| r.handle_access(AccessNet::from_all(ABI::V4)))
+        .and_then(|r| r.scope(make_bitflags!(Scope::{AbstractUnixSocket | Signal})))
+        .map_err(|e| format!("Landlock: {e}"))?
+        .create()
+        .map_err(|e| format!("Landlock: {e}"))?;
+
+    let read = AccessFs::from_read(MIN_ABI);
+    let file = AccessFs::from_file(MIN_ABI);
+    let own_proc = format!("/proc/{}", std::process::id());
+    let grants = SYSTEM_READ
+        .iter()
+        .chain(PROC_FILES)
+        .map(Path::new)
+        .chain(spec.read.iter().map(PathBuf::as_path))
+        .map(|p| (p, read))
+        .chain(spec.write.iter().map(|p| (p.as_path(), all)))
+        .chain(DEVICE_FILES.iter().map(|p| (Path::new(p), file)))
+        // The program's own `/proc/<pid>`: this process becomes the program, so the pid is the same.
+        .chain(std::iter::once((Path::new(&own_proc), read)));
+    for (path, access) in grants {
+        // A path that does not exist (or cannot be opened) grants nothing: that only narrows the rules.
+        let Ok(fd) = PathFd::new(path) else { continue };
+        // Directory-only rights are refused for a file.
+        let access = if path.is_dir() { access } else { access & file };
+        ruleset = ruleset
+            .add_rule(PathBeneath::new(fd, access))
+            .map_err(|e| format!("Landlock rule for {}: {e}", path.display()))?;
+    }
+
+    // Landlock sets `no_new_privs` itself.
+    let status = ruleset.restrict_self().map_err(|e| format!("Landlock: {e}"))?;
+    if status.ruleset == RulesetStatus::NotEnforced {
+        return Err("Landlock is not enforced on this kernel".into());
+    }
+    Ok(())
+}
+
+/// Whether this kernel can enforce [`MIN_ABI`], decided by creating (not applying) a ruleset.
+pub fn supported() -> Result<(), String> {
+    Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .handle_access(AccessFs::from_all(MIN_ABI))
+        .and_then(|r| r.create())
+        .map(drop)
+        .map_err(|e| format!("Landlock ABI 3 (Linux 6.2) or newer is required: {e}"))
+}

@@ -10,6 +10,8 @@ use ader_tools::ToolHost;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
+mod common;
+
 /// `Host::call` with a generous deadline and no cancellation.
 trait Invoke {
     fn invoke(&self, function: &str, args: Value) -> Result<Value, HostError>;
@@ -26,8 +28,9 @@ impl<T: Host> Invoke for T {
 
 fn host_with(dir: &Path, tweak: impl FnOnce(&mut Config)) -> ToolHost {
     let mut config = Config::default();
+    config.sandbox.backend = common::general_backend();
     tweak(&mut config);
-    ToolHost::new(dir.to_path_buf(), &config, Redactor::new(env_secrets())).unwrap()
+    common::tool_host(dir, &config, Redactor::new(env_secrets()), None)
 }
 
 fn host(dir: &Path) -> ToolHost {
@@ -478,15 +481,17 @@ fn invoke_until(
 ) -> Result<Value, HostError> {
     h.call(function, args, &CallContext { deadline, cancel })
 }
-
 fn host_on_path(dir: &Path, search: &str, tweak: impl FnOnce(&mut Config)) -> ToolHost {
     let mut config = Config::default();
+    config.sandbox.backend = common::general_backend();
     tweak(&mut config);
-    ToolHost::with_search_path(dir.to_path_buf(), &config, Redactor::default(), OsStr::new(search)).unwrap()
+    common::tool_host(dir, &config, Redactor::default(), Some(OsStr::new(search)))
 }
 
 fn host_redacting(dir: &Path, secret: &str) -> ToolHost {
-    ToolHost::new(dir.to_path_buf(), &Config::default(), Redactor::new([secret.to_owned()])).unwrap()
+    let mut config = Config::default();
+    config.sandbox.backend = common::general_backend();
+    common::tool_host(dir, &config, Redactor::new([secret.to_owned()]), None)
 }
 
 fn mkfifo(path: &Path) {
@@ -626,7 +631,8 @@ fn a_secret_straddling_the_exec_cut_does_not_leak_a_fragment() {
     let mut config = Config::default();
     config.allow.exec = strings(&["sh"]);
     config.hooks.truncate_kb = 1;
-    let h = ToolHost::new(dir.path().to_path_buf(), &config, Redactor::new([secret.to_owned()])).unwrap();
+    config.sandbox.backend = common::general_backend();
+    let h = common::tool_host(dir.path(), &config, Redactor::new([secret.to_owned()]), None);
     let script = format!(
         "head -c 1010 /dev/zero | tr '\\0' 'a'; printf {secret}; head -c 3000 /dev/zero | tr '\\0' 'b'"
     );
@@ -921,7 +927,8 @@ fn a_secret_at_the_exec_cut_leaves_no_fragment_at_any_offset() {
     let mut config = Config::default();
     config.allow.exec = strings(&["sh"]);
     config.hooks.truncate_kb = 1;
-    let h = ToolHost::new(dir.path().to_path_buf(), &config, Redactor::new([secret.to_owned()])).unwrap();
+    config.sandbox.backend = common::general_backend();
+    let h = common::tool_host(dir.path(), &config, Redactor::new([secret.to_owned()]), None);
     for (field, redirect) in [("stdout", ""), ("stderr", ">&2")] {
         let mut cut_inside_secret = 0;
         for pad in 850..1010 {
