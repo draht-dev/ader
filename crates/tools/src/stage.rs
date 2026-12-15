@@ -1188,6 +1188,17 @@ mod tests {
     #[test]
     fn directory_modes_and_hard_link_pairs_survive() {
         let p = project();
+        // A read-only directory blocks removal of its entries, so the temp dir could not be deleted;
+        // restore the modes also when an assertion fails.
+        struct Unlock(Vec<PathBuf>);
+        impl Drop for Unlock {
+            fn drop(&mut self) {
+                for dir in &self.0 {
+                    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+                }
+            }
+        }
+        let _unlock = Unlock(vec![p.upper.join("d"), p.root.join("d")]);
         put(&p.upper.join("d/one"), "same");
         fs::hard_link(p.upper.join("d/one"), p.upper.join("d/two")).unwrap();
         fs::set_permissions(p.upper.join("d"), fs::Permissions::from_mode(0o1555)).unwrap();
@@ -1196,7 +1207,6 @@ mod tests {
             (fs::metadata(p.root.join("d/one")).unwrap(), fs::metadata(p.root.join("d/two")).unwrap());
         assert_eq!(one.ino(), two.ino());
         assert_eq!(fs::metadata(p.root.join("d")).unwrap().mode() & 0o7777, 0o1555);
-        fs::set_permissions(p.root.join("d"), fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[test]
