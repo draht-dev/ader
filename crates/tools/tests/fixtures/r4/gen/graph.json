@@ -1,0 +1,75 @@
+{
+ "directed": true,
+ "multigraph": false,
+ "graph": {
+  "generated_by": "draht-tools kg build",
+  "schema": "graphify-node-link",
+  "communities": [
+   {
+    "id": 0,
+    "name": "lib.ts",
+    "size": 3,
+    "cohesion": 0.6667
+   }
+  ]
+ },
+ "nodes": [
+  {
+   "id": "lib",
+   "label": "lib.ts",
+   "file_type": "code",
+   "source_file": "lib.ts",
+   "source_location": "L1",
+   "terms": "const:2 export:2 items:1 map:1 new:1 number:1 other:1 string:1",
+   "tokens": 10,
+   "community": 0,
+   "community_name": "lib.ts",
+   "norm_label": "lib ts"
+  },
+  {
+   "id": "lib_items",
+   "label": "items",
+   "file_type": "code",
+   "source_file": "lib.ts",
+   "source_location": "L1",
+   "type": "const",
+   "community": 0,
+   "community_name": "lib.ts",
+   "norm_label": "items"
+  },
+  {
+   "id": "lib_other",
+   "label": "other",
+   "file_type": "code",
+   "source_file": "lib.ts",
+   "source_location": "L2",
+   "type": "const",
+   "community": 0,
+   "community_name": "lib.ts",
+   "norm_label": "other"
+  }
+ ],
+ "edges": [
+  {
+   "source": "lib",
+   "target": "lib_items",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "lib.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "lib",
+   "target": "lib_other",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "lib.ts",
+   "source_location": "L2",
+   "weight": 1
+  }
+ ],
+ "hyperedges": []
+}

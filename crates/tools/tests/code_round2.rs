@@ -732,3 +732,188 @@ fn r3_importers_include_what_only_the_sources_show() {
     seen.dedup();
     assert_eq!(all, seen.len(), "an importer is listed twice: {result}");
 }
+
+// Round 4: where the source shows what the graph may have missed, the doubt is disclosed.
+
+fn kind_of(result: &Value, symbol: &str) -> String {
+    result["exports"].as_array().unwrap().iter().find(|e| e["symbol"] == symbol).unwrap()["kind"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn r4_destructuring_gives_the_bound_names_with_renames() {
+    let dir = project_in("r4", "pat");
+    let h = host(dir.path(), |_| {});
+    let all = exports(&h, "lib.ts");
+    assert_eq!(
+        symbols(&all),
+        ["lib.ts:actual", "lib.ts:first", "lib.ts:p", "lib.ts:q", "lib.ts:third"],
+        "the private `x` is not exported, and the renamed binding is: {all}"
+    );
+    assert_eq!(status_of(&all, "lib.ts:actual"), "used");
+    assert_eq!(status_of(&all, "lib.ts:p"), "unreferenced");
+    assert_eq!(refs(&references(&h, "lib.ts:actual")), [reference("use.ts", 1, "import")]);
+    assert_eq!(references(&h, "lib.ts:x")["exported"], false);
+}
+
+#[test]
+fn r4_a_statement_that_cannot_be_split_makes_the_file_uncertain() {
+    let dir = project_in("r4", "gen");
+    let h = host(dir.path(), |_| {});
+    let all = exports(&h, "lib.ts");
+    assert_eq!(symbols(&all), ["lib.ts:items", "lib.ts:other"], "no export `number` is invented: {all}");
+    for symbol in ["lib.ts:items", "lib.ts:other"] {
+        assert_eq!(status_of(&all, symbol), "uncertain", "{all}");
+    }
+    assert!(all["exports"].as_array().unwrap().iter().all(|e| e["reason"] == "unparsed_exports"), "{all}");
+    let only = call(&h, "code.exports", json!({ "unreferenced": true })).unwrap();
+    assert_eq!(only["exports"], json!([]), "{only}");
+}
+
+#[test]
+fn r4_an_export_clause_lists_every_name_with_its_real_kind() {
+    let dir = project_in("r4", "clause");
+    let h = host(dir.path(), |_| {});
+    let all = exports(&h, "lib.ts");
+    assert_eq!(symbols(&all), ["lib.ts:a", "lib.ts:b"], "{all}");
+    assert_eq!(status_of(&all, "lib.ts:b"), "used");
+    assert_eq!(status_of(&all, "lib.ts:a"), "unreferenced");
+    assert_eq!(kind_of(&all, "lib.ts:a"), "const");
+    assert_eq!(kind_of(&all, "lib.ts:b"), "const");
+    assert_eq!(references(&h, "lib.ts:b")["kind"], "const");
+}
+
+#[test]
+fn r4_a_source_changed_with_its_old_mtime_is_stale_on_the_first_call() {
+    let dir = project_in("r4", "mtime");
+    set_mtime(&dir.path().join(DEFAULT_CODE_GRAPH), SystemTime::now());
+    std::thread::sleep(Duration::from_millis(60));
+    let path = dir.path().join("use.ts");
+    let before = fs::metadata(&path).unwrap().modified().unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, text.replace("foo", "fo0")).unwrap();
+    set_mtime(&path, before);
+    let err = call(&host(dir.path(), |_| {}), "code.exports", json!({})).unwrap_err();
+    assert_eq!(code_of(&err), "graph_stale", "{err:?}");
+}
+
+#[test]
+fn r4_a_manifest_deleted_before_the_first_call_is_stale() {
+    let dir = project("f7c");
+    fs::remove_file(dir.path().join("package.json")).unwrap();
+    let err = call(&host(dir.path(), |_| {}), "code.exports", json!({ "file": "a.ts" })).unwrap_err();
+    assert_eq!(code_of(&err), "graph_stale", "{err:?}");
+}
+
+#[test]
+fn r4_a_metadata_only_change_is_not_stale_and_one_rebuild_restores_service() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = project("f7c");
+    set_mtime(&dir.path().join(DEFAULT_CODE_GRAPH), SystemTime::now());
+    std::thread::sleep(Duration::from_millis(60));
+    // A visit while the project is as the graph saw it.
+    assert!(call(&host(dir.path(), |_| {}), "code.exports", json!({ "file": "b.ts" })).is_ok());
+    let manifest = dir.path().join("package.json");
+    let mut mode = fs::metadata(&manifest).unwrap().permissions();
+    mode.set_mode(mode.mode() | 0o100);
+    fs::set_permissions(&manifest, mode).unwrap();
+    // kg leaves a graph whose content is unchanged alone, so nothing else happens: the content is what it was.
+    assert!(call(&host(dir.path(), |_| {}), "code.exports", json!({ "file": "b.ts" })).is_ok());
+    // A change of the content with the old mtime put back is still caught.
+    let before = fs::metadata(&manifest).unwrap().modified().unwrap();
+    fs::write(&manifest, "{ \"name\": \"localpkg\", \"exports\": \"./b.ts\" }\n").unwrap();
+    set_mtime(&manifest, before);
+    let err = call(&host(dir.path(), |_| {}), "code.exports", json!({ "file": "b.ts" })).unwrap_err();
+    assert_eq!(code_of(&err), "graph_stale", "{err:?}");
+    // No visit before: the content cannot be compared, so it is stale, and the hint names the way out.
+    let other = project("f7c");
+    set_mtime(&other.path().join(DEFAULT_CODE_GRAPH), SystemTime::now());
+    std::thread::sleep(Duration::from_millis(60));
+    let manifest = other.path().join("package.json");
+    let mut mode = fs::metadata(&manifest).unwrap().permissions();
+    mode.set_mode(mode.mode() | 0o100);
+    fs::set_permissions(&manifest, mode).unwrap();
+    let err = call(&host(other.path(), |_| {}), "code.exports", json!({ "file": "b.ts" })).unwrap_err();
+    assert_eq!(code_of(&err), "graph_stale", "{err:?}");
+    assert!(err.fields["hint"].as_str().unwrap().contains("touch"), "{err:?}");
+    set_mtime(&other.path().join(DEFAULT_CODE_GRAPH), later(60));
+    assert!(call(&host(other.path(), |_| {}), "code.exports", json!({ "file": "b.ts" })).is_ok());
+}
+
+/// A graph for one file `lib.ts` that declares `names` on one line, as kg keeps only the first.
+fn declarators_project(n: usize) -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let list: Vec<String> = (0..n).map(|i| format!("a{i} = {i}")).collect();
+    fs::write(dir.path().join("lib.ts"), format!("export const {}\n", list.join(", "))).unwrap();
+    let graph = json!({
+        "nodes": [
+            { "id": "lib", "label": "lib.ts", "source_file": "lib.ts", "source_location": "L1" },
+            { "id": "lib_a0", "label": "a0", "source_file": "lib.ts", "source_location": "L1" }
+        ],
+        "edges": [
+            { "source": "lib", "target": "lib_a0", "relation": "defines", "source_file": "lib.ts", "source_location": "L1" }
+        ]
+    });
+    let path = dir.path().join(DEFAULT_CODE_GRAPH);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, serde_json::to_vec(&graph).unwrap()).unwrap();
+    set_mtime(&path, later(60));
+    dir
+}
+
+#[test]
+fn r4_a_file_with_very_many_declarators_keeps_to_the_deadline_and_to_cancellation() {
+    let dir = declarators_project(40_000);
+    let h = host(dir.path(), |c| c.hooks.truncate_kb = 64 * 1024);
+    let cancel = AtomicBool::new(false);
+    let start = Instant::now();
+    let ctx = CallContext { deadline: Instant::now() + Duration::from_secs(2), cancel: &cancel };
+    let _ = h.call("code.exports", json!({}), &ctx);
+    assert!(start.elapsed() < Duration::from_secs(6), "the deadline was kept to {:?}", start.elapsed());
+    let dir = declarators_project(40_000);
+    let h = host(dir.path(), |c| c.hooks.truncate_kb = 64 * 1024);
+    let cancel = AtomicBool::new(false);
+    let start = Instant::now();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let ctx = CallContext { deadline: Instant::now() + Duration::from_secs(60), cancel: &cancel };
+        let _ = h.call("code.exports", json!({}), &ctx);
+    });
+    assert!(start.elapsed() < Duration::from_secs(4), "cancellation took {:?}", start.elapsed());
+}
+
+#[test]
+fn r4_importers_keep_the_kind_and_every_statement() {
+    let dir = project_in("r4", "side");
+    let h = host(dir.path(), |_| {});
+    let result = call(&h, "code.importers", json!({ "file": "lib.ts" })).unwrap();
+    assert_eq!(
+        result["importers"],
+        json!([
+            { "file": "use.ts", "line": 1, "kind": "import" },
+            { "file": "use.ts", "line": 2, "kind": "import" },
+            { "file": "use.ts", "line": 3, "kind": "re_export" }
+        ]),
+        "{result}"
+    );
+}
+
+#[test]
+fn r4_aliases_of_module_and_computed_members_are_commonjs_and_esm_syntax_is_esm() {
+    let dir = project_in("r4", "cjs");
+    let h = host(dir.path(), |_| {});
+    let all = call(&h, "code.exports", json!({})).unwrap();
+    assert_eq!(symbols(&all), ["esm.ts:answer", "esm.ts:load"], "{all}");
+    assert_eq!(all["skipped"][0]["reason"], "commonjs", "{all}");
+    assert_eq!(all["skipped"][0]["files"], 2, "{all}");
+    for symbol in ["alias.js:foo", "computed.js:foo"] {
+        if let Ok(result) = call(&h, "code.references", json!({ "symbol": symbol })) {
+            assert!(result.get("exported").is_none(), "{symbol}: {result}");
+        }
+    }
+}

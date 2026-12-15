@@ -102,6 +102,9 @@ pub struct Source {
     pub dynamic: Vec<(String, u32)>,
     /// `module.exports`, `exports.x`, `module["exports"]` or `export =`: exports the scan cannot enumerate.
     pub commonjs: bool,
+    /// The exports of the file could not be read with certainty (a pattern or a declarator list that is not
+    /// understood, an export clause that names nothing the file declares): none of them may be called unreferenced.
+    pub unparsed: bool,
     /// A string made of dots and slashes only (`"."`, `"../.."`): a module named by no word, which is the
     /// `index` of a directory.
     dotted: bool,
@@ -1306,6 +1309,78 @@ mod tests {
             expected.map(|(n, l)| (n.to_owned(), l)),
             "a pattern lists no name: its keys are not all bindings"
         );
+    }
+
+    fn export_names(src: &Source) -> Vec<String> {
+        src.declared_exports().into_iter().map(|d| d.name).collect()
+    }
+
+    #[test]
+    fn destructuring_gives_the_bound_names_and_not_the_keys() {
+        let src = parse("const x = 99\nexport const { x: actual, p, q = 1, r: { s }, ...rest } = o\nexport const [a, , b = 2, ...c] = arr\n");
+        assert_eq!(export_names(&src), ["actual", "p", "q", "s", "rest", "a", "b", "c"]);
+        assert!(src.exported_as("x").is_empty(), "the private x is not exported");
+        assert!(!src.unparsed);
+        assert!(parse("export const { [k]: v } = o").unparsed, "a computed key is not understood");
+    }
+
+    #[test]
+    fn declarators_split_at_depth_zero_and_ambiguity_is_disclosed() {
+        let src = parse("export const items = new Map<string, number>()\n");
+        assert_eq!(export_names(&src), ["items"], "no export `number`");
+        assert!(src.unparsed);
+        let src = parse("export const f = (a, b) => [a, b], g = { h: 1, i: 2 }, j: Array<number> = []\n");
+        assert_eq!(export_names(&src), ["f", "g"], "stops at the generic it cannot tell from a comparison");
+        assert!(src.unparsed);
+        let src = parse("export const a = 1, b = [1, 2], c = f(1, 2)\nexport const d = 4\n");
+        assert_eq!(export_names(&src), ["a", "b", "c", "d"]);
+        assert!(!src.unparsed);
+    }
+
+    #[test]
+    fn an_export_clause_names_declarations_of_any_statement_and_real_kinds() {
+        let src = parse("const a = 1, b = 41\nexport { a, b as c }\nlet l = 1\nclass K {}\ninterface I {}\ntype T = 1\nenum E {}\nfunction fn() {}\nvar v\nexport { l, K, I, T, E, fn, v }\n");
+        let listed: Vec<(String, u32, &str)> =
+            src.declared_exports().into_iter().map(|d| (d.name, d.line, d.kind)).collect();
+        let expected = [
+            ("a", 1, "const"),
+            ("b", 1, "const"),
+            ("l", 3, "let"),
+            ("K", 4, "class"),
+            ("I", 5, "interface"),
+            ("T", 6, "type"),
+            ("E", 7, "enum"),
+            ("fn", 8, "function"),
+            ("v", 9, "var"),
+        ];
+        assert_eq!(listed, expected.map(|(n, l, k)| (n.to_owned(), l, k)));
+        assert!(!src.unparsed);
+        assert!(parse("export { nowhere }").unparsed, "a name that nothing declares or imports");
+        assert!(!parse("import { a } from \"./a\"\nexport { a }").unparsed);
+    }
+
+    #[test]
+    fn commonjs_by_alias_or_computed_member_but_not_a_bound_parameter() {
+        for text in [
+            "const m = module\nm.exports = { foo }",
+            "module[key] = 1",
+            "exports[key] = 1",
+            "const e = exports",
+        ] {
+            assert!(parse(text).commonjs, "{text}");
+        }
+        assert!(!parse("export const answer = 1\nexport function load(module) { return module }").commonjs);
+        assert!(parse("export const x = 1\nmodule.exports.y = 2").commonjs, "a free `module` is CommonJS");
+    }
+
+    #[test]
+    fn very_many_declarators_are_read_in_linear_time() {
+        let start = std::time::Instant::now();
+        let list: Vec<String> = (0..80_000).map(|i| format!("a{i} = {i}")).collect();
+        let src = parse(&format!("export const {}\n", list.join(", ")));
+        assert_eq!(src.declared_exports().len(), 80_000);
+        assert_eq!(src.exported_as("a79999").len(), 1);
+        assert!(start.elapsed() < std::time::Duration::from_secs(3), "{:?}", start.elapsed());
     }
 
     #[test]

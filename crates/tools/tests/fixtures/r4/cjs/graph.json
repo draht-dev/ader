@@ -1,0 +1,172 @@
+{
+ "directed": true,
+ "multigraph": false,
+ "graph": {
+  "generated_by": "draht-tools kg build",
+  "schema": "graphify-node-link",
+  "communities": [
+   {
+    "id": 0,
+    "name": "alias.js",
+    "size": 3,
+    "cohesion": 0.6667
+   },
+   {
+    "id": 1,
+    "name": "esm.ts",
+    "size": 3,
+    "cohesion": 0.6667
+   },
+   {
+    "id": 2,
+    "name": "computed.js",
+    "size": 2,
+    "cohesion": 1
+   }
+  ]
+ },
+ "nodes": [
+  {
+   "id": "alias",
+   "label": "alias.js",
+   "file_type": "code",
+   "source_file": "alias.js",
+   "source_location": "L1",
+   "terms": "exports:1 foo:2 const:1 function:1 module:1",
+   "tokens": 6,
+   "community": 0,
+   "community_name": "alias.js",
+   "norm_label": "alias js"
+  },
+  {
+   "id": "alias_foo",
+   "label": "foo()",
+   "file_type": "code",
+   "source_file": "alias.js",
+   "source_location": "L3",
+   "community": 0,
+   "community_name": "alias.js",
+   "norm_label": "foo"
+  },
+  {
+   "id": "alias_m",
+   "label": "m",
+   "file_type": "code",
+   "source_file": "alias.js",
+   "source_location": "L1",
+   "type": "const",
+   "community": 0,
+   "community_name": "alias.js",
+   "norm_label": "m"
+  },
+  {
+   "id": "computed",
+   "label": "computed.js",
+   "file_type": "code",
+   "source_file": "computed.js",
+   "source_location": "L1",
+   "terms": "key:2 foo:2 const:1 function:1 module:1",
+   "tokens": 7,
+   "community": 2,
+   "community_name": "computed.js",
+   "norm_label": "computed js"
+  },
+  {
+   "id": "computed_key",
+   "label": "key",
+   "file_type": "code",
+   "source_file": "computed.js",
+   "source_location": "L1",
+   "type": "const",
+   "community": 2,
+   "community_name": "computed.js",
+   "norm_label": "key"
+  },
+  {
+   "id": "esm",
+   "label": "esm.ts",
+   "file_type": "code",
+   "source_file": "esm.ts",
+   "source_location": "L1",
+   "terms": "export:2 answer:1 load:1 return:1 module:2 const:1 function:1",
+   "tokens": 9,
+   "community": 1,
+   "community_name": "esm.ts",
+   "norm_label": "esm ts"
+  },
+  {
+   "id": "esm_answer",
+   "label": "answer",
+   "file_type": "code",
+   "source_file": "esm.ts",
+   "source_location": "L1",
+   "type": "const",
+   "community": 1,
+   "community_name": "esm.ts",
+   "norm_label": "answer"
+  },
+  {
+   "id": "esm_load",
+   "label": "load()",
+   "file_type": "code",
+   "source_file": "esm.ts",
+   "source_location": "L2",
+   "community": 1,
+   "community_name": "esm.ts",
+   "norm_label": "load"
+  }
+ ],
+ "edges": [
+  {
+   "source": "alias",
+   "target": "alias_foo",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "alias.js",
+   "source_location": "L3",
+   "weight": 1
+  },
+  {
+   "source": "alias",
+   "target": "alias_m",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "alias.js",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "computed",
+   "target": "computed_key",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "computed.js",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "esm",
+   "target": "esm_answer",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "esm.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "esm",
+   "target": "esm_load",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "esm.ts",
+   "source_location": "L2",
+   "weight": 1
+  }
+ ],
+ "hyperedges": []
+}
