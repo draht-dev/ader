@@ -40,7 +40,7 @@ jobs:
         id: version
         run: |
           # --locked fails when Cargo.lock is out of sync with Cargo.toml.
-          version=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "ader"))')
+          version=$(cargo metadata --locked --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "ader"))')
           case "$version" in
             *+*) echo "version $version has build metadata; release file names do not allow it" >&2; exit 1 ;;
           esac

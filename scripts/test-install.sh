@@ -3,6 +3,9 @@
 # Usage: scripts/test-install.sh
 set -eu
 
+# The installer reads these; inherited values could redirect a test run onto a real installation.
+unset ADER_INSTALL_DIR ADER_VERSION ADER_RELEASE_BASE_URL
+
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
 trap 'chmod -R u+w "$work" 2>/dev/null; rm -rf "$work"' EXIT
@@ -251,6 +254,84 @@ fake_tool otool "" 1
 expect_verify fail "failing otool rejected" aarch64-apple-darwin
 fake_tool otool "ignored header" 0
 expect_verify fail "empty otool listing rejected" aarch64-apple-darwin
+
+# 16. Version syntax follows SemVer 2.0.0; a pin never degrades to "latest".
+for v in 01.0.0 1.02.3 1.2.3-. 1.2.3-x..y 1.2.3-01 1.2.3-rc. 1.2.3-.rc v '1.2.3
+' '1.2.3
+x'; do
+    fail_install "version '$(printf '%s' "$v" | tr '\n' '~')' rejected" "invalid version" "$release" "$v"
+done
+for v in 1.2.3 1.2.3-rc.1 1.2.3-0 1.2.3-0a 1.2.3-x-y.7 10.20.30; do
+    fail_install "version '$v' accepted by validation" "no build for" "$release" "$v"
+done
+
+# make_release <dir> <version> <ader contents>: a one-target release around a custom binary.
+make_release() {
+    mkdir -p "$1/src"
+    printf '%s' "$3" > "$1/src/ader"
+    DIST_DIR="$1" "$root/scripts/package.sh" x86_64-unknown-linux-musl "$2" "$1/src/ader" >/dev/null
+    (
+        cd "$1"
+        if command -v sha256sum >/dev/null 2>&1; then sha256sum ./*.tar.gz; else shasum -a 256 ./*.tar.gz; fi | sed 's| \./| |' > SHA256SUMS
+    )
+}
+# expect_kept <description> <release dir> <expected error fragment>: the old binary must survive.
+expect_kept() {
+    bin="$work/keep/bin"
+    rm -rf "$work/keep"
+    mkdir -p "$bin"
+    printf '#!/bin/sh\necho "ader old"\n' > "$bin/ader"
+    chmod 755 "$bin/ader"
+    if out=$(PATH="$fake:$PATH" ADER_INSTALL_DIR="$bin" ADER_RELEASE_BASE_URL="file://$2" HOME="$work/keep" sh "$root/install.sh" 2>&1); then
+        bad "$1: accepted"
+    elif [ "$("$bin/ader")" != "ader old" ] || [ "$(ls -A "$bin")" != "ader" ]; then
+        bad "$1: old binary replaced or staging left"
+    else
+        case "$out" in *"$3"*) pass "$1" ;; *) bad "$1: wrong error: $out" ;; esac
+    fi
+}
+
+# 17. The staged binary must be non-empty and report exactly the archive's version.
+make_release "$work/empty" 9.9.9 ""
+expect_kept "zero-byte binary rejected" "$work/empty" "non-empty"
+make_release "$work/wrongver" 9.9.9 '#!/bin/sh
+echo "ader 1.0.0"
+'
+expect_kept "wrong version output rejected" "$work/wrongver" "expected 'ader 9.9.9'"
+make_release "$work/noise" 9.9.9 '#!/bin/sh
+echo "something else"
+'
+expect_kept "unrelated output rejected" "$work/noise" "expected 'ader 9.9.9'"
+
+# 18. SIGHUP removes the temporary directory.
+hup_tmp="$work/hup-tmp"
+mkdir -p "$hup_tmp"
+{
+    echo "#!/bin/sh"
+    echo "sleep 2"
+    echo "exit 1"
+} > "$spy/curl"
+TMPDIR="$hup_tmp" PATH="$spy:$fake:$PATH" ADER_RELEASE_BASE_URL=https://example.invalid/r HOME="$work/hx" sh "$root/install.sh" >/dev/null 2>&1 &
+hup_pid=$!
+sleep 1
+kill -HUP "$hup_pid"
+wait "$hup_pid" 2>/dev/null || true
+if [ -z "$(ls -A "$hup_tmp")" ]; then pass "SIGHUP cleans up"; else bad "SIGHUP left $(ls -A "$hup_tmp")"; fi
+
+# 19. Archives do not depend on the time zone.
+mkdir -p "$work/tz1" "$work/tz2"
+TZ=America/Los_Angeles DIST_DIR="$work/tz1" "$root/scripts/package.sh" t 1.0.0 "$stub" >/dev/null
+TZ=Asia/Tokyo DIST_DIR="$work/tz2" "$root/scripts/package.sh" t 1.0.0 "$stub" >/dev/null
+if cmp -s "$work/tz1/ader-1.0.0-t.tar.gz" "$work/tz2/ader-1.0.0-t.tar.gz"; then pass "archive independent of TZ"; else bad "archive depends on TZ"; fi
+
+# 20. The suite itself ignores a real installation's environment (nested run with hostile values).
+if [ -z "${ADER_TEST_NESTED:-}" ]; then
+    sentinel="$work/sentinel"
+    mkdir -p "$sentinel"
+    if out=$(ADER_TEST_NESTED=1 ADER_INSTALL_DIR="$sentinel" ADER_VERSION=0.0.0 ADER_RELEASE_BASE_URL=http://example.invalid sh "$0" 2>&1) && [ -z "$(ls -A "$sentinel")" ]; then
+        pass "suite ignores inherited ADER_* variables"
+    else bad "suite touched or was broken by inherited ADER_* variables: $out"; fi
+fi
 
 [ "$failures" -eq 0 ] || { echo "$failures failure(s)" >&2; exit 1; }
 echo "all install tests passed"

@@ -1,7 +1,8 @@
 #!/bin/sh
 # Install ader from a GitHub release.
 #
-#   curl -fsSL https://github.com/draht-dev/ader/releases/latest/download/install.sh | sh
+#   curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
+#     https://github.com/draht-dev/ader/releases/latest/download/install.sh | sh
 #   sh install.sh [VERSION]          # e.g. 0.1.0 or v0.1.0; default: latest release
 #
 # Environment:
@@ -12,13 +13,22 @@
 set -eu
 
 repo_url="https://github.com/draht-dev/ader"
-# Release naming convention: ader-<semver>-<target>.tar.gz. Build metadata (+x) is not allowed.
-semver_re='[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?'
+# Release naming convention: ader-<semver>-<target>.tar.gz with SemVer 2.0.0 versions: numeric
+# identifiers without leading zeros, non-empty prerelease identifiers, no build metadata (+x).
+num_re='(0|[1-9][0-9]*)'
+pre_id_re='(0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)'
+semver_re="$num_re\\.$num_re\\.$num_re(-$pre_id_re(\\.$pre_id_re)*)?"
 
 err() { echo "install.sh: $*" >&2; exit 1; }
 
-version=${1:-${ADER_VERSION:-}}
-version=${version#v}
+raw_version=${1:-${ADER_VERSION:-}}
+version=${raw_version#v}
+case "$raw_version" in
+*"
+"*) err "invalid version: contains a newline" ;;
+esac
+# An explicitly given but empty pin (e.g. a bare "v") must not silently mean "latest".
+if [ -n "$raw_version" ] && [ -z "$version" ]; then err "invalid version '$raw_version'"; fi
 if [ -n "$version" ]; then
     printf '%s\n' "$version" | grep -Eq "^$semver_re\$" || err "invalid version '$version' (expected e.g. 0.1.0)"
 fi
@@ -68,7 +78,7 @@ cleanup() {
     [ -z "$stage" ] || rm -f "$stage"
 }
 trap cleanup EXIT
-trap 'exit 1' INT TERM
+trap 'exit 1' HUP INT TERM
 
 fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || err "could not download $base/SHA256SUMS"
 
@@ -84,6 +94,9 @@ count=$(printf '%s' "$entries" | grep -c . || true)
 expected=${entries%% *}
 tarball=${entries##* }
 dir=${tarball%.tar.gz}
+# The version of the archive actually selected (also correct for "latest").
+archive_version=${dir#ader-}
+archive_version=${archive_version%-"$target"}
 
 archive="$tmp/ader.tar.gz"
 fetch "$base/$tarball" "$archive" || err "could not download $base/$tarball"
@@ -92,7 +105,7 @@ actual=$(sha256 "$archive")
 
 mkdir "$tmp/x"
 tar -xzf "$archive" -C "$tmp/x" "$dir/ader" || err "could not extract $tarball"
-[ -f "$tmp/x/$dir/ader" ] && [ ! -L "$tmp/x/$dir/ader" ] || err "$tarball does not contain a regular file $dir/ader"
+[ -f "$tmp/x/$dir/ader" ] && [ ! -L "$tmp/x/$dir/ader" ] && [ -s "$tmp/x/$dir/ader" ] || err "$tarball does not contain a non-empty regular file $dir/ader"
 
 dest=${ADER_INSTALL_DIR:-$HOME/.local/bin}
 [ ! -d "$dest/ader" ] || err "$dest/ader is a directory; remove it or choose another ADER_INSTALL_DIR"
@@ -105,6 +118,7 @@ stage=$(mktemp "$dest/.ader.XXXXXX") || err "cannot create a staging file in $de
 cp "$tmp/x/$dir/ader" "$stage"
 chmod 755 "$stage"
 installed=$("$stage" --version) || err "the downloaded binary does not run on this system; $dest/ader was left unchanged"
+[ "$installed" = "ader $archive_version" ] || err "the downloaded binary reports '$installed', expected 'ader $archive_version'; $dest/ader was left unchanged"
 mv -f "$stage" "$dest/ader"
 stage=
 
