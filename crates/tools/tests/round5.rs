@@ -402,3 +402,97 @@ fn host_generated_audit_numbers_that_spell_a_secret_are_not_written() {
     let audit = fs::read_to_string(dir.path().join(".ader/audit.jsonl")).unwrap();
     assert!(!audit.contains("10000000"), "{audit}");
 }
+
+// Round 5, third pass.
+
+struct TwoFields(Value);
+
+impl ToolProvider for TwoFields {
+    fn policy(&self, _: &ToolEntry, _: &Value) -> Result<(), HostError> {
+        Ok(())
+    }
+    fn budget(&self, _: &ToolEntry, _: &Value) -> Result<(), HostError> {
+        Ok(())
+    }
+    fn truncate(&self, _: &ToolEntry) -> &'static [TruncateField<'static>] {
+        static CUT: [TruncateField<'static>; 2] = [
+            TruncateField { field: "text", prefix: "" },
+            TruncateField { field: "details", prefix: "details_" },
+        ];
+        &CUT
+    }
+    fn call(&self, _: &ToolEntry, _: &Value, _: &CallContext<'_>) -> Result<Value, HostError> {
+        Ok(self.0.clone())
+    }
+}
+
+#[test]
+fn cutting_any_field_strips_every_reserved_key_the_provider_supplied() {
+    let result = json!({
+        "text": "short", "details": "d".repeat(1025),
+        "full_output": "evil", "omitted_bytes": 5, "truncated": false,
+        "details_full_output": "evil2", "details_omitted_bytes": 9,
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.hooks.truncate_kb = 1;
+    let host = ToolHost::new(dir.path().to_path_buf(), &config, Redactor::default())
+        .unwrap()
+        .with_spill_budget(0)
+        .with_catalog(Arc::new(build(&Redactor::default(), Vec::new(), vec![tool(&["m"], "t")])))
+        .unwrap()
+        .with_provider(Source::Mcp, Arc::new(TwoFields(result)));
+    let out = call(&host, "m.t", json!({})).unwrap();
+    assert_eq!(out["truncated"], true);
+    assert_eq!(out["details_omitted_bytes"], 1);
+    for key in ["full_output", "omitted_bytes", "details_full_output"] {
+        assert!(out.get(key).is_none(), "{key}: {out}");
+    }
+}
+
+#[test]
+fn brief_hits_count_every_visited_element_and_poll_while_reading_required() {
+    let polls = |required: Value| {
+        let big = tool(&["m"], "zc").description("zebra").input_schema(
+            json!({"type": "object", "properties": {"a": {"type": "string"}, "b": {"type": "string"}}, "required": required}),
+        );
+        let tools =
+            vec![tool(&["m"], "za").description("zebra"), tool(&["m"], "zb").description("zebra"), big];
+        let catalog = build(&Redactor::default(), Vec::new(), tools);
+        let count = std::cell::Cell::new(0usize);
+        let stop = || {
+            count.set(count.get() + 1);
+            false
+        };
+        let answer = catalog.api_until(&[json!({"query": "zebra", "limit": 10})], &stop).unwrap();
+        assert!(answer.contains("m.zc("), "{answer}");
+        count.get()
+    };
+    let mut nulls = vec![Value::Null; 69_999];
+    nulls.push(json!("a"));
+    let (base, many) = (polls(json!([])), polls(Value::Array(nulls)));
+    // 5,000 elements of the shared budget are visited and polled every 64, nulls included.
+    assert!(many >= base + 70, "{base} -> {many}");
+}
+
+#[test]
+fn discovery_is_not_a_success_when_masking_runs_past_the_deadline() {
+    // Rendering is quick; masking the answer against many secrets is not.
+    let secrets: Vec<String> = (0..20_000).map(|i| format!("never-in-text-{i:08}")).collect();
+    let redactor = Redactor::new(secrets);
+    let tools: Vec<_> = (0..16)
+        .map(|i| tool(&["m"], &format!("t{i}")).description(&"d".repeat(MAX_DESCRIPTION_BYTES)))
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let host = ToolHost::new(dir.path().to_path_buf(), &Config::default(), redactor.clone())
+        .unwrap()
+        .with_catalog(Arc::new(build(&redactor, Vec::new(), tools)))
+        .unwrap();
+    let names: Vec<_> = (0..16).map(|i| format!("m.t{i}")).collect();
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(150);
+    let result = call_with(&host, "@api", json!({ "names": names }), deadline, false);
+    assert!(started.elapsed() > Duration::from_millis(150), "the test needs masking to outlast the deadline");
+    let err = result.unwrap_err();
+    assert!(err.message.contains("deadline passed or the task was cancelled"), "{}", err.message);
+}

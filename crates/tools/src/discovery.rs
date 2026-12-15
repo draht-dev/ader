@@ -513,25 +513,24 @@ impl<'a> Answer<'a> {
 /// the search's node budget goes, polling `stop`; `None` once it fired.
 fn brief(tool: &ToolEntry, stop: &dyn Fn() -> bool) -> Option<String> {
     let schema = &tool.input_schema;
+    // One budget for every element visited, in `required` and in `properties`, skipped ones
+    // included; the stop signal is polled as it is spent, before anything is filtered.
+    let mut visited = 0usize;
     let mut required = BTreeSet::new();
-    for (i, name) in schema["required"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .take(MAX_TEXT_NODES)
-        .enumerate()
-    {
-        if i % POLL_EVERY == 0 && stop() {
+    for item in schema["required"].as_array().into_iter().flatten().take(MAX_TEXT_NODES) {
+        visited += 1;
+        if visited.is_multiple_of(POLL_EVERY) && stop() {
             return None;
         }
-        required.insert(name);
+        if let Some(name) = item.as_str() {
+            required.insert(name);
+        }
     }
     let mut names: Vec<&String> = Vec::new();
-    for (i, name) in
-        schema["properties"].as_object().into_iter().flat_map(|p| p.keys()).take(MAX_TEXT_NODES).enumerate()
-    {
-        if i % POLL_EVERY == 0 && stop() {
+    let room = MAX_TEXT_NODES - visited;
+    for name in schema["properties"].as_object().into_iter().flat_map(|p| p.keys()).take(room) {
+        visited += 1;
+        if visited.is_multiple_of(POLL_EVERY) && stop() {
             return None;
         }
         names.push(name);
