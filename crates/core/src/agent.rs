@@ -191,9 +191,15 @@ impl Agent {
         let started = Instant::now();
         // What the model and the audit log see of the tools is cleaned of secrets before the prefix is
         // rendered and hashed; a tool name that contains one is refused, not shown.
-        let (catalog, catalog_error) = match self.catalog.sanitized(&self.redactor) {
-            Ok(catalog) => (Arc::new(catalog), None),
-            Err(e) => (SanitizedCatalog::builtin(), Some(e.to_string())),
+        // A task that was cancelled before it started skips that work and the catalog's checks:
+        // it sends no request, so the built-in prefix only fills the session header.
+        let (catalog, catalog_error) = if cancel.load(Ordering::Relaxed) {
+            (SanitizedCatalog::builtin(), None)
+        } else {
+            match self.catalog.sanitized(&self.redactor) {
+                Ok(catalog) => (Arc::new(catalog), None),
+                Err(e) => (SanitizedCatalog::builtin(), Some(e.to_string())),
+            }
         };
         let prefix = Prefix::with_catalog(task.config, &catalog);
         let model = model_id(&task.config.model.use_).to_owned();

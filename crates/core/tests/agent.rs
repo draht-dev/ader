@@ -1371,3 +1371,18 @@ fn exact_identifiers_win_over_lookalikes_in_every_lookup_form() {
     // Nothing matches exactly: the loose reading still finds what was meant, all of it.
     assert!(r[5].contains("tools.mcp.foo.two(") && r[5].contains("tools.mcp.Foo.one("), "{}", r[5]);
 }
+
+#[test]
+fn a_task_cancelled_before_it_starts_skips_the_catalog_work() {
+    // A catalog the secrets refuse is an error for a task that runs, but a cancelled task does
+    // not prepare the catalog at all.
+    let mut h = Harness::new();
+    let mut builder = CatalogBuilder::with_builtins();
+    builder.add_tool(ToolEntry::new(&["mcp", "srv"], "leak-topsecret-value", Source::Mcp));
+    h.tools = Some((Arc::new(builder.build().unwrap()), Arc::new(Leaky)));
+    h.redactor = Some(Redactor::new(["leak-topsecret-value".to_owned()]));
+    let r = h.run_with(task_of(1), &AtomicBool::new(false), false);
+    assert_eq!(r.report.exit, Exit::Error);
+    let r = h.run_with(task_of(1), &AtomicBool::new(true), false);
+    assert_eq!((r.report.exit, r.requests.len()), (Exit::Cancelled, 0));
+}

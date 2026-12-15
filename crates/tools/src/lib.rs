@@ -34,13 +34,14 @@ use ader_hooks::{Call, Pipeline, Prepared, Redactor, TaskSpills};
 use serde_json::Value;
 
 use crate::args::Spec;
-use crate::exec::{ExecEnv, Program, SpillBudget, DEFAULT_SPILL_BUDGET};
+use crate::exec::{ExecEnv, Program};
 use crate::fs::FileLimit;
 use crate::paths::Sandbox;
 
 pub use catalog::{
     CatalogBuilder, CatalogError, Namespace, NamespaceInfo, SanitizedCatalog, Signature, Source, ToolCatalog,
-    ToolEntry, MAX_NAMESPACE_DEPTH, MAX_SCHEMA_DEPTH,
+    ToolEntry, MAX_CATALOG_TEXT_BYTES, MAX_DESCRIPTION_BYTES, MAX_INSTRUCTIONS_BYTES, MAX_NAMESPACE_DEPTH,
+    MAX_SCHEMA_DEPTH,
 };
 pub use ranking::{rank_documents, tokenize, tool_search_text, SearchDocument};
 pub use schema::{schema_to_type, schema_work, schema_work_until};
@@ -98,7 +99,6 @@ pub struct ToolHost {
     pipeline: Pipeline,
     limit: FileLimit,
     programs: Vec<Program>,
-    spill: SpillBudget,
     catalog: Arc<SanitizedCatalog>,
     /// Sources whose provider panicked; see [`ToolProvider`].
     disabled: Mutex<BTreeSet<Source>>,
@@ -134,17 +134,17 @@ impl ToolHost {
             pipeline,
             limit: FileLimit { kb: config.budget.max_file_kb },
             programs,
-            spill: SpillBudget::new(DEFAULT_SPILL_BUDGET),
             catalog,
             disabled: Mutex::new(BTreeSet::new()),
             providers: BTreeMap::new(),
         })
     }
 
-    /// Replaces the disk budget for spilled `exec` output (default 256 MiB for the whole task).
+    /// Replaces the disk budget for spilled output, `exec` and provider results alike (default
+    /// 256 MiB for the whole task).
     #[must_use]
-    pub fn with_spill_budget(mut self, bytes: u64) -> Self {
-        self.spill = SpillBudget::new(bytes);
+    pub fn with_spill_budget(self, bytes: u64) -> Self {
+        self.spills().set_budget(bytes);
         self
     }
 
@@ -222,7 +222,8 @@ impl Host for ToolHost {
         };
         // Everything that runs provider code, including the audit arguments and the truncation
         // fields, is inside the pipeline's boundary, so a failure there is an audited error.
-        self.pipeline.run_prepared(
+        let stop = || ctx.cancel.load(Ordering::Relaxed) || Instant::now() >= ctx.deadline;
+        self.pipeline.run_prepared_until(
             function,
             || {
                 self.guard(&entry.source, function, || Prepared {
@@ -238,6 +239,7 @@ impl Host for ToolHost {
             },
             |()| self.guard(&entry.source, function, || provider.budget(entry, &args))?,
             |()| self.guard(&entry.source, function, || provider.call(entry, &args, ctx))?,
+            &stop,
         )
     }
 }
@@ -310,7 +312,7 @@ impl ToolHost {
                     files: self.spills(),
                     redactor: self.pipeline.redactor(),
                     truncate_bytes: self.pipeline.truncate_bytes(),
-                    spill: &self.spill,
+                    spill: self.spills().budget(),
                 };
                 self.pipeline.run(
                     &call(&exec::EXEC, &EXEC_TRUNCATE),

@@ -13,8 +13,8 @@ const MAX_DEPTH: usize = 64;
 const MAX_WORK: usize = 40_000;
 /// The stop signal is polled each time this many units were charged.
 const CHECK_EVERY: usize = 64;
-/// A declared property type longer than this is not repeated in an index signature.
-const MAX_INDEX_PART_BYTES: usize = 200;
+/// A declared property type longer than this many UTF-16 code units is not repeated in an index signature.
+const MAX_INDEX_PART_UNITS: usize = 200;
 /// A UTF-16 unit takes at most this many UTF-8 bytes (an astral character is two units and four bytes).
 const MAX_BYTES_PER_UNIT: usize = 3;
 
@@ -339,7 +339,7 @@ impl<'a> Renderer<'a, '_> {
                 // Every declared property must fit the index signature (TS2411), so it is the union
                 // of the extra type and the declared ones; `undefined` for optional ones.
                 let mut types = vec![self.render(extra, depth + 1)];
-                if property_types.iter().any(|t| t.len() > MAX_INDEX_PART_BYTES) {
+                if property_types.iter().any(|t| t.encode_utf16().count() > MAX_INDEX_PART_UNITS) {
                     types.push("unknown".into());
                 } else {
                     types.extend(property_types);

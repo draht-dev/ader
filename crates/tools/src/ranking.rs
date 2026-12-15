@@ -5,7 +5,9 @@
 //! Chinese, Japanese and Thai text is split into single characters instead of words. Queries
 //! are split the same way, so such text still matches itself.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
 
 use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
@@ -34,8 +36,9 @@ pub struct SearchDocument {
     /// Description and parameter names and descriptions, not the name.
     pub text: String,
     /// Name, description and instructions of the tool's namespace. Leave it out when every
-    /// document shares one namespace: its words would match every document.
-    pub namespace_text: Option<String>,
+    /// document shares one namespace: its words would match every document. Documents of one
+    /// namespace share one `Arc`, and its words are indexed once.
+    pub namespace_text: Option<Arc<str>>,
 }
 
 struct Indexed {
@@ -43,7 +46,7 @@ struct Indexed {
     local_terms: Vec<String>,
     text_counts: BTreeMap<String, u32>,
     text_length: u32,
-    namespace_terms: BTreeSet<String>,
+    namespace_terms: Rc<BTreeSet<String>>,
 }
 
 /// The names of the best matches, best first; ties keep document order.
@@ -81,11 +84,12 @@ pub(crate) fn rank_indices(
         return Ok(Vec::new());
     }
     let mut indexed: Vec<Indexed> = Vec::with_capacity(documents.len());
+    let mut namespaces: HashMap<*const u8, Rc<BTreeSet<String>>> = HashMap::new();
     for document in documents {
         if stop() {
             return Err(Stopped);
         }
-        indexed.push(index(document));
+        indexed.push(index(document, &mut namespaces));
     }
     let average = {
         let total: f64 = indexed.iter().map(|d| f64::from(d.text_length)).sum();
@@ -156,7 +160,7 @@ pub(crate) fn rank_indices(
     Ok(hits.into_iter().take(limit).map(|h| h.index).collect())
 }
 
-fn index(document: &SearchDocument) -> Indexed {
+fn index(document: &SearchDocument, namespaces: &mut HashMap<*const u8, Rc<BTreeSet<String>>>) -> Indexed {
     let mut text_counts = BTreeMap::new();
     for term in tokenize(&document.text) {
         *text_counts.entry(term).or_insert(0u32) += 1;
@@ -168,9 +172,14 @@ fn index(document: &SearchDocument) -> Indexed {
         local_terms,
         text_length: text_counts.values().sum(),
         text_counts,
-        namespace_terms: tokenize(document.namespace_text.as_deref().unwrap_or_default())
-            .into_iter()
-            .collect(),
+        namespace_terms: match &document.namespace_text {
+            Some(text) => Rc::clone(
+                namespaces
+                    .entry(text.as_ptr())
+                    .or_insert_with(|| Rc::new(tokenize(text).into_iter().collect())),
+            ),
+            None => Rc::default(),
+        },
     }
 }
 
@@ -247,13 +256,27 @@ fn is_exact_name_query(query: &str, name: &str) -> bool {
 /// kept. Past them the rest of the schema is not read.
 const MAX_TEXT_NODES: usize = 5_000;
 const MAX_TEXT_REFS: usize = 32;
-const MAX_TEXT_BYTES: usize = 32 * 1024;
+/// The stop signal is polled each time this many nodes were visited.
+const POLL_EVERY: usize = 64;
+pub(crate) const MAX_TEXT_BYTES: usize = 32 * 1024;
 
 /// Search text of a tool: its description and its parameters' names and descriptions, following
 /// local `$ref`s. Parameters are visited by name, so the text does not depend on key order.
 /// The walk uses an explicit stack, so a schema cannot overflow the call stack however its
 /// references chain, and it is cut at fixed node, reference and size limits.
 pub fn tool_search_text(description: &str, input_schema: &Value) -> String {
+    tool_search_text_until(description, input_schema, &|| false).unwrap_or_default()
+}
+
+/// [`tool_search_text`] that gives up once `stop` returns true. The stop signal is polled every few
+/// nodes and before a node's properties are collected; collecting charges the same node
+/// budget as visiting, so a node with a huge `properties`, `anyOf` or `allOf` is read only as far
+/// as the budget goes, before anything is sorted.
+pub(crate) fn tool_search_text_until(
+    description: &str,
+    input_schema: &Value,
+    stop: &dyn Fn() -> bool,
+) -> Result<String, Stopped> {
     enum Work<'a> {
         Schema(&'a Value),
         Word(&'a str),
@@ -262,6 +285,8 @@ pub fn tool_search_text(description: &str, input_schema: &Value) -> String {
     let mut bytes = description.len();
     let mut seen = BTreeSet::from([address(input_schema)]);
     let (mut nodes, mut refs) = (0, 0);
+    // Schemas queued so far. Every one is visited later, so this bounds what is collected.
+    let mut queued = 1usize;
     let mut stack = vec![Work::Schema(input_schema)];
     while let Some(work) = stack.pop() {
         let schema = match work {
@@ -278,12 +303,16 @@ pub fn tool_search_text(description: &str, input_schema: &Value) -> String {
         if nodes > MAX_TEXT_NODES || bytes > MAX_TEXT_BYTES {
             break;
         }
+        if nodes % POLL_EVERY == 1 && stop() {
+            return Err(Stopped);
+        }
         let Some(object) = schema.as_object() else { continue };
         let mut order: Vec<Work> = Vec::new();
         if let Some(reference) = object.get("$ref").and_then(Value::as_str) {
             if let Some(target) = resolve(input_schema, reference) {
                 if target.is_object() && refs < MAX_TEXT_REFS && seen.insert(address(target)) {
                     refs += 1;
+                    queued += 1;
                     order.push(Work::Schema(target));
                 }
             }
@@ -292,7 +321,13 @@ pub fn tool_search_text(description: &str, input_schema: &Value) -> String {
             order.push(Work::Word(text));
         }
         if let Some(properties) = object.get("properties").and_then(Value::as_object) {
-            let mut sorted: Vec<_> = properties.iter().collect();
+            // Only as many as the node budget can still visit are collected, before the sort.
+            let room = MAX_TEXT_NODES.saturating_sub(queued);
+            let mut sorted: Vec<_> = properties.iter().take(room).collect();
+            queued += sorted.len();
+            if sorted.len() > POLL_EVERY && stop() {
+                return Err(Stopped);
+            }
             sorted.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
             for (name, property) in sorted {
                 order.push(Work::Word(name));
@@ -300,10 +335,13 @@ pub fn tool_search_text(description: &str, input_schema: &Value) -> String {
             }
         }
         if let Some(items) = object.get("items") {
+            queued += 1;
             order.push(Work::Schema(items));
         }
         for key in ["anyOf", "oneOf", "allOf"] {
-            for variant in object.get(key).and_then(Value::as_array).into_iter().flatten() {
+            let room = MAX_TEXT_NODES.saturating_sub(queued);
+            for variant in object.get(key).and_then(Value::as_array).into_iter().flatten().take(room) {
+                queued += 1;
                 order.push(Work::Schema(variant));
             }
         }
@@ -318,9 +356,72 @@ pub fn tool_search_text(description: &str, input_schema: &Value) -> String {
         }
         text.truncate(end);
     }
-    text
+    Ok(text)
 }
 
 fn address(value: &Value) -> usize {
     std::ptr::from_ref(value) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn many_properties(count: usize) -> Value {
+        let properties: serde_json::Map<String, Value> =
+            (0..count).map(|i| (format!("p{i:06}"), json!({"type": "string", "description": "d"}))).collect();
+        json!({"type": "object", "properties": properties})
+    }
+
+    #[test]
+    fn collecting_properties_is_bounded_and_polls_the_stop_signal_before_sorting() {
+        let schema = many_properties(70_000);
+        let polls = Cell::new(0usize);
+        let text = tool_search_text_until("t", &schema, &|| {
+            polls.set(polls.get() + 1);
+            false
+        })
+        .unwrap();
+        assert!(text.len() <= MAX_TEXT_BYTES);
+        // Nodes are visited up to the node budget, polling every `POLL_EVERY`, plus one poll
+        // for the collected properties.
+        assert!(polls.get() <= MAX_TEXT_NODES / POLL_EVERY + 3, "{} polls", polls.get());
+        assert_eq!(tool_search_text_until("t", &schema, &|| true), Err(Stopped));
+    }
+
+    #[test]
+    fn a_huge_any_of_is_read_only_as_far_as_the_budget_goes() {
+        let variants: Vec<Value> = (0..70_000).map(|i| json!({"description": format!("v{i}")})).collect();
+        let schema = json!({"anyOf": variants});
+        let polls = Cell::new(0usize);
+        let _ = tool_search_text_until("t", &schema, &|| {
+            polls.set(polls.get() + 1);
+            false
+        });
+        assert!(polls.get() <= MAX_TEXT_NODES / POLL_EVERY + 3, "{} polls", polls.get());
+    }
+
+    #[test]
+    fn documents_of_one_namespace_index_its_text_once() {
+        let text: Arc<str> = Arc::from("shared namespace words ".repeat(1_000));
+        let mut cache = HashMap::new();
+        let indexed: Vec<Indexed> = (0..384)
+            .map(|i| {
+                index(
+                    &SearchDocument {
+                        name: format!("t{i}"),
+                        text: String::new(),
+                        namespace_text: Some(Arc::clone(&text)),
+                    },
+                    &mut cache,
+                )
+            })
+            .collect();
+        assert_eq!(cache.len(), 1);
+        assert!(indexed.iter().all(|d| Rc::ptr_eq(&d.namespace_terms, &indexed[0].namespace_terms)));
+    }
 }
