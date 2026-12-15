@@ -150,13 +150,6 @@ impl LlmError {
         }
     }
 
-    pub(crate) fn with_usage(self, usage: Usage) -> Self {
-        match self {
-            Self::WithUsage { .. } => self,
-            error => Self::WithUsage { error: Box::new(error), usage },
-        }
-    }
-
     /// Worth another attempt, provided nothing was delivered to the caller yet.
     pub fn is_retryable(&self) -> bool {
         match self.kind() {

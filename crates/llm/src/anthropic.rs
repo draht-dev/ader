@@ -8,13 +8,15 @@ use serde_json::{json, Map, Value};
 
 use crate::error::LlmError;
 use crate::http::{
-    checked_base, new_agent, plain_word, redact_secrets, safe_url, secret_forms, with_retries, Call, Chunks,
-    Failure, Sink,
+    checked_base, known_reason, new_agent, redact_secrets, safe_url, secret_forms, with_retries, Call,
+    Chunks, Failure, Sink,
 };
 #[cfg(test)]
 use crate::http::{parse_retry_after, MAX_RETRY_AFTER_SECS};
 use crate::sse::SseParser;
-use crate::{Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage, UsageKnown};
+use crate::{
+    Billing, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage, UsageKnown,
+};
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const API_VERSION: &str = "2026-10-21";
@@ -177,7 +179,17 @@ fn http_error(status: u16, raw: &[u8], retry_after: Option<Duration>, secrets: &
         None if raw.is_empty() => format!("HTTP {status}"),
         None => redact_secrets(&String::from_utf8_lossy(raw), secrets).chars().take(500).collect(),
     };
-    LlmError::from_api(status, kind, code, message, retry_after)
+    let error = LlmError::from_api(status, kind, code, message, retry_after);
+    // A failed attempt can have been billed; the budget needs to know before the retry decision.
+    let (mut usage, mut seen) = (Usage::default(), UsageKnown::default());
+    match parsed.as_ref().and_then(event_usage) {
+        Some(u) => merge_usage(&mut usage, &mut seen, u),
+        None => return error,
+    }
+    if seen == UsageKnown::default() {
+        return error;
+    }
+    error.with_billing(billing_of(usage, seen))
 }
 
 fn read_stream(chunks: &Chunks, cancel: &AtomicBool, sink: &mut Sink<'_>) -> Result<Response, LlmError> {
@@ -223,15 +235,22 @@ struct Accumulator {
     invalid: Vec<(usize, String)>,
     stop_reason: Option<String>,
     usage: Usage,
+    /// Which usage fields the server sent. A field it never sent is unknown, not 0.
+    seen: UsageKnown,
     /// `message_start` seen: from here on errors carry the usage.
     started: bool,
 }
 
 impl Accumulator {
-    /// Attach the usage seen so far to an error, once the message has started.
+    /// What the call billed so far, with the fields the server never reported marked unknown.
+    fn billing(&self) -> Billing {
+        billing_of(self.usage, self.seen)
+    }
+
+    /// Attach what was billed to an error, once the message has started or usage was reported.
     fn fail(&self, e: LlmError) -> LlmError {
-        if self.started {
-            e.with_usage(self.usage)
+        if self.started || self.seen != UsageKnown::NONE {
+            e.with_billing(self.billing())
         } else {
             e
         }
@@ -252,7 +271,7 @@ impl Accumulator {
                 self.id = s("id");
                 self.model = s("model");
                 if let Some(u) = msg.and_then(|m| m.get("usage")) {
-                    merge_usage(&mut self.usage, u);
+                    merge_usage(&mut self.usage, &mut self.seen, u);
                 }
             }
             Some("content_block_start") => {
@@ -282,7 +301,7 @@ impl Accumulator {
                     self.stop_reason = Some(r.to_owned());
                 }
                 if let Some(u) = ev.get("usage") {
-                    merge_usage(&mut self.usage, u);
+                    merge_usage(&mut self.usage, &mut self.seen, u);
                 }
                 if self.stop_reason.as_deref() == Some("max_tokens") && self.open_tool.is_some() {
                     return Err(LlmError::ToolInput(
@@ -291,7 +310,13 @@ impl Accumulator {
                 }
             }
             Some("message_stop") => return Ok(true),
-            Some("error") => return Err(self.stream_error(&ev, sink)),
+            Some("error") => {
+                // An error event can report what the attempt billed.
+                if let Some(u) = event_usage(&ev) {
+                    merge_usage(&mut self.usage, &mut self.seen, u);
+                }
+                return Err(self.stream_error(&ev, sink));
+            }
             // `ping` and event types added later.
             _ => {}
         }
@@ -401,7 +426,7 @@ impl Accumulator {
             Some("max_tokens") => StopReason::MaxTokens,
             Some("refusal") => StopReason::Refusal,
             Some("pause_turn") => StopReason::PauseTurn,
-            Some(other) => StopReason::Other(plain_word(other)),
+            Some(other) => StopReason::Other(known_reason(other)),
         };
         let mut text = String::new();
         let mut tool_uses = Vec::new();
@@ -432,7 +457,7 @@ impl Accumulator {
             tool_uses,
             stop_reason,
             usage: self.usage,
-            known: UsageKnown::ALL,
+            known: self.billing().known,
             reported_cost_usd: None,
             total_tokens: None,
             earlier_attempts: Vec::new(),
@@ -446,17 +471,33 @@ fn append(block: &mut Value, key: &str, extra: &str) {
     }
 }
 
-/// Later values win; fields absent from an event keep their earlier value.
-fn merge_usage(usage: &mut Usage, u: &Value) {
-    let set = |key: &str, slot: &mut u64| {
+/// Later values win; fields absent from an event keep their earlier value. `seen` records the
+/// counts that arrived.
+fn merge_usage(usage: &mut Usage, seen: &mut UsageKnown, u: &Value) {
+    let set = |key: &str, slot: &mut u64, seen: &mut bool| {
         if let Some(n) = u.get(key).and_then(Value::as_u64) {
             *slot = n;
+            *seen = true;
         }
     };
-    set("input_tokens", &mut usage.input);
-    set("output_tokens", &mut usage.output);
-    set("cache_read_input_tokens", &mut usage.cache_read);
-    set("cache_creation_input_tokens", &mut usage.cache_write);
+    set("input_tokens", &mut usage.input, &mut seen.input);
+    set("output_tokens", &mut usage.output, &mut seen.output);
+    set("cache_read_input_tokens", &mut usage.cache_read, &mut seen.cache_read);
+    set("cache_creation_input_tokens", &mut usage.cache_write, &mut seen.cache_write);
+}
+
+/// The billing for counts and the fields that were reported. Input and output decide whether the
+/// call can be metered; the cache counts are taken as known along with them (an older API version
+/// may leave them out), so that a metered call keeps its cache hit rate.
+fn billing_of(usage: Usage, seen: UsageKnown) -> Billing {
+    let metered = seen.input && seen.output;
+    let known = UsageKnown { cache_read: metered, cache_write: metered, ..seen };
+    Billing { usage, known, reported_cost_usd: None, total_tokens: None }
+}
+
+/// The `usage` object of an error body or event, at the top level or inside `error`.
+fn event_usage(v: &Value) -> Option<&Value> {
+    v.get("usage").or_else(|| v.pointer("/error/usage")).filter(|u| u.is_object())
 }
 
 fn cache_control() -> Value {

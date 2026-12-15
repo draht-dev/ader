@@ -1173,3 +1173,110 @@ fn an_unknown_stop_reason_is_never_echoed() {
     let text = format!("{r:?}");
     assert!(!text.contains("SECRET"), "{text}");
 }
+
+#[test]
+fn an_unknown_stop_reason_is_always_the_placeholder_even_when_it_is_the_key() {
+    let key = "review-secret";
+    for reason in [key, "weird-reason"] {
+        let mut ev = text_stream(&["x"]);
+        let at = ev.iter().position(|e| e["type"] == "message_delta").unwrap();
+        ev[at]["delta"]["stop_reason"] = json!(reason);
+        let mock = Mock::start(vec![Reply::sse(vec![sse(&ev)])]);
+        let r = run(&mock.client(Auth::ApiKey(key.into())), &request()).0.unwrap();
+        assert_eq!(r.stop_reason, StopReason::Other("<unrecognized>".into()), "{reason}");
+    }
+}
+
+#[test]
+fn a_short_key_is_redacted_wherever_it_occurs() {
+    let mock = Mock::start(vec![Reply::error(401, "authentication_error", "bad token_abcxyz_suffix")]);
+    let e = run(&mock.client(Auth::ApiKey("abcxyz".into())), &request()).0.unwrap_err();
+    assert!(!format!("{e} | {e:?}").contains("abcxyz"), "{e}");
+}
+
+#[test]
+fn debug_prints_only_scheme_host_and_port() {
+    for url in ["http://127.0.0.1:8080/path-secret-1", "https://host.example/tok-secret-2?k=secret-3"] {
+        let text = format!("{:?}", Anthropic::new(url.into(), api_key()));
+        assert!(!text.contains("secret"), "{text}");
+        assert!(text.contains("://127.0.0.1:8080\"") || text.contains("://host.example\""), "{text}");
+    }
+}
+
+fn billed_error_reply(status: u16, usage: Value, nest: bool) -> Reply {
+    let mut body = json!({"type": "error", "error": {"type": "api_error", "message": "busy"}});
+    if nest {
+        body["error"]["usage"] = usage;
+    } else {
+        body["usage"] = usage;
+    }
+    Reply {
+        status,
+        headers: vec![("content-type", "application/json".into())],
+        chunks: vec![body.to_string().into_bytes()],
+        stall: Duration::ZERO,
+    }
+}
+
+#[test]
+fn usage_in_an_http_error_body_is_booked_and_counts_against_the_allowance() {
+    for nest in [false, true] {
+        let usage = json!({"input_tokens": 200, "output_tokens": 20});
+        let mock = Mock::start((0..3).map(|_| billed_error_reply(503, usage.clone(), nest)).collect());
+        let mut req = request();
+        req.token_allowance = Some(150);
+        let e = run(&mock.client(api_key()), &req).0.unwrap_err();
+        assert_eq!(mock.requests(), 1, "nest={nest}: {e}");
+        let all = e.billings();
+        assert_eq!(all.len(), 1, "{e}");
+        assert_eq!(all[0].budget_tokens(), Some(220));
+    }
+}
+
+#[test]
+fn usage_in_a_stream_error_event_is_booked_and_counts_against_the_allowance() {
+    for nest in [false, true] {
+        let mut event =
+            json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}});
+        let usage = json!({"input_tokens": 200, "output_tokens": 20});
+        if nest {
+            event["error"]["usage"] = usage;
+        } else {
+            event["usage"] = usage;
+        }
+        let mock = Mock::start((0..3).map(|_| Reply::sse(vec![sse(&[event.clone()])])).collect());
+        let mut req = request();
+        req.token_allowance = Some(150);
+        let e = run(&mock.client(api_key()), &req).0.unwrap_err();
+        assert_eq!(mock.requests(), 1, "nest={nest}: {e}");
+        assert_eq!(e.billings().iter().map(|b| b.budget_tokens()).collect::<Vec<_>>(), [Some(220)]);
+    }
+}
+
+#[test]
+fn a_response_without_usage_is_unmetered() {
+    let mut ev = tool_stream(&["{\"code\": \"1\"}"], "tool_use", true);
+    ev.retain(|e| e["type"] != "message_start");
+    for e in &mut ev {
+        if e["type"] == "message_delta" {
+            e.as_object_mut().unwrap().remove("usage");
+        }
+    }
+    let mock = Mock::start(vec![Reply::sse(vec![sse(&ev)])]);
+    let r = run(&mock.client(api_key()), &request()).0.unwrap();
+    assert_eq!(r.tool_uses.len(), 1);
+    assert_eq!(r.billing().budget_tokens(), None);
+}
+
+#[test]
+fn a_response_with_only_part_of_the_usage_is_unmetered() {
+    let mut ev = text_stream(&["x"]);
+    ev[0] = message_start(json!({"output_tokens": 1}));
+    for e in &mut ev {
+        if e["type"] == "message_delta" {
+            e.as_object_mut().unwrap().remove("usage");
+        }
+    }
+    let r = run(&Mock::start(vec![Reply::sse(vec![sse(&ev)])]).client(api_key()), &request()).0.unwrap();
+    assert_eq!(r.billing().budget_tokens(), None);
+}

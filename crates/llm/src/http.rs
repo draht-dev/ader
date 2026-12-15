@@ -273,12 +273,10 @@ impl Sink<'_> {
     }
 }
 
-/// `text` with every secret (and its whitespace-trimmed form) replaced by `[redacted]`. Error
-/// bodies come from the server, which can echo request headers back.
-/// Secrets shorter than this are replaced only as whole words, so that prose which happens to contain
-/// the same letters is not mangled; the configured key itself is always removed.
-const WORD_ONLY_BELOW: usize = 8;
-
+/// `text` with every secret (and its whitespace-trimmed form) replaced by `[redacted]`, wherever
+/// it occurs and however short it is: these are the configured credentials, and a key that
+/// reappears inside a longer word is still the key. Error bodies come from the server, which
+/// can echo request headers back.
 pub(crate) fn redact_secrets(text: &str, secrets: &[String]) -> String {
     let mut forms: Vec<&str> =
         secrets.iter().flat_map(|s| [s.as_str(), s.trim()]).filter(|s| !s.is_empty()).collect();
@@ -286,24 +284,8 @@ pub(crate) fn redact_secrets(text: &str, secrets: &[String]) -> String {
     forms.dedup();
     let mut out = text.to_owned();
     for s in forms {
-        out = if s.len() < WORD_ONLY_BELOW { replace_word(&out, s) } else { out.replace(s, "[redacted]") };
+        out = out.replace(s, "[redacted]");
     }
-    out
-}
-
-fn replace_word(text: &str, word: &str) -> String {
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find(word) {
-        let before = rest[..at].chars().next_back();
-        let after = rest[at + word.len()..].chars().next();
-        let standalone = !before.is_some_and(is_word) && !after.is_some_and(is_word);
-        out.push_str(&rest[..at]);
-        out.push_str(if standalone { "[redacted]" } else { word });
-        rest = &rest[at + word.len()..];
-    }
-    out.push_str(rest);
     out
 }
 
@@ -329,30 +311,36 @@ pub(crate) fn checked_base(name: &str, url: &str) -> Result<String, LlmError> {
     }
 }
 
-/// The URL without userinfo, query and fragment, for `Debug` output.
+/// `scheme://host[:port]` of the URL, for `Debug` output. The path can carry a credential too.
 pub(crate) fn safe_url(url: &str) -> String {
-    let url = url.split(['?', '#']).next().unwrap_or("");
     match url.split_once("://") {
         Some((scheme, rest)) => {
-            let (authority, path) = rest.split_once('/').map_or((rest, ""), |(a, p)| (a, p));
-            let host = authority.rsplit('@').next().unwrap_or("");
-            if path.is_empty() {
-                format!("{scheme}://{host}")
-            } else {
-                format!("{scheme}://{host}/{path}")
-            }
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            format!("{scheme}://{}", authority.rsplit('@').next().unwrap_or(""))
         }
         None => "<url>".to_owned(),
     }
 }
 
-/// A provider-supplied word (a finish or stop reason) that is safe to print and to log: short
-/// lowercase words and underscores only. Anything else, which could be anything a server chose
-/// to send, becomes `<unrecognized>`.
-pub(crate) fn plain_word(s: &str) -> String {
-    let ok =
-        !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_' || b == b'-');
-    if ok {
+/// A finish or stop reason as it may be printed and logged: only the values the providers
+/// document pass. Any other text is whatever the server chose to send, so it becomes
+/// `<unrecognized>`, never a part of it.
+pub(crate) fn known_reason(s: &str) -> String {
+    const KNOWN: [&str; 12] = [
+        "stop",
+        "length",
+        "tool_calls",
+        "function_call",
+        "content_filter",
+        "error",
+        "end_turn",
+        "tool_use",
+        "max_tokens",
+        "refusal",
+        "pause_turn",
+        "stop_sequence",
+    ];
+    if KNOWN.contains(&s) {
         s.to_owned()
     } else {
         "<unrecognized>".to_owned()

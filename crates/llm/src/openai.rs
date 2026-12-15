@@ -18,7 +18,8 @@ use serde_json::{json, Map, Value};
 
 use crate::error::LlmError;
 use crate::http::{
-    new_agent, plain_word, redact_secrets, safe_url, secret_forms, with_retries, Call, Chunks, Failure, Sink,
+    known_reason, new_agent, redact_secrets, safe_url, secret_forms, with_retries, Call, Chunks, Failure,
+    Sink,
 };
 use crate::sse::SseParser;
 use crate::{
@@ -315,15 +316,32 @@ struct Accumulator {
 }
 
 impl Accumulator {
-    /// What was billed so far. Usage arrives only in the last chunk, so an error before it
+    /// What was billed so far. Usage usually arrives only in the last chunk, so an error before it
     /// carries none.
     fn billing(&self) -> Option<Billing> {
         self.usage.as_ref().map(|u| normalize_usage(u).billing())
     }
 
+    /// Whether the server has streamed anything the model produced.
+    fn has_output(&self) -> bool {
+        !(self.text.is_empty()
+            && self.refusal.is_empty()
+            && self.calls.is_empty()
+            && self.reasoning_details.is_empty())
+    }
+
+    /// A call that broke off after output but before its usage was billed, in an amount nobody
+    /// knows: booked as such, so that the dollar and token guards cannot take it for free.
     fn fail(&self, e: LlmError) -> LlmError {
+        let unknown = Billing {
+            usage: Usage::default(),
+            known: UsageKnown::NONE,
+            reported_cost_usd: None,
+            total_tokens: None,
+        };
         match self.billing() {
             Some(b) => e.with_billing(b),
+            None if self.has_output() && e != LlmError::Cancelled => e.with_billing(unknown),
             None => e,
         }
     }
@@ -343,7 +361,7 @@ impl Accumulator {
         }
         // Before the error: a chunk can carry both, and the usage was billed.
         if let Some(u) = chunk.get("usage").filter(|u| u.is_object()) {
-            self.usage = Some(u.clone());
+            merge_usage(self.usage.get_or_insert_with(|| json!({})), u);
         }
         if let Some(err) = chunk.get("error").filter(|e| !e.is_null()) {
             return Err(self.stream_error(err, sink));
@@ -394,8 +412,8 @@ impl Accumulator {
                 Some(first) if first != reason => {
                     return Err(LlmError::Stream(format!(
                         "conflicting finish_reason: `{}`, then `{}`",
-                        plain_word(first),
-                        plain_word(reason)
+                        known_reason(first),
+                        known_reason(reason)
                     )))
                 }
                 _ => self.finish = Some(reason.to_owned()),
@@ -530,10 +548,10 @@ impl Accumulator {
             _ if !self.calls.is_empty() => {
                 return Err(LlmError::Stream(format!(
                     "unknown finish_reason `{}` in a turn with tool calls",
-                    plain_word(&finish)
+                    known_reason(&finish)
                 )))
             }
-            other => StopReason::Other(plain_word(other)),
+            other => StopReason::Other(known_reason(other)),
         };
         let stop_reason = if self.refusal.is_empty() { stop_reason } else { StopReason::Refusal };
         let refused = stop_reason == StopReason::Refusal;
@@ -584,6 +602,25 @@ impl Accumulator {
             total_tokens: billing.total_tokens,
             earlier_attempts: Vec::new(),
         })
+    }
+}
+
+/// Fills `into` from `more`: a field `more` has replaces the one in `into`, nested objects are
+/// merged the same way, and a field `more` lacks (or sends as null) is kept. The usage of a stream
+/// can arrive in pieces, the later ones partial.
+fn merge_usage(into: &mut Value, more: &Value) {
+    match (into, more) {
+        (Value::Object(into), Value::Object(more)) => {
+            for (k, v) in more.iter().filter(|(_, v)| !v.is_null()) {
+                match into.get_mut(k) {
+                    Some(old) => merge_usage(old, v),
+                    None => {
+                        into.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        (into, more) => *into = more.clone(),
     }
 }
 

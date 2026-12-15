@@ -139,7 +139,7 @@ impl Billing {
 
 /// Which parts of a [`Usage`] the provider actually reported. A field it did not report is
 /// unknown, which is not the same as 0: logs and tables show it as null.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UsageKnown {
     pub input: bool,
     pub output: bool,

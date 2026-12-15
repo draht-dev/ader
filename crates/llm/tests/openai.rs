@@ -402,7 +402,7 @@ fn finish_reasons_map_to_stop_reasons() {
         ("stop", StopReason::EndTurn),
         ("length", StopReason::MaxTokens),
         ("content_filter", StopReason::Refusal),
-        ("weird", StopReason::Other("weird".into())),
+        ("weird", StopReason::Other("<unrecognized>".into())),
     ] {
         let ev = vec![chunk(json!({"content": "x"}), None), chunk(json!({}), Some(finish))];
         let mock = Mock::start(vec![Reply::sse(vec![data(&ev), done()])]);
@@ -1146,4 +1146,86 @@ fn a_made_up_id_never_repeats_one_in_the_conversation() {
     ];
     let r = run(&one_stream(ev).client(), &req).0.unwrap();
     assert_ne!(r.tool_uses[0].id, "call_ader_1");
+}
+
+fn client_with_key(mock: &Mock, key: &str) -> OpenAi {
+    OpenAi::new(OpenAiFlavor::OpenAi, mock.url.clone(), Some(key.into()))
+        .with_retry_backoff(Duration::from_millis(1))
+}
+
+#[test]
+fn an_unknown_finish_reason_is_always_the_placeholder_even_when_it_is_the_key() {
+    // Lowercase letters and a hyphen: it looks like a plain word, and it is the configured key.
+    let key = "review-secret";
+    for reason in [key, "weird-reason", "fine"] {
+        let ev = vec![chunk(json!({"content": "x"}), None), chunk(json!({}), Some(reason))];
+        let r = run(&client_with_key(&one_stream(ev), key), &request()).0.unwrap();
+        assert_eq!(r.stop_reason, StopReason::Other("<unrecognized>".into()), "{reason}");
+    }
+    // In a turn with tool calls, and in the message about conflicting reasons.
+    let calls =
+        vec![chunk(call_fragment(0, Some("c1"), Some("codemode"), "{}"), None), chunk(json!({}), Some(key))];
+    let e = run(&client_with_key(&one_stream(calls), key), &request()).0.unwrap_err();
+    assert!(!format!("{e} | {e:?}").contains(key), "{e}");
+    let conflict = vec![chunk(json!({}), Some("stop")), chunk(json!({}), Some(key))];
+    let e = run(&client_with_key(&one_stream(conflict), key), &request()).0.unwrap_err();
+    assert!(!format!("{e} | {e:?}").contains(key), "{e}");
+    let conflict = vec![chunk(json!({}), Some(key)), chunk(json!({}), Some("stop"))];
+    let e = run(&client_with_key(&one_stream(conflict), key), &request()).0.unwrap_err();
+    assert!(!format!("{e} | {e:?}").contains(key), "{e}");
+}
+
+#[test]
+fn a_short_key_is_redacted_wherever_it_occurs() {
+    let mock = Mock::start(vec![Reply::error(
+        401,
+        json!({"error": {"message": "bad token_abcxyz_suffix", "type": "x_abcxyz_y"}}),
+    )]);
+    let e = run(&client_with_key(&mock, "abcxyz"), &request()).0.unwrap_err();
+    assert!(!format!("{e} | {e:?}").contains("abcxyz"), "{e}");
+}
+
+#[test]
+fn debug_prints_only_scheme_host_and_port() {
+    for url in ["http://127.0.0.1:8080/v1/path-secret-1", "https://host.example/tok-secret-2/v1?k=secret-3"] {
+        let client = OpenAi::new(OpenAiFlavor::Compatible, url.into(), None);
+        let text = format!("{client:?}");
+        assert!(!text.contains("secret"), "{text}");
+        assert!(text.contains("://127.0.0.1:8080\"") || text.contains("://host.example\""), "{text}");
+    }
+}
+
+#[test]
+fn usage_fields_are_merged_across_chunks() {
+    // Tokens first, then a chunk that only knows the cost, in an error and in a success.
+    let tokens = usage_chunk(json!({"prompt_tokens": 100, "completion_tokens": 5,
+        "prompt_tokens_details": {"cached_tokens": 40}}));
+    let mut cost_error = usage_chunk(json!({"cost": 0.25}));
+    cost_error["error"] = json!({"message": "died", "code": 400});
+    let e = run(&one_stream(vec![tokens.clone(), cost_error]).client(), &request()).0.unwrap_err();
+    let b = e.billing().expect("billed");
+    assert_eq!(b.budget_tokens(), Some(105), "{b:?}");
+    assert_eq!(b.reported_cost_usd, Some(0.25));
+    assert_eq!(b.usage.cache_read, 40);
+
+    let ev = vec![
+        chunk(json!({"content": "x"}), None),
+        chunk(json!({}), Some("stop")),
+        tokens,
+        usage_chunk(json!({"cost": 0.25})),
+    ];
+    let r = run(&one_stream(ev).client(), &request()).0.unwrap();
+    assert_eq!(r.billing().budget_tokens(), Some(105));
+    assert_eq!(r.reported_cost_usd, Some(0.25));
+    assert_eq!(r.usage.cache_read, 40);
+}
+
+#[test]
+fn a_stream_that_breaks_after_output_and_before_usage_is_billed_with_unknown_amounts() {
+    let ev = vec![chunk(json!({"content": "partial"}), None)];
+    let e = run(&Mock::start(vec![Reply::sse(vec![data(&ev)])]).client(), &request()).0.unwrap_err();
+    let b = e.billing().expect("an interrupted call that produced output was billed");
+    assert_eq!(b.known, UsageKnown::NONE);
+    assert_eq!(b.budget_tokens(), None);
+    assert_eq!(b.reported_cost_usd, None);
 }
