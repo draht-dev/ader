@@ -7,16 +7,21 @@
 # Environment:
 #   ADER_INSTALL_DIR        target directory (default: $HOME/.local/bin); never uses sudo
 #   ADER_VERSION            same as the VERSION argument
-#   ADER_RELEASE_BASE_URL   directory URL holding SHA256SUMS and the tarballs (file:// works with
-#                           curl); overrides the GitHub release location
+#   ADER_RELEASE_BASE_URL   directory holding SHA256SUMS and the tarballs; must be https:// or
+#                           file:// (for a directory fetched with `gh release download`)
 set -eu
 
 repo_url="https://github.com/draht-dev/ader"
+# Release naming convention: ader-<semver>-<target>.tar.gz. Build metadata (+x) is not allowed.
+semver_re='[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?'
 
 err() { echo "install.sh: $*" >&2; exit 1; }
 
 version=${1:-${ADER_VERSION:-}}
 version=${version#v}
+if [ -n "$version" ]; then
+    printf '%s\n' "$version" | grep -Eq "^$semver_re\$" || err "invalid version '$version' (expected e.g. 0.1.0)"
+fi
 
 os=$(uname -s)
 arch=$(uname -m)
@@ -36,13 +41,17 @@ else
     base="$repo_url/releases/latest/download"
 fi
 
-if command -v curl >/dev/null 2>&1; then
-    fetch() { curl -fsSL --retry 3 -o "$2" "$1"; }
-elif command -v wget >/dev/null 2>&1; then
-    fetch() { wget -q -O "$2" "$1"; }
-else
-    err "need curl or wget"
-fi
+command -v curl >/dev/null 2>&1 || err "curl is required"
+case "$base" in
+https://*)
+    # Neither the first request nor any redirect may leave HTTPS.
+    fetch() { curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 -o "$2" "$1"; }
+    ;;
+file://*)
+    fetch() { curl --proto '=file' -fsS -o "$2" "$1"; }
+    ;;
+*) err "refusing to download from '$base': only https:// and file:// are allowed" ;;
+esac
 
 if command -v sha256sum >/dev/null 2>&1; then
     sha256() { sha256sum "$1" | awk '{print $1}'; }
@@ -53,37 +62,53 @@ else
 fi
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT INT TERM
+stage=
+cleanup() {
+    rm -rf "$tmp"
+    [ -z "$stage" ] || rm -f "$stage"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
 
 fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || err "could not download $base/SHA256SUMS"
 
-# The tarball name carries the version, so for "latest" it is read from SHA256SUMS.
+# Only lines of the exact form "<64 hex>  ader-<semver>-<target>.tar.gz" count; anything else in
+# the manifest is ignored, so a crafted entry can never name a path.
+entries=$(grep -E "^[0-9a-f]{64}  ader-$semver_re-$target\\.tar\\.gz\$" "$tmp/SHA256SUMS" || true)
 if [ -n "$version" ]; then
-    tarball="ader-$version-$target.tar.gz"
-else
-    tarball=$(awk -v t="-$target.tar.gz" '{ n = $2; if (length(n) > length(t) && substr(n, length(n) - length(t) + 1) == t) print n }' "$tmp/SHA256SUMS" | head -n 1)
+    entries=$(printf '%s\n' "$entries" | awk -v n="ader-$version-$target.tar.gz" '$2 == n')
 fi
-[ -n "$tarball" ] || err "the release has no build for $target"
+count=$(printf '%s' "$entries" | grep -c . || true)
+[ "$count" -ne 0 ] || err "the release has no build for $target${version:+ $version}"
+[ "$count" -eq 1 ] || err "SHA256SUMS lists $count builds for $target; expected exactly one"
+expected=${entries%% *}
+tarball=${entries##* }
+dir=${tarball%.tar.gz}
 
-expected=$(awk -v n="$tarball" '$2 == n { print $1 }' "$tmp/SHA256SUMS")
-[ -n "$expected" ] || err "$tarball is not listed in SHA256SUMS"
-
-fetch "$base/$tarball" "$tmp/$tarball" || err "could not download $base/$tarball"
-actual=$(sha256 "$tmp/$tarball")
+archive="$tmp/ader.tar.gz"
+fetch "$base/$tarball" "$archive" || err "could not download $base/$tarball"
+actual=$(sha256 "$archive")
 [ "$actual" = "$expected" ] || err "checksum mismatch for $tarball (expected $expected, got $actual)"
 
-dir=${tarball%.tar.gz}
-tar -xzf "$tmp/$tarball" -C "$tmp" "$dir/ader" || err "could not extract $tarball"
+mkdir "$tmp/x"
+tar -xzf "$archive" -C "$tmp/x" "$dir/ader" || err "could not extract $tarball"
+[ -f "$tmp/x/$dir/ader" ] && [ ! -L "$tmp/x/$dir/ader" ] || err "$tarball does not contain a regular file $dir/ader"
 
 dest=${ADER_INSTALL_DIR:-$HOME/.local/bin}
+[ ! -d "$dest/ader" ] || err "$dest/ader is a directory; remove it or choose another ADER_INSTALL_DIR"
 mkdir -p "$dest" || err "cannot create $dest (set ADER_INSTALL_DIR to a writable directory; sudo is never used)"
 [ -w "$dest" ] || err "$dest is not writable (set ADER_INSTALL_DIR to a writable directory; sudo is never used)"
-# Copy to a temporary name first so a running ader is replaced atomically.
-cp "$tmp/$dir/ader" "$dest/.ader.$$"
-chmod 755 "$dest/.ader.$$"
-mv -f "$dest/.ader.$$" "$dest/ader"
 
-echo "installed $("$dest/ader" --version) to $dest/ader"
+# Stage inside the destination so the final rename is atomic, and prove the new binary runs
+# before it replaces a working one.
+stage=$(mktemp "$dest/.ader.XXXXXX") || err "cannot create a staging file in $dest"
+cp "$tmp/x/$dir/ader" "$stage"
+chmod 755 "$stage"
+installed=$("$stage" --version) || err "the downloaded binary does not run on this system; $dest/ader was left unchanged"
+mv -f "$stage" "$dest/ader"
+stage=
+
+echo "installed $installed to $dest/ader"
 case ":$PATH:" in
 *":$dest:"*) ;;
 *) echo "note: $dest is not on your PATH" >&2 ;;

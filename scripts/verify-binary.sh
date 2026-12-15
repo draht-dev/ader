@@ -12,10 +12,28 @@ run=${3:-}
 
 fail() { echo "verify-binary: $*" >&2; exit 1; }
 
+# Inspection failures must fail the check, so every tool output is captured on its own.
+[ -f "$binary" ] || fail "$binary does not exist"
+info=$(file -L "$binary") || fail "file(1) failed on $binary"
+echo "$info"
+
+case "$target" in
+x86_64-*) want_arch="x86-64" ;;
+aarch64-unknown-linux-*) want_arch="ARM aarch64" ;;
+aarch64-apple-darwin) want_arch="arm64" ;;
+*) fail "unknown target $target" ;;
+esac
+case "$info" in
+*"$want_arch"*) ;;
+*) fail "$binary is not built for $target (file says: $info)" ;;
+esac
+
 case "$target" in
 *-linux-musl)
-    info=$(file -L "$binary")
-    echo "$info"
+    case "$info" in
+    *ELF*) ;;
+    *) fail "$binary is not an ELF binary" ;;
+    esac
     case "$info" in
     *"statically linked"* | *"static-pie linked"*) ;;
     *) fail "$binary is not statically linked" ;;
@@ -23,20 +41,26 @@ case "$target" in
     case "$info" in
     *"not stripped"*) fail "$binary is not stripped" ;;
     esac
-    # ldd on a foreign-architecture binary may refuse to run, so file(1) above is the check
-    # that applies to every target; ldd is an extra check where it works.
+    # ldd cannot inspect a foreign architecture, so it only backs up file(1) when running natively.
     if [ "$run" = "--run" ]; then
-        out=$(ldd "$binary" 2>&1 || true)
+        ldd_status=0
+        out=$(ldd "$binary" 2>&1) || ldd_status=$?
         echo "$out"
         case "$out" in
         *"not a dynamic executable"* | *"statically linked"*) ;;
-        *) fail "ldd reports dynamic dependencies" ;;
+        *) fail "ldd reports dynamic dependencies (exit $ldd_status)" ;;
         esac
     fi
     ;;
 aarch64-apple-darwin)
-    libs=$(otool -L "$binary" | tail -n +2 | awk '{print $1}')
+    case "$info" in
+    *Mach-O*) ;;
+    *) fail "$binary is not a Mach-O binary" ;;
+    esac
+    otool_out=$(otool -L "$binary") || fail "otool -L failed on $binary"
+    libs=$(printf '%s\n' "$otool_out" | tail -n +2 | awk '{print $1}')
     echo "$libs"
+    [ -n "$libs" ] || fail "otool -L listed no libraries; refusing to treat that as static"
     # Everything the binary links must ship with macOS: /usr/lib (libSystem, libc++) or /System.
     for lib in $libs; do
         case "$lib" in
@@ -45,7 +69,6 @@ aarch64-apple-darwin)
         esac
     done
     ;;
-*) fail "unknown target $target" ;;
 esac
 
 [ "$run" = "--run" ] || exit 0
