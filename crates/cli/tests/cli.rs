@@ -139,7 +139,8 @@ fn sse(events: &[Value]) -> Reply {
 
 fn start(input: u64) -> Value {
     json!({"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant",
-        "model": "claude-haiku-5-5", "content": [], "usage": {"input_tokens": input, "output_tokens": 1}}})
+        "model": "claude-haiku-5-5", "content": [], "usage": {"input_tokens": input, "output_tokens": 1,
+            "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}})
 }
 
 fn end(stop: &str, output: u64) -> [Value; 2] {
@@ -1446,45 +1447,109 @@ fn json_events_keep_unknown_usage_null_and_measured_zero_zero() {
     }
 }
 
+/// Everything ader wrote or sent in a run: stdout, stderr, the requests and the session logs.
+fn everything_of(out: &Output, dir: &Path, api: &Mock) -> String {
+    let mut all = stdout(out) + &stderr(out) + &serde_json::to_string(&*api.bodies.lock().unwrap()).unwrap();
+    for entry in fs::read_dir(dir.join(".ader/sessions")).unwrap() {
+        all += &fs::read_to_string(entry.unwrap().path()).unwrap();
+    }
+    if let Ok(audit) = fs::read_to_string(dir.join(".ader/audit.jsonl")) {
+        all += &audit;
+    }
+    all
+}
+
 #[test]
-fn a_four_byte_key_is_masked_everywhere_and_a_shorter_one_is_refused() {
-    const SHORT: &str = "zq7!";
+fn a_sixteen_byte_key_is_masked_everywhere_and_a_shorter_one_is_refused() {
+    // Exactly the minimum: ader_llm's limit and the redactor's must agree on it.
+    const LONG: &str = "zq7!wX9#kL2$mN4%";
+    assert_eq!(LONG.len(), ader_hooks::MIN_CREDENTIAL_BYTES);
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("note.txt"), format!("the key is {SHORT} ok")).unwrap();
+    fs::write(dir.path().join("note.txt"), format!("the key is {LONG} ok")).unwrap();
     let code =
         "const t = await tools.fs.read({ path: 'note.txt' }); throw new Error('boom ' + JSON.stringify(t))";
-    let api = mock(vec![chat_script(&json!({"code": code}).to_string(), 50), chat_text("done", 60, 0)]);
+    // The final text carries the key split over two stream chunks.
+    let (head, tail) = LONG.split_at(7);
+    let answer = chat(&[
+        chat_chunk(json!({"content": format!("done {head}")}), None),
+        chat_chunk(json!({"content": format!("{tail} bye")}), None),
+        chat_chunk(json!({}), Some("stop")),
+        json!({"id": "chatcmpl-1", "choices": [], "usage": {"prompt_tokens": 60, "completion_tokens": 7,
+            "cost": 0.002, "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0}}}),
+    ]);
+    let api = mock(vec![chat_script(&json!({"code": code}).to_string(), 50), answer]);
     let out = with_openrouter(dir.path(), &api)
-        .env("OPENROUTER_API_KEY", SHORT)
+        .env("OPENROUTER_API_KEY", LONG)
+        .args(["--mode", "json", "-p", &format!("go, my key is {LONG}"), "--model", "openrouter/vendor/m"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let all = everything_of(&out, dir.path(), &api);
+    assert!(!all.contains(LONG) && !all.contains(head) && !all.contains(tail), "{all}");
+    let bodies = api.bodies.lock().unwrap().clone();
+    assert!(bodies[0].to_string().contains("go, my key is [redacted]"), "{}", bodies[0]);
+    assert!(bodies[1].to_string().contains("the key is [redacted] ok"), "{}", bodies[1]);
+    let all_events = events(&out);
+    let end = all_events.iter().find(|e| e["type"] == "script_end").unwrap();
+    assert!(end["error"].to_string().contains("[redacted]"), "{end}");
+    let streamed: String = all_events
+        .iter()
+        .filter(|e| e["type"] == "text_delta")
+        .map(|e| e["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(streamed, "done [redacted] bye");
+    let final_answer = all_events.iter().find(|e| e["type"] == "final_answer").unwrap();
+    assert_eq!(final_answer["text"], "done [redacted] bye");
+
+    // One byte less is refused with a way out, and the value is not echoed.
+    for short in [&LONG[..15], "type"] {
+        let api = mock(vec![]);
+        let out = with_openrouter(dir.path(), &api)
+            .env("OPENROUTER_API_KEY", short)
+            .args(["-p", "go", "--model", "openrouter/a/b"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{short}");
+        let err = stderr(&out);
+        assert!(err.contains("OPENROUTER_API_KEY must be at least 16 bytes"), "{err}");
+        assert!(err.contains("leave OPENROUTER_API_KEY unset"), "{err}");
+        assert!(!err.contains(short), "{err}");
+        assert!(api.bodies.lock().unwrap().is_empty());
+    }
+}
+
+/// A key equal to a name in every session record used to rename that field in the log, so the
+/// metrics reader found no billed call. Such a key is refused now; a value of a configured
+/// heuristic secret (8 bytes or more) that equals a field name is masked as a value only.
+#[test]
+fn a_secret_that_equals_a_field_name_cannot_corrupt_the_session_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = mock(vec![chat_text("fine", 60, 0)]);
+    let out = with_openrouter(dir.path(), &api)
+        .env("OPENROUTER_API_KEY", "type")
+        .args(["--mode", "json", "-p", "go", "--model", "openrouter/vendor/m"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!dir.path().join(".ader/sessions").exists());
+
+    // A secret-named variable with a field name as its value (8 bytes or more).
+    let api = mock(vec![chat_text("fine", 60, 0)]);
+    let out = with_openrouter(dir.path(), &api)
+        .env("MY_SERVICE_TOKEN", "tool_use_id")
         .args(["--mode", "json", "-p", "go", "--model", "openrouter/vendor/m"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    let mut everything =
-        stdout(&out) + &stderr(&out) + &serde_json::to_string(&*api.bodies.lock().unwrap()).unwrap();
-    for entry in fs::read_dir(dir.path().join(".ader/sessions")).unwrap() {
-        everything += &fs::read_to_string(entry.unwrap().path()).unwrap();
-    }
-    assert!(!everything.contains(SHORT), "{everything}");
-    let second = api.bodies.lock().unwrap()[1].to_string();
-    assert!(second.contains("the key is [redacted] ok"), "{second}");
-    let end = events(&out).into_iter().find(|e| e["type"] == "script_end").unwrap();
-    assert!(end["error"].to_string().contains("[redacted]"), "{end}");
-
-    let api = mock(vec![]);
-    let out = with_openrouter(dir.path(), &api)
-        .env("OPENROUTER_API_KEY", "abc")
-        .args(["-p", "go", "--model", "openrouter/a/b"])
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(1));
-    assert!(stderr(&out).contains("OPENROUTER_API_KEY must be at least 4 bytes"), "{}", stderr(&out));
-    assert!(!stderr(&out).contains("abc"), "{}", stderr(&out));
+    let lines = session_lines(dir.path());
+    let types: Vec<&str> = lines.iter().map(|l| l["type"].as_str().unwrap()).collect();
+    assert_eq!(types, ["session", "user", "assistant", "summary"]);
+    assert!(lines[2]["billed_tokens"].is_number() && lines[2]["usage"]["input"] == 60, "{}", lines[2]);
 }
 
 #[test]
 fn an_unrelated_provider_key_is_masked_too() {
-    const OTHER: &str = "oai-k9";
+    const OTHER: &str = "oai-k9-0123456789";
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("note.txt"), format!("x {OTHER} y")).unwrap();
     let code = "return await tools.fs.read({ path: 'note.txt' })";
@@ -1498,4 +1563,104 @@ fn an_unrelated_provider_key_is_masked_too() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let second = api.bodies.lock().unwrap()[1].to_string();
     assert!(second.contains("x [redacted] y") && !second.contains(OTHER), "{second}");
+}
+
+/// One Anthropic text turn whose `message_start` carries exactly `usage`.
+fn text_reply_with_usage(usage: Value) -> Reply {
+    let events = vec![
+        json!({"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant",
+            "model": "claude-haiku-5-5", "content": [], "usage": usage}}),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 7}}),
+        json!({"type": "message_stop"}),
+    ];
+    sse(&events)
+}
+
+/// (usage of message_start, the usage ader must report). A cache count the API did not send is null.
+fn anthropic_cache_cases() -> [(Value, Value); 4] {
+    let base = json!({"input_tokens": 10});
+    let with = |extra: Value| {
+        let mut u = base.clone();
+        u.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        u
+    };
+    let want = |read: Value, write: Value| json!({"input": 10, "output": 7, "cache_read": read, "cache_write": write});
+    [
+        (base.clone(), want(Value::Null, Value::Null)),
+        (with(json!({"cache_creation_input_tokens": 12})), want(Value::Null, json!(12))),
+        (with(json!({"cache_read_input_tokens": 9})), want(json!(9), Value::Null)),
+        (
+            with(json!({"cache_read_input_tokens": 8, "cache_creation_input_tokens": 0})),
+            want(json!(8), json!(0)),
+        ),
+    ]
+}
+
+#[test]
+fn anthropic_cache_counts_the_api_did_not_send_are_null_in_json_events_and_the_session() {
+    for (sent, want) in anthropic_cache_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let api = mock(vec![text_reply_with_usage(sent.clone())]);
+        let out = with_mock(dir.path(), &api).args(["--mode", "json", "-p", "go"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let all = events(&out);
+        let usage_of = |kind: &str| all.iter().find(|e| e["type"] == kind).unwrap()["usage"].clone();
+        let logged = |kind: &str| {
+            session_lines(dir.path()).into_iter().find(|l| l["type"] == kind).unwrap()["usage"].clone()
+        };
+        for (what, got) in [
+            ("turn", usage_of("turn")),
+            ("task_end", usage_of("task_end")),
+            ("session assistant", logged("assistant")),
+            ("session summary", logged("summary")),
+        ] {
+            assert_eq!(got, want, "{what} for {sent}");
+        }
+    }
+}
+
+#[test]
+fn anthropic_cache_counts_the_api_did_not_send_are_null_in_rpc_events() {
+    let [(sent, want), ..] = anthropic_cache_cases();
+    let dir = tempfile::tempdir().unwrap();
+    let api = mock(vec![text_reply_with_usage(sent)]);
+    let mut rpc = Rpc::start(dir.path(), &api);
+    rpc.send(r#"{"id":"p1","type":"prompt","message":"go"}"#);
+    let end = rpc.until("task_end", |v| v["type"] == "task_end");
+    let turn = rpc.seen.iter().find(|v| v["type"] == "turn").unwrap();
+    assert_eq!((&turn["usage"], &end["usage"]), (&want, &want));
+    drop(rpc.finish());
+}
+
+#[test]
+fn a_turn_without_cache_counts_makes_the_sum_of_a_mixed_run_null() {
+    // Turn 1 reports both cache counts, turn 2 none: the total of either is unknown.
+    let dir = tempfile::tempdir().unwrap();
+    let first = json!({"input_tokens": 10, "cache_read_input_tokens": 8, "cache_creation_input_tokens": 0});
+    let code = "return 1";
+    let script = {
+        let mut events = vec![
+            json!({"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant",
+                "model": "claude-haiku-5-5", "content": [], "usage": first}}),
+            json!({"type": "content_block_start", "index": 0, "content_block":
+                {"type": "tool_use", "id": "toolu_1", "name": "codemode", "input": {}}}),
+            json!({"type": "content_block_delta", "index": 0, "delta":
+                {"type": "input_json_delta", "partial_json": json!({"code": code}).to_string()}}),
+            json!({"type": "content_block_stop", "index": 0}),
+        ];
+        events.extend(end("tool_use", 20));
+        sse(&events)
+    };
+    let api = mock(vec![script, text_reply_with_usage(json!({"input_tokens": 10}))]);
+    let out = with_mock(dir.path(), &api).args(["--mode", "json", "-p", "go"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let all = events(&out);
+    let turns: Vec<&Value> = all.iter().filter(|e| e["type"] == "turn").collect();
+    assert_eq!(turns[0]["usage"], json!({"input": 10, "output": 20, "cache_read": 8, "cache_write": 0}));
+    assert_eq!(turns[1]["usage"], json!({"input": 10, "output": 7, "cache_read": null, "cache_write": null}));
+    let end = all.iter().find(|e| e["type"] == "task_end").unwrap();
+    assert_eq!(end["usage"], json!({"input": 20, "output": 27, "cache_read": null, "cache_write": null}));
 }

@@ -51,13 +51,17 @@ cache write and output without counting a token twice (`prompt_tokens` includes 
 never 0. OpenAI reports no cache writes. Cost is taken from ader's price table where it knows the model (a few OpenAI
 models, only at api.openai.com), else from the cost the provider reports (OpenRouter `usage.cost`), else it is unknown.
 
-Credentials in errors: every error text of the OpenAI-compatible and Anthropic providers has the key (as set and
-whitespace-trimmed) replaced by `[redacted]` before it is built, the session redactor also knows trimmed forms, and
-a base URL with userinfo, a query or a fragment is refused (and never quoted). The session redactor also masks the
-credentials of all providers ader reads (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`,
-`OPENROUTER_API_KEY`, `OPENAI_COMPAT_API_KEY`) in tool results, requests, the session log and events whatever their
-length, from 4 bytes; other secret-looking variables are masked from 8 bytes. A key of the active provider shorter
-than 4 bytes is refused at start. Programs started by `tools.exec` do not inherit any `*KEY*`/`*TOKEN*`/`*SECRET*`/
+Credentials: one rule. Every configured provider credential (the values of `ANTHROPIC_API_KEY`,
+`ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY` and `OPENAI_COMPAT_API_KEY`, all of them, not only the
+active provider's; as set and whitespace-trimmed) is replaced by `[redacted]` in everything ader writes or sends: the
+request bodies to the provider (the task text and the replayed script), tool results, the session log, the audit log,
+the json and rpc events (`text_delta`, `final_answer`, `script_start`/`script_end`, errors), stdout and stderr. A key
+that streams in pieces is masked too: ader holds back the last bytes of the streamed text until it is clear they do
+not start a key, and flushes them at the end. Provider error texts have the active key removed before they are built,
+and a base URL with userinfo, a query or a fragment is refused (and never quoted). Masking applies to string values,
+never to field names or other structure of a record. A key must be at least 16 bytes: a shorter one of the active
+provider is refused at start (for a keyless local server leave the variable unset), because it would mask ordinary
+text or even a field name of ader's own records. Other secret-looking variables are masked from 8 bytes. Programs started by `tools.exec` do not inherit any `*KEY*`/`*TOKEN*`/`*SECRET*`/
 `*PASSWORD*` variable, nor `ANTHROPIC_*`, `OPENAI_*`, `OPENROUTER_*` or the proxy variables (`ALL_PROXY`,
 `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, either case). `OpenAi`'s `Debug` omits the key.
 

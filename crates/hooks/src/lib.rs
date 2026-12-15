@@ -21,7 +21,7 @@ pub use pipeline::{
 };
 pub use redact::{
     credential_values, env_credentials, env_secrets, is_private_env_name, is_secret_name, KeyCollision,
-    Redactor, CREDENTIAL_VARS, MARKER, MIN_CREDENTIAL_BYTES,
+    Redactor, StreamMasker, CREDENTIAL_VARS, MARKER, MIN_CREDENTIAL_BYTES,
 };
 pub use state::{
     open_nonblocking, open_regular, spill_dir, state_dir, SpillBudget, TaskSpills, DEFAULT_SPILL_BUDGET,

@@ -486,13 +486,10 @@ fn merge_usage(usage: &mut Usage, seen: &mut UsageKnown, u: &Value) {
     set("cache_creation_input_tokens", &mut usage.cache_write, &mut seen.cache_write);
 }
 
-/// The billing for counts and the fields that were reported. Input and output decide whether the
-/// call can be metered; the cache counts are taken as known along with them (an older API version
-/// may leave them out), so that a metered call keeps its cache hit rate.
+/// The billing for counts and the fields that were reported. A cache count the server did not
+/// send is unknown, not 0, whether or not input and output arrived: the flags stay per field.
 fn billing_of(usage: Usage, seen: UsageKnown) -> Billing {
-    let metered = seen.input && seen.output;
-    let known = UsageKnown { cache_read: metered, cache_write: metered, ..seen };
-    Billing { usage, known, reported_cost_usd: None, total_tokens: None }
+    Billing { usage, known: seen, reported_cost_usd: None, total_tokens: None }
 }
 
 /// The `usage` object of an error body or event, at the top level or inside `error`.

@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use ader_config::Config;
 use ader_engine::{render, Engine, ErrorKind, Limits, Outcome, Store};
 use ader_hooks::{
-    env_credentials, env_secrets, now_rfc3339, state_dir, BudgetState, HostCall, Redactor, TokenBudget,
+    env_credentials, env_secrets, now_rfc3339, state_dir, BudgetState, HostCall, Redactor, StreamMasker,
+    TokenBudget,
 };
 use ader_llm::{
     Billing, LlmError, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage,
@@ -242,6 +243,33 @@ impl Agent {
         self
     }
 
+    /// `event` with every configured credential replaced. Text deltas are masked on their way in
+    /// (a key can span deltas), so they pass unchanged.
+    fn mask_event(&self, event: Event) -> Event {
+        let mask = |text: String| self.redactor.redact_str(&text).into_owned();
+        match event {
+            Event::TaskStarted { model, effort, max_tokens, token_budget, script_s } => Event::TaskStarted {
+                model: mask(model),
+                effort: effort.map(mask),
+                max_tokens,
+                token_budget,
+                script_s,
+            },
+            Event::ScriptFinished { index, ok, duration, error } => {
+                Event::ScriptFinished { index, ok, duration, error: error.map(mask) }
+            }
+            Event::HostCall { index, mut call } => {
+                call.function = mask(call.function);
+                call.violation = call.violation.map(mask);
+                call.rule = call.rule.map(mask);
+                self.redactor.redact_value(&mut call.args);
+                Event::HostCall { index, call }
+            }
+            Event::SessionError(message) => Event::SessionError(mask(message)),
+            other => other,
+        }
+    }
+
     /// One call's cost: the provider's price table first, then the cost the provider reported;
     /// `None` when there is neither. Counts the provider did not report cannot be priced.
     fn call_cost(&self, model: &str, b: &Billing) -> Option<f64> {
@@ -295,8 +323,11 @@ impl Agent {
 
     /// Runs the task to its end. Every failure ends up in the [`Report`]; nothing panics on
     /// provider or script behaviour.
-    pub fn run(&self, task: &Task, cancel: &AtomicBool, on_event: &mut dyn FnMut(Event)) -> Report {
+    pub fn run(&self, task: &Task, cancel: &AtomicBool, emit: &mut dyn FnMut(Event)) -> Report {
         let started = Instant::now();
+        // One rule for everything that leaves the agent: no configured credential, in any event.
+        let mut masked = |event: Event| emit(self.mask_event(event));
+        let on_event: &mut dyn FnMut(Event) = &mut masked;
         // What the model and the audit log see of the tools is cleaned of secrets before the prefix is
         // rendered and hashed; a tool name that contains one is refused, not shown.
         // A task that was cancelled before it started skips that work and the catalog's checks:
@@ -363,6 +394,11 @@ impl Agent {
             None => self.drive(task, &prefix, &catalog, &model, cancel, on_event, &mut session, &mut stats),
         };
 
+        let finish = Finish {
+            exit: finish.exit,
+            final_text: self.redactor.redact_str(&finish.final_text).into_owned(),
+            error: finish.error.map(|e| self.redactor.redact_str(&e).into_owned()),
+        };
         let cost = (stats.cost_unknown_calls == 0).then_some(stats.cost);
         let hit_rate = cache_hit_rate(&stats.usage, stats.known);
         let used = stats.billed_tokens;
@@ -447,8 +483,10 @@ impl Agent {
         let mut store = Store::new();
         let mut pauses = 0u32;
 
-        let mut history = vec![Message::User { text: task.prompt.to_owned(), cache: false }];
-        log(session, on_event, json!({"type": "user", "time": now_rfc3339(), "text": task.prompt}));
+        // The model never gets a credential, not even one the user pasted into the task.
+        let prompt = self.redactor.redact_str(task.prompt).into_owned();
+        let mut history = vec![Message::User { text: prompt.clone(), cache: false }];
+        log(session, on_event, json!({"type": "user", "time": now_rfc3339(), "text": prompt}));
         let mut previous_last: Option<usize> = None;
 
         loop {
@@ -467,11 +505,20 @@ impl Agent {
             };
             previous_last = Some(history.len() - 1);
 
+            // A key can arrive split over several deltas: the masker holds back the end of the text.
+            let mut masker = StreamMasker::new(&self.redactor);
             let sent = self.provider.send(&request, cancel, &mut |event| {
                 if let StreamEvent::TextDelta(text) = event {
-                    on_event(Event::TextDelta(text.to_owned()));
+                    let safe = masker.push(text);
+                    if !safe.is_empty() {
+                        on_event(Event::TextDelta(safe));
+                    }
                 }
             });
+            let tail = masker.finish();
+            if !tail.is_empty() {
+                on_event(Event::TextDelta(tail));
+            }
             let response = match sent {
                 Ok(response) => response,
                 Err(e) => {
@@ -550,7 +597,10 @@ impl Agent {
                 cache_hit_rate: hit_rate,
                 cost_usd: cost,
             });
-            history.push(Message::Assistant { blocks: response.blocks.clone() });
+            // What is replayed to the provider is masked like everything else.
+            let mut replay = response.blocks.clone();
+            replay.iter_mut().for_each(|block| self.redactor.redact_strings(block));
+            history.push(Message::Assistant { blocks: replay });
             log(
                 session,
                 on_event,

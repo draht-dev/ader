@@ -1280,3 +1280,70 @@ fn a_response_with_only_part_of_the_usage_is_unmetered() {
     let r = run(&Mock::start(vec![Reply::sse(vec![sse(&ev)])]).client(api_key()), &request()).0.unwrap();
     assert_eq!(r.billing().budget_tokens(), None);
 }
+
+/// message_start usage, which of (cache_read, cache_write) it reports, and their values.
+type CacheCase = (Value, (bool, bool), (u64, u64));
+
+fn cache_cases() -> Vec<CacheCase> {
+    vec![
+        (json!({"input_tokens": 10, "output_tokens": 1}), (false, false), (0, 0)),
+        (
+            json!({"input_tokens": 10, "output_tokens": 1, "cache_creation_input_tokens": 12}),
+            (false, true),
+            (0, 12),
+        ),
+        (
+            json!({"input_tokens": 10, "output_tokens": 1, "cache_read_input_tokens": 9}),
+            (true, false),
+            (9, 0),
+        ),
+        (
+            json!({"input_tokens": 10, "output_tokens": 1,
+                "cache_read_input_tokens": 8, "cache_creation_input_tokens": 0}),
+            (true, true),
+            (8, 0),
+        ),
+    ]
+}
+
+#[test]
+fn a_cache_count_the_server_did_not_send_is_unknown_in_the_response() {
+    for (start, (read, write), (read_n, write_n)) in cache_cases() {
+        let mut ev = text_stream(&["ok"]);
+        ev[0] = message_start(start.clone());
+        let mock = Mock::start(vec![Reply::sse(vec![sse(&ev)])]);
+        let r = run(&mock.client(api_key()), &request()).0.unwrap();
+        assert_eq!((r.known.input, r.known.output), (true, true), "{start}");
+        assert_eq!((r.known.cache_read, r.known.cache_write), (read, write), "{start}");
+        assert_eq!((r.usage.cache_read, r.usage.cache_write), (read_n, write_n), "{start}");
+    }
+}
+
+#[test]
+fn a_cache_count_the_server_did_not_send_is_unknown_in_a_billed_failure() {
+    for (start, (read, write), _) in cache_cases() {
+        // An error event after the start, and an error body with usage: both bill what was reported.
+        let events = vec![
+            message_start(start.clone()),
+            json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}),
+        ];
+        let body = json!({"type": "error", "error": {"type": "api_error", "message": "x"}, "usage": start});
+        for kind in 0..2 {
+            let replies = (0..3)
+                .map(|_| match kind {
+                    0 => Reply::sse(vec![sse(&events)]),
+                    _ => Reply {
+                        status: 529,
+                        headers: vec![("content-type", "application/json".into())],
+                        chunks: vec![body.to_string().into_bytes()],
+                        stall: Duration::ZERO,
+                    },
+                })
+                .collect();
+            let mock = Mock::start(replies);
+            let e = run(&mock.client(api_key()), &request()).0.unwrap_err();
+            let known = e.billing().unwrap().known;
+            assert_eq!((known.cache_read, known.cache_write), (read, write), "{start}: {e}");
+        }
+    }
+}

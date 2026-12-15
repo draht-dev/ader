@@ -23,6 +23,8 @@ type Seen = Arc<Mutex<Vec<Request>>>;
 struct Fake {
     replies: Mutex<VecDeque<Result<Response, LlmError>>>,
     seen: Seen,
+    /// Streams the text in deltas of this many characters (the whole text in one when None).
+    delta_chars: Option<usize>,
 }
 
 impl Provider for Fake {
@@ -40,7 +42,15 @@ impl Provider for Fake {
             .pop_front()
             .unwrap_or_else(|| Err(LlmError::Stream("the fake provider has no more replies".into())));
         if let Ok(r) = &reply {
-            on_event(StreamEvent::TextDelta(&r.text));
+            match self.delta_chars {
+                Some(n) => {
+                    let chars: Vec<char> = r.text.chars().collect();
+                    for part in chars.chunks(n) {
+                        on_event(StreamEvent::TextDelta(&part.iter().collect::<String>()));
+                    }
+                }
+                None => on_event(StreamEvent::TextDelta(&r.text)),
+            }
         }
         reply
     }
@@ -89,6 +99,8 @@ struct Harness {
     dir: TempDir,
     config: Config,
     redactor: Option<Redactor>,
+    prompt: String,
+    delta_chars: Option<usize>,
     spill_allowance: Option<u64>,
     tools: Option<(Arc<ToolCatalog>, Arc<dyn ToolProvider>)>,
 }
@@ -105,6 +117,8 @@ impl Harness {
             dir: tempfile::tempdir().unwrap(),
             config: Config::default(),
             redactor: None,
+            prompt: "do the task".to_owned(),
+            delta_chars: None,
             spill_allowance: None,
             tools: None,
         }
@@ -120,7 +134,8 @@ impl Harness {
 
     fn run_with(&self, replies: Vec<Result<Response, LlmError>>, cancel: &AtomicBool, session: bool) -> Run {
         let seen: Seen = Arc::default();
-        let provider = Fake { replies: Mutex::new(replies.into()), seen: seen.clone() };
+        let provider =
+            Fake { replies: Mutex::new(replies.into()), seen: seen.clone(), delta_chars: self.delta_chars };
         let mut agent = Agent::new(Box::new(provider), Box::new(QuickJs));
         if let Some(r) = &self.redactor {
             agent = agent.with_redactor(r.clone());
@@ -131,7 +146,7 @@ impl Harness {
         if let Some((catalog, provider)) = &self.tools {
             agent = agent.with_catalog(catalog.clone()).with_provider(Source::Mcp, provider.clone());
         }
-        let task = Task { prompt: "do the task", project_root: self.path(), config: &self.config, session };
+        let task = Task { prompt: &self.prompt, project_root: self.path(), config: &self.config, session };
         let mut events = Vec::new();
         let report = agent.run(&task, cancel, &mut |e| {
             events.push(e);
@@ -702,6 +717,7 @@ fn overlapping_tasks_clean_up_only_their_own_script_and_exec_output() {
     let provider = Fake {
         replies: Mutex::new([ok(script("a", code)), ok(script("b", read_back)), ok(done("ok"))].into()),
         seen: seen.clone(),
+        delta_chars: None,
     };
     let agent = Agent::new(Box::new(provider), Box::new(QuickJs));
     let task = Task { prompt: "outer", project_root: h.path(), config: &h.config, session: false };
@@ -951,6 +967,7 @@ fn a_cancelled_outcome_ends_the_task_with_exit_cancelled() {
     let provider = Fake {
         replies: Mutex::new(vec![ok(script("t1", "return 1")), ok(done("never"))].into()),
         seen: seen.clone(),
+        delta_chars: None,
     };
     let agent = Agent::new(Box::new(provider), Box::new(CancelledEngine));
     let task = Task { prompt: "p", project_root: h.path(), config: &h.config, session: false };
@@ -1103,7 +1120,7 @@ fn run_priced(model: &str, replies: Vec<Result<Response, LlmError>>) -> (Report,
     let h = Harness::new();
     let mut config = h.config.clone();
     config.model.use_ = format!("openai/{model}");
-    let fake = Fake { replies: Mutex::new(replies.into()), seen: Arc::default() };
+    let fake = Fake { replies: Mutex::new(replies.into()), seen: Arc::default(), delta_chars: None };
     let agent = Agent::new(Box::new(Priced(fake)), Box::new(QuickJs));
     let task = Task { prompt: "do the task", project_root: h.path(), config: &config, session: true };
     let report = agent.run(&task, &AtomicBool::new(false), &mut |_| {});
@@ -1682,4 +1699,105 @@ fn a_secret_at_the_cut_of_a_plain_catalogs_text_never_reaches_the_prompt() {
     let prompt: String = run.requests[0].system.iter().map(|b| b.text.as_str()).collect();
     assert!(prompt.contains("xxxx[redacted]"), "the description is in the prompt");
     assert!(!prompt.contains("SECRET-TOK"), "a fragment of the secret reached the prompt");
+}
+
+const KEY_ACTIVE: &str = "sk-active-0123456789";
+const KEY_OTHER: &str = "or-other-9876543210";
+
+/// A harness whose redactor knows two provider credentials, as ader does when both are set.
+fn two_keys() -> Harness {
+    let mut h = Harness::new();
+    h.redactor = Some(Redactor::with_credentials([], [KEY_ACTIVE.to_owned(), KEY_OTHER.to_owned()]));
+    h
+}
+
+fn everything(run: &Run, h: &Harness) -> String {
+    let mut all = format!("{:?}{:?}", run.requests, run.events);
+    all += &format!("{:?}", run.report);
+    all += &fs::read_to_string(run.report.session_path.as_ref().unwrap()).unwrap();
+    if let Ok(audit) = fs::read_to_string(h.path().join(".ader/audit.jsonl")) {
+        all += &audit;
+    }
+    all
+}
+
+#[test]
+fn a_credential_in_the_user_prompt_never_reaches_the_provider_or_the_logs() {
+    let mut h = two_keys();
+    h.prompt = format!("use {KEY_ACTIVE} and also {KEY_OTHER} please");
+    let run = h.run(vec![ok(done("fine"))]);
+    let Message::User { text, .. } = &run.requests[0].messages[0] else { panic!("first message") };
+    assert_eq!(text, "use [redacted] and also [redacted] please");
+    let all = everything(&run, &h);
+    assert!(!all.contains(KEY_ACTIVE) && !all.contains(KEY_OTHER), "{all}");
+}
+
+#[test]
+fn a_script_replayed_in_a_later_request_is_masked() {
+    let h = two_keys();
+    let code = format!("const k = '{KEY_OTHER}'; return 1");
+    let run = h.run(vec![ok(script("t1", &code)), ok(done("done"))]);
+    assert_eq!(run.report.exit, Exit::Ok, "{:?}", run.report);
+    for req in &run.requests {
+        let sent = format!("{:?}", req.messages);
+        assert!(!sent.contains(KEY_OTHER), "{sent}");
+    }
+    assert!(format!("{:?}", run.requests[1].messages).contains("[redacted]"));
+    let all = everything(&run, &h);
+    assert!(!all.contains(KEY_OTHER), "{all}");
+}
+
+#[test]
+fn streamed_text_and_the_final_answer_mask_a_key_split_across_deltas() {
+    let mut h = two_keys();
+    h.delta_chars = Some(3);
+    let text = format!("The key is {KEY_ACTIVE}, and {KEY_OTHER} too.");
+    let run = h.run(vec![ok(done(&text))]);
+    let deltas: Vec<&str> = run
+        .events
+        .iter()
+        .filter_map(|e| if let Event::TextDelta(t) = e { Some(t.as_str()) } else { None })
+        .collect();
+    assert_eq!(deltas.concat(), "The key is [redacted], and [redacted] too.");
+    for d in &deltas {
+        assert!(!d.contains("sk-active") && !d.contains("or-other"), "{d}");
+    }
+    assert_eq!(run.report.final_text, "The key is [redacted], and [redacted] too.");
+    let all = everything(&run, &h);
+    assert!(!all.contains(KEY_ACTIVE) && !all.contains(KEY_OTHER), "{all}");
+}
+
+#[test]
+fn a_provider_error_echoing_another_providers_key_is_masked_in_the_report_and_the_log() {
+    let h = two_keys();
+    let run = h.run(vec![Err(LlmError::Stream(format!("upstream said: bad token {KEY_OTHER}")))]);
+    assert_eq!(run.report.exit, Exit::Error);
+    let error = run.report.error.as_deref().unwrap();
+    assert!(error.contains("[redacted]") && !error.contains(KEY_OTHER), "{error}");
+    let all = everything(&run, &h);
+    assert!(!all.contains(KEY_OTHER), "{all}");
+}
+
+#[test]
+fn script_events_and_the_budget_text_are_masked() {
+    let mut h = two_keys();
+    h.config.budget.tokens = 50;
+    let code = format!("throw new Error('{KEY_OTHER}')");
+    let run = h.run(vec![ok(response(
+        &format!("last words {KEY_ACTIVE}"),
+        vec![tool_use("t1", "codemode", json!({ "code": code }))],
+        StopReason::ToolUse,
+        usage(100, 10),
+    ))]);
+    assert_eq!(run.report.exit, Exit::BudgetExceeded);
+    assert!(!run.report.final_text.contains(KEY_ACTIVE), "{}", run.report.final_text);
+    let all = everything(&run, &h);
+    assert!(!all.contains(KEY_ACTIVE) && !all.contains(KEY_OTHER), "{all}");
+    // A script that ran: its start, host calls and end events.
+    let h = two_keys();
+    let code = format!("await tools.fs.read({{ path: '{KEY_OTHER}.txt' }})");
+    let run = h.run(vec![ok(script("t1", &code)), ok(done("done"))]);
+    assert!(run.events.iter().any(|e| matches!(e, Event::ScriptFinished { .. })));
+    let all = everything(&run, &h);
+    assert!(!all.contains(KEY_OTHER), "{all}");
 }

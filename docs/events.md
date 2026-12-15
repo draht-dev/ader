@@ -38,18 +38,23 @@ Notes:
 
 - `host_call` events of a script are written when the script ends, just before its
   `script_end`, in call order. They are not live: a long `exec` shows up after the script.
-- Redaction. `host_call.args` and script errors use the same redaction as the audit log and the
-  session log. `text_delta`, `final_answer` and provider error messages are the model's and the
-  provider's own text; as in text mode, they are not filtered.
+- Redaction. One rule for every event: each configured provider credential (all provider variables ader
+  read, not only the active provider's) is replaced by `[redacted]` in every string of every event,
+  including `text_delta`, `final_answer`, `script_start`/`script_end`, `warning` and errors. `host_call.args` and
+  script errors also use the redaction of the audit log. A key split across `text_delta` events is masked:
+  ader holds back the last bytes of a streaming text until they cannot start a key, so a delta can arrive
+  later than the model wrote it, and the held-back bytes are flushed at the end of the response. Field names
+  are never redacted.
 - Usage. Unknown is not 0: a count the provider did not report is `null` in `turn.usage` and
   `task_end.usage`, as in the session log (OpenAI reports no cache writes, so `cache_write` is `null`;
-  a server without usage gives four `null`; a call with only a total gives four `null`). A measured zero stays `0`.
+  a server without usage gives four `null`; a call with only a total gives four `null`; Anthropic's `cache_read` and `cache_write` are `null` when the API left that count out). A measured zero stays `0`.
   A total is `null` as soon as one response of the task left that field unknown. A task that ran no model call
   (a startup failure inside rpc) reports zeros: nothing was left unmeasured.
 - Provider errors. `error.message`, `script_end.error` and the session log have the configured provider
   credentials (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`,
-  `OPENAI_COMPAT_API_KEY`, as set and trimmed) replaced by `[redacted]`, wherever they occur and whatever
-  their length (at least 4 bytes; ader refuses to start with a shorter key for the active provider).
+  `OPENAI_COMPAT_API_KEY`, as set and trimmed) replaced by `[redacted]`, wherever they occur (a key must be at
+  least 16 bytes; ader refuses to start with a shorter key for the active provider, and a keyless local server
+  leaves the variable unset).
 - `time` is when the record was written, not when the call began.
 - Paths in records (`task_end.session`, `get_state.projectRoot`) are JSON strings; bytes that are not valid UTF-8 are replaced by U+FFFD.
 

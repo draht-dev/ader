@@ -11,13 +11,14 @@ pub const MARKER: &str = "[redacted]";
 
 /// Secrets shorter than this are ignored: redacting short strings would mangle ordinary text.
 /// This holds for the heuristic secrets (any variable named like a key); a provider credential
-/// has its own, lower minimum.
+/// has its own minimum.
 const MIN_SECRET_BYTES: usize = 8;
 
-/// A provider credential of at least this many bytes is masked exactly, whatever its length.
-/// Shorter values would mask common text; ader refuses to start with such a key for the active
-/// provider (see `ader_llm`), so this limit never lets one through.
-pub const MIN_CREDENTIAL_BYTES: usize = 4;
+/// A provider credential of at least this many bytes is masked exactly. A real key is longer; a
+/// shorter value would mask ordinary words and could equal a field name of ader's own records.
+/// ader refuses to start with a shorter key for the active provider (`MIN_KEY_BYTES` in
+/// `ader_llm`, which must equal this; the cli tests check both).
+pub const MIN_CREDENTIAL_BYTES: usize = 16;
 
 /// The variables the providers read their credential from (`crates/llm/src/provider.rs`).
 pub const CREDENTIAL_VARS: [&str; 5] = [
@@ -142,6 +143,28 @@ impl Redactor {
                 || n.as_f64().is_some_and(|f| self.contains_secret(&js_number_text(f))))
     }
 
+    /// Redacts the string values inside `value` and nothing else: object keys, numbers and the
+    /// shape stay as they are. For records whose field names are ader's own (the session log),
+    /// where renaming a field because a secret equals its name would corrupt the record.
+    pub fn redact_strings(&self, value: &mut Value) {
+        if self.secrets.is_empty() {
+            return;
+        }
+        let mut stack = vec![value];
+        while let Some(node) = stack.pop() {
+            match node {
+                Value::String(s) => {
+                    if let Cow::Owned(redacted) = self.redact_str(s) {
+                        *s = redacted;
+                    }
+                }
+                Value::Array(items) => stack.extend(items.iter_mut()),
+                Value::Object(map) => stack.extend(map.values_mut()),
+                _ => {}
+            }
+        }
+    }
+
     /// Redacts every string inside `value`, object keys included, and every number whose text
     /// contains a secret (it becomes the string [`MARKER`]). Iterative: a value of any depth is safe.
     /// Keys that become equal replace one another; see [`Redactor::redact_value_checked`].
@@ -188,6 +211,59 @@ impl Redactor {
         } else {
             Ok(())
         }
+    }
+}
+
+/// Masks streamed text. A secret can arrive split over several deltas, so the last
+/// `max_secret_len() - 1` bytes are held back until more text (or [`StreamMasker::finish`])
+/// shows whether they start a secret.
+pub struct StreamMasker<'a> {
+    redactor: &'a Redactor,
+    pending: String,
+}
+
+impl<'a> StreamMasker<'a> {
+    pub fn new(redactor: &'a Redactor) -> Self {
+        Self { redactor, pending: String::new() }
+    }
+
+    /// The part of the text so far that can no longer change, masked.
+    pub fn push(&mut self, delta: &str) -> String {
+        self.pending.push_str(delta);
+        let hold = self.redactor.max_secret_len().saturating_sub(1);
+        let mut cut = self.pending.len().saturating_sub(hold);
+        while !self.pending.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        // An occurrence that starts before the cut is complete (it would have to start at or after
+        // the cut to need more text), but may end after it: keep it whole.
+        while let Some(end) = self.straddling(cut) {
+            cut = end;
+        }
+        self.take(cut)
+    }
+
+    /// Everything still held back, masked. The stream is over.
+    pub fn finish(&mut self) -> String {
+        self.take(self.pending.len())
+    }
+
+    /// End of an occurrence that starts before `cut` and ends after it.
+    fn straddling(&self, cut: usize) -> Option<usize> {
+        self.redactor
+            .secrets
+            .iter()
+            .flat_map(|s| self.pending.match_indices(s.as_str()))
+            .map(|(at, m)| (at, at + m.len()))
+            .filter(|&(start, end)| start < cut && end > cut)
+            .map(|(_, end)| end)
+            .max()
+    }
+
+    fn take(&mut self, cut: usize) -> String {
+        let rest = self.pending.split_off(cut);
+        let head = std::mem::replace(&mut self.pending, rest);
+        self.redactor.redact_str(&head).into_owned()
     }
 }
 
@@ -467,26 +543,86 @@ mod credential_tests {
 
     use super::*;
 
+    const KEY_A: &str = "sk-live-aaaaaaaaaaaa";
+    const KEY_B: &str = "or-live-bbbbbbbbbbbb";
+
     #[test]
-    fn a_configured_credential_is_masked_whatever_its_length() {
-        let r = Redactor::with_credentials([], ["abcd".to_owned(), "abcxyz".to_owned()]);
-        let mut v = json!({"a": "x abcxyz y abcd", "n": 5});
+    fn a_configured_credential_is_masked_from_the_minimum_length_on() {
+        assert_eq!(MIN_CREDENTIAL_BYTES, 16);
+        let sixteen = "k".repeat(16);
+        let fifteen = "k".repeat(15);
+        let r = Redactor::with_credentials([], [sixteen.clone(), fifteen.clone()]);
+        let mut v = json!({"a": format!("x {sixteen} y"), "n": 5});
         r.redact_value(&mut v);
-        assert_eq!(v, json!({"a": "x [redacted] y [redacted]", "n": 5}));
-        assert_eq!(r.redact_part(b"..abcxyz..", 0..10).unwrap(), b"..[redacted]..");
+        assert_eq!(v, json!({"a": "x [redacted] y", "n": 5}));
+        assert_eq!(r.redact_str(&fifteen), fifteen);
+        assert_eq!(r.redact_part(format!("..{sixteen}..").as_bytes(), 0..20).unwrap(), b"..[redacted]..");
     }
 
     #[test]
-    fn a_credential_under_the_minimum_is_not_masked_and_heuristic_secrets_keep_theirs() {
+    fn heuristic_secrets_keep_their_own_minimum() {
         let r = Redactor::with_credentials(["short".to_owned()], ["abc".to_owned()]);
         assert_eq!(r.redact_str("abc short"), "abc short");
-        assert_eq!(MIN_CREDENTIAL_BYTES, 4);
+    }
+
+    #[test]
+    fn redacting_strings_leaves_every_field_name_alone() {
+        // A secret that equals a field name of ader's own records must not rename the field.
+        let r = Redactor::new(["tool_use_id".to_owned(), "type".repeat(4)]);
+        let mut v =
+            json!({"type": "tool_result", "tool_use_id": "x tool_use_id y", "a": [{"tool_use_id": 1}]});
+        r.redact_strings(&mut v);
+        assert_eq!(
+            v,
+            json!({"type": "tool_result", "tool_use_id": "x [redacted] y", "a": [{"tool_use_id": 1}]})
+        );
+    }
+
+    fn streamed(r: &Redactor, deltas: &[&str]) -> (Vec<String>, String) {
+        let mut mask = StreamMasker::new(r);
+        let mut out: Vec<String> = deltas.iter().map(|d| mask.push(d)).collect();
+        out.push(mask.finish());
+        let all = out.concat();
+        (out, all)
+    }
+
+    #[test]
+    fn a_key_split_across_deltas_is_masked_at_every_split_point() {
+        let r = Redactor::with_credentials([], [KEY_A.to_owned(), KEY_B.to_owned()]);
+        let text = format!("use {KEY_A} and {KEY_B}, then {KEY_A}");
+        for at in 0..=text.len() {
+            if !text.is_char_boundary(at) {
+                continue;
+            }
+            let (parts, all) = streamed(&r, &[&text[..at], &text[at..]]);
+            assert_eq!(all, "use [redacted] and [redacted], then [redacted]", "split at {at}");
+            for part in &parts {
+                assert!(!part.contains("sk-live") && !part.contains("or-live"), "{part}");
+            }
+        }
+        // One byte at a time.
+        let bytes: Vec<String> = text.chars().map(String::from).collect();
+        let refs: Vec<&str> = bytes.iter().map(String::as_str).collect();
+        assert_eq!(streamed(&r, &refs).1, "use [redacted] and [redacted], then [redacted]");
+    }
+
+    #[test]
+    fn streamed_text_without_a_secret_is_unchanged_and_the_tail_is_flushed() {
+        let r = Redactor::with_credentials([], [KEY_A.to_owned()]);
+        let (parts, all) = streamed(&r, &["héllo wörld ", "☃ and a sk-live-aaa prefix"]);
+        assert_eq!(all, "héllo wörld ☃ and a sk-live-aaa prefix");
+        assert!(parts.last().is_some_and(|p| !p.is_empty()), "the held-back tail comes out at the end");
+        // Without secrets nothing is held back.
+        let none = Redactor::default();
+        let mut mask = StreamMasker::new(&none);
+        assert_eq!(mask.push("abc"), "abc");
+        assert_eq!(mask.finish(), "");
     }
 
     #[test]
     fn credentials_come_from_the_provider_variables_with_their_trimmed_form() {
         let vars = [
-            ("OPENAI_API_KEY", " abcxyz\n"),
+            ("OPENAI_API_KEY", " sk-live-aaaaaaaaaaaa\n"),
             ("OPENAI_COMPAT_API_KEY", "xy"),
             ("OPENROUTER_BASE_URL", "http://127.0.0.1:1/v1"),
             ("PATH", "/bin"),
@@ -494,7 +630,7 @@ mod credential_tests {
         .map(|(k, v)| (k.into(), v.into()));
         let r = Redactor::with_credentials([], credential_values(vars.into_iter()));
         assert_eq!(
-            r.redact_str("a abcxyz b xy http://127.0.0.1:1/v1"),
+            r.redact_str("a sk-live-aaaaaaaaaaaa b xy http://127.0.0.1:1/v1"),
             "a [redacted] b xy http://127.0.0.1:1/v1"
         );
     }
