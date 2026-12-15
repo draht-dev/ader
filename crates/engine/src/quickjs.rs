@@ -855,57 +855,91 @@ fn probe_affordable(source_bytes: usize, time_left: Duration) -> bool {
 /// Whether the script that failed to compile (with `stack` as the error's trace) contains an
 /// `import`. Either the source is a module that imports something, which the real parser shows
 /// by asking the resolver, or it is not valid as a module for another reason (a top-level
-/// `return`, sloppy-mode syntax) and the script-mode error sits right after the `import` word.
+/// `return`, sloppy-mode syntax), the script-mode error sits right after an `import` word, and
+/// that statement on its own is a real import declaration.
 /// `export` alone or a hashbang line is not an import.
 ///
-/// The module is only declared: compiled, never evaluated, so no code runs and nothing is loaded.
+/// Modules are only declared: compiled, never evaluated, so no code runs and nothing is loaded.
 fn names_an_import(ctx: &Ctx<'_>, code: &str, stack: &str, modules: &NoModules) -> bool {
+    let (asked, declared) = declares_import(ctx, code, modules);
+    if asked {
+        return true;
+    }
+    if declared {
+        return false;
+    }
+    let Some(start) = import_before_error(code, stack) else { return false };
+    // A word in a comment or string is not an import: the statement alone has to be one.
+    let rest = &code[start..];
+    let line_end = rest.find(['\n', '\r', '\u{2028}', '\u{2029}']).unwrap_or(rest.len());
+    let semicolon = rest.find(';').map_or(rest.len(), |at| at + 1);
+    [line_end, semicolon].into_iter().any(|end| {
+        let mut end = end.min(PROBE_MAX_STATEMENT_BYTES.min(rest.len()));
+        while !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        declares_import(ctx, &rest[..end], modules).0
+    })
+}
+
+/// The longest statement tried as an import declaration.
+const PROBE_MAX_STATEMENT_BYTES: usize = 4096;
+
+/// Declares `code` as a module. Returns whether the resolver was asked (it holds an import) and
+/// whether the module parsed at all.
+fn declares_import(ctx: &Ctx<'_>, code: &str, modules: &NoModules) -> (bool, bool) {
     modules.asked.store(false, Ordering::SeqCst);
     let declared = Module::declare(ctx.clone(), "import-probe", code).is_ok();
     // A failed compile leaves its exception pending.
     drop(ctx.catch());
     // Declaring resolves the module's imports after parsing it, and the resolver refuses.
-    if modules.asked.load(Ordering::SeqCst) {
-        return true;
-    }
-    !declared && error_follows_import(code, stack)
+    (modules.asked.load(Ordering::SeqCst), declared)
 }
 
-/// Whether the error at the position in `stack` is the token right after a standalone `import`
-/// word: an identifier, `{`, `*` or a string.
-fn error_follows_import(code: &str, stack: &str) -> bool {
-    let Some((line, column)) = position_from_stack(stack) else { return false };
+/// Byte offset of the standalone `import` word that the error at the position in `stack` follows
+/// directly: the error is on an identifier, `{`, `*` or a string. QuickJS counts columns in bytes.
+fn import_before_error(code: &str, stack: &str) -> Option<usize> {
+    let (line, column) = position_from_stack(stack)?;
     // The script sits behind `(async () => {` on its first line.
-    let column = if line == 1 { column.saturating_sub(WRAPPER_PREFIX_CHARS) } else { column };
-    let Some(column) = column.checked_sub(1) else { return false };
-    let chars: Vec<char> = code.chars().collect();
-    let mut at = 0;
+    let column = if line == 1 { column.checked_sub(WRAPPER_PREFIX_BYTES)? } else { column };
+    let column = usize::try_from(column.checked_sub(1)?).ok()?;
+    let bytes = code.as_bytes();
+    let mut line_start = 0;
     let mut current = 1;
+    let mut at = 0;
     while current < line {
-        match chars.get(at) {
-            None => return false,
-            Some('\r') if chars.get(at + 1) == Some(&'\n') => {
+        match bytes.get(at)? {
+            b'\r' if bytes.get(at + 1) == Some(&b'\n') => {
+                at += 2;
+                current += 1;
+            }
+            b'\n' | b'\r' => {
                 at += 1;
                 current += 1;
             }
-            Some('\n' | '\r' | '\u{2028}' | '\u{2029}') => current += 1,
-            Some(_) => {}
+            // U+2028 and U+2029 are `E2 80 A8` and `E2 80 A9`.
+            0xe2 if bytes.get(at + 1) == Some(&0x80) && matches!(bytes.get(at + 2), Some(0xa8 | 0xa9)) => {
+                at += 3;
+                current += 1;
+            }
+            _ => at += 1,
         }
-        at += 1;
+        line_start = at;
     }
-    let at = at + column as usize;
-    let Some(&token) = chars.get(at) else { return false };
+    let at = line_start.checked_add(column)?;
+    let token = code.get(at..)?.chars().next()?;
     if !(token.is_alphabetic() || matches!(token, '_' | '$' | '{' | '*' | '"' | '\'')) {
-        return false;
+        return None;
     }
-    let before: String = chars[..at].iter().collect();
-    let before = before.trim_end();
-    let Some(head) = before.strip_suffix("import") else { return false };
-    !head.chars().next_back().is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))
+    let before = code[..at].trim_end();
+    let head = before.strip_suffix("import")?;
+    let standalone =
+        !head.chars().next_back().is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'));
+    standalone.then_some(head.len())
 }
 
 /// `(async () => {`, which the script is wrapped in.
-const WRAPPER_PREFIX_CHARS: u32 = 14;
+const WRAPPER_PREFIX_BYTES: u32 = 14;
 
 /// Line and column (both 1-based) of the first script frame in a QuickJS stack.
 fn position_from_stack(stack: &str) -> Option<(u32, u32)> {
@@ -1460,14 +1494,18 @@ mod tests {
 
     #[test]
     fn the_error_position_rule_needs_a_standalone_import_before_the_token() {
-        // Line 1 is shifted by the wrapper; later lines are not.
+        // Columns are bytes: `é` is two.
         let at = |line: u32, column: u32| format!("    at script:{line}:{column}\n");
-        assert!(error_follows_import("import fs from 'a'; return 1", &at(1, 22)));
-        assert!(error_follows_import("x;\n  import {a} from 'a'", &at(2, 10)));
-        assert!(error_follows_import("x;\r\nimport 'a'", &at(2, 8)));
-        assert!(!error_follows_import("x.import fs", &at(1, 22)));
-        assert!(!error_follows_import("reimport fs", &at(1, 21)));
-        assert!(!error_follows_import("import fs", ""));
-        assert!(!error_follows_import("let = ;", &at(1, 20)));
+        assert!(import_before_error("text('é'); import fs from 'a'; return 1", &at(1, 34)).is_some());
+        assert!(import_before_error("text('é'); import fs from 'a'; return 1", &at(1, 33)).is_none());
+        assert!(import_before_error("a\u{2028}text('😀');import fs from 'a'", &at(2, 21)).is_some());
+        // Line 1 is shifted by the wrapper; later lines are not.
+        assert!(import_before_error("import fs from 'a'; return 1", &at(1, 22)).is_some());
+        assert!(import_before_error("x;\n  import {a} from 'a'", &at(2, 10)).is_some());
+        assert!(import_before_error("x;\r\nimport 'a'", &at(2, 8)).is_some());
+        assert!(import_before_error("x.import fs", &at(1, 22)).is_none());
+        assert!(import_before_error("reimport fs", &at(1, 21)).is_none());
+        assert!(import_before_error("import fs", "").is_none());
+        assert!(import_before_error("let = ;", &at(1, 20)).is_none());
     }
 }

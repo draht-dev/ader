@@ -1746,3 +1746,61 @@ fn export_only_and_hashbang_scripts_keep_their_own_error() {
         assert!(!has_import_hint(source), "{source:?}");
     }
 }
+
+/// Every import form behind every kind of preceding statement, with a `return` that makes the
+/// source invalid as a module. Non-ASCII text before the import shifts QuickJS's byte columns.
+#[test]
+fn imports_after_other_statements_and_non_ascii_text_get_the_hint() {
+    let imports = [
+        "import fs from 'node:fs';",
+        "import { a } from 'x';",
+        "import * as m from 'y';",
+        "import 'z';",
+        "import d, { e } from 'w';",
+        "import fs from \"node:fs/promises\"\n",
+        "import {\n  a,\n  b\n} from 'x';\n",
+    ];
+    let before = [
+        "",
+        "text(1);",
+        "const a = 1;\n",
+        "// c\n",
+        "/* c */ ",
+        "let x = `t`;",
+        "function f() {}\n",
+        "if (a) { b(); }\n",
+        "const re = /x/g;",
+        "text('é');",
+        "text('😀');",
+        "text('日本');",
+        "text('𠮷');",
+        "const s = 'ünï' + 'çödé';\r\n",
+        "/* é */ // 😀\n",
+    ];
+    for import in imports {
+        for prefix in before {
+            let source = format!("{prefix}{import} return 1;");
+            assert!(has_import_hint(&source), "{source:?}");
+        }
+    }
+}
+
+/// A comment that ends in the word `import` is not an import, and the real error stays.
+#[test]
+fn a_comment_that_mentions_import_does_not_hide_the_real_error() {
+    for source in [
+        "const options = {\n  header: true // CSV import\n  delimiter: \",\"\n};",
+        "const o = {\n  a: 1 // the import\n  b: 2\n};",
+        "const o = {\n  a: 1, // import\n  b: 2 c: 3\n};",
+        "text(1) // import\nfoo bar",
+        "const x = [1 // import\n 2];",
+        "/* import */ const o = { a: 1 // import\n b: 2 };",
+        "const o = { a: 1 // import\r\n b: 2 };",
+        "const o = { é: 1 // import\n b: 2 };",
+        "const o = { a: 1 // import\n \"b\": 2 };",
+    ] {
+        let error = failure(source);
+        assert_eq!(error.kind, ErrorKind::Syntax, "{source:?}");
+        assert!(!error.message.contains("not Node"), "{source:?}: {error:?}");
+    }
+}
