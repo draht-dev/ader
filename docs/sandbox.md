@@ -286,6 +286,7 @@ covers it minus the protected ones (`crates/tools/src/sandbox.rs`).
   above all the project root: `touch new-file` in the root fails. When a program fails with a
   permission error the result has a `sandbox_hint` saying to create the directory once with
   `tools.fs.write` (for example `target/.keep`), which is not sandboxed.
+* **Protected paths are searched too.** The scan starts from what git says about every write root, including repositories *above* it (a nested repo at `packages/app` with `core.hooksPath` inside a root `packages/app/work`), and a write root that is itself a protected path is not granted. The walk descends into git-configured directories only to find planted protected names (nothing there is granted), and the repeated walk keeps the names of the first.
 * **A program can create a protected name** (`sub/.git`, `sub/ader.toml`) in a directory that
   has none, because Landlock cannot forbid a name. This is *detection after the fact*, and weaker
   than staging: after the call ader inspects the write roots exhaustively (not the grants: every
@@ -301,7 +302,7 @@ covers it minus the protected ones (`crates/tools/src/sandbox.rs`).
   lack it (only directories owned by the running user, through descriptors opened without
   following symlinks), removes the names, and sets those directories back to the mode the program
   left, so nothing else changes. If the inspection or removal still cannot complete (a directory
-  of another owner, the entry budget), the call fails with a `Violation` and is never reported as
+  of another owner), the call fails with a `Violation` and is never reported as
   a success. After a cancel the call fails anyway, so a cleanup failure there is not reported.
 * Search cost is paid on every call (see below). Symlinks are not granted; their targets follow
   the rules for the target. The scratch directory is the one writable place below `.ader`.

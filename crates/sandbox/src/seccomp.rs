@@ -84,13 +84,16 @@ fn condition(
     SeccompCondition::new(arg, len, op, value).map_err(|e| e.to_string())
 }
 
-fn program(rules: Rules, errno: i32) -> Result<BpfProgram, String> {
+/// `x32` makes the program answer every x32 number as well; only the first of the installed
+/// filters does, so that the result is that filter's error and not the other's (the kernel
+/// would pick one of two different errors).
+fn program(rules: Rules, errno: i32, x32: bool) -> Result<BpfProgram, String> {
     let arch = TargetArch::try_from(std::env::consts::ARCH).map_err(|e| format!("seccomp: {e}"))?;
     let errno = u32::try_from(errno).map_err(|e| e.to_string())?;
     let filter = SeccompFilter::new(rules, SeccompAction::Allow, SeccompAction::Errno(errno), arch)
         .map_err(|e| e.to_string())?;
     let bpf = BpfProgram::try_from(filter).map_err(|e| e.to_string())?;
-    Ok(deny_x32(bpf, errno))
+    Ok(if x32 { deny_x32(bpf, errno) } else { bpf })
 }
 
 /// On x86-64 the x32 ABI shares `AUDIT_ARCH_X86_64` with the native one and marks its calls with
@@ -143,8 +146,8 @@ pub fn apply(net: Net) -> Result<(), String> {
     eperm.insert(libc::SYS_clone, by_flag);
 
     let enosys: Rules = UNIMPLEMENTED.iter().map(|nr| (*nr, Vec::new())).collect();
-    for (rules, errno) in [(eperm, libc::EPERM), (enosys, libc::ENOSYS)] {
-        let bpf = program(rules, errno)?;
+    for (rules, errno, x32) in [(eperm, libc::EPERM, true), (enosys, libc::ENOSYS, false)] {
+        let bpf = program(rules, errno, x32)?;
         apply_filter(&bpf).map_err(|e| format!("seccomp: {e}"))?;
     }
     Ok(())
@@ -182,7 +185,7 @@ mod tests {
     fn x32_numbers_of_denied_calls_do_not_fall_through_to_allow() {
         let mut rules: Rules = BTreeMap::new();
         rules.insert(libc::SYS_ptrace, Vec::new());
-        let bpf = program(rules, libc::EPERM).unwrap();
+        let bpf = program(rules, libc::EPERM, true).unwrap();
         let errno = 0x0005_0000 | u32::try_from(libc::EPERM).unwrap();
         let native = u32::try_from(libc::SYS_ptrace).unwrap();
         let arch = 0xc000_003e; // AUDIT_ARCH_X86_64
@@ -190,5 +193,10 @@ mod tests {
         assert_eq!(run(&bpf, native | 0x4000_0000, arch), errno, "the same call through the x32 ABI");
         assert_eq!(run(&bpf, 0x4000_0000 | 39, arch), errno, "an x32 call that is not on the list at all");
         assert_eq!(run(&bpf, u32::try_from(libc::SYS_getpid).unwrap(), arch), 0x7fff_0000, "native getpid");
+        // The second installed filter leaves x32 numbers to the first, so the answer is its error.
+        let mut other: Rules = BTreeMap::new();
+        other.insert(libc::SYS_clone3, Vec::new());
+        let enosys = program(other, libc::ENOSYS, false).unwrap();
+        assert_eq!(run(&enosys, 0x4000_0000 | 39, arch), 0x7fff_0000);
     }
 }

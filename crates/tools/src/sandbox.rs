@@ -281,14 +281,15 @@ impl SandboxRuntime {
     }
 
     fn call_dir(&self) -> Result<(PathBuf, File), HostError> {
-        self.reclaim_stale();
         let fail = |e: std::io::Error| {
             HostError::new(format!(
                 "exec: cannot create the staging directory in {}: {e}",
                 self.stage_root.display()
             ))
         };
+        // Checked before anything is read from it, let alone deleted.
         ensure_stage_root(&self.stage_root).map_err(fail)?;
+        self.reclaim_stale();
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
         let n = self.seq.fetch_add(1, Ordering::Relaxed);
         let id = format!("{}-{n}-{nanos}", std::process::id());
@@ -738,7 +739,22 @@ fn protected_name(name: &OsStr) -> bool {
 /// that cannot be listed) `incomplete` says why and nothing unexamined is granted.
 pub fn scan(sb: &Sandbox, roots: &[PathBuf], budget: usize, check_links: bool) -> Scan {
     let env = |name: &str| env::var_os(name);
-    let initial = gitconfig::collect_for(sb, &sb.root().join(".ader-scan"), &env);
+    let mut initial = gitconfig::collect_for(sb, &sb.root().join(".ader-scan"), &env);
+    // What git says about a write root includes the repositories above it, between the project
+    // root and the root itself (their hooks directories, included configs).
+    for root in roots {
+        let above = gitconfig::collect_for(sb, &root.join(".ader-scan"), &env);
+        for d in above.dirs {
+            if !initial.dirs.contains(&d) {
+                initial.dirs.push(d);
+            }
+        }
+        for f in above.files {
+            if !initial.files.contains(&f) {
+                initial.files.push(f);
+            }
+        }
+    }
     // A nested repository is only found when the walk reaches its `.git`; what was granted
     // before that (a sibling that its config names as hooks directory) is stale. So the walk is
     // repeated with everything the first one learned. The second finds nothing new: it looks
@@ -756,7 +772,15 @@ pub fn scan(sb: &Sandbox, roots: &[PathBuf], budget: usize, check_links: bool) -
     let first = pass(initial.clone());
     let grew = first.git.dirs.iter().any(|d| !initial.dirs.contains(d))
         || first.git.files.iter().any(|f| !initial.files.contains(f));
-    let Walk { git, mut out, links, .. } = if grew { pass(first.git) } else { first };
+    let Walk { git, mut out, links, .. } = if grew {
+        let seen = first.out.names;
+        let mut second = pass(first.git);
+        // What the first walk found stays found, wherever the second one no longer looks.
+        second.out.names.extend(seen);
+        second
+    } else {
+        first
+    };
     // A file with links that lie outside what was searched can be changed through them, and
     // Landlock cannot tell. Fail closed.
     for (path, nlink, seen) in links.into_iter().flat_map(HashMap::into_values) {
@@ -826,6 +850,11 @@ impl Walk<'_> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
             Err(e) => return self.incomplete(format!("cannot examine {}: {e}", dir.display())),
         };
+        // A write root that is itself a protected path (an empty hooks directory that another
+        // root's repository names) is not granted. Below a root this is checked per entry.
+        if self.denied == 0 && self.inside_git(dir) {
+            return Vec::new();
+        }
         if !meta.is_dir() {
             if protected_name(dir.file_name().unwrap_or_default()) {
                 self.out.names.insert(dir.to_owned());
@@ -885,6 +914,13 @@ impl Walk<'_> {
                 whole = false;
             } else if self.inside_git(&path) {
                 whole = false;
+                // Not granted, but a program may plant a protected name in there too: the names
+                // are recorded (nothing of it is granted or counted).
+                if kind.is_dir() {
+                    self.denied += 1;
+                    let _ = self.split(&path, false);
+                    self.denied -= 1;
+                }
             } else if kind.is_dir() {
                 let sub = self.split(&path, false);
                 if sub.len() == 1 && sub[0] == path {

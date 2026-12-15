@@ -637,3 +637,102 @@ fn a_staging_root_that_is_a_symbolic_link_is_not_used_and_not_changed() {
         assert_eq!((mode, fs::read_dir(real.path()).unwrap().count()), (0o755, 0));
     });
 }
+
+// ---- review round 5: ancestor repositories, protected roots, order, planted sibling repos ----
+
+#[test]
+fn a_nested_repository_above_a_narrow_write_root_still_protects_its_hooks() {
+    landlock_only(|| {
+        let f = Fixture::new();
+        fs::create_dir_all(f.root().join("packages/app/.git")).unwrap();
+        fs::create_dir_all(f.root().join("packages/app/work/hooks")).unwrap();
+        fs::write(f.root().join("packages/app/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(f.root().join("packages/app/.git/config"), "[core]\n\thooksPath = work/hooks\n").unwrap();
+        fs::write(f.root().join("packages/app/work/hooks/pre-commit"), "old\n").unwrap();
+        fs::write(f.root().join("packages/app/work/f.txt"), "old\n").unwrap();
+        let h =
+            host(f.root(), SandboxBackend::Landlock, |c| c.allow.write = vec!["packages/app/work".into()]);
+        let r = sh(&h, "echo ok > packages/app/work/f.txt; echo bad > packages/app/work/hooks/pre-commit");
+        assert_eq!(f.read("packages/app/work/f.txt"), "ok\n", "{r}");
+        assert_eq!(f.read("packages/app/work/hooks/pre-commit"), "old\n", "the hooks were writable: {r}");
+    });
+}
+
+#[test]
+fn an_empty_hooks_directory_that_is_a_write_root_of_its_own_is_not_granted() {
+    landlock_only(|| {
+        let f = Fixture::new();
+        fs::create_dir_all(f.root().join("src/tools/hooks")).unwrap();
+        fs::create_dir_all(f.root().join("src/vendor/.git")).unwrap();
+        fs::write(f.root().join("src/vendor/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(f.root().join("src/vendor/.git/config"), "[core]\n\thooksPath = ../tools/hooks\n").unwrap();
+        let h = host(f.root(), SandboxBackend::Landlock, |c| {
+            c.allow.write = vec!["src/tools/hooks".into(), "src/vendor".into()];
+        });
+        let r = sh(&h, "echo bad > src/tools/hooks/pre-commit");
+        assert!(
+            !f.root().join("src/tools/hooks/pre-commit").exists(),
+            "the hooks directory was writable: {r}"
+        );
+    });
+}
+
+#[test]
+fn a_symlinked_staging_root_is_refused_before_anything_in_it_is_reclaimed() {
+    landlock_only(|| {
+        let real = TempDir::new().unwrap();
+        let job = real.path().join("call-1-0-0");
+        fs::create_dir_all(job.join("upper-0")).unwrap();
+        fs::write(job.join("lock"), "").unwrap();
+        fs::set_permissions(&job, fs::Permissions::from_mode(0o755)).unwrap();
+        let holder = TempDir::new().unwrap();
+        let link = holder.path().join("stage");
+        std::os::unix::fs::symlink(real.path(), &link).unwrap();
+        let f = Fixture::new();
+        let h = host(f.root(), SandboxBackend::Landlock, |_| {}).with_stage_root(link);
+        assert!(run(&h, "true").is_err());
+        assert!(job.join("lock").exists(), "a job was reclaimed through the link");
+        assert_eq!(fs::metadata(&job).unwrap().permissions().mode() & 0o777, 0o755);
+    });
+}
+
+/// A planted repository that names a sibling directory as its hooks directory must not hide
+/// what is planted in that sibling. Listing order is undefined, so there are many pairs.
+fn sibling_pairs() -> (String, usize) {
+    let mut script = String::from("P=$(pwd); ");
+    let n = 16;
+    for i in 0..n {
+        script.push_str(&format!(
+            "mkdir -p src/hk{i} src/repo{i}/.git && echo x > src/repo{i}/.git/HEAD && \
+             printf '[core]\\n\\thooksPath = %s/src/hk{i}\\n' \"$P\" > src/repo{i}/.git/config && \
+             mkdir src/hk{i}/.git; "
+        ));
+    }
+    (script, n)
+}
+
+fn siblings_clean(root: &Path, n: usize) -> bool {
+    (0..n).all(|i| {
+        !root.join(format!("src/hk{i}/.git")).exists() && !root.join(format!("src/repo{i}/.git")).exists()
+    })
+}
+
+#[test]
+fn protected_names_planted_in_a_hooks_directory_that_a_planted_repository_names_are_removed() {
+    landlock_only(|| {
+        let (script, n) = sibling_pairs();
+        let f = Fixture::new();
+        let h = host(f.root(), SandboxBackend::Landlock, |_| {});
+        // Normal exit.
+        let e = violation(run(&h, &script), "protected");
+        assert!(siblings_clean(f.root(), n), "after an exit: {e:?}");
+        // Timeout and cancel.
+        let text = format!("{script} sleep 30");
+        let r = call(&h, json!({"cmd": "sh", "args": ["-c", text.clone()], "timeout_s": 2}));
+        assert!(r.is_err(), "{r:?}");
+        assert!(siblings_clean(f.root(), n), "after a timeout");
+        let e = run_cancelled(&h, &text, Duration::from_millis(1500)).unwrap_err();
+        assert!(e.message.contains("cancelled"), "{e:?}");
+        assert!(siblings_clean(f.root(), n), "after a cancel");
+    });
+}
