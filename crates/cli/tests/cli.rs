@@ -1107,3 +1107,59 @@ fn many_short_shutdowns_behind_a_blocked_task_are_all_answered() {
     assert_eq!(acked, 192);
     assert_eq!(code, Some(0));
 }
+
+/// One run of the blocked-output fixture: `get_state` answers (about 4 KB each) fill the stdout
+/// pipe while nobody reads it, `input` is then written in one go, and everything is drained.
+fn blocked_round(parent: &Path, root: &Path, input: &[u8]) -> (Vec<Value>, Option<i32>) {
+    let api = mock(vec![]);
+    let (child, mut stdin) = rpc_unread(parent, &api, Some(root));
+    let mut first = String::new();
+    for n in 0..20 {
+        first.push_str(&format!("{{\"id\":\"g{n}\",\"type\":\"get_state\"}}\n"));
+    }
+    stdin.write_all(first.as_bytes()).unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(std::time::Duration::from_millis(100));
+    stdin.write_all(input).unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(std::time::Duration::from_millis(100));
+    drain(child)
+}
+
+fn acked(lines: &[Value]) -> Vec<&str> {
+    lines.iter().filter(|v| v["command"] == "shutdown").map(|v| v["id"].as_str().unwrap()).collect()
+}
+
+#[test]
+fn shutdowns_inside_one_buffer_are_never_lost_across_many_runs() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = deep_root(parent.path());
+    let mut batch = String::from("{\"id\":\"s1\",\"type\":\"shutdown\"}\n");
+    for n in 0..20 {
+        batch.push_str(&format!("{{\"id\":\"h{n}\",\"type\":\"get_state\"}}\n"));
+    }
+    batch.push_str("{\"id\":\"s2\",\"type\":\"shutdown\"}\n");
+    for round in 0..25 {
+        let (lines, code) = blocked_round(parent.path(), &root, batch.as_bytes());
+        assert_eq!((acked(&lines), code), (vec!["s1", "s2"], Some(0)), "round {round}");
+    }
+}
+
+#[test]
+fn a_shutdown_behind_thousands_of_blank_lines_in_the_next_buffer_is_never_lost() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = deep_root(parent.path());
+    // 16 KiB in one write: the first 8 KiB holds s1 padded with spaces, the second s2 and blank lines.
+    let s1 = "{\"id\":\"s1\",\"type\":\"shutdown\"}";
+    let s2 = "{\"id\":\"s2\",\"type\":\"shutdown\"}\n";
+    let mut input = format!("{}{s1}\n", " ".repeat(8192 - s1.len() - 1));
+    input.push_str(s2);
+    while input.len() < 16384 {
+        input.push_str(" \n");
+    }
+    assert_eq!(input.len(), 16384);
+    for round in 0..25 {
+        let (lines, code) = blocked_round(parent.path(), &root, input.as_bytes());
+        assert_eq!((acked(&lines), code), (vec!["s1", "s2"], Some(0)), "round {round}");
+    }
+}
