@@ -927,3 +927,100 @@ fn a_whitespace_only_answer_sends_no_final_answer_event() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert!(!types(&events(&out)).contains(&"final_answer"));
 }
+
+#[test]
+fn a_request_id_over_the_limit_is_a_parse_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = mock(vec![]);
+    let mut rpc = Rpc::start(dir.path(), &api);
+    let long = "i".repeat(1025);
+    rpc.send(&format!(r#"{{"id":"{long}","type":"abort"}}"#));
+    assert_eq!(rpc.until("a parse response", |v| v["command"] == "parse")["code"], "parse_error");
+    let fits = "i".repeat(1024);
+    rpc.send(&format!(r#"{{"id":"{fits}","type":"abort"}}"#));
+    assert_eq!(rpc.response(&fits)["success"], true);
+    let _ = rpc.finish();
+}
+
+#[test]
+fn many_pending_aborts_are_all_answered_once_the_task_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = mock(vec![script_reply("while (true) {}", 50)]);
+    let mut rpc = Rpc::start(dir.path(), &api);
+    rpc.send(r#"{"id":"p","type":"prompt","message":"spin"}"#);
+    rpc.until("script_start", |v| v["type"] == "script_start");
+    for n in 0..200 {
+        rpc.send(&format!(r#"{{"id":"a{n}","type":"abort"}}"#));
+    }
+    let answered = |rpc: &Rpc| rpc.seen.iter().filter(|v| v["command"] == "abort").count();
+    while answered(&rpc) < 200 {
+        rpc.until("an abort response", |v| v["command"] == "abort");
+    }
+    let first = rpc.seen.iter().find(|v| v["id"] == "a0" && v["command"] == "abort").unwrap();
+    assert_eq!(first["data"]["aborted"], true);
+    let _ = rpc.finish();
+}
+
+#[test]
+fn shutdowns_queued_behind_a_blocked_write_are_all_answered() {
+    use std::io::BufRead;
+    // A deep path makes every get_state response about 4 KB, so a few fill the stdout pipe.
+    let parent = tempfile::tempdir().unwrap();
+    let mut root = parent.path().to_path_buf();
+    for n in 0..18 {
+        root.push(format!("{n:02}{}", "d".repeat(200)));
+    }
+    fs::create_dir_all(&root).unwrap();
+    let api = mock(vec![]);
+    let mut child = with_mock(parent.path(), &api)
+        .args(["--mode", "rpc", "--no-session", "-C"])
+        .arg(&root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for n in 0..20 {
+        writeln!(stdin, r#"{{"id":"g{n}","type":"get_state"}}"#).unwrap();
+    }
+    writeln!(stdin, r#"{{"id":"s1","type":"shutdown"}}"#).unwrap();
+    writeln!(stdin, r#"{{"id":"s2","type":"shutdown"}}"#).unwrap();
+    stdin.flush().unwrap();
+    // Nobody reads stdout yet: ader is stuck writing while both shutdowns sit in its queue.
+    thread::sleep(std::time::Duration::from_millis(700));
+    let lines: Vec<Value> = std::io::BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map(|l| serde_json::from_str(&l.unwrap()).unwrap())
+        .collect();
+    let status = child.wait().unwrap();
+    let acked: Vec<&str> =
+        lines.iter().filter(|v| v["command"] == "shutdown").map(|v| v["id"].as_str().unwrap()).collect();
+    assert_eq!(acked, ["s1", "s2"], "{} lines", lines.len());
+    assert_eq!(status.code(), Some(0));
+}
+
+#[test]
+fn the_line_limit_ignores_the_line_end_and_covers_an_unterminated_last_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = mock(vec![]);
+    let mut rpc = Rpc::start(dir.path(), &api);
+    // Exactly 1 MiB of payload, then CRLF: accepted.
+    let head = r#"{"id":"x","type":"get_state","pad":""#;
+    let tail = r#""}"#;
+    let pad = "p".repeat(1024 * 1024 - head.len() - tail.len());
+    let payload = format!("{head}{pad}{tail}");
+    assert_eq!(payload.len(), 1024 * 1024);
+    let stdin = rpc.stdin.as_mut().unwrap();
+    stdin.write_all(payload.as_bytes()).unwrap();
+    stdin.write_all(b"\r\n").unwrap();
+    assert_eq!(rpc.response("x")["success"], true);
+    // Over the limit and never terminated: answered at EOF.
+    let stdin = rpc.stdin.as_mut().unwrap();
+    stdin.write_all(&vec![b'y'; 2 * 1024 * 1024]).unwrap();
+    drop(rpc.stdin.take());
+    let error = rpc.until("line_too_long", |v| v["command"] == "parse");
+    assert_eq!(error["code"], "line_too_long");
+    let out = rpc.finish();
+    assert_eq!(out.status.code(), Some(0));
+}

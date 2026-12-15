@@ -5,8 +5,8 @@ use std::io::{self, BufRead};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
@@ -25,6 +25,12 @@ pub const MAX_LINE_BYTES: usize = 1 << 20;
 /// Commands read ahead of the one being handled. When the queue is full the reader waits, so
 /// the rest stays in the pipe and the sender is held back.
 const QUEUE: usize = 16;
+/// Longest request id in bytes. Ids are echoed in responses, and the ones of `abort` and
+/// `shutdown` are kept until the task ends, so their size must be bounded.
+pub const MAX_ID_BYTES: usize = 1024;
+/// `abort` and `shutdown` requests waiting for an answer. At this many ader stops reading
+/// commands (they stay in the pipe) until the task ends and answers them.
+const MAX_DEFERRED: usize = 64;
 
 enum Msg {
     /// One line from stdin, without its line end.
@@ -73,8 +79,15 @@ pub struct Settings<'a> {
 
 pub fn serve(settings: &Settings<'_>) -> ExitCode {
     let (tx, rx) = mpsc::sync_channel(QUEUE);
+    // Complete lines the reader has handed over or is about to hand over; counted before the
+    // send, so that a shutdown can tell which commands were already received.
+    let read = Arc::new(AtomicU64::new(0));
+    let counter = read.clone();
     // Not scoped: it blocks on stdin, which may never close, so it is left to die with the process.
-    thread::spawn(move || read_commands(&tx));
+    thread::spawn(move || read_commands(&tx, &counter));
+    let mut received = 0u64;
+    // Set once the process is leaving: the number of lines to take in before it does.
+    let mut drain_until: Option<u64> = None;
 
     let state = Mutex::new(State::default());
     let mut stopping = Stopping::default();
@@ -87,11 +100,35 @@ pub fn serve(settings: &Settings<'_>) -> ExitCode {
                 task.cancel.store(true, Ordering::Relaxed);
             }
         }
-        let idle = lock(&state).running.is_none();
-        if idle && (signalled || stopping.eof || !stopping.shutdown.is_empty()) {
-            break;
+        let (idle, deferred) = {
+            let st = lock(&state);
+            (st.running.is_none(), st.abort_ids.len() + stopping.shutdown.len())
+        };
+        // Leaving: first answer what was already received (a `shutdown` that came just behind
+        // another must not be lost), but not what arrives from now on.
+        if idle && drain_until.is_none() && (signalled || stopping.eof || !stopping.shutdown.is_empty()) {
+            drain_until = Some(read.load(Ordering::SeqCst));
         }
-        let bytes = match recv(&rx) {
+        let next = match drain_until {
+            Some(target) if received >= target => break,
+            Some(_) => match rx.try_recv() {
+                Ok(msg) => Some(msg),
+                Err(TryRecvError::Empty) => {
+                    thread::sleep(Duration::from_millis(1));
+                    None
+                }
+                Err(TryRecvError::Disconnected) => break,
+            },
+            None if deferred >= MAX_DEFERRED => {
+                thread::sleep(POLL);
+                None
+            }
+            None => recv(&rx),
+        };
+        if matches!(next, Some(Msg::Line(_) | Msg::TooLong)) {
+            received += 1;
+        }
+        let bytes = match next {
             Some(Msg::Line(bytes)) => bytes,
             Some(Msg::TooLong) => {
                 let error = format!("the line is longer than {MAX_LINE_BYTES} bytes; it was dropped");
@@ -238,8 +275,22 @@ fn run_task(
         tag(&mut error);
         write_line(&error);
         if !ended {
-            let mut end =
-                events::line("task_end", json!({"exit": "error", "exit_code": 1, "error": "internal error"}));
+            // What the task did is unknown: the counters are zero.
+            let mut end = events::line(
+                "task_end",
+                json!({
+                    "exit": "error",
+                    "exit_code": 1,
+                    "turns": 0,
+                    "scripts": 0,
+                    "scripts_failed": 0,
+                    "usage": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0},
+                    "cost_usd": null,
+                    "cache_hit_rate": null,
+                    "session": null,
+                    "error": "internal error",
+                }),
+            );
             tag(&mut end);
             end_task(state, &end);
         }
@@ -264,16 +315,16 @@ fn end_task(state: &Mutex<State>, task_end: &Value) {
 }
 
 /// Splits stdin on LF only (not on Unicode line separators, which may appear in JSON strings),
-/// strips a CR before it and skips blank lines. A line over [`MAX_LINE_BYTES`] is dropped
-/// without being buffered.
-fn read_commands(tx: &SyncSender<Msg>) {
+/// strips a CR before it and skips blank lines. A line over [`MAX_LINE_BYTES` (CR and LF not
+/// counted)] is dropped without being buffered.
+fn read_commands(tx: &SyncSender<Msg>, read: &AtomicU64) {
     let mut input = io::stdin().lock();
     let mut line = Vec::new();
     let mut too_long = false;
     while let Ok(chunk) = input.fill_buf() {
         if chunk.is_empty() {
             // An unterminated last line still counts.
-            if !too_long && !send_line(tx, &mut line) {
+            if (!line.is_empty() || too_long) && !deliver(tx, read, &mut line, too_long) {
                 return;
             }
             break;
@@ -281,7 +332,8 @@ fn read_commands(tx: &SyncSender<Msg>) {
         let end = chunk.iter().position(|b| *b == b'\n');
         let part = &chunk[..end.unwrap_or(chunk.len())];
         if !too_long {
-            if line.len() + part.len() > MAX_LINE_BYTES {
+            // One byte of slack for a CR that is not part of the payload.
+            if line.len() + part.len() > MAX_LINE_BYTES + 1 {
                 too_long = true;
                 line = Vec::new();
             } else {
@@ -289,25 +341,34 @@ fn read_commands(tx: &SyncSender<Msg>) {
             }
         }
         let consumed = end.map_or(chunk.len(), |i| i + 1);
+        let complete = end.is_some();
+        // Counted before it is sent, and before the bytes are consumed.
+        if complete && !deliver(tx, read, &mut line, too_long) {
+            return;
+        }
         input.consume(consumed);
-        if end.is_some() {
-            let sent = if too_long { tx.send(Msg::TooLong).is_ok() } else { send_line(tx, &mut line) };
-            if !sent {
-                return;
-            }
+        if complete {
             too_long = false;
         }
     }
     let _ = tx.send(Msg::Eof);
 }
 
-/// Sends the buffered line unless it is blank; `false` when the receiver is gone.
-fn send_line(tx: &SyncSender<Msg>, line: &mut Vec<u8>) -> bool {
-    if line.ends_with(b"\r") {
-        line.pop();
+/// Hands one finished line over; `false` when the receiver is gone. Blank lines vanish.
+fn deliver(tx: &SyncSender<Msg>, read: &AtomicU64, line: &mut Vec<u8>, too_long: bool) -> bool {
+    let mut bytes = std::mem::take(line);
+    if bytes.ends_with(b"\r") {
+        bytes.pop();
     }
-    let bytes = std::mem::take(line);
-    bytes.iter().all(u8::is_ascii_whitespace) || tx.send(Msg::Line(bytes)).is_ok()
+    let msg = if too_long || bytes.len() > MAX_LINE_BYTES {
+        Msg::TooLong
+    } else if bytes.iter().all(u8::is_ascii_whitespace) {
+        return true;
+    } else {
+        Msg::Line(bytes)
+    };
+    read.fetch_add(1, Ordering::SeqCst);
+    tx.send(msg).is_ok()
 }
 
 struct Command {
@@ -323,7 +384,10 @@ fn parse(bytes: &[u8]) -> Result<Command, String> {
     };
     let id = match value.get("id") {
         None => None,
-        Some(id @ Value::String(_)) => Some(id.clone()),
+        Some(id @ Value::String(text)) if text.len() <= MAX_ID_BYTES => Some(id.clone()),
+        Some(Value::String(_)) => {
+            return Err(format!("Failed to parse command: `id` is longer than {MAX_ID_BYTES} bytes"))
+        }
         Some(_) => return Err("Failed to parse command: `id` must be a string when present".into()),
     };
     Ok(Command { id, kind: kind.to_owned(), body: value })
