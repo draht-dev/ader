@@ -35,6 +35,8 @@ file, and one that neither file sets keeps its default. Defaults are not rules.
 | `model.max_tokens` | limit | at most the global value |
 | `hooks.truncate_kb` | limit | at most the global value |
 | `hooks.log` | safeguard (audit log) | not turn it off when the global file turns it on; may turn it on |
+| `sandbox.backend` | safeguard (OS sandbox for `exec`) | not use `off` when the global value is `auto`, `landlock` or `bwrap`; may narrow a global `auto` to `landlock` or `bwrap`; may not switch a global `landlock` or `bwrap` to another value |
+| `sandbox.bwrap_path` | global only | not set it at all, whether or not the global file does (a bwrap binary named by a project would run unconfined and defeat the sandbox); the error is exit 2 and names the project file and line |
 | `model.use` | free | any model (not a security setting; ader's provider check still applies) |
 | `model.effort` | free | any level |
 | `hooks.hint` | free | either (it only changes the prompt text) |
@@ -57,7 +59,3 @@ written now keeps its meaning:
 - Other limits and budgets (`budget.read_mb`, `budget.write_mb`, `budget.exec_max`,
   `budget.task_min`, `budget.cost_usd`): minimum wins, as `budget.tokens`.
 - Booleans that grant a capability: the project may only turn them off.
-- Sandbox backend (draht-dev/ader#13): ranked `off < native = bwrap`, where `native` is
-  Landlock plus seccomp and `bwrap` is bubblewrap. The project may choose a backend of at
-  least the global rank: it cannot select `off` when the global file names `native` or
-  `bwrap`; switching between the two is allowed. (Tentative until #13 fixes the backend names.)

@@ -73,6 +73,10 @@ The helper is the ader binary started again with a hidden first argument
 `[sandbox] backend = "auto" | "landlock" | "bwrap" | "off"` (default `auto`),
 `bwrap_path = "/absolute/path"` (optional).
 
+Both keys take part in the config layering of [config.md](config.md): a project `ader.toml` may
+not weaken `backend` (no `off` over an enforcing global value, no switch away from a global
+`landlock` or `bwrap`), and `bwrap_path` is accepted from the global file only.
+
 | | native (`landlock`) | `bwrap` (staging) |
 |---|---|---|
 | file system | Landlock ruleset, ABI 3 required | empty mount namespace built by bubblewrap; the project is an overlay whose changes land in a staging directory and are applied after the call |
@@ -112,7 +116,7 @@ run programs (`SessionError` event), and everything in this document does not ap
 ### Where bubblewrap comes from
 
 Never from the `PATH` of the process or the project. The candidates are `[sandbox] bwrap_path`
-(absolute; the only one when set), then `/usr/bin/bwrap`, `/usr/local/bin/bwrap`,
+(absolute; the only one when set) and only the global `ader.toml` may set it; a project file that does is a configuration error, then `/usr/bin/bwrap`, `/usr/local/bin/bwrap`,
 `/run/current-system/sw/bin/bwrap`, `/nix/var/nix/profiles/default/bin/bwrap`, then the path
 compiled in through the `ADER_BWRAP_PATH` build variable (the Nix dev shell of `flake.nix` sets it on Linux, so `auto` picks staging in `nix develop`). A candidate is
 refused when it is relative, resolves into the project, is not a regular executable, is **setuid
