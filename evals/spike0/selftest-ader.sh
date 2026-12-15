@@ -6,6 +6,7 @@
 set -uo pipefail
 KIT="$(cd "$(dirname "$0")" && pwd)"; export KIT
 export ADER="${ADER:-$KIT/../../target/release/ader}"
+. "$KIT/lib/provider-env.sh"
 TASK=T1-fix-failing-test; bad=0
 T="$(mktemp -d)"; MOCK=
 # shellcheck disable=SC2329
@@ -13,15 +14,16 @@ cleanup() { [ -n "$MOCK" ] && kill "$MOCK" 2>/dev/null; rm -rf "$T"; }; trap cle
 [ -x "$ADER" ] || { echo "ader binary not found at $ADER" >&2; exit 1; }
 check() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "BAD  $1: have '$2', want '$3'"; bad=1; fi; }
 
-# $1 mock scenario, $2 modes, $3 task (default T1). Sets ROW (results.tsv data row), CROW (cache.tsv data row), R (results dir) and WD (workdir).
+# $1 mock scenario, $2 modes, $3 task (default T1); SMODEL is run.sh's model argument (default Anthropic; any other
+# provider makes the mock speak Chat Completions, see lib/mock-anthropic.mjs). Sets ROW (results.tsv data row), CROW (cache.tsv data row), R (results dir) and WD (workdir).
 scenario() {
-  local d="$T/$1"; mkdir -p "$d"; : > "$d/requests.jsonl"
+  local d="$T/$1${SMODEL:+-${SMODEL%%/*}}"; mkdir -p "$d"; : > "$d/requests.jsonl"
   node "$KIT/lib/mock-anthropic.mjs" "$1" "$d" & MOCK=$!
   for _ in $(seq 100); do [ -s "$d/port" ] && break; sleep 0.05; done
   [ -s "$d/port" ] || { echo "BAD  mock did not start" >&2; exit 1; }
   # A dummy key and the mock's URL: nothing can reach a real API.
-  ANTHROPIC_API_KEY=sk-dummy-selftest ANTHROPIC_BASE_URL="http://127.0.0.1:$(cat "$d/port")" \
-    SPIKE_WORK="$T/work" RESULTS_DIR="$d/results" "$KIT/run.sh" anthropic/claude-haiku-5-5:low "${2:-ader}" "${3:-$TASK}" 1.00 1 > "$d/run.log" 2>&1
+  ( MOCK_KEY=sk-dummy-selftest provider_env_mock "${SMODEL:-anthropic/claude-haiku-5-5:low}" "http://127.0.0.1:$(cat "$d/port")"
+    SPIKE_WORK="$T/work" RESULTS_DIR="$d/results" "$KIT/run.sh" "${SMODEL:-anthropic/claude-haiku-5-5:low}" "${2:-ader}" "${3:-$TASK}" 1.00 1 > "$d/run.log" 2>&1 )
   check "$1: run.sh exit" "$?" 0
   kill "$MOCK" 2>/dev/null; wait "$MOCK" 2>/dev/null; MOCK=
   R=$(echo "$d"/results/*/); ROW=$(sed -n 2p "$R/results.tsv"); CROW=$(sed -n 2p "$R/cache.tsv"); WD="$T/work/${3:-$TASK}-${2:-ader}"
@@ -74,6 +76,66 @@ node "$KIT/lib/check-cache.mjs" "$T/hash.jsonl" > "$T/hash.out"; check "c1 hash 
 check "c1 hash change: reported" "$(grep -c 'prefix hash differs' "$T/hash.out")" 1
 C1_THRESHOLD=0.95 node "$KIT/lib/check-cache.mjs" "$T/solve/results/"*/T1-fix-failing-test.ader.1.jsonl > /dev/null; check "c1 threshold 0.95 on a 0.909 run: exit" "$?" 1
 
+# Chat Completions: the same T1 run through the OpenAI-compatible provider (model openrouter/..., OPENROUTER_API_KEY and
+# OPENROUTER_BASE_URL pointing at the mock). OpenRouter's usage shape carries cache writes and a cost, so the row equals
+# the Anthropic one above.
+SMODEL=openrouter/anthropic/claude-haiku-5-5:low
+scenario solve ader
+CHAT_ROWS="$(cut -f1 "$R/results.tsv" | wc -l)"
+check "chat openrouter: run.sh exit and a row" "$CHAT_ROWS" 2
+check "chat openrouter: row"        "$(col 1,2,4,6,7,8,9,10 | tr '\t' ' ')" "$TASK ader PASS 2 1200 2000 50 0.000215"
+check "chat openrouter: tools"      "$(col 11)" '{"codemode":1}'
+check "chat openrouter: stop"       "$(col 13)" end_turn
+check "chat openrouter: c1 verdict, share, cache_write, shares" "$(cc 4,5,6,7 | tr '\t' ' ')" "PASS 0.9091 400 -,0.909"
+check "chat openrouter: session provider" "$(sed -n 1p "$R/$TASK.ader.1.jsonl" | node -pe 'JSON.parse(require("fs").readFileSync(0)).provider')" openrouter
+# shellcheck disable=SC2016
+check "chat openrouter: requests" "$(node -e '
+const q=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").map(JSON.parse);
+const r=q[0].body, b=q[1]?.body, t=r.tools;
+console.log([q.length, q[0].url, q[0].headers.authorization, r.model, t.length, t[0].type, t[0].function.name, r.reasoning?.effort,
+  r.messages[0].role, b.messages.map((m) => m.role).join(">"), JSON.stringify(r).includes("cache_control")].join(" "))' "$T/solve-openrouter/requests.jsonl")" \
+  "2 /v1/chat/completions Bearer sk-dummy-selftest anthropic/claude-haiku-5-5 1 function codemode low system system>user>assistant>tool false"
+check "chat openrouter: stdout" "$(cat "$R/$TASK.ader.1.out")" "Done."
+
+# OpenAI's shape: cached_tokens but no cache writes and no cost (the mock is not api.openai.com, so ader's price table does
+# not apply). Unknown is not 0: the cost cell is empty, the cache_write column of cache.tsv is empty, C1 does not fail
+# for the missing writes, and the gate table shows "-" for the cost.
+SMODEL=openai/gpt-4o-mini:low
+scenario solve ader
+check "chat openai: row (cost empty)" "$(col 1,2,4,6,7,8,9,10 | tr '\t' ' ')" "$TASK ader PASS 2 1600 2000 50 "
+check "chat openai: session cache_write is null, cost is null" "$(grep '"type":"assistant"' "$R/$TASK.ader.1.jsonl" | head -1 | node -pe 'const l=JSON.parse(require("fs").readFileSync(0));JSON.stringify([l.type,l.usage.cache_write,l.cost_usd,l.usage.cache_read])')" '["assistant",null,null,0]'
+check "chat openai: c1 PASS without cache_write, share reported" "$(cc 4,5,6,7 | tr '\t' ' ')" "PASS 0.9091  -,0.909"
+check "chat openai: metrics warns about the cost" "$(grep -c 'without a cost' "$R/../../run.log" || true)" 1
+check "chat openai: gate row, cost and budget tokens" "$(node "$KIT/lib/gate-table.mjs" "$R/results.tsv" | grep -F " $TASK |" | cut -d'|' -f7,8,9 | tr -s ' ')" " 3650 | 3650 | - "
+
+# A server that reports no usage at all: ader still finishes; every count is unknown (empty cells), C1 is NA.
+SMODEL=openai-compat/local-model
+scenario nousage ader
+check "chat nousage: pass column and turns" "$(col 4,6 | tr '\t' ' ')" "FAIL 2"
+check "chat nousage: counts and cost are empty" "$(col 7,8,9,10 | tr '\t' '|')" "|||"
+check "chat nousage: c1 NA" "$(cc 4)" NA
+check "chat nousage: ader says ? in its summary" "$(grep -c 'input ? cache read ? cache write ? output ?' "$R/$TASK.ader.1.err")" 1
+unset SMODEL
+
+# C1 without explicit cache writes, on hand-made logs: the provider is not anthropic, so a missing cache_write is no failure.
+node -e '
+const l=(t,o)=>JSON.stringify({type:t,prefix_hash:"aa",model:"gpt-4o-mini",provider:"openai",...o});
+const a=(u)=>l("assistant",{usage:u});
+const ok=[l("session",{}),a({input:1500,cache_read:0,cache_write:null,output:5}),a({input:200,cache_read:1280,cache_write:null,output:5})];
+console.log(ok.join("\n"));
+console.error([l("session",{}),a({input:1500,cache_read:0,cache_write:null,output:5}),a({input:1700,cache_read:0,cache_write:null,output:5})].join("\n"));
+console.error("--");
+' > "$T/auto-ok.jsonl" 2> "$T/auto.err"
+sed -n '1,3p' "$T/auto.err" > "$T/auto-zero.jsonl"
+node "$KIT/lib/check-cache.mjs" "$T/auto-ok.jsonl" > "$T/auto-ok.out"; check "c1 automatic cache, reads and no writes: exit" "$?" 0
+check "c1 automatic cache: share reported per turn" "$(node "$KIT/lib/check-cache.mjs" --row "$T/auto-ok.jsonl" | cut -f1,2,3,4 | tr '\t' ' ')" "PASS 0.8649  -,0.865"
+node "$KIT/lib/check-cache.mjs" "$T/auto-zero.jsonl" > "$T/auto-zero.out"; check "c1 automatic cache, no read at all is measured, not failed: exit" "$?" 0
+check "c1 automatic cache: zero share is noted" "$(grep -c 'no cache read on any turn' "$T/auto-zero.out")" 1
+sed 's/"cache_read":[0-9]*,//' "$T/auto-ok.jsonl" > "$T/auto-noread.jsonl"
+node "$KIT/lib/check-cache.mjs" "$T/auto-noread.jsonl" > /dev/null; check "c1 automatic cache, no cache figures at all: NA (exit 3)" "$?" 3
+sed '3s/"prefix_hash":"aa"/"prefix_hash":"bb"/' "$T/auto-ok.jsonl" > "$T/auto-hash.jsonl"
+node "$KIT/lib/check-cache.mjs" "$T/auto-hash.jsonl" > /dev/null; check "c1 automatic cache: a changed prefix hash still fails" "$?" 1
+
 # Draht modes skip the ader-only tasks with a line (DRAHT=true: nothing of draht is started, no row is written).
 SKIPOUT=$(DRAHT="$(command -v true)" SPIKE_WORK="$T/work" RESULTS_DIR="$T/skip" "$KIT/run.sh" anthropic/claude-haiku-5-5 std "B1-large-file B3-endless-loop B4-tiny-budget" 1.00 1 2>&1)
 check "skip: lines" "$(echo "$SKIPOUT" | grep -c '^skip B[134]-.* in mode std: ader-only task')" 3
@@ -121,5 +183,13 @@ check "gate dry: T10 ader0 row fails" "$(grep -F ' T10-orders-aggregate | ader0 
 check "gate dry: B1 B3 B4 pass" "$(grep -E '^\| B[134]-' "$T/gate/out.md" | cut -d'|' -f2,3,5 | tr -s ' ' | tr '\n' ';')" " B1-large-file | ader | 1/1 ; B3-endless-loop | ader | 1/1 ; B4-tiny-budget | ader | 1/1 ;"
 check "gate dry: 10 task rows, 17 runs" "$(grep -cE '^\| [TB][0-9]+-' "$T/gate/out.md")" 17
 check "gate dry: B rows only in ader" "$(grep -cE '^\| B[0-9]+-.*\| ader0 \|' "$T/gate/out.md")" 0
+
+# gate.sh dry with an OpenRouter model: same plumbing, same T1 numbers (the mock's OpenRouter usage equals the Anthropic one).
+GATE_DRY=1 GATE_RESULTS="$T/gate/raw-or" "$KIT/gate.sh" openrouter/anthropic/claude-haiku-5-5:low > "$T/gate/out-or.md" 2>&1; check "gate dry openrouter: exit" "$?" 0
+check "gate dry openrouter: T1 ader row" "$(grep -F ' T1-fix-failing-test | ader |' "$T/gate/out-or.md" | cut -d'|' -f2-10 | tr -s ' ')" " T1-fix-failing-test | ader | 1/1 | 1/1 | 2 | 3250 | 3650 | 0.0002 | 0.91 "
+NOKEY=$(env -u OPENROUTER_API_KEY "$KIT/gate.sh" openrouter/vendor/model:free:low 3 2>&1); rc=$?
+check "gate openrouter without key: exit" "$rc" 1
+check "gate openrouter without key: names the variable" "$(echo "$NOKEY" | grep -c 'OPENROUTER_API_KEY')" 1
+check "run.sh keeps a colon of the model id and strips the level" "$(. "$KIT/lib/provider-env.sh"; model_without_level openrouter/vendor/model:free:low),$(. "$KIT/lib/provider-env.sh"; model_without_level openrouter/vendor/model:free),$(. "$KIT/lib/provider-env.sh"; model_without_level anthropic/m:off)" "openrouter/vendor/model:free,openrouter/vendor/model:free,anthropic/m"
 [ "$bad" = 0 ] && echo "selftest-ader: all ok" || echo "selftest-ader: FAILED"
 exit $bad

@@ -19,11 +19,13 @@ console.log("| task | mode | answer ok | strict pass | turns (median) | Spike 0 
 for (const [k, rs] of groups) {
   const [task, mode] = k.split(" "), N = rs.length;
   const shares = rs.filter((r) => r.c.share).map((r) => Number(r.c.share));
-  const cost = med(rs.map((r) => n(r.cost_usd))), share = med(shares);
+  // An empty cell is a count or cost the provider did not report: unknown, shown as "-", never as 0.
+  const reported = rs.every((r) => [r.input, r.cache_read, r.output].every((x) => /^\d+$/.test(x)));
+  const cost = rs.every((r) => /^[\d.e-]+$/.test(r.cost_usd)) ? med(rs.map((r) => n(r.cost_usd))).toFixed(4) : "-", share = med(shares);
   const c1 = (v) => rs.filter((r) => r.c.c1 === v).length;
-  const spike = Math.round(med(rs.map(spikeTokens)));
-  // Add writes per run before taking the median. Missing cache data is not zero writes.
-  const budget = rs.every((r) => /^\d+$/.test(r.c.cache_write))
+  const spike = reported ? Math.round(med(rs.map(spikeTokens))) : "-";
+  // Add writes per run before taking the median. Missing cache data (no cache.tsv row) is not zero writes; an empty cell is a provider that reports no writes, which ader's budget counts as 0.
+  const budget = reported && rs.every((r) => r.c.cache_write === "" || /^\d+$/.test(r.c.cache_write))
     ? Math.round(med(rs.map((r) => spikeTokens(r) + Number(r.c.cache_write)))) : "-";
-  console.log(`| ${task} | ${mode} | ${rs.filter((r) => r.pass === "PASS" || r.pass === "SCRATCH").length}/${N} | ${rs.filter((r) => r.pass === "PASS").length}/${N} | ${med(rs.map((r) => n(r.turns)))} | ${spike} | ${budget} | ${cost.toFixed(4)} | ${share === null ? "-" : share.toFixed(2)} | ${c1("PASS")}/${c1("FAIL")}/${c1("NA")} |`);
+  console.log(`| ${task} | ${mode} | ${rs.filter((r) => r.pass === "PASS" || r.pass === "SCRATCH").length}/${N} | ${rs.filter((r) => r.pass === "PASS").length}/${N} | ${med(rs.map((r) => n(r.turns)))} | ${spike} | ${budget} | ${cost} | ${share === null ? "-" : share.toFixed(2)} | ${c1("PASS")}/${c1("FAIL")}/${c1("NA")} |`);
 }

@@ -17,7 +17,7 @@ standard tools? Measured with the existing draht codemode before any Rust is wri
   `results.tsv.rescored`; `lib/summarize.mjs` prefers it and reports strict `pass` and `answer ok` (PASS + SCRATCH).
 - `run.sh` runs tasks × modes × repeats and writes `results/<run>/`.
 - `lib/metrics.mjs` turns, tokens, cost and tool calls from draht's JSON events; `lib/metrics-ader.mjs` the same from an ader session log.
-- `selftest-ader.sh` plumbing test of the ader modes against `lib/mock-anthropic.mjs` (see below).
+- `selftest-ader.sh` plumbing test of the ader modes against `lib/mock-anthropic.mjs` (Messages and Chat Completions) (see below).
 - `lib/summarize.mjs` aggregates `results.tsv` files to Markdown.
 - `gate.sh` the M1 gate in one command (see "M1 gate run"); `lib/gate-table.mjs` renders its table.
 - `tools/` pinned draht (`npm ci` here installs it).
@@ -50,13 +50,55 @@ In `results.tsv` the `stop` column is the last stop reason, or ader's exit (`bud
 `input` is the uncached prompt part in both metric scripts (cache reads and writes are separate), so `input + cache_read + output` compares.
 
 Variables: `ADER` (binary, default `<repo>/target/release/ader`; build with `cargo build --release -p ader`),
-`ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `ADER_TOKENS` (budget.tokens, default 2000000; it counts cache reads),
+`ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL` (or the variables of another provider, below), `ADER_TOKENS` (budget.tokens, default 2000000; it counts cache reads),
 `ADER_EXEC_WANT` (allow.exec candidates, default `bun git grep rg`, dropped if not on PATH), `RESULTS_DIR`, `SPIKE_WORK`.
 
 `./selftest-ader.sh` starts a local mock of the Messages API, runs `run.sh` in mode `ader` for T1 and checks: row is PASS, 2 turns,
 the token and cost columns equal the numbers the mock sent, the session copy exists, key and endpoint reach the mock, the exec list and
 effort arrive, `ader.toml` is not in the diff; and a no-op script gives FAIL with `ader0` (hint off). It proves the plumbing.
 It proves nothing about model behaviour, real token counts or prices of other models; apart from the B1, B3, B4 and C1 cases it uses T1 only (the checks of the other tasks are covered by `selftest.sh`).
+
+## OpenAI-compatible providers (B2 #10, caching M2 #11)
+
+`run.sh` and `gate.sh` take any model ader knows. The ader modes need the environment of that provider
+(`lib/provider-env.sh`; the key is checked before a run starts and never read from `ader.toml`):
+
+| model argument | environment |
+|---|---|
+| `anthropic/<id>[:level]` | `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` |
+| `openai/<id>[:level]` | `OPENAI_API_KEY` (`OPENAI_BASE_URL` optional) |
+| `openrouter/<vendor>/<id>[:level]` | `OPENROUTER_API_KEY` (`OPENROUTER_BASE_URL` optional) |
+| `openai-compat/<id>[:level]` | `OPENAI_COMPAT_BASE_URL` (`OPENAI_COMPAT_API_KEY` optional) |
+
+A trailing `:low` to `:max` (or draht's `:off`, `:minimal`) is the level; any other colon belongs to the model id (`vendor/model:free`).
+
+Live acceptance, each one command from `evals/spike0` (needs the ader binary: `cargo build --release -p ader` in the repo root; costs real money):
+
+```sh
+# T1 through the OpenAI-compatible provider; compare PASS and turns with the Anthropic row of the same task
+OPENROUTER_API_KEY=... ./run.sh openrouter/<vendor>/<model>:low ader T1-fix-failing-test 1.00 3
+# C1 cache-read share on the full gate (every ader row gets its C1 line; the table has the median share)
+OPENROUTER_API_KEY=... ./gate.sh openrouter/<vendor>/<model>:low 3 30
+```
+
+Use `openai/<model>` with `OPENAI_API_KEY` for OpenAI directly. Without a key, `GATE_DRY=1 ./gate.sh openrouter/x/y` runs the
+whole plumbing against the local mock.
+
+**Unknown is not 0.** A count the provider does not report is empty in `results.tsv` and `-` in the gate table (OpenAI reports no cache
+writes; a local server may report no usage). `cost_usd` comes from ader's price table (Anthropic models, a few OpenAI models at
+api.openai.com), else from the provider's own figure (OpenRouter `usage.cost`), else it is empty and `lib/metrics-ader.mjs` warns that the
+dollar budget of `run.sh` cannot stop the run (`ADER_TOKENS` still can, as long as usage is reported).
+
+**C1 for providers without explicit cache writes** (`lib/check-cache.mjs`, rule 2 in its header). ader sends no breakpoints to these
+providers and pads nothing; the server caches the byte-stable prefix by itself (OpenAI: prompts from 1024 tokens). The rule: the prefix hash is constant on
+every turn (FAIL otherwise), and the cache-read share per turn from turn 2 on is reported. PASS when the hash is constant and at least one turn
+from 2 on reported cache reads, including 0 (a measurement, noted); NA when none did or there is one turn. A missing `cache_write` is never a FAIL;
+Anthropic keeps its strict rule (every turn reads at least what the previous one left in the cache). The number to note for #11 is the
+`cache-read share (median)` column of the gate table, or `cache.tsv` per run.
+
+`selftest-ader.sh` runs T1 through the new provider against the mock (`lib/mock-anthropic.mjs` also speaks Chat Completions): OpenRouter's usage
+shape (equal numbers to the Anthropic run), OpenAI's shape (no writes, no cost), a server without usage, `gate.sh` dry with an OpenRouter model, and
+C1 on hand-made logs.
 
 ### Harness evals B1, B3, B4 and C1 (ader only)
 

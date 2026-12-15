@@ -9,14 +9,17 @@
 #   ader0 = ader with hooks.hint = false
 # Codemode itself is allowed via <workdir>/.draht/permissions.yml (see below).
 # Uses draht's normal login (agent dir untouched). Mode settings go to <workdir>/.draht/settings.json, trusted with -a.
-# ader modes write <workdir>/ader.toml before the run and need ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN);
-# ANTHROPIC_BASE_URL redirects them. Variables: ADER, ADER_TOKENS, ADER_EXEC_WANT, RESULTS_DIR, SPIKE_WORK.
+# ader modes write <workdir>/ader.toml before the run and need the environment of the model's provider (lib/provider-env.sh):
+# anthropic/<id> ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN; openai/<id> OPENAI_API_KEY; openrouter/<vendor>/<id>
+# OPENROUTER_API_KEY; openai-compat/<id> OPENAI_COMPAT_BASE_URL. The *_BASE_URL variables redirect them. In results.tsv a
+# count or cost the provider did not report is an empty cell, not 0. Variables: ADER, ADER_TOKENS, ADER_EXEC_WANT, RESULTS_DIR, SPIKE_WORK.
 # A task with an `ader-only` file (B1, B3, B4: they test the harness's limits) is skipped in the draht modes. Its
 # `ader.toml` fragment is merged over the default config (lib/merge-toml.mjs). Checks of ader rows get ADER_SESSION
 # (session log copy), ADER_AUDIT (audit log copy, may be missing) and ADER_FINAL (ader's stdout). Every ader row
 # also adds a line to cache.tsv, the C1 verdict of lib/check-cache.mjs.
 set -uo pipefail
 KIT="$(cd "$(dirname "$0")" && pwd)"; export KIT
+. "$KIT/lib/provider-env.sh"
 DRAHT="${DRAHT:-$KIT/tools/node_modules/.bin/draht}"
 ADER="${ADER:-$KIT/../../target/release/ader}"
 # budget.tokens sums input + cache reads + cache writes + output over EVERY call. The dollar budget below is the
@@ -39,10 +42,10 @@ MODEL="${1:?model, e.g. anthropic/claude-haiku-5-5:low}"; MODES="${2:-std code}"
 USE_ADER=; USE_DRAHT=; for m in $MODES; do case $m in ader|ader0) USE_ADER=1;; *) USE_DRAHT=1;; esac; done
 if [ -n "$USE_ADER" ]; then
   [ -x "$ADER" ] || { echo "ader binary not found at $ADER; build it (cargo build --release -p ader) or set ADER=..." >&2; exit 1; }
-  [ -n "${ANTHROPIC_API_KEY:-}${ANTHROPIC_AUTH_TOKEN:-}" ] || { echo "set ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN) for the ader modes" >&2; exit 1; }
+  MODEL_ENV=$(provider_env_check "$MODEL") || { echo "$MODEL_ENV" >&2; exit 1; }
 fi
 # <model>:<thinking> -> ader --model / --effort. ader knows low..max; draht's off and minimal have no equivalent: no flag.
-AMODEL="${MODEL%%:*}"; AEFFORT=; [ "$AMODEL" != "$MODEL" ] && AEFFORT="${MODEL#*:}"
+AMODEL="$(model_without_level "$MODEL")"; AEFFORT=; [ "$AMODEL" != "$MODEL" ] && AEFFORT="${MODEL##*:}"
 case $AEFFORT in low|medium|high|xhigh|max) ;; *) AEFFORT=;; esac
 [ "$TASKS" = all ] && TASKS="$(ls "$KIT/tasks")"
 WORK="${SPIKE_WORK:-${TMPDIR:-/tmp}/ader-spike0}"
@@ -95,7 +98,7 @@ for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
   (cd "$W" && git add -A >/dev/null 2>&1; git diff --cached --stat start > "$OUT/$ID.diffstat" 2>&1; git diff --cached --binary start > "$OUT/$ID.diff" 2>/dev/null)
   case $m in ader|ader0) M=$(node "$KIT/lib/metrics-ader.mjs" "$EV");; *) M=$(node "$KIT/lib/metrics.mjs" "$EV");; esac
   # stop column: draht's last stop reason; for ader the exit name when the run did not end normally (budget_exceeded, error, ...), "timeout" on rc 124.
-  ROW=$(echo "$M" | RC=$RC node -e 'const r=JSON.parse(require("fs").readFileSync(0));const a=r.exit!==undefined;const stop=a?(process.env.RC==="124"?"timeout":r.exit==="ok"?r.stopReason:r.exit):r.stopReason;console.log([r.turns,r.input,r.cacheRead,r.output,r.costUsd,JSON.stringify(r.toolCalls),r.codemodeFailed,stop].join("\t"))')
+  ROW=$(echo "$M" | RC=$RC node -e 'const r=JSON.parse(require("fs").readFileSync(0));const a=r.exit!==undefined;const stop=a?(process.env.RC==="124"?"timeout":r.exit==="ok"?r.stopReason:r.exit):r.stopReason;console.log([r.turns,r.input,r.cacheRead,r.output,r.costKnown===false?"":r.costUsd,JSON.stringify(r.toolCalls),r.codemodeFailed,stop].join("\t"))')
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$t" "$m" "$rep" "$P" "$WALL" "$ROW" | tee -a "$OUT/results.tsv"
   case $m in ader|ader0) printf '%s\t%s\t%s\t%s\n' "$t" "$m" "$rep" "$(node "$KIT/lib/check-cache.mjs" --row "$EV")" >> "$OUT/cache.tsv";; esac
   TOTAL=$(echo "$M" | node -e "console.log(($TOTAL)+JSON.parse(require('fs').readFileSync(0)).costUsd)")

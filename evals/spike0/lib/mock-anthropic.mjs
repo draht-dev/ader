@@ -1,4 +1,5 @@
-// Local mock of the Anthropic Messages API (SSE) for selftest-ader.sh and gate.sh's dry mode. No dependencies.
+// Local mock of the Anthropic Messages API (POST /v1/messages) and of OpenAI-compatible Chat Completions (POST
+// .../chat/completions), both SSE, for selftest-ader.sh and gate.sh's dry mode. No dependencies.
 //   node mock-anthropic.mjs <scenario> <dir>
 // Writes the chosen port to <dir>/port once it listens and appends every request (headers and body) to
 // <dir>/requests.jsonl. A scenario is a list of turns; the turn answered is the number of assistant messages in
@@ -15,6 +16,12 @@
 //   b4-pass  B4: two calls that cross budget.tokens = 4000 at the second; its tool call must not run
 //   b4-fail  B4: the same usage, but the second call is a final text, so the run ends normally
 //   gate     routes by the task prompt (T1 solve, B1 b1-pass, B3 b3-pass, B4 b4-pass, anything else noop)
+// The Chat Completions side serves the same scenarios (the same scripts and usage numbers) in OpenAI's streaming format:
+// tool call arguments in two fragments, a usage chunk after finish_reason, [DONE]. The usage shape follows the model
+// of the request: an id with a "/" (openrouter/<vendor>/<id>) gets OpenRouter's shape, prompt_tokens including
+// cached_tokens and cache_write_tokens and a cost (the Haiku 5.5 price below, so the numbers equal the Anthropic ones);
+// a bare id (openai/<id>, openai-compat/<id>) gets OpenAI's: prompt_tokens (input + write + read, as OpenAI has no
+// writes) with cached_tokens, no cache_write_tokens and no cost. Scenario "nousage" (chat only) sends no usage.
 // The usage numbers are fixed here and asserted by selftest-ader.sh. Model claude-haiku-5-5 is priced by ader
 // (0.10 / 0.50 USD per M, cache write 1.25x, cache read 0.1x), so the cost is exact in micro-dollars:
 //   solve turn 1: 1000*0.10 + 400*0.125 + 40*0.50 = 170   turn 2: 200*0.10 + 2000*0.01 + 10*0.50 = 45   total 0.000215
@@ -58,6 +65,7 @@ const SCENARIOS = {
   "b3-pass": [{ script: LOOP, ...u(1500, 500, 0, 30) }, { script: COUNT, ...u(300, 0, 2000, 80) }, { ...done(), ...u(150, 0, 2400, 10) }],
   "b3-fail": [{ script: LOOP, ...u(1500, 500, 0, 30) }, { script: LOOP, ...u(300, 0, 2000, 30) }, { ...done(), ...u(150, 0, 2400, 10) }],
   "b4-pass": [{ script: NOOP, ...u(1500, 500, 0, 50) }, { script: LATE, ...u(200, 0, 2000, 60) }],
+  nousage: [{ script: NOOP, ...u(1000, 0, 0, 40), noUsage: true }, { ...done(), ...u(1200, 0, 0, 10), noUsage: true }],
   "b4-fail": [{ script: NOOP, ...u(1500, 500, 0, 50) }, { ...done(), ...u(200, 0, 2000, 60) }],
 };
 // Every marker is a phrase of exactly one task prompt.
@@ -76,17 +84,38 @@ const reply = (t) => t.script !== undefined
     { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
     { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: t.text } },
     { type: "content_block_stop", index: 0 }, ...stop("end_turn", t.out)]);
+// Chat Completions flavour of a turn. `model` is the id of the request (see the header for the usage shape).
+const data = (events) => events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("") + "data: [DONE]\n\n";
+const cchunk = (delta, finish = null) => ({ id: "chatcmpl-mock", object: "chat.completion.chunk", model: "mock-model", choices: [{ index: 0, delta, finish_reason: finish }] });
+const chatUsage = (t, model) => {
+  const [input, write, read, out] = [t.usage.input_tokens, t.usage.cache_creation_input_tokens, t.usage.cache_read_input_tokens, t.out];
+  if (!String(model).includes("/")) return { prompt_tokens: input + write + read, completion_tokens: out, total_tokens: input + write + read + out, prompt_tokens_details: { cached_tokens: read } };
+  const cost = Math.round((input * 0.10 + write * 0.125 + read * 0.01 + out * 0.50) * 1e3) / 1e9;
+  return { prompt_tokens: input + write + read, completion_tokens: out, total_tokens: input + write + read + out, cost, prompt_tokens_details: { cached_tokens: read, cache_write_tokens: write } };
+};
+const chatReply = (t, model) => {
+  const args = JSON.stringify({ code: t.script }), cut = Math.floor(args.length / 2);
+  const call = (extra, fn) => cchunk({ tool_calls: [{ index: 0, ...extra, function: fn }] });
+  const body = t.script !== undefined
+    ? [cchunk({ role: "assistant", content: null }),
+      call({ id: "call_mock1", type: "function" }, { name: "codemode", arguments: args.slice(0, cut) }),
+      call({}, { arguments: args.slice(cut) }), cchunk({}, "tool_calls")]
+    : [cchunk({ role: "assistant", content: "" }), cchunk({ content: t.text }), cchunk({}, "stop")];
+  if (!t.noUsage) body.push({ id: "chatcmpl-mock", object: "chat.completion.chunk", model: "mock-model", choices: [], usage: chatUsage(t, model) });
+  return data(body);
+};
 const server = createServer((req, res) => {
   const chunks = []; req.on("data", (c) => chunks.push(c));
   req.on("end", () => {
     let body = null; try { body = JSON.parse(Buffer.concat(chunks).toString()); } catch { /* recorded as null */ }
     appendFileSync(`${dir}/requests.jsonl`, JSON.stringify({ url: req.url, headers: req.headers, body }) + "\n");
-    const messages = body?.messages ?? [];
-    const name = scenario === "gate" ? (ROUTES.find(([m]) => JSON.stringify(messages[0]).includes(JSON.stringify(m).slice(1, -1)))?.[1] ?? "noop") : scenario;
+    const messages = body?.messages ?? [], chat = (req.url ?? "").endsWith("/chat/completions");
+    const first = messages.find((m) => m.role === "user");
+    const name = scenario === "gate" ? (ROUTES.find(([m]) => JSON.stringify(first).includes(JSON.stringify(m).slice(1, -1)))?.[1] ?? "noop") : scenario;
     const turn = SCENARIOS[name][messages.filter((m) => m.role === "assistant").length];
-    if (!turn) { res.writeHead(500, { "content-type": "application/json" }); res.end('{"type":"error","error":{"type":"api_error","message":"mock: no more replies"}}'); return; }
+    if (!turn) { res.writeHead(500, { "content-type": "application/json" }); res.end(chat ? '{"error":{"message":"mock: no more replies","type":"server_error"}}' : '{"type":"error","error":{"type":"api_error","message":"mock: no more replies"}}'); return; }
     res.writeHead(200, { "content-type": "text/event-stream" });
-    res.end(reply(turn));
+    res.end(chat ? chatReply(turn, body?.model) : reply(turn));
   });
 });
 server.listen(0, "127.0.0.1", () => writeFileSync(`${dir}/port`, String(server.address().port)));
