@@ -11,6 +11,9 @@
 #   ADER_RELEASE_BASE_URL   directory holding SHA256SUMS and the tarballs; must be https:// or
 #                           file:// (for a directory fetched with `gh release download`)
 set -eu
+# Character classes in the version patterns must mean ASCII, whatever the caller's locale.
+LC_ALL=C
+export LC_ALL
 
 repo_url="https://github.com/draht-dev/ader"
 # Release naming convention: ader-<semver>-<target>.tar.gz with SemVer 2.0.0 versions: numeric
@@ -21,7 +24,17 @@ semver_re="$num_re\\.$num_re\\.$num_re(-$pre_id_re(\\.$pre_id_re)*)?"
 
 err() { echo "install.sh: $*" >&2; exit 1; }
 
-raw_version=${1:-${ADER_VERSION:-}}
+# An explicitly given but empty version (argument or ADER_VERSION) is an error, never "latest":
+# an empty variable in an automated pinned install must not upgrade silently.
+if [ $# -ge 1 ]; then
+    [ -n "$1" ] || err "invalid version: the VERSION argument is empty"
+    raw_version=$1
+elif [ -n "${ADER_VERSION+set}" ]; then
+    [ -n "$ADER_VERSION" ] || err "invalid version: ADER_VERSION is set but empty"
+    raw_version=$ADER_VERSION
+else
+    raw_version=
+fi
 version=${raw_version#v}
 case "$raw_version" in
 *"
