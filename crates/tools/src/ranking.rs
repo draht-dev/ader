@@ -5,7 +5,7 @@
 //! Chinese, Japanese and Thai text is split into single characters instead of words. Queries
 //! are split the same way, so such text still matches itself.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
@@ -53,20 +53,40 @@ struct Indexed {
 ///   more match of every query term.
 /// - A query that is exactly a tool's name, or its name after a `__`, ranks that tool first.
 pub fn rank_documents(query: &str, documents: &[SearchDocument], limit: usize) -> Vec<String> {
-    rank_indices(query, documents, limit).into_iter().map(|i| documents[i].name.clone()).collect()
+    let ranked = rank_indices(query, documents, limit, &|| false).unwrap_or_default();
+    ranked.into_iter().map(|i| documents[i].name.clone()).collect()
 }
 
-pub(crate) fn rank_indices(query: &str, documents: &[SearchDocument], limit: usize) -> Vec<usize> {
-    let mut query_terms: Vec<String> = Vec::new();
-    for term in tokenize(query) {
-        if !query_terms.contains(&term) {
-            query_terms.push(term);
-        }
-    }
+/// Terms of a query that count; the rest are ignored, so a huge query costs no more than a long one.
+pub(crate) const MAX_QUERY_TERMS: usize = 32;
+
+/// The caller's deadline passed or the task was cancelled while ranking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Stopped;
+
+/// First occurrences of `terms`, in order.
+fn unique(terms: Vec<String>, cap: usize) -> Vec<String> {
+    let mut seen = HashSet::new();
+    terms.into_iter().filter(|t| seen.insert(t.clone())).take(cap).collect()
+}
+
+pub(crate) fn rank_indices(
+    query: &str,
+    documents: &[SearchDocument],
+    limit: usize,
+    stop: &dyn Fn() -> bool,
+) -> Result<Vec<usize>, Stopped> {
+    let query_terms = unique(tokenize(query), MAX_QUERY_TERMS);
     if query_terms.is_empty() || documents.is_empty() || limit == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let indexed: Vec<Indexed> = documents.iter().map(index).collect();
+    let mut indexed: Vec<Indexed> = Vec::with_capacity(documents.len());
+    for document in documents {
+        if stop() {
+            return Err(Stopped);
+        }
+        indexed.push(index(document));
+    }
     let average = {
         let total: f64 = indexed.iter().map(|d| f64::from(d.text_length)).sum();
         let average = total / indexed.len() as f64;
@@ -102,6 +122,9 @@ pub(crate) fn rank_indices(query: &str, documents: &[SearchDocument], limit: usi
     }
     let mut hits = Vec::new();
     for (index, doc) in indexed.iter().enumerate() {
+        if stop() {
+            return Err(Stopped);
+        }
         let norm = K1 * (1.0 - B + B * f64::from(doc.text_length) / average);
         let mut score = 0.0;
         let mut covered = 0;
@@ -130,7 +153,7 @@ pub(crate) fn rank_indices(query: &str, documents: &[SearchDocument], limit: usi
             .then(b.covered.cmp(&a.covered))
             .then(b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal))
     });
-    hits.into_iter().take(limit).map(|h| h.index).collect()
+    Ok(hits.into_iter().take(limit).map(|h| h.index).collect())
 }
 
 fn index(document: &SearchDocument) -> Indexed {
@@ -139,12 +162,7 @@ fn index(document: &SearchDocument) -> Indexed {
         *text_counts.entry(term).or_insert(0u32) += 1;
     }
     let local = document.name.rsplit("__").next().unwrap_or_default();
-    let mut local_terms: Vec<String> = Vec::new();
-    for term in tokenize(local) {
-        if !local_terms.contains(&term) {
-            local_terms.push(term);
-        }
-    }
+    let local_terms = unique(tokenize(local), usize::MAX);
     Indexed {
         name_terms: tokenize(&document.name).into_iter().collect(),
         local_terms,
@@ -225,47 +243,84 @@ fn is_exact_name_query(query: &str, name: &str) -> bool {
     normalized == query || normalized.ends_with(&format!("__{query}"))
 }
 
+/// Limits on reading one schema for search: nodes visited, references followed and bytes of text
+/// kept. Past them the rest of the schema is not read.
+const MAX_TEXT_NODES: usize = 5_000;
+const MAX_TEXT_REFS: usize = 32;
+const MAX_TEXT_BYTES: usize = 32 * 1024;
+
 /// Search text of a tool: its description and its parameters' names and descriptions, following
 /// local `$ref`s. Parameters are visited by name, so the text does not depend on key order.
+/// The walk uses an explicit stack, so a schema cannot overflow the call stack however its
+/// references chain, and it is cut at fixed node, reference and size limits.
 pub fn tool_search_text(description: &str, input_schema: &Value) -> String {
-    let mut parts = vec![description.to_owned()];
+    enum Work<'a> {
+        Schema(&'a Value),
+        Word(&'a str),
+    }
+    let mut parts: Vec<&str> = vec![description];
+    let mut bytes = description.len();
     let mut seen = BTreeSet::from([address(input_schema)]);
-    schema_text(input_schema, input_schema, &mut parts, &mut seen);
+    let (mut nodes, mut refs) = (0, 0);
+    let mut stack = vec![Work::Schema(input_schema)];
+    while let Some(work) = stack.pop() {
+        let schema = match work {
+            Work::Word(word) => {
+                bytes += word.len() + 1;
+                if bytes <= MAX_TEXT_BYTES {
+                    parts.push(word);
+                }
+                continue;
+            }
+            Work::Schema(schema) => schema,
+        };
+        nodes += 1;
+        if nodes > MAX_TEXT_NODES || bytes > MAX_TEXT_BYTES {
+            break;
+        }
+        let Some(object) = schema.as_object() else { continue };
+        let mut order: Vec<Work> = Vec::new();
+        if let Some(reference) = object.get("$ref").and_then(Value::as_str) {
+            if let Some(target) = resolve(input_schema, reference) {
+                if target.is_object() && refs < MAX_TEXT_REFS && seen.insert(address(target)) {
+                    refs += 1;
+                    order.push(Work::Schema(target));
+                }
+            }
+        }
+        if let Some(text) = object.get("description").and_then(Value::as_str) {
+            order.push(Work::Word(text));
+        }
+        if let Some(properties) = object.get("properties").and_then(Value::as_object) {
+            let mut sorted: Vec<_> = properties.iter().collect();
+            sorted.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+            for (name, property) in sorted {
+                order.push(Work::Word(name));
+                order.push(Work::Schema(property));
+            }
+        }
+        if let Some(items) = object.get("items") {
+            order.push(Work::Schema(items));
+        }
+        for key in ["anyOf", "oneOf", "allOf"] {
+            for variant in object.get(key).and_then(Value::as_array).into_iter().flatten() {
+                order.push(Work::Schema(variant));
+            }
+        }
+        stack.extend(order.into_iter().rev());
+    }
     parts.retain(|p| !p.trim().is_empty());
-    parts.join(" ")
+    let mut text = parts.join(" ");
+    if text.len() > MAX_TEXT_BYTES {
+        let mut end = MAX_TEXT_BYTES;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
 }
 
 fn address(value: &Value) -> usize {
     std::ptr::from_ref(value) as usize
-}
-
-/// Schema descriptions and property names, recursively. `seen` holds the subschemas already
-/// reached through a reference, so recursive and shared definitions are read once and
-/// definitions no property references are not read.
-fn schema_text(schema: &Value, root: &Value, parts: &mut Vec<String>, seen: &mut BTreeSet<usize>) {
-    let Some(object) = schema.as_object() else { return };
-    if let Some(target) = object.get("$ref").and_then(Value::as_str).and_then(|r| resolve(root, r)) {
-        if target.is_object() && seen.insert(address(target)) {
-            schema_text(target, root, parts, seen);
-        }
-    }
-    if let Some(description) = object.get("description").and_then(Value::as_str) {
-        parts.push(description.to_owned());
-    }
-    if let Some(properties) = object.get("properties").and_then(Value::as_object) {
-        let mut sorted: Vec<_> = properties.iter().collect();
-        sorted.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
-        for (name, property) in sorted {
-            parts.push(name.clone());
-            schema_text(property, root, parts, seen);
-        }
-    }
-    if let Some(items) = object.get("items") {
-        schema_text(items, root, parts, seen);
-    }
-    for key in ["anyOf", "oneOf", "allOf"] {
-        for variant in object.get(key).and_then(Value::as_array).into_iter().flatten() {
-            schema_text(variant, root, parts, seen);
-        }
-    }
 }

@@ -6,6 +6,9 @@ use crate::catalog::ToolCatalog;
 use crate::render::{signature, Detail};
 
 const CHARS_PER_TOKEN: usize = 4;
+const INDENT: usize = 2;
+/// `declare const tools: {` and `};` with their newlines.
+const WRAPPER_CHARS: usize = "declare const tools: {\n};\n".len();
 /// A namespace with more omitted tools than this is listed as `<namespace>.* (<n> tools)`.
 const MAX_INDEXED_NAMES: usize = 12;
 
@@ -35,42 +38,72 @@ impl Node<'_> {
 impl ToolCatalog {
     /// Runtime types, an index of the tools without a declaration, and the declarations that
     /// fit `budget` (estimated tokens), like draht's codemodeSection: whole declarations,
-    /// cheapest per namespace first, rotating among the namespaces. The index and the runtime
-    /// types are outside the budget. The text depends only on the catalog's content.
+    /// cheapest per namespace first, rotating among the namespaces. A declaration is charged
+    /// as it is printed: its indentation, the `ns: {` and `};` lines of namespaces it opens, and
+    /// the `declare const tools` wrapper, each rounded up to whole tokens. The index and the
+    /// runtime types are outside the budget. The text depends only on the catalog's content.
     pub fn declarations(&self, mut budget: usize) -> String {
-        let members: Vec<String> = self
-            .entries()
-            .iter()
-            .map(|e| {
-                e.signatures()
-                    .map(|sig| signature(&sig, e.member(), Detail::Full))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .collect();
+        let entries = self.entries();
+        // With no budget nothing is declared, so no signature needs rendering.
+        let members: Vec<String> = if budget == 0 {
+            Vec::new()
+        } else {
+            entries
+                .iter()
+                .map(|e| {
+                    e.signatures()
+                        .map(|sig| signature(&sig, e.member(), Detail::Full))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .collect()
+        };
+        let segments: Vec<Vec<&str>> =
+            entries.iter().map(|e| e.namespace_id().split('.').filter(|s| !s.is_empty()).collect()).collect();
+        let printed = |index: usize| -> usize {
+            let indent = INDENT * (segments[index].len() + 1);
+            members[index].lines().map(|l| indent + l.encode_utf16().count() + 1).sum()
+        };
         let mut groups: BTreeMap<&str, Vec<(usize, usize)>> = BTreeMap::new();
-        for (index, entry) in self.entries().iter().enumerate() {
-            let cost = members[index].encode_utf16().count().div_ceil(CHARS_PER_TOKEN);
-            groups.entry(entry.namespace_id()).or_default().push((cost, index));
+        if budget > 0 {
+            for (index, entry) in entries.iter().enumerate() {
+                groups.entry(entry.namespace_id()).or_default().push((printed(index), index));
+            }
         }
         for queue in groups.values_mut() {
             queue.sort_unstable();
         }
         let mut shown = BTreeSet::new();
+        let mut opened: BTreeSet<String> = BTreeSet::new();
         for round in 0..groups.values().map(Vec::len).max().unwrap_or(0) {
             for queue in groups.values() {
-                if let Some(&(cost, index)) = queue.get(round) {
-                    if cost <= budget {
-                        budget -= cost;
-                        shown.insert(index);
+                let Some(&(own, index)) = queue.get(round) else { continue };
+                let mut chars = own + if shown.is_empty() { WRAPPER_CHARS } else { 0 };
+                let mut path = String::new();
+                let mut closing = Vec::new();
+                for (depth, name) in segments[index].iter().enumerate() {
+                    if !path.is_empty() {
+                        path.push('.');
                     }
+                    path.push_str(name);
+                    if !opened.contains(&path) {
+                        // `<indent>name: {` and `<indent>};`, each with its newline.
+                        chars += 2 * INDENT * (depth + 1) + name.len() + 3 + 1 + 2 + 1;
+                        closing.push(path.clone());
+                    }
+                }
+                let cost = chars.div_ceil(CHARS_PER_TOKEN);
+                if cost <= budget {
+                    budget -= cost;
+                    shown.insert(index);
+                    opened.extend(closing);
                 }
             }
         }
 
         let mut lines = vec![include_str!("declarations.d.ts").to_owned()];
         let omitted: Vec<_> =
-            self.entries().iter().enumerate().filter(|(i, _)| !shown.contains(i)).map(|(_, e)| e).collect();
+            entries.iter().enumerate().filter(|(i, _)| !shown.contains(i)).map(|(_, e)| e).collect();
         if !omitted.is_empty() {
             let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
             for entry in &omitted {
@@ -94,8 +127,7 @@ impl ToolCatalog {
             let mut root = Node::default();
             for &index in &shown {
                 let mut node = &mut root;
-                let namespace = self.entries()[index].namespace_id();
-                for part in namespace.split('.').filter(|p| !p.is_empty()) {
+                for part in &segments[index] {
                     node = node.children.entry(part).or_default();
                 }
                 node.members.push(&members[index]);

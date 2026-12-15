@@ -43,6 +43,22 @@
       "inputSchema": {
         "type": "object",
         "properties": { "repo": { "type": "string" }, "state": { "enum": ["open", "closed"] } }
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "content": {
+            "type": "array",
+            "items": {
+              "title": "McpContent",
+              "type": "object",
+              "properties": { "type": { "enum": ["text", "image"] }, "text": { "type": "string" } },
+              "required": ["type"]
+            }
+          },
+          "structuredContent": {}
+        },
+        "required": ["content"]
       }
     },
     {

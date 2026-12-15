@@ -10,7 +10,7 @@ use ader_hooks::Redactor;
 use ader_tools::{
     CatalogBuilder, CatalogError, NamespaceInfo, Source, ToolCatalog, ToolEntry, ToolHost, ToolProvider,
 };
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 fn tool(ns: &[&str], name: &str) -> ToolEntry {
     ToolEntry::new(ns, name, Source::Mcp)
@@ -108,9 +108,13 @@ fn nested_namespaces_render_as_nested_members_with_a_bounded_index() {
     let catalog = build(tools);
     let none = catalog.declarations(0);
     assert!(!none.contains("declare const tools"));
-    assert!(none.contains("mcp.big.* (30 tools)"), "{none}");
-    assert!(none.contains("mcp.small.one"));
-    assert!(none.contains("exec, fs.list") || none.contains("exec,"), "{none}");
+    assert!(
+        none.ends_with(
+            "// More tools (use api for signatures): exec, fs.list, fs.read, fs.remove, fs.rename, fs.write, \
+             mcp.big.* (30 tools), mcp.small.one"
+        ),
+        "{none}"
+    );
     let some = catalog.declarations(100_000);
     assert!(some.contains("  mcp: {\n    big: {\n      /** Does t00. */\n      t00("), "{some}");
     assert!(some.contains("    small: {\n      /** Does one. */\n      one("));
@@ -198,6 +202,19 @@ fn declarations_do_not_depend_on_registration_order_or_schema_key_order() {
     // The permuted schemas are written in another key order.
     let schema = reference.get("code.tool_2").unwrap().input_schema.clone();
     assert_ne!(written_backwards(&schema), schema.to_string());
+    // An expected order that does not come from the renderer under test: namespaces by name, tools by
+    // identifier within them (`tool_11` before `tool_2`), the root's own tools first.
+    let full = reference.declarations(100_000);
+    let members: Vec<&str> = full
+        .lines()
+        .filter_map(|l| l.trim_start().split_once("(args").map(|(name, _)| name))
+        .filter(|n| !n.starts_with('/') && !n.starts_with('*'))
+        .collect();
+    let expected = [
+        "exec", "tool_11", "tool_2", "tool_5", "tool_8", "list", "read", "read", "remove", "rename", "write",
+        "tool_1", "tool_10", "tool_4", "tool_7", "tool_0", "tool_3", "tool_6", "tool_9",
+    ];
+    assert_eq!(members, expected);
     for budget in [0, 50, 300, 1200, 100_000] {
         let expected = reference.declarations(budget);
         for (reverse, keys) in [(true, false), (false, true), (true, true)] {
@@ -228,7 +245,7 @@ fn a_changed_schema_changes_the_declarations() {
 struct Echo;
 
 impl ToolProvider for Echo {
-    fn call(&self, tool: &ToolEntry, args: Value, _ctx: &CallContext<'_>) -> Result<Value, HostError> {
+    fn call(&self, tool: &ToolEntry, args: &Value, _ctx: &CallContext<'_>) -> Result<Value, HostError> {
         Ok(json!({"tool": tool.id(), "args": args}))
     }
 }
@@ -263,7 +280,7 @@ fn the_host_lists_and_dispatches_what_the_catalog_has() {
     // Built-in tools still run through their own implementation.
     assert!(call(&host, "fs.list", json!({})).is_ok());
     // `api` answers from the same catalog.
-    let text = call(&host, "api", json!({"names": ["dev-radius"]})).unwrap();
+    let text = call(&host, "@api", json!({"names": ["dev-radius"]})).unwrap();
     assert!(text.as_str().unwrap().contains("tools.mcp.dev_radius.search("), "{text}");
 }
 

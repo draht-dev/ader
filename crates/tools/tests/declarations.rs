@@ -194,7 +194,11 @@ fn references_are_bounded_and_cycles_stop() {
     defs.insert("L40".into(), json!({"type":"string"}));
     let schema = json!({"$ref":"#/$defs/L0","$defs":defs});
     let text = render(schema);
-    assert!(text.len() < 16_000, "{}", text.len());
+    // Past the output limit the whole type is given up; either way it stays small.
+    // 32 expansions, then `unknown`: 31 nested objects, and the innermost one ends in it.
+    assert_eq!(text.matches("a?: {").count(), 31, "{text}");
+    assert!(text.contains("{ a?: unknown; b?: unknown; }") && text.ends_with("b?: unknown; }"), "{text}");
+    assert!(text.len() <= 16_000);
     // A chain of `$ref`s that never ends in a type is cut, not followed forever.
     assert_eq!(
         render(json!({"$defs":{"a":{"$ref":"#/$defs/b"},"b":{"$ref":"#/$defs/a"}},"$ref":"#/$defs/a"})),

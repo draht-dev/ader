@@ -1164,7 +1164,7 @@ fn the_prefix_is_byte_identical_for_shuffled_registration_and_permuted_schema_ke
 struct Echo;
 
 impl ToolProvider for Echo {
-    fn call(&self, tool: &ToolEntry, args: Value, _ctx: &CallContext<'_>) -> Result<Value, HostError> {
+    fn call(&self, tool: &ToolEntry, args: &Value, _ctx: &CallContext<'_>) -> Result<Value, HostError> {
         Ok(json!({"tool": tool.id(), "args": args}))
     }
 }

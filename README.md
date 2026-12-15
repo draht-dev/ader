@@ -73,6 +73,11 @@ TypeScript, one argument per question:
 
 Looking a function up doesn't run it or grant permission.
 
+Built-in names (`exec`, `fs.*`) and the discovery global are reserved: a server or tool that
+would take one is renamed (`exec_2`), never the built-in. Tools from other sources run
+through the same hook pipeline as built-ins (policy, budget, redaction, truncation, audit).
+Queries are limited to 1024 bytes and 32 terms, and `api()` stops at the script deadline.
+
 `budget.declaration_tokens` in `ader.toml` controls how many TypeScript declarations
 appear up front (default `1200`, estimated at four characters per token), cheapest first
 and rotating among namespaces. The tools left out are named in an index (a namespace with
