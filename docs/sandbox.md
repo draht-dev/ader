@@ -218,10 +218,11 @@ configuration names (`gitconfig.rs`).
    error says so and names the directory that still holds the originals, which is then kept.
 5. Cancel or a deadline before the commit starts: nothing was changed, the result says so. The
    clock is looked at while reading the upper directory, while checking, and while preparing
-   (every few files and every 1 MiB of a copied file). The effective limit is the command's
-   `timeout_s` or the script's deadline, whichever is first. The command's timeout yields a
-   result with `timed_out: true` and `discarded_changes`; a cancel or the script's limit ends the
-   call with an error.
+   (every 16 files, and every 16 MiB of a copied file, which is copied in 1 MiB chunks). The
+   effective limit is the command's `timeout_s` or the script's deadline, whichever is first. The
+   command's timeout yields a result with `timed_out: true` and `discarded_changes`; when the
+   timeout hits while the changes are still being read, their number is unknown and
+   `discarded_changes` is left out. A cancel or the script's limit ends the call with an error.
    Once the commit has started it is finished or rolled back, never abandoned.
 6. A rejected, failed or cancelled batch is never silent: a `Violation` (rule `protected`) names
    the paths and says "NOT applied", or a host error says that nothing was changed (or what
