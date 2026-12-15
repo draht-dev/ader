@@ -1086,7 +1086,6 @@ fn node_imports_get_the_host_function_guidance_wherever_they_stand() {
         "import fs from \"node:fs\";",
         "import { readFileSync } from \"node:fs\";",
         "text(\"x\"); import fs from \"node:fs\";",
-        "if (true) { import fs from \"node:fs\"; }",
         "text(1)\n  import * as fs from 'node:fs'",
         "const fs = await import(\"node:fs\");",
         "text(\"x\"); const fs = await import('node:fs');",
@@ -1574,4 +1573,117 @@ fn import_guidance_follows_a_regex_after_a_control_statement_head() {
     let error = failure("if (true) /import fs/.test(\"x\"); let = ;");
     assert_eq!(error.kind, ErrorKind::Syntax);
     assert!(!error.message.contains("not Node"), "{error:?}");
+}
+
+/// The diagnostic asks the module parser whether the script is an ES module (it declares one, so
+/// no code runs), so every shape a tokenizer once got wrong is covered by the real grammar.
+#[test]
+fn import_guidance_comes_from_the_module_grammar() {
+    for code in [
+            "import fs from \"node:fs\";",
+            "import { readFileSync } from 'node:fs'",
+            "text('x'); import fs from 'node:fs';",
+            "text(1)\n  import * as fs from 'fs'",
+            "import 'side-effect';",
+            "const fs = await import('node:fs');",
+            "const pat = /['\"]/; import fs from \"node:fs\";",
+            "const pat = /['\"]/;\nimport fs from \"node:fs\";",
+            "text(`${a}`); import fs from 'fs'",
+            "x = a / b; import fs from 'fs'",
+            "// ignored\rimport fs from 'node:fs';",
+            "// ignored\u{2028}import fs from 'node:fs';",
+            "/* c */ import fs from 'fs'",
+            "if (true) /['\"]/.test(\"x\"); import fs from \"node:fs\";",
+            "while (a) /* c */ /['\"]/.test(b); import fs from 'fs'",
+            "for await (const x of y) /['\"]/.test(x); import fs from 'fs'",
+            "text(`${await import('node:fs')}`)",
+            "const f = () => { if (true) /'/.test(\"x\"); }; import fs from \"node:fs\";",
+            "class A { x = 1; } if (true) /'/.test('x'); import fs from 'fs'",
+            "const o = { class: 1 }; if (true) /'/.test('x'); import fs from 'fs'",
+            "class A { class = 1; m() { if (a) /'/.test(b); } } import fs from 'fs'",
+            "class A { m() { const g = () => { while (a) /'/.test(b); }; } } import fs from 'fs'",
+            "class A { get x() { if (a) /'/.test(b); return 1; } set x(v) { for (;;) /'/.test(b); } } import fs from 'fs'",
+            "const f = () => ({ if: 1 }); if (a) /'/.test(b); import fs from 'fs'",
+            "const o = { m() { if (a) /'/.test(b); } }; import fs from 'fs'",
+            "class A extends B.C { if(a) {} } x = a / 2; import fs from 'fs'",
+            "o.if(4) / 2; import fs from \"node:fs/promises\";",
+            "o . /* c */ while(4) / 2; import fs from 'fs'",
+            "x = { for() {} }.for() / 2; import fs from 'fs'",
+            "class A { if(a) {} } x = a / 2; import fs from 'fs'",
+            "text(import.meta.url)",
+            "done: { if (true) /'/.test(\"x\"); } import fs from \"node:fs/promises\";",
+            "class A { class } { if (true) /'/.test('x'); } import fs from 'fs'",
+            "class A { class\n x = 1 } if (true) /'/.test('x'); import fs from 'fs'",
+            "a: b: { while (a) /'/.test(b); } import fs from 'fs'",
+            "switch (x) { case 1: { if (a) /'/.test(b); } } import fs from 'fs'",
+            "const o = { a: { for() {} } }; x = a / 2; import fs from 'fs'",
+
+    ] {
+        let error = failure(code);
+        // A dynamic `import(...)` compiles and is refused when it runs, so its kind differs.
+        assert!(error.message.starts_with("`import` is not available"), "{code:?}: {error:?}");
+    }
+    for code in [
+        "const pat = /import/; let = ;",
+        "// import a from 'b'\nlet = ;",
+        "/* import a from 'b' */ let = ;",
+        "text(`import a from 'x'`); let = ;",
+        "text(`foo ${`import`}`); let = ;",
+        "text(`a ${ {b: 1}.b } import x from 'y'`); let = ;",
+        "x.import = ;",
+        "x. import = ;",
+        "x. /* c */ import = ;",
+        "x?.import = ;",
+        "const x = {import: 3}; let = ;",
+        "const x = {import /* key */: 3}; let = ;",
+        "const x = {import() {}}; let = ;",
+        "const x = {get import() {}}; let = ;",
+        "important: text(1); let = ;",
+        "const r = a / b / import_; let = ;",
+        "const r = /[/]import/; let = ;",
+        "if (true) /import fs/.test(\"x\"); let = ;",
+        "const d = (a) / 2 / import_; let = ;",
+        "const f = () => { if (true) /import fs/.test(\"x\"); }; let = ;",
+        "class A { class = 1; m() { if (a) /import fs/.test(b); } } let = ;",
+        "const o = { class: 1 }; if (true) /import fs/.test('x'); let = ;",
+        "const f = () => ({ if: 1 }) / 2 / import_; let = ;",
+        "const o = { get if() { return 1; }, set for(v) {} }.if / 2 / import_; let = ;",
+        "class A { m() { const g = () => { while (a) /import fs/.test(b); }; } } let = ;",
+        "o.if(4) / 2 / import_; let = ;",
+        "x = { for() {} }.for() / 2; / import fs/.test(\"x\"); let = ;",
+        "class A { if(a) {} } x = a / 2; / import fs/.test(b); let = ;",
+        "done: { if (true) /import fs/.test(\"x\"); } let = ;",
+        "class A { class } { if (true) /import fs/.test(\"x\"); } let = ;",
+        "class A { class\n x = 1 } if (true) /import fs/.test('x'); let = ;",
+        "switch (x) { case 1: { if (a) /import fs/.test(b); } } let = ;",
+    ] {
+        let error = failure(code);
+        assert_eq!(error.kind, ErrorKind::Syntax, "{code:?}");
+        assert!(!error.message.contains("not Node"), "{code:?}: {error:?}");
+    }
+}
+
+/// The module probe only compiles: top-level code is not run and no module is loaded.
+#[test]
+fn the_import_probe_runs_no_code_and_loads_nothing() {
+    let (outcome, host) = run_with(
+        "await tools.exec({ n: 1 }); import fs from 'node:fs'; await tools.exec({ n: 2 });",
+        &limits(),
+        &mut Store::new(),
+    );
+    assert!(
+        outcome.error.as_ref().is_some_and(|e| e.message.starts_with("`import` is not available")),
+        "{outcome:?}"
+    );
+    assert!(host.calls().is_empty(), "script code ran: {:?}", host.calls());
+    let (outcome, host) = run_with(
+        "tools.exec({ n: 1 }); export const x = 1; import 'never-loaded';",
+        &limits(),
+        &mut Store::new(),
+    );
+    assert!(
+        outcome.error.as_ref().is_some_and(|e| e.message.starts_with("`import` is not available")),
+        "{outcome:?}"
+    );
+    assert!(host.calls().is_empty(), "script code ran: {:?}", host.calls());
 }

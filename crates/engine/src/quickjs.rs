@@ -21,7 +21,6 @@ use rquickjs::{
 use serde_json::{json, Map, Value};
 
 use crate::bound::{self, ERROR_FLOOR};
-use crate::imports;
 use crate::output::{Collected, Sink};
 use crate::source;
 use crate::{CallContext, Engine, ErrorKind, Host, Limits, Outcome, ScriptError, Store, Truncation};
@@ -299,7 +298,8 @@ impl Pool<'_> {
         {
             thread::sleep(WAIT_FOR_ROOM);
         }
-        let text = if self.halted() { "{}".to_owned() } else { failure_reply(message, self.max_reply) };
+        let text =
+            if self.halted() { HALTED_REPLY.to_owned() } else { failure_reply(message, self.max_reply) };
         send_reply(self.outstanding, answers, Reply { id, text });
     }
 
@@ -311,12 +311,12 @@ impl Pool<'_> {
 
     fn dispatch_with(&self, name: &str, args: &str, parse: impl FnOnce(&str) -> Value) -> String {
         if self.halted() {
-            return "{}".into();
+            return HALTED_REPLY.into();
         }
         // Parsing a large argument takes time of its own, so look again before the host is entered.
         let args = parse(args);
         if self.halted() {
-            return "{}".into();
+            return HALTED_REPLY.into();
         }
         let text = serve(
             self.host,
@@ -343,11 +343,24 @@ fn cancelled() -> ScriptError {
     ScriptError::new(ErrorKind::Cancelled, "Cancelled", "the task was cancelled")
 }
 
+/// What a call that was skipped because the run is over is answered with. The script is ending,
+/// so these are not charged to the reply budget; at most [`MAX_PENDING_CALLS`] of them exist.
+const HALTED_REPLY: &str = "{}";
+
+/// Bytes of the reply budget a reply takes.
+fn charge(text: &str) -> usize {
+    if text == HALTED_REPLY {
+        0
+    } else {
+        text.len()
+    }
+}
+
 /// Every reply goes through here, so that bytes are charged to `outstanding` exactly once and
 /// refunded exactly once (by [`refund_reply`] when the script thread takes it, or here when the
 /// script thread is gone).
 fn send_reply(outstanding: &AtomicUsize, answers: &mpsc::Sender<Reply>, reply: Reply) {
-    let bytes = reply.text.len();
+    let bytes = charge(&reply.text);
     let held = outstanding.fetch_add(bytes, Ordering::SeqCst) + bytes;
     #[cfg(test)]
     PEAK_OUTSTANDING.with(|peak| peak.set(peak.get().max(held)));
@@ -609,7 +622,7 @@ impl Shared {
             let wait = self.deadline.saturating_duration_since(Instant::now()).min(CANCEL_POLL);
             match self.results.recv_timeout(wait) {
                 Ok(reply) => {
-                    refund_reply(&self.outstanding, reply.text.len());
+                    refund_reply(&self.outstanding, charge(&reply.text));
                     self.finish_call(reply.id);
                     // A call that used up the time or saw a cancel must not let the script go on.
                     if self.check_stop() {
@@ -712,13 +725,17 @@ fn run_script(job: &Job, shared: &Rc<Shared>) -> Result<(), ScriptError> {
     runtime.set_max_stack_size(JS_STACK_BYTES);
     let flag = shared.clone();
     runtime.set_interrupt_handler(Some(Box::new(move || flag.check_stop())));
-    let denied = NoModules { message: format!("`import` is not available: this script is not Node. {hint}") };
-    runtime.set_loader(denied.clone(), denied);
+    let denied = NoModules {
+        message: format!("`import` is not available: this script is not Node. {hint}"),
+        asked: Arc::default(),
+        loads: Arc::default(),
+    };
+    runtime.set_loader(denied.clone(), denied.clone());
     let context = Context::full(&runtime).map_err(|e| from_js_error(None, &e, shared))?;
     context.with(|ctx| {
         let hooks = install(&ctx, &job.calls, shared, &functions, &hint)
             .map_err(|e| from_js_error(Some(&ctx), &e, shared))?;
-        let main = compile(&ctx, &job.code, &hint, shared)?;
+        let main = compile(&ctx, &job.code, &hint, &denied, shared)?;
         drive(&ctx, &hooks, main, shared)
     })
 }
@@ -796,6 +813,7 @@ fn compile<'js>(
     ctx: &Ctx<'js>,
     code: &str,
     hint: &str,
+    modules: &NoModules,
     shared: &Shared,
 ) -> Result<Function<'js>, ScriptError> {
     let options = eval_options(SCRIPT_FILE);
@@ -804,12 +822,25 @@ fn compile<'js>(
         let mut error = from_js_error(Some(ctx), &e, shared);
         if error.kind == ErrorKind::Thrown {
             error.kind = ErrorKind::Syntax;
-            if imports::uses_import(code) {
+            if parses_as_module(ctx, code, modules) {
                 error.message = format!("`import` is not available: this script is not Node. {hint}");
             }
         }
         error
     })
+}
+
+/// Whether `code` is valid as an ES module, so the script's syntax error comes from `import` or
+/// `export` and not from a mistake of its own. The module is only declared: compiled, never
+/// evaluated, so no code runs and nothing is loaded.
+fn parses_as_module(ctx: &Ctx<'_>, code: &str, modules: &NoModules) -> bool {
+    modules.asked.store(false, Ordering::SeqCst);
+    let declared = Module::declare(ctx.clone(), "import-probe", code).is_ok();
+    // A failed compile leaves its exception pending.
+    drop(ctx.catch());
+    // Declaring resolves the module's imports after parsing it, and the resolver refuses: that
+    // refusal is the proof that the code parsed as a module.
+    declared || modules.asked.load(Ordering::SeqCst)
 }
 
 /// Runs the script and the job queue until its promise settles, the script is stopped, or
@@ -976,6 +1007,10 @@ fn format_duration(duration: Duration) -> String {
 #[derive(Clone)]
 struct NoModules {
     message: String,
+    /// Set when the resolver was asked for a module.
+    asked: Arc<AtomicBool>,
+    /// Modules the loader was asked to load.
+    loads: Arc<AtomicUsize>,
 }
 
 impl rquickjs::loader::Resolver for NoModules {
@@ -986,6 +1021,7 @@ impl rquickjs::loader::Resolver for NoModules {
         _name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<String> {
+        self.asked.store(true, Ordering::SeqCst);
         Err(Exception::throw_message(ctx, &self.message))
     }
 }
@@ -997,6 +1033,7 @@ impl rquickjs::loader::Loader for NoModules {
         _name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<Module<'js, Declared>> {
+        self.loads.fetch_add(1, Ordering::SeqCst);
         Err(Exception::throw_message(ctx, &self.message))
     }
 }
@@ -1092,7 +1129,7 @@ mod tests {
         let (tasks, queue) = mpsc::channel::<Task>();
         let queue = Mutex::new(queue);
         for id in 0..CALLS {
-            tasks.send(Task { id, name: "big".into(), args: "{}".into() }).unwrap();
+            tasks.send(Task { id, name: "big".into(), args: HALTED_REPLY.into() }).unwrap();
         }
         let (answers, replies) = mpsc::channel::<Reply>();
         let (active, outstanding) = (AtomicUsize::new(CALLS as usize), AtomicUsize::new(0));
@@ -1139,7 +1176,7 @@ mod tests {
             let mut taken = 0;
             while taken < CALLS {
                 let reply = replies.recv_timeout(Duration::from_secs(60)).expect("a reply");
-                refund_reply(&outstanding, reply.text.len());
+                refund_reply(&outstanding, charge(&reply.text));
                 taken += 1;
             }
             drop(tasks);
@@ -1251,6 +1288,41 @@ mod tests {
         assert!(outcome.output.starts_with("the reply of `big` is "), "{}", outcome.output);
         assert!(outcome.output.len() <= MIN_REPLY_BYTES, "{}", outcome.output);
     }
+    /// The documented bound must hold however many calls are skipped after a halt: 256 calls of
+    /// 2 bytes would pass a 512-byte bound if they were charged.
+    #[test]
+    fn skipped_calls_do_not_count_against_the_reply_bound() {
+        let host = Plain;
+        let (_tasks, queue) = mpsc::channel::<Task>();
+        let queue = Mutex::new(queue);
+        let (active, outstanding) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let (cancel, stop) = (AtomicBool::new(false), AtomicBool::new(true));
+        let pool = Pool {
+            queue: &queue,
+            active: &active,
+            outstanding: &outstanding,
+            host: &host,
+            deadline: Instant::now() + Duration::from_secs(60),
+            cancel: &cancel,
+            stop: &stop,
+            output_cap: 4096,
+            max_reply: 512,
+            max_pending_replies: 1,
+        };
+        let (answers, replies) = mpsc::channel::<Reply>();
+        let mut peak = 0;
+        for id in 0..256 {
+            let text = pool.dispatch("echo", "{}");
+            send_reply(&outstanding, &answers, Reply { id, text });
+            peak = peak.max(outstanding.load(Ordering::SeqCst));
+        }
+        assert_eq!(peak, 0, "skipped calls were charged");
+        for reply in replies.try_iter() {
+            refund_reply(&outstanding, charge(&reply.text));
+        }
+        assert_eq!(outstanding.load(Ordering::SeqCst), 0);
+    }
+
     /// With the run halted, nothing may make a worker-less call's answer wait for room or grow:
     /// each answer is the 2-byte empty reply, however full the budget is.
     #[test]
@@ -1280,6 +1352,25 @@ mod tests {
         }
         let texts: Vec<String> = replies.try_iter().map(|r| r.text).collect();
         assert_eq!(texts, vec!["{}".to_owned(); 16]);
-        assert_eq!(outstanding.load(Ordering::SeqCst), 1 + 16 * 2);
+        assert_eq!(outstanding.load(Ordering::SeqCst), 1);
+    }
+    /// Declaring the module for the diagnostic runs none of its code and loads nothing: the
+    /// resolver is asked once and refuses.
+    #[test]
+    fn the_module_probe_compiles_only() {
+        let denied = NoModules { message: "no".into(), asked: Arc::default(), loads: Arc::default() };
+        let runtime = Runtime::new().unwrap();
+        runtime.set_loader(denied.clone(), denied.clone());
+        let context = Context::full(&runtime).unwrap();
+        context.with(|ctx| {
+            ctx.globals().set("ran", false).unwrap();
+            assert!(parses_as_module(&ctx, "globalThis.ran = true; import fs from 'node:fs';", &denied));
+            assert!(!ctx.globals().get::<_, bool>("ran").unwrap(), "module code ran");
+            assert!(denied.asked.load(Ordering::SeqCst));
+            assert_eq!(denied.loads.load(Ordering::SeqCst), 0);
+            assert!(!parses_as_module(&ctx, "let = ;", &denied));
+            assert!(!parses_as_module(&ctx, "import fs from 'x'; let = ;", &denied));
+            assert!(!denied.asked.load(Ordering::SeqCst), "a module that does not parse is never resolved");
+        });
     }
 }
