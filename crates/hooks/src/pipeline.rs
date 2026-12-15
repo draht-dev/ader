@@ -147,7 +147,10 @@ impl Pipeline {
             Ok(mut value) => {
                 self.redactor.redact_value(&mut value);
                 let truncate = prepared.as_ref().map_or(&[][..], |p| p.truncate);
+                // Redacting a large result takes time: a result is not returned as a success
+                // after the deadline or a cancel, whichever step it was reached in.
                 match self.truncate(&mut value, truncate, stop) {
+                    Ok(()) if stop() => Err(self.redact_error(stopped())),
                     Ok(()) => Ok(value),
                     Err(err) => Err(self.redact_error(err)),
                 }
@@ -233,17 +236,20 @@ impl Pipeline {
             Err(_) => (Outcome::Error, None, 0),
         };
         let args = sanitize_args(&log_args, &self.redactor);
-        log.record(&AuditEntry {
-            time: now_rfc3339(),
-            // The name is a catalog identifier, which a catalog never builds from a secret; this
-            // does not rely on that.
-            function: self.safe(function).into_owned(),
-            args,
-            outcome: kind,
-            rule,
-            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            result_bytes,
-        });
+        log.record_with(
+            &AuditEntry {
+                time: now_rfc3339(),
+                // The name is a catalog identifier, which a catalog never builds from a secret; this
+                // does not rely on that.
+                function: self.safe(function).into_owned(),
+                args,
+                outcome: kind,
+                rule,
+                duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                result_bytes,
+            },
+            &self.redactor,
+        );
     }
 }
 
@@ -303,9 +309,12 @@ pub fn truncate_field_until(
     text.truncate(cut);
     map.insert("truncated".into(), json!(true));
     map.insert(format!("{prefix}omitted_bytes"), json!(omitted));
-    if let Some(path) = saved {
-        map.insert(format!("{prefix}full_output"), json!(path));
-    }
+    // Only the host says where the full text is; a key of the provider's own is never kept.
+    let full_output = format!("{prefix}full_output");
+    match saved {
+        Some(path) => map.insert(full_output, json!(path)),
+        None => map.remove(&full_output),
+    };
     Ok(())
 }
 

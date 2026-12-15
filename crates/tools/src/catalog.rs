@@ -7,6 +7,7 @@
 //! its own [`Source`] on a [`CatalogBuilder`] and handing the host a [`crate::ToolProvider`]
 //! for that source; nothing in the agent loop changes.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, LazyLock};
@@ -15,7 +16,7 @@ use ader_hooks::Redactor;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::discovery::refit_answer;
+use crate::discovery::fit_answer;
 use crate::names::to_identifier;
 
 /// Most namespace segments above a tool. With [`MAX_SEGMENT_BYTES`] per identifier segment this keeps
@@ -275,28 +276,37 @@ const CUT_MARKER: &str = "… [truncated]";
 /// What is left of the catalog's text budget while it is built.
 struct TextBudget {
     left: usize,
+    /// Off for a catalog built without the task's secrets: its texts are cut later, by
+    /// [`ToolCatalog::sanitized`], after those secrets are replaced.
+    enabled: bool,
 }
 
 impl TextBudget {
     /// Cuts `text` to `limit` bytes and to what the budget has left, and charges it. Applying it
     /// again to its own output changes nothing.
     fn bound(&mut self, text: &mut String, limit: usize) {
+        if !self.enabled {
+            return;
+        }
         let allowed = limit.min(self.left);
         if text.len() <= allowed {
             self.left -= text.len();
             return;
         }
         let keep = allowed.saturating_sub(CUT_MARKER.len());
-        if keep == 0 {
-            text.clear();
+        // New, right-sized strings: truncating in place would keep the original allocation.
+        *text = if keep == 0 {
+            String::new()
         } else {
             let mut end = keep;
             while !text.is_char_boundary(end) {
                 end -= 1;
             }
-            text.truncate(end);
-            text.push_str(CUT_MARKER);
-        }
+            let mut cut = String::with_capacity(end + CUT_MARKER.len());
+            cut.push_str(&text[..end]);
+            cut.push_str(CUT_MARKER);
+            cut
+        };
         self.left = self.left.saturating_sub(allowed);
     }
 }
@@ -367,7 +377,7 @@ impl CatalogBuilder {
     /// Builds a catalog for a task without secrets (see [`CatalogBuilder::build_with`]). Not
     /// [`SanitizedCatalog`]: a host and a prefix only take one that was built for their redactor.
     pub fn build(self) -> Result<ToolCatalog, CatalogError> {
-        self.build_with(&Redactor::default()).map(SanitizedCatalog::into_inner)
+        self.build_inner(&Redactor::default(), false).map(SanitizedCatalog::into_inner)
     }
 
     /// Builds the catalog for a task that redacts `redactor`'s secrets. Everything the model or the
@@ -376,6 +386,10 @@ impl CatalogBuilder {
     /// that contains a secret, and an identifier that does after normalization or numbering, is
     /// refused with [`CatalogError::Secret`].
     pub fn build_with(self, redactor: &Redactor) -> Result<SanitizedCatalog, CatalogError> {
+        self.build_inner(redactor, true)
+    }
+
+    fn build_inner(self, redactor: &Redactor, bound: bool) -> Result<SanitizedCatalog, CatalogError> {
         let Self { mut entries, mut namespaces } = self;
         // Public fields let a caller put a deep schema in after `add_tool`; cut it before any
         // early return can drop it.
@@ -422,7 +436,7 @@ impl CatalogBuilder {
             })
             .collect::<Vec<_>>();
         namespaces.sort_by(|a, b| a.id.cmp(&b.id));
-        finish(entries, namespaces, redactor, assign_work)
+        finish(entries, namespaces, redactor, assign_work, bound)
     }
 }
 
@@ -449,6 +463,7 @@ fn finish(
     mut namespaces: Vec<Namespace>,
     redactor: &Redactor,
     assign_work: usize,
+    bound: bool,
 ) -> Result<SanitizedCatalog, CatalogError> {
     let ids = entries.iter().map(ToolEntry::id).chain(namespaces.iter().map(|n| n.id.as_str()));
     for id in ids {
@@ -466,9 +481,11 @@ fn finish(
     // Redacted first, then bounded: a cut could leave the start of a secret that was not yet
     // replaced, and the limits then hold for the text that is shown. Entries are in identifier
     // order, so which texts the aggregate budget cuts does not depend on registration order.
-    let mut budget = TextBudget { left: MAX_CATALOG_TEXT_BYTES };
+    let mut budget = TextBudget { left: MAX_CATALOG_TEXT_BYTES, enabled: bound };
     let clean = |text: &mut String, limit: usize, budget: &mut TextBudget| {
-        *text = redactor.redact_str(text).into_owned();
+        if let Cow::Owned(redacted) = redactor.redact_str(text) {
+            *text = redacted;
+        }
         budget.bound(text, limit);
     };
     let schema = |value: &mut Value, budget: &mut TextBudget| {
@@ -674,7 +691,7 @@ impl ToolCatalog {
     /// identifiers already assigned are kept, not computed again.
     pub fn sanitized(&self, redactor: &Redactor) -> Result<SanitizedCatalog, CatalogError> {
         check_names(&self.entries, self.namespaces.iter().map(|n| &n.info), redactor)?;
-        finish(self.entries.clone(), self.namespaces.clone(), redactor, 0)
+        finish(self.entries.clone(), self.namespaces.clone(), redactor, 0, true)
     }
 
     /// The catalog of the built-in tools.
@@ -741,20 +758,20 @@ impl std::ops::Deref for SanitizedCatalog {
 }
 
 impl SanitizedCatalog {
-    /// [`ToolCatalog::api`] with the same last pass over the finished text as
-    /// [`SanitizedCatalog::declarations`].
+    /// [`ToolCatalog::api`] with a last pass over the finished text, like
+    /// [`SanitizedCatalog::declarations`]: redacted, then held to the size limit with the
+    /// truncation marker added after, so the answer is at most 64 KiB whatever redaction did.
     pub fn api(&self, args: &[Value]) -> Result<String, ader_engine::HostError> {
-        self.catalog.api(args).map(|text| refit_answer(self.redactor.redact_str(&text).into_owned()))
+        self.api_until(args, &|| false)
     }
 
-    /// [`ToolCatalog::api_until`], scrubbed the same way.
+    /// [`ToolCatalog::api_until`], finished the same way.
     pub fn api_until(
         &self,
         args: &[Value],
         stop: &dyn Fn() -> bool,
     ) -> Result<String, ader_engine::HostError> {
-        self.catalog
-            .api_until(args, stop)
-            .map(|text| refit_answer(self.redactor.redact_str(&text).into_owned()))
+        let (body, truncated) = self.catalog.api_parts_until(args, stop)?;
+        Ok(fit_answer(&self.redactor.redact_str(&body), truncated))
     }
 }
