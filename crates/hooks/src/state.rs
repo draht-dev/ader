@@ -330,6 +330,12 @@ mod tests {
 
     use super::*;
 
+    /// rustix has no `mknodat` on macOS; the `mkfifo` program exists on every Unix we support.
+    fn make_fifo(path: impl AsRef<Path>) -> std::io::Result<()> {
+        let status = std::process::Command::new("mkfifo").arg("-m").arg("600").arg(path.as_ref()).status()?;
+        status.success().then_some(()).ok_or_else(|| std::io::Error::other("mkfifo failed"))
+    }
+
     #[test]
     fn creates_the_directory_and_a_gitignore_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -396,14 +402,7 @@ mod tests {
     fn open_regular_refuses_fifos_and_links_without_blocking() {
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("fifo");
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            &fifo,
-            rustix::fs::FileType::Fifo,
-            rustix::fs::Mode::from_raw_mode(0o600),
-            0,
-        )
-        .unwrap();
+        make_fifo(&fifo).unwrap();
         let plain = dir.path().join("plain");
         fs::write(&plain, "x").unwrap();
         symlink(&plain, dir.path().join("link")).unwrap();
@@ -423,14 +422,7 @@ mod tests {
     fn a_fifo_named_gitignore_does_not_block_state_dir() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join(".ader")).unwrap();
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            dir.path().join(".ader/.gitignore"),
-            rustix::fs::FileType::Fifo,
-            rustix::fs::Mode::from_raw_mode(0o600),
-            0,
-        )
-        .unwrap();
+        make_fifo(dir.path().join(".ader/.gitignore")).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let root = dir.path().to_path_buf();
         std::thread::spawn(move || {
