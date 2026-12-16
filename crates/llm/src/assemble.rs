@@ -7,30 +7,36 @@
 //! # Rules
 //!
 //! 1. An explicit `id` or `index` binds a fragment to a call: every fragment with the same index, or
-//!    the same id, is one call, and a fragment that has both ties the two together.
+//!    the same id, is one call, and a fragment that has both ties the two together. All explicit
+//!    bindings are resolved over the whole recorded stream before any fragment without a key is placed.
 //! 2. A fragment with neither attaches to the most recent open call, and only when exactly one call is
 //!    open. A call is open from its first name or argument text until its arguments are one whole JSON
 //!    value. With no call open it starts a call of its own (an Ollama-style stream of complete calls);
-//!    with several open it is ambiguous.
+//!    with several open it is ambiguous. A fragment that carries nothing (no name, no argument text) is
+//!    no call and is placed nowhere.
 //! 3. One call has one identity: two ids for one index, two indexes for one id, or two names, are an
 //!    ambiguity.
 //! 4. Whether a call is complete is judged on its assembled arguments, whenever its name arrived. A
-//!    call whose arguments are one JSON value followed by more text (two objects back to back, the
-//!    same id or index used for two calls) is an ambiguity. Arguments that are not JSON at all are not:
-//!    they reach the model as an invalid tool call it can retry.
+//!    call whose arguments are one JSON object or array followed by more text (two objects back to
+//!    back, the same id or index used for two calls) is an ambiguity. Where a value ends is decided by
+//!    a small tokenizer (bracket depth, strings, escapes), not by converting it, so a value that
+//!    `serde_json` cannot hold (a huge number, deep nesting) still ends where it ends. Arguments that
+//!    are not JSON at all are not an ambiguity: they reach the model as an invalid tool call it can
+//!    retry.
 //! 5. Any tool-call fragment after the `finish_reason` is an ambiguity.
 //! 6. After that, a call known only by an id and a call known only by an index are one call when they
 //!    can be: their names do not differ, and one of them has no arguments or the two together are one
 //!    whole value (an index that arrived without the id, or an id that never got its index). When one
 //!    could pair with several, or anything else cannot be placed uniquely, it is an ambiguity. Entries
-//!    that carry nothing (no id, no name, no argument text) are no call.
+//!    that carry nothing (no id, no name, no argument text) are no call. Two calls that are each one
+//!    whole value are never paired, so the work is a pass over the calls, not a product.
+//! 7. Calls come out in the order of their earliest fragment. A call that never got a name is an
+//!    ambiguity: nothing may run in a turn that has one.
 //!
 //! An ambiguity fails the whole turn: no tool runs. The caller still reads the rest of the stream, for
 //! the usage that bills it.
 
 use std::collections::{BTreeSet, HashMap};
-
-use serde_json::Value;
 
 /// One entry of a `tool_calls` array, as received.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -63,6 +69,8 @@ pub(crate) enum Ambiguity {
     SameIdOrIndex,
     /// Rules 2 and 6: the fragment or call fits more than one place.
     Unplaceable,
+    /// A call has an id or arguments but never a name.
+    Nameless,
 }
 
 impl std::fmt::Display for Ambiguity {
@@ -72,6 +80,7 @@ impl std::fmt::Display for Ambiguity {
             Self::Conflict => "conflicting tool call identity: one call was given two ids, indexes or names",
             Self::SameIdOrIndex => "two tool calls of one turn have the same id or index",
             Self::Unplaceable => "ambiguous tool calls: a fragment fits more than one call",
+            Self::Nameless => "a tool call never got a name",
         })
     }
 }
@@ -86,6 +95,8 @@ pub(crate) struct Scan {
     done: bool,
     /// The text does not begin with an object or array: it never becomes a whole value.
     not_json: bool,
+    /// Something other than whitespace came after the value was whole: a second value.
+    trailing: bool,
 }
 
 impl Scan {
@@ -96,7 +107,11 @@ impl Scan {
 
     pub(crate) fn feed(&mut self, text: &str) {
         for c in text.chars() {
-            if self.done || self.not_json {
+            if self.done {
+                self.trailing |= !c.is_whitespace();
+                continue;
+            }
+            if self.not_json {
                 continue;
             }
             if self.in_string {
@@ -125,159 +140,169 @@ impl Scan {
         }
     }
 
-    fn of(text: &str) -> Self {
+    pub(crate) fn of(text: &str) -> Self {
         let mut scan = Self::default();
         scan.feed(text);
         scan
     }
 }
 
+/// A call as it is worked out: the fragments that belong to it, fed in stream order.
 struct Group {
     index: Option<u64>,
     id: Option<String>,
     name: Option<String>,
-    /// Positions of its fragments, in stream order.
-    at: Vec<usize>,
+    args: String,
     scan: Scan,
     blank: bool,
-    keyless: bool,
-    dead: bool,
+    /// Position of its first fragment: the order the calls come out in.
+    first: usize,
 }
 
 impl Group {
+    fn new(index: Option<u64>, id: Option<String>, first: usize) -> Self {
+        Self { index, id, name: None, args: String::new(), scan: Scan::default(), blank: true, first }
+    }
+
     /// Has begun (a name or argument text) and is not yet a whole value.
     fn open(&self) -> bool {
-        !self.dead && (self.name.is_some() || !self.blank) && !self.scan.done
-    }
-}
-
-struct State<'a> {
-    fragments: &'a [Fragment],
-    groups: Vec<Group>,
-    by_index: HashMap<u64, usize>,
-    by_id: HashMap<String, usize>,
-    open: BTreeSet<usize>,
-}
-
-impl<'a> State<'a> {
-    fn args_of(&self, group: &Group) -> String {
-        group.at.iter().map(|&i| self.fragments[i].args.as_str()).collect()
+        (self.name.is_some() || !self.blank) && !self.scan.done
     }
 
-    fn refresh(&mut self, g: usize) {
-        if self.groups[g].open() {
-            self.open.insert(g);
-        } else {
-            self.open.remove(&g);
-        }
+    /// Nothing in it: the empty continuation of a call that is complete already.
+    fn empty(&self) -> bool {
+        self.name.is_none() && self.id.is_none() && self.blank
     }
 
-    fn new_group(&mut self, index: Option<u64>, id: Option<&str>, keyless: bool) -> usize {
-        let g = self.groups.len();
-        self.groups.push(Group {
-            index,
-            id: id.map(str::to_owned),
-            name: None,
-            at: Vec::new(),
-            scan: Scan::default(),
-            blank: true,
-            keyless,
-            dead: false,
-        });
-        if let Some(i) = index {
-            self.by_index.insert(i, g);
+    fn add(&mut self, f: &Fragment) -> Result<(), Ambiguity> {
+        if let Some(name) = &f.name {
+            match &self.name {
+                Some(known) if known != name => return Err(Ambiguity::Conflict),
+                Some(_) => {}
+                None => self.name = Some(name.clone()),
+            }
         }
-        if let Some(id) = id {
-            self.by_id.insert(id.to_owned(), g);
-        }
-        g
-    }
-
-    /// Joins the group `from` into `into`: the fragment that has both an id and an index showed that
-    /// they are one call.
-    fn join(&mut self, into: usize, from: usize) -> Result<(), Ambiguity> {
-        let (a, b) = (&self.groups[into], &self.groups[from]);
-        let names_differ = matches!((&a.name, &b.name), (Some(x), Some(y)) if x != y);
-        if names_differ {
-            return Err(Ambiguity::Conflict);
-        }
-        let b_at = std::mem::take(&mut self.groups[from].at);
-        let name = self.groups[from].name.take();
-        let id = self.groups[from].id.take();
-        let index = self.groups[from].index.take();
-        self.groups[from].dead = true;
-        self.open.remove(&from);
-        let a = &mut self.groups[into];
-        a.at.extend(b_at);
-        a.at.sort_unstable();
-        a.name = a.name.take().or(name);
-        a.id = a.id.take().or(id);
-        a.index = a.index.or(index);
-        let text: String = a.at.iter().map(|&i| self.fragments[i].args.as_str()).collect();
-        let a = &mut self.groups[into];
-        a.scan = Scan::of(&text);
-        a.blank = text.trim().is_empty();
-        if let Some(i) = a.index {
-            self.by_index.insert(i, into);
-        }
-        if let Some(id) = a.id.clone() {
-            self.by_id.insert(id, into);
-        }
+        self.args.push_str(&f.args);
+        self.scan.feed(&f.args);
+        self.blank &= f.args.trim().is_empty();
         Ok(())
     }
+}
 
-    /// The group a fragment with an explicit id or index belongs to (rule 1), made if need be.
-    fn bind(&mut self, index: Option<u64>, id: Option<&str>) -> Result<usize, Ambiguity> {
-        let by_index = index.and_then(|i| self.by_index.get(&i).copied());
-        let by_id = id.and_then(|id| self.by_id.get(id).copied());
-        let g = match (by_index, by_id) {
-            (Some(a), Some(b)) if a == b => a,
-            (Some(a), Some(b)) => {
-                // Found by index and, as another group, by id: one call only if neither has the
-                // other's key already.
-                if self.groups[a].id.is_some() || self.groups[b].index.is_some() {
-                    return Err(Ambiguity::Conflict);
-                }
-                self.join(a, b)?;
-                a
-            }
-            (Some(a), None) => {
-                match (&self.groups[a].id, id) {
-                    (Some(_), Some(_)) => return Err(Ambiguity::Conflict),
-                    (None, Some(id)) => {
-                        self.groups[a].id = Some(id.to_owned());
-                        self.by_id.insert(id.to_owned(), a);
-                    }
-                    _ => {}
-                }
-                a
-            }
-            (None, Some(b)) => {
-                match (self.groups[b].index, index) {
-                    (Some(_), Some(_)) => return Err(Ambiguity::Conflict),
-                    (None, Some(i)) => {
-                        self.groups[b].index = Some(i);
-                        self.by_index.insert(i, b);
-                    }
-                    _ => {}
-                }
-                b
-            }
-            (None, None) => self.new_group(index, id, false),
-        };
-        Ok(g)
+fn find(parent: &mut [usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
     }
+    x
+}
 
-    /// Rule 2.
-    fn attach_keyless(&mut self) -> Result<usize, Ambiguity> {
-        let mut open = self.open.iter().copied();
-        match (open.next(), open.next()) {
-            (Some(g), None) => Ok(g),
-            (None, _) => Ok(self.new_group(None, None, true)),
-            _ => Err(Ambiguity::Unplaceable),
+/// Rule 1, over the whole stream: the fragments with an explicit key, grouped by the keys they share,
+/// in the order of their first fragment. Returns the group of every such fragment (`None` for a
+/// fragment with neither key).
+fn bind_explicit(fragments: &[Fragment]) -> Result<(Vec<Group>, Vec<Option<usize>>), Ambiguity> {
+    let mut parent: Vec<usize> = (0..fragments.len()).collect();
+    let mut first_of_index: HashMap<u64, usize> = HashMap::new();
+    let mut first_of_id: HashMap<&str, usize> = HashMap::new();
+    // What each root has: one index and one id at most (rule 3).
+    let mut keys: Vec<(Option<u64>, Option<&str>)> =
+        fragments.iter().map(|f| (f.index, f.id.as_deref())).collect();
+    for (i, f) in fragments.iter().enumerate() {
+        let others = [
+            f.index.and_then(|k| first_of_index.insert(k, i)),
+            f.id.as_deref().and_then(|k| first_of_id.insert(k, i)),
+        ];
+        // `insert` keeps the latest; the earlier holder is the one to join.
+        for other in others.into_iter().flatten() {
+            let (a, b) = (find(&mut parent, i), find(&mut parent, other));
+            if a == b {
+                continue;
+            }
+            let (ka, kb) = (keys[a], keys[b]);
+            if matches!((ka.0, kb.0), (Some(x), Some(y)) if x != y)
+                || matches!((ka.1, kb.1), (Some(x), Some(y)) if x != y)
+            {
+                return Err(Ambiguity::Conflict);
+            }
+            parent[b] = a;
+            keys[a] = (ka.0.or(kb.0), ka.1.or(kb.1));
         }
     }
+    let mut group_of_root: HashMap<usize, usize> = HashMap::new();
+    let mut groups: Vec<Group> = Vec::new();
+    let mut of = vec![None; fragments.len()];
+    for (i, f) in fragments.iter().enumerate() {
+        if f.index.is_none() && f.id.is_none() {
+            continue;
+        }
+        let root = find(&mut parent, i);
+        let g = *group_of_root.entry(root).or_insert_with(|| {
+            groups.push(Group::new(keys[root].0, keys[root].1.map(str::to_owned), i));
+            groups.len() - 1
+        });
+        groups[g].add(f)?;
+        of[i] = Some(g);
+    }
+    Ok((groups, of))
 }
+
+/// Rule 6: which id-only group and index-only group are one call. Returns for every group the group
+/// it is merged into (itself when it is not).
+fn pair_late_keys(groups: &[Group]) -> Result<Vec<usize>, Ambiguity> {
+    let mut target: Vec<usize> = (0..groups.len()).collect();
+    let live = |g: &Group| !g.empty();
+    let by_id: Vec<usize> =
+        (0..groups.len()).filter(|&g| live(&groups[g]) && groups[g].index.is_none()).collect();
+    let by_index: Vec<usize> =
+        (0..groups.len()).filter(|&g| live(&groups[g]) && groups[g].id.is_none()).collect();
+    if by_id.is_empty() || by_index.is_empty() {
+        return Ok(target);
+    }
+    // A call whose text is one whole value can only pair with one that has no text, so two such
+    // calls are never compared: a turn of thousands of complete calls costs a pass, not a product.
+    let settled = |g: &Group| !g.blank && g.scan.done;
+    let unsettled_ids: Vec<usize> = by_id.iter().copied().filter(|&g| !settled(&groups[g])).collect();
+    let unsettled_indexes: Vec<usize> = by_index.iter().copied().filter(|&g| !settled(&groups[g])).collect();
+    let work =
+        unsettled_ids.len() * by_index.len() + (by_id.len() - unsettled_ids.len()) * unsettled_indexes.len();
+    if work > MAX_PAIR_CHECKS {
+        return Err(Ambiguity::Unplaceable);
+    }
+    // Text in stream order is not kept per group; a pair is judged on the two texts in the order of
+    // their first fragments, which is how a prefix and its remainder arrive.
+    let fits = |a: &Group, b: &Group| -> bool {
+        let names = !matches!((&a.name, &b.name), (Some(p), Some(q)) if p != q);
+        names
+            && (a.blank || b.blank || {
+                let (x, y) = if a.first <= b.first { (a, b) } else { (b, a) };
+                let scan = Scan::of(&format!("{}{}", x.args, y.args));
+                scan.done && !scan.trailing
+            })
+    };
+    let mut partner_of_index: HashMap<usize, usize> = HashMap::new();
+    let mut pairs = Vec::new();
+    for &a in &by_id {
+        let candidates: &[usize] = if settled(&groups[a]) { &unsettled_indexes } else { &by_index };
+        let mut found = candidates.iter().copied().filter(|&b| fits(&groups[a], &groups[b]));
+        match (found.next(), found.next()) {
+            (None, _) => {}
+            (Some(b), None) => {
+                if partner_of_index.insert(b, a).is_some() {
+                    return Err(Ambiguity::Unplaceable);
+                }
+                pairs.push((a, b));
+            }
+            _ => return Err(Ambiguity::Unplaceable),
+        }
+    }
+    for (a, b) in pairs {
+        target[b] = a;
+    }
+    Ok(target)
+}
+
+/// The most pairs of an id-only and an index-only call that are compared.
+const MAX_PAIR_CHECKS: usize = 1 << 22;
 
 /// Resolves the recorded fragments into calls, in the order their first fragment came. See the
 /// module documentation for the rules.
@@ -285,105 +310,63 @@ pub(crate) fn assemble(fragments: &[Fragment]) -> Result<Vec<AssembledCall>, Amb
     if fragments.iter().any(|f| f.after_finish) {
         return Err(Ambiguity::AfterFinish);
     }
-    let mut st = State {
-        fragments,
-        groups: Vec::new(),
-        by_index: HashMap::new(),
-        by_id: HashMap::new(),
-        open: BTreeSet::new(),
-    };
-    for (i, f) in fragments.iter().enumerate() {
-        let g = if f.index.is_some() || f.id.is_some() {
-            st.bind(f.index, f.id.as_deref())?
-        } else {
-            st.attach_keyless()?
-        };
-        let group = &mut st.groups[g];
-        if let Some(name) = &f.name {
-            match &group.name {
-                Some(known) if known != name => return Err(Ambiguity::Conflict),
-                Some(_) => {}
-                None => group.name = Some(name.clone()),
-            }
-        }
-        group.at.push(i);
-        group.scan.feed(&f.args);
-        group.blank &= f.args.trim().is_empty();
-        st.refresh(g);
+    let (explicit, of) = bind_explicit(fragments)?;
+    let target = pair_late_keys(&explicit)?;
+    // The groups again, now with the pairs joined, and fed in stream order together with the
+    // fragments that have no key.
+    let mut keys: Vec<(Option<u64>, Option<String>)> = vec![(None, None); explicit.len()];
+    for (e, group) in explicit.iter().enumerate() {
+        let k = &mut keys[target[e]];
+        k.0 = k.0.or(group.index);
+        k.1 = k.1.take().or_else(|| group.id.clone());
     }
-    pair_late_keys(&mut st)?;
+    let mut groups: Vec<Group> = Vec::new();
+    let mut slot: Vec<Option<usize>> = vec![None; explicit.len()];
+    let mut open: BTreeSet<usize> = BTreeSet::new();
+    for (i, f) in fragments.iter().enumerate() {
+        let g = match of[i] {
+            Some(e) => {
+                let t = target[e];
+                *slot[t].get_or_insert_with(|| {
+                    groups.push(Group::new(keys[t].0, keys[t].1.clone(), i));
+                    groups.len() - 1
+                })
+            }
+            None if f.name.is_none() && f.args.trim().is_empty() => continue,
+            None => {
+                let mut now = open.iter().copied();
+                match (now.next(), now.next()) {
+                    (Some(g), None) => g,
+                    (None, _) => {
+                        groups.push(Group::new(None, None, i));
+                        groups.len() - 1
+                    }
+                    _ => return Err(Ambiguity::Unplaceable),
+                }
+            }
+        };
+        groups[g].add(f)?;
+        if groups[g].open() {
+            open.insert(g);
+        } else {
+            open.remove(&g);
+        }
+    }
+    groups.sort_by_key(|g| g.first);
     let mut calls = Vec::new();
-    for g in 0..st.groups.len() {
-        let group = &st.groups[g];
-        // Nothing in it: the empty continuation of a call that is complete already.
-        if group.dead || (group.name.is_none() && group.id.is_none() && group.blank) {
+    for group in groups {
+        if group.empty() {
             continue;
         }
-        let args = st.args_of(group);
-        if more_than_one_value(&args) {
+        if group.scan.trailing {
             return Err(Ambiguity::SameIdOrIndex);
         }
-        calls.push(AssembledCall {
-            id: group.id.clone(),
-            name: group.name.clone().unwrap_or_default(),
-            args,
-        });
+        let Some(name) = group.name else {
+            return Err(Ambiguity::Nameless);
+        };
+        calls.push(AssembledCall { id: group.id, name, args: group.args });
     }
     Ok(calls)
-}
-
-/// The text is one JSON value and nothing else.
-fn one_value(text: &str) -> bool {
-    serde_json::from_str::<Value>(text).is_ok()
-}
-
-/// The text begins with a JSON value and goes on with more than whitespace after it.
-fn more_than_one_value(text: &str) -> bool {
-    let mut values = serde_json::Deserializer::from_str(text).into_iter::<Value>();
-    matches!(values.next(), Some(Ok(_))) && !text[values.byte_offset()..].trim().is_empty()
-}
-
-/// Rule 6: a call known only by an id and one known only by an index.
-fn pair_late_keys(st: &mut State<'_>) -> Result<(), Ambiguity> {
-    let live = |g: &Group| !g.dead && !g.keyless && !(g.name.is_none() && g.id.is_none() && g.blank);
-    let by_id: Vec<usize> = (0..st.groups.len())
-        .filter(|&g| live(&st.groups[g]) && st.groups[g].id.is_some() && st.groups[g].index.is_none())
-        .collect();
-    let by_index: Vec<usize> = (0..st.groups.len())
-        .filter(|&g| live(&st.groups[g]) && st.groups[g].index.is_some() && st.groups[g].id.is_none())
-        .collect();
-    if by_id.is_empty() || by_index.is_empty() {
-        return Ok(());
-    }
-    let fits = |st: &State<'_>, a: usize, b: usize| {
-        let (x, y) = (&st.groups[a], &st.groups[b]);
-        let names = !matches!((&x.name, &y.name), (Some(p), Some(q)) if p != q);
-        let together = || {
-            let mut at: Vec<usize> = x.at.iter().chain(&y.at).copied().collect();
-            at.sort_unstable();
-            let text: String = at.iter().map(|&i| st.fragments[i].args.as_str()).collect();
-            one_value(&text)
-        };
-        names && (x.blank || y.blank || together())
-    };
-    let mut pairs = Vec::new();
-    for &a in &by_id {
-        let partners: Vec<usize> = by_index.iter().copied().filter(|&b| fits(st, a, b)).collect();
-        match partners.as_slice() {
-            [] => {}
-            [b] => pairs.push((a, *b)),
-            _ => return Err(Ambiguity::Unplaceable),
-        }
-    }
-    for &b in &by_index {
-        if pairs.iter().filter(|(_, x)| *x == b).count() > 1 {
-            return Err(Ambiguity::Unplaceable);
-        }
-    }
-    for (a, b) in pairs {
-        st.join(a, b)?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -581,6 +564,86 @@ mod tests {
                 vec![f(None, Some("a"), n, "{\"code\":"), f(None, None, None, "\"42\"}")],
                 Ok(vec![call("a", "codemode", A)]),
             ),
+            // Round 10: order, explicit keys anywhere in the stream, names, tokenizer.
+            (
+                "id-only prefix, a complete call, the index-only remainder, then the explicit binding",
+                vec![
+                    f(None, Some("a"), n, "{\"code\":"),
+                    f(None, Some("b"), n, B),
+                    f(Some(0), None, None, "\"42\"}"),
+                    f(Some(0), Some("a"), None, ""),
+                ],
+                Ok(vec![call("a", "codemode", A), call("b", "codemode", B)]),
+            ),
+            (
+                "index-only prefix, a complete call, the id-only remainder",
+                vec![
+                    f(Some(0), None, n, "{\"code\":"),
+                    f(None, Some("b"), n, B),
+                    f(None, Some("a"), None, "\"42\"}"),
+                ],
+                Ok(vec![call("a", "codemode", A), call("b", "codemode", B)]),
+            ),
+            (
+                "two complete calls, an empty index, then the first id bound to that index",
+                vec![
+                    f(None, Some("a"), n, A),
+                    f(None, Some("b"), n, B),
+                    f(Some(0), None, None, ""),
+                    f(Some(0), Some("a"), None, ""),
+                ],
+                Ok(vec![call("a", "codemode", A), call("b", "codemode", B)]),
+            ),
+            (
+                "an empty entry between two open indexed calls",
+                vec![
+                    f(Some(0), Some("a"), n, "{\"code\":"),
+                    f(Some(1), Some("b"), n, "{\"code\":"),
+                    f(None, None, None, ""),
+                    f(Some(0), None, None, "\"42\"}"),
+                    f(Some(1), None, None, "\"43\"}"),
+                ],
+                Ok(vec![call("a", "codemode", A), call("b", "codemode", B)]),
+            ),
+            (
+                "id-only prefix, index-only continuation, a keyless remainder, the explicit binding last",
+                vec![
+                    f(None, Some("a"), n, "{\"code\":"),
+                    f(Some(0), None, None, "\"4"),
+                    f(None, None, None, "2\"}"),
+                    f(Some(0), Some("a"), None, ""),
+                ],
+                Ok(vec![call("a", "codemode", A)]),
+            ),
+            ("an id that never gets a name", vec![f(None, Some("a"), None, A)], Err(Ambiguity::Nameless)),
+            (
+                "an unnamed call before a named one",
+                vec![f(None, Some("a"), None, A), f(None, Some("c"), n, B)],
+                Err(Ambiguity::Nameless),
+            ),
+            (
+                "an index with arguments and no name",
+                vec![f(Some(0), None, None, A)],
+                Err(Ambiguity::Nameless),
+            ),
+            (
+                "two complete objects, the first beyond serde_json's number range",
+                vec![f(None, Some("a"), n, "{\"x\":1e999999}"), f(None, Some("a"), n, B)],
+                Err(Ambiguity::SameIdOrIndex),
+            ),
+            (
+                "two complete objects, the first nested beyond serde_json's depth limit",
+                vec![
+                    f(Some(0), Some("a"), n, &format!("{}{}", "[".repeat(300), "]".repeat(300))),
+                    f(Some(0), None, None, B),
+                ],
+                Err(Ambiguity::SameIdOrIndex),
+            ),
+            (
+                "braces and escapes inside a string do not end the value",
+                vec![f(None, Some("a"), n, "{\"code\":\"}\\\"{\"}")],
+                Ok(vec![call("a", "codemode", "{\"code\":\"}\\\"{\"}")]),
+            ),
             // 5: after the finish.
             (
                 "a complete call after the finish_reason",
@@ -596,6 +659,23 @@ mod tests {
         for (what, fragments, want) in cases {
             assert_eq!(shown(assemble(&fragments)), want, "{what}");
         }
+    }
+
+    #[test]
+    fn thousands_of_mixed_complete_calls_cost_a_pass_not_a_product() {
+        let count = 16_384usize;
+        let mut fragments = Vec::new();
+        for i in 0..count {
+            if i % 2 == 0 {
+                fragments.push(f(None, Some(&format!("call_{i}")), Some("codemode"), A));
+            } else {
+                fragments.push(f(Some(i as u64), None, Some("codemode"), A));
+            }
+        }
+        let started = std::time::Instant::now();
+        let calls = assemble(&fragments).unwrap();
+        assert_eq!(calls.len(), count);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
     }
 
     #[test]
