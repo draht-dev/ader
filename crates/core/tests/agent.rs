@@ -477,13 +477,36 @@ fn unknown_tools_and_bad_inputs_get_error_results_and_results_return_together() 
     assert_eq!(results.iter().map(|r| r.0).collect::<Vec<_>>(), ["a", "b", "c"]);
     assert!(results[0].2 && results[0].1.contains("only tool is `codemode`"));
     assert!(results[1].2 && results[1].1.contains("string field `code`"));
-    assert!(!results[2].2 && results[2].1.ends_with("ran"));
+    // A turn runs all its calls or none: the valid call is not run beside the two the tool refused.
+    assert!(results[2].2 && results[2].1.contains("Not run"), "{}", results[2].1);
     // A refused tool use counts as a failed script.
-    assert_eq!((run.report.scripts, run.report.scripts_failed), (3, 2));
+    assert_eq!((run.report.scripts, run.report.scripts_failed), (3, 3));
     assert_eq!(
         events_of_scripts(&run),
-        [(1, None), (1, Some(false)), (2, None), (2, Some(false)), (3, None), (3, Some(true))]
+        [(1, None), (1, Some(false)), (2, None), (2, Some(false)), (3, None), (3, Some(false))]
     );
+}
+
+#[test]
+fn a_call_that_fails_the_tool_schema_stops_every_sibling_in_either_order() {
+    for bad in [json!({}), json!({"code": 5}), json!({"code": null}), json!({"cod": "1"})] {
+        for bad_first in [true, false] {
+            let h = Harness::new();
+            let good = tool_use("g", "codemode", json!({"code": "return 'ran'"}));
+            let bad = tool_use("b", "codemode", bad.clone());
+            let calls = if bad_first { vec![bad, good] } else { vec![good, bad] };
+            let run = h.run(vec![ok(response("", calls, StopReason::ToolUse, usage(10, 1))), ok(done("ok"))]);
+            let results = last_tool_results(&run.requests[1]);
+            assert_eq!(results.len(), 2);
+            for (id, content, is_error) in &results {
+                assert!(*is_error, "{id}: {content}");
+                assert!(!content.ends_with("ran"), "{id}: {content}");
+            }
+            let good_result = results.iter().find(|r| r.0 == "g").unwrap();
+            assert!(good_result.1.contains("Not run"), "{}", good_result.1);
+            assert_eq!((run.report.scripts, run.report.scripts_failed), (2, 2));
+        }
+    }
 }
 
 #[test]

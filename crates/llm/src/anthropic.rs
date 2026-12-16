@@ -214,15 +214,16 @@ fn http_error(
         return error.with_billing(Billing::unknown());
     }
     // A failed attempt can have been billed; the budget needs to know before the retry decision.
-    let (mut usage, mut seen) = (Usage::default(), UsageKnown::default());
+    let (mut usage, mut seen, mut thinking) = (Usage::default(), UsageKnown::default(), 0);
     for u in parsed.iter().flat_map(event_usages) {
-        merge_usage(&mut usage, &mut seen, u);
+        merge_usage(&mut usage, &mut seen, &mut thinking, u);
     }
     if parsed
         .iter()
         .flat_map(|v| [v.get("usage"), v.pointer("/message/usage"), v.pointer("/error/usage")])
         .flatten()
         .any(usage_malformed)
+        || (seen.output && thinking > usage.output)
     {
         return error.with_billing(Billing::unknown());
     }
@@ -244,10 +245,7 @@ fn read_stream(chunks: &Chunks, cancel: &AtomicBool, sink: &mut Sink<'_>) -> Res
             // A transport error at any point: the rest of the stream, usage included, was never seen.
             Err(e) => return Err(acc.fail(e, false)),
         };
-        if let Err(m) = parser.push(&chunk) {
-            acc.malformed = true;
-            return Err(acc.fail(LlmError::Stream(m), false));
-        }
+        parser.push(&chunk);
         loop {
             let data = match parser.next_event() {
                 Ok(Some(d)) => d,
@@ -266,9 +264,9 @@ fn read_stream(chunks: &Chunks, cancel: &AtomicBool, sink: &mut Sink<'_>) -> Res
                 Ok(false) => {}
                 Err(e) => return Err(acc.fail(e, false)),
             }
-        }
-        if tail.is_none() && acc.error_event.is_some() {
-            tail = Some(Tail::start());
+            if tail.is_none() && acc.error_event.is_some() {
+                tail = Some(Tail::start(&mut parser));
+            }
         }
     }
 }
@@ -292,6 +290,8 @@ struct Accumulator {
     usage: Usage,
     /// Which usage fields the server sent. A field it never sent is unknown, not 0.
     seen: UsageKnown,
+    /// The largest `output_tokens_details.thinking_tokens` reported: a part of the output, never more than it.
+    thinking: u64,
     /// `message_start` seen: from here on errors carry the usage.
     started: bool,
     /// An event that is not strict JSON, or a usage that cannot be taken as it is: what the call billed is unknown.
@@ -309,12 +309,17 @@ impl Accumulator {
         billing_of(self.usage, self.seen)
     }
 
+    /// The counts reported disagree with each other (more thinking tokens than output tokens).
+    fn contradicts(&self) -> bool {
+        self.seen.output && self.thinking > self.usage.output
+    }
+
     /// What a failed call billed, decided in this one place (Rule C). The bill is known only if the stream ended
     /// cleanly (`message_stop`, or an `error` event that is the last event, with nothing cut off) and every usage
     /// it carried is valid; then it is the merged usage. A stream that was not clean, or holds anything malformed,
     /// is an unknown bill as soon as the server showed anything at all.
     fn fail(&self, e: LlmError, clean: bool) -> LlmError {
-        if !clean || self.malformed {
+        if !clean || self.malformed || self.contradicts() {
             // The request was sent and the answer began (HTTP 200): what is missing may have held the usage.
             return e.with_billing(Billing::unknown());
         }
@@ -368,7 +373,7 @@ impl Accumulator {
             return Err(self.bad("a usage that cannot be taken as it is"));
         }
         for u in usages {
-            merge_usage(&mut self.usage, &mut self.seen, u);
+            merge_usage(&mut self.usage, &mut self.seen, &mut self.thinking, u);
         }
         let index = match ev.get("index") {
             None => None,
@@ -379,6 +384,10 @@ impl Accumulator {
         };
         match ev.get("type").and_then(Value::as_str) {
             Some("message_start") => {
+                // Two messages in one stream: what they carry cannot be told apart.
+                if self.started {
+                    return Err(self.bad("a second message_start"));
+                }
                 self.started = true;
                 let msg = ev.get("message");
                 let s = |k: &str| {
@@ -396,6 +405,12 @@ impl Accumulator {
                 }
                 if index != Some(self.blocks.len()) {
                     return Err(self.bad("a content block index that is out of order or used twice"));
+                }
+                // The deltas append to the text of the block: one that is not a string would drop them.
+                if block.get("type").and_then(Value::as_str) == Some("text")
+                    && !block.get("text").is_some_and(Value::is_string)
+                {
+                    return Err(self.bad("a text block whose text is not a string"));
                 }
                 if block.get("type").and_then(Value::as_str) == Some("tool_use") {
                     let Some(id) = block.get("id").and_then(Value::as_str) else {
@@ -452,7 +467,21 @@ impl Accumulator {
         };
         let delta = ev.get("delta");
         let str_field = |k: &str| delta.and_then(|d| d.get(k)).and_then(Value::as_str);
-        match delta.and_then(|d| d.get("type")).and_then(Value::as_str) {
+        let kind = delta.and_then(|d| d.get("type")).and_then(Value::as_str);
+        // A tool block takes input deltas and nothing else, and only while it is open. While one is open, a delta
+        // that cannot be read (no type, one that is no string, one this client does not know) could be its input.
+        let tool_block = block.get("type").and_then(Value::as_str) == Some("tool_use");
+        let known =
+            matches!(kind, Some("text_delta" | "input_json_delta" | "thinking_delta" | "signature_delta"));
+        if kind.is_none()
+            || (tool_block && kind != Some("input_json_delta"))
+            || (!known && self.open_tool.is_some())
+        {
+            return Err(
+                self.bad("a delta that cannot be placed (no type, an unknown one, or for a tool block)")
+            );
+        }
+        match kind {
             Some("text_delta") => {
                 let Some(t) = str_field("text") else {
                     return Err(self.bad("a text delta whose text is not a string"));
@@ -555,10 +584,21 @@ impl Accumulator {
     }
 
     fn finish(mut self) -> Result<Response, LlmError> {
-        self.build().map_err(|e| self.fail(e, true))
+        self.build().map_err(|e| {
+            let e = self.fail(e, true);
+            // A stream that reported no usage at all billed an amount nobody knows, not nothing.
+            if e.billing().is_none() {
+                e.with_billing(Billing::unknown())
+            } else {
+                e
+            }
+        })
     }
 
     fn build(&mut self) -> Result<Response, LlmError> {
+        if self.contradicts() {
+            return Err(LlmError::Stream("the usage reports more thinking tokens than output tokens".into()));
+        }
         if let Some(conflict) = self.conflict.take() {
             return Err(conflict);
         }
@@ -643,17 +683,27 @@ fn append(block: &mut Value, key: &str, extra: &str) {
 /// Per field, the largest count any event reported (what was billed is never less than a count the
 /// server reported, and a later event may carry a smaller interim one); fields absent from an event
 /// keep their earlier value. `seen` records the counts that arrived.
-fn merge_usage(usage: &mut Usage, seen: &mut UsageKnown, u: &Value) {
-    let set = |key: &str, slot: &mut u64, seen: &mut bool| {
-        if let Some(n) = u.get(key).and_then(Value::as_u64) {
+fn merge_usage(usage: &mut Usage, seen: &mut UsageKnown, thinking: &mut u64, u: &Value) {
+    let set = |count: Option<u64>, slot: &mut u64, seen: &mut bool| {
+        if let Some(n) = count {
             *slot = if *seen { (*slot).max(n) } else { n };
             *seen = true;
         }
     };
-    set("input_tokens", &mut usage.input, &mut seen.input);
-    set("output_tokens", &mut usage.output, &mut seen.output);
-    set("cache_read_input_tokens", &mut usage.cache_read, &mut seen.cache_read);
-    set("cache_creation_input_tokens", &mut usage.cache_write, &mut seen.cache_write);
+    let count = |key: &str| u.get(key).and_then(Value::as_u64);
+    set(count("input_tokens"), &mut usage.input, &mut seen.input);
+    set(count("output_tokens"), &mut usage.output, &mut seen.output);
+    set(count("cache_read_input_tokens"), &mut usage.cache_read, &mut seen.cache_read);
+    set(count("cache_creation_input_tokens"), &mut usage.cache_write, &mut seen.cache_write);
+    // The cache writes by lifetime add up to the cache writes: a count of either kind is a count of them.
+    let nested = ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"]
+        .iter()
+        .filter_map(|k| u.pointer(&format!("/cache_creation/{k}")).and_then(Value::as_u64))
+        .reduce(u64::saturating_add);
+    set(nested, &mut usage.cache_write, &mut seen.cache_write);
+    if let Some(n) = u.pointer("/output_tokens_details/thinking_tokens").and_then(Value::as_u64) {
+        *thinking = (*thinking).max(n);
+    }
 }
 
 /// The billing for counts and the fields that were reported. A cache count the server did not
@@ -667,10 +717,12 @@ fn event_usages(v: &Value) -> impl Iterator<Item = &Value> {
     // Both places count, field by field (the caller keeps the larger figure): an outer usage of 1/1 beside
     // an `error.usage` of 200/20 is a bill of 220. An object with no count ader knows (`null`, `{}`, or only
     // a field it does not read) has nothing to bill.
-    [v.get("usage"), v.pointer("/message/usage"), v.pointer("/error/usage")]
-        .into_iter()
-        .flatten()
-        .filter(|u| COUNT_FIELDS.iter().any(|k| u.get(*k).and_then(Value::as_u64).is_some()))
+    [v.get("usage"), v.pointer("/message/usage"), v.pointer("/error/usage")].into_iter().flatten().filter(
+        |u| {
+            COUNT_FIELDS.iter().any(|k| u.get(*k).and_then(Value::as_u64).is_some())
+                || NESTED_COUNTS.iter().any(|p| u.pointer(p).and_then(Value::as_u64).is_some())
+        },
+    )
 }
 
 /// A usage that cannot be taken as it is: not an object, or a count it reads that is not a whole number.
@@ -679,8 +731,24 @@ fn usage_malformed(u: &Value) -> bool {
         return false;
     }
     let Some(o) = u.as_object() else { return true };
-    COUNT_FIELDS.iter().any(|k| o.get(*k).is_some_and(|v| !v.is_null() && v.as_u64().is_none()))
+    let bad_count = |v: Option<&Value>| v.is_some_and(|v| !v.is_null() && v.as_u64().is_none());
+    if COUNT_FIELDS.iter().any(|k| bad_count(o.get(*k))) {
+        return true;
+    }
+    // The details are objects of counts (or nothing).
+    ["cache_creation", "output_tokens_details"].iter().any(|k| match o.get(*k) {
+        None | Some(Value::Null) => false,
+        Some(Value::Object(_)) => false,
+        Some(_) => true,
+    }) || NESTED_COUNTS.iter().any(|p| bad_count(u.pointer(p)))
 }
+
+/// The counts inside the details objects that [`merge_usage`] reads.
+const NESTED_COUNTS: [&str; 3] = [
+    "/cache_creation/ephemeral_5m_input_tokens",
+    "/cache_creation/ephemeral_1h_input_tokens",
+    "/output_tokens_details/thinking_tokens",
+];
 
 /// The usage fields that [`merge_usage`] reads.
 const COUNT_FIELDS: [&str; 4] =

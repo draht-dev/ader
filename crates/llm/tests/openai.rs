@@ -1820,10 +1820,10 @@ fn reasoning_output_before_a_disconnect_is_one_unknown_bill() {
         let b = e.billing().unwrap_or_else(|| panic!("no bill for {delta}: {e:?}"));
         assert_eq!((b.known, b.budget_tokens()), (UsageKnown::NONE, None), "{delta}");
     }
-    // A role-only chunk is no output.
+    // A role-only chunk is no output, but a stream that reported no usage at all billed an unknown amount.
     let e =
         run(&one_stream(vec![chunk(json!({"role": "assistant"}), None)]).client(), &request()).0.unwrap_err();
-    assert!(e.billing().is_none(), "{e:?}");
+    assert!(e.billing().is_some_and(|b| b.budget_tokens().is_none()), "{e:?}");
 }
 
 #[test]
@@ -1936,7 +1936,7 @@ fn two_entries_for_one_choice_in_a_chunk_fail_the_turn_and_run_nothing() {
             entry(json!({"tool_calls": [call("c", "{\"code\":\"44\"}")]}), None),
         ],
     ] {
-        let first = json!({"id": "x", "choices": choices});
+        let first = json!({"id": "chatcmpl-1", "choices": choices});
         let r = run(&one_stream(vec![first, usage.clone()]).client(), &request()).0;
         let e = r.expect_err("the turn must fail, not run a call");
         assert_eq!(e.billing().expect("billed").budget_tokens(), Some(220), "{e:?}");
@@ -2276,7 +2276,7 @@ fn an_id_only_fragment_then_its_keyless_named_arguments_is_one_call_when_one_cal
 fn groq_usage_in_x_groq_is_read() {
     let ev = vec![
         chunk(json!({"content": "x"}), Some("stop")),
-        json!({"id": "x", "choices": [], "x_groq": {"usage": {"prompt_tokens": 300, "completion_tokens": 20}}}),
+        json!({"id": "chatcmpl-1", "choices": [], "x_groq": {"usage": {"prompt_tokens": 300, "completion_tokens": 20}}}),
     ];
     let r = run(&one_stream(ev).client(), &request()).0.unwrap();
     assert_eq!((r.usage.input, r.usage.output, r.known.input, r.known.output), (300, 20, true, true));
@@ -2651,4 +2651,332 @@ fn the_end_of_a_stream_is_the_same_wherever_the_reads_are_cut() {
     for (name, bytes) in fixtures {
         assert_every_cut_gives_one_outcome(name, &bytes);
     }
+}
+
+// Round 15.
+
+#[test]
+fn an_http_error_reads_the_usage_of_a_choice_like_the_stream_does() {
+    let body = json!({"error": {"message": "slow down", "type": "rate_limit_error"},
+        "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+        "choices": [{"index": 0, "usage": {"prompt_tokens": 200, "completion_tokens": 5, "cost": 0.5}}]});
+    let mock =
+        Mock::start(vec![Reply::error(429, body), Reply::sse(vec![data(&text_stream(&["x"])), done()])]);
+    let r = run(&mock.client(), &request()).0.unwrap();
+    assert_eq!(mock.requests(), 2);
+    assert_eq!(r.earlier_attempts.len(), 1);
+    let b = &r.earlier_attempts[0];
+    assert_eq!((b.budget_tokens(), b.reported_cost_usd), (Some(205), Some(0.5)), "{b:?}");
+    // A usage in a choice that is not valid is an unknown bill there, too.
+    let body =
+        json!({"error": {"message": "x"}, "choices": [{"index": 0, "usage": {"prompt_tokens": "many"}}]});
+    let e = run(&Mock::start(vec![Reply::error(400, body)]).client(), &request()).0.unwrap_err();
+    assert!(e.billing().is_some_and(|b| b.budget_tokens().is_none()), "{e:?}");
+}
+
+#[test]
+fn a_chunk_of_another_completion_is_an_unknown_bill() {
+    let with_id = |id: &str, delta: Value, finish: Option<&str>| {
+        let mut c = chunk(delta, finish);
+        c["id"] = json!(id);
+        c
+    };
+    let call = |args: &str| call_fragment(0, Some("c"), Some("codemode"), args);
+    let ev = vec![
+        with_id("chatA", call("{\"code\":\"return 4"), None),
+        with_id("chatB", json!({"tool_calls": [{"index": 0, "function": {"arguments": "1\"}"}}]}), None),
+        with_id("chatB", json!({}), Some("tool_calls")),
+        usage_chunk(json!({"prompt_tokens": 10, "completion_tokens": 5})),
+    ];
+    let e = run(&one_stream(ev).client(), &request()).0.unwrap_err();
+    assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("id")), "{e:?}");
+    assert!(e.billing().is_some_and(|b| b.budget_tokens().is_none()), "{e:?}");
+    // The same id throughout, and chunks that carry none, are one completion.
+    let mut anonymous = chunk(json!({}), Some("stop"));
+    anonymous.as_object_mut().unwrap().remove("id");
+    let ev = vec![
+        chunk(json!({"content": "x"}), None),
+        anonymous,
+        usage_chunk(json!({"prompt_tokens": 1, "completion_tokens": 1})),
+    ];
+    assert!(run(&one_stream(ev).client(), &request()).0.is_ok());
+}
+
+#[test]
+fn contradictions_are_checked_after_the_missing_parts_are_derived() {
+    for usage in [
+        json!({"total_tokens": 7, "prompt_tokens": 5, "completion_tokens_details": {"reasoning_tokens": 200}}),
+        json!({"total_tokens": 7, "completion_tokens": 2, "prompt_cache_miss_tokens": 200}),
+        json!({"total_tokens": 7, "completion_tokens_details": {"reasoning_tokens": 200}}),
+        // Hit plus miss, with the hits in the details.
+        json!({"prompt_tokens": 100, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 60}, "prompt_cache_miss_tokens": 50}),
+        json!({"total_tokens": 105, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 60}, "prompt_cache_miss_tokens": 50}),
+    ] {
+        let e = refused(vec![chunk(json!({"content": "x"}), Some("stop")), usage_chunk(usage.clone())]);
+        assert!(e.billing().is_some_and(|b| b.budget_tokens().is_none()), "{usage} {e:?}");
+    }
+    // What is consistent stays a bill.
+    for usage in [
+        json!({"total_tokens": 7, "prompt_tokens": 5, "completion_tokens_details": {"reasoning_tokens": 2}}),
+        json!({"total_tokens": 105, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 60}, "prompt_cache_miss_tokens": 40}),
+    ] {
+        let ev = vec![chunk(json!({"content": "x"}), Some("stop")), usage_chunk(usage.clone())];
+        assert!(run(&one_stream(ev).client(), &request()).0.is_ok(), "{usage}");
+    }
+}
+
+#[test]
+fn a_stream_that_reported_no_usage_is_an_unknown_bill_not_a_known_zero() {
+    unknown_bill(&raw_stream(vec![done()]));
+    unknown_bill(&raw_stream(vec![
+        data(&[chunk(json!({"role": "assistant", "content": ""}), None)]),
+        done(),
+    ]));
+    // A finished turn without a usage succeeds, and its bill is unknown, too.
+    let r =
+        run(&one_stream(vec![chunk(json!({"content": "x"}), Some("stop"))]).client(), &request()).0.unwrap();
+    assert_eq!(r.billing().budget_tokens(), None);
+}
+
+#[test]
+fn reasoning_details_merge_the_way_draht_merges_them() {
+    let details = |ev: Vec<Value>| {
+        let mut chunks: Vec<Value> =
+            ev.into_iter().map(|d| chunk(json!({"reasoning_details": [d]}), None)).collect();
+        chunks.push(chunk(json!({"content": "ok"}), Some("stop")));
+        let r = run(&one_stream(chunks).client(), &request()).0.unwrap();
+        r.blocks[0]["details"].clone()
+    };
+    // Summary, encrypted, summary at one index: three entries in the order received.
+    let a = json!({"type": "reasoning.summary", "summary": "A", "index": 0});
+    let e = json!({"type": "reasoning.encrypted", "id": "call_1", "data": "ENC"});
+    let b = json!({"type": "reasoning.summary", "summary": "B", "index": 0});
+    assert_eq!(details(vec![a.clone(), e.clone(), b.clone()]), json!([a, e, b]));
+    // Consecutive deltas of one entry merge; the first signature stays and a missing format is filled in.
+    let got = details(vec![
+        json!({"type": "reasoning.text", "text": "The", "index": 0}),
+        json!({"type": "reasoning.text", "text": " user wants the time.", "signature": "sha256:one", "format": "f", "index": 0}),
+        json!({"type": "reasoning.text", "text": null, "signature": "sha256:two", "index": 0}),
+        json!({"type": "reasoning.summary", "summary": "Looked", "index": 0}),
+        json!({"type": "reasoning.summary", "summary": " up time.", "format": "f", "index": 0}),
+        e.clone(),
+        b.clone(),
+    ]);
+    assert_eq!(
+        got,
+        json!([
+            {"type": "reasoning.text", "text": "The user wants the time.", "signature": "sha256:one", "format": "f", "index": 0},
+            {"type": "reasoning.summary", "summary": "Looked up time.", "format": "f", "index": 0},
+            e, b
+        ])
+    );
+    // A different index is another entry, and the same index after another entry is one, too.
+    let got = details(vec![
+        json!({"type": "reasoning.text", "text": "x", "index": 0}),
+        json!({"type": "reasoning.text", "text": "y", "index": 1}),
+        json!({"type": "reasoning.text", "text": "z", "index": 0}),
+    ]);
+    assert_eq!(got.as_array().unwrap().len(), 3, "{got}");
+    // A signature that comes with `text: null` never takes the earlier text away (a credential in it must still
+    // be there, for the task to stop on it).
+    let secret = "sk-PLACEHOLDER-credential-0123456789";
+    let got = details(vec![
+        json!({"type": "reasoning.text", "text": format!("my key is {secret}"), "index": 0}),
+        json!({"type": "reasoning.text", "text": null, "signature": "sha256:late", "index": 0}),
+    ]);
+    assert_eq!(
+        got,
+        json!([{"type": "reasoning.text", "text": format!("my key is {secret}"), "signature": "sha256:late", "index": 0}])
+    );
+}
+
+#[test]
+fn cancel_while_an_error_body_is_read_is_an_unknown_bill() {
+    let body =
+        json!({"error": {"message": "slow down"}, "usage": {"prompt_tokens": 200, "completion_tokens": 5}});
+    let mut reply = Reply::error(429, body);
+    // The body is whole, but the connection is held: nothing says that it has ended.
+    reply.stall = Duration::from_secs(5);
+    let (r, latency) = cancel_after_300ms(&Mock::start(vec![reply]).client());
+    let e = r.unwrap_err();
+    assert_eq!(e.kind(), &LlmError::Cancelled);
+    assert!(e.billing().is_some_and(|b| b.budget_tokens().is_none()), "{e:?}");
+    assert!(latency < Duration::from_millis(250), "returned {latency:?} after the flag was set");
+}
+
+/// A comment line of exactly `n` bytes, its line break included.
+fn pad(n: usize) -> Vec<u8> {
+    let mut line = b": ".to_vec();
+    line.resize(n - 1, b'x');
+    line.push(b'\n');
+    line
+}
+
+/// One fixture of the bound after the end of a stream: the bytes up to and including the terminal event, comments of
+/// the given sizes, and a last piece.
+struct TailCase {
+    name: &'static str,
+    head: Vec<u8>,
+    pads: Vec<usize>,
+    last: Vec<u8>,
+    /// What every way of reading must give.
+    outcome: fn(&str) -> bool,
+}
+
+impl TailCase {
+    fn writes(&self) -> Vec<Vec<u8>> {
+        let mut w = vec![self.head.clone()];
+        w.extend(self.pads.iter().map(|n| pad(*n)));
+        w.push(self.last.clone());
+        w.retain(|p| !p.is_empty());
+        w
+    }
+
+    /// Cuts around the end of the terminal event, the end of the comments and the limit.
+    fn cuts(&self, whole: &[u8]) -> Vec<usize> {
+        let comments: usize = self.pads.iter().sum();
+        let marks = [self.head.len(), self.head.len() + 65536, self.head.len() + comments, whole.len()];
+        let mut cuts: Vec<usize> = marks.iter().flat_map(|m| m.saturating_sub(24)..m + 24).collect();
+        cuts.extend((1..whole.len()).step_by(4999));
+        cuts.retain(|c| *c > 0 && *c < whole.len());
+        cuts.sort_unstable();
+        cuts.dedup();
+        cuts
+    }
+}
+
+fn check_tail_case(case: &TailCase) {
+    let writes = case.writes();
+    let whole = writes.concat();
+    let want = outcome(run(&Mock::start(vec![Reply::sse(vec![whole.clone()])]).client(), &request()).0);
+    assert!((case.outcome)(&want), "{}: {want}", case.name);
+    // Each comment in a write of its own.
+    let got = outcome(run(&Mock::start(vec![Reply::sse(writes)]).client(), &request()).0);
+    assert_eq!(got, want, "{}, one write per comment", case.name);
+    let cuts = case.cuts(&whole);
+    thread::scope(|s| {
+        for part in cuts.chunks(cuts.len().div_ceil(4).max(1)) {
+            let (want, whole) = (&want, &whole);
+            s.spawn(move || {
+                for &cut in part {
+                    let reply = Reply::sse(vec![whole[..cut].to_vec(), whole[cut..].to_vec()]);
+                    let got = outcome(run(&Mock::start(vec![reply]).client(), &request()).0);
+                    assert_eq!(&got, want, "{}, cut at {cut} of {}", case.name, whole.len());
+                }
+            });
+        }
+    });
+}
+
+fn is_ok(o: &str) -> bool {
+    o.starts_with("ok ")
+}
+
+fn is_unknown_bill(o: &str) -> bool {
+    o.starts_with("err ") && o.ends_with("Some(None)")
+}
+
+fn is_bill_of_6(o: &str) -> bool {
+    o.starts_with("err ") && o.ends_with("Some(Some(6))")
+}
+
+#[test]
+fn the_tail_after_the_end_of_a_stream_is_counted_from_the_terminal_event_not_from_the_reads() {
+    let usage_event = || data(&[usage_chunk(json!({"prompt_tokens": 5, "completion_tokens": 1}))]);
+    let finished = || [data(&text_stream(&["x"])), done()].concat();
+    let err = json!({"error": {"message": "x", "code": 400}, "usage": {"prompt_tokens": 5, "completion_tokens": 1}});
+    let after_error = || [data(std::slice::from_ref(&err)), done()].concat();
+    let seven = [8189; 7].to_vec();
+    let with_last = |n: usize| [seven.clone(), vec![n]].concat();
+    let cases = vec![
+        // Eight comments of 8,189 bytes, then a usage event that begins 24 bytes before the limit: it is read, and cut.
+        TailCase {
+            name: "DONE, 8 x 8189, usage",
+            head: finished(),
+            pads: vec![8189; 8],
+            last: usage_event(),
+            outcome: is_unknown_bill,
+        },
+        // The same event begins at the limit: never looked at.
+        TailCase {
+            name: "DONE, comments to the limit, usage",
+            head: finished(),
+            pads: with_last(8213),
+            last: usage_event(),
+            outcome: is_ok,
+        },
+        // One byte short of that: its first byte is in the bound, and the event is cut.
+        TailCase {
+            name: "DONE, one byte before the limit",
+            head: finished(),
+            pads: with_last(8212),
+            last: usage_event(),
+            outcome: is_unknown_bill,
+        },
+        // A stream that ends inside a comment exactly at the limit, and one that ends right after a whole one.
+        TailCase {
+            name: "DONE, ends inside a comment at the limit",
+            head: finished(),
+            pads: vec![],
+            last: pad(65537)[..65536].to_vec(),
+            outcome: is_unknown_bill,
+        },
+        TailCase {
+            name: "DONE, ends with a comment at the limit",
+            head: finished(),
+            pads: vec![],
+            last: pad(65536),
+            outcome: is_ok,
+        },
+        // After an error event and DONE (OpenRouter), the bound runs from the error event.
+        TailCase {
+            name: "error, DONE, 8 x 8189, usage",
+            head: after_error(),
+            pads: vec![8189; 8],
+            last: usage_event(),
+            outcome: is_unknown_bill,
+        },
+        TailCase {
+            name: "error, DONE, comments to the limit, usage",
+            head: after_error(),
+            pads: with_last(8199),
+            last: usage_event(),
+            outcome: is_bill_of_6,
+        },
+        TailCase {
+            name: "error, comments to the limit, usage",
+            head: data(std::slice::from_ref(&err)),
+            pads: with_last(8213),
+            last: usage_event(),
+            outcome: is_bill_of_6,
+        },
+    ];
+    for case in &cases {
+        check_tail_case(case);
+    }
+}
+
+/// A comment of `len` bytes, whole stream around it.
+fn long_comment_stream(len: usize) -> Vec<u8> {
+    let mut line = b": ".to_vec();
+    line.resize(len, b'x');
+    line.push(b'\n');
+    [line, data(&text_stream(&["x"])), done()].concat()
+}
+
+#[test]
+fn a_line_is_judged_by_its_own_size_not_by_what_a_read_brought() {
+    // 16,777,215 bytes of comment, a line break and a normal stream: aligned in one write, and in odd pieces.
+    let ok = long_comment_stream(16_777_215);
+    let aligned = outcome(run(&Mock::start(vec![Reply::sse(vec![ok.clone()])]).client(), &request()).0);
+    assert!(is_ok(&aligned), "{aligned}");
+    let pieces = ok.chunks(1_000_003).map(<[u8]>::to_vec).collect();
+    let odd = outcome(run(&Mock::start(vec![Reply::sse(pieces)]).client(), &request()).0);
+    assert_eq!(odd, aligned);
+    // One byte more is a line that is too long, however it arrives.
+    let long = long_comment_stream(16_777_217);
+    let pieces = long.chunks(1_000_003).map(<[u8]>::to_vec).collect();
+    let e = run(&Mock::start(vec![Reply::sse(pieces)]).client(), &request()).0.unwrap_err();
+    assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("too large")), "{e:?}");
+    assert!(e.billing().is_some_and(|b| b.budget_tokens().is_none()), "{e:?}");
 }

@@ -12,6 +12,7 @@ use ureq::tls::TlsConfig;
 use ureq::Proxy;
 
 use crate::error::LlmError;
+use crate::sse::SseParser;
 use crate::{Billing, Response, StreamEvent};
 
 pub(crate) const MAX_RETRIES: u32 = 2;
@@ -124,20 +125,30 @@ pub(crate) enum Wait {
     Timeout,
 }
 
-/// What may still be read after the end of a stream (`[DONE]`, a last error event): at most this long and this much, so
-/// that a connection the server holds open does not hold the turn. Comments and blank lines in it are nothing; an event
-/// is an event after the end.
+/// What may still be read after the end of a stream (`[DONE]`, a last error event): the first [`Tail::BYTES`] bytes after
+/// the terminal event, for [`Tail::WAIT`] from the moment it came, so that a connection the server holds open does not
+/// hold the turn. Comments and blank lines in it are nothing; an event is an event after the end. The count starts at
+/// the byte right after the terminal event, in the parser's buffer or in what is read next, so that what is examined
+/// does not depend on where the reads were cut: bytes beyond the bound are never looked at.
 pub(crate) struct Tail {
     deadline: Instant,
-    seen: usize,
+    /// How many more bytes may be read.
+    left: usize,
+    /// The terminal event ended in a bare `\r` at the end of what was read: a `\n` that comes next belongs to it and
+    /// is not counted.
+    lf_free: bool,
 }
 
 impl Tail {
     pub(crate) const WAIT: Duration = Duration::from_secs(2);
     pub(crate) const BYTES: usize = 64 * 1024;
 
-    pub(crate) fn start() -> Self {
-        Self { deadline: Instant::now() + Self::WAIT, seen: 0 }
+    /// Starts the tail right after the terminal event: what the parser already holds counts, and what lies
+    /// beyond the bound is dropped from it.
+    pub(crate) fn start(parser: &mut SseParser) -> Self {
+        let held = parser.buffered().min(Self::BYTES);
+        parser.keep_buffered(held);
+        Self { deadline: Instant::now() + Self::WAIT, left: Self::BYTES - held, lf_free: parser.lf_pending() }
     }
 }
 
@@ -186,7 +197,8 @@ impl Chunks {
         }
         let mut raw = Vec::new();
         // A failed read leaves a short body; the status alone still classifies the error.
-        // A cancel is not an API error, though.
+        // A cancel is not an API error, though, and the body it cut short may have held a usage: the call was
+        // answered, so the bill is unknown (a cancel before the response head is the only known zero).
         let mut complete = false;
         while raw.len() < ERROR_BODY_LIMIT {
             match chunks.next(cancel) {
@@ -195,7 +207,9 @@ impl Chunks {
                     complete = true;
                     break;
                 }
-                Err(LlmError::Cancelled) => return Err(LlmError::Cancelled.into()),
+                Err(LlmError::Cancelled) => {
+                    return Err(LlmError::Cancelled.with_billing(Billing::unknown()).into());
+                }
                 Err(_) => break,
             }
         }
@@ -284,14 +298,15 @@ impl Chunks {
         let Some(t) = tail else {
             return Ok(self.next(cancel)?.map_or(Wait::End, Wait::Bytes));
         };
-        if t.seen >= Tail::BYTES {
+        if t.left == 0 {
             return Ok(Wait::Timeout);
         }
         let got = self.next_before(cancel, t.deadline)?;
-        if let Wait::Bytes(c) = &got {
-            t.seen += c.len();
-        }
-        Ok(got)
+        let Wait::Bytes(mut c) = got else { return Ok(got) };
+        let free = usize::from(std::mem::take(&mut t.lf_free) && c.first() == Some(&b'\n'));
+        c.truncate(t.left + free);
+        t.left -= c.len() - free;
+        Ok(Wait::Bytes(c))
     }
 
     /// Like [`Chunks::next`], but gives up at `deadline`.

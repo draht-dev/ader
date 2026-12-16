@@ -254,12 +254,7 @@ fn http_error(
     }
     // Every place counts (the outer usage, the one inside the error, Groq's), the larger figure of each field.
     let mut usage = UsageBook::default();
-    for u in parsed
-        .iter()
-        .flat_map(|v| [v.get("usage"), v.pointer("/error/usage"), v.pointer("/x_groq/usage")])
-        .flatten()
-        .filter(|u| !u.is_null())
-    {
+    for u in parsed.iter().flat_map(usages_of).filter(|u| !u.is_null()) {
         if usage.take(u).is_err() {
             return error.with_billing(Billing::unknown());
         }
@@ -269,6 +264,16 @@ fn http_error(
         Ok(None) => error,
         Err(()) => error.with_billing(Billing::unknown()),
     }
+}
+
+/// Every place a usage can be in a chunk or an error body: the outer one, the one inside the error, Groq's, and the
+/// one of each choice.
+fn usages_of(v: &Value) -> impl Iterator<Item = &Value> {
+    let in_choices = v.get("choices").and_then(Value::as_array).into_iter().flatten().map(|c| c.get("usage"));
+    [v.get("usage"), v.pointer("/error/usage"), v.pointer("/x_groq/usage")]
+        .into_iter()
+        .chain(in_choices)
+        .flatten()
 }
 
 /// The usage objects of one response, merged by the larger figure of each field. What cannot be taken as it is makes
@@ -343,10 +348,7 @@ fn read_stream(
             // A transport error at any point: the rest of the stream, usage included, was never seen.
             Err(e) => return Err(acc.fail(e, false)),
         };
-        if let Err(m) = parser.push(&chunk) {
-            acc.bad(&m);
-            return Err(acc.fail(LlmError::Stream(m), false));
-        }
+        parser.push(&chunk);
         loop {
             let data = match parser.next_event() {
                 Ok(Some(d)) => d,
@@ -362,9 +364,9 @@ fn read_stream(
             if let Err(e) = acc.handle(&data, sink) {
                 return Err(acc.fail(e, false));
             }
-        }
-        if tail.is_none() && acc.ended() {
-            tail = Some(Tail::start());
+            if tail.is_none() && acc.ended() {
+                tail = Some(Tail::start(&mut parser));
+            }
         }
     }
 }
@@ -495,22 +497,20 @@ impl Accumulator {
                 return Err(LlmError::Stream(why));
             }
         };
-        if let Some(id) = chunk.get("id").and_then(Value::as_str).filter(|_| self.id.is_empty()) {
-            self.id = id.to_owned();
+        if let Some(id) = chunk.get("id").and_then(Value::as_str) {
+            if self.id.is_empty() {
+                self.id = id.to_owned();
+            } else if self.id != id {
+                // Two completions in one stream: what they carry (a call's arguments, say) cannot be told apart.
+                self.bad("a chunk of another completion (a different `id`)");
+            }
         }
         if let Some(model) = chunk.get("model").and_then(Value::as_str).filter(|_| self.model.is_empty()) {
             self.model = model.to_owned();
         }
         // Before the error: a chunk can carry both, and the usage was billed. The usage beside the error counts
         // too, whichever of the places holds it (Groq's is under `x_groq`).
-        let in_choices =
-            chunk.get("choices").and_then(Value::as_array).into_iter().flatten().map(|c| c.get("usage"));
-        for u in [chunk.get("usage"), chunk.pointer("/error/usage"), chunk.pointer("/x_groq/usage")]
-            .into_iter()
-            .chain(in_choices)
-            .flatten()
-            .filter(|u| !u.is_null())
-        {
+        for u in usages_of(&chunk).filter(|u| !u.is_null()) {
             if usage_malformed(u) {
                 self.bad("a usage object that cannot be taken as it is");
             } else {
@@ -655,30 +655,47 @@ impl Accumulator {
         self.malformed.get_or_insert_with(|| what.to_owned());
     }
 
-    /// A reasoning block arrives in fragments that share an `index` and `type`; their text
-    /// is joined and the last signature wins. Order and every other field stay as sent,
-    /// because OpenRouter wants the blocks back unmodified.
+    /// OpenRouter streams a reasoning block as deltas. As draht merges them: only the delta right after an entry of
+    /// the same kind (`reasoning.text` or `reasoning.summary`) and index (an absent index fits any) continues it;
+    /// anything else, an encrypted entry included, is an entry of its own, and the order is kept. A text that is null
+    /// or absent adds nothing and never replaces what came before; the first signature stays; a missing id, format or
+    /// index is filled in. OpenRouter wants the blocks back as they were sent, so no other field is touched.
     fn reasoning_detail(&mut self, d: &Value) {
-        let key = |v: &Value| (v.get("index").and_then(Value::as_u64), v.get("type").cloned());
-        let same =
-            d.get("index").is_some().then(|| self.reasoning_details.iter().rposition(|e| key(e) == key(d)));
-        if let (Some(Some(at)), Some(new)) = (same, d.as_object()) {
-            if let Some(old) = self.reasoning_details[at].as_object_mut() {
-                for (k, v) in new {
-                    match (old.get_mut(k), v) {
-                        (Some(Value::String(a)), Value::String(b))
-                            if matches!(k.as_str(), "text" | "summary" | "data") =>
-                        {
-                            a.push_str(b);
-                        }
-                        _ => {
-                            old.insert(k.clone(), v.clone());
-                        }
-                    }
+        let Some(new) = d.as_object() else {
+            self.reasoning_details.push(d.clone());
+            return;
+        };
+        let kind = new.get("type").and_then(Value::as_str);
+        let last = self.reasoning_details.last_mut().and_then(Value::as_object_mut);
+        let Some(old) = last.filter(|old| {
+            matches!(kind, Some("reasoning.text" | "reasoning.summary"))
+                && old.get("type").and_then(Value::as_str) == kind
+                && match (old.get("index"), new.get("index")) {
+                    (Some(a), Some(b)) if !a.is_null() && !b.is_null() => a == b,
+                    _ => true,
+                }
+        }) else {
+            self.reasoning_details.push(d.clone());
+            return;
+        };
+        let field = if kind == Some("reasoning.text") { "text" } else { "summary" };
+        if let Some(Value::String(more)) = new.get(field) {
+            match old.get_mut(field) {
+                Some(Value::String(text)) => text.push_str(more),
+                _ => {
+                    old.insert(field.to_owned(), Value::String(more.clone()));
                 }
             }
-        } else {
-            self.reasoning_details.push(d.clone());
+        }
+        for (k, v) in new {
+            let empty = |v: Option<&Value>| match v {
+                None | Some(Value::Null) => true,
+                Some(Value::String(s)) => s.is_empty(),
+                Some(_) => false,
+            };
+            if k != field && !v.is_null() && empty(old.get(k)) {
+                old.insert(k.clone(), v.clone());
+            }
         }
     }
 
@@ -787,7 +804,15 @@ impl Accumulator {
     }
 
     fn finish(mut self, ids: &IdBook) -> Result<Response, LlmError> {
-        self.build(ids).map_err(|e| self.fail(e, true))
+        self.build(ids).map_err(|e| {
+            let e = self.fail(e, true);
+            // A stream that reported no usage at all billed an amount nobody knows, not nothing.
+            if e.billing().is_none() {
+                e.with_billing(Billing::unknown())
+            } else {
+                e
+            }
+        })
     }
 
     fn build(&mut self, ids: &IdBook) -> Result<Response, LlmError> {
@@ -999,8 +1024,12 @@ pub(crate) fn usage_malformed(u: &Value) -> bool {
         }
     }
     let num = |v: Option<&Value>| v.and_then(Value::as_u64);
-    // A part cannot be larger than the whole it is a part of: the counts contradict each other.
-    let (prompt_total, completion_total) = (num(o.get("prompt_tokens")), num(o.get("completion_tokens")));
+    // A part cannot be larger than the whole it is a part of: the counts contradict each other. The wholes are
+    // the ones the bill uses, so a count the server left out and a total lets one be derived first; with neither
+    // whole known, the total bounds both sides.
+    let (prompt, completion) = derived_parts(u);
+    let total = num(o.get("total_tokens"));
+    let (prompt_total, completion_total) = (prompt.or(total), completion.or(total));
     for (d, total) in details.iter().zip([prompt_total, completion_total]) {
         if let (Some(d), Some(total)) = (d, total) {
             if d.values().filter_map(Value::as_u64).any(|v| v > total) {
@@ -1008,24 +1037,25 @@ pub(crate) fn usage_malformed(u: &Value) -> bool {
             }
         }
     }
-    let prompt = details[0];
+    let prompt_details = details[0];
     let parts = |fields: &[Option<u64>]| fields.iter().flatten().fold(0u64, |a, v| a.saturating_add(*v));
     if let Some(total) = prompt_total {
-        let cached =
-            num(prompt.and_then(|d| d.get("cached_tokens"))).or(num(o.get("prompt_cache_hit_tokens")));
-        let written = num(prompt.and_then(|d| d.get("cache_write_tokens")))
-            .or(num(prompt.and_then(|d| d.get("cache_write"))));
+        // Every spelling of the cached count: the hits of DeepSeek's miss figure are the same cached tokens.
+        let cached = num(prompt_details.and_then(|d| d.get("cached_tokens")))
+            .or(num(o.get("prompt_cache_hit_tokens")));
+        let written = num(prompt_details.and_then(|d| d.get("cache_write_tokens")))
+            .or(num(prompt_details.and_then(|d| d.get("cache_write"))));
         if parts(&[cached, written]) > total
-            || parts(&[num(o.get("prompt_cache_hit_tokens")), num(o.get("prompt_cache_miss_tokens"))]) > total
+            || parts(&[cached, num(o.get("prompt_cache_miss_tokens"))]) > total
         {
             return true;
         }
     }
     let disagree = |a: Option<u64>, b: Option<u64>| matches!((a, b), (Some(x), Some(y)) if x != y);
-    disagree(num(prompt.and_then(|d| d.get("cached_tokens"))), num(o.get("prompt_cache_hit_tokens")))
+    disagree(num(prompt_details.and_then(|d| d.get("cached_tokens"))), num(o.get("prompt_cache_hit_tokens")))
         || disagree(
-            num(prompt.and_then(|d| d.get("cache_write_tokens"))),
-            num(prompt.and_then(|d| d.get("cache_write"))),
+            num(prompt_details.and_then(|d| d.get("cache_write_tokens"))),
+            num(prompt_details.and_then(|d| d.get("cache_write"))),
         )
 }
 
@@ -1050,6 +1080,18 @@ impl Normalized {
     }
 }
 
+/// The prompt and completion counts of a usage: as reported, or derived from `total_tokens` when one of them is
+/// missing. A part is derived only when the total covers the other one; a total that contradicts it leaves the part
+/// unknown, so the total itself is what the budget counts.
+fn derived_parts(u: &Value) -> (Option<u64>, Option<u64>) {
+    let num = |v: Option<&Value>| v.and_then(Value::as_u64);
+    match (num(u.get("prompt_tokens")), num(u.get("completion_tokens")), num(u.get("total_tokens"))) {
+        (Some(p), None, Some(t)) if t >= p => (Some(p), Some(t - p)),
+        (None, Some(c), Some(t)) if t >= c => (Some(t - c), Some(c)),
+        (p, c, _) => (p, c),
+    }
+}
+
 /// Splits the API's usage object into the four counts ader tracks, without counting a token
 /// twice, and says which of them the server reported.
 ///
@@ -1064,13 +1106,7 @@ pub(crate) fn normalize_usage(u: &Value) -> Normalized {
     let num = |v: Option<&Value>| v.and_then(Value::as_u64);
     let details = u.get("prompt_tokens_details");
     let total = num(u.get("total_tokens"));
-    let (prompt, completion) = match (num(u.get("prompt_tokens")), num(u.get("completion_tokens")), total) {
-        // A part is derived only when the total covers the other one; a total that contradicts it
-        // leaves the part unknown, so the total itself is what the budget counts.
-        (Some(p), None, Some(t)) if t >= p => (Some(p), Some(t - p)),
-        (None, Some(c), Some(t)) if t >= c => (Some(t - c), Some(c)),
-        (p, c, _) => (p, c),
-    };
+    let (prompt, completion) = derived_parts(u);
     let read =
         num(details.and_then(|d| d.get("cached_tokens"))).or_else(|| num(u.get("prompt_cache_hit_tokens")));
     let write = num(details.and_then(|d| d.get("cache_write_tokens")))

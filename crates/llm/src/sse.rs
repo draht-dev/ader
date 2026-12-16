@@ -1,6 +1,6 @@
 //! Incremental Server-Sent Events parser. Input arrives in arbitrary byte chunks.
 
-/// Longest unterminated line, or event data, held in memory.
+/// Longest line, and longest event data, accepted.
 const MAX_BUFFER: usize = 16 * 1024 * 1024;
 
 pub(crate) struct SseParser {
@@ -36,13 +36,25 @@ impl SseParser {
         }
     }
 
-    /// Fails when the buffered, still unparsed input exceeds the limit.
-    pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<(), String> {
-        if self.buf.len().saturating_add(bytes.len()) > self.limit {
-            return Err(format!("SSE line too large (over {} bytes)", self.limit));
-        }
+    /// Adds input. The size of a line is checked as the line is consumed (see [`SseParser::next_event`]), never on
+    /// what a read happened to bring, so the outcome does not depend on where the reads were cut.
+    pub(crate) fn push(&mut self, bytes: &[u8]) {
         self.buf.extend_from_slice(bytes);
-        Ok(())
+    }
+
+    /// Bytes pushed that no line has consumed yet.
+    pub(crate) fn buffered(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Drops all but the first `keep` unconsumed bytes: what lies beyond is never read.
+    pub(crate) fn keep_buffered(&mut self, keep: usize) {
+        self.buf.truncate(keep);
+    }
+
+    /// The last line ended in a bare `\r` at the end of the input: a `\n` that comes next belongs to it.
+    pub(crate) fn lf_pending(&self) -> bool {
+        self.skip_lf && self.buf.is_empty()
     }
 
     /// The input ended inside an event or inside a line (a field name cut off, a `data` line without its terminator):
@@ -64,9 +76,16 @@ impl SseParser {
             }
             let Some(rel) = self.buf[self.scanned..].iter().position(|&b| b == b'\n' || b == b'\r') else {
                 self.scanned = self.buf.len();
+                // Whatever is left is the start of one line, and it is already too long.
+                if self.buf.len() > self.limit {
+                    return Err(format!("SSE line too large (over {} bytes)", self.limit));
+                }
                 return Ok(None);
             };
             let end = self.scanned + rel;
+            if end > self.limit {
+                return Err(format!("SSE line too large (over {} bytes)", self.limit));
+            }
             let cr = self.buf[end] == b'\r';
             let mut consumed = end + 1;
             if cr {
@@ -125,14 +144,14 @@ mod tests {
     #[test]
     fn whole_input() {
         let mut p = SseParser::default();
-        p.push(STREAM.as_bytes()).unwrap();
+        p.push(STREAM.as_bytes());
         assert_eq!(drain(&mut p), expected());
     }
 
     #[test]
     fn bare_cr_whole_input() {
         let mut p = SseParser::default();
-        p.push(CR_STREAM.as_bytes()).unwrap();
+        p.push(CR_STREAM.as_bytes());
         assert_eq!(drain(&mut p), expected());
     }
 
@@ -143,9 +162,9 @@ mod tests {
             for cut in 0..=bytes.len() {
                 let mut p = SseParser::default();
                 let mut got = Vec::new();
-                p.push(&bytes[..cut]).unwrap();
+                p.push(&bytes[..cut]);
                 got.extend(drain(&mut p));
-                p.push(&bytes[cut..]).unwrap();
+                p.push(&bytes[cut..]);
                 got.extend(drain(&mut p));
                 assert_eq!(got, expected(), "cut at {cut} in {stream:?}");
             }
@@ -158,7 +177,7 @@ mod tests {
             let mut p = SseParser::default();
             let mut got = Vec::new();
             for b in stream.as_bytes() {
-                p.push(&[*b]).unwrap();
+                p.push(&[*b]);
                 got.extend(drain(&mut p));
             }
             assert_eq!(got, expected());
@@ -169,28 +188,56 @@ mod tests {
     fn crlf_split_after_cr_is_one_terminator() {
         // "\r" then "\n" arriving separately must not yield an extra blank line (event end).
         let mut p = SseParser::default();
-        p.push(b"data: a\r").unwrap();
+        p.push(b"data: a\r");
         assert!(drain(&mut p).is_empty());
-        p.push(b"\ndata: b\r\n\r\n").unwrap();
+        p.push(b"\ndata: b\r\n\r\n");
         assert_eq!(drain(&mut p), ["a\nb"]);
     }
 
     #[test]
     fn incomplete_event_is_not_emitted() {
         let mut p = SseParser::default();
-        p.push(b"data: partial\n").unwrap();
+        p.push(b"data: partial\n");
         assert_eq!(drain(&mut p), Vec::<String>::new());
     }
 
     #[test]
-    fn unterminated_line_beyond_the_limit_is_an_error() {
+    fn a_line_beyond_the_limit_is_an_error_wherever_the_reads_are_cut() {
+        // The line is checked as it is consumed: 64 bytes pass, 65 fail, however the input arrives.
+        for (len, fails) in [(64, false), (65, true)] {
+            let mut bytes = vec![b':'; len];
+            bytes.extend_from_slice(b"\ndata: ok\n\n");
+            for cut in 0..=bytes.len() {
+                let mut p = SseParser::with_limit(64);
+                let mut got = Vec::new();
+                let mut failed = false;
+                for part in [&bytes[..cut], &bytes[cut..]] {
+                    p.push(part);
+                    loop {
+                        match p.next_event() {
+                            Ok(Some(d)) => got.push(d),
+                            Ok(None) => break,
+                            Err(_) => {
+                                failed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                assert_eq!(failed, fails, "{len} bytes, cut at {cut}");
+                assert_eq!(got.is_empty(), fails, "{len} bytes, cut at {cut}");
+            }
+        }
+        // An unterminated line is too long as soon as it is.
         let mut p = SseParser::with_limit(64);
-        p.push(&[b'x'; 40]).unwrap();
-        assert!(p.push(&[b'x'; 40]).is_err());
+        p.push(&[b'x'; 40]);
+        assert!(p.next_event().is_ok());
+        p.push(&[b'x'; 40]);
+        assert!(p.next_event().is_err());
         // Within the limit nothing is rejected, however many lines pass through.
         let mut p = SseParser::with_limit(64);
         for _ in 0..100 {
-            p.push(b"data: abcdefghij\n\n").unwrap();
+            p.push(b"data: abcdefghij\n\n");
             assert_eq!(drain(&mut p), ["abcdefghij"]);
         }
     }
@@ -200,7 +247,7 @@ mod tests {
         let mut p = SseParser::with_limit(64);
         let mut failed = false;
         for _ in 0..20 {
-            p.push(b"data: abcdefghij\n").unwrap();
+            p.push(b"data: abcdefghij\n");
             if p.next_event().is_err() {
                 failed = true;
                 break;

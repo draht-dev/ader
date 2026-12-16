@@ -1102,7 +1102,10 @@ fn cancel_while_an_error_body_is_read_is_cancelled_not_the_api_error() {
     reply.stall = Duration::from_secs(5);
     let mock = Mock::start(vec![reply]);
     let (r, latency) = cancel_after_300ms(&mock.client(api_key()));
-    assert_eq!(r, Err(LlmError::Cancelled));
+    // The response was answered and its body, which may hold a usage, was cut short: the bill is unknown.
+    let e = r.unwrap_err();
+    assert_eq!(e.kind(), &LlmError::Cancelled);
+    assert!(e.billing().is_some_and(|b| b.budget_tokens().is_none()), "{e:?}");
     assert!(latency < Duration::from_millis(250), "returned {latency:?} after the flag was set");
 }
 
@@ -2195,4 +2198,275 @@ fn the_end_of_a_stream_is_the_same_wherever_the_reads_are_cut() {
             }
         });
     }
+}
+
+// Round 15.
+
+fn bill_is_unknown(e: &LlmError) -> bool {
+    e.billing().is_some_and(|b| b.budget_tokens().is_none())
+}
+
+#[test]
+fn a_second_message_start_is_malformed() {
+    let mut ev = text_stream(&["x"]);
+    ev.insert(1, message_start(json!({"input_tokens": 9, "output_tokens": 1})));
+    let e = refused_stream(ev);
+    assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("message_start")), "{e:?}");
+    assert!(bill_is_unknown(&e), "{e:?}");
+}
+
+fn delta_event(index: u64, delta: Value) -> Value {
+    json!({"type": "content_block_delta", "index": index, "delta": delta})
+}
+
+fn text_start(index: u64) -> Value {
+    json!({"type": "content_block_start", "index": index, "content_block": {"type": "text", "text": ""}})
+}
+
+#[test]
+fn a_delta_that_cannot_be_placed_is_malformed_where_a_tool_could_be_meant() {
+    let ms = || message_start(json!({"input_tokens": 5, "output_tokens": 1}));
+    let call = |extra: Vec<Value>, open: bool| {
+        let mut ev = vec![ms(), text_start(0), block_stop(0), tool_start(1, "t", json!({}))];
+        ev.extend(extra);
+        if !open {
+            ev.extend([input_delta(1, "{\"code\":\"1\"}"), block_stop(1)]);
+        }
+        ev.extend(stop_with("tool_use", 9));
+        ev
+    };
+    let bad: Vec<(&str, Vec<Value>)> = vec![
+        ("no type, tool open", call(vec![delta_event(1, json!({"partial_json": "{}"}))], true)),
+        ("non-string type, tool open", call(vec![delta_event(1, json!({"type": 5}))], true)),
+        ("unknown type, tool open", call(vec![delta_event(1, json!({"type": "mystery_delta"}))], true)),
+        (
+            "unknown type, tool open, another block",
+            call(vec![delta_event(0, json!({"type": "mystery_delta"}))], true),
+        ),
+        ("no type, tool open, another block", call(vec![delta_event(0, json!({}))], true)),
+        (
+            "text delta for the open tool",
+            call(vec![delta_event(1, json!({"type": "text_delta", "text": "x"}))], true),
+        ),
+        (
+            "text delta for the closed tool",
+            call(vec![delta_event(1, json!({"type": "text_delta", "text": "x"}))], false),
+        ),
+        (
+            "unknown delta for the closed tool",
+            call(vec![delta_event(1, json!({"type": "mystery_delta"}))], false),
+        ),
+        ("no type, closed tool", call(vec![delta_event(1, json!({}))], false)),
+        (
+            "thinking delta for the closed tool",
+            call(vec![delta_event(1, json!({"type": "thinking_delta", "thinking": "x"}))], false),
+        ),
+    ];
+    for (name, ev) in bad {
+        let e = refused_stream(ev);
+        assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("malformed")), "{name}: {e:?}");
+        assert!(bill_is_unknown(&e), "{name}: {e:?}");
+    }
+    // A delta of a type this client does not know, for a block that is no tool, with no tool open, is skipped (the
+    // API adds delta types); one with no type or a type that is no string never is.
+    let text_turn = |d: Value| {
+        let mut ev = vec![ms(), text_start(0), delta_event(0, d), block_stop(0)];
+        ev.extend(stop_with("end_turn", 9));
+        ev
+    };
+    let ok = run(
+        &Mock::start(vec![Reply::sse(vec![sse(&text_turn(
+            json!({"type": "citations_delta", "citation": {}}),
+        ))])])
+        .client(api_key()),
+        &request(),
+    )
+    .0;
+    assert!(ok.is_ok(), "{ok:?}");
+    for d in [json!({}), json!({"type": 7}), json!({"type": null})] {
+        let e = refused_stream(text_turn(d.clone()));
+        assert!(bill_is_unknown(&e), "{d}: {e:?}");
+    }
+}
+
+#[test]
+fn nested_cache_creation_counts_join_the_maximum_and_thinking_never_exceeds_the_output() {
+    let stream = |start: Value, end: Value| {
+        let mut ev = text_stream(&["x"]);
+        ev[0] = message_start(start);
+        let at = ev.len() - 2;
+        ev[at]["usage"] = end;
+        ev
+    };
+    let run_ok =
+        |ev: Vec<Value>| run(&Mock::start(vec![Reply::sse(vec![sse(&ev)])]).client(api_key()), &request()).0;
+    let nested = json!({"ephemeral_5m_input_tokens": 100, "ephemeral_1h_input_tokens": 50});
+    // Only the nested counts: their sum is the cache write.
+    let r = run_ok(stream(
+        json!({"input_tokens": 10, "output_tokens": 1, "cache_creation": nested}),
+        json!({"output_tokens": 7}),
+    ))
+    .unwrap();
+    assert_eq!((r.usage.cache_write, r.known.cache_write), (150, true));
+    // The flat count and the nested sum: the larger.
+    for (flat, want) in [(120, 150), (400, 400)] {
+        let r = run_ok(stream(
+            json!({"input_tokens": 10, "output_tokens": 1, "cache_creation_input_tokens": flat, "cache_creation": nested}),
+            json!({"output_tokens": 7}),
+        ))
+        .unwrap();
+        assert_eq!(r.usage.cache_write, want, "flat {flat}");
+    }
+    // The nested counts of a later event count as well.
+    let r = run_ok(stream(
+        json!({"input_tokens": 10, "output_tokens": 1, "cache_creation_input_tokens": 20}),
+        json!({"output_tokens": 7, "cache_creation": {"ephemeral_1h_input_tokens": 60}}),
+    ))
+    .unwrap();
+    assert_eq!(r.usage.cache_write, 60);
+    // Thinking tokens are part of the output: more of them than output is a contradiction.
+    let r = run_ok(stream(
+        json!({"input_tokens": 10, "output_tokens": 1}),
+        json!({"output_tokens": 7, "output_tokens_details": {"thinking_tokens": 7}}),
+    ));
+    assert!(r.is_ok(), "{r:?}");
+    let e = run_ok(stream(
+        json!({"input_tokens": 10, "output_tokens": 1}),
+        json!({"output_tokens": 7, "output_tokens_details": {"thinking_tokens": 9}}),
+    ))
+    .unwrap_err();
+    assert!(bill_is_unknown(&e), "{e:?}");
+    // A count that is no number is an unknown bill.
+    let e = run_ok(stream(
+        json!({"input_tokens": 10, "output_tokens": 1, "cache_creation": {"ephemeral_5m_input_tokens": "many"}}),
+        json!({"output_tokens": 7}),
+    ))
+    .unwrap_err();
+    assert!(bill_is_unknown(&e), "{e:?}");
+}
+
+#[test]
+fn an_http_error_with_more_thinking_than_output_is_an_unknown_bill() {
+    let body = json!({"type": "error", "error": {"type": "overloaded_error", "message": "x"},
+        "usage": {"input_tokens": 5, "output_tokens": 2, "output_tokens_details": {"thinking_tokens": 9}}});
+    let mut reply = Reply::error(529, "overloaded_error", "x");
+    reply.chunks = vec![body.to_string().into_bytes()];
+    let e = run(&Mock::start(vec![reply]).client(api_key()), &request()).0.unwrap_err();
+    assert!(bill_is_unknown(&e), "{e:?}");
+}
+
+#[test]
+fn a_text_block_whose_text_is_not_a_string_is_malformed() {
+    for block in
+        [json!({"type": "text", "text": 5}), json!({"type": "text", "text": null}), json!({"type": "text"})]
+    {
+        let mut ev = vec![
+            message_start(json!({"input_tokens": 5, "output_tokens": 1})),
+            json!({"type": "content_block_start", "index": 0, "content_block": block}),
+            delta_event(0, json!({"type": "text_delta", "text": "lost"})),
+            block_stop(0),
+        ];
+        ev.extend(stop_with("end_turn", 9));
+        let e = refused_stream(ev);
+        assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("malformed")), "{block}: {e:?}");
+        assert!(bill_is_unknown(&e), "{block}: {e:?}");
+    }
+}
+
+#[test]
+fn a_stream_that_reported_no_usage_is_an_unknown_bill_not_a_known_zero() {
+    for ev in [
+        vec![json!({"type": "message_stop"})],
+        vec![json!({"type": "ping"}), json!({"type": "message_stop"})],
+    ] {
+        let e = refused_stream(ev);
+        assert!(bill_is_unknown(&e), "{e:?}");
+    }
+}
+
+fn pad(n: usize) -> Vec<u8> {
+    let mut line = b": ".to_vec();
+    line.resize(n - 1, b'x');
+    line.push(b'\n');
+    line
+}
+
+fn is_ok(o: &str) -> bool {
+    o.starts_with("ok ")
+}
+
+fn is_unknown_bill(o: &str) -> bool {
+    o.starts_with("err ") && o.ends_with("Some(None)")
+}
+
+fn is_bill_of_6(o: &str) -> bool {
+    o.starts_with("err ") && o.ends_with("Some(Some(6))")
+}
+
+#[test]
+fn the_tail_after_an_error_event_is_counted_from_the_event_not_from_the_reads() {
+    let err = json!({"type": "error", "error": {"type": "invalid_request_error", "message": "x", "usage": {"input_tokens": 5, "output_tokens": 1}}});
+    let head = sse(&[message_start(json!({"input_tokens": 5, "output_tokens": 1})), err]);
+    let ping = || sse(&[json!({"type": "ping"})]);
+    let seven = [8189; 7].to_vec();
+    // (name, comments, last piece, what every way of reading must give)
+    type Case = (&'static str, Vec<usize>, Vec<u8>, fn(&str) -> bool);
+    let cases: Vec<Case> = vec![
+        ("8 x 8189, then an event", vec![8189; 8], ping(), is_unknown_bill),
+        ("comments to the limit, then an event", [seven.clone(), vec![8213]].concat(), ping(), is_bill_of_6),
+        ("one byte short of the limit", [seven.clone(), vec![8212]].concat(), ping(), is_unknown_bill),
+        ("ends inside a comment at the limit", vec![], pad(65537)[..65536].to_vec(), is_unknown_bill),
+        ("ends with a whole comment at the limit", vec![], pad(65536), is_bill_of_6),
+    ];
+    for (name, pads, last, want_kind) in cases {
+        let mut writes = vec![head.clone()];
+        writes.extend(pads.iter().map(|n| pad(*n)));
+        writes.push(last);
+        let whole = writes.concat();
+        let want =
+            outcome(run(&Mock::start(vec![Reply::sse(vec![whole.clone()])]).client(api_key()), &request()).0);
+        assert!(want_kind(&want), "{name}: {want}");
+        let got = outcome(run(&Mock::start(vec![Reply::sse(writes)]).client(api_key()), &request()).0);
+        assert_eq!(got, want, "{name}, one write per comment");
+        let comments: usize = pads.iter().sum();
+        let marks = [head.len(), head.len() + 65536, head.len() + comments, whole.len()];
+        let mut cuts: Vec<usize> = marks.iter().flat_map(|m| m.saturating_sub(24)..m + 24).collect();
+        cuts.extend((1..whole.len()).step_by(4999));
+        cuts.retain(|c| *c > 0 && *c < whole.len());
+        cuts.sort_unstable();
+        cuts.dedup();
+        thread::scope(|s| {
+            for part in cuts.chunks(cuts.len().div_ceil(4).max(1)) {
+                let (want, whole) = (&want, &whole);
+                s.spawn(move || {
+                    for &cut in part {
+                        let reply = Reply::sse(vec![whole[..cut].to_vec(), whole[cut..].to_vec()]);
+                        let got = outcome(run(&Mock::start(vec![reply]).client(api_key()), &request()).0);
+                        assert_eq!(&got, want, "{name}, cut at {cut} of {}", whole.len());
+                    }
+                });
+            }
+        });
+    }
+}
+
+#[test]
+fn a_line_is_judged_by_its_own_size_not_by_what_a_read_brought() {
+    let stream = |len: usize| {
+        let mut line = b": ".to_vec();
+        line.resize(len, b'x');
+        line.push(b'\n');
+        [line, sse(&text_stream(&["x"]))].concat()
+    };
+    let ok = stream(16_777_215);
+    let aligned =
+        outcome(run(&Mock::start(vec![Reply::sse(vec![ok.clone()])]).client(api_key()), &request()).0);
+    assert!(is_ok(&aligned), "{aligned}");
+    let pieces = ok.chunks(1_000_003).map(<[u8]>::to_vec).collect();
+    let odd = outcome(run(&Mock::start(vec![Reply::sse(pieces)]).client(api_key()), &request()).0);
+    assert_eq!(odd, aligned);
+    let pieces = stream(16_777_217).chunks(1_000_003).map(<[u8]>::to_vec).collect();
+    let e = run(&Mock::start(vec![Reply::sse(pieces)]).client(api_key()), &request()).0.unwrap_err();
+    assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("too large")), "{e:?}");
+    assert!(bill_is_unknown(&e), "{e:?}");
 }

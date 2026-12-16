@@ -798,12 +798,16 @@ impl Agent {
                 && !response.tool_uses.is_empty()
             {
                 pauses = 0;
+                // A turn runs all its calls or none: one that the tool cannot take (arguments that fail its schema,
+                // another tool's name) may be what the others depend on, so they do not run either.
+                let sibling_refused = response.tool_uses.iter().any(|t| refusal_of(t).is_some());
                 for tool_use in &response.tool_uses {
                     if cancel.load(Ordering::Relaxed) {
                         return Finish::cancelled();
                     }
                     let result = self.run_tool_use(
                         tool_use,
+                        sibling_refused,
                         task,
                         &host,
                         &mut limits,
@@ -895,6 +899,7 @@ impl Agent {
     fn run_tool_use(
         &self,
         tool_use: &ToolUse,
+        sibling_refused: bool,
         task: &Task,
         host: &Arc<ToolHost>,
         limits: &mut Limits,
@@ -908,18 +913,11 @@ impl Agent {
         on_event(Event::ScriptStarted { index });
 
         let code = tool_use.input.get("code").and_then(Value::as_str);
-        let rejection = if let Some(reason) = &tool_use.invalid {
-            Some(format!("{reason}\n{EXPECTED_INPUT}"))
-        } else if tool_use.name != TOOL_NAME {
-            Some(format!(
-                "Unknown tool `{}`. The only tool is `{TOOL_NAME}`; {EXPECTED_INPUT}",
-                tool_use.name
-            ))
-        } else if code.is_none() {
-            Some(format!("Invalid input for `{TOOL_NAME}`: expected a string field `code`. {EXPECTED_INPUT}"))
-        } else {
-            None
-        };
+        let rejection = refusal_of(tool_use).or_else(|| {
+            sibling_refused.then(|| {
+                format!("Not run: another call in this turn was refused, and a turn runs all its calls or none. {EXPECTED_INPUT}")
+            })
+        });
         let (Some(code), None) = (code, &rejection) else {
             let content = self.redactor.redact_str(&rejection.unwrap_or_default()).into_owned();
             stats.scripts_failed += 1;
@@ -981,6 +979,20 @@ impl Agent {
             duration: Some(outcome.duration),
             cancelled: outcome.error.as_ref().is_some_and(|e| e.kind == ErrorKind::Cancelled),
         }
+    }
+}
+
+/// Why the tool cannot take this call: arguments that are not one valid object, another tool's name, or no string
+/// `code`.
+fn refusal_of(tool_use: &ToolUse) -> Option<String> {
+    if let Some(reason) = &tool_use.invalid {
+        Some(format!("{reason}\n{EXPECTED_INPUT}"))
+    } else if tool_use.name != TOOL_NAME {
+        Some(format!("Unknown tool `{}`. The only tool is `{TOOL_NAME}`; {EXPECTED_INPUT}", tool_use.name))
+    } else if tool_use.input.get("code").and_then(Value::as_str).is_none() {
+        Some(format!("Invalid input for `{TOOL_NAME}`: expected a string field `code`. {EXPECTED_INPUT}"))
+    } else {
+        None
     }
 }
 
