@@ -858,14 +858,23 @@ fn scan_specifiers(text: &str) -> Vec<Box<str>> {
     found
 }
 
+/// The longest name of a package (npm's limit); a subpath after it is bounded by [`MAX_SPECIFIER`] only.
+const MAX_PACKAGE_NAME: usize = 214;
+
 fn specifier_like(spec: &str) -> bool {
     let relative = spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../");
-    relative
-        || (spec.len() <= 214
-            && spec.starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '@' | '#' | '~' | '$'))
-            && spec.chars().all(|c| {
-                c.is_ascii_alphanumeric() || matches!(c, '@' | '#' | '~' | '$' | '/' | '.' | '_' | '-' | ':')
-            }))
+    if relative {
+        return true;
+    }
+    let mut segments = spec.splitn(if spec.starts_with('@') { 3 } else { 2 }, '/');
+    let name_len: usize =
+        segments.by_ref().take(if spec.starts_with('@') { 2 } else { 1 }).map(str::len).sum();
+    spec.len() <= MAX_SPECIFIER
+        && name_len <= MAX_PACKAGE_NAME
+        && spec.starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '@' | '#' | '~' | '$'))
+        && spec.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '@' | '#' | '~' | '$' | '/' | '.' | '_' | '-' | ':')
+        })
 }
 
 fn is_ident(c: char) -> bool {

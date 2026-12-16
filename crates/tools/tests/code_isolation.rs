@@ -1141,3 +1141,78 @@ fn r11_waiting_for_a_helper_that_is_alive_ends_with_the_call() {
         );
     }
 }
+
+#[test]
+fn r12_a_package_subpath_of_any_length_up_to_the_bound_is_found_in_a_failed_file() {
+    for length in [20, 214, 215, 230, 512] {
+        let spec = format!("@pkg/lib/{}", "x".repeat(length - "@pkg/lib/".len()));
+        assert_eq!(spec.len(), length);
+        let dir = named(&[("a.ts", "value"), ("b.ts", "other")]);
+        fs::write(dir.path().join("package.json"), r#"{ "name": "@pkg/lib" }"#).unwrap();
+        // `b.ts` is unreadable, spells `value` without binding it, and names a package that is the project.
+        fs::write(
+            dir.path().join("b.ts"),
+            format!("import x from \"{spec}\"\nconsole.log(value)\n// {}\n", "(".repeat(513)),
+        )
+        .unwrap();
+        let (host, _) = self::host(dir.path(), WORKER);
+        let result = call_in(&host, 60).unwrap();
+        assert_eq!(status_of(&result, "a.ts:value"), json!("uncertain"), "{length}: {result}");
+    }
+}
+
+/// The helper `die_on_gate` makes: a reply cut short, and an exit with a failure once `gate` exists.
+fn gated(flag: &Path, gate: &Path) -> (TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("helper.sh");
+    let script = format!(
+        "#!/bin/sh\nif [ -e {} ]; then exec {FAULTY} \"$@\" die-on-gate {}; else exec {WORKER} \"$@\"; fi\n",
+        flag.display(),
+        gate.display()
+    );
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    let text = path.to_str().unwrap().to_owned();
+    (dir, text)
+}
+
+#[test]
+fn r12_an_exit_that_comes_after_the_call_was_stopped_is_not_the_files() {
+    for kind in ["deadline", "cancel", "stop"] {
+        let dir = project(&namespace_user());
+        let flag_dir = tempfile::tempdir().unwrap();
+        let flag = flag_dir.path().join("faulty");
+        let gate = flag_dir.path().join("gate");
+        fs::write(&flag, "").unwrap();
+        let (_keep, helper) = gated(&flag, &gate);
+        let (host, provider) = self::host(dir.path(), &helper);
+        let (cancel, stop) = (AtomicBool::new(false), AtomicBool::new(false));
+        let cutoff = Duration::from_millis(100);
+        let started = Instant::now();
+        let deadline = if kind == "deadline" { started + cutoff } else { started + Duration::from_secs(60) };
+        let ctx = CallContext { deadline, cancel: &cancel, stop: Some(&stop), seq: None };
+        let err = thread::scope(|scope| {
+            scope.spawn(|| {
+                // The request is out and the helper is waiting at the gate; the call is stopped first, and only
+                // then does the helper exit with a failure, the same instant for the call as its own stop.
+                while provider.parser_requests() == 0 {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                match kind {
+                    "cancel" => cancel.store(true, Ordering::SeqCst),
+                    "stop" => stop.store(true, Ordering::SeqCst),
+                    _ => thread::sleep(
+                        deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(5),
+                    ),
+                }
+                fs::write(&gate, "").unwrap();
+            });
+            host.call("code.exports", json!({}), &ctx).unwrap_err()
+        });
+        assert!(err.message.contains("stopped"), "{kind}: {err:?}");
+        assert_eq!(provider.parser_requests(), 1, "{kind}");
+        fs::remove_file(&flag).unwrap();
+        let _ = call_in(&host, 60).unwrap();
+        assert_eq!(provider.parser_requests(), 4, "{kind}: the file was remembered as one that kills");
+    }
+}

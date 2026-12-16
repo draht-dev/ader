@@ -91,6 +91,9 @@ enum Fault {
     CloseInput,
     /// After one good answer, the process exits successfully.
     ExitClean,
+    /// After the first request, half of the reply is sent, and the process waits for the file that `sleeper` names
+    /// (here, the gate) and then exits with a failure.
+    DieOnGate,
     /// A file that says `OVERSIZE` has an answer over the limit, as a file whose answer is too large has.
     Tiny,
 }
@@ -116,6 +119,7 @@ where
         Some("badjson") => Fault::BadJson,
         Some("oversized") => Fault::Oversized,
         Some("tiny") => Fault::Tiny,
+        Some("die-on-gate") => Fault::DieOnGate,
         Some("truncate") => Fault::Truncate,
         Some("truncate-all") => Fault::TruncateAll,
         Some("closein") => Fault::CloseInput,
@@ -187,6 +191,13 @@ fn serve(fault: Fault, sleeper: Option<PathBuf>) -> bool {
         frame.extend_from_slice(&hash_of(request.text.as_bytes()).to_le_bytes());
         frame.extend_from_slice(&length.to_le_bytes());
         frame.extend_from_slice(&bytes);
+        if fault == Fault::DieOnGate {
+            let _ = output.write_all(&frame[..frame.len().min(26)]).and_then(|()| output.flush());
+            while !sleeper.as_ref().is_some_and(|gate| gate.exists()) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            return false;
+        }
         if fault == Fault::TruncateAll || (fault == Fault::Truncate && served >= 2) {
             let _ = output.write_all(&frame[..frame.len().min(26)]).and_then(|()| output.flush());
             linger(&sleeper, Stdio::inherit(), Stdio::null());
@@ -524,6 +535,11 @@ impl Worker {
         let until = (Instant::now() + Duration::from_millis(300)).min(ctx.deadline);
         let mut exited = None;
         loop {
+            // First: once the call is over, an exit seen now may be the one the call caused by being cancelled, and
+            // says nothing of the file.
+            if ctx.is_cancelled() || Instant::now() >= ctx.deadline {
+                return Err(stopped());
+            }
             if exited.is_none() {
                 exited = self.child.try_wait().ok().flatten();
             }
@@ -531,16 +547,13 @@ impl Worker {
             if exited.is_some() && (written || self.failed.load(Ordering::Relaxed)) {
                 break;
             }
-            if ctx.is_cancelled() {
-                return Err(stopped());
-            }
             if Instant::now() >= until {
-                if Instant::now() >= ctx.deadline {
-                    return Err(stopped());
-                }
                 break;
             }
             thread::sleep(Duration::from_millis(2));
+        }
+        if ctx.is_cancelled() || Instant::now() >= ctx.deadline {
+            return Err(stopped());
         }
         let written = self.sent.load(Ordering::Relaxed) >= number;
         Ok(written && exited.is_some_and(|status| status.signal().is_some() || !status.success()))
@@ -714,15 +727,14 @@ impl Pool {
     /// file.
     fn lock(&self, ctx: &CallContext<'_>) -> Result<MutexGuard<'_, Option<Worker>>, HostError> {
         loop {
+            // A call that is over takes no free worker either: it would start a request nobody waits for.
+            if ctx.is_cancelled() || Instant::now() >= ctx.deadline {
+                return Err(stopped());
+            }
             match self.worker.try_lock() {
                 Ok(worker) => return Ok(worker),
                 Err(TryLockError::Poisoned(p)) => return Ok(p.into_inner()),
-                Err(TryLockError::WouldBlock) => {
-                    if ctx.is_cancelled() || Instant::now() >= ctx.deadline {
-                        return Err(stopped());
-                    }
-                    thread::sleep(Duration::from_millis(1));
-                }
+                Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(1)),
             }
         }
     }
@@ -946,6 +958,20 @@ mod tests {
         let read: Source = serde_json::from_slice(&short).unwrap_or_default();
         assert!(read.parse_error && !read.crashed);
         assert!(!serde_json::from_slice::<Source>(&whole).unwrap_or_default().parse_error);
+    }
+
+    #[test]
+    fn a_call_that_is_over_takes_neither_a_free_worker_nor_a_request() {
+        let pool = Pool::new(PathBuf::from("/nonexistent/helper"));
+        let cancel = AtomicBool::new(true);
+        let ctx = CallContext::new(Instant::now() + Duration::from_secs(60), &cancel);
+        assert!(pool.lock(&ctx).is_err_and(|e| e.message.contains("stopped")));
+        let lookup = || None;
+        let publish = |_: &Arc<Source>| {};
+        let err =
+            pool.parse("a.ts", "export const a = 1", &ctx, &Cache { lookup: &lookup, publish: &publish });
+        assert!(err.is_err_and(|e| e.message.contains("stopped")));
+        assert_eq!(pool.requests(), 0);
     }
 
     #[test]
