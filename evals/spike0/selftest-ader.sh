@@ -833,6 +833,20 @@ check "draht metrics: a message_start that already charges more than the message
 for bad_log in agenthigher agentmore agentfewer turnorphan; do
   check "draht metrics: $bad_log log (snapshots that do not match the counted turns) is an unknown cost (error, exit 1)" "$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" | grep -c metricsError)/$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" > /dev/null; echo $?)" "1/1"
 done
+# A message that reports no tokens at all was not metered by draht (its own provider can lose a charge): not a known cost.
+dlog zerotokens "$(ev message_start ',"message":{"role":"assistant"}')" "$(ev message_end ',"message":{"role":"assistant","usage":{"input":0,"output":0,"cost":{"total":0}}}')" "$(ev turn_end)"
+# Snapshots are matched by response id where there is one, and by position otherwise.
+amsgid() { printf '{"role":"assistant","responseId":"%s","usage":{"input":1,"output":2,"cacheRead":0,"cacheWrite":0,"cost":{"total":%s}}}' "$1" "$2"; }
+two_ends() { # id and cost of the first, of the second
+  printf '%s\n' "$(ev agent_start)" "$(ev message_start ",\"message\":$(amsgid "$1" 0)")" "$(ev message_end ",\"message\":$(amsgid "$1" "$2")")" "$(ev turn_end)" "$(ev message_start ",\"message\":$(amsgid "$3" 0)")" "$(ev message_end ",\"message\":$(amsgid "$3" "$4")")" "$(ev turn_end)"; }
+{ two_ends A 0.1 B 0.2; ev agent_end ",\"messages\":[$(amsgid B 0.2),$(amsgid A 0.1)]"; } > "$T/dm/idswapped.jsonl"
+{ two_ends A 0.1 A 0.2; ev agent_end ",\"messages\":[$(amsgid A 0.1),$(amsgid A 0.2)]"; } > "$T/dm/iddup.jsonl"
+{ two_ends A 0.1 B 0.2; ev agent_end ",\"messages\":[$(amsgid A 0.1),$(amsgid C 0.2)]"; } > "$T/dm/idunknown.jsonl"
+{ two_ends A 0.1 B 0.2; ev agent_end ",\"messages\":[$(amsg 0.1),$(amsg 0.2)]"; } > "$T/dm/idmixed.jsonl"
+check "draht metrics: agent_end messages in another order are matched by response id (cost 0.3)" "$(node "$KIT/lib/metrics.mjs" "$T/dm/idswapped.jsonl" | node -e 'const r=JSON.parse(require("fs").readFileSync(0));console.log(r.costUsd)')" "0.3"
+for bad_log in zerotokens iddup idunknown idmixed; do
+  check "draht metrics: $bad_log log is an unknown cost (error, exit 1)" "$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" | grep -c metricsError)/$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" > /dev/null; echo $?)" "1/1"
+done
 check "draht metrics: a key twice in one record is an error" "$(node "$KIT/lib/metrics.mjs" "$T/dm/dupkey.jsonl" | grep -c metricsError)/$(node "$KIT/lib/metrics.mjs" "$T/dm/dupkey.jsonl" > /dev/null; echo $?)" "1/1"
 # A key pasted where the model belongs (a synthetic 18-byte placeholder): no runner starts, nothing is written, the value is not shown.
 CREDKEY=sk-dummy-model-001

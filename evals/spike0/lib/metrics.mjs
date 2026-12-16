@@ -30,6 +30,8 @@ const readUsage = (u, where) => {
   let nano; try { nano = chargeNano(u?.cost?.total ?? 0); } catch (err) { fail(`an unreadable charge in ${where} (${err.message})`); }
   return { input: num(u?.input), output: num(u?.output), cacheRead: num(u?.cacheRead), cacheWrite: num(u?.cacheWrite), nano };
 };
+// The id of a response, where draht's provider gave one (AssistantMessage.responseId).
+const rid = (m) => (typeof m?.responseId === "string" && m.responseId !== "" ? m.responseId : null);
 const maxInto = (a, b) => { for (const k of ["input", "output", "cacheRead", "cacheWrite"]) a[k] = Math.max(a[k], b[k]); if (b.nano > a.nano) a.nano = b.nano; };
 let records = 0, charged = 0, assistantEnds = 0, assistantStarts = 0, agentStarts = 0, agentEnds = 0, turnStarts = 0;
 for (const line of readFileSync(process.argv[2], "utf8").split("\n")) {
@@ -55,7 +57,7 @@ for (const line of readFileSync(process.argv[2], "utf8").split("\n")) {
   if (e.type === "message_end" && e.message?.role === "assistant") {
     const u = e.message.usage ?? {};
     const up = update ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, nano: 0n };
-    const snap = { input: Math.max(u.input ?? 0, up.input), output: Math.max(u.output ?? 0, up.output), cacheRead: Math.max(u.cacheRead ?? 0, up.cacheRead), cacheWrite: Math.max(u.cacheWrite ?? 0, up.cacheWrite), nano: up.nano, turn: false };
+    const snap = { input: Math.max(u.input ?? 0, up.input), output: Math.max(u.output ?? 0, up.output), cacheRead: Math.max(u.cacheRead ?? 0, up.cacheRead), cacheWrite: Math.max(u.cacheWrite ?? 0, up.cacheWrite), nano: up.nano, turn: false, rid: rid(e.message) };
     // No cost field at all counts as 0, as before; a field that is there but not a cost is unknown.
     assistantEnds++;
     // draht answers a failed request with a message of zero usage (agent.ts EMPTY_USAGE): the request may have been billed.
@@ -70,14 +72,25 @@ for (const line of readFileSync(process.argv[2], "utf8").split("\n")) {
   if (e.type === "turn_end" && e.message?.role === "assistant") {
     const last = snaps[snaps.length - 1];
     if (last === undefined || last.turn) fail("a turn_end carries an assistant message that no message_end of its own came before: the records cannot be matched to the turns, so the cost of the run is not known");
+    if (last.rid !== null && rid(e.message) !== null && last.rid !== rid(e.message)) fail("a turn_end carries another response than the message_end before it: the records cannot be matched to the turns, so the cost of the run is not known");
     maxInto(last, readUsage(e.message.usage, "a turn_end")); last.turn = true;
   }
   if (e.type === "agent_end" && Array.isArray(e.messages)) {
     const run = snaps.slice(runStart), listed = e.messages.filter((m) => m?.role === "assistant");
     if (listed.length !== run.length) fail(`agent_end lists ${listed.length} assistant messages for ${run.length} message_end records: they cannot be matched, so the cost of the run is not known`);
-    const seen = listed.map((m) => readUsage(m.usage, "agent_end"));
-    if (seen.reduce((a, x) => a + x.nano, 0n) > run.reduce((a, x) => a + x.nano, 0n)) fail("agent_end charges more than the records of its turns counted, so the cost of the run is not known");
-    run.forEach((snap, i) => maxInto(snap, seen[i]));
+    // By response id where there is one, and by position only where there is none; an id twice, or one that no record
+    // of the run has, cannot be matched.
+    const dup = (ids) => new Set(ids).size !== ids.length;
+    if (dup(run.map((x) => x.rid).filter((x) => x !== null)) || dup(listed.map(rid).filter((x) => x !== null))) fail("a response id is given twice in the log, so its records cannot be matched and the cost of the run is not known");
+    const claimed = new Set();
+    const pairs = listed.map((m, i) => {
+      const id = rid(m), at = id === null ? i : run.findIndex((x) => x.rid === id);
+      if (at < 0 || claimed.has(at) || (id === null && run[at].rid !== null)) fail("agent_end lists a response that the records of its turns do not match (by id, or by position where it has none), so the cost of the run is not known");
+      claimed.add(at);
+      return [run[at], readUsage(m.usage, "agent_end")];
+    });
+    if (pairs.reduce((a, [, x]) => a + x.nano, 0n) > run.reduce((a, x) => a + x.nano, 0n)) fail("agent_end charges more than the records of its turns counted, so the cost of the run is not known");
+    for (const [snap, seen] of pairs) maxInto(snap, seen);
     runStart = snaps.length;
   }
   if (e.type === "tool_execution_end") {
@@ -92,6 +105,8 @@ if (records === 0) fail("the log holds no event, so draht ended before it report
 // A message_end is what a turn is made of: updates alone hold no known cost.
 if (assistantEnds === 0) fail("the log holds no assistant turn with its charge in a message_end, so the cost of the run is not known");
 if (assistantEnds < r.turns || assistantEnds < assistantStarts || r.turns < turnStarts || agentEnds < agentStarts) fail("the log is interrupted: a turn started or ended without its message_end charge, so the cost of the run is not known");
+// A real request always has tokens: a message that reports none (draht's own provider can lose a charge, and answers a failure with zeros) was not metered.
+if (snaps.some((x) => x.input === 0 && x.output === 0)) fail("an assistant message reports zero input and zero output tokens, so what it cost is not known");
 for (const snap of snaps) { r.input += snap.input; r.output += snap.output; r.cacheRead += snap.cacheRead; r.cacheWrite += snap.cacheWrite; nano += snap.nano; }
 r.costNano = String(nano); r.costUsd = Number(formatNano(nano));
 console.log(JSON.stringify(r));
