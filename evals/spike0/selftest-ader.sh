@@ -375,7 +375,7 @@ unset SMODEL
 
 # lib/metrics-ader.mjs fails closed: a file that is not an ader session log is an error, never a known cost of zero. Hand-made logs.
 M="$T/metrics"; mkdir -p "$M"
-printf '%s\n' '{"type":"session","provider":"anthropic"}' '{"type":"assistant","usage":{"input":1,"output":2,"cache_read":0,"cache_write":0},"billed_tokens":3,"cost_usd":1.5}' > "$M/good.jsonl"
+printf '%s\n' '{"type":"session","provider":"anthropic"}' '{"type":"assistant","usage":{"input":1,"output":2,"cache_read":0,"cache_write":0},"billed_tokens":3,"cost_usd":1.5}' '{"type":"summary","exit":"ok","calls":1,"tokens_used":3,"cost_usd":1.5}' > "$M/good.jsonl"
 sed 's/"type"/"[redacted]"/' "$M/good.jsonl" > "$M/renamed.jsonl"                      # a secret equal to the field name renamed it
 printf '%s\n' '{"type":"session"}' 'not json' '{"type":"assistant","cost_usd":1.5}' > "$M/garbage.jsonl"
 printf '%s\n' '{"type":"session"}' '{"type":"assistant","usage":{"input":1,"outp' > "$M/truncated.jsonl"
