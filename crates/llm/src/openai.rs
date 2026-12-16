@@ -239,8 +239,15 @@ fn http_error(
     };
     let (kind, code) = error_kind_and_code(err);
     let error = classify(status, &kind, code.as_deref(), message, retry_after);
-    match parsed.as_ref().and_then(|v| v.get("usage")).filter(|u| u.is_object()) {
-        Some(u) => error.with_billing(normalize_usage(u).billing()),
+    // Both places count (the outer usage and the one inside the error), the larger figure of each field.
+    let mut usage: Option<Value> = None;
+    for u in parsed.iter().flat_map(|v| [v.get("usage"), v.pointer("/error/usage")]).flatten() {
+        if u.is_object() {
+            merge_usage(usage.get_or_insert_with(|| json!({})), u);
+        }
+    }
+    match usage {
+        Some(u) => error.with_billing(normalize_usage(&u).billing()),
         None => error,
     }
 }
@@ -391,16 +398,22 @@ impl Accumulator {
             self.model = model.to_owned();
         }
         // Before the error: a chunk can carry both, and the usage was billed.
-        if let Some(u) = chunk.get("usage").filter(|u| u.is_object()) {
+        // The usage beside the error counts too, whichever of the two places holds it.
+        for u in [chunk.get("usage"), chunk.pointer("/error/usage")]
+            .into_iter()
+            .flatten()
+            .filter(|u| u.is_object())
+        {
             merge_usage(self.usage.get_or_insert_with(|| json!({})), u);
         }
         // Everything the chunk shows (output, finish_reason, usage) is booked before an error in it is
         // classified: an error in the event of the finish_reason is not a call that can be repeated.
-        let shape = self.take_choice(&chunk, sink);
+        // A malformed delta is recorded, not returned: the stream is read on to its usage, and the turn
+        // fails at its end.
+        let _ = self.take_choice(&chunk, sink);
         if let Some(err) = chunk.get("error").filter(|e| !e.is_null()) {
             return Err(self.stream_error(err, sink));
         }
-        shape?;
         Ok(false)
     }
 
@@ -409,7 +422,8 @@ impl Accumulator {
             None | Some(Value::Null) => return Ok(()),
             Some(Value::Array(c)) => c,
             Some(_) => {
-                return Err(LlmError::Stream("malformed stream chunk: `choices` is not an array".into()))
+                self.defect("malformed stream chunk: `choices` is not an array");
+                return Ok(());
             }
         };
         // One completion is requested, so only choice 0 is read (the others are another completion that
@@ -432,9 +446,6 @@ impl Accumulator {
     }
 
     fn take_entry(&mut self, choice: &Value, sink: &mut Sink<'_>) -> Result<(), LlmError> {
-        // A malformed `tool_calls` is reported only after the rest of the entry (its finish_reason) is
-        // booked: the error must not look like one that came before any output.
-        let mut shape = Ok(());
         if let Some(delta) = choice.get("delta").filter(|d| d.is_object()) {
             if let Some(t) = delta.get("content").and_then(Value::as_str).filter(|t| !t.is_empty()) {
                 self.text.push_str(t);
@@ -466,8 +477,7 @@ impl Accumulator {
                 }
                 Some(_) => {
                     self.unreadable = true;
-                    shape =
-                        Err(LlmError::Stream("malformed stream chunk: `tool_calls` is not an array".into()));
+                    self.defect("malformed stream chunk: `tool_calls` is not an array");
                 }
             }
         }
@@ -487,7 +497,12 @@ impl Accumulator {
                 _ => self.finish = Some(reason.to_owned()),
             }
         }
-        shape
+        Ok(())
+    }
+
+    /// The server sent something unusable; the turn fails when the stream has ended (the first one wins).
+    fn defect(&mut self, what: &str) {
+        self.contradiction.get_or_insert_with(|| what.to_owned());
     }
 
     /// A reasoning block arrives in fragments that share an `index` and `type`; their text
@@ -707,21 +722,21 @@ fn merge_usage_at(into: &mut Value, more: &Value, money: bool) {
                 }
             }
         }
-        (Value::Number(old), Value::Number(new)) if valid(&Value::Number(old.clone())) && valid(more) => {
+        // A valid value changes only to a larger valid one: whatever else arrives (an object, an array,
+        // a string, a fraction, a negative number, a bool) is not a count and never lowers or replaces it.
+        (old, new) if valid(old) => {
             let larger = match (old.as_u64(), new.as_u64()) {
-                (Some(a), Some(b)) => b > a,
-                _ => new.as_f64() > old.as_f64(),
+                (Some(a), Some(b)) => valid(new) && b > a,
+                _ => valid(new) && new.as_f64() > old.as_f64(),
             };
             if larger {
                 *old = new.clone();
             }
         }
-        // A valid value (or an object of them) stays against an invalid one; anything else gives way.
-        (old, new) => {
-            if new.is_object() || valid(new) || !(valid(old) || old.is_object()) {
-                *old = new.clone();
-            }
-        }
+        // An object stays against anything that is not an object, unless it is empty (it holds nothing).
+        (old, new) if old.as_object().is_some_and(|o| !o.is_empty()) && !new.is_object() => {}
+        (old, new) if valid(new) || new.is_object() || valid(old) => *old = new.clone(),
+        _ => {}
     }
 }
 

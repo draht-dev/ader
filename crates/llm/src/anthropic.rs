@@ -203,9 +203,8 @@ fn http_error(
     let error = LlmError::from_api(status, kind, code, message, retry_after);
     // A failed attempt can have been billed; the budget needs to know before the retry decision.
     let (mut usage, mut seen) = (Usage::default(), UsageKnown::default());
-    match parsed.as_ref().and_then(event_usage) {
-        Some(u) => merge_usage(&mut usage, &mut seen, u),
-        None => return error,
+    for u in parsed.iter().flat_map(event_usages) {
+        merge_usage(&mut usage, &mut seen, u);
     }
     if seen == UsageKnown::default() {
         return error;
@@ -333,7 +332,7 @@ impl Accumulator {
             Some("message_stop") => return Ok(true),
             Some("error") => {
                 // An error event can report what the attempt billed.
-                if let Some(u) = event_usage(&ev) {
+                for u in event_usages(&ev) {
                     merge_usage(&mut self.usage, &mut self.seen, u);
                 }
                 return Err(self.stream_error(&ev, sink));
@@ -514,16 +513,15 @@ fn billing_of(usage: Usage, seen: UsageKnown) -> Billing {
     Billing { usage, known: seen, reported_cost_usd: None, total_tokens: None }
 }
 
-/// The `usage` object of an error body or event, at the top level or inside `error`.
-fn event_usage(v: &Value) -> Option<&Value> {
-    // Each place is checked for an object before one is preferred: `"usage": null` beside a real
-    // `error.usage` is no reason to lose the bill.
-    // And an object with no count ader knows (`{}`, or only a field it does not read) has nothing to
-    // bill: the first one with a usable count is the one.
+/// The `usage` objects of an error body or event: at the top level and inside `error`.
+fn event_usages(v: &Value) -> impl Iterator<Item = &Value> {
+    // Both places count, field by field (the caller keeps the larger figure): an outer usage of 1/1 beside
+    // an `error.usage` of 200/20 is a bill of 220. An object with no count ader knows (`null`, `{}`, or only
+    // a field it does not read) has nothing to bill.
     [v.get("usage"), v.pointer("/error/usage")]
         .into_iter()
         .flatten()
-        .find(|u| COUNT_FIELDS.iter().any(|k| u.get(*k).and_then(Value::as_u64).is_some()))
+        .filter(|u| COUNT_FIELDS.iter().any(|k| u.get(*k).and_then(Value::as_u64).is_some()))
 }
 
 /// The usage fields that [`merge_usage`] reads.

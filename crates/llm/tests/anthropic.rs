@@ -1588,3 +1588,29 @@ fn a_top_level_usage_with_no_count_ader_reads_falls_back_to_the_nested_one() {
         assert_eq!(e.billing().expect("billed").budget_tokens(), Some(220), "{top} {e:?}");
     }
 }
+
+#[test]
+fn usage_inside_the_error_counts_beside_the_outer_usage() {
+    let nested = json!({"input_tokens": 200, "output_tokens": 20});
+    let outer = json!({"input_tokens": 1, "output_tokens": 1});
+    let mut req = request();
+    req.token_allowance = Some(150);
+    let body = json!({"type": "error", "error": {"type": "overloaded_error", "message": "busy", "usage": nested},
+        "usage": outer});
+    let mut reply = Reply::error(529, "overloaded_error", "busy");
+    reply.chunks = vec![body.to_string().into_bytes()];
+    let mock = Mock::start(vec![reply, Reply::sse(vec![sse(&text_stream(&["ok"]))])]);
+    let e = run(&mock.client(api_key()), &req).0.unwrap_err();
+    assert_eq!(mock.requests(), 1, "{e:?}");
+    assert_eq!(e.billing().expect("billed").budget_tokens(), Some(220), "{e:?}");
+    // In the stream.
+    let events = vec![
+        message_start(json!({})),
+        json!({"type": "error", "error": {"type": "overloaded_error", "message": "x", "usage": nested}, "usage": outer}),
+    ];
+    let mock =
+        Mock::start(vec![Reply::sse(vec![sse(&events)]), Reply::sse(vec![sse(&text_stream(&["ok"]))])]);
+    let e = run(&mock.client(api_key()), &req).0.unwrap_err();
+    assert_eq!(mock.requests(), 1, "{e:?}");
+    assert_eq!(e.billing().expect("billed").budget_tokens(), Some(220), "{e:?}");
+}

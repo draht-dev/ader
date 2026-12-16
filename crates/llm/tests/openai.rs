@@ -1936,3 +1936,77 @@ fn keyless_pieces_keep_a_space_between_them() {
     let r = run(&one_stream(events).client(), &request()).0.unwrap();
     assert_eq!(codes(&r), [Some("return 'a b'")]);
 }
+
+#[test]
+fn a_value_that_is_not_a_count_never_replaces_or_lowers_a_valid_one() {
+    let parts = json!({"prompt_tokens": 70, "completion_tokens": 50});
+    for bad in [json!({}), json!([]), json!("220"), json!(220.5), json!(-1), json!(true)] {
+        let mut second = parts.clone();
+        second["total_tokens"] = bad.clone();
+        let usages = vec![json!({"total_tokens": 220}), second];
+        // 220 was billed: more than the 150 left, so no retry, and the tool turn books 220.
+        assert_eq!(usage_in_both_variants(&usages), (Some(220), 1), "{bad}");
+    }
+    // The same for the cost: 0.31 stays against an object and against a smaller figure.
+    let ev = vec![
+        chunk(call_fragment(0, Some("a"), Some("codemode"), "{}"), Some("tool_calls")),
+        usage_chunk(json!({"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.31})),
+        usage_chunk(json!({"cost": {}})),
+        usage_chunk(json!({"cost": 0.01})),
+    ];
+    let r = run(&one_stream(ev).client(), &request()).0.unwrap();
+    assert_eq!(r.reported_cost_usd, Some(0.31));
+}
+
+#[test]
+fn usage_inside_the_error_counts_beside_the_outer_usage_on_http_and_stream_errors() {
+    let nested = json!({"prompt_tokens": 200, "completion_tokens": 20});
+    let outer = json!({"prompt_tokens": 1, "completion_tokens": 1});
+    let mut req = request();
+    req.token_allowance = Some(150);
+    for body in [
+        json!({"error": {"message": "busy", "usage": nested}, "usage": outer}),
+        json!({"error": {"message": "busy", "usage": nested}}),
+    ] {
+        let mut reply = Reply::error(503, json!(null));
+        reply.chunks = vec![body.to_string().into_bytes()];
+        let mock = Mock::start(vec![reply, Reply::sse(vec![data(&text_stream(&["ok"]))])]);
+        let e = run(&mock.client(), &req).0.unwrap_err();
+        assert_eq!(mock.requests(), 1, "{body} {e:?}");
+        assert_eq!(e.billing().expect("billed").budget_tokens(), Some(220), "{body} {e:?}");
+    }
+    // In the stream.
+    for event in [
+        json!({"error": {"message": "busy", "code": 503, "usage": nested}, "usage": outer}),
+        json!({"error": {"message": "busy", "code": 503, "usage": nested}}),
+    ] {
+        let mock = Mock::start(vec![
+            Reply::sse(vec![data(&[event.clone()])]),
+            Reply::sse(vec![data(&text_stream(&["ok"]))]),
+        ]);
+        let e = run(&mock.client(), &req).0.unwrap_err();
+        assert_eq!(mock.requests(), 1, "{event} {e:?}");
+        assert_eq!(e.billing().expect("billed").budget_tokens(), Some(220), "{event} {e:?}");
+    }
+}
+
+#[test]
+fn a_malformed_delta_does_not_stop_the_stream_before_its_usage() {
+    let interim = usage_chunk(json!({"prompt_tokens": 2, "completion_tokens": 1}));
+    let last = usage_chunk(json!({"prompt_tokens": 200, "completion_tokens": 20}));
+    let other_choice = |bad: Value| {
+        json!({"id": "x", "choices": [
+            {"index": 1, "delta": {"content": "other"}, "finish_reason": null},
+            {"index": 0, "delta": bad, "finish_reason": "stop"}]})
+    };
+    for bad_event in [
+        chunk(json!({"tool_calls": {}}), Some("stop")),
+        chunk(json!({"tool_calls": "x"}), Some("stop")),
+        other_choice(json!({"tool_calls": {}})),
+        json!({"id": "x", "choices": {}}),
+    ] {
+        let events = vec![interim.clone(), bad_event.clone(), last.clone()];
+        let e = refused(events);
+        assert_eq!(e.billing().expect("billed").budget_tokens(), Some(220), "{bad_event} {e:?}");
+    }
+}
