@@ -27,8 +27,9 @@ answer streams), per script a `script_start`, its `host_call`s, a `script_end`, 
 | `text_delta` | `text` | A piece of the model's text, as it streams. |
 | `turn` | `turn` (from 1), `usage` `{input, output, cache_read, cache_write}` (a field the provider did not report is `null`), `cache_hit_rate` (or null), `cost_usd` (or null: unknown price) | One model response was received. Usage and cost are for this response. |
 | `script_start` | `index` (from 1) | A codemode script starts. A malformed tool call from the model also counts as a script and fails at once. |
-| `host_call` | `script`, `function` (`fs.read`, `exec`, ...), `args`, `outcome` (`ok`, `violation`, `error`), `violation` (`policy`, `budget`, `deny`, or null), `rule` (e.g. `allow.write`, or null), `duration_ms` | A host call of script `script` finished. `args` is the audit log's compact form: no file contents, long arrays cut, secrets replaced by `[redacted]`. |
-| `host_calls_dropped` | `script`, `count` | The script made more than 10000 calls; this many were not reported (they are still enforced and in the audit log). |
+| `host_call` | `script`, `function` (`fs.read`, `exec`, ...), `args`, `outcome` (`ok`, `violation`, `error`), `violation` (`policy`, `budget`, `deny`, or null), `rule` (e.g. `allow.write`, or null), `duration_ms`, `seq` | A host call of script `script` finished. `seq` is the call's invocation number in the task, from 1, in the order the script made its calls (a call refused or skipped before it reached the host keeps its number, so `seq` can have gaps, but never repeats); it is the same number as the `seq` of the call's line in `.ader/audit.jsonl`. A call refused for capacity while the host is slow to record earlier refusals may have to wait for room; if the time limit or a cancel ends that wait, the call is treated like one made after the script was stopped: it gets no number and no event or audit line. Every other refused call is reported like any other call: it has one event, under the same 10,000-event cap (past it the call is counted in `host_calls_dropped` instead), and one audit line while the audit log is on and below its size cap (a `log_full` line ends it). A refused call to a name the host does not have is recorded with the function `(unregistered) <the first 256 bytes of the name>`, never under a registered function's name. `args` is the audit log's compact form: no file contents, long arrays cut, secrets replaced by `[redacted]`. |
+| `events_truncated` | `script`, `last_seq` | The script made more than 10000 calls and reporting stopped: calls that finished after the last reported one are not reported as events (they are still enforced, and written to the audit log while it is available and below its own cap). `last_seq` is the `seq` of the last `host_call` event sent: a position in the event stream, not a cutoff in invocation order. Events come in completion order, so a call with a lower `seq` than `last_seq` may be among the unreported; the count is in `host_calls_dropped`. The audit log has those calls only while it is available and below its own size cap (after a `log_full` line it has no more), so it is not a guaranteed way to recover them. Sent once, right after the last `host_call` and before `host_calls_dropped`. |
+| `host_calls_dropped` | `script`, `count` | The script made more than 10000 calls; this many were not reported (they are still enforced, and in the audit log while it is available and below its cap). |
 | `script_end` | `index`, `ok`, `duration_ms`, `error` (first line, redacted, or null) | The script ended. |
 | `budget_exceeded` | `used`, `limit` | The token budget is used up; the task ends with exit code 3. |
 | `warning` | `message` | A problem that does not stop the task (session log or audit log cannot be written). |
@@ -39,7 +40,16 @@ answer streams), per script a `script_start`, its `host_call`s, a `script_end`, 
 Notes:
 
 - `host_call` events of a script are written when the script ends, just before its
-  `script_end`, in call order. They are not live: a long `exec` shows up after the script.
+  `script_end`, in completion order: the call that finished first comes first. Calls a script
+  runs in parallel (`Promise.all`) can therefore appear out of invocation order; `seq` is the
+  invocation order: the order the script made its calls in, whatever order they ran or finished in. A call that is skipped (the script ended or was cancelled first) still used its number, so `seq` can skip numbers; it never repeats and never runs against script order. A call the engine refused because too many calls were waiting for an answer is numbered and
+  reported like any refused call (`outcome` `error`, no `args`); only a call made after the script
+  was already stopped, or one whose wait for room to be reported was ended by the time limit or
+  a cancel, has no number. The audit log lists the same calls in the same order with
+  the same `seq`. Match events and audit lines by `seq`: their positions agree only until one of
+  the streams reaches its cap, which is `events_truncated` for events (after 10000 calls of a
+  script) and a `log_full` line for the audit log.
+  They are not live: a long `exec` shows up after the script.
 - Redaction. One rule for every event: each configured provider credential (all provider variables ader
   read, not only the active provider's) is replaced by `[redacted]` in every string of every event,
   including `text_delta`, `final_answer`, `script_start`/`script_end`, `warning` and errors. `host_call.args` and

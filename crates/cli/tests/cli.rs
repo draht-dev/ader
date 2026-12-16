@@ -180,6 +180,21 @@ fn with_mock(dir: &Path, mock: &Mock) -> Command {
     cmd
 }
 
+/// The script memory limit of the real task (256 MiB) ends an unbounded promise chain as a memory
+/// error, not as a script that never finished.
+#[test]
+fn a_script_that_exhausts_memory_in_a_promise_chain_is_reported_as_the_memory_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let code = "const f = () => Promise.resolve().then(f); f(); await new Promise(() => {});";
+    let api = mock(vec![script_reply(code, 120), text_reply("done", 150)]);
+    let out = with_mock(dir.path(), &api).args(["--mode", "json", "-p", "go"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let bodies = api.bodies.lock().unwrap();
+    let result = bodies[1]["messages"][2]["content"][0].to_string();
+    assert!(result.contains("MemoryLimit") || result.contains("memory limit"), "{result}");
+    assert!(!result.contains("never finished"), "{result}");
+}
+
 #[test]
 fn end_to_end_one_script_against_a_mock_api() {
     let dir = tempfile::tempdir().unwrap();
@@ -1908,6 +1923,170 @@ fn a_short_credential_of_any_provider_is_refused_at_startup() {
     let (out, _) = run_with_descriptor(dir.path(), b"OPENAI_API_KEY=assistant\0", &["-p", "go"], &[]);
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("OPENAI_API_KEY must be at least 16 bytes"), "{}", stderr(&out));
+}
+
+fn audit_records(dir: &Path) -> Vec<Value> {
+    let text = fs::read_to_string(dir.join(".ader/audit.jsonl")).unwrap();
+    text.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+
+#[test]
+fn events_come_in_completion_order_and_seq_is_the_invocation_order() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("ader.toml"), "[allow]\nexec = [\"sleep\"]\n").unwrap();
+    let code = "await Promise.all([tools.exec({cmd: 'sleep', args: ['0.18']}), api('fs.read')]); return 'ok'";
+    let api = mock(vec![script_reply(code, 120), text_reply("done", 150)]);
+    let out = with_mock(dir.path(), &api).args(["--mode", "json", "-p", "go"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let all = events(&out);
+    let calls: Vec<&Value> = all.iter().filter(|e| e["type"] == "host_call").collect();
+    // Which of the two finishes first is up to the scheduler; what is fixed is the number each got
+    // (the order the script made them in) and that events and audit lines agree on it.
+    let seq_of = |function: &str| {
+        calls.iter().find(|c| c["function"] == function).and_then(|c| c["seq"].as_u64()).unwrap()
+    };
+    assert_eq!((seq_of("exec"), seq_of("@api")), (1, 2), "{calls:?}");
+    let audit = audit_records(dir.path());
+    let events_seq: Vec<_> = calls.iter().map(|c| c["seq"].clone()).collect();
+    assert_eq!(audit.iter().map(|l| l["seq"].clone()).collect::<Vec<_>>(), events_seq);
+}
+
+/// `seq` is the script's call order, not the order calls reach the host: 200 times, the call made first
+/// is numbered first, however the workers are scheduled.
+#[test]
+fn seq_follows_the_order_the_script_made_its_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    // 400 calls take seconds, and minutes on a loaded machine: the budget is not what is tested.
+    fs::write(dir.path().join("ader.toml"), "[allow]\nexec = [\"sleep\"]\n[budget]\nscript_s = 300\n")
+        .unwrap();
+    let code = "for (let i = 0; i < 200; i++) { \
+         await Promise.all([tools.exec({cmd: 'sleep', args: ['0']}), api('fs.read')]); } return 'ok'";
+    let api = mock(vec![script_reply(code, 120), text_reply("done", 150)]);
+    let out = with_mock(dir.path(), &api).args(["--mode", "json", "-p", "go"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let all = events(&out);
+    let end = all.iter().find(|e| e["type"] == "script_end").unwrap();
+    assert_eq!(end["ok"].as_bool(), Some(true), "the script did not finish: {end}");
+    let mut by_seq: Vec<(u64, String)> = all
+        .iter()
+        .filter(|e| e["type"] == "host_call")
+        .map(|e| (e["seq"].as_u64().unwrap(), e["function"].as_str().unwrap().to_owned()))
+        .collect();
+    by_seq.sort();
+    assert_eq!(by_seq.len(), 400);
+    for (i, pair) in by_seq.chunks(2).enumerate() {
+        let expected = [(2 * i as u64 + 1, "exec"), (2 * i as u64 + 2, "@api")];
+        assert_eq!([(pair[0].0, pair[0].1.as_str()), (pair[1].0, pair[1].1.as_str())], expected);
+    }
+}
+
+/// Eight batches of 256 parallel reads: the n-th event is the n-th audit record.
+const PROBE: &str = "for (let b = 0; b < 8; b++) { \
+    await Promise.all(Array.from({length: 256}, () => tools.fs.read({path: 'a.txt'}))); } return 'ok'";
+
+fn assert_streams_agree(calls: &[&Value], audit: &[Value]) {
+    assert_eq!((calls.len(), audit.len()), (2048, 2048));
+    let mismatches = calls.iter().zip(audit).filter(|(c, a)| c["seq"] != a["seq"]).count();
+    assert_eq!(mismatches, 0, "events and audit records differ in position");
+    let mut seqs: Vec<u64> = audit.iter().map(|a| a["seq"].as_u64().unwrap()).collect();
+    seqs.sort_unstable();
+    assert_eq!(seqs, (1..=2048).collect::<Vec<u64>>());
+}
+
+#[test]
+fn json_events_and_audit_records_agree_in_position_under_parallel_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "x").unwrap();
+    let api = mock(vec![script_reply(PROBE, 120), text_reply("done", 150)]);
+    let out = with_mock(dir.path(), &api).args(["--mode", "json", "-p", "go"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let all = events(&out);
+    let calls: Vec<&Value> = all.iter().filter(|e| e["type"] == "host_call").collect();
+    assert_streams_agree(&calls, &audit_records(dir.path()));
+}
+
+#[test]
+fn rpc_events_and_audit_records_agree_in_position_under_parallel_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "x").unwrap();
+    let api = mock(vec![script_reply(PROBE, 120), text_reply("done", 150)]);
+    let mut rpc = Rpc::start(dir.path(), &api);
+    rpc.send(r#"{"id":"p1","type":"prompt","message":"go"}"#);
+    rpc.until("task_end", |v| v["type"] == "task_end");
+    let calls: Vec<&Value> = rpc.seen.iter().filter(|v| v["type"] == "host_call").collect();
+    assert_streams_agree(&calls, &audit_records(dir.path()));
+    rpc.send(r#"{"id":"bye","type":"shutdown"}"#);
+    rpc.response("bye");
+    rpc.finish();
+}
+
+#[test]
+fn calls_refused_for_a_full_queue_are_numbered_and_reported_like_any_refused_call() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..1100 {
+        fs::write(dir.path().join(format!("f{i}")), "x").unwrap();
+    }
+    // Calls made while 1,024 wait for an answer are refused; which ones depends on how fast answers arrive.
+    let code = "const ps = []; for (let i = 0; i < 1100; i++) { \
+         ps.push(tools.fs.read({path: 'f' + i}).catch(() => null)); } \
+         await Promise.all(ps); return ps.length";
+    let api = mock(vec![script_reply(code, 120), text_reply("done", 150)]);
+    let out = with_mock(dir.path(), &api).args(["--mode", "json", "-p", "go"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let all = events(&out);
+    let calls: Vec<&Value> = all.iter().filter(|e| e["type"] == "host_call").collect();
+    let have: std::collections::BTreeSet<u64> = calls.iter().map(|c| c["seq"].as_u64().unwrap()).collect();
+    let missing: Vec<u64> = (1..=1100).filter(|s| !have.contains(s)).collect();
+    assert_eq!(
+        calls.len(),
+        1100,
+        "missing seqs {:?}..{:?} ({}); {}",
+        missing.first(),
+        missing.last(),
+        missing.len(),
+        stderr(&out)
+    );
+    // The i-th call of the script is numbered i + 1, whether it ran or was refused.
+    let mut refused = Vec::new();
+    for c in &calls {
+        let seq = c["seq"].as_u64().unwrap();
+        match c["args"]["path"].as_str() {
+            Some(path) => assert_eq!(path, format!("f{}", seq - 1)),
+            None => refused.push(seq),
+        }
+    }
+    assert!(!refused.is_empty() && refused.iter().all(|s| *s > 1024), "{refused:?}");
+    assert!(calls.iter().filter(|c| c["args"].is_null()).all(|c| c["outcome"] == "error"));
+    let mut seqs: Vec<u64> = calls.iter().map(|c| c["seq"].as_u64().unwrap()).collect();
+    seqs.sort_unstable();
+    assert_eq!(seqs, (1..=1100).collect::<Vec<u64>>());
+    let audit = audit_records(dir.path());
+    assert_eq!(audit.len(), 1100);
+    assert!(calls.iter().zip(&audit).all(|(c, a)| c["seq"] == a["seq"] && c["function"] == a["function"]));
+}
+
+#[test]
+fn past_the_event_cap_one_events_truncated_names_the_last_seq_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "x").unwrap();
+    let code = "for (let b = 0; b < 11; b++) { \
+         await Promise.all(Array.from({length: 1000}, () => tools.fs.read({path: 'a.txt'}))); } return 'ok'";
+    let api = mock(vec![script_reply(code, 120), text_reply("done", 150)]);
+    let out = with_mock(dir.path(), &api).args(["--mode", "json", "-p", "go"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let all = events(&out);
+    let kinds = types(&all);
+    let calls: Vec<&Value> = all.iter().filter(|e| e["type"] == "host_call").collect();
+    assert_eq!(calls.len(), 10_000);
+    let truncated: Vec<&Value> = all.iter().filter(|e| e["type"] == "events_truncated").collect();
+    assert_eq!(truncated.len(), 1, "{kinds:?}");
+    assert_eq!((truncated[0]["script"].as_u64(), &truncated[0]["last_seq"]), (Some(1), &calls[9999]["seq"]));
+    let at = |kind: &str| kinds.iter().rposition(|k| *k == kind).unwrap();
+    assert!(at("host_call") < at("events_truncated") && at("events_truncated") < at("host_calls_dropped"));
+    // The audit log has room for all of them; position matches up to the cap and `seq` beyond it.
+    let audit = audit_records(dir.path());
+    assert_eq!(audit.len(), 11_000);
+    assert!(calls.iter().zip(&audit).all(|(c, a)| c["seq"] == a["seq"]));
 }
 
 #[test]

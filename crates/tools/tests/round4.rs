@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use ader_config::Config;
 use ader_engine::{CallContext, Host, HostError};
 use ader_hooks::Redactor;
+use ader_tools::ProjectAccess;
 use ader_tools::{
     schema_to_type, schema_work, schema_work_until, CatalogBuilder, CatalogError, NamespaceInfo,
     SanitizedCatalog, Source, ToolCatalog, ToolEntry, ToolHost, ToolProvider, TruncateField,
@@ -59,11 +60,7 @@ fn host_for(
 
 fn call(host: &ToolHost, name: &str, args: Value) -> Result<Value, HostError> {
     let cancel = AtomicBool::new(false);
-    host.call(
-        name,
-        args,
-        &CallContext { deadline: Instant::now() + Duration::from_secs(30), cancel: &cancel },
-    )
+    host.call(name, args, &CallContext::new(Instant::now() + Duration::from_secs(30), &cancel))
 }
 
 fn audit(dir: &std::path::Path) -> Vec<Value> {
@@ -137,6 +134,10 @@ struct Big {
 }
 
 impl ToolProvider for Big {
+    fn project_access(&self, _tool: &ToolEntry) -> ProjectAccess {
+        ProjectAccess::None
+    }
+
     fn policy(&self, _: &ToolEntry, _: &Value) -> Result<(), HostError> {
         Ok(())
     }
@@ -295,6 +296,10 @@ struct Panics {
 }
 
 impl ToolProvider for Panics {
+    fn project_access(&self, _tool: &ToolEntry) -> ProjectAccess {
+        ProjectAccess::None
+    }
+
     fn policy(&self, _: &ToolEntry, _: &Value) -> Result<(), HostError> {
         if self.at == "policy" {
             panic!("payload PAYLOAD-TEXT");

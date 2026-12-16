@@ -22,7 +22,7 @@ fn a_result_is_not_returned_as_a_success_after_the_stop_signal_fired_during_reda
         || Ok(()),
         |()| Ok(()),
         |()| Ok(json!({"text": "abcdefgh-0123456789".repeat(1000)})),
-        &stop,
+        ader_hooks::Until { stop: &stop, seq: None },
     );
     let err = result.unwrap_err();
     assert!(err.message.contains("deadline passed or the task was cancelled"), "{}", err.message);

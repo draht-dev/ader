@@ -8,7 +8,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use ader_engine::{CallContext, HostError};
@@ -166,7 +165,7 @@ pub struct ExecEnv<'a> {
 /// Runs the program on this thread: one poll loop feeds stdin and drains both pipes, so no
 /// helper thread can outlive the call. Ends at exit, at the earlier of `timeout_s` and
 /// `ctx.deadline` (the group is killed, `timed_out: true`), when a stream hits the hard cap or
-/// the task's spill budget is used up (killed, `output_cap_hit: true`) or when `ctx.cancel` is
+/// the task's spill budget is used up (killed, `output_cap_hit: true`) or when `ctx.is_cancelled()` is
 /// set (killed, an error). Every kill also kills the child by pid: a program that left its
 /// process group is out of the group's reach.
 pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Value, HostError> {
@@ -226,7 +225,7 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
     let mut ended: Option<Instant> = None;
     let mut timed_out = false;
     loop {
-        if ctx.cancel.load(Ordering::Relaxed) {
+        if ctx.is_cancelled() {
             kill_all(&mut child, pid, sandboxed);
             let _ = reap(&mut child);
             return Err(HostError::new("exec: cancelled; the program was killed"));
@@ -287,7 +286,7 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
         let ended_normally = !timed_out && !out.cap_hit && !err.cap_hit;
         let alive = || {
             // Looked at while the changes are validated and prepared, never during the commit.
-            if ctx.cancel.load(Ordering::Relaxed) {
+            if ctx.is_cancelled() {
                 Err(Stop::Cancelled)
             } else if Instant::now() >= ctx.deadline {
                 Err(Stop::ScriptDeadline)
@@ -377,7 +376,7 @@ fn wait_for_exit(
             Ok(None) => {}
             Err(e) => return Err(HostError::new(format!("exec: waiting for the program failed: {e}"))),
         }
-        if ctx.cancel.load(Ordering::Relaxed) {
+        if ctx.is_cancelled() {
             kill_all(child, pid, sandboxed);
             let _ = reap(child);
             return Err(HostError::new("exec: cancelled; the program was killed"));
@@ -525,8 +524,8 @@ impl<'a> Stream<'a> {
             }
         }
         if !fits {
-            // Space still held by a file that could not be deleted stays charged.
-            let removed = self.spill.take().is_none_or(|(_, path)| self.files.remove_file(&path));
+            // Space still held by a file that survives (undeletable, linked or moved) stays charged.
+            let removed = self.spill.take().is_none_or(|(file, path)| self.files.remove_file(&path, &file));
             let held = std::mem::take(&mut self.reserved);
             if removed {
                 budget.release(held);

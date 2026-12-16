@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use ader_config::Config;
 use ader_engine::{CallContext, Host, HostError};
 use ader_hooks::Redactor;
+use ader_tools::ProjectAccess;
 use ader_tools::{
     schema_to_type, CatalogBuilder, NamespaceInfo, SanitizedCatalog, Source, ToolCatalog, ToolEntry,
     ToolHost, ToolProvider, TruncateField, MAX_CATALOG_TEXT_BYTES, MAX_DESCRIPTION_BYTES,
@@ -141,6 +142,10 @@ fn secrets_are_redacted_before_a_text_is_cut() {
 struct Fixed(Value);
 
 impl ToolProvider for Fixed {
+    fn project_access(&self, _tool: &ToolEntry) -> ProjectAccess {
+        ProjectAccess::None
+    }
+
     fn policy(&self, _: &ToolEntry, _: &Value) -> Result<(), HostError> {
         Ok(())
     }
@@ -185,7 +190,7 @@ fn call_with(
     cancelled: bool,
 ) -> Result<Value, HostError> {
     let cancel = AtomicBool::new(cancelled);
-    host.call(name, args, &CallContext { deadline, cancel: &cancel })
+    host.call(name, args, &CallContext::new(deadline, &cancel))
 }
 
 fn call(host: &ToolHost, name: &str, args: Value) -> Result<Value, HostError> {
@@ -234,9 +239,10 @@ fn a_provider_result_is_dropped_without_a_file_after_the_deadline_or_a_cancel() 
     let (_dir, host) = provider_host(&Redactor::default(), result, 1, 64 << 20);
     let past = Instant::now();
     let err = call_with(&host, "m.t", json!({}), past, false).unwrap_err();
-    assert!(err.message.contains("deadline passed or the task was cancelled"), "{}", err.message);
+    // The body does not even start once the deadline has passed or the task is cancelled.
+    assert!(err.message.contains("was not started"), "{}", err.message);
     let err = call_with(&host, "m.t", json!({}), Instant::now() + Duration::from_secs(60), true).unwrap_err();
-    assert!(err.message.contains("cancelled"), "{}", err.message);
+    assert!(err.message.contains("was not started") && err.message.contains("cancelled"), "{}", err.message);
     assert_eq!(spill_files(&host), 0);
     // Not stopped: the same result is cut and saved.
     assert!(call(&host, "m.t", json!({})).unwrap().get("full_output").is_some());
@@ -385,6 +391,10 @@ fn cut_texts_do_not_keep_the_allocation_of_the_original() {
 struct TwoFields(Value);
 
 impl ToolProvider for TwoFields {
+    fn project_access(&self, _tool: &ToolEntry) -> ProjectAccess {
+        ProjectAccess::None
+    }
+
     fn policy(&self, _: &ToolEntry, _: &Value) -> Result<(), HostError> {
         Ok(())
     }
@@ -450,32 +460,6 @@ fn brief_hits_count_every_visited_element_and_poll_while_reading_required() {
     let (base, many) = (polls(json!([])), polls(Value::Array(nulls)));
     // 5,000 elements of the shared budget are visited and polled every 64, nulls included.
     assert!(many >= base + 70, "{base} -> {many}");
-}
-
-#[test]
-fn discovery_is_not_a_success_when_masking_runs_past_the_deadline() {
-    // Rendering is quick; masking the answer against many secrets is not.
-    let secrets: Vec<String> = (0..80_000).map(|i| format!("never-in-text-{i:08}")).collect();
-    let redactor = Redactor::new(secrets);
-    let tools: Vec<_> = (0..16)
-        .map(|i| tool(&["m"], &format!("t{i}")).description(&"d".repeat(MAX_DESCRIPTION_BYTES)))
-        .collect();
-    let dir = tempfile::tempdir().unwrap();
-    let host = ToolHost::new(dir.path().to_path_buf(), &Config::default(), redactor.clone())
-        .unwrap()
-        .with_catalog(Arc::new(build(&redactor, Vec::new(), tools)))
-        .unwrap();
-    let names: Vec<_> = (0..16).map(|i| format!("m.t{i}")).collect();
-    let started = Instant::now();
-    let deadline = started + Duration::from_millis(150);
-    let result = call_with(&host, "@api", json!({ "names": names }), deadline, false);
-    assert!(
-        started.elapsed() > Duration::from_millis(150),
-        "the test needs masking to outlast the deadline: {:?}",
-        started.elapsed()
-    );
-    let err = result.unwrap_err();
-    assert!(err.message.contains("deadline passed or the task was cancelled"), "{}", err.message);
 }
 
 #[test]

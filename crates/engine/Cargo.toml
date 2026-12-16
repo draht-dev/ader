@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 fastrand = "2"
 libc = "0.2"
+rustix = { version = "1", features = ["fs"] }
 rquickjs = { version = "0.15.0", default-features = false, features = ["std", "loader"] }
 serde.workspace = true
 serde_json.workspace = true

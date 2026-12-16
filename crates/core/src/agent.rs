@@ -10,7 +10,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ader_config::Config;
-use ader_engine::{render, Engine, ErrorKind, Limits, Outcome, SpillMask, SpillMaskFactory, Store};
+use ader_engine::{
+    render, Engine, ErrorKind, Limits, Outcome, SpillMask, SpillMaskFactory, Store, DEFAULT_CONCURRENT_CALLS,
+    DEFAULT_MAX_PENDING_REPLY_BYTES, DEFAULT_MAX_REPLY_BYTES,
+};
 use ader_hooks::{
     env_credentials, env_secrets, now_rfc3339, state_dir, BudgetState, HostCall, Redactor, StreamMasker,
     TokenBudget,
@@ -70,6 +73,14 @@ pub enum Event {
         /// The script that made the call.
         index: u32,
         call: HostCall,
+    },
+    /// The reporting of a script's host calls stopped at the cap: calls that finished after the
+    /// last one reported (its `seq` is `last_seq`) are not reported, though they are enforced and
+    /// audited. Events are in completion order, so `last_seq` is a place in the stream, not a
+    /// bound on the invocation numbers that were reported.
+    EventsTruncated {
+        index: u32,
+        last_seq: serde_json::Value,
     },
     /// Host calls of a script that were not reported because there were too many.
     HostCallsDropped {
@@ -561,12 +572,16 @@ impl Agent {
             output_bytes: SCRIPT_OUTPUT_BYTES,
             // Set before each script, once the task's directory has been checked.
             spill_dir: PathBuf::new(),
+            spill_dir_fd: None,
             // What is left of the task's allowance; every run subtracts what it wrote.
             spill_bytes: self.spill_allowance,
             spill_mask: {
                 let redactor = self.redactor.clone();
                 Some(SpillMaskFactory::new(move || Box::new(SpillMasker(StreamMasker::new(&redactor)))))
             },
+            concurrent_calls: DEFAULT_CONCURRENT_CALLS,
+            max_reply_bytes: DEFAULT_MAX_REPLY_BYTES,
+            max_pending_reply_bytes: DEFAULT_MAX_PENDING_REPLY_BYTES,
         };
         let budget = TokenBudget::new(config.budget.tokens);
         let mut store = Store::new();
@@ -879,10 +894,18 @@ impl Agent {
             return ToolRun { content, is_error: true, duration: None, cancelled: false };
         };
 
-        match host.spills().path() {
-            Ok(dir) => limits.spill_dir = dir.to_owned(),
+        // The name and the descriptor from one look: output is written through the descriptor
+        // or not at all, never into a directory made by name. The refusal is reported at cleanup.
+        match host.spills().target() {
+            Ok((dir, fd)) => {
+                limits.spill_dir = dir;
+                limits.spill_dir_fd = Some(fd);
+            }
             // The task can continue; truncated output will be reported as not kept.
-            Err(_) => limits.spill_bytes = 0,
+            Err(_) => {
+                limits.spill_bytes = 0;
+                limits.spill_dir_fd = None;
+            }
         }
         let mut outcome = self.engine.run(code, host.clone(), limits, store, cancel);
         // The engine counts what it wrote; the file itself could have been changed by the script.
@@ -891,10 +914,12 @@ impl Agent {
             cut.full_output = cut.full_output.as_deref().and_then(|path| host.spills().relative_path(path));
         }
         let (calls, dropped) = host.take_calls();
+        let last_seq = calls.last().map(|c| c.seq.clone());
         for call in calls {
             on_event(Event::HostCall { index, call });
         }
         if dropped > 0 {
+            on_event(Event::EventsTruncated { index, last_seq: last_seq.unwrap_or(serde_json::Value::Null) });
             on_event(Event::HostCallsDropped { index, count: dropped });
         }
         name_time_limit(&mut outcome, task.config.budget.script_s);

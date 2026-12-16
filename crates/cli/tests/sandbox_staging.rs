@@ -532,8 +532,7 @@ fn a_file_change_waits_for_a_running_exec() {
         std::thread::sleep(Duration::from_millis(700));
         let start = Instant::now();
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let ctx =
-            ader_engine::CallContext { deadline: Instant::now() + Duration::from_secs(30), cancel: &cancel };
+        let ctx = ader_engine::CallContext::new(Instant::now() + Duration::from_secs(30), &cancel);
         ader_engine::Host::call(&*h, "fs.write", json!({"path": "src/late.txt", "content": "x"}), &ctx)
             .unwrap();
         assert!(

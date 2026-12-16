@@ -53,7 +53,7 @@ fn run_cancelled(h: &ToolHost, text: &str, after: Duration) -> Result<Value, Hos
             std::thread::sleep(after);
             cancel.store(true, Ordering::SeqCst);
         });
-        let ctx = CallContext { deadline: Instant::now() + Duration::from_secs(60), cancel: &cancel };
+        let ctx = CallContext::new(Instant::now() + Duration::from_secs(60), &cancel);
         h.call("exec", json!({"cmd": "sh", "args": ["-c", text], "timeout_s": 60}), &ctx)
     })
 }
