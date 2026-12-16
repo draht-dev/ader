@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 use ader_config::Config;
 use ader_engine::{CallContext, Host, HostError};
 use ader_hooks::Redactor;
-use ader_tools::{catalog_with_code, CodeProvider, Source, ToolHost, DEFAULT_CODE_GRAPH};
+use ader_tools::{catalog_with_code, CodeProvider, NameGuard, Source, ToolHost, DEFAULT_CODE_GRAPH};
 use rustix::process::{kill_process, Pid, Signal};
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -475,6 +475,11 @@ fn r7_a_grandchild_that_holds_the_pipes_does_not_hold_the_call_back() {
     assert!(!pids.is_empty());
     for pid in pids {
         assert!(gone(pid));
+        // The kill is sent before the call returns; the kernel may take a moment to end the group.
+        let until = Instant::now() + Duration::from_millis(500);
+        while group_alive(pid) && Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
+        }
         assert!(!group_alive(pid), "the grandchild of the worker was left running");
     }
 }
@@ -759,7 +764,9 @@ fn strip_symbols(dir: &Path, unbound: impl Fn(&str) -> bool) {
 
 #[test]
 fn r9_a_filename_of_punctuation_only_is_reached_by_every_file_at_any_size() {
-    let build = |others: usize, unbound: usize| {
+    // Forced, so that the files are found by reach whatever the sizes: the choice by size never takes this path for
+    // a name nothing can be told of.
+    let build = |others: usize, unbound: usize, way: Option<NameGuard>| {
         let mut files: Vec<(String, String)> =
             (0..others).map(|i| (format!("src/m{i}.ts"), format!("export const value = {i}\n"))).collect();
         files.push(("src/---.ts".to_owned(), "export const value = 0\n".to_owned()));
@@ -770,14 +777,20 @@ fn r9_a_filename_of_punctuation_only_is_reached_by_every_file_at_any_size() {
         }
         let dir = project(&files);
         strip_symbols(dir.path(), |file| file == "consumer.js" || file.starts_with("src/u"));
-        let (host, _) = host(dir.path(), WORKER);
+        let (host, provider) = host(dir.path(), WORKER);
+        provider.force_name_guard(way);
         let result = call_in(&host, 120).unwrap();
-        status_of(&result, "src/---.ts:value")
+        (status_of(&result, "src/---.ts:value"), provider.name_guard_selections())
     };
-    let few = build(10, 3);
-    let many = build(80, 70);
+    let (few, used) = build(10, 3, Some(NameGuard::Reaching));
+    assert!(used.0 > 0 && used.1 == 0, "the files were not found by reach: {used:?}");
+    let (many, used) = build(80, 70, Some(NameGuard::Reaching));
+    assert!(used.0 > 0 && used.1 == 0, "the files were not found by reach: {used:?}");
+    let (counted, used) = build(80, 70, Some(NameGuard::Counting));
+    assert!(used.1 > 0 && used.0 == 0, "the files were not found by the files that spell the name: {used:?}");
     assert_ne!(few, json!("unreferenced"));
     assert_eq!(few, many, "the verdict must not depend on how many files spell the name");
+    assert_eq!(many, counted, "nor on the way the files are found");
 }
 
 /// The pipes (as `pipe:[inode]`) that process `pid` has open.
@@ -839,10 +852,14 @@ fn r9_the_name_guard_is_not_quadratic_when_every_module_may_reach_every_file() {
 }
 
 fn link(dir: &Path, importer: &str, imported: &str, line: u32) {
+    link_as(dir, importer, imported, line, "imports_from");
+}
+
+fn link_as(dir: &Path, importer: &str, imported: &str, line: u32, relation: &str) {
     let graph = dir.join(DEFAULT_CODE_GRAPH);
     let mut value: Value = serde_json::from_slice(&fs::read(&graph).unwrap()).unwrap();
     value["edges"].as_array_mut().unwrap().push(json!({
-        "source": format!("f_{importer}"), "target": format!("f_{imported}"), "relation": "imports_from",
+        "source": format!("f_{importer}"), "target": format!("f_{imported}"), "relation": relation,
         "source_file": importer, "source_location": format!("L{line}")
     }));
     fs::write(&graph, serde_json::to_vec(&value).unwrap()).unwrap();
@@ -983,4 +1000,130 @@ fn r10_the_name_guard_is_not_quadratic_when_the_few_files_that_count_sort_last()
     println!("warm call, 65 files that count sort last: {took:?}");
     assert_eq!(result["exports"].as_array().unwrap().len(), 12_065);
     assert!(took < Duration::from_secs(5), "{took:?}");
+}
+
+/// Calls `code.exports` on a project whose `b.ts` is `text`, with the nesting that makes the parser refuse it.
+fn exports_with_failed_b(text: &str, link_to_a: Option<&str>) -> Value {
+    let mut files = namespace_user();
+    files[1].1 = format!("export const value = 2\n{text}\n// {}\n", "(".repeat(513));
+    let dir = project(&files);
+    if let Some(relation) = link_to_a {
+        link_as(dir.path(), "b.ts", "a.ts", 2, relation);
+    }
+    let (host, _) = self::host(dir.path(), WORKER);
+    call_in(&host, 60).unwrap()
+}
+
+#[test]
+fn r11_a_failed_importer_that_the_graph_records_as_dynamic_reports_both_reasons() {
+    let result = exports_with_failed_b("import(name)", Some("dynamic_import"));
+    assert_eq!(status_of(&result, "a.ts:value"), json!("uncertain"), "{result}");
+    assert_eq!(reasons_of(&result, "a.ts"), json!(["dynamic_import", "importer_unparsed"]), "{result}");
+    // And one that is also unresolved says that too.
+    let result = exports_with_failed_b("import x from 'some-package'", Some("imports_from"));
+    assert_eq!(reasons_of(&result, "a.ts"), json!(["importer_unparsed"]), "{result}");
+}
+
+#[test]
+fn r11_a_failed_file_may_import_what_its_text_names_though_the_graph_has_no_edge() {
+    for (text, why) in [
+        ("import('./a', { with: {} })", "dynamic import with options"),
+        ("const a = require('./a')", "require"),
+        ("const a = require(\"./a.ts\")", "require with an extension"),
+        ("import(`./a`)", "template"),
+    ] {
+        let result = exports_with_failed_b(text, None);
+        assert_eq!(status_of(&result, "a.ts:value"), json!("uncertain"), "{why}: {result}");
+        assert_eq!(reasons_of(&result, "a.ts"), json!(["importer_unparsed"]), "{why}: {result}");
+        assert_eq!(reasons_of(&result, "b.ts"), json!(["parse_error"]), "{why}: {result}");
+        // What the failed file does not name stays unreferenced.
+        assert_eq!(status_of(&result, "c.ts:value"), json!("unreferenced"), "{why}: {result}");
+    }
+    // With the file read (512), the parser sees the same statement and says what it is.
+    let mut files = namespace_user();
+    files[1].1 = format!("export const value = 2\nimport('./a', {{ with: {{}} }})\n// {}\n", "(".repeat(512));
+    let dir = project(&files);
+    let (host, _) = self::host(dir.path(), WORKER);
+    let read = call_in(&host, 60).unwrap();
+    assert_eq!(reasons_of(&read, "a.ts"), json!(["dynamic_import"]), "{read}");
+    // A failed file that names nothing that is a file of the project leaves every export alone.
+    let result = exports_with_failed_b("import('./nowhere'); require('left-pad'); const s = 'a'", None);
+    assert_eq!(status_of(&result, "a.ts:value"), json!("unreferenced"), "{result}");
+    assert_eq!(status_of(&result, "c.ts:value"), json!("unreferenced"), "{result}");
+}
+
+#[test]
+fn r11_what_a_failed_file_may_name_is_found_in_bounded_time_whatever_the_text() {
+    // Quotes without end, quotes in comments and a megabyte of one character: the scan answers and ends.
+    let hostile = format!("{}\n{}\n{}", "'".repeat(1 << 20), "`\"'".repeat(1 << 18), "\\".repeat(1 << 19));
+    let started = Instant::now();
+    let result = exports_with_failed_b(&hostile, None);
+    assert_eq!(reasons_of(&result, "b.ts"), json!(["parse_error"]), "{result}");
+    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+}
+
+#[test]
+fn r11_an_answer_too_large_to_take_is_a_file_that_cannot_be_read_not_a_crash() {
+    let mut files = namespace_user();
+    files[1].1 = format!("{}// OVERSIZE\n", files[1].1);
+    files.push(("d.ts".to_owned(), "export const value = 4\n// OVERSIZE d\n".to_owned()));
+    files.push(("e.ts".to_owned(), "export const value = 5\n// OVERSIZE e\n".to_owned()));
+    let dir = project(&files);
+    link(dir.path(), "b.ts", "a.ts", 2);
+    let flag_dir = tempfile::tempdir().unwrap();
+    let flag = flag_dir.path().join("faulty");
+    fs::write(&flag, "").unwrap();
+    let (_keep, helper) = flagged_as(&flag, "tiny");
+    let (host, provider) = self::host(dir.path(), &helper);
+    // Three such files in a row are not a parser that dies.
+    let result = call_in(&host, 60).unwrap();
+    assert_eq!(provider.parser_crashes(), 0);
+    for file in ["b.ts", "d.ts", "e.ts"] {
+        assert_eq!(reasons_of(&result, file), json!(["parse_error"]), "{file}: {result}");
+    }
+    assert_eq!(status_of(&result, "a.ts:value"), json!("uncertain"), "{result}");
+    assert_eq!(reasons_of(&result, "a.ts"), json!(["importer_unparsed"]), "{result}");
+    assert_eq!(status_of(&result, "c.ts:value"), json!("unreferenced"), "{result}");
+    // The answer is the file's, kept like any other: nothing is asked of the worker again.
+    let asked = provider.parser_requests();
+    call_in(&host, 60).unwrap();
+    assert_eq!(provider.parser_requests(), asked);
+}
+
+#[test]
+fn r11_waiting_for_a_helper_that_is_alive_ends_with_the_call() {
+    for kind in ["deadline", "cancel", "stop"] {
+        let dir = project(&namespace_user());
+        let flag_dir = tempfile::tempdir().unwrap();
+        let flag = flag_dir.path().join("faulty");
+        fs::write(&flag, "").unwrap();
+        // The first reply is cut short and the helper stays alive: the call waits to see whether it exits.
+        let (_keep, helper) = flagged_as(&flag, "truncate-all");
+        let (host, provider) = self::host(dir.path(), &helper);
+        let cutoff = Duration::from_millis(150);
+        let (cancel, stop) = (AtomicBool::new(false), AtomicBool::new(false));
+        let started = Instant::now();
+        let deadline = if kind == "deadline" { started + cutoff } else { started + Duration::from_secs(60) };
+        let ctx = CallContext { deadline, cancel: &cancel, stop: Some(&stop), seq: None };
+        let err = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(cutoff);
+                match kind {
+                    "cancel" => cancel.store(true, Ordering::SeqCst),
+                    "stop" => stop.store(true, Ordering::SeqCst),
+                    _ => {}
+                }
+            });
+            host.call("code.exports", json!({}), &ctx).unwrap_err()
+        });
+        let late = started.elapsed().saturating_sub(cutoff);
+        assert!(err.message.contains("stopped"), "{kind}: {err:?}");
+        assert!(late < Duration::from_millis(100), "{kind}: returned {late:?} after the cutoff");
+        assert_eq!(provider.parser_requests(), 1, "{kind}: the helper was asked");
+        // Nothing is remembered of the file: once the helper is well, it is asked for every file.
+        fs::remove_file(&flag).unwrap();
+        let _ = call_in(&host, 60).unwrap();
+        assert_eq!(provider.parser_requests(), 4, "{kind}");
+        assert_eq!(provider.parser_crashes(), 0, "{kind}");
+    }
 }

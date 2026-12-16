@@ -186,6 +186,10 @@ pub struct Source {
     pub parse_error: bool,
     /// The parser died on this file (see `worker`), which is a parse error with a cause.
     pub crashed: bool,
+    /// Of a file that could not be read only: every string of its text that reads like a module specifier,
+    /// found without the parser (see [`scan_specifiers`]). Filled by [`Source::complete`].
+    #[serde(skip)]
+    pub specifiers: Vec<Box<str>>,
     /// The result of a worker that answered wrongly, which says nothing of the file: it is used by the call that
     /// got it and by no other.
     #[serde(skip)]
@@ -398,6 +402,11 @@ impl Source {
         out
     }
 
+    /// The result for a file that cannot be read.
+    pub(super) fn unreadable() -> Self {
+        Self { parse_error: true, ..Self::default() }
+    }
+
     /// The result for a file whose parser died: nothing is known of it.
     pub(super) fn crashed(text: &str) -> Self {
         let mut out = Self { parse_error: true, crashed: true, ..Self::default() };
@@ -413,6 +422,9 @@ impl Source {
             words.entry(word).or_insert(line);
         }
         self.words = words;
+        if self.parse_error {
+            self.specifiers = scan_specifiers(text);
+        }
     }
 
     /// Drops what the callers never ask of a result that crosses a pipe: the counts of names no export is
@@ -810,6 +822,50 @@ fn scan_words(text: &str) -> HashMap<Box<str>, u32> {
         add(&text[from..], first);
     }
     words
+}
+
+/// The longest string taken for a module specifier.
+const MAX_SPECIFIER: usize = 512;
+/// The most distinct specifiers kept of one file.
+const MAX_SPECIFIERS: usize = 4096;
+
+/// The strings of `text` that read like a module specifier (relative, or a package-like name), found without a
+/// parser, for a file the parser rejected: what the file may import, over-approximated. Every quote is tried as
+/// the start of a string, whatever came before it, so that no string is lost to a quote in a comment or to
+/// a template; a string ends at the same quote, at a line end or a backslash (not read), or after [`MAX_SPECIFIER`]
+/// bytes. Work is at most that many bytes per quote, and nothing recurses. A specifier written
+/// with an escape is not found.
+fn scan_specifiers(text: &str) -> Vec<Box<str>> {
+    let bytes = text.as_bytes();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut found: Vec<Box<str>> = Vec::new();
+    for (open, &quote) in bytes.iter().enumerate() {
+        if !matches!(quote, b'"' | b'\'' | b'`') {
+            continue;
+        }
+        let from = open + 1;
+        let room = &bytes[from..bytes.len().min(from + MAX_SPECIFIER + 1)];
+        let Some(len) = room.iter().position(|&b| b == quote || b == b'\n' || b == b'\\') else { continue };
+        if room[len] != quote || len == 0 {
+            continue;
+        }
+        // Both ends are ASCII quotes, so the slice is on character boundaries.
+        let spec = &text[from..from + len];
+        if specifier_like(spec) && found.len() < MAX_SPECIFIERS && seen.insert(spec) {
+            found.push(spec.into());
+        }
+    }
+    found
+}
+
+fn specifier_like(spec: &str) -> bool {
+    let relative = spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../");
+    relative
+        || (spec.len() <= 214
+            && spec.starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '@' | '#' | '~' | '$'))
+            && spec.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '@' | '#' | '~' | '$' | '/' | '.' | '_' | '-' | ':')
+            }))
 }
 
 fn is_ident(c: char) -> bool {

@@ -46,6 +46,7 @@ use std::hash::{DefaultHasher, Hasher};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -398,6 +399,9 @@ struct Index {
     /// Files that could not be read (a syntax error, nesting beyond what is read, a parser that died): the graph
     /// says what they import, and nothing they say is known, so they may use any of it.
     unparsed: BTreeSet<String>,
+    /// For each file, the files among `unparsed` whose text names it in a string that resolves to it, though the
+    /// graph records no such import (see `Source::specifiers`).
+    guessed: BTreeMap<String, BTreeSet<String>>,
     /// Statements of a package or alias that could be a file of the project: `(file, line)`.
     maybe_project: Vec<(String, u32)>,
     /// Statements of a package that no manifest or config here names a file of the project by: `(file, line)`.
@@ -728,6 +732,27 @@ pub struct CodeProvider {
     limit: FileLimit,
     loaded: Mutex<Option<Arc<Loaded>>>,
     parser: Pool,
+    guard: Selection,
+}
+
+/// Which of the two ways the name guard finds the files that spell a name it took, for the tests to force and
+/// to see: by the files that spell the name, or by the files that may reach the export.
+#[derive(Default)]
+struct Selection {
+    /// 0: by the sizes, 1: always by reach, 2: always by the files that spell the name.
+    forced: AtomicU8,
+    reaching: AtomicU64,
+    counting: AtomicU64,
+}
+
+/// A way of finding the files that spell a name (see [`CodeProvider::force_name_guard`]).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameGuard {
+    /// The files that may reach the export, whatever their number.
+    Reaching,
+    /// The files that spell the name, whatever their number.
+    Counting,
 }
 
 fn stopped() -> HostError {
@@ -787,6 +812,7 @@ impl CodeProvider {
             limit: FileLimit { kb: config.budget.max_file_kb },
             loaded: Mutex::new(None),
             parser: Pool::new(std::env::current_exe()?),
+            guard: Selection::default(),
         })
     }
 
@@ -827,6 +853,23 @@ impl CodeProvider {
     #[doc(hidden)]
     pub fn parser_crashes(&self) -> u64 {
         self.parser.crashes()
+    }
+
+    /// Makes the name guard always find the files by `way` (`None`: by whichever is cheaper). For tests.
+    #[doc(hidden)]
+    pub fn force_name_guard(&self, way: Option<NameGuard>) {
+        let code = match way {
+            None => 0,
+            Some(NameGuard::Reaching) => 1,
+            Some(NameGuard::Counting) => 2,
+        };
+        self.guard.forced.store(code, Ordering::Relaxed);
+    }
+
+    /// How often the name guard found the files by reach and by the files that spell the name. For tests.
+    #[doc(hidden)]
+    pub fn name_guard_selections(&self) -> (u64, u64) {
+        (self.guard.reaching.load(Ordering::Relaxed), self.guard.counting.load(Ordering::Relaxed))
     }
 
     /// Makes the next start of a worker fail as if its thread could not be created. For tests.
@@ -1324,10 +1367,34 @@ impl CodeProvider {
             due(ctx)?;
             let source = self.source(loaded, ctx, file)?;
             transient |= source.transient;
+            let dir = file.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
             if source.parse_error {
                 index.unparsed.insert(file.clone());
+                // What the graph never recorded: a file the parser rejected may import anything its text names.
+                for spec in &source.specifiers {
+                    let found = resolved
+                        .entry((dir.clone(), spec.to_string()))
+                        .or_insert_with(|| resolve(file, spec, &mut probe))
+                        .clone();
+                    match found {
+                        Resolution::File(target) => {
+                            index.guessed.entry(target).or_default().insert(file.clone());
+                        }
+                        Resolution::Ambiguous(targets) => {
+                            for target in targets {
+                                index.guessed.entry(target).or_default().insert(file.clone());
+                            }
+                        }
+                        Resolution::Unknown => {
+                            index.linkable.insert(file.clone());
+                        }
+                        Resolution::Bare if aliases.could_be_a_file(spec) => {
+                            index.linkable.insert(file.clone());
+                        }
+                        Resolution::Bare | Resolution::Missing => {}
+                    }
+                }
             }
-            let dir = file.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
             // `opaque`: a statement that can take the default export or any export of a module.
             let mut add = |spec: &str, line: u32, usage: Use, opaque: bool| {
                 let found = resolved
@@ -1433,19 +1500,25 @@ impl CodeProvider {
         targets.insert(file.to_owned());
         for target in &targets {
             let edges = loaded.graph.file_in.get(target).into_iter().flatten().filter(|e| e.file != *target);
+            // Each reason that holds is reported: a file may be unreadable and also import dynamically.
             for edge in edges {
                 if edge.kind == FileEdgeKind::DynamicImport {
                     found.entry(edge.file.clone()).or_default().insert("dynamic_import");
-                } else if index.unparsed.contains(&edge.file) {
+                }
+                if index.unparsed.contains(&edge.file) {
                     // The graph says this file imports the target, and the file could not be read: any of its
                     // statements may be a use of any export.
                     found.entry(edge.file.clone()).or_default().insert("importer_unparsed");
-                } else if index.unresolved.contains(&edge.file) {
+                }
+                if index.unresolved.contains(&edge.file) {
                     // The graph says this file imports the target. A statement of it that names a package,
                     // an alias or a directory the scan cannot read may be the one that does, whatever its
                     // other statements say.
                     found.entry(edge.file.clone()).or_default().insert("unresolved_import");
                 }
+            }
+            for importer in index.guessed.get(target).into_iter().flatten().filter(|i| *i != target) {
+                found.entry(importer.clone()).or_default().insert("importer_unparsed");
             }
             for (importer, usage) in index.uses_of(target) {
                 match usage {
@@ -1608,6 +1681,7 @@ impl CodeProvider {
         ctx: &CallContext<'_>,
         reach: &Reach,
         export: &Export<'_>,
+        guard: &Selection,
     ) -> Result<Option<String>, HostError> {
         let Export { file, local, declarations, names } = *export;
         let graph = &loaded.graph;
@@ -1651,11 +1725,15 @@ impl CodeProvider {
         let reach_at_most = reach.reaching_at_most(index);
         for name in &checked {
             let counting = index.counting(graph, name);
-            let candidates: &[usize] = if reach_at_most < counting.len() {
-                reaching.get_or_insert_with(|| reach.reaching(index))
-            } else {
-                &counting
+            let by_reach = match guard.forced.load(Ordering::Relaxed) {
+                1 => true,
+                2 => false,
+                _ => reach_at_most < counting.len(),
             };
+            let counter = if by_reach { &guard.reaching } else { &guard.counting };
+            counter.fetch_add(1, Ordering::Relaxed);
+            let candidates: &[usize] =
+                if by_reach { reaching.get_or_insert_with(|| reach.reaching(index)) } else { &counting };
             for (n, at) in candidates.iter().enumerate() {
                 alive(ctx, n)?;
                 let (other, source) = &index.scripts[*at];
@@ -1782,7 +1860,7 @@ impl CodeProvider {
                     } else if let Some(at) = {
                         let reach = reach.get_or_insert_with(|| Self::reach(loaded, index, file));
                         let export = Export { file, local: &name, declarations: nodes.len(), names: &names };
-                        Self::spelled(loaded, index, ctx, reach, &export)?
+                        Self::spelled(loaded, index, ctx, reach, &export, &self.guard)?
                     } {
                         why = Some(("name_mentioned", Some(at)));
                     }

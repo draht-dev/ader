@@ -91,6 +91,8 @@ enum Fault {
     CloseInput,
     /// After one good answer, the process exits successfully.
     ExitClean,
+    /// A file that says `OVERSIZE` has an answer over the limit, as a file whose answer is too large has.
+    Tiny,
 }
 
 /// Runs the worker if the first argument asks for it. Call it first in `main`, with the sandbox's.
@@ -113,6 +115,7 @@ where
         Some("marker") => Fault::Marker,
         Some("badjson") => Fault::BadJson,
         Some("oversized") => Fault::Oversized,
+        Some("tiny") => Fault::Tiny,
         Some("truncate") => Fault::Truncate,
         Some("truncate-all") => Fault::TruncateAll,
         Some("closein") => Fault::CloseInput,
@@ -161,7 +164,12 @@ fn serve(fault: Fault, sleeper: Option<PathBuf>) -> bool {
         }
         let mut source = Source::analyse(&request.path, &request.text);
         source.keep_only_what_is_asked();
-        let Ok(mut bytes) = serde_json::to_vec(&source) else { return false };
+        let limit = if fault == Fault::Tiny && request.text.contains("OVERSIZE") {
+            0
+        } else {
+            answer_limit(request.text.len())
+        };
+        let Some(mut bytes) = fit(&source, limit) else { return false };
         let mut length = bytes.len() as u64;
         match fault {
             Fault::BadJson => {
@@ -198,6 +206,17 @@ fn serve(fault: Fault, sleeper: Option<PathBuf>) -> bool {
             return false;
         }
     }
+}
+
+/// The answer for `source`, or, when it is longer than `limit` (what the parent takes, see [`answer_limit`]), the
+/// answer for a file that cannot be read: a file whose answer is that large is one the parent cannot take, and
+/// a short answer that says so is a result of the file, not a fault of the helper.
+fn fit(source: &Source, limit: u64) -> Option<Vec<u8>> {
+    let bytes = serde_json::to_vec(source).ok()?;
+    if bytes.len() as u64 <= limit {
+        return Some(bytes);
+    }
+    serde_json::to_vec(&Source::unreadable()).ok()
 }
 
 struct Request {
@@ -498,8 +517,11 @@ impl Worker {
     /// the file's: the process was seen to die by a signal or a non-zero exit, and the request had been written
     /// whole. A truncated or missing answer from a process that is alive or exited cleanly, a pipe that broke before
     /// the request was sent, or a death that cannot be told from either says nothing of the file.
-    fn died_of(&mut self, number: u64) -> bool {
-        let until = Instant::now() + Duration::from_millis(300);
+    ///
+    /// The wait is the caller's time: it ends with the deadline, a cancel or a stop, and then nothing is known, so
+    /// the file is not blamed and the call is over.
+    fn died_of(&mut self, number: u64, ctx: &CallContext<'_>) -> Result<bool, HostError> {
+        let until = (Instant::now() + Duration::from_millis(300)).min(ctx.deadline);
         let mut exited = None;
         loop {
             if exited.is_none() {
@@ -509,13 +531,19 @@ impl Worker {
             if exited.is_some() && (written || self.failed.load(Ordering::Relaxed)) {
                 break;
             }
+            if ctx.is_cancelled() {
+                return Err(stopped());
+            }
             if Instant::now() >= until {
+                if Instant::now() >= ctx.deadline {
+                    return Err(stopped());
+                }
                 break;
             }
             thread::sleep(Duration::from_millis(2));
         }
         let written = self.sent.load(Ordering::Relaxed) >= number;
-        written && exited.is_some_and(|status| status.signal().is_some() || !status.success())
+        Ok(written && exited.is_some_and(|status| status.signal().is_some() || !status.success()))
     }
 
     /// Kills the worker and what it started in its group and reaps it. The threads that talk to it give up their
@@ -833,6 +861,7 @@ impl Pool {
         worker.limit.store(answer_limit(text.len()), Ordering::Relaxed);
         let job = Job { number, hash, path: path.to_owned(), text: text.to_owned() };
         let reply = if worker.jobs.send(job).is_ok() { worker.wait(ctx) } else { Ok(Reply::Died) };
+        let mut ended = None;
         // What the file is as far as the worker says; `None` when the worker died or lied.
         let (decoded, protocol_error) = match reply {
             Ok(Reply::Done { number: n, hash: h, bytes }) if n == number && h == hash => {
@@ -843,7 +872,13 @@ impl Pool {
             }
             Ok(Reply::Done { .. } | Reply::Bad) => (None, true),
             // Only a death that is the file's is remembered (see `died_of`).
-            Ok(_) => (None, !worker.died_of(number)),
+            Ok(_) => match worker.died_of(number, ctx) {
+                Ok(attributable) => (None, !attributable),
+                Err(stop) => {
+                    ended = Some(stop);
+                    (None, true)
+                }
+            },
             Err(stop) => {
                 if let Some(worker) = guard.take() {
                     self.pid.store(0, Ordering::Relaxed);
@@ -852,6 +887,13 @@ impl Pool {
                 return Err((stop, None));
             }
         };
+        if let Some(stop) = ended {
+            if let Some(worker) = guard.take() {
+                self.pid.store(0, Ordering::Relaxed);
+                worker.end();
+            }
+            return Err((stop, None));
+        }
         if let Some(mut source) = decoded {
             CRASHES.set(0);
             source.reindex();
@@ -893,6 +935,17 @@ mod tests {
         // A budget of tens of gigabytes of text does not allow a frame of that size to be asked for.
         assert_eq!(answer_limit(64 << 30), MAX_ANSWER);
         assert!(answer_limit(usize::MAX) <= MAX_ANSWER);
+    }
+
+    #[test]
+    fn an_answer_over_the_limit_is_a_short_answer_that_the_file_cannot_be_read() {
+        let source = Source::parse("a.ts", "export const a = 1;");
+        let whole = fit(&source, u64::MAX).unwrap_or_default();
+        let short = fit(&source, 10).unwrap_or_default();
+        assert!(!whole.is_empty() && short.len() <= whole.len() + 64);
+        let read: Source = serde_json::from_slice(&short).unwrap_or_default();
+        assert!(read.parse_error && !read.crashed);
+        assert!(!serde_json::from_slice::<Source>(&whole).unwrap_or_default().parse_error);
     }
 
     #[test]
