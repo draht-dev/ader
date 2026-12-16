@@ -1738,3 +1738,109 @@ fn r16_a_config_that_cannot_be_parsed_may_name_the_project_by_anything() {
         assert_eq!(status, json!("unreferenced"), "{config}");
     }
 }
+
+#[test]
+fn r17_a_folded_name_is_joined_from_the_raw_text() {
+    // `cafe`, a continuation, then a combining acute accent spell `café` only once the pieces are joined and normalized.
+    for spelled in ["./cafe\\\n\u{301}.mjs", "./cafe\t\u{301}.mjs", "./cafe\\\r\n\u{301}.mjs"] {
+        let (status, reasons) = verdict(
+            &[
+                ("caf\u{e9}.mjs", "export const value = 42\n".into()),
+                ("caller.mjs", unreadable(&format!("import('{spelled}')"))),
+            ],
+            "caf\u{e9}.mjs:value",
+            "caf\u{e9}.mjs",
+        );
+        assert_eq!((status, reasons), uncertain_by_failed_importer(), "{spelled:?}");
+    }
+}
+
+const SUFFIXES: &str = "{\"compilerOptions\":{\"moduleSuffixes\":[\".ios\",\"\"]}}";
+
+/// The status of `symbol` in a project of `files` and `extra` (which the graph does not know).
+fn used(files: &[(&str, &str)], extra: &[(&str, &str)], symbol: &str) -> Value {
+    let files: Vec<(&str, String)> = files.iter().map(|(f, t)| (*f, (*t).to_owned())).collect();
+    verdict_with(extra, &files, symbol, "").0
+}
+
+#[test]
+fn r17_a_suffixed_file_is_the_one_an_import_resolves_to() {
+    let target = "export const value = 1\n";
+    let caller = "import { value } from './Button'\nexport const other = value\n";
+    let config = [("tsconfig.json", SUFFIXES)];
+    assert_eq!(
+        used(&[("Button.ios.ts", target), ("caller.ts", caller)], &config, "Button.ios.ts:value"),
+        json!("used")
+    );
+    // The suffix that comes first wins over the plain file.
+    let both = [("Button.ios.ts", target), ("Button.ts", target), ("caller.ts", caller)];
+    assert_eq!(used(&both, &config, "Button.ios.ts:value"), json!("used"));
+    assert_eq!(used(&both, &config, "Button.ts:value"), json!("unreferenced"));
+    let native = "{\"compilerOptions\":{\"moduleSuffixes\":[\".native\",\"\"]}}";
+    let ui = "import { value } from './ui'\nexport const other = value\n";
+    assert_eq!(
+        used(
+            &[("ui/index.native.ts", target), ("caller.ts", ui)],
+            &[("tsconfig.json", native)],
+            "ui/index.native.ts:value"
+        ),
+        json!("used")
+    );
+}
+
+#[test]
+fn r17_a_declaration_file_is_the_one_an_import_resolves_to() {
+    let target = "export const value = 1\n";
+    for (file, spelled) in [
+        ("protocol.d.ts", "./protocol.js"),
+        ("protocol.d.ts", "./protocol"),
+        ("styles.d.css.ts", "./styles.css"),
+    ] {
+        let caller = format!("import {{ value }} from '{spelled}'\nexport const other = value\n");
+        assert_eq!(
+            used(&[(file, target), ("caller.ts", &caller)], &[], &format!("{file}:value")),
+            json!("used"),
+            "{spelled}"
+        );
+    }
+}
+
+#[test]
+fn r17_a_query_or_fragment_is_not_part_of_the_path() {
+    let target = "export const value = 1\n";
+    let hash = "import { value } from './target.mjs#blue'\nexport const other = value\n";
+    assert_eq!(used(&[("target.mjs", target), ("caller.mjs", hash)], &[], "target.mjs:value"), json!("used"));
+    let (status, reasons) = verdict(
+        &[
+            ("target.mjs", target.into()),
+            ("caller.mjs", "export const other = import('./target.mjs?v=1')\n".into()),
+        ],
+        "target.mjs:value",
+        "target.mjs",
+    );
+    assert_eq!((status, reasons), (json!("uncertain"), json!(["dynamic_import"])));
+}
+
+#[test]
+fn r17_a_specifier_that_names_no_file_is_not_dropped() {
+    let target = "export const value = 1\n";
+    let (status, reasons) = verdict(
+        &[
+            ("panel.ts", target.into()),
+            ("caller.ts", "import { value } from './panel.generated'\nexport const x = value\n".into()),
+        ],
+        "panel.ts:value",
+        "panel.ts",
+    );
+    assert_eq!((status, reasons), (json!("uncertain"), json!(["unresolved_import"])));
+    // A specifier that spells no file leaves the others unreferenced.
+    let (status, reasons) = verdict(
+        &[
+            ("panel.ts", target.into()),
+            ("caller.ts", "import { thing } from './nothing-here'\nexport const x = thing\n".into()),
+        ],
+        "panel.ts:value",
+        "panel.ts",
+    );
+    assert_eq!((status, reasons), (json!("unreferenced"), json!(null)));
+}

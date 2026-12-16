@@ -890,17 +890,18 @@ pub(super) fn fold(text: &str) -> String {
 }
 
 /// The words of `text` folded (see [`fold`]), of any length, and the words of the text as a specifier reads it (see
-/// [`specifier_view`]); the second only adds words.
+/// [`specifier_view`]); the second only adds words. The view is made from the raw text and each is folded on its own,
+/// so that a letter and its accent that a line break had parted are one character.
 fn lower_words(text: &str) -> HashSet<Box<str>> {
     let mut words: HashSet<Box<str>> = HashSet::new();
     let mut add = |text: &str| {
-        for word in text.split(|c: char| !is_ident(c)).filter(|w| !w.is_empty()) {
+        let folded = fold(text);
+        for word in folded.split(|c: char| !is_ident(c)).filter(|w| !w.is_empty()) {
             words.insert(word.into());
         }
     };
-    let folded = fold(text);
-    add(&folded);
-    if let Some(view) = specifier_view(&folded) {
+    add(text);
+    if let Some(view) = specifier_view(text) {
         add(&view);
     }
     words
@@ -934,7 +935,8 @@ pub enum Resolution {
 }
 
 /// Extensions tried after the path itself, in the order of Node and TypeScript.
-const TRIED: [&str; 10] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "json", "d.ts"];
+const TRIED: [&str; 12] =
+    ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "json", "d.ts", "d.mts", "d.cts"];
 
 /// The TypeScript sources a `.js`-style import may mean.
 fn substitutes(ext: &str) -> &'static [&'static str] {
@@ -947,15 +949,35 @@ fn substitutes(ext: &str) -> &'static [&'static str] {
     }
 }
 
-/// The file a relative `spec` of `from_file` names, by the lookup of Node and TypeScript: the exact
-/// path, then the path with an extension (and a `.js` import as its TypeScript source), then, for a
-/// directory, its `index`. The first step that finds anything decides. Stripping extensions and `/index`
-/// from both sides, which an earlier version did, makes `./lib`, `./lib.ts`, `./lib.json` and
-/// `./lib/index.ts` one module and invents references.
+/// The file a relative `spec` of `from_file` names, with no `moduleSuffixes` (see [`resolve_with`]).
+#[cfg(test)]
 pub fn resolve(from_file: &str, spec: &str, probe: &mut dyn FnMut(&str) -> Probe) -> Resolution {
+    resolve_with(from_file, spec, &[], probe)
+}
+
+/// The file a relative `spec` of `from_file` names, by the lookup of Node and TypeScript: the exact
+/// path, then the path with an extension (and a `.js` import as its TypeScript source, then as its declaration file),
+/// then, for a directory, its `index`. The first step that finds anything decides. `suffixes` is the `moduleSuffixes`
+/// of the project, in order: each is tried before the next, at the place before the extension (`./Button` is
+/// `Button.ios.ts` before it is `Button.ts`). A `?` or `#` and what follows is no part of the path, as in a URL; if the
+/// path without it names nothing, the whole is tried as a file name. Stripping extensions and `/index` from both
+/// sides, which an earlier version did, makes `./lib`, `./lib.ts`, `./lib.json` and `./lib/index.ts` one module and
+/// invents references.
+pub fn resolve_with(
+    from_file: &str,
+    spec: &str,
+    suffixes: &[String],
+    probe: &mut dyn FnMut(&str) -> Probe,
+) -> Resolution {
     let relative = spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../");
     if !relative {
         return Resolution::Bare;
+    }
+    if let Some(at) = spec.find(['?', '#']) {
+        let stripped = resolve_with(from_file, &spec[..at], suffixes, probe);
+        if stripped != Resolution::Missing {
+            return stripped;
+        }
     }
     let mut parts: Vec<&str> = from_file.split('/').collect();
     parts.pop();
@@ -977,34 +999,73 @@ pub fn resolve(from_file: &str, spec: &str, probe: &mut dyn FnMut(&str) -> Probe
         1 => Some(Resolution::File(found.into_iter().next().unwrap_or_default())),
         _ => Some(Resolution::Ambiguous(found)),
     };
+    let suffixes: Vec<&str> =
+        if suffixes.is_empty() { vec![""] } else { suffixes.iter().map(String::as_str).collect() };
     let names_directory = spec.ends_with('/') || spec.ends_with("..") || spec == ".";
     if !names_directory && !base.is_empty() {
-        let mut found = Vec::new();
-        if probe(&base) == Probe::File {
-            found.push(base.clone());
-        }
-        if let Some((stem, ext)) = base.rsplit_once('.') {
-            found.extend(
-                substitutes(ext).iter().map(|e| format!("{stem}.{e}")).filter(|p| probe(p) == Probe::File),
-            );
-        }
-        if let Some(done) = only_one(found) {
-            return done;
-        }
-        let with_extension =
-            TRIED.iter().map(|e| format!("{base}.{e}")).filter(|p| probe(p) == Probe::File).collect();
-        if let Some(done) = only_one(with_extension) {
-            return done;
+        for suffix in &suffixes {
+            let mut found = Vec::new();
+            let split = base.rsplit_once('.');
+            // The suffix goes before the extension.
+            let with_suffix = |tail: &str| match split {
+                Some((stem, ext)) if tail.is_empty() => format!("{stem}{suffix}.{ext}"),
+                _ => format!("{base}{suffix}{tail}"),
+            };
+            if probe(&with_suffix("")) == Probe::File {
+                found.push(with_suffix(""));
+            }
+            if let Some((stem, ext)) = split {
+                found.extend(
+                    substitutes(ext)
+                        .iter()
+                        .map(|e| format!("{stem}{suffix}.{e}"))
+                        .filter(|p| probe(p) == Probe::File),
+                );
+            }
+            if let Some(done) = only_one(found) {
+                return done;
+            }
+            let with_extension = TRIED
+                .iter()
+                .map(|e| format!("{base}{suffix}.{e}"))
+                .filter(|p| probe(p) == Probe::File)
+                .collect();
+            if let Some(done) = only_one(with_extension) {
+                return done;
+            }
+            // The declaration of a file that is not a script: `X.d.css.ts` for `X.css`, and `X.d.ts` for `X.js`.
+            let mut declared = Vec::new();
+            if let Some((stem, ext)) = split {
+                for tail in ["ts", "mts", "cts"] {
+                    declared.push(format!("{stem}{suffix}.d.{ext}.{tail}"));
+                }
+                let declaration = match ext {
+                    "js" => Some("d.ts"),
+                    "mjs" => Some("d.mts"),
+                    "cjs" => Some("d.cts"),
+                    _ => None,
+                };
+                declared.extend(declaration.map(|d| format!("{stem}{suffix}.{d}")));
+            }
+            let declared = declared.into_iter().filter(|p| probe(p) == Probe::File).collect();
+            if let Some(done) = only_one(declared) {
+                return done;
+            }
         }
     }
     if base.is_empty() || probe(&base) == Probe::Dir {
         if probe(&joined("package.json")) == Probe::File {
             return Resolution::Unknown;
         }
-        let index =
-            TRIED.iter().map(|e| joined(&format!("index.{e}"))).filter(|p| probe(p) == Probe::File).collect();
-        if let Some(done) = only_one(index) {
-            return done;
+        for suffix in &suffixes {
+            let index = TRIED
+                .iter()
+                .map(|e| joined(&format!("index{suffix}.{e}")))
+                .filter(|p| probe(p) == Probe::File)
+                .collect();
+            if let Some(done) = only_one(index) {
+                return done;
+            }
         }
     }
     Resolution::Missing

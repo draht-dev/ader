@@ -40,7 +40,7 @@ mod script;
 mod tests;
 pub mod worker;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{Read, Write};
@@ -59,7 +59,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use self::graph::{address, FileEdgeKind, Graph, Reference};
 use self::script::{
-    fold, is_script, resolve, DeclaredExport, Import, Probe, Reexport, Resolution, Source as Script,
+    fold, is_script, resolve_with, DeclaredExport, Import, Probe, Reexport, Resolution, Source as Script,
 };
 use self::worker::{Cache, HoldAt, Pool};
 use crate::args::{Args, Spec};
@@ -510,6 +510,13 @@ struct Index {
     /// The files among `unparsed` that may name any file: they spell a package name of the project, or a path
     /// that ends in dots.
     failed_always: Vec<String>,
+    /// Relative specifiers that name no file the scan can find: `(importer, specifier)`. Each may name a file by its
+    /// words (see `unresolved_words`).
+    unresolved_paths: Vec<(String, String)>,
+    /// For each folded word of those specifiers, the places in `unresolved_paths` of those that spell it, and the
+    /// words of each.
+    unresolved_words: HashMap<String, Vec<u32>>,
+    unresolved_spelled: Vec<HashSet<String>>,
     /// The `moduleSuffixes` of the project (see `Aliases::suffixes`).
     suffixes: Vec<String>,
     /// Statements of a package or alias that could be a file of the project: `(file, line)`.
@@ -1535,7 +1542,7 @@ impl CodeProvider {
             let mut add = |spec: &str, line: u32, usage: Use, opaque: bool| {
                 let found = resolved
                     .entry((dir.clone(), spec.to_owned()))
-                    .or_insert_with(|| resolve(file, spec, &mut probe))
+                    .or_insert_with(|| resolve_with(file, spec, &aliases.suffixes, &mut probe))
                     .clone();
                 match found {
                     Resolution::File(target) => {
@@ -1555,6 +1562,10 @@ impl CodeProvider {
                         index.linkable.insert(file.clone());
                         if opaque {
                             index.unresolved.insert(file.clone());
+                        }
+                        // A relative path that names nothing may still name a file by its words.
+                        if found == Resolution::Missing {
+                            index.unresolved_paths.push((file.clone(), spec.to_owned()));
                         }
                     }
                     Resolution::Bare => {
@@ -1588,6 +1599,15 @@ impl CodeProvider {
         index.resolved = resolved;
         index.look_up();
         index.suffixes = aliases.suffixes.clone();
+        index.unresolved_paths.sort();
+        index.unresolved_paths.dedup();
+        for (n, (_, spec)) in index.unresolved_paths.iter().enumerate() {
+            let words: HashSet<String> = name_words(spec).into_iter().collect();
+            for word in &words {
+                index.unresolved_words.entry(word.clone()).or_default().push(n as u32);
+            }
+            index.unresolved_spelled.push(words);
+        }
         index.failed = index.unparsed.iter().cloned().collect();
         for (n, failed) in index.failed.iter().enumerate() {
             let Some(source) = index.by_file.get(failed).map(|at| &index.scripts[*at].1) else { continue };
@@ -1672,6 +1692,22 @@ impl CodeProvider {
                 found.entry(failed.clone()).or_default().insert("importer_unparsed");
             }
             for words in import_names(target, &index.suffixes) {
+                // A relative specifier that names no file, and spells this one's name: it may be a way to it.
+                let places: Vec<u32> = if words.is_empty() {
+                    (0..index.unresolved_paths.len() as u32).collect()
+                } else {
+                    let lists: Option<Vec<&Vec<u32>>> =
+                        words.iter().map(|w| index.unresolved_words.get(w.as_str())).collect();
+                    lists.and_then(|l| l.into_iter().min_by_key(|l| l.len())).cloned().unwrap_or_default()
+                };
+                for n in places {
+                    let (importer, _) = &index.unresolved_paths[n as usize];
+                    if importer != target
+                        && words.iter().all(|w| index.unresolved_spelled[n as usize].contains(w))
+                    {
+                        found.entry(importer.clone()).or_default().insert("unresolved_import");
+                    }
+                }
                 // Looked for through the word that fewest of them spell; a name of no words is spelled by all.
                 let candidates: Vec<u32> = if words.is_empty() {
                     (0..index.failed.len() as u32).collect()
