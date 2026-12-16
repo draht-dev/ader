@@ -348,7 +348,8 @@ node "$KIT/lib/check-cache.mjs" "$T/auto-hash.jsonl" > /dev/null; check "c1 auto
 # Credentials never reach stderr or the session log. The mock echoes the key where the provider would print server text:
 # as an unknown finish/stop reason, and inside a longer word of a 401 message (a key of 17 characters).
 for SM in anthropic/claude-haiku-5-5:low openrouter/anthropic/claude-haiku-5-5:low; do
-  SMODEL=$SM SKEY=review-secret-0123456789 MOCK_ECHO=review-secret-0123456789 scenario badfinish ader
+  # The turn ends in an error: the call records cannot show every request, so run.sh stops (exit 2).
+  EXPECT_RC=2 SMODEL=$SM SKEY=review-secret-0123456789 MOCK_ECHO=review-secret-0123456789 scenario badfinish ader
   check "badfinish $SM: the unknown reason is a placeholder in stderr, stdout and the session log" "$(grep -rc 'review-secret' "$R" "$WD/.ader" | grep -vc ':0$')/$(grep -c 'unexpected stop reason `<unrecognized>`' "$R/$TASK.ader.1.err")" "0/1"
   # The 401 answer carries no usage: the run is an unknown bill (BUDGET STOP, exit 2), not a free one.
   EXPECT_RC=2 SMODEL=$SM SKEY=abcxyz-0123456789 scenario auth401 ader
@@ -369,9 +370,9 @@ done
 SMODEL=anthropic/claude-haiku-5-5:low EXPECT_RC=4 scenario nousage ader
 check "anthropic nousage: the tool call runs no script and the run stops closed" "$(grep '"type":"summary"' "$R/$TASK.ader.1.jsonl" | node -pe 'const l=JSON.parse(require("fs").readFileSync(0));[l.scripts,l.exit,l.unmetered_calls].join(" ")')" "0 budget_exceeded 1"
 # A stream that breaks after output and before usage is billed in an unknown amount: the dollar guard stops the paid runs.
-SMODEL=openrouter/anthropic/claude-haiku-5-5:low EXPECT_RC=4 scenario cutoff ader
+SMODEL=openrouter/anthropic/claude-haiku-5-5:low EXPECT_RC=2 scenario cutoff ader
 check "cutoff: the interrupted call is booked with an unknown cost" "$(grep '"type":"summary"' "$R/$TASK.ader.1.jsonl" | node -pe 'const l=JSON.parse(require("fs").readFileSync(0));JSON.stringify([l.calls,l.cost_known,l.cost_usd])')" "[1,false,null]"
-check "cutoff: run.sh refuses further runs without ALLOW_UNMETERED_COST=1" "$(grep -c 'UNMETERED STOP' "$R/../../run.log")" 1
+check "cutoff: the session ended in an error, so run.sh stops (BUDGET STOP, exit 2)" "$(grep -c '^BUDGET STOP' "$R/../../run.log")" 1
 unset SMODEL
 
 # lib/metrics-ader.mjs fails closed: a file that is not an ader session log is an error, never a known cost of zero. Hand-made logs.
