@@ -315,13 +315,16 @@ impl ByteMasker {
         let held = &self.pending;
         let mut runs = self.redactor.byte_ranges(held);
         if let Some(n) = self.covered {
-            match runs.first_mut() {
-                Some(first) if first.start <= n => {
-                    first.start = 0;
-                    first.end = first.end.max(n);
+            // The carried prefix joins every range it covers or touches, not just the first.
+            runs.insert(0, 0..n);
+            let mut merged: Vec<Range<usize>> = Vec::with_capacity(runs.len());
+            for run in runs {
+                match merged.last_mut() {
+                    Some(last) if run.start <= last.end => last.end = last.end.max(run.end),
+                    _ => merged.push(run),
                 }
-                _ => runs.insert(0, 0..n),
             }
+            runs = merged;
         }
         let mut out = Vec::with_capacity(cut);
         let mut pos = 0;
@@ -748,6 +751,80 @@ mod credential_tests {
                 out.extend(mask.push(&input.as_bytes()[second..]));
                 out.extend(mask.finish());
                 assert_eq!(String::from_utf8(out).unwrap(), whole, "splits {first} {second}");
+            }
+        }
+    }
+
+    fn stream_at(r: &Redactor, input: &[u8], cuts: &[usize]) -> Vec<u8> {
+        let mut mask = ByteMasker::new(r);
+        let mut out = Vec::new();
+        let mut from = 0;
+        for &c in cuts {
+            out.extend(mask.push(&input[from..c]));
+            from = c;
+        }
+        out.extend(mask.push(&input[from..]));
+        out.extend(mask.finish());
+        out
+    }
+
+    #[test]
+    fn a_carried_run_merges_with_every_range_it_covers_or_touches() {
+        // The carried prefix of one secret reaches over later matches of the others.
+        let a = "a".repeat(16);
+        let r = Redactor::new([a.clone(), format!("z{a}X{a}"), format!("{a}X{a}y")]);
+        let input = format!("z{a}X{a}");
+        let whole = r.redact_str(&input).into_owned();
+        for cut in 0..=input.len() {
+            let out = stream_at(&r, input.as_bytes(), &[cut]);
+            assert_eq!(String::from_utf8(out).unwrap(), whole, "cut {cut}");
+        }
+    }
+
+    /// Random sets of overlapping secrets and short streams, every way of cutting each stream in
+    /// three: nothing panics, no secret byte is left, and the result is the one-shot redaction.
+    #[test]
+    fn streaming_equals_one_shot_for_overlapping_secrets_at_every_chunking() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let block = "a".repeat(MIN_CREDENTIAL_BYTES);
+        let piece = |n: usize| match n {
+            0 | 1 => block.clone(),
+            2 => "X".to_owned(),
+            3 => "z".to_owned(),
+            4 => "y".to_owned(),
+            _ => "a".repeat(1 + n % 7),
+        };
+        for _ in 0..300 {
+            let count = 1 + next(4);
+            let secrets: Vec<String> = (0..count)
+                .map(|_| {
+                    let mut secret = block.clone();
+                    for _ in 0..next(4) {
+                        let at = next(2) * secret.len();
+                        secret.insert_str(at, &piece(next(5)));
+                    }
+                    secret
+                })
+                .collect();
+            let r = Redactor::new(secrets.clone());
+            // Half of the pieces are whole secrets, so matches abut and overlap.
+            let input: String = (0..2 + next(3))
+                .map(|_| if next(2) == 0 { secrets[next(secrets.len())].clone() } else { piece(next(9)) })
+                .collect();
+            let whole = r.redact_str(&input).into_owned();
+            assert!(!secrets.iter().any(|s| whole.contains(s.as_str())));
+            for first in 0..=input.len() {
+                for second in first..=input.len() {
+                    let out = stream_at(&r, input.as_bytes(), &[first, second]);
+                    let out = String::from_utf8(out).unwrap();
+                    assert_eq!(out, whole, "{secrets:?} {input} cuts {first} {second}");
+                }
             }
         }
     }
