@@ -71,6 +71,7 @@ pub const PROTOCOL_WORDS: &[&str] = &[
     "discarded_changes",
     "eager_input_streaming",
     "enforced_spend_limit_reached",
+    "events_truncated",
     "exclusiveMaximum",
     "exclusiveMinimum",
     "google-gemini-v1",
