@@ -30,20 +30,24 @@
 //! text, the text. Worker to parent: `u64` number, `u64` hash, `u64` length, that many bytes of JSON
 //! ([`Source`] without the counts nobody asks for).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use ader_engine::{CallContext, HostError};
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
+use rustix::io::Errno;
 use rustix::process::{kill_process_group, Pid, Signal};
 
 use super::script::Source;
@@ -56,8 +60,6 @@ const HELLO: &[u8; 8] = b"ADERCP02";
 const WORKER_STACK: usize = 256 << 20;
 /// How many files in a row may kill a worker before the call is given up.
 const CRASHES_IN_A_ROW: u32 = 3;
-/// The longest answer taken from a worker.
-const MAX_ANSWER: u64 = 1 << 30;
 /// How often a waiting call looks at its deadline and at cancellation.
 const POLL: Duration = Duration::from_millis(10);
 /// How many files that killed a worker are remembered.
@@ -77,6 +79,10 @@ enum Fault {
     Duplicate,
     /// A file that says `CRASH_ME` ends the process.
     Marker,
+    /// Every answer has the right number and hash and a body that is not JSON.
+    BadJson,
+    /// Every answer has the right number and hash and a length no answer has.
+    Oversized,
 }
 
 /// Runs the worker if the first argument asks for it. Call it first in `main`, with the sandbox's.
@@ -96,6 +102,8 @@ where
     let fault = match args.last().and_then(|a| a.to_str()) {
         Some("duplicate") => Fault::Duplicate,
         Some("marker") => Fault::Marker,
+        Some("badjson") => Fault::BadJson,
+        Some("oversized") => Fault::Oversized,
         _ => Fault::None,
     };
     run(args, fault)
@@ -128,11 +136,23 @@ fn serve(fault: Fault) -> bool {
         }
         let mut source = Source::analyse(&request.path, &request.text);
         source.keep_only_what_is_asked();
-        let Ok(bytes) = serde_json::to_vec(&source) else { return false };
+        let Ok(mut bytes) = serde_json::to_vec(&source) else { return false };
+        let mut length = bytes.len() as u64;
+        match fault {
+            Fault::BadJson => {
+                bytes = b"nope".to_vec();
+                length = 4;
+            }
+            Fault::Oversized => {
+                bytes.clear();
+                length = u64::MAX >> 8;
+            }
+            _ => {}
+        }
         let mut frame = Vec::with_capacity(bytes.len() + 24);
         frame.extend_from_slice(&request.number.to_le_bytes());
         frame.extend_from_slice(&hash_of(request.text.as_bytes()).to_le_bytes());
-        frame.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        frame.extend_from_slice(&length.to_le_bytes());
         frame.extend_from_slice(&bytes);
         let times = if fault == Fault::Duplicate { 2 } else { 1 };
         for _ in 0..times {
@@ -181,7 +201,13 @@ fn read_request(input: &mut impl Read) -> io::Result<Option<Request>> {
 
 enum Reply {
     Hello,
-    Done { number: u64, hash: u64, bytes: Vec<u8> },
+    Done {
+        number: u64,
+        hash: u64,
+        bytes: Vec<u8>,
+    },
+    /// An answer no worker that works gives: a length over the limit. Not a property of the file.
+    Bad,
     Died,
 }
 
@@ -193,11 +219,88 @@ struct Job {
 }
 
 /// Ends a worker and everything it started: it has a process group of its own, so a grandchild that holds
-/// its pipes cannot outlive it (unless it leaves the group: then it keeps the pipes, and the thread that
-/// reads them, until it exits).
+/// its pipes cannot outlive it. One that leaves the group lives on, holding the other ends of the pipes, but
+/// the threads and descriptors of ader's ends are released (see [`Worker::end`]).
 fn kill_group(pid: u32) {
     if let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
         let _ = kill_process_group(pid, Signal::KILL);
+    }
+}
+
+/// The longest answer taken for a file of `text` bytes. An answer lists names and lines, a few dozen bytes for
+/// each declaration, and a declaration takes at least four bytes of text; the length of the text is bounded by
+/// `budget.max_file_kb`, so the limit is too, and it is far below what a helper could claim.
+fn answer_limit(text: usize) -> u64 {
+    32 * text as u64 + (1 << 20)
+}
+
+/// The pipes are read and written without ever waiting for good: a thread that waits on a pipe that an escaped
+/// descendant holds open would never end. They are polled, and given up when `stop` is set.
+fn nonblocking(fd: &impl AsFd) -> io::Result<()> {
+    let flags = fcntl_getfl(fd)?;
+    fcntl_setfl(fd, flags | OFlags::NONBLOCK)?;
+    Ok(())
+}
+
+fn ready(fd: &impl AsFd, events: PollFlags, stop: &AtomicBool) -> io::Result<()> {
+    let tick = Timespec { tv_sec: 0, tv_nsec: 50_000_000 };
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err(io::Error::other("worker ended"));
+        }
+        match poll(&mut [PollFd::new(fd, events)], Some(&tick)) {
+            Ok(0) | Err(Errno::INTR) => {}
+            Ok(_) => return Ok(()),
+            Err(why) => return Err(why.into()),
+        }
+    }
+}
+
+fn read_exact_until<F: AsFd>(fd: &F, mut buf: &mut [u8], stop: &AtomicBool) -> io::Result<()> {
+    while !buf.is_empty() {
+        match rustix::io::read(fd, &mut *buf) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => buf = &mut buf[n..],
+            Err(Errno::AGAIN) => ready(fd, PollFlags::IN, stop)?,
+            Err(Errno::INTR) => {}
+            Err(why) => return Err(why.into()),
+        }
+    }
+    Ok(())
+}
+
+fn write_all_until<F: AsFd>(fd: &F, mut buf: &[u8], stop: &AtomicBool) -> io::Result<()> {
+    while !buf.is_empty() {
+        match rustix::io::write(fd, buf) {
+            Ok(n) => buf = &buf[n..],
+            Err(Errno::AGAIN) => ready(fd, PollFlags::OUT, stop)?,
+            Err(Errno::INTR) => {}
+            Err(why) => return Err(why.into()),
+        }
+    }
+    Ok(())
+}
+
+fn read_u64_until<F: AsFd>(fd: &F, stop: &AtomicBool) -> io::Result<u64> {
+    let mut bytes = [0u8; 8];
+    read_exact_until(fd, &mut bytes, stop)?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+/// Tells a reader or writer that sends a reply that nobody is left to take it, unless `stop` ends first.
+fn send_until(replies: &SyncSender<Reply>, mut reply: Reply, stop: &AtomicBool) -> bool {
+    loop {
+        match replies.try_send(reply) {
+            Ok(()) => return true,
+            Err(TrySendError::Disconnected(_)) => return false,
+            Err(TrySendError::Full(back)) => {
+                if stop.load(Ordering::Relaxed) {
+                    return false;
+                }
+                reply = back;
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
     }
 }
 
@@ -207,6 +310,10 @@ struct Worker {
     jobs: Sender<Job>,
     replies: Receiver<Reply>,
     next: u64,
+    /// The longest answer the reader takes, for the request in flight.
+    limit: Arc<AtomicU64>,
+    /// Set when the worker is ended: the threads give up the pipes.
+    stop: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -222,72 +329,80 @@ impl Worker {
             .process_group(0)
             .spawn()?;
         last.store(child.id(), Ordering::Relaxed);
-        let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             Self::bury(&mut child);
             return Err(io::Error::other("no pipes"));
         };
+        if let Err(why) = nonblocking(&stdin).and_then(|()| nonblocking(&stdout)) {
+            Self::bury(&mut child);
+            return Err(why);
+        }
         let (jobs, queue) = mpsc::channel::<Job>();
         // A few answers may wait; beyond that the reader waits for the parent, which is always reading when it
         // waits for an answer.
         let (reply, replies) = mpsc::sync_channel::<Reply>(4);
         let failures = reply.clone();
+        let limit = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (reading, writing) = (Arc::clone(&limit), Arc::clone(&stop));
         let reader = if inject {
             Err(io::Error::other("injected failure"))
         } else {
+            let stop = Arc::clone(&stop);
             thread::Builder::new().name("code-parse-read".into()).spawn(move || {
                 let mut hello = [0u8; 8];
-                if stdout.read_exact(&mut hello).is_err() || &hello != HELLO {
-                    let _ = reply.send(Reply::Died);
+                if read_exact_until(&stdout, &mut hello, &stop).is_err() || &hello != HELLO {
+                    send_until(&reply, Reply::Died, &stop);
                     return;
                 }
-                if reply.send(Reply::Hello).is_err() {
+                if !send_until(&reply, Reply::Hello, &stop) {
                     return;
                 }
                 loop {
                     let answer = (|| -> io::Result<Reply> {
-                        let number = read_u64(&mut stdout)?;
-                        let hash = read_u64(&mut stdout)?;
-                        let length = read_u64(&mut stdout)?;
-                        if length > MAX_ANSWER {
-                            return Err(io::Error::other("answer too long"));
+                        let number = read_u64_until(&stdout, &stop)?;
+                        let hash = read_u64_until(&stdout, &stop)?;
+                        let length = read_u64_until(&stdout, &stop)?;
+                        if length > reading.load(Ordering::Relaxed) {
+                            return Ok(Reply::Bad);
                         }
                         let mut bytes = vec![0; length as usize];
-                        stdout.read_exact(&mut bytes)?;
+                        read_exact_until(&stdout, &mut bytes, &stop)?;
                         Ok(Reply::Done { number, hash, bytes })
                     })()
                     .unwrap_or(Reply::Died);
-                    let died = matches!(answer, Reply::Died);
-                    if reply.send(answer).is_err() || died {
+                    let last = matches!(answer, Reply::Died | Reply::Bad);
+                    if !send_until(&reply, answer, &stop) || last {
                         return;
                     }
                 }
             })
         };
         let writer = reader.and_then(|_| {
+            let failures = failures;
             thread::Builder::new().name("code-parse-write".into()).spawn(move || {
                 for job in queue {
-                    let sent = (|| -> io::Result<()> {
-                        stdin.write_all(&job.number.to_le_bytes())?;
-                        stdin.write_all(&job.hash.to_le_bytes())?;
-                        stdin.write_all(&(job.path.len() as u32).to_le_bytes())?;
-                        stdin.write_all(job.path.as_bytes())?;
-                        stdin.write_all(&(job.text.len() as u64).to_le_bytes())?;
-                        stdin.write_all(job.text.as_bytes())?;
-                        stdin.flush()
-                    })();
+                    let mut frame = Vec::with_capacity(job.text.len() + job.path.len() + 28);
+                    frame.extend_from_slice(&job.number.to_le_bytes());
+                    frame.extend_from_slice(&job.hash.to_le_bytes());
+                    frame.extend_from_slice(&(job.path.len() as u32).to_le_bytes());
+                    frame.extend_from_slice(job.path.as_bytes());
+                    frame.extend_from_slice(&(job.text.len() as u64).to_le_bytes());
+                    frame.extend_from_slice(job.text.as_bytes());
+                    let sent = write_all_until(&stdin, &frame, &writing);
                     if sent.is_err() {
-                        let _ = failures.send(Reply::Died);
+                        send_until(&failures, Reply::Died, &writing);
                         return;
                     }
                 }
             })
         });
         if let Err(why) = writer {
-            // The reader, if it was started, ends with the pipe.
+            stop.store(true, Ordering::Relaxed);
             Self::bury(&mut child);
             return Err(why);
         }
-        Ok(Self { child, jobs, replies, next: 1 })
+        Ok(Self { child, jobs, replies, next: 1, limit, stop })
     }
 
     fn bury(child: &mut Child) {
@@ -311,9 +426,11 @@ impl Worker {
         }
     }
 
-    /// Kills the worker and what it started and reaps it. The thread that talked to it ends by itself when its
-    /// pipes do, and is not waited for: a process that got out of the group could keep them open.
+    /// Kills the worker and what it started in its group and reaps it. The threads that talk to it give up their
+    /// ends of the pipes within a tick, whoever else holds the other ends: a descendant that left the group keeps
+    /// running, and nothing of ader's is held for it.
     fn end(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
         Self::bury(&mut self.child);
     }
 }
@@ -374,6 +491,9 @@ enum Claim {
 thread_local! {
     /// Files in a row that killed a worker, in the call that runs on this thread.
     static CRASHES: Cell<u32> = const { Cell::new(0) };
+    /// What workers that answered wrongly made of files, in the call that runs on this thread: a result that says
+    /// nothing of its file stays with the call that got it, and no cache, index or memory outside it holds one.
+    static LOCAL: RefCell<HashMap<Key, Arc<Source>>> = RefCell::new(HashMap::new());
 }
 
 /// Reads files, in a worker process of its own when it has the helper to start one.
@@ -441,6 +561,7 @@ impl Pool {
     pub fn lease(&self) -> Lease<'_> {
         *self.active.lock().unwrap_or_else(PoisonError::into_inner) += 1;
         CRASHES.set(0);
+        LOCAL.with_borrow_mut(HashMap::clear);
         Lease(self)
     }
 
@@ -526,6 +647,9 @@ impl Pool {
             return Ok(source);
         };
         let key = (path.to_owned(), hash_of(text.as_bytes()));
+        if let Some(local) = LOCAL.with_borrow(|results| results.get(&key).cloned()) {
+            return Ok(local);
+        }
         loop {
             let slot = match self.claim(&key, cache) {
                 Claim::Known(source) => return Ok(source),
@@ -538,6 +662,12 @@ impl Pool {
             let led = self.lead(helper, path, text, key.1, ctx);
             let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
             let (outcome, result) = match led {
+                // Not published, not remembered and not handed to the calls that wait: they read the file
+                // themselves, with a worker of their own.
+                Ok((source, _)) if source.transient => {
+                    LOCAL.with_borrow_mut(|results| results.insert(key.clone(), Arc::clone(&source)));
+                    (None, Ok(source))
+                }
                 Ok((source, remember)) => {
                     if remember {
                         Self::remember(&mut shared, &key, &source);
@@ -546,6 +676,8 @@ impl Pool {
                     (cache.publish)(&source);
                     (Some(Arc::clone(&source)), Ok(source))
                 }
+                // A failure of the call (its deadline, no worker to start) is not the file's: the claim is let go and
+                // whoever waits for the file reads it for itself. An error of the file is shared (see above).
                 Err((failure, failed)) => {
                     if let Some(failed) = failed {
                         Self::remember(&mut shared, &key, &failed);
@@ -606,15 +738,19 @@ impl Pool {
         let number = worker.next;
         worker.next += 1;
         self.requests.fetch_add(1, Ordering::Relaxed);
+        worker.limit.store(answer_limit(text.len()), Ordering::Relaxed);
         let job = Job { number, hash, path: path.to_owned(), text: text.to_owned() };
         let reply = if worker.jobs.send(job).is_ok() { worker.wait(ctx) } else { Ok(Reply::Died) };
         // What the file is as far as the worker says; `None` when the worker died or lied.
         let (decoded, protocol_error) = match reply {
             Ok(Reply::Done { number: n, hash: h, bytes }) if n == number && h == hash => {
-                (serde_json::from_slice::<Source>(&bytes).ok(), false)
+                let source = serde_json::from_slice::<Source>(&bytes).ok();
+                // Text that is not an answer is the helper's fault, as an answer for another request is.
+                let wrong = source.is_none();
+                (source, wrong)
             }
-            // An answer for another request is the helper's fault, not a property of the file.
-            Ok(Reply::Done { .. }) => (None, true),
+            Ok(Reply::Done { .. } | Reply::Bad) => (None, true),
+            // The worker died on the file, or before it was asked: that is what is remembered.
             Ok(_) => (None, false),
             Err(stop) => {
                 if let Some(worker) = guard.take() {

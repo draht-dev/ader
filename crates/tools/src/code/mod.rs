@@ -46,7 +46,7 @@ use std::hash::{DefaultHasher, Hasher};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -416,11 +416,57 @@ struct Index {
     /// The places in `scripts` of the files in `linkable`, and of those with a string of dots and slashes only:
     /// who may reach any file.
     anywhere: Vec<usize>,
+    /// `counting`, by name: worked out when a name is first looked for.
+    counted: Mutex<HashMap<Box<str>, Arc<Vec<usize>>>>,
     /// What each module specifier of a directory resolves to, as the statements of its files used them.
     resolved: HashMap<(String, String), Resolution>,
 }
 
 impl Index {
+    /// The places in `scripts`, ascending, of the files that spell `name` and that the name guard can count: not
+    /// those that bind it themselves and say nothing else of it (no import or re-export names it), since for them
+    /// `Reach::clears` is whether the graph defines the name there, whoever reaches them. Those are most of the
+    /// files that spell a name that every module declares, and are never looked at.
+    fn counting(&self, graph: &Graph, name: &str) -> Arc<Vec<usize>> {
+        let mut counted = self.counted.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(found) = counted.get(name) {
+            return Arc::clone(found);
+        }
+        let touched = |source: &Script| {
+            source.imports.iter().any(|i| {
+                i.default_local.as_deref() == Some(name)
+                    || i.names.iter().any(|(imported, local)| imported == name || local == name)
+            }) || source.reexports.iter().any(|r| r.names.iter().any(|(imported, _)| imported == name))
+        };
+        let found: Vec<usize> = self
+            .mentions
+            .get(name)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|at| {
+                let (file, source) = &self.scripts[*at];
+                touched(source) || graph.lookup(&address(file, name)).is_empty()
+            })
+            .collect();
+        let found = Arc::new(found);
+        counted.insert(name.into(), Arc::clone(&found));
+        found
+    }
+
+    /// Builds what finds a script by its file and by the words it spells, once `scripts` and `linkable` are final.
+    fn look_up(&mut self) {
+        for (at, (file, source)) in self.scripts.iter().enumerate() {
+            self.by_file.insert(file.clone(), at);
+            if self.linkable.contains(file) || source.has_dotted_specifier() {
+                self.anywhere.push(at);
+            }
+            for word in source.words() {
+                self.mentions.entry(word.into()).or_default().push(at);
+            }
+        }
+    }
+
     fn uses_of<'a>(&'a self, file: &'a str) -> impl Iterator<Item = &'a (String, Use)> {
         self.by_target.get(file).into_iter().flatten().filter(move |(importer, _)| importer != file)
     }
@@ -496,6 +542,10 @@ impl Reach {
         let mut found: Vec<usize> = index.anywhere.clone();
         found.extend(self.importers.iter().filter_map(|file| index.by_file.get(file)));
         for words in &self.stems {
+            // A stem without words (`---.ts`) is spelled by every file, as the predicate has it.
+            if words.is_empty() {
+                return (0..index.scripts.len()).collect();
+            }
             // Files that spell every word of the stem, starting from the word that fewest files spell.
             let lists: Option<Vec<&Vec<usize>>> =
                 words.iter().map(|w| index.mentions.get(w.as_str())).collect();
@@ -618,9 +668,6 @@ struct Loaded {
     seen: Mutex<Seen>,
     /// The graph files that the last check found as the graph saw them, which a read may seal.
     clean: Mutex<BTreeSet<String>>,
-    /// Whether `sources` or `index` hold what a worker that answered wrongly made of a file: the next call forgets
-    /// it, since it says nothing of the file.
-    transient: AtomicBool,
 }
 
 /// What is not covered by the answers of a call: script files it has not seen.
@@ -845,7 +892,6 @@ impl CodeProvider {
             baseline: Mutex::new(None),
             seen: Mutex::new(self.read_seen((bytes.len() as u64, modified))),
             clean: Mutex::default(),
-            transient: AtomicBool::new(false),
         });
         *slot = Some(Arc::clone(&loaded));
         Ok(loaded)
@@ -1227,9 +1273,6 @@ impl CodeProvider {
         }
         let lookup = || loaded.sources.lock().unwrap_or_else(PoisonError::into_inner).get(file).cloned();
         let publish = |parsed: &Arc<Script>| {
-            if parsed.transient {
-                loaded.transient.store(true, Ordering::Relaxed);
-            }
             loaded
                 .sources
                 .lock()
@@ -1262,9 +1305,11 @@ impl CodeProvider {
         };
         let mut resolved: HashMap<(String, String), Resolution> = HashMap::new();
         let mut index = Index::default();
+        let mut transient = false;
         for file in loaded.graph.files.iter().filter(|f| is_script(f)) {
             due(ctx)?;
             let source = self.source(loaded, ctx, file)?;
+            transient |= source.transient;
             let dir = file.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
             // `opaque`: a statement that can take the default export or any export of a module.
             let mut add = |spec: &str, line: u32, usage: Use, opaque: bool| {
@@ -1321,15 +1366,7 @@ impl CodeProvider {
             index.scripts.push((file.clone(), source));
         }
         index.resolved = resolved;
-        for (at, (file, source)) in index.scripts.iter().enumerate() {
-            index.by_file.insert(file.clone(), at);
-            if index.linkable.contains(file) || source.has_dotted_specifier() {
-                index.anywhere.push(at);
-            }
-            for word in source.words() {
-                index.mentions.entry(word.into()).or_default().push(at);
-            }
-        }
+        index.look_up();
         // The graph says that a file imports another at a line, and the statement there names a package that no
         // manifest or config here answers to now, and no statement of the importer names that file: what made the
         // edge is gone. Judged per statement, by the line the edge has: kg also links files by guesses of its own,
@@ -1358,7 +1395,11 @@ impl CodeProvider {
             ));
         }
         let index = Arc::new(index);
-        *loaded.index.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&index));
+        // An index that holds what a worker that answered wrongly made of a file is this call's alone: another
+        // call would take it for the file.
+        if !transient {
+            *loaded.index.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&index));
+        }
         Ok(index)
     }
 
@@ -1587,11 +1628,11 @@ impl CodeProvider {
         // few: the same files are found, in the same order.
         let mut reaching: Option<Vec<usize>> = None;
         for name in &checked {
-            let Some(spelling) = index.mentions.get(*name) else { continue };
-            let candidates: &[usize] = if spelling.len() > SPELLED_AT_MOST {
+            let counting = index.counting(graph, name);
+            let candidates: &[usize] = if counting.len() > SPELLED_AT_MOST {
                 reaching.get_or_insert_with(|| reach.reaching(index))
             } else {
-                spelling
+                &counting
             };
             for (n, at) in candidates.iter().enumerate() {
                 alive(ctx, n)?;
@@ -2046,14 +2087,6 @@ impl ToolProvider for CodeProvider {
         let a = Args::parse(spec, args)?;
         let _lease = self.parser.lease();
         let loaded = self.load()?;
-        if loaded.transient.swap(false, Ordering::Relaxed) {
-            loaded
-                .sources
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .retain(|_, parsed| !parsed.transient);
-            *loaded.index.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        }
         let result = self.answer(spec, &a, &loaded, ctx);
         self.persist(&loaded);
         result

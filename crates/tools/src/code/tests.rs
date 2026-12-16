@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 use ader_config::Config;
 use ader_engine::CallContext;
 
-use super::{CodeProvider, DEFAULT_GRAPH};
+use super::{stem_words, CodeProvider, Index, Reach, Script, DEFAULT_GRAPH};
 
 fn project(fixture: &str) -> tempfile::TempDir {
     let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/r2").join(fixture);
@@ -47,4 +47,70 @@ fn the_name_guard_stops_at_the_deadline() {
     let cancelled = CallContext { deadline: Instant::now() + Duration::from_secs(60), cancel: &stopped };
     let err = provider.exports(&loaded, &index, &cancelled, &seen.coverage, None, None).unwrap_err();
     assert!(err.message.contains("cancelled"), "{err:?}");
+}
+
+/// The files the name guard looks among are found from what reaches an export, not by asking every file; the
+/// two must name the same files for any file name, spelling and importer, empty stems included.
+#[test]
+fn the_files_found_as_reaching_are_those_the_predicate_lets_through() {
+    let names = [
+        "src/---.ts",
+        "src/123.ts",
+        "a/index.ts",
+        "index.ts",
+        "_.ts",
+        "$.ts",
+        "a-b.c.ts",
+        "日本.ts",
+        "ünï/index.ts",
+        "x/---/index.ts",
+        "plain.ts",
+        "Lib.ts",
+        "lib.ts",
+        "dir/日本/index.ts",
+        "9.ts",
+        "--/index.ts",
+    ];
+    let vocabulary = [
+        "lib", "Lib", "index", "a", "b", "c", "x", "123", "9", "日本", "ünï", "dir", "plain", "src", "_", "$",
+    ];
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move |bound: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        ((seed >> 33) as usize) % bound
+    };
+    for round in 0..200 {
+        let mut index = Index::default();
+        for name in names {
+            let mut text = String::new();
+            for _ in 0..next(6) {
+                text.push_str(&format!("const w{} = {};\n", next(3), vocabulary[next(vocabulary.len())]));
+            }
+            if next(8) == 0 {
+                text.push_str("const d = '../..';\n");
+            }
+            if next(8) == 0 {
+                index.linkable.insert(name.to_owned());
+            }
+            index.scripts.push((name.to_owned(), std::sync::Arc::new(Script::parse(name, &text))));
+        }
+        index.look_up();
+        for target in names {
+            let mut files = std::collections::BTreeSet::from([target.to_owned()]);
+            if next(3) == 0 {
+                files.insert(names[next(names.len())].to_owned());
+            }
+            let importers = names.iter().filter(|_| next(5) == 0).map(|n| (*n).to_owned()).collect();
+            let stems: Vec<Vec<String>> = files.iter().flat_map(|f| stem_words(f)).collect();
+            let reach = Reach { files, importers, stems };
+            let slow: Vec<usize> = index
+                .scripts
+                .iter()
+                .enumerate()
+                .filter(|(_, (other, source))| reach.may_be_reached_by(&index, other, source))
+                .map(|(at, _)| at)
+                .collect();
+            assert_eq!(reach.reaching(&index), slow, "round {round}, {target}, stems {:?}", reach.stems);
+        }
+    }
 }

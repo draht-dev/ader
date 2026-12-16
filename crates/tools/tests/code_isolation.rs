@@ -521,10 +521,15 @@ fn r8_healthy_files_that_calls_meet_at_once_are_parsed_exactly_once() {
 
 /// A helper that is the faulty worker while `flag` exists and the real one after.
 fn flagged(flag: &Path) -> (TempDir, String) {
+    flagged_as(flag, "duplicate")
+}
+
+/// [`flagged`] for any mode of the faulty worker.
+fn flagged_as(flag: &Path, mode: &str) -> (TempDir, String) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("helper.sh");
     let script = format!(
-        "#!/bin/sh\nif [ -e {} ]; then exec {FAULTY} \"$@\" duplicate; else exec {WORKER} \"$@\"; fi\n",
+        "#!/bin/sh\nif [ -e {} ]; then exec {FAULTY} \"$@\" {mode}; else exec {WORKER} \"$@\"; fi\n",
         flag.display()
     );
     fs::write(&path, script).unwrap();
@@ -596,12 +601,12 @@ fn r8_the_third_file_that_kills_a_worker_is_remembered_too() {
 }
 
 /// Files that all spell the same two names, which each exports.
-fn same_names(count: usize) -> TempDir {
+fn same_names(count: usize, tail: &str) -> TempDir {
     let files: Vec<(String, String)> = (0..count)
         .map(|i| {
             (
                 format!("m{i}.ts"),
-                format!("export const value = {i}\nexport function get() {{ return value }}\n"),
+                format!("export const value = {i}\nexport function get() {{ return value }}\n{tail}"),
             )
         })
         .collect();
@@ -631,7 +636,7 @@ fn same_names(count: usize) -> TempDir {
 
 #[test]
 fn r8_the_name_guard_does_not_read_every_file_that_spells_a_name_for_each_export() {
-    let dir = same_names(6000);
+    let dir = same_names(6000, "");
     let (host, _) = host(dir.path(), WORKER);
     call_in(&host, 300).unwrap();
     let started = Instant::now();
@@ -640,4 +645,181 @@ fn r8_the_name_guard_does_not_read_every_file_that_spells_a_name_for_each_export
     println!("warm call over 6000 files that spell the same names: {took:?}");
     assert_eq!(result["exports"].as_array().unwrap().len(), 12_000);
     assert!(took < Duration::from_secs(10), "{took:?}");
+}
+
+fn tool(name: &str) -> String {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|d| d.join(name))
+        .find(|p| p.exists())
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn status_of(result: &Value, symbol: &str) -> Value {
+    result["exports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["symbol"] == symbol)
+        .unwrap_or_else(|| panic!("{symbol} is not in {result}"))["status"]
+        .clone()
+}
+
+#[test]
+fn r9_a_transient_result_never_reaches_an_index_another_call_can_use() {
+    // `b.ts` uses `a.ts` through a namespace, so an index in which `b.ts` failed calls `a.ts:value` unused.
+    let files = vec![
+        ("a.ts".to_owned(), "export const value = 1\n".to_owned()),
+        (
+            "b.ts".to_owned(),
+            "export const value = 2\nimport * as ns from './a'\nconsole.log(ns.value)\n".to_owned(),
+        ),
+        ("c.ts".to_owned(), "export const value = 3\n".to_owned()),
+    ];
+    let dir = project(&files);
+    // The first worker answers `a.ts` and then twice; the second is slow to start, which is when the other call comes.
+    let scripts = tempfile::tempdir().unwrap();
+    let counter = scripts.path().join("started");
+    let helper = scripts.path().join("helper.sh");
+    fs::write(
+        &helper,
+        format!(
+            "#!/bin/sh\nif [ ! -e {c} ]; then : > {c}; exec {FAULTY} \"$@\" duplicate; fi\n{s} 1\nexec {WORKER} \"$@\"\n",
+            c = counter.display(),
+            s = tool("sleep")
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+    let (host, provider) = host(dir.path(), helper.to_str().unwrap());
+    let first = {
+        let host = host.clone();
+        thread::spawn(move || call_in(&host, 60))
+    };
+    let until = Instant::now() + Duration::from_secs(20);
+    while provider.parser_crashes() < 1 {
+        assert!(Instant::now() < until, "the first call never met the bad answer");
+        thread::sleep(Duration::from_millis(2));
+    }
+    // A call that gives up while the first still reads.
+    let cancel = AtomicBool::new(false);
+    let ctx = CallContext { deadline: Instant::now() + Duration::from_millis(100), cancel: &cancel };
+    assert!(host.call("code.exports", json!({}), &ctx).is_err());
+    first.join().unwrap().unwrap();
+    // Later healthy calls must see what `b.ts` really says, as a host that never met the bad answer does.
+    let (healthy, _) = self::host(dir.path(), WORKER);
+    let expected = call_in(&healthy, 60).unwrap();
+    assert_ne!(status_of(&expected, "a.ts:value"), json!("unreferenced"), "{expected}");
+    for _ in 0..2 {
+        let later = call_in(&host, 60).unwrap();
+        assert_eq!(later, expected);
+    }
+}
+
+#[test]
+fn r9_an_answer_that_is_not_json_or_is_too_long_is_asked_for_again_after_recovery() {
+    for mode in ["badjson", "oversized"] {
+        let dir = named(&[("a.ts", "a"), ("b.ts", "b"), ("c.ts", "c")]);
+        let flag_dir = tempfile::tempdir().unwrap();
+        let flag = flag_dir.path().join("faulty");
+        fs::write(&flag, "").unwrap();
+        let (_keep, helper) = flagged_as(&flag, mode);
+        let (host, provider) = host(dir.path(), &helper);
+        // Every answer is bad, so three files in a row fail the call.
+        let err = call_in(&host, 60).unwrap_err();
+        assert_eq!(code_of(&err), "parser_failed", "{mode}: {err:?}");
+        let asked = provider.parser_requests();
+        fs::remove_file(&flag).unwrap();
+        let graph = dir.path().join(DEFAULT_CODE_GRAPH);
+        File::options().write(true).open(&graph).unwrap().set_modified(later(120)).unwrap();
+        let result = call_in(&host, 60).unwrap();
+        assert!(result["uncertain"].as_array().unwrap().is_empty(), "{mode}: {result}");
+        assert_eq!(provider.parser_requests(), asked + 3, "{mode}: every file is asked for again");
+    }
+}
+
+#[test]
+fn r9_a_filename_of_punctuation_only_is_reached_by_every_file_at_any_size() {
+    let build = |others: usize| {
+        let mut files: Vec<(String, String)> =
+            (0..others).map(|i| (format!("src/m{i}.ts"), format!("export const value = {i}\n"))).collect();
+        files.push(("src/---.ts".to_owned(), "export const value = 0\n".to_owned()));
+        files.push(("consumer.js".to_owned(), "const load = require\nload('./src/---').value\n".to_owned()));
+        let dir = project(&files);
+        // The consumer defines nothing: it only spells the name.
+        let graph = dir.path().join(DEFAULT_CODE_GRAPH);
+        let mut value: Value = serde_json::from_slice(&fs::read(&graph).unwrap()).unwrap();
+        let is_symbol = |v: &Value| v["source_file"] == "consumer.js" && v["label"] == "value";
+        value["nodes"].as_array_mut().unwrap().retain(|n| !is_symbol(n));
+        value["edges"].as_array_mut().unwrap().retain(|e| e["source_file"] != "consumer.js");
+        fs::write(&graph, serde_json::to_vec(&value).unwrap()).unwrap();
+        File::options().write(true).open(&graph).unwrap().set_modified(later(60)).unwrap();
+        let (host, _) = host(dir.path(), WORKER);
+        let result = call_in(&host, 120).unwrap();
+        status_of(&result, "src/---.ts:value")
+    };
+    let few = build(10);
+    let many = build(80);
+    assert_ne!(few, json!("unreferenced"));
+    assert_eq!(few, many, "the verdict must not depend on how many files spell the name");
+}
+
+/// The pipes (as `pipe:[inode]`) that process `pid` has open.
+fn pipes_of(pid: &str) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) else { return Vec::new() };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|e| fs::read_link(e.path()).ok())
+        .map(|l| l.to_string_lossy().into_owned())
+        .filter(|l| l.starts_with("pipe:"))
+        .collect()
+}
+
+#[test]
+fn r9_descendants_that_escaped_the_group_do_not_keep_descriptors_and_threads_of_the_call() {
+    let dir = project(&small_files(5));
+    let ids = tempfile::tempdir().unwrap();
+    let list = ids.path().join("pids");
+    // A descendant in a session of its own holds both pipes for a few seconds.
+    let (_keep, helper) = stub(&format!(
+        "{} {} 4 &\necho $! >> {}\nexec {} 60",
+        tool("setsid"),
+        tool("sleep"),
+        list.display(),
+        tool("sleep")
+    ));
+    let (host, _) = host(dir.path(), &helper);
+    for _ in 0..3 {
+        let cancel = AtomicBool::new(false);
+        let ctx = CallContext { deadline: Instant::now() + Duration::from_millis(150), cancel: &cancel };
+        assert!(host.call("code.exports", json!({}), &ctx).is_err());
+    }
+    // The descendants are still there. What ader holds of their pipes (which other tests' workers do not
+    // share) must be gone, and with it the threads that held it.
+    let held: Vec<String> =
+        fs::read_to_string(&list).unwrap().split_whitespace().flat_map(pipes_of).collect();
+    assert!(!held.is_empty(), "the descendants were not seen holding pipes");
+    let ours = || pipes_of("self").into_iter().filter(|p| held.contains(p)).count();
+    let until = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < until && ours() > 0 {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(ours(), 0, "ader still holds {} ends of the pipes of the descendants", ours());
+}
+
+#[test]
+fn r9_the_name_guard_is_not_quadratic_when_every_module_may_reach_every_file() {
+    // Each module has a relative import that names no file, so each may reach any file; every module declares the
+    // same names, so only their own spellings are left.
+    let dir = same_names(6000, "import './missing'\n");
+    let (host, _) = host(dir.path(), WORKER);
+    call_in(&host, 300).unwrap();
+    let started = Instant::now();
+    let result = call_in(&host, 300).unwrap();
+    let took = started.elapsed();
+    println!("warm call over 6000 files that may reach each other: {took:?}");
+    assert_eq!(result["exports"].as_array().unwrap().len(), 12_000);
+    assert!(took < Duration::from_secs(5), "{took:?}");
 }
