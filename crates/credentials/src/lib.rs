@@ -92,6 +92,7 @@ pub const PROTOCOL_WORDS: &[&str] = &[
     "rate_limit_exceeded",
     "reasoning.encrypted",
     "reasoning.summary",
+    "reasoning_content",
     "reasoning_details",
     "reasoning_effort",
     "reasoning_tokens",
