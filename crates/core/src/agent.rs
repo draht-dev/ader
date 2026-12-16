@@ -3,6 +3,7 @@
 //! The history is append-only. Dynamic information (violations, budget notes) only ever
 //! enters at its end, inside tool results, so the cached prefix stays valid.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -254,16 +255,48 @@ impl Agent {
             self.redactor.redact_value(&mut v);
             v
         };
+        // Two ids that differ only inside a secret would mask to one text, and the provider could no
+        // longer pair a result with its call: each distinct id keeps its own outbound id, the same one
+        // wherever it appears (the map is rebuilt from the whole history, so a request is a byte
+        // prefix of the next).
+        let mut aliases: HashMap<String, String> = HashMap::new();
+        let mut taken: HashSet<String> = HashSet::new();
+        let mut alias = |id: &str| -> String {
+            if let Some(known) = aliases.get(id) {
+                return known.clone();
+            }
+            let base = mask(id);
+            let mut out = base.clone();
+            let mut n = 2;
+            while taken.contains(&out) {
+                out = format!("{base}-{n}");
+                n += 1;
+            }
+            taken.insert(out.clone());
+            aliases.insert(id.to_owned(), out.clone());
+            out
+        };
         let messages = request
             .messages
             .iter()
             .map(|message| match message {
                 Message::User { text, cache } => Message::User { text: mask(text), cache: *cache },
-                Message::Assistant { blocks } => {
-                    Message::Assistant { blocks: blocks.iter().map(value).collect() }
-                }
+                Message::Assistant { blocks } => Message::Assistant {
+                    blocks: blocks
+                        .iter()
+                        .map(|block| {
+                            let mut masked = value(block);
+                            if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                                if let Some(id) = block.get("id").and_then(Value::as_str) {
+                                    masked["id"] = Value::String(alias(id));
+                                }
+                            }
+                            masked
+                        })
+                        .collect(),
+                },
                 Message::ToolResult { tool_use_id, content, is_error, cache } => Message::ToolResult {
-                    tool_use_id: mask(tool_use_id),
+                    tool_use_id: alias(tool_use_id),
                     content: mask(content),
                     is_error: *is_error,
                     cache: *cache,
@@ -316,10 +349,14 @@ impl Agent {
     }
 
     /// One call's cost: the provider's price table first, then the cost the provider reported;
-    /// `None` when there is neither. Counts the provider did not report cannot be priced.
+    /// `None` when there is neither. A count the provider did not report (a cache read, say) is not
+    /// a free zero: a table price needs every count the table is computed from.
     fn call_cost(&self, model: &str, b: &Billing) -> Option<f64> {
-        let priced =
-            (b.known.input && b.known.output).then(|| self.provider.price(model, &b.usage)).flatten();
+        let priced = b
+            .known
+            .covers(self.provider.price_inputs())
+            .then(|| self.provider.price(model, &b.usage))
+            .flatten();
         priced.or(b.reported_cost_usd)
     }
 
@@ -629,7 +666,10 @@ impl Agent {
                 }
             };
 
+            // A retried attempt whose tokens were not reported is a call the budget cannot count either.
+            let mut earlier_unmetered = false;
             for earlier in &response.earlier_attempts {
+                earlier_unmetered |= earlier.budget_tokens().is_none();
                 let (line, _) = self.book_failed(
                     stats,
                     model,
@@ -672,21 +712,29 @@ impl Agent {
             let final_answer = response.stop_reason == StopReason::EndTurn && response.tool_uses.is_empty();
             // A call whose tokens the provider did not report cannot be counted, so `budget.tokens` could
             // not stop the task. It fails closed: nothing more runs. The measurements stay null.
+            let unknown_usage = |budget: &TokenBudget| Finish {
+                exit: Exit::BudgetExceeded,
+                final_text: budget_text(budget, stats, &response, false),
+                error: Some(format!(
+                    "token usage is unknown: the provider reported no token counts for a call, so the \
+                     token budget of {} tokens cannot be enforced; stopped before running anything more",
+                    budget.limit()
+                )),
+            };
             let Some(counted) = billing.budget_tokens() else {
                 if final_answer {
                     return Finish::ok(response.text);
                 }
-                return Finish {
-                    exit: Exit::BudgetExceeded,
-                    final_text: budget_text(&budget, stats, &response, false),
-                    error: Some(format!(
-                        "token usage is unknown: the provider reported no token counts for this call, so the \
-                         token budget of {} tokens cannot be enforced; stopped before running anything more",
-                        budget.limit()
-                    )),
-                };
+                return unknown_usage(&budget);
             };
-            if budget.add(counted) == BudgetState::Exceeded && !final_answer {
+            let exceeded = budget.add(counted) == BudgetState::Exceeded;
+            if earlier_unmetered {
+                if final_answer {
+                    return Finish::ok(response.text);
+                }
+                return unknown_usage(&budget);
+            }
+            if exceeded && !final_answer {
                 on_event(Event::BudgetExceeded { used: budget.used(), limit: budget.limit() });
                 return Finish {
                     exit: Exit::BudgetExceeded,

@@ -503,7 +503,9 @@ fn billing_of(usage: Usage, seen: UsageKnown) -> Billing {
 
 /// The `usage` object of an error body or event, at the top level or inside `error`.
 fn event_usage(v: &Value) -> Option<&Value> {
-    v.get("usage").or_else(|| v.pointer("/error/usage")).filter(|u| u.is_object())
+    // Each place is checked for an object before one is preferred: `"usage": null` beside a real
+    // `error.usage` is no reason to lose the bill.
+    [v.get("usage"), v.pointer("/error/usage")].into_iter().flatten().find(|u| u.is_object())
 }
 
 fn cache_control() -> Value {

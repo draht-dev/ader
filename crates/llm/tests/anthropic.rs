@@ -1356,3 +1356,31 @@ fn a_cache_count_the_server_did_not_send_is_unknown_in_a_billed_failure() {
         }
     }
 }
+
+#[test]
+fn a_null_top_level_usage_does_not_hide_the_usage_nested_in_the_error() {
+    // HTTP error body and SSE error event, each with `"usage": null` beside a valid `error.usage`.
+    let usage = json!({"input_tokens": 200, "output_tokens": 20});
+    let mut body =
+        json!({"type": "error", "error": {"type": "overloaded_error", "message": "busy"}, "usage": null});
+    body["error"]["usage"] = usage.clone();
+    let replies = (0..3)
+        .map(|_| Reply {
+            status: 529,
+            headers: vec![("content-type", "application/json".into())],
+            chunks: vec![body.to_string().into_bytes()],
+            stall: Duration::ZERO,
+        })
+        .collect();
+    let mock = Mock::start(replies);
+    let mut req = request();
+    req.token_allowance = Some(150);
+    let e = run(&mock.client(api_key()), &req).0.unwrap_err();
+    assert_eq!(mock.requests(), 1, "{e}");
+    assert_eq!(e.billings().iter().map(|b| b.budget_tokens()).collect::<Vec<_>>(), [Some(220)]);
+
+    let mock = Mock::start((0..3).map(|_| Reply::sse(vec![sse(&[body.clone()])])).collect());
+    let e = run(&mock.client(api_key()), &req).0.unwrap_err();
+    assert_eq!(mock.requests(), 1, "{e}");
+    assert_eq!(e.billings().iter().map(|b| b.budget_tokens()).collect::<Vec<_>>(), [Some(220)]);
+}

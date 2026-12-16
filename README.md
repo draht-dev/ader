@@ -89,13 +89,15 @@ and the stderr of the sandbox helper are not run through the masking sink. Progr
 Accounting is per call: every provider call (each response, and each failed or cut-off call that reported usage) gets
 its own record in the session log (`assistant` or `failed_call`, with usage, `cost_usd` and `billed_tokens`). The task
 cost is the sum of the calls' own costs (price tiers apply per call), and is null only if a billed call's cost is
-unknown (`cost_unknown_calls` in the summary says how many). Token budget: a provider that sends only `total_tokens`
-is counted by it; a call with no usable count at all **fails closed**: ader stops before running anything more
+unknown (`cost_unknown_calls` in the summary says how many). A price from the table needs every count it is
+computed from (an unreported cache read is not a free zero; for OpenAI cache writes are not part of the price), else the cost is null
+unless the provider reported one itself. Token budget: a provider that sends only `total_tokens`
+is counted by it; a call with no usable count at all **fails closed**, and so does a call that an earlier, retried attempt without one preceded: ader stops before running anything more
 (exit 3, `budget_exceeded`, "token usage is unknown"), because `budget.tokens` could not be enforced. The measurements
 stay null. A final answer without usage is still delivered.
 
-A turn whose `finish_reason` is `error`, unknown (with tool calls) or changes later (`length` then `stop`) never runs
-its tool calls; `delta.refusal` is a refusal. OpenRouter's `reasoning_details` are kept in order and replayed on the
+A turn whose `finish_reason` is `error`, `function_call` (the deprecated shape), unknown (with tool calls) or changes later (`length` then `stop`) never runs
+its tool calls; two calls with the same id, or one index given two ids, end the turn with an error. A turn that ends in `stop` with complete tool calls does run them, deliberately: Ollama-style servers end their tool turns with `stop`, and the calls were received whole (`length` and `content_filter` never do); `delta.refusal` is a refusal. OpenRouter's `reasoning_details` are kept in order and replayed on the
 assistant message. For api.openai.com the completion limit is capped per model (gpt-4o: 16384) and `reasoning_effort`
 is sent only to o-series and gpt-5 models.
 

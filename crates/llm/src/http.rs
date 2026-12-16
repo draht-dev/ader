@@ -311,10 +311,34 @@ pub(crate) fn redact_secrets(text: &str, secrets: &[String]) -> String {
         secrets.iter().flat_map(|s| [s.as_str(), s.trim()]).filter(|s| !s.is_empty()).collect();
     forms.sort_by_key(|s| std::cmp::Reverse(s.len()));
     forms.dedup();
-    let mut out = text.to_owned();
+    // Matches are found in the original text and merged where they overlap or touch: replacing one
+    // occurrence first would leave a fragment of a second one that shares bytes with it.
+    let mut hits: Vec<(usize, usize)> = Vec::new();
     for s in forms {
-        out = out.replace(s, "[redacted]");
+        let mut from = 0;
+        while let Some(at) = text[from..].find(s) {
+            let start = from + at;
+            hits.push((start, start + s.len()));
+            from = start + text[start..].chars().next().map_or(1, char::len_utf8);
+        }
     }
+    hits.sort_unstable();
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    let mut hits = hits.into_iter().peekable();
+    while let Some((start, mut end)) = hits.next() {
+        while let Some(&(next_start, next_end)) = hits.peek() {
+            if next_start > end {
+                break;
+            }
+            end = end.max(next_end);
+            hits.next();
+        }
+        out.push_str(&text[pos..start]);
+        out.push_str("[redacted]");
+        pos = end;
+    }
+    out.push_str(&text[pos..]);
     out
 }
 

@@ -151,6 +151,14 @@ impl UsageKnown {
     pub const ALL: Self = Self { input: true, output: true, cache_read: true, cache_write: true };
     pub const NONE: Self = Self { input: false, output: false, cache_read: false, cache_write: false };
 
+    /// Whether every count that `needed` marks is reported here.
+    pub fn covers(self, needed: Self) -> bool {
+        (!needed.input || self.input)
+            && (!needed.output || self.output)
+            && (!needed.cache_read || self.cache_read)
+            && (!needed.cache_write || self.cache_write)
+    }
+
     /// Known only where both are.
     pub fn and(self, other: Self) -> Self {
         Self {
@@ -223,6 +231,13 @@ pub trait Provider: Send + Sync {
         cancel: &AtomicBool,
         on_event: &mut dyn FnMut(StreamEvent<'_>),
     ) -> Result<Response, LlmError>;
+
+    /// The counts [`Provider::price`] is computed from. A call that did not report one of them
+    /// has no price from the table (an absent count is unknown, not a free zero). The default is
+    /// the Anthropic table, which prices all four.
+    fn price_inputs(&self) -> UsageKnown {
+        UsageKnown::ALL
+    }
 
     /// Cost in USD from this provider's price table, `None` when the model has no known
     /// price. The default is the Anthropic table; other providers say where their prices

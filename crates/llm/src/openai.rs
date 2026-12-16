@@ -97,6 +97,8 @@ impl OpenAi {
     /// `<base_url>/chat/completions`. It must not carry credentials (see `provider::select`).
     pub fn new(flavor: OpenAiFlavor, base_url: String, key: Option<String>) -> Self {
         let base = base_url.trim_end_matches('/');
+        // A blank key is no key, as for a variable that is set to nothing.
+        let key = key.filter(|k| !k.trim().is_empty());
         Self {
             agent: new_agent(),
             url: format!("{base}/chat/completions"),
@@ -154,6 +156,11 @@ impl Provider for OpenAi {
             self.attempt(&body, cancel, sink)
         })
         .map_err(|e| e.redact(&|text| redact_secrets(text, &self.secrets)))
+    }
+
+    /// OpenAI reports no cache writes and its table does not price them; cache reads it prices.
+    fn price_inputs(&self) -> UsageKnown {
+        UsageKnown { cache_write: false, ..UsageKnown::ALL }
     }
 
     fn price(&self, model: &str, usage: &Usage) -> Option<f64> {
@@ -347,7 +354,8 @@ impl Accumulator {
         };
         match self.billing() {
             Some(b) => e.with_billing(b),
-            None if self.has_output() && e != LlmError::Cancelled => e.with_billing(unknown),
+            // A cancelled stream may never deliver its usage chunk: what it streamed was billed.
+            None if self.has_output() => e.with_billing(unknown),
             None => e,
         }
     }
@@ -393,6 +401,12 @@ impl Accumulator {
                 self.refusal.push_str(t);
                 sink.emit(StreamEvent::TextDelta(t));
             }
+            if delta.get("function_call").is_some_and(|f| !f.is_null()) {
+                return Err(LlmError::Stream(
+                    "the server sent the deprecated `function_call` instead of `tool_calls`; it is not supported"
+                        .into(),
+                ));
+            }
             if let Some(details) = delta.get("reasoning_details").and_then(Value::as_array) {
                 for d in details {
                     self.reasoning_detail(d);
@@ -402,7 +416,7 @@ impl Accumulator {
                 None | Some(Value::Null) => {}
                 Some(Value::Array(fragments)) => {
                     for f in fragments {
-                        self.fragment(f, sink);
+                        self.fragment(f, sink)?;
                     }
                 }
                 Some(_) => {
@@ -455,13 +469,16 @@ impl Accumulator {
         }
     }
 
-    /// Which call a `tool_calls` entry belongs to. `index` is authoritative. Without it the
+    /// Which call a `tool_calls` entry belongs to. `index` is authoritative; a call that has the
+    /// `id` but no index yet (the index arrived after the id) takes it. Without an index the
     /// `id` finds the call wherever it is (ids may repeat in every fragment and interleave).
     /// With neither, the fragment continues the last call, unless it opens a new one: a
     /// complete object-valued call, or a named call after one whose arguments are complete.
     fn slot(&self, index: Option<u64>, id: Option<&str>, name: Option<&str>, whole: bool) -> Option<usize> {
         if let Some(i) = index {
-            return self.calls.iter().position(|c| c.index == Some(i));
+            return self.calls.iter().position(|c| c.index == Some(i)).or_else(|| {
+                id.and_then(|id| self.calls.iter().position(|c| c.index.is_none() && c.id == id))
+            });
         }
         if let Some(id) = id {
             return self.calls.iter().position(|c| c.id == id);
@@ -475,7 +492,7 @@ impl Accumulator {
 
     /// One `tool_calls` entry of a delta. The first fragment of a call has its `id` and
     /// `function.name`; later ones only carry `function.arguments`.
-    fn fragment(&mut self, f: &Value, sink: &mut Sink<'_>) {
+    fn fragment(&mut self, f: &Value, sink: &mut Sink<'_>) -> Result<(), LlmError> {
         let index = f.get("index").and_then(Value::as_u64);
         let id = f.get("id").and_then(Value::as_str).filter(|s| !s.is_empty());
         let function = f.get("function");
@@ -491,6 +508,15 @@ impl Accumulator {
             }
         };
         let call = &mut self.calls[at];
+        // One call has one identity: an id or an index that contradicts it is not joined to it.
+        if id.is_some_and(|id| !call.id.is_empty() && call.id != id)
+            || index.is_some_and(|i| call.index.is_some_and(|known| known != i))
+        {
+            return Err(LlmError::Stream(
+                "conflicting tool call identity: one call was given two ids or indexes".into(),
+            ));
+        }
+        call.index = call.index.or(index);
         if let Some(id) = id.filter(|_| call.id.is_empty()) {
             call.id = id.to_owned();
         }
@@ -511,6 +537,7 @@ impl Accumulator {
             call.args.push_str(&a);
             sink.emit(StreamEvent::ToolInputDelta(&a));
         }
+        Ok(())
     }
 
     /// Before any output the error may be transient and retryable, so classify it like an
@@ -537,14 +564,25 @@ impl Accumulator {
             return Err(LlmError::Stream("stream ended without finish_reason".into()));
         };
         // Supplied ids first, so that a made-up id cannot repeat one that comes later.
+        let mut supplied = std::collections::HashSet::new();
         for call in &self.calls {
             if !call.id.is_empty() {
+                // A result is paired with its call by id: two calls with one id cannot be told apart.
+                if !supplied.insert(call.id.as_str()) {
+                    return Err(LlmError::Stream("two tool calls of one turn have the same id".into()));
+                }
                 ids.note(&call.id);
             }
         }
         let stop_reason = match finish.as_str() {
             "stop" => StopReason::EndTurn,
-            "tool_calls" | "function_call" => StopReason::ToolUse,
+            "tool_calls" => StopReason::ToolUse,
+            // The legacy shape has no call that could run or be replayed: not a tool turn.
+            "function_call" => {
+                return Err(LlmError::Stream(
+                    "the provider ended the turn with the deprecated finish_reason `function_call`".into(),
+                ))
+            }
             "length" => StopReason::MaxTokens,
             "content_filter" => StopReason::Refusal,
             // A failed turn is no turn: its tool calls must not run.
@@ -677,8 +715,10 @@ pub(crate) fn normalize_usage(u: &Value) -> Normalized {
     let details = u.get("prompt_tokens_details");
     let total = num(u.get("total_tokens"));
     let (prompt, completion) = match (num(u.get("prompt_tokens")), num(u.get("completion_tokens")), total) {
-        (Some(p), None, Some(t)) => (Some(p), Some(t.saturating_sub(p))),
-        (None, Some(c), Some(t)) => (Some(t.saturating_sub(c)), Some(c)),
+        // A part is derived only when the total covers the other one; a total that contradicts it
+        // leaves the part unknown, so the total itself is what the budget counts.
+        (Some(p), None, Some(t)) if t >= p => (Some(p), Some(t - p)),
+        (None, Some(c), Some(t)) if t >= c => (Some(t - c), Some(c)),
         (p, c, _) => (p, c),
     };
     let read =
@@ -879,6 +919,15 @@ mod tests {
         // Only a total: the parts stay unknown, the total is kept for the budget.
         let (_, known, _, total) = norm(json!({"total_tokens": 77}));
         assert_eq!((known, total), (UsageKnown::NONE, Some(77)));
+    }
+
+    #[test]
+    fn a_total_below_the_known_part_does_not_make_the_other_part_a_known_zero() {
+        // total 50 < prompt 100: the completion share cannot be derived, it stays unknown.
+        let (usage, known, _, total) = norm(json!({"prompt_tokens": 100, "total_tokens": 50}));
+        assert_eq!((usage.output, known.output, total), (0, false, Some(50)));
+        let (usage, known, _, total) = norm(json!({"completion_tokens": 100, "total_tokens": 50}));
+        assert_eq!((usage.input, known.input, total), (0, false, Some(50)));
     }
 
     #[test]

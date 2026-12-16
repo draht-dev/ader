@@ -1235,3 +1235,98 @@ fn a_stream_that_breaks_after_output_and_before_usage_is_billed_with_unknown_amo
     assert_eq!(b.budget_tokens(), None);
     assert_eq!(b.reported_cost_usd, None);
 }
+
+#[test]
+fn an_index_that_arrives_after_the_id_keeps_one_call() {
+    let first = chunk(
+        json!({"tool_calls": [{"id": "c1", "function": {"name": "codemode", "arguments": "{\"code\":"}}]}),
+        None,
+    );
+    let second =
+        chunk(json!({"tool_calls": [{"id": "c1", "index": 0, "function": {"arguments": "\"x\"}"}}]}), None);
+    let mock = one_stream(vec![first, second, chunk(json!({}), Some("tool_calls"))]);
+    let r = run(&mock.client(), &request()).0.unwrap();
+    assert_eq!(r.tool_uses.len(), 1, "{:?}", r.tool_uses);
+    assert_eq!(r.tool_uses[0].input, json!({"code": "x"}));
+    assert!(r.tool_uses[0].invalid.is_none());
+}
+
+#[test]
+fn one_index_with_two_different_ids_is_refused_not_joined() {
+    let ev = vec![
+        chunk(call_fragment(0, Some("a"), Some("codemode"), "{\"code\":"), None),
+        chunk(call_fragment(0, Some("b"), None, "\"x\"}"), None),
+        chunk(json!({}), Some("tool_calls")),
+    ];
+    let e = run(&one_stream(ev).client(), &request()).0.unwrap_err();
+    assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("identity")), "{e:?}");
+}
+
+#[test]
+fn two_calls_with_the_same_provider_id_are_refused() {
+    let ev = vec![
+        chunk(call_fragment(0, Some("c1"), Some("codemode"), "{\"code\":\"1\"}"), None),
+        chunk(call_fragment(1, Some("c1"), Some("codemode"), "{\"code\":\"2\"}"), None),
+        chunk(json!({}), Some("tool_calls")),
+    ];
+    let e = run(&one_stream(ev).client(), &request()).0.unwrap_err();
+    assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("same id")), "{e:?}");
+    // Distinct supplied ids and a made-up one next to them stay fine.
+    let ev = vec![
+        chunk(call_fragment(0, Some("c1"), Some("codemode"), "{}"), None),
+        chunk(call_fragment(1, Some("c2"), Some("codemode"), "{}"), None),
+        chunk(call_fragment(2, None, Some("codemode"), "{}"), None),
+        chunk(json!({}), Some("tool_calls")),
+    ];
+    let r = run(&one_stream(ev).client(), &request()).0.unwrap();
+    let ids: std::collections::HashSet<_> = r.tool_uses.iter().map(|t| t.id.clone()).collect();
+    assert_eq!(ids.len(), 3);
+}
+
+#[test]
+fn a_legacy_function_call_turn_is_an_error_not_a_tool_turn_without_a_call() {
+    let legacy = chunk(json!({"function_call": {"name": "codemode", "arguments": "{}"}}), None);
+    let e = run(&one_stream(vec![legacy, chunk(json!({}), Some("function_call"))]).client(), &request())
+        .0
+        .unwrap_err();
+    assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("function_call")), "{e:?}");
+    // The finish reason alone, with no call received, is no tool turn either.
+    let e =
+        run(&one_stream(vec![chunk(json!({}), Some("function_call"))]).client(), &request()).0.unwrap_err();
+    assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("function_call")), "{e:?}");
+}
+
+#[test]
+fn cancelling_after_output_books_an_unknown_bill_and_before_output_none() {
+    let mock = Mock::start(vec![Reply::sse(vec![data(&text_stream(&["a", "b", "c"])), done()])]);
+    let cancel = AtomicBool::new(false);
+    let e =
+        mock.client().send(&request(), &cancel, &mut |_| cancel.store(true, Ordering::Relaxed)).unwrap_err();
+    assert_eq!(e.kind(), &LlmError::Cancelled);
+    let billings = e.billings();
+    assert_eq!(billings.len(), 1, "{e:?}");
+    assert_eq!(billings[0].known, UsageKnown::NONE);
+    assert_eq!(billings[0].budget_tokens(), None);
+}
+
+#[test]
+fn a_blank_key_is_no_key() {
+    let mock = Mock::start(vec![Reply::sse(vec![data(&text_stream(&["ok"])), done()])]);
+    let client = OpenAi::new(OpenAiFlavor::Compatible, mock.url.clone(), Some(" \n".into()));
+    run(&client, &request()).0.unwrap();
+    let (headers, ..) = mock.nth(0);
+    assert!(!headers.contains_key("authorization"), "{headers:?}");
+}
+
+#[test]
+fn provider_error_text_loses_overlapping_credential_matches_whole() {
+    // Two occurrences share their first and last three bytes; replacing the first alone would
+    // leave the second one without its start, a fragment of the key no later pass recognises.
+    let key = "xyz0123456789012xyz";
+    let echoed = format!("bad {key}{}", &key[3..]);
+    let body = json!({"error": {"message": echoed, "type": "invalid_request_error"}});
+    let mock = Mock::start(vec![Reply::error(400, body)]);
+    let client = OpenAi::new(OpenAiFlavor::Compatible, mock.url.clone(), Some(key.into()));
+    let e = run(&client, &request()).0.unwrap_err().to_string();
+    assert!(!e.contains("0123456789012"), "{e}");
+}

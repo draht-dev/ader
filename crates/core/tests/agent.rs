@@ -1175,6 +1175,57 @@ fn cache_fields_the_provider_does_not_report_stay_null_while_the_rest_is_counted
     assert!((report.cache_hit_rate.unwrap() - 0.9).abs() < 1e-9);
 }
 
+/// As `Priced`, but the price does not depend on cache writes (the OpenAI table).
+struct PricedWithoutWrites(Priced);
+
+impl Provider for PricedWithoutWrites {
+    fn send(
+        &self,
+        req: &Request,
+        cancel: &AtomicBool,
+        on_event: &mut dyn FnMut(StreamEvent<'_>),
+    ) -> Result<Response, LlmError> {
+        self.0.send(req, cancel, on_event)
+    }
+
+    fn price(&self, model: &str, usage: &Usage) -> Option<f64> {
+        self.0.price(model, usage)
+    }
+
+    fn price_inputs(&self) -> ader_llm::UsageKnown {
+        ader_llm::UsageKnown { cache_write: false, ..ader_llm::UsageKnown::ALL }
+    }
+}
+
+#[test]
+fn a_price_needs_every_count_it_is_computed_from() {
+    let no_read = ader_llm::UsageKnown { input: true, output: true, cache_read: false, cache_write: true };
+    let no_write = ader_llm::UsageKnown { input: true, output: true, cache_read: true, cache_write: false };
+    // The default table uses all four counts: an absent one is unknown, not a free zero.
+    assert_eq!(run_priced("priced-model", vec![unknown(done("x"), no_read, None)]).0.cost_usd, None);
+    assert_eq!(run_priced("priced-model", vec![unknown(done("x"), no_write, None)]).0.cost_usd, None);
+    assert!(run_priced("priced-model", vec![unknown(done("x"), ader_llm::UsageKnown::ALL, None)])
+        .0
+        .cost_usd
+        .is_some());
+    // A provider that does not price cache writes is not made unknown by their absence, but by cache reads'.
+    let run = |known| {
+        let h = Harness::new();
+        let mut config = h.config.clone();
+        config.model.use_ = "openai/priced-model".into();
+        let fake = Fake {
+            replies: Mutex::new(vec![unknown(done("x"), known, None)].into()),
+            seen: Arc::default(),
+            delta_chars: None,
+        };
+        let agent = Agent::new(Box::new(PricedWithoutWrites(Priced(fake))), Box::new(QuickJs));
+        let task = Task { prompt: "go", project_root: h.path(), config: &config, session: true };
+        agent.run(&task, &AtomicBool::new(false), &mut |_| {}).cost_usd
+    };
+    assert!(run(no_write).is_some());
+    assert_eq!(run(no_read), None);
+}
+
 #[test]
 fn cost_comes_from_the_price_table_then_from_the_provider() {
     // Table price wins over a reported cost.
@@ -1411,6 +1462,42 @@ fn unknown_usage_stops_before_the_next_script_and_keeps_the_measurements_null() 
     // A final answer needs no further call and is delivered.
     let run = h.run(vec![unknown(done("fine"), none, None)]);
     assert_eq!((run.report.exit, run.report.final_text.as_str()), (Exit::Ok, "fine"));
+}
+
+fn unmetered_attempt() -> ader_llm::Billing {
+    ader_llm::Billing {
+        usage: Usage::default(),
+        known: ader_llm::UsageKnown::NONE,
+        reported_cost_usd: None,
+        total_tokens: None,
+    }
+}
+
+#[test]
+fn an_unmetered_earlier_attempt_stops_the_task_before_its_tools_run() {
+    let mut h = Harness::new();
+    h.config.budget.tokens = 1_000_000;
+    let mut first = script("t1", "return 1");
+    first.earlier_attempts = vec![ader_llm::Billing::anthropic(usage(10, 1)), unmetered_attempt()];
+    let run = h.run(vec![ok(first), ok(done("x"))]);
+    assert_eq!(run.report.exit, Exit::BudgetExceeded);
+    assert_eq!((run.report.turns, run.report.scripts, run.requests.len()), (1, 0, 1));
+    let error = run.report.error.clone().unwrap();
+    assert!(error.contains("token usage is unknown"), "{error}");
+    // Everything billed stays booked: both attempts and the answered call.
+    let lines = session_lines(&run.report);
+    assert_eq!(lines.iter().filter(|l| l["type"] == "failed_call").count(), 2);
+    let summary = lines.iter().find(|l| l["type"] == "summary").unwrap();
+    assert_eq!(summary["unmetered_calls"], 1);
+    // A final answer is still delivered, and metered earlier attempts leave the run alone.
+    let mut answer = done("fine");
+    answer.earlier_attempts = vec![unmetered_attempt()];
+    let run = h.run(vec![ok(answer)]);
+    assert_eq!((run.report.exit, run.report.final_text.as_str()), (Exit::Ok, "fine"));
+    let mut metered = script("t1", "return 1");
+    metered.earlier_attempts = vec![ader_llm::Billing::anthropic(usage(10, 1))];
+    let run = h.run(vec![ok(metered), ok(done("x"))]);
+    assert_eq!((run.report.exit, run.report.scripts), (Exit::Ok, 1));
 }
 
 #[test]
@@ -1886,6 +1973,43 @@ fn a_credential_used_as_a_tool_input_property_name_is_masked_in_the_replay_and_t
 }
 
 #[test]
+fn tool_call_ids_that_mask_to_the_same_text_stay_distinct_and_paired() {
+    let h = two_keys();
+    let first = response(
+        "",
+        vec![
+            tool_use(KEY_ACTIVE, "codemode", json!({"code": "return 1"})),
+            tool_use(KEY_OTHER, "codemode", json!({"code": "return 2"})),
+        ],
+        StopReason::ToolUse,
+        usage(100, 10),
+    );
+    let run = h.run(vec![ok(first), ok(done("done"))]);
+    for request in &run.requests[1..] {
+        let call_ids: Vec<String> = request
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::Assistant { blocks } => Some(blocks),
+                _ => None,
+            })
+            .flatten()
+            .filter(|b| b["type"] == "tool_use")
+            .map(|b| b["id"].as_str().unwrap().to_owned())
+            .collect();
+        let result_ids: Vec<String> =
+            last_tool_results(request).iter().map(|(id, ..)| (*id).to_owned()).collect();
+        assert_eq!(call_ids.len(), 2, "{call_ids:?}");
+        assert_ne!(call_ids[0], call_ids[1], "two calls, one id: {call_ids:?}");
+        assert_eq!(call_ids, result_ids);
+        assert!(
+            call_ids.iter().all(|id| !id.contains(KEY_ACTIVE) && !id.contains(KEY_OTHER)),
+            "{call_ids:?}"
+        );
+    }
+}
+
+#[test]
 fn protocol_words_are_never_masked_even_when_a_heuristic_secret_equals_one() {
     let words = ["reasoning_details", "invalid_request_error", "authentication_error"];
     let mut h = Harness::new();
@@ -1939,6 +2063,31 @@ fn files_below(dir: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
     out
 }
 
+type SpillCopy = (std::path::PathBuf, Vec<u8>);
+
+/// Copies the task's spill files whenever a request is sent: the task deletes them when it ends, so
+/// they can only be read while it runs.
+struct CapturesSpills {
+    inner: Fake,
+    spill_dir: std::path::PathBuf,
+    files: Arc<Mutex<Vec<SpillCopy>>>,
+}
+
+impl Provider for CapturesSpills {
+    fn send(
+        &self,
+        req: &Request,
+        cancel: &AtomicBool,
+        on_event: &mut dyn FnMut(StreamEvent<'_>),
+    ) -> Result<Response, LlmError> {
+        let mut files = self.files.lock().unwrap();
+        files.clear();
+        files.extend(files_below(&self.spill_dir));
+        drop(files);
+        self.inner.send(req, cancel, on_event)
+    }
+}
+
 #[test]
 fn the_spill_file_of_a_long_script_output_never_holds_a_credential() {
     let h = two_keys();
@@ -1947,12 +2096,20 @@ fn the_spill_file_of_a_long_script_output_never_holds_a_credential() {
     let code = format!(
         "text('a'.repeat(200000)); text('{KEY_ACTIVE}'); text('b'.repeat(1000) + '{head}' + '{tail}' + 'c'.repeat(100)); text('{KEY_OTHER}')"
     );
-    let run = h.run(vec![ok(script("t1", &code)), ok(done("done"))]);
-    assert_eq!(run.report.exit, Exit::Ok, "{:?}", run.report);
-    let spilled: Vec<_> = files_below(&h.path().join(".ader"))
-        .into_iter()
-        .filter(|(p, _)| p.to_string_lossy().contains("tmp"))
-        .collect();
+    let files = Arc::new(Mutex::new(Vec::new()));
+    let fake = Fake {
+        replies: Mutex::new(vec![ok(script("t1", &code)), ok(done("done"))].into()),
+        seen: Arc::default(),
+        delta_chars: None,
+    };
+    let provider =
+        CapturesSpills { inner: fake, spill_dir: h.path().join(".ader/tmp"), files: files.clone() };
+    let agent = Agent::new(Box::new(provider), Box::new(QuickJs)).with_redactor(h.redactor.clone().unwrap());
+    let task = Task { prompt: "go", project_root: h.path(), config: &h.config, session: true };
+    let report = agent.run(&task, &AtomicBool::new(false), &mut |_| {});
+    assert_eq!(report.exit, Exit::Ok, "{report:?}");
+    // The second request is sent after the script ran and before the task ended: the spill exists then.
+    let spilled = files.lock().unwrap().clone();
     assert!(!spilled.is_empty(), "the output was expected to spill");
     for (path, bytes) in &spilled {
         let text = String::from_utf8_lossy(bytes);
