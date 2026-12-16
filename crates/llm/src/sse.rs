@@ -13,6 +13,8 @@ pub(crate) struct SseParser {
     data: Vec<String>,
     data_len: usize,
     limit: usize,
+    /// Whether a line was read yet: a byte order mark may only be where the stream begins, and is refused there.
+    started: bool,
 }
 
 impl Default for SseParser {
@@ -23,7 +25,15 @@ impl Default for SseParser {
 
 impl SseParser {
     fn with_limit(limit: usize) -> Self {
-        Self { buf: Vec::new(), scanned: 0, skip_lf: false, data: Vec::new(), data_len: 0, limit }
+        Self {
+            buf: Vec::new(),
+            scanned: 0,
+            skip_lf: false,
+            data: Vec::new(),
+            data_len: 0,
+            limit,
+            started: false,
+        }
     }
 
     /// Fails when the buffered, still unparsed input exceeds the limit.
@@ -35,10 +45,10 @@ impl SseParser {
         Ok(())
     }
 
-    /// The input ended inside an event: data lines without the blank line that ends them, or a `data` line
-    /// without its terminator.
+    /// The input ended inside an event or inside a line (a field name cut off, a `data` line without its terminator):
+    /// what is missing may have held the usage.
     pub(crate) fn unfinished(&self) -> bool {
-        !self.data.is_empty() || self.buf.starts_with(b"data:")
+        !self.data.is_empty() || !self.buf.is_empty()
     }
 
     /// Next complete event's `data` payload (multi-line data joined with `\n`).
@@ -66,13 +76,16 @@ impl SseParser {
                     None => self.skip_lf = true,
                 }
             }
-            // Only whole lines are decoded, so a multi-byte char split across reads is safe. A `data` line that is
-            // not valid UTF-8 is an error, never repaired: the replacement character would change what was sent.
+            // Only whole lines are decoded, so a multi-byte char split across reads is safe. A line that is not valid
+            // UTF-8 is an error, never repaired: the replacement character would change what was sent.
             let raw = &self.buf[..end];
-            if raw.starts_with(b"data:") && std::str::from_utf8(raw).is_err() {
-                return Err("an event holds bytes that are not valid UTF-8".to_owned());
+            if !self.started && raw.starts_with(b"\xEF\xBB\xBF") {
+                return Err("the stream begins with a byte order mark".to_owned());
             }
-            let line = String::from_utf8_lossy(raw).into_owned();
+            self.started = true;
+            let Ok(line) = std::str::from_utf8(raw).map(str::to_owned) else {
+                return Err("the stream holds bytes that are not valid UTF-8".to_owned());
+            };
             self.buf.drain(..consumed);
             self.scanned = 0;
             if line.is_empty() {

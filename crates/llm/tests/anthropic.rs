@@ -852,7 +852,8 @@ fn cancel_is_seen_while_a_read_blocks() {
     let latency = set_at.lock().unwrap().unwrap().elapsed();
     let e = r.unwrap_err();
     assert_eq!(e.kind(), &LlmError::Cancelled);
-    assert_eq!(e.usage(), Some(&Usage { input: 4, output: 1, cache_read: 0, cache_write: 0 }));
+    // The stream did not end: the usage that was still to come makes the bill unknown, whatever was seen.
+    assert_eq!(e.billing().expect("billed").budget_tokens(), None);
     assert!(latency < Duration::from_millis(500), "returned {latency:?} after the flag was set");
 }
 
@@ -876,7 +877,7 @@ fn second_block_start_while_a_tool_is_open_is_a_stream_error() {
         json!({"type": "message_stop"}),
     ]);
     assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("block start")), "{e:?}");
-    assert_eq!(e.usage().map(|u| u.input), Some(3));
+    assert_eq!(e.billing().expect("billed").budget_tokens(), None);
 }
 
 #[test]
@@ -1695,10 +1696,10 @@ fn two_tool_use_blocks_with_one_id_or_input_given_twice_or_a_tool_after_the_stop
             ev.push(json!({"type": "message_stop"}));
             ev
         }),
-        ("tool after message_stop", {
+        ("two different stop reasons", {
             let mut ev = head();
             ev.extend(stop_with("end_turn", 9));
-            ev.extend([tool_start(0, "t", json!({})), input_delta(0, "{}"), close(0)]);
+            ev.insert(2, json!({"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": {"output_tokens": 9}}));
             ev
         }),
     ];
@@ -1752,4 +1753,181 @@ fn a_member_given_twice_or_an_unfinished_last_event_is_an_unknown_bill() {
             String::from_utf8_lossy(&bad)
         );
     }
+}
+
+// Rule C and the Anthropic items of round 13.
+
+fn unknown_bill_of(e: &LlmError) -> bool {
+    e.billing().is_some_and(|b| b.budget_tokens().is_none())
+}
+
+fn full_tool_turn(input: &str) -> Vec<Value> {
+    let mut ev = vec![message_start(json!({"input_tokens": 5, "output_tokens": 1}))];
+    ev.extend([
+        tool_start(0, "t", json!({})),
+        input_delta(0, input),
+        json!({"type": "content_block_stop", "index": 0}),
+    ]);
+    ev.extend(stop_with("tool_use", 9));
+    ev
+}
+
+#[test]
+fn the_turn_ends_at_message_stop_even_when_the_server_holds_the_connection() {
+    let mut reply = Reply::sse(vec![sse(&text_stream(&["hi"]))]);
+    reply.stall = Duration::from_secs(20);
+    let mock = Mock::start(vec![reply]);
+    let started = std::time::Instant::now();
+    let r = run(&mock.client(api_key()), &request()).0.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5), "waited {:?}", started.elapsed());
+    assert_eq!(r.text, "hi");
+}
+
+#[test]
+fn nothing_after_message_stop_is_read() {
+    // A tool call and a different stop reason after the end of the message change nothing.
+    let mut ev = full_tool_turn("{\"code\":\"return 1\"}");
+    ev.extend(stop_with("max_tokens", 99));
+    ev.extend([tool_start(1, "late", json!({})), input_delta(1, "{}")]);
+    let r = run(&Mock::start(vec![Reply::sse(vec![sse(&ev)])]).client(api_key()), &request()).0.unwrap();
+    assert_eq!((r.stop_reason, r.tool_uses.len(), r.usage.output), (StopReason::ToolUse, 1, 9));
+}
+
+#[test]
+fn one_bad_input_stops_every_call_of_the_turn() {
+    for bad in ["{\"code\":\"a\",\"code\":\"b\"}", "{\"code\":\"a\"} {}", "[1]", "5", "{\"code\":1e9999}"] {
+        let close = |i: u64| json!({"type": "content_block_stop", "index": i});
+        let mut ev = vec![message_start(json!({"input_tokens": 5, "output_tokens": 1}))];
+        ev.extend([tool_start(0, "a", json!({})), input_delta(0, "{\"code\":\"return 1\"}"), close(0)]);
+        ev.extend([tool_start(1, "b", json!({})), input_delta(1, bad), close(1)]);
+        ev.extend(stop_with("tool_use", 9));
+        let r = run(&Mock::start(vec![Reply::sse(vec![sse(&ev)])]).client(api_key()), &request()).0.unwrap();
+        assert_eq!(r.tool_uses.len(), 2, "{bad}");
+        assert!(r.tool_uses.iter().all(|t| t.invalid.is_some()), "{bad} {:?}", r.tool_uses);
+        assert!(r.tool_uses[0].invalid.as_deref().unwrap().contains("not run"), "{bad}");
+    }
+}
+
+#[test]
+fn tool_fields_of_the_wrong_type_or_a_block_index_that_overlaps_are_an_unknown_bill() {
+    let head = message_start(json!({"input_tokens": 5, "output_tokens": 1}));
+    let start_with =
+        |block: Value| json!({"type": "content_block_start", "index": 0, "content_block": block});
+    let cases: Vec<(&str, Vec<Value>)> = vec![
+        (
+            "id not a string",
+            vec![
+                head.clone(),
+                start_with(json!({"type": "tool_use", "id": 7, "name": "codemode", "input": {}})),
+            ],
+        ),
+        (
+            "input not an object",
+            vec![
+                head.clone(),
+                start_with(json!({"type": "tool_use", "id": "t", "name": "codemode", "input": [1]})),
+            ],
+        ),
+        (
+            "partial_json not a string",
+            vec![
+                head.clone(),
+                tool_start(0, "t", json!({})),
+                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": 5}}),
+            ],
+        ),
+        (
+            "index twice",
+            vec![
+                head.clone(),
+                start_with(json!({"type": "text", "text": ""})),
+                json!({"type": "content_block_stop", "index": 0}),
+                start_with(json!({"type": "text", "text": ""})),
+            ],
+        ),
+        (
+            "index not an integer",
+            vec![
+                head.clone(),
+                json!({"type": "content_block_start", "index": "0", "content_block": {"type": "text", "text": ""}}),
+            ],
+        ),
+        (
+            "index negative",
+            vec![
+                head.clone(),
+                json!({"type": "content_block_start", "index": -1, "content_block": {"type": "text", "text": ""}}),
+            ],
+        ),
+    ];
+    for (what, ev) in cases {
+        let mut ev = ev;
+        ev.extend(stop_with("end_turn", 9));
+        let e = refused_stream(ev);
+        assert!(unknown_bill_of(&e), "{what}: {e:?}");
+    }
+}
+
+#[test]
+fn a_stream_is_clean_only_if_it_ends_with_its_terminal_event_and_the_end_of_the_body() {
+    let usage = || vec![message_start(json!({"input_tokens": 5, "output_tokens": 1}))];
+    // Cut off before message_stop, after all else: unknown, not what was seen.
+    let mut ev = usage();
+    ev.push(
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 9}}),
+    );
+    assert!(unknown_bill_of(&refused_stream(ev)));
+    // An error event that is the last event is the end: its bill is what was reported.
+    let mut ev = usage();
+    ev.push(json!({"type": "error", "error": {"type": "invalid_request_error", "message": "x", "usage": {"input_tokens": 50, "output_tokens": 7}}}));
+    let e = refused_stream(ev.clone());
+    assert_eq!(e.billing().expect("billed").budget_tokens(), Some(57), "{e:?}");
+    // Any event after it makes the bill unknown.
+    ev.push(json!({"type": "ping"}));
+    assert!(unknown_bill_of(&refused_stream(ev)));
+    // A line cut inside a field name, a BOM, bytes that are not UTF-8 on another line, an envelope that is no object.
+    let good = sse(&[message_start(json!({"input_tokens": 5, "output_tokens": 1}))]);
+    let mut bad_line = b"event: ".to_vec();
+    bad_line.push(0xff);
+    bad_line.extend_from_slice(b"\n\n");
+    for tail in [b"dat".to_vec(), bad_line, b"data: [1]\n\n".to_vec(), b"data: 5\n\n".to_vec()] {
+        let mock = Mock::start(vec![Reply::sse(vec![good.clone(), tail.clone()])]);
+        let e = run(&mock.client(api_key()), &request()).0.unwrap_err();
+        assert!(unknown_bill_of(&e), "{} {e:?}", String::from_utf8_lossy(&tail));
+    }
+    let mut bom = vec![0xEF, 0xBB, 0xBF];
+    bom.extend_from_slice(&good);
+    let e = run(&Mock::start(vec![Reply::sse(vec![bom])]).client(api_key()), &request()).0.unwrap_err();
+    assert!(unknown_bill_of(&e), "{e:?}");
+}
+
+#[test]
+fn a_transport_error_after_the_usage_is_an_unknown_bill() {
+    // The body is shorter than its Content-Length: the connection ends in the middle of the message.
+    let body = sse(&text_stream(&["x"])[..4]);
+    let reply =
+        Reply::sse(vec![body.clone()]).with_header("content-length", &(body.len() + 1000).to_string());
+    let e = run(&Mock::start(vec![reply]).client(api_key()), &request()).0.unwrap_err();
+    assert!(unknown_bill_of(&e), "{e:?}");
+}
+
+#[test]
+fn a_conflict_is_reported_with_the_bill_read_to_message_stop_and_unknown_if_the_stream_is_cut() {
+    let mut ev = vec![message_start(json!({"input_tokens": 5, "output_tokens": 1}))];
+    ev.extend([
+        tool_start(0, "t", json!({})),
+        input_delta(0, "{}"),
+        json!({"type": "content_block_stop", "index": 0}),
+    ]);
+    ev.extend([
+        tool_start(1, "t", json!({})),
+        input_delta(1, "{}"),
+        json!({"type": "content_block_stop", "index": 1}),
+    ]);
+    ev.extend(stop_with("tool_use", 9));
+    let e = refused_stream(ev.clone());
+    assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("same id")), "{e:?}");
+    assert_eq!(e.billing().expect("billed").budget_tokens(), Some(14), "{e:?}");
+    ev.truncate(ev.len() - 1);
+    assert!(unknown_bill_of(&refused_stream(ev)));
 }

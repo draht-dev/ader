@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
+use crate::assemble::merge_extra;
 use crate::assemble::{assemble, Fragment, Scan};
 use crate::error::LlmError;
 use crate::http::{
@@ -224,13 +225,11 @@ fn http_error(
         return classify(status, "unknown", None, cut_off_text(status), retry_after)
             .with_billing(Billing::unknown());
     }
-    let parsed: Option<Value> = strict::parse(raw).ok();
-    // A body that looks like JSON and is not strict JSON (a member twice, a number out of range, bad UTF-8) may
-    // hold a usage that cannot be read: its bill is unknown, whatever the text says.
-    if parsed.is_none() && raw.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
-        return classify(status, "unknown", None, cut_off_text(status), retry_after)
-            .with_billing(Billing::unknown());
-    }
+    // A body is one JSON object, read strictly, or it is nothing. Text that is not (a member twice, a number out of
+    // range, bad UTF-8, an array, a page of HTML) may hide a usage: the text is quoted, the bill is unknown.
+    let blank = raw.iter().all(u8::is_ascii_whitespace);
+    let parsed: Option<Value> = strict::parse(raw).ok().filter(Value::is_object);
+    let unreadable = !blank && parsed.is_none();
     let err = parsed.as_ref().and_then(|v| v.get("error"));
     let message = match err {
         Some(Value::String(s)) => s.clone(),
@@ -246,22 +245,48 @@ fn http_error(
     };
     let (kind, code) = error_kind_and_code(err);
     let error = classify(status, &kind, code.as_deref(), message, retry_after);
-    // Both places count (the outer usage and the one inside the error), the larger figure of each field.
-    let mut usage: Option<Value> = None;
+    if unreadable {
+        return error.with_billing(Billing::unknown());
+    }
+    // Every place counts (the outer usage, the one inside the error, Groq's), the larger figure of each field.
+    let mut usage = UsageBook::default();
     for u in parsed
         .iter()
         .flat_map(|v| [v.get("usage"), v.pointer("/error/usage"), v.pointer("/x_groq/usage")])
         .flatten()
         .filter(|u| !u.is_null())
     {
-        if usage_malformed(u) {
+        if usage.take(u).is_err() {
             return error.with_billing(Billing::unknown());
         }
-        merge_usage(usage.get_or_insert_with(|| json!({})), u);
     }
-    match usage {
-        Some(u) => error.with_billing(normalize_usage(&u).billing()),
-        None => error,
+    match usage.merged() {
+        Ok(Some(u)) => error.with_billing(normalize_usage(u).billing()),
+        Ok(None) => error,
+        Err(()) => error.with_billing(Billing::unknown()),
+    }
+}
+
+/// The usage objects of one response, merged by the larger figure of each field. What cannot be taken as it is makes
+/// the bill unknown: an object that is not valid, and two spellings of one count that disagree once merged (across
+/// the outer usage, the one inside the error and Groq's).
+#[derive(Default)]
+struct UsageBook(Option<Value>);
+
+impl UsageBook {
+    fn take(&mut self, u: &Value) -> Result<(), ()> {
+        if usage_malformed(u) {
+            return Err(());
+        }
+        merge_usage(self.0.get_or_insert_with(|| json!({})), u);
+        Ok(())
+    }
+
+    fn merged(&self) -> Result<Option<&Value>, ()> {
+        match &self.0 {
+            Some(v) if usage_malformed(v) => Err(()),
+            other => Ok(other.as_ref()),
+        }
     }
 }
 
@@ -307,21 +332,13 @@ fn read_stream(
     loop {
         let chunk = match chunks.next(cancel) {
             Ok(Some(c)) => c,
-            // The input ended inside an event: it may have held the usage, so the bill is unknown.
-            Ok(None) if parser.unfinished() => {
-                acc.bad("the stream ended inside an event");
-                return Err(acc.fail(LlmError::Stream("the stream ended inside an event".into())));
-            }
-            // Some servers close the connection without `[DONE]`; what matters is `finish_reason`.
-            Ok(None) if acc.finish.is_some() => return acc.finish(ids),
-            Ok(None) => {
-                return Err(acc.fail(LlmError::Stream("connection closed before finish_reason".into())))
-            }
-            Err(e) => return Err(acc.fail(e)),
+            Ok(None) => return acc.end_of_stream(parser.unfinished(), ids),
+            // A transport error at any point: the rest of the stream, usage included, was never seen.
+            Err(e) => return Err(acc.fail(e, false)),
         };
         if let Err(m) = parser.push(&chunk) {
             acc.bad(&m);
-            return Err(acc.fail(LlmError::Stream(m)));
+            return Err(acc.fail(LlmError::Stream(m), false));
         }
         loop {
             let data = match parser.next_event() {
@@ -329,16 +346,14 @@ fn read_stream(
                 Ok(None) => break,
                 Err(m) => {
                     acc.bad(&m);
-                    return Err(acc.fail(LlmError::Stream(m)));
+                    return Err(acc.fail(LlmError::Stream(m), false));
                 }
             };
             if cancel.load(Ordering::Relaxed) {
-                return Err(acc.fail(LlmError::Cancelled));
+                return Err(acc.fail(LlmError::Cancelled, false));
             }
-            match acc.handle(&data, sink) {
-                Ok(true) => return acc.finish(ids),
-                Ok(false) => {}
-                Err(e) => return Err(acc.fail(e)),
+            if let Err(e) = acc.handle(&data, sink) {
+                return Err(acc.fail(e, false));
             }
         }
     }
@@ -375,12 +390,16 @@ struct Accumulator {
     /// The server contradicted itself in a way that makes the turn unusable (two entries for the
     /// one choice in one chunk). The turn fails at the end of the stream, after the usage.
     contradiction: Option<String>,
+    /// `[DONE]` came: nothing may follow it.
+    done: bool,
+    /// An `error` event, kept until the stream ends: it is the end of the stream only if it is the last event.
+    error_event: Option<LlmError>,
     /// Something in the turn is malformed (an event that is not strict JSON, a field of the wrong type, a usage
     /// that cannot be taken as it is, an event cut off at the end). The turn fails at once and what it billed
     /// is unknown: a known number that might be lower than the truth is never booked.
     malformed: Option<String>,
-    /// DeepSeek's `reasoning_content`, kept to be sent back with the assistant message.
-    reasoning_content: String,
+    /// DeepSeek's `reasoning_content`, kept to be sent back with the assistant message (an empty one too).
+    reasoning_content: Option<String>,
     /// `extra_content` of the message (Gemini's thought signatures), kept verbatim.
     extra_content: Option<Value>,
 }
@@ -404,31 +423,60 @@ impl Accumulator {
             && self.finish.is_none())
     }
 
-    /// A call that broke off after output but before its usage was billed, in an amount nobody
-    /// knows: booked as such, so that the dollar and token guards cannot take it for free.
-    fn fail(&self, e: LlmError) -> LlmError {
+    /// What a failed call billed, decided in this one place (Rule C). The bill is known only if the stream ended
+    /// cleanly (`clean`: its terminal event, then the end of the body) and every usage it carried is valid and
+    /// agrees; then it is the merged usage, or unknown when output was streamed and no usage came (a call that
+    /// broke off before its usage was billed in an amount nobody knows). A stream that was not clean, or holds
+    /// anything malformed, is an unknown bill as soon as the server showed anything at all; before that the error
+    /// is a plain one and can be retried.
+    fn fail(&self, e: LlmError, clean: bool) -> LlmError {
         let unknown = Billing::unknown();
-        if self.malformed.is_some() {
-            return e.with_billing(unknown);
+        let broken = !clean || self.malformed.is_some() || self.usage.as_ref().is_some_and(usage_malformed);
+        if broken {
+            let seen = self.has_output() || self.usage.is_some() || self.malformed.is_some();
+            return if seen { e.with_billing(unknown) } else { e };
         }
         match self.billing() {
             Some(b) => e.with_billing(b),
-            // A cancelled stream may never deliver its usage chunk: what it streamed was billed.
             None if self.has_output() => e.with_billing(unknown),
             None => e,
         }
     }
 
-    /// Returns `true` at `[DONE]`.
-    fn handle(&mut self, data: &str, sink: &mut Sink<'_>) -> Result<bool, LlmError> {
+    /// The body ended. Clean means a terminal event came (`[DONE]`, or a finish chunk, or an `error` event that
+    /// is the last event) and nothing is cut off; anything else is an unknown bill.
+    fn end_of_stream(mut self, cut_off: bool, ids: &IdBook) -> Result<Response, LlmError> {
+        if cut_off {
+            self.bad("the stream ended inside an event");
+            return Err(self.fail(LlmError::Stream("the stream ended inside an event".into()), false));
+        }
+        if let Some(e) = self.error_event.take() {
+            return Err(self.fail(e, true));
+        }
+        if !self.done && self.finish.is_none() {
+            return Err(self.fail(LlmError::Stream("connection closed before finish_reason".into()), false));
+        }
+        self.finish(ids)
+    }
+
+    fn handle(&mut self, data: &str, sink: &mut Sink<'_>) -> Result<(), LlmError> {
+        if self.done || self.error_event.is_some() {
+            self.bad("an event after the end of the stream");
+            return Err(LlmError::Stream("an event came after the end of the stream".into()));
+        }
         if data.trim() == "[DONE]" {
-            return Ok(true);
+            self.done = true;
+            return Ok(());
         }
         let chunk: Value = match strict::parse_str(data) {
-            Ok(v) => v,
+            Ok(v) if v.is_object() => v,
+            Ok(_) => {
+                self.bad("an event that is not a JSON object");
+                return Err(LlmError::Stream("malformed stream chunk: not a JSON object".into()));
+            }
             Err(e) => {
                 let why = format!("malformed stream chunk: {e}");
-                self.malformed = Some(why.clone());
+                self.bad(&why);
                 return Err(LlmError::Stream(why));
             }
         };
@@ -458,9 +506,9 @@ impl Accumulator {
             return Err(LlmError::Stream(format!("malformed stream chunk: {why}")));
         }
         if let Some(err) = chunk.get("error").filter(|e| !e.is_null()) {
-            return Err(self.stream_error(err, sink));
+            self.error_event = Some(self.stream_error(err, sink));
         }
-        Ok(false)
+        Ok(())
     }
 
     fn take_choice(&mut self, chunk: &Value, sink: &mut Sink<'_>) -> Result<(), LlmError> {
@@ -528,12 +576,16 @@ impl Accumulator {
                 if self.text_of(delta, "reasoning").is_some_and(|t| !t.is_empty()) {
                     self.reasoned = true;
                 }
-                if let Some(t) = self.text_of(delta, "reasoning_content").filter(|t| !t.is_empty()) {
-                    self.reasoned = true;
-                    self.reasoning_content.push_str(t);
+                if let Some(t) = self.text_of(delta, "reasoning_content") {
+                    self.reasoned |= !t.is_empty();
+                    self.reasoning_content.get_or_insert_with(String::new).push_str(t);
                 }
                 if let Some(extra) = delta.get("extra_content").filter(|e| !e.is_null()) {
-                    self.extra_content = Some(extra.clone());
+                    if merge_extra(&mut self.extra_content, extra).is_err() {
+                        self.contradiction.get_or_insert_with(|| {
+                            "the server sent two different extra_content values".into()
+                        });
+                    }
                 }
                 match delta.get("reasoning_details") {
                     None | Some(Value::Null) => {}
@@ -663,6 +715,12 @@ impl Accumulator {
                 (String::new(), true)
             }
         };
+        // Only function calls exist here: a `custom` call, or any other type, is not one this client can run.
+        match f.get("type") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(t)) if t == "function" => {}
+            Some(_) => self.bad("a tool call whose type is not `function`"),
+        }
         let extra = f.get("extra_content").filter(|e| !e.is_null()).cloned();
         if let Some(name) = &name {
             let first = if index.is_some() || id.is_some() {
@@ -711,10 +769,13 @@ impl Accumulator {
     }
 
     fn finish(mut self, ids: &IdBook) -> Result<Response, LlmError> {
-        self.build(ids).map_err(|e| self.fail(e))
+        self.build(ids).map_err(|e| self.fail(e, true))
     }
 
     fn build(&mut self, ids: &IdBook) -> Result<Response, LlmError> {
+        if self.usage.as_ref().is_some_and(usage_malformed) {
+            return Err(LlmError::Stream("the usage objects of the stream disagree".into()));
+        }
         if self.legacy_call {
             return Err(LlmError::Stream(
                 "the server sent the deprecated `function_call` instead of `tool_calls`; it is not supported"
@@ -765,8 +826,8 @@ impl Accumulator {
         if !self.reasoning_details.is_empty() {
             blocks.push(json!({"type": "reasoning_details", "details": self.reasoning_details}));
         }
-        if !self.reasoning_content.is_empty() {
-            blocks.push(json!({"type": "reasoning_content", "text": self.reasoning_content}));
+        if let Some(text) = self.reasoning_content.take() {
+            blocks.push(json!({"type": "reasoning_content", "text": text}));
         }
         if let Some(extra) = self.extra_content.take() {
             blocks.push(json!({"type": "extra_content", "value": extra}));
@@ -875,9 +936,6 @@ fn merge_usage_at(into: &mut Value, more: &Value, money: bool) {
 }
 
 fn parse_input(partial: &str) -> Result<Value, String> {
-    if partial.trim().is_empty() {
-        return Ok(Value::Object(Map::new()));
-    }
     match strict::parse_str(partial) {
         Ok(v) if v.is_object() => Ok(v),
         Ok(_) => Err("tool input is not a JSON object".into()),

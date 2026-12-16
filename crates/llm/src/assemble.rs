@@ -23,12 +23,11 @@
 //!    of its own when none is open (an Ollama-style stream of whole calls). With several calls open,
 //!    or none open and no name, the turn is ambiguous. A later fragment never binds a key to an
 //!    earlier one: there is no late pairing.
-//! 3. The arguments of one call must be exactly one JSON value followed only by whitespace. A second
-//!    value, scalar or not (`true {..}`, two objects back to back), is an ambiguity. Where a value
-//!    ends is decided by a small tokenizer (bracket depth, strings, escapes, scalar tokens), not by
-//!    `serde_json`, so a value it cannot hold (a huge number, deep nesting) still ends where it ends.
-//!    Arguments that never begin a JSON value (`not json`) are no ambiguity: they reach the model as
-//!    an invalid tool call it can answer.
+//! 3. Where a call's arguments are whole is decided by a small tokenizer (bracket depth, strings, escapes,
+//!    scalar tokens), not by `serde_json`, so a value it cannot hold (a huge number, deep nesting) still
+//!    ends where it ends. A second payload for a call that is whole is no ambiguity of placement: the text
+//!    is kept as it came (`true {..}`, two objects back to back) and fails the strict parse of the caller
+//!    like any other arguments that are not one object, so every call of the turn gets an error result.
 //! 4. Any tool-call fragment after the `finish_reason` is an ambiguity, and so is a call that never
 //!    got a name.
 //! 5. Calls come out in the order of their earliest fragment.
@@ -72,8 +71,6 @@ pub(crate) enum Ambiguity {
     AfterFinish,
     /// Rules 1 and 2: an id, an index or a name contradicts the call it belongs to.
     Conflict,
-    /// Rule 3: more than one value in one call's arguments.
-    SameIdOrIndex,
     /// Rules 1 and 2: the fragment cannot be placed with certainty.
     Unplaceable,
     /// Rule 4: a call has an id or arguments but never a name.
@@ -85,7 +82,6 @@ impl std::fmt::Display for Ambiguity {
         f.write_str(match self {
             Self::AfterFinish => "the server sent a tool call after the finish_reason",
             Self::Conflict => "conflicting tool call identity: one call was given two ids, indexes or names",
-            Self::SameIdOrIndex => "two tool calls of one turn have the same id or index",
             Self::Unplaceable => "ambiguous tool calls: a fragment cannot be placed with certainty",
             Self::Nameless => "a tool call never got a name",
         })
@@ -102,8 +98,6 @@ pub(crate) struct Scan {
     done: bool,
     /// The text does not begin a JSON value: it never becomes a whole one.
     not_json: bool,
-    /// Something other than whitespace came after the value was whole: a second value.
-    trailing: bool,
     /// A top-level scalar (`true`, `null`, a number) under way.
     token: String,
 }
@@ -128,7 +122,6 @@ impl Scan {
             return;
         }
         if self.done {
-            self.trailing |= !c.is_whitespace();
             return;
         }
         if self.in_string {
@@ -156,7 +149,6 @@ impl Scan {
             }
             self.token.clear();
             self.done = true;
-            self.trailing |= !c.is_whitespace();
             return;
         }
         match c {
@@ -182,11 +174,6 @@ impl Scan {
             _ => {}
         }
     }
-
-    /// A second value followed the first.
-    pub(crate) fn has_trailing(&self) -> bool {
-        self.trailing
-    }
 }
 
 /// A JSON literal or number.
@@ -208,6 +195,20 @@ fn scalar(token: &str) -> bool {
     int_ok
         && fraction.is_none_or(digits)
         && exponent.is_none_or(|e| digits(e.strip_prefix(['+', '-']).unwrap_or(e)))
+}
+
+/// Takes the `extra_content` of one more fragment: an empty object never replaces a value, the same value
+/// again changes nothing, and two different values cannot be told apart, so the caller refuses them.
+pub(crate) fn merge_extra(into: &mut Option<serde_json::Value>, new: &serde_json::Value) -> Result<(), ()> {
+    let empty = |v: &serde_json::Value| v.as_object().is_some_and(serde_json::Map::is_empty);
+    match into {
+        None => *into = Some(new.clone()),
+        Some(old) if empty(old) => *old = new.clone(),
+        Some(_) if empty(new) => {}
+        Some(old) if old == new => {}
+        Some(_) => return Err(()),
+    }
+    Ok(())
 }
 
 /// A call as it is worked out: the fragments that belong to it, fed in stream order.
@@ -240,8 +241,10 @@ impl Group {
                 _ => {}
             }
         }
-        if f.extra.is_some() {
-            self.extra = f.extra.clone();
+        if let Some(new) = &f.extra {
+            if merge_extra(&mut self.extra, new).is_err() {
+                return Err(Ambiguity::Conflict);
+            }
         }
         self.args.push_str(&f.args);
         self.scan.feed(&f.args);
@@ -254,10 +257,16 @@ pub(crate) fn assemble(fragments: &[Fragment]) -> Result<Vec<AssembledCall>, Amb
     if fragments.iter().any(|f| f.after_finish) {
         return Err(Ambiguity::AfterFinish);
     }
-    let carries = |f: &&Fragment| f.index.is_some() || f.id.is_some() || f.name.is_some() || f.args_present;
+    let carries = |f: &&Fragment| {
+        f.index.is_some() || f.id.is_some() || f.name.is_some() || f.args_present || f.extra.is_some()
+    };
     let used: Vec<(usize, &Fragment)> = fragments.iter().enumerate().filter(|(_, f)| carries(f)).collect();
+    // A fragment with only `extra_content` has no key to place by whatever the others carry.
+    let extra_only = |f: &Fragment| {
+        f.index.is_none() && f.id.is_none() && f.name.is_none() && f.args.is_empty() && f.extra.is_some()
+    };
     let indexed = used.iter().any(|(_, f)| f.index.is_some());
-    if indexed && used.iter().any(|(_, f)| f.index.is_none()) {
+    if indexed && used.iter().any(|(_, f)| f.index.is_none() && !extra_only(f)) {
         return Err(Ambiguity::Unplaceable);
     }
     let mut groups: Vec<Group> = Vec::new();
@@ -282,6 +291,8 @@ pub(crate) fn assemble(fragments: &[Fragment]) -> Result<Vec<AssembledCall>, Amb
                 groups.push(Group::new(i));
                 groups.len() - 1
             }),
+            // A fragment with nothing but `extra_content` belongs to the call that came last.
+            None if extra_only(f) => groups.len().checked_sub(1).ok_or(Ambiguity::Unplaceable)?,
             None => {
                 let mut now = open.iter().copied();
                 match (now.next(), now.next(), f.name.is_some()) {
@@ -306,9 +317,6 @@ pub(crate) fn assemble(fragments: &[Fragment]) -> Result<Vec<AssembledCall>, Amb
     for group in groups {
         if group.name.is_none() && group.id.is_none() && group.args.is_empty() {
             continue;
-        }
-        if group.scan.has_trailing() {
-            return Err(Ambiguity::SameIdOrIndex);
         }
         let Some(name) = group.name else {
             return Err(Ambiguity::Nameless);
@@ -437,22 +445,22 @@ mod tests {
             (
                 "two complete calls, one id",
                 vec![f(None, Some("a"), n, A), f(None, Some("a"), n, B), f(None, Some("c"), n, A)],
-                Err(Ambiguity::SameIdOrIndex),
+                Ok(vec![call("a", "codemode", &format!("{A}{B}")), call("c", "codemode", A)]),
             ),
             (
                 "two complete calls, one index",
                 vec![f(Some(0), Some("a"), n, A), f(Some(0), Some("a"), n, B), f(Some(1), Some("c"), n, A)],
-                Err(Ambiguity::SameIdOrIndex),
+                Ok(vec![call("a", "codemode", &format!("{A}{B}")), call("c", "codemode", A)]),
             ),
             (
                 "a second complete payload for an index",
                 vec![f(Some(0), Some("a"), n, A), f(Some(0), None, None, B)],
-                Err(Ambiguity::SameIdOrIndex),
+                Ok(vec![call("a", "codemode", &format!("{A}{B}"))]),
             ),
             (
                 "two objects back to back in one call",
                 vec![f(None, Some("a"), n, &format!("{A}{B}"))],
-                Err(Ambiguity::SameIdOrIndex),
+                Ok(vec![call("a", "codemode", &format!("{A}{B}"))]),
             ),
             (
                 "an id on two indexes",
@@ -532,7 +540,7 @@ mod tests {
             (
                 "two complete objects, the first beyond serde_json's number range",
                 vec![f(None, Some("a"), n, "{\"x\":1e999999}"), f(None, Some("a"), n, B)],
-                Err(Ambiguity::SameIdOrIndex),
+                Ok(vec![call("a", "codemode", &format!("{{\"x\":1e999999}}{B}"))]),
             ),
             (
                 "two complete objects, the first nested beyond serde_json's depth limit",
@@ -540,7 +548,7 @@ mod tests {
                     f(Some(0), Some("a"), n, &format!("{}{}", "[".repeat(300), "]".repeat(300))),
                     f(Some(0), None, None, B),
                 ],
-                Err(Ambiguity::SameIdOrIndex),
+                Ok(vec![call("a", "codemode", &format!("{}{}{B}", "[".repeat(300), "]".repeat(300)))]),
             ),
             // After the finish.
             (
@@ -581,21 +589,27 @@ mod tests {
         }
     }
 
-    /// A call's arguments are exactly one value: a scalar first, then a whole call, fails the turn.
+    /// A call's arguments are exactly one value, which the caller checks: a scalar first, then a whole call, stays
+    /// one call whose text holds both, so that it fails there with the others of its turn.
     #[test]
-    fn a_scalar_then_an_object_is_two_values_and_no_tool_runs() {
+    fn a_scalar_then_an_object_is_one_call_with_both_in_its_text() {
         let n = Some("codemode");
         for first in ["true ", "null", "123", "\"x\"", "-1.5e3", "false\n"] {
             for pieces in [vec![format!("{first}{A}")], vec![first.to_owned(), A.to_owned()]] {
                 let mut fragments: Vec<Fragment> = pieces.iter().map(|p| f(None, Some("a"), n, p)).collect();
                 fragments.push(f(None, Some("c"), n, C));
-                assert_eq!(assemble(&fragments).map(|c| c.len()), Err(Ambiguity::SameIdOrIndex), "{first:?}");
+                let calls = assemble(&fragments).unwrap();
+                assert_eq!(
+                    calls.iter().map(|c| c.args.clone()).collect::<Vec<_>>(),
+                    [format!("{first}{A}"), C.to_owned()],
+                    "{first:?}"
+                );
             }
         }
         // And in index mode.
         let fragments =
             [f(Some(0), Some("a"), n, "true "), f(Some(0), None, None, A), f(Some(1), Some("c"), n, C)];
-        assert_eq!(assemble(&fragments).map(|c| c.len()), Err(Ambiguity::SameIdOrIndex));
+        assert_eq!(assemble(&fragments).unwrap()[0].args, format!("true {A}"));
         // A scalar split across fragments is still one token.
         let fragments = [f(None, Some("a"), n, "tr"), f(None, Some("a"), None, "ue ")];
         assert_eq!(shown(assemble(&fragments)), Ok(vec![call("a", "codemode", "true ")]));

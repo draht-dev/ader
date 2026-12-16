@@ -191,13 +191,11 @@ fn http_error(
         return LlmError::from_api(status, "unknown", None, cut_off_text(status), retry_after)
             .with_billing(Billing::unknown());
     }
-    let parsed: Option<Value> = strict::parse(raw).ok();
-    // A body that looks like JSON and is not strict JSON (a member twice, a number out of range, bad UTF-8) may
-    // hold a usage that cannot be read: its bill is unknown, whatever the text says.
-    if parsed.is_none() && raw.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
-        return LlmError::from_api(status, "unknown", None, cut_off_text(status), retry_after)
-            .with_billing(Billing::unknown());
-    }
+    // A body is one JSON object, read strictly, or it is nothing. Text that is not (a member twice, a number out of
+    // range, bad UTF-8, an array, a page of HTML) may hide a usage: the text is quoted, the bill is unknown.
+    let blank = raw.iter().all(u8::is_ascii_whitespace);
+    let parsed: Option<Value> = strict::parse(raw).ok().filter(Value::is_object);
+    let unreadable = !blank && parsed.is_none();
     let err = parsed.as_ref().and_then(|v| v.get("error"));
     let field = |name: &str| err.and_then(|e| e.get(name)).and_then(Value::as_str);
     let kind = field("type").unwrap_or("unknown");
@@ -208,6 +206,9 @@ fn http_error(
         None => error_text(raw, secrets),
     };
     let error = LlmError::from_api(status, kind, code, message, retry_after);
+    if unreadable {
+        return error.with_billing(Billing::unknown());
+    }
     // A failed attempt can have been billed; the budget needs to know before the retry decision.
     let (mut usage, mut seen) = (Usage::default(), UsageKnown::default());
     for u in parsed.iter().flat_map(event_usages) {
@@ -226,25 +227,16 @@ fn http_error(
 fn read_stream(chunks: &Chunks, cancel: &AtomicBool, sink: &mut Sink<'_>) -> Result<Response, LlmError> {
     let mut parser = SseParser::default();
     let mut acc = Accumulator::default();
-    // `message_stop` seen. The body is read to its end all the same: a tool call announced after the
-    // message was complete cannot be placed, so it fails the turn.
-    let mut completed = false;
     loop {
         let chunk = match chunks.next(cancel) {
             Ok(Some(c)) => c,
-            Ok(None) if completed && !parser.unfinished() => return acc.finish(),
-            Ok(None) if parser.unfinished() => {
-                acc.malformed = true;
-                return Err(acc.fail(LlmError::Stream("the stream ended inside an event".into())));
-            }
-            Ok(None) => {
-                return Err(acc.fail(LlmError::Stream("connection closed before message_stop".into())))
-            }
-            Err(e) => return Err(acc.fail(e)),
+            Ok(None) => return acc.end_of_stream(parser.unfinished()),
+            // A transport error at any point: the rest of the stream, usage included, was never seen.
+            Err(e) => return Err(acc.fail(e, false)),
         };
         if let Err(m) = parser.push(&chunk) {
             acc.malformed = true;
-            return Err(acc.fail(LlmError::Stream(m)));
+            return Err(acc.fail(LlmError::Stream(m), false));
         }
         loop {
             let data = match parser.next_event() {
@@ -252,16 +244,17 @@ fn read_stream(chunks: &Chunks, cancel: &AtomicBool, sink: &mut Sink<'_>) -> Res
                 Ok(None) => break,
                 Err(m) => {
                     acc.malformed = true;
-                    return Err(acc.fail(LlmError::Stream(m)));
+                    return Err(acc.fail(LlmError::Stream(m), false));
                 }
             };
             if cancel.load(Ordering::Relaxed) {
-                return Err(acc.fail(LlmError::Cancelled));
+                return Err(acc.fail(LlmError::Cancelled, false));
             }
+            // The message ends at `message_stop`: whatever comes after it is not read.
             match acc.handle(&data, sink) {
-                Ok(true) => completed = true,
+                Ok(true) => return acc.finish(),
                 Ok(false) => {}
-                Err(e) => return Err(acc.fail(e)),
+                Err(e) => return Err(acc.fail(e, false)),
             }
         }
     }
@@ -286,6 +279,11 @@ struct Accumulator {
     started: bool,
     /// An event that is not strict JSON, or a usage that cannot be taken as it is: what the call billed is unknown.
     malformed: bool,
+    /// The first thing that makes the turn unusable without making the stream unreadable (a call that cannot be
+    /// placed): the stream is read to `message_stop` first, then the turn fails with the bill.
+    conflict: Option<LlmError>,
+    /// An `error` event, kept until the stream ends: it is the end of the stream only if it is the last event.
+    error_event: Option<LlmError>,
 }
 
 impl Accumulator {
@@ -294,31 +292,71 @@ impl Accumulator {
         billing_of(self.usage, self.seen)
     }
 
-    /// Attach what was billed to an error, once the message has started or usage was reported.
-    fn fail(&self, e: LlmError) -> LlmError {
-        if self.malformed {
-            return e.with_billing(Billing::unknown());
+    /// What a failed call billed, decided in this one place (Rule C). The bill is known only if the stream ended
+    /// cleanly (`message_stop`, or an `error` event that is the last event, with nothing cut off) and every usage
+    /// it carried is valid; then it is the merged usage. A stream that was not clean, or holds anything malformed,
+    /// is an unknown bill as soon as the server showed anything at all.
+    fn fail(&self, e: LlmError, clean: bool) -> LlmError {
+        let seen = self.started || self.seen != UsageKnown::NONE || self.malformed;
+        match (clean && !self.malformed, seen) {
+            (_, false) => e,
+            (true, true) => e.with_billing(self.billing()),
+            (false, true) => e.with_billing(Billing::unknown()),
         }
-        if self.started || self.seen != UsageKnown::NONE {
-            e.with_billing(self.billing())
-        } else {
-            e
+    }
+
+    /// The body ended without `message_stop`.
+    fn end_of_stream(mut self, cut_off: bool) -> Result<Response, LlmError> {
+        if cut_off {
+            self.malformed = true;
+            return Err(self.fail(LlmError::Stream("the stream ended inside an event".into()), false));
         }
+        if let Some(e) = self.error_event.take() {
+            return Err(self.fail(e, true));
+        }
+        Err(self.fail(LlmError::Stream("connection closed before message_stop".into()), false))
+    }
+
+    /// Something in the stream cannot be read as it is.
+    fn bad(&mut self, what: &str) -> LlmError {
+        self.malformed = true;
+        LlmError::Stream(format!("malformed event: {what}"))
+    }
+
+    /// The turn cannot be used, but the stream can be read on: the first reason is kept.
+    fn refuse(&mut self, what: &str) {
+        self.conflict.get_or_insert_with(|| LlmError::Stream(what.to_owned()));
     }
 
     /// Returns `true` at `message_stop`.
     fn handle(&mut self, data: &str, sink: &mut Sink<'_>) -> Result<bool, LlmError> {
-        let ev: Value = strict::parse_str(data).map_err(|e| {
-            self.malformed = true;
-            LlmError::Stream(format!("invalid event JSON: {e}"))
-        })?;
-        // Every usage the event carries is checked before any is used.
-        let usages = [ev.get("usage"), ev.pointer("/message/usage"), ev.pointer("/error/usage")];
-        if usages.into_iter().flatten().any(usage_malformed) {
-            self.malformed = true;
-            return Err(LlmError::Stream("malformed event: a usage that cannot be taken as it is".into()));
+        if self.error_event.is_some() {
+            return Err(self.bad("an event after an error event"));
         }
-        let index = ev.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok());
+        let ev: Value = match strict::parse_str(data) {
+            Ok(v) if v.is_object() => v,
+            Ok(_) => return Err(self.bad("an event that is not a JSON object")),
+            Err(e) => return Err(self.bad(&format!("invalid event JSON: {e}"))),
+        };
+        // Every place a usage can be, on any event (`message_start` and `message_stop` carry one at the top and
+        // inside `message`): all of it is checked, and all of it counts, the larger figure of each field.
+        let usages: Vec<&Value> = [ev.get("usage"), ev.pointer("/message/usage"), ev.pointer("/error/usage")]
+            .into_iter()
+            .flatten()
+            .collect();
+        if usages.iter().any(|u| usage_malformed(u)) {
+            return Err(self.bad("a usage that cannot be taken as it is"));
+        }
+        for u in usages {
+            merge_usage(&mut self.usage, &mut self.seen, u);
+        }
+        let index = match ev.get("index") {
+            None => None,
+            Some(i) => match i.as_u64().and_then(|i| usize::try_from(i).ok()) {
+                Some(i) => Some(i),
+                None => return Err(self.bad("a block index that is not a whole number")),
+            },
+        };
         match ev.get("type").and_then(Value::as_str) {
             Some("message_start") => {
                 self.started = true;
@@ -328,39 +366,34 @@ impl Accumulator {
                 };
                 self.id = s("id");
                 self.model = s("model");
-                if let Some(u) = msg.and_then(|m| m.get("usage")) {
-                    merge_usage(&mut self.usage, &mut self.seen, u);
-                }
             }
             Some("content_block_start") => {
-                let block = ev
-                    .get("content_block")
-                    .cloned()
-                    .ok_or_else(|| LlmError::Stream("content_block_start without block".into()))?;
+                let Some(block) = ev.get("content_block").cloned() else {
+                    return Err(self.bad("content_block_start without block"));
+                };
                 if self.open_tool.is_some() {
-                    return Err(LlmError::Stream(
-                        "content block start while a tool_use block is open".into(),
-                    ));
+                    return Err(self.bad("a content block starts while a tool_use block is open"));
                 }
                 if index != Some(self.blocks.len()) {
-                    return Err(LlmError::Stream("unexpected content block index".into()));
+                    return Err(self.bad("a content block index that is out of order or used twice"));
                 }
                 if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                    let Some(id) = block.get("id").and_then(Value::as_str) else {
+                        return Err(self.bad("a tool_use block whose id is not a string"));
+                    };
+                    if block.get("input").is_some_and(|i| !i.is_object()) {
+                        return Err(self.bad("a tool_use block whose input is not an object"));
+                    }
                     // A call after the message was complete (a stop reason came), or one that reuses an id,
                     // cannot be placed with certainty: nothing runs.
                     if self.stop_reason.is_some() {
-                        return Err(LlmError::Stream(
-                            "a tool_use block after the end of the message was announced".into(),
-                        ));
+                        self.refuse("a tool_use block after the end of the message was announced");
                     }
-                    let id = block.get("id").and_then(Value::as_str);
-                    if id.is_some()
-                        && self.blocks.iter().any(|b| {
-                            b.get("type").and_then(Value::as_str) == Some("tool_use")
-                                && b.get("id").and_then(Value::as_str) == id
-                        })
-                    {
-                        return Err(LlmError::Stream("two tool_use blocks have the same id".into()));
+                    if self.blocks.iter().any(|b| {
+                        b.get("type").and_then(Value::as_str) == Some("tool_use")
+                            && b.get("id").and_then(Value::as_str) == Some(id)
+                    }) {
+                        self.refuse("two tool_use blocks have the same id");
                     }
                     let name = block.get("name").and_then(Value::as_str).unwrap_or_default();
                     sink.emit(StreamEvent::ToolUseStart { name });
@@ -372,30 +405,14 @@ impl Accumulator {
             Some("content_block_stop") => self.close_block(index)?,
             Some("message_delta") => {
                 if let Some(r) = ev.pointer("/delta/stop_reason").and_then(Value::as_str) {
-                    self.stop_reason = Some(r.to_owned());
-                }
-                if let Some(u) = ev.get("usage") {
-                    merge_usage(&mut self.usage, &mut self.seen, u);
-                }
-                if self.stop_reason.as_deref() == Some("max_tokens") && self.open_tool.is_some() {
-                    return Err(LlmError::ToolInput(
-                        "max_tokens reached while the tool input was still open".into(),
-                    ));
+                    match &self.stop_reason {
+                        Some(first) if first != r => self.refuse("two different stop reasons in one message"),
+                        _ => self.stop_reason = Some(r.to_owned()),
+                    }
                 }
             }
-            Some("message_stop") => {
-                if let Some(u) = ev.get("usage") {
-                    merge_usage(&mut self.usage, &mut self.seen, u);
-                }
-                return Ok(true);
-            }
-            Some("error") => {
-                // An error event can report what the attempt billed.
-                for u in event_usages(&ev) {
-                    merge_usage(&mut self.usage, &mut self.seen, u);
-                }
-                return Err(self.stream_error(&ev, sink));
-            }
+            Some("message_stop") => return Ok(true),
+            Some("error") => self.error_event = Some(self.stream_error(&ev, sink)),
             // `ping` and event types added later.
             _ => {}
         }
@@ -403,9 +420,9 @@ impl Accumulator {
     }
 
     fn delta(&mut self, ev: &Value, index: Option<usize>, sink: &mut Sink<'_>) -> Result<(), LlmError> {
-        let block = index
-            .and_then(|i| self.blocks.get_mut(i))
-            .ok_or_else(|| LlmError::Stream("delta for unknown content block".into()))?;
+        let Some(block) = index.and_then(|i| self.blocks.get_mut(i)) else {
+            return Err(self.bad("a delta for an unknown content block"));
+        };
         let delta = ev.get("delta");
         let str_field = |k: &str| delta.and_then(|d| d.get(k)).and_then(Value::as_str);
         match delta.and_then(|d| d.get("type")).and_then(Value::as_str) {
@@ -418,13 +435,13 @@ impl Accumulator {
             Some("input_json_delta") => {
                 let Some((_, partial)) = self.open_tool.as_mut().filter(|(open, _)| Some(*open) == index)
                 else {
-                    let msg = "input_json_delta for a block that is not the open tool_use";
-                    return Err(LlmError::Stream(msg.into()));
+                    return Err(self.bad("input_json_delta for a block that is not the open tool_use"));
                 };
-                if let Some(p) = str_field("partial_json") {
-                    partial.push_str(p);
-                    sink.emit(StreamEvent::ToolInputDelta(p));
-                }
+                let Some(p) = str_field("partial_json") else {
+                    return Err(self.bad("a partial_json that is not a string"));
+                };
+                partial.push_str(p);
+                sink.emit(StreamEvent::ToolInputDelta(p));
             }
             Some("thinking_delta") => {
                 if let Some(t) = str_field("thinking") {
@@ -443,7 +460,7 @@ impl Accumulator {
 
     fn close_block(&mut self, index: Option<usize>) -> Result<(), LlmError> {
         if index.is_none_or(|i| i >= self.blocks.len()) {
-            return Err(LlmError::Stream("content_block_stop for an unknown content block".into()));
+            return Err(self.bad("content_block_stop for an unknown content block"));
         }
         if self.open_tool.as_ref().map(|(open, _)| *open) != index {
             return Ok(());
@@ -458,9 +475,7 @@ impl Accumulator {
             .filter(|i| i.as_object().is_some_and(|o| !o.is_empty()))
             .cloned();
         if started_with.is_some() && !partial.trim().is_empty() {
-            return Err(LlmError::Stream(
-                "a tool_use block has an input at its start and input deltas as well".into(),
-            ));
+            self.refuse("a tool_use block has an input at its start and input deltas as well");
         }
         let parsed: Result<Value, String> = if let Some(whole) = started_with {
             Ok(whole)
@@ -470,7 +485,7 @@ impl Accumulator {
             match strict::parse_str(&partial) {
                 Ok(v) if v.is_object() => Ok(v),
                 Ok(_) => Err("tool input is not a JSON object".into()),
-                Err(e) => Err(format!("tool input is not valid JSON: {e}")),
+                Err(e) => Err(format!("tool input is not valid JSON (read strictly): {e}")),
             }
         };
         let input = parsed.unwrap_or_else(|reason| {
@@ -498,12 +513,20 @@ impl Accumulator {
     }
 
     fn finish(mut self) -> Result<Response, LlmError> {
-        self.build().map_err(|e| self.fail(e))
+        self.build().map_err(|e| self.fail(e, true))
     }
 
     fn build(&mut self) -> Result<Response, LlmError> {
+        if let Some(conflict) = self.conflict.take() {
+            return Err(conflict);
+        }
         let refused = self.stop_reason.as_deref() == Some("refusal");
         if self.open_tool.take().is_some() && !refused {
+            if self.stop_reason.as_deref() == Some("max_tokens") {
+                return Err(LlmError::ToolInput(
+                    "max_tokens reached while the tool input was still open".into(),
+                ));
+            }
             return Err(LlmError::Stream("message ended inside a tool input".into()));
         }
         if refused {
@@ -533,6 +556,13 @@ impl Accumulator {
                     invalid: self.invalid.iter().find(|(at, _)| *at == i).map(|(_, why)| why.clone()),
                 }),
                 _ => {}
+            }
+        }
+        // A turn runs all its calls or none: when one has an input that is not one strict JSON object, the others
+        // are not run either. Each gets an error result, so the model can try again.
+        if tool_uses.iter().any(|t| t.invalid.is_some()) {
+            for t in tool_uses.iter_mut().filter(|t| t.invalid.is_none()) {
+                t.invalid = Some("not run: a call in this turn had invalid arguments".to_owned());
             }
         }
         // Truncation can still yield valid-looking JSON, so a cut-off turn never yields tools.
