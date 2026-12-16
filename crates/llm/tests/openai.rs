@@ -1354,13 +1354,15 @@ fn cancelling_after_output_books_an_unknown_bill_and_before_output_none() {
 }
 
 #[test]
-fn cancelling_before_any_output_books_nothing() {
+fn cancelling_once_the_answer_began_books_an_unknown_bill_even_before_any_output() {
     let mut reply = Reply::sse(vec![]);
     reply.stall = Duration::from_secs(5);
     let mock = Mock::start(vec![reply]);
     let e = cancel_after_300ms(&mock.client()).0.unwrap_err();
     assert_eq!(e.kind(), &LlmError::Cancelled);
-    assert!(e.billings().is_empty(), "{e:?}");
+    // The request was sent and answered with 200: nothing received is no proof that nothing was billed.
+    assert_eq!(e.billings().len(), 1, "{e:?}");
+    assert_eq!(e.billings()[0].budget_tokens(), None);
 }
 
 #[test]
@@ -2432,11 +2434,12 @@ fn extra_content_from_several_fragments_keeps_the_value_and_an_extra_only_fragme
     // An empty object never replaces a value; the signature on its own unindexed fragment belongs to the call.
     let ev = vec![
         chunk(
-            json!({"tool_calls": [{"id": "a", "function": {"name": "codemode", "arguments": "{\"code\":\"1\"}"}, "extra_content": {}}]}),
+            json!({"tool_calls": [{"id": "a", "function": {"name": "codemode", "arguments": "{\"code\":"}, "extra_content": {}}]}),
             None,
         ),
         chunk(json!({"tool_calls": [{"extra_content": sig.clone()}]}), None),
         chunk(json!({"tool_calls": [{"extra_content": {}}]}), None),
+        chunk(json!({"tool_calls": [{"function": {"arguments": "\"1\"}"}}]}), None),
         chunk(json!({"extra_content": sig.clone()}), None),
         chunk(json!({"extra_content": {}}), None),
         chunk(json!({}), Some("tool_calls")),
@@ -2493,4 +2496,130 @@ fn a_byte_after_done_that_arrives_within_the_bound_is_an_unknown_bill() {
     let mut quiet = Reply::sse(vec![data(&finished_with_usage()), done(), b"\n\n  \n".to_vec()]);
     quiet.stall = Duration::from_millis(100);
     assert!(run(&Mock::start(vec![quiet]).client(), &request()).0.is_ok());
+}
+
+// Round 14.
+
+#[test]
+fn an_indexed_call_with_no_name_is_never_dropped_even_when_empty() {
+    let ev = vec![
+        chunk(call_fragment(0, Some("a"), Some("codemode"), "{\"code\":\"1\"}"), None),
+        chunk(json!({"tool_calls": [{"index": 1, "type": "function", "function": {"arguments": ""}}]}), None),
+        chunk(json!({}), Some("tool_calls")),
+    ];
+    let e = refused(ev);
+    assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("never got a name")), "{e:?}");
+}
+
+#[test]
+fn counts_that_contradict_their_totals_are_an_unknown_bill() {
+    for usage in [
+        json!({"prompt_tokens": 100, "completion_tokens": 5, "prompt_cache_hit_tokens": 80, "prompt_cache_miss_tokens": 40}),
+        json!({"prompt_tokens": 100, "completion_tokens": 5, "completion_tokens_details": {"reasoning_tokens": 9}}),
+        json!({"prompt_tokens": 100, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 101}}),
+        json!({"prompt_tokens": 100, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 60, "cache_write_tokens": 50}}),
+        json!({"prompt_tokens": 100, "completion_tokens": 5, "prompt_tokens_details": {"audio_tokens": 500}}),
+    ] {
+        let e = refused(vec![chunk(json!({"content": "x"}), Some("stop")), usage_chunk(usage.clone())]);
+        assert!(e.billing().is_some_and(|b| b.budget_tokens().is_none()), "{usage} {e:?}");
+    }
+    // DeepSeek documents prompt = hit + miss: that is fine.
+    let ok = usage_chunk(
+        json!({"prompt_tokens": 100, "completion_tokens": 5, "prompt_cache_hit_tokens": 60, "prompt_cache_miss_tokens": 40}),
+    );
+    assert!(run(&one_stream(vec![chunk(json!({"content": "x"}), Some("stop")), ok]).client(), &request())
+        .0
+        .is_ok());
+}
+
+#[test]
+fn a_usage_in_a_choice_joins_the_maximum() {
+    let mut last = chunk(json!({"content": "x"}), Some("stop"));
+    last["choices"][0]["usage"] = json!({"prompt_tokens": 300, "completion_tokens": 40});
+    let ev = vec![last, usage_chunk(json!({"prompt_tokens": 200, "completion_tokens": 10}))];
+    let r = run(&one_stream(ev).client(), &request()).0.unwrap();
+    assert_eq!((r.usage.input, r.usage.output), (300, 40));
+}
+
+#[test]
+fn an_answer_that_is_no_stream_is_an_unknown_bill() {
+    let json_body = br#"{"id":"x","choices":[{"message":{"content":"hi"}}],"usage":{"prompt_tokens":9,"completion_tokens":1}}"#;
+    for body in [
+        json_body.to_vec(),
+        [json_body.as_slice(), b"\n"].concat(),
+        Vec::new(),
+        b"data: ".to_vec(),
+        b"data: {\"id\"".to_vec(),
+    ] {
+        unknown_bill(&raw_stream(vec![body]));
+    }
+    // A role-only chunk and then the end of the body, or a cut inside the first event.
+    unknown_bill(&raw_stream(vec![data(&[chunk(json!({"role": "assistant", "content": ""}), None)])]));
+    // A cancel after the role-only chunk.
+    let mut reply = Reply::sse(vec![data(&[chunk(json!({"role": "assistant", "content": ""}), None)])]);
+    reply.stall = Duration::from_secs(5);
+    let e = cancel_after_300ms(&Mock::start(vec![reply]).client()).0.unwrap_err();
+    assert!(e.billing().is_some_and(|b| b.budget_tokens().is_none()), "{e:?}");
+}
+
+/// What a caller sees of a turn, for comparing runs.
+fn outcome(r: Result<Response, LlmError>) -> String {
+    match r {
+        Ok(r) => format!("ok {:?} {:?} {}", r.text, r.billing().budget_tokens(), r.tool_uses.len()),
+        Err(e) => format!("err {:?} {:?}", e.kind(), e.billing().map(|b| b.budget_tokens())),
+    }
+}
+
+/// Every cut of a stream into two reads gives the outcome of the whole stream.
+fn assert_every_cut_gives_one_outcome(name: &str, whole: &[u8]) {
+    let want = outcome(run(&Mock::start(vec![Reply::sse(vec![whole.to_vec()])]).client(), &request()).0);
+    let cuts: Vec<usize> = (1..whole.len()).collect();
+    thread::scope(|s| {
+        for part in cuts.chunks(cuts.len().div_ceil(8).max(1)) {
+            let want = &want;
+            s.spawn(move || {
+                for &cut in part {
+                    let reply = Reply::sse(vec![whole[..cut].to_vec(), whole[cut..].to_vec()]);
+                    let got = outcome(run(&Mock::start(vec![reply]).client(), &request()).0);
+                    assert_eq!(&got, want, "{name}, cut at {cut} of {}", whole.len());
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn the_end_of_a_stream_is_the_same_wherever_the_reads_are_cut() {
+    let text = |t: &str| chunk(json!({"content": t}), Some("stop"));
+    let usage = || usage_chunk(json!({"prompt_tokens": 5, "completion_tokens": 1}));
+    let err = json!({"error": {"message": "x", "code": 400}, "usage": {"prompt_tokens": 5, "completion_tokens": 1}});
+    let join = |parts: Vec<Vec<u8>>| parts.concat();
+    let fixtures: Vec<(&str, Vec<u8>)> = vec![
+        ("text, usage, DONE", join(vec![data(&[text("é😀"), usage()]), done()])),
+        ("no DONE", join(vec![data(&[text("x"), usage()])])),
+        (
+            "keep-alives and blank lines",
+            join(vec![
+                b": keep-alive\n\n".to_vec(),
+                data(&[text("x"), usage()]),
+                done(),
+                b": keep-alive\n\n\n\n".to_vec(),
+            ]),
+        ),
+        ("an event after DONE", join(vec![data(&[text("x"), usage()]), done(), data(&[usage()])])),
+        ("a second DONE", join(vec![data(&[text("x"), usage()]), done(), done()])),
+        ("an error event", join(vec![data(std::slice::from_ref(&err))])),
+        ("an error event and DONE", join(vec![data(std::slice::from_ref(&err)), done()])),
+        (
+            "an error event, then another event",
+            join(vec![data(std::slice::from_ref(&err)), data(&[usage()])]),
+        ),
+        (
+            "an error event, DONE, a comment",
+            join(vec![data(std::slice::from_ref(&err)), done(), b": x\n\n".to_vec()]),
+        ),
+    ];
+    for (name, bytes) in fixtures {
+        assert_every_cut_gives_one_outcome(name, &bytes);
+    }
 }

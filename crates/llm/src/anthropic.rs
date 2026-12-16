@@ -9,7 +9,7 @@ use serde_json::{json, Map, Value};
 use crate::error::LlmError;
 use crate::http::{
     checked_base, cut_off_text, error_secrets, error_text, known_reason, new_agent, read_error_body,
-    redact_secrets, safe_url, secret_forms, with_retries, Call, Chunks, ErrorBody, Failure, Sink,
+    redact_secrets, safe_url, secret_forms, with_retries, Call, Chunks, ErrorBody, Failure, Sink, Tail, Wait,
 };
 #[cfg(test)]
 use crate::http::{parse_retry_after, MAX_RETRY_AFTER_SECS};
@@ -218,7 +218,11 @@ fn http_error(
     for u in parsed.iter().flat_map(event_usages) {
         merge_usage(&mut usage, &mut seen, u);
     }
-    if parsed.iter().flat_map(|v| [v.get("usage"), v.pointer("/error/usage")]).flatten().any(usage_malformed)
+    if parsed
+        .iter()
+        .flat_map(|v| [v.get("usage"), v.pointer("/message/usage"), v.pointer("/error/usage")])
+        .flatten()
+        .any(usage_malformed)
     {
         return error.with_billing(Billing::unknown());
     }
@@ -231,10 +235,12 @@ fn http_error(
 fn read_stream(chunks: &Chunks, cancel: &AtomicBool, sink: &mut Sink<'_>) -> Result<Response, LlmError> {
     let mut parser = SseParser::default();
     let mut acc = Accumulator::default();
+    // Set when an `error` event came: the rest is read through the same parser, but only within the tail's bound.
+    let mut tail: Option<Tail> = None;
     loop {
-        let chunk = match chunks.next(cancel) {
-            Ok(Some(c)) => c,
-            Ok(None) => return acc.end_of_stream(parser.unfinished()),
+        let chunk = match chunks.next_bounded(cancel, &mut tail) {
+            Ok(Wait::Bytes(c)) => c,
+            Ok(Wait::End | Wait::Timeout) => return acc.end_of_stream(parser.unfinished()),
             // A transport error at any point: the rest of the stream, usage included, was never seen.
             Err(e) => return Err(acc.fail(e, false)),
         };
@@ -261,6 +267,9 @@ fn read_stream(chunks: &Chunks, cancel: &AtomicBool, sink: &mut Sink<'_>) -> Res
                 Err(e) => return Err(acc.fail(e, false)),
             }
         }
+        if tail.is_none() && acc.error_event.is_some() {
+            tail = Some(Tail::start());
+        }
     }
 }
 
@@ -273,6 +282,10 @@ struct Accumulator {
     /// Open tool_use block: (block index, partial JSON so far). The API sends blocks one
     /// after another; anything else is reported as a stream error rather than guessed at.
     open_tool: Option<(usize, String)>,
+    /// An `input_json_delta` came for the open tool_use block (an empty one counts: its text is then no `{}`).
+    delta_seen: bool,
+    /// Blocks that were stopped: a second stop for one is malformed.
+    closed: Vec<usize>,
     /// Completed tool_use blocks whose input was unusable: (block index, reason and raw text).
     invalid: Vec<(usize, String)>,
     stop_reason: Option<String>,
@@ -301,11 +314,14 @@ impl Accumulator {
     /// it carried is valid; then it is the merged usage. A stream that was not clean, or holds anything malformed,
     /// is an unknown bill as soon as the server showed anything at all.
     fn fail(&self, e: LlmError, clean: bool) -> LlmError {
-        let seen = self.started || self.seen != UsageKnown::NONE || self.malformed;
-        match (clean && !self.malformed, seen) {
-            (_, false) => e,
-            (true, true) => e.with_billing(self.billing()),
-            (false, true) => e.with_billing(Billing::unknown()),
+        if !clean || self.malformed {
+            // The request was sent and the answer began (HTTP 200): what is missing may have held the usage.
+            return e.with_billing(Billing::unknown());
+        }
+        if self.started || self.seen != UsageKnown::NONE {
+            e.with_billing(self.billing())
+        } else {
+            e
         }
     }
 
@@ -399,15 +415,22 @@ impl Accumulator {
                     }) {
                         self.refuse("two tool_use blocks have the same id");
                     }
-                    let name = block.get("name").and_then(Value::as_str).unwrap_or_default();
+                    let Some(name) = block.get("name").and_then(Value::as_str) else {
+                        return Err(self.bad("a tool_use block whose name is not a string"));
+                    };
                     sink.emit(StreamEvent::ToolUseStart { name });
                     self.open_tool = Some((self.blocks.len(), String::new()));
+                    self.delta_seen = false;
                 }
                 self.blocks.push(block);
             }
             Some("content_block_delta") => self.delta(&ev, index, sink)?,
             Some("content_block_stop") => self.close_block(index)?,
             Some("message_delta") => {
+                match ev.pointer("/delta/stop_reason") {
+                    None | Some(Value::Null) | Some(Value::String(_)) => {}
+                    Some(_) => return Err(self.bad("a stop reason that is not a string")),
+                }
                 if let Some(r) = ev.pointer("/delta/stop_reason").and_then(Value::as_str) {
                     match &self.stop_reason {
                         Some(first) if first != r => self.refuse("two different stop reasons in one message"),
@@ -431,10 +454,11 @@ impl Accumulator {
         let str_field = |k: &str| delta.and_then(|d| d.get(k)).and_then(Value::as_str);
         match delta.and_then(|d| d.get("type")).and_then(Value::as_str) {
             Some("text_delta") => {
-                if let Some(t) = str_field("text") {
-                    append(block, "text", t);
-                    sink.emit(StreamEvent::TextDelta(t));
-                }
+                let Some(t) = str_field("text") else {
+                    return Err(self.bad("a text delta whose text is not a string"));
+                };
+                append(block, "text", t);
+                sink.emit(StreamEvent::TextDelta(t));
             }
             Some("input_json_delta") => {
                 let Some((_, partial)) = self.open_tool.as_mut().filter(|(open, _)| Some(*open) == index)
@@ -446,6 +470,13 @@ impl Accumulator {
                 };
                 partial.push_str(p);
                 sink.emit(StreamEvent::ToolInputDelta(p));
+                self.delta_seen = true;
+                // Input after the stop reason was announced: the message was over, nothing can say what it means.
+                if self.stop_reason.is_some() {
+                    self.conflict.get_or_insert_with(|| {
+                        LlmError::Stream("tool input after the end of the message was announced".into())
+                    });
+                }
             }
             Some("thinking_delta") => {
                 if let Some(t) = str_field("thinking") {
@@ -466,8 +497,15 @@ impl Accumulator {
         if index.is_none_or(|i| i >= self.blocks.len()) {
             return Err(self.bad("content_block_stop for an unknown content block"));
         }
+        if self.closed.contains(&index.unwrap_or_default()) {
+            return Err(self.bad("a content block that is stopped twice"));
+        }
+        self.closed.push(index.unwrap_or_default());
         if self.open_tool.as_ref().map(|(open, _)| *open) != index {
             return Ok(());
+        }
+        if self.stop_reason.is_some() {
+            self.refuse("a tool_use block stopped after the end of the message was announced");
         }
         let Some((open, partial)) = self.open_tool.take() else {
             return Ok(());
@@ -478,12 +516,12 @@ impl Accumulator {
             .and_then(|b| b.get("input"))
             .filter(|i| i.as_object().is_some_and(|o| !o.is_empty()))
             .cloned();
-        if started_with.is_some() && !partial.trim().is_empty() {
+        if started_with.is_some() && self.delta_seen {
             self.refuse("a tool_use block has an input at its start and input deltas as well");
         }
         let parsed: Result<Value, String> = if let Some(whole) = started_with {
             Ok(whole)
-        } else if partial.trim().is_empty() {
+        } else if !self.delta_seen {
             Ok(Value::Object(Map::new()))
         } else {
             match strict::parse_str(&partial) {
@@ -562,6 +600,11 @@ impl Accumulator {
                 _ => {}
             }
         }
+        // Only a turn that ended in `tool_use` has calls to run: an error or unknown stop reason has none.
+        if !tool_uses.is_empty() && stop_reason != StopReason::ToolUse && stop_reason != StopReason::MaxTokens
+        {
+            return Err(LlmError::Stream("a tool call in a turn that did not end in tool_use".into()));
+        }
         // A turn runs all its calls or none: when one has an input that is not one strict JSON object, the others
         // are not run either. Each gets an error result, so the model can try again.
         if tool_uses.iter().any(|t| t.invalid.is_some()) {
@@ -624,7 +667,7 @@ fn event_usages(v: &Value) -> impl Iterator<Item = &Value> {
     // Both places count, field by field (the caller keeps the larger figure): an outer usage of 1/1 beside
     // an `error.usage` of 200/20 is a bill of 220. An object with no count ader knows (`null`, `{}`, or only
     // a field it does not read) has nothing to bill.
-    [v.get("usage"), v.pointer("/error/usage")]
+    [v.get("usage"), v.pointer("/message/usage"), v.pointer("/error/usage")]
         .into_iter()
         .flatten()
         .filter(|u| COUNT_FIELDS.iter().any(|k| u.get(*k).and_then(Value::as_u64).is_some()))

@@ -11,7 +11,8 @@
 //! # Rules
 //!
 //! 0. An entry with no id, no index, no name and no `arguments` field at all carries nothing and is
-//!    ignored. Every other entry is a fragment, and its argument text (the empty string and
+//!    ignored; one with an index or an id was announced as a call and is never dropped (with no name it is
+//!    an ambiguity). Every other entry is a fragment, and its argument text (the empty string and
 //!    whitespace included) is payload: it is appended to its call verbatim, never trimmed or dropped.
 //! 1. If any fragment carries an `index`, every fragment must. The index is the key of the call. Its
 //!    id and name may be on any of its fragments but must agree (one id, one name per index), and an
@@ -220,11 +221,13 @@ struct Group {
     scan: Scan,
     /// Position of its first fragment: the order the calls come out in.
     first: usize,
+    /// It was named by an explicit index or id: a call the server announced, never dropped as empty.
+    keyed: bool,
 }
 
 impl Group {
-    fn new(first: usize) -> Self {
-        Self { id: None, name: None, args: String::new(), extra: None, scan: Scan::default(), first }
+    fn new(first: usize, keyed: bool) -> Self {
+        Self { id: None, name: None, args: String::new(), extra: None, scan: Scan::default(), first, keyed }
     }
 
     /// Has begun (an id, a name or argument text) and is not yet a whole value: a call that is only an
@@ -266,7 +269,7 @@ pub(crate) fn assemble(fragments: &[Fragment]) -> Result<Vec<AssembledCall>, Amb
         f.index.is_none() && f.id.is_none() && f.name.is_none() && f.args.is_empty() && f.extra.is_some()
     };
     let indexed = used.iter().any(|(_, f)| f.index.is_some());
-    if indexed && used.iter().any(|(_, f)| f.index.is_none() && !extra_only(f)) {
+    if indexed && used.iter().any(|(_, f)| f.index.is_none()) {
         return Err(Ambiguity::Unplaceable);
     }
     let mut groups: Vec<Group> = Vec::new();
@@ -288,17 +291,24 @@ pub(crate) fn assemble(fragments: &[Fragment]) -> Result<Vec<AssembledCall>, Amb
         };
         let g = match key {
             Some(key) => *by_key.entry(key).or_insert_with(|| {
-                groups.push(Group::new(i));
+                groups.push(Group::new(i, true));
                 groups.len() - 1
             }),
-            // A fragment with nothing but `extra_content` belongs to the call that came last.
-            None if extra_only(f) => groups.len().checked_sub(1).ok_or(Ambiguity::Unplaceable)?,
+            // A fragment with nothing but `extra_content` has no key: it goes to the one call that could take it, the
+            // single open call of an unindexed stream, and is an ambiguity everywhere else.
+            None if extra_only(f) => {
+                let mut now = open.iter().copied();
+                match (indexed, now.next(), now.next()) {
+                    (false, Some(g), None) => g,
+                    _ => return Err(Ambiguity::Unplaceable),
+                }
+            }
             None => {
                 let mut now = open.iter().copied();
                 match (now.next(), now.next(), f.name.is_some()) {
                     (Some(g), None, _) => g,
                     (None, _, true) => {
-                        groups.push(Group::new(i));
+                        groups.push(Group::new(i, false));
                         groups.len() - 1
                     }
                     _ => return Err(Ambiguity::Unplaceable),
@@ -315,7 +325,7 @@ pub(crate) fn assemble(fragments: &[Fragment]) -> Result<Vec<AssembledCall>, Amb
     groups.sort_by_key(|g| g.first);
     let mut calls = Vec::new();
     for group in groups {
-        if group.name.is_none() && group.id.is_none() && group.args.is_empty() {
+        if !group.keyed && group.name.is_none() && group.id.is_none() && group.args.is_empty() {
             continue;
         }
         let Some(name) = group.name else {
@@ -368,9 +378,29 @@ mod tests {
         let cases: Vec<(&str, Vec<Fragment>, Expected)> = vec![
             ("nothing", vec![], Ok(vec![])),
             (
-                "entries that carry nothing are ignored, even among indexed ones",
-                vec![bare(None, None, None), f(Some(0), None, None, ""), bare(None, None, None)],
+                "entries that carry nothing are ignored",
+                vec![bare(None, None, None), bare(None, None, None)],
                 Ok(vec![]),
+            ),
+            (
+                "an entry with an index and no name is a call that was announced and has none, even when empty",
+                vec![f(Some(0), None, None, ""), f(Some(1), Some("b"), n, A)],
+                Err(Ambiguity::Nameless),
+            ),
+            (
+                "an extra_content alone goes to the single open call of an unindexed stream",
+                vec![f(None, Some("a"), n, "{\"code\":"), Fragment { extra: Some(serde_json::json!({"s": 1})), ..bare(None, None, None) }, f(None, None, None, "\"42\"}")],
+                Ok(vec![call("a", "codemode", A)]),
+            ),
+            (
+                "an extra_content alone with no open call, or in an indexed stream, cannot be placed",
+                vec![f(None, Some("a"), n, A), Fragment { extra: Some(serde_json::json!({"s": 1})), ..bare(None, None, None) }],
+                Err(Ambiguity::Unplaceable),
+            ),
+            (
+                "an extra_content alone in an indexed stream cannot be placed",
+                vec![f(Some(0), Some("a"), n, "{"), Fragment { extra: Some(serde_json::json!({"s": 1})), ..bare(None, None, None) }],
+                Err(Ambiguity::Unplaceable),
             ),
             (
                 "indexed call in pieces",

@@ -2208,3 +2208,39 @@ fn provider_opaque_blocks_go_back_verbatim_or_the_task_stops_before_the_request(
         assert!(!format!("{:?}", run.requests).contains(KEY_ACTIVE), "place {place}");
     }
 }
+
+#[test]
+fn a_turn_that_did_not_end_in_tool_use_runs_no_tool() {
+    let h = two_keys();
+    for stop in
+        [StopReason::Other("error".into()), StopReason::Other("<unrecognized>".into()), StopReason::PauseTurn]
+    {
+        let mut first = script("t1", "text('ran')");
+        first.stop_reason = stop.clone();
+        let run = h.run(vec![ok(first), ok(done("done"))]);
+        assert!(
+            !run.events.iter().any(|e| matches!(e, Event::ScriptFinished { .. })),
+            "{stop:?}: a script ran"
+        );
+    }
+}
+
+#[test]
+fn a_credential_in_openrouter_reasoning_details_stops_the_task_before_the_request() {
+    let h = two_keys();
+    let mut first = script("t1", "return 1");
+    first.blocks.insert(
+        0,
+        json!({"type": "reasoning_details", "details": [{"type": "reasoning.encrypted", "data": format!("blob {KEY_ACTIVE}")}]}),
+    );
+    let run = h.run(vec![ok(first), ok(done("done"))]);
+    assert_eq!((run.report.exit, run.requests.len()), (Exit::Error, 1));
+    assert!(!format!("{:?}", run.requests).contains(KEY_ACTIVE));
+    // Without a credential they go back as they were.
+    let mut first = script("t1", "return 1");
+    let details = json!({"type": "reasoning_details", "details": [{"type": "reasoning.encrypted", "data": "opaque-blob"}]});
+    first.blocks.insert(0, details.clone());
+    let run = h.run(vec![ok(first), ok(done("done"))]);
+    let Message::Assistant { blocks } = &run.requests[1].messages[1] else { panic!("no assistant message") };
+    assert_eq!(blocks[0], details);
+}

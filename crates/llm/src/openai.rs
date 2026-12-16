@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
@@ -21,7 +21,7 @@ use crate::assemble::{assemble, Fragment, Scan};
 use crate::error::LlmError;
 use crate::http::{
     cut_off_text, error_secrets, error_text, known_reason, new_agent, read_error_body, redact_secrets,
-    safe_url, secret_forms, with_retries, Call, Chunks, ErrorBody, Failure, Sink, Wait,
+    safe_url, secret_forms, with_retries, Call, Chunks, ErrorBody, Failure, Sink, Tail, Wait,
 };
 use crate::sse::SseParser;
 use crate::strict;
@@ -333,10 +333,13 @@ fn read_stream(
 ) -> Result<Response, LlmError> {
     let mut parser = SseParser::default();
     let mut acc = Accumulator::default();
+    // Set when the stream has ended (`[DONE]`, or a last error event): the rest is read through the same parser,
+    // whatever the read boundaries, but only within the tail's bound.
+    let mut tail: Option<Tail> = None;
     loop {
-        let chunk = match chunks.next(cancel) {
-            Ok(Some(c)) => c,
-            Ok(None) => return acc.end_of_stream(parser.unfinished(), ids),
+        let chunk = match chunks.next_bounded(cancel, &mut tail) {
+            Ok(Wait::Bytes(c)) => c,
+            Ok(Wait::End | Wait::Timeout) => return acc.end_of_stream(parser.unfinished(), ids),
             // A transport error at any point: the rest of the stream, usage included, was never seen.
             Err(e) => return Err(acc.fail(e, false)),
         };
@@ -360,17 +363,11 @@ fn read_stream(
                 return Err(acc.fail(e, false));
             }
         }
-        // `[DONE]` or a last error event came: only the end of the body may follow, within a bound.
-        if acc.ended() {
-            return acc.after_the_end(chunks, cancel, sink, &mut parser, ids);
+        if tail.is_none() && acc.ended() {
+            tail = Some(Tail::start());
         }
     }
 }
-
-/// How long, and how much, is read after `[DONE]` or an error event for the end of the body. A server that holds the
-/// connection open does not hold the turn longer than this.
-const AFTER_END: Duration = Duration::from_secs(2);
-const AFTER_END_BYTES: usize = 64 * 1024;
 
 /// Builds the response from stream chunks.
 #[derive(Default)]
@@ -440,18 +437,16 @@ impl Accumulator {
     /// cleanly (`clean`: its terminal event, then the end of the body) and every usage it carried is valid and
     /// agrees; then it is the merged usage, or unknown when output was streamed and no usage came (a call that
     /// broke off before its usage was billed in an amount nobody knows). A stream that was not clean, or holds
-    /// anything malformed, is an unknown bill as soon as the server showed anything at all; before that the error
-    /// is a plain one and can be retried.
+    /// anything malformed, is an unknown bill, whatever was received before: nothing recorded yet is no proof of zero.
     fn fail(&self, e: LlmError, clean: bool) -> LlmError {
-        let unknown = Billing::unknown();
         let broken = !clean || self.malformed.is_some() || self.usage.as_ref().is_some_and(usage_malformed);
         if broken {
-            let seen = self.has_output() || self.usage.is_some() || self.malformed.is_some();
-            return if seen { e.with_billing(unknown) } else { e };
+            // The request was sent and the answer began (HTTP 200): what is missing may have held the usage.
+            return e.with_billing(Billing::unknown());
         }
         match self.billing() {
             Some(b) => e.with_billing(b),
-            None if self.has_output() => e.with_billing(unknown),
+            None if self.has_output() => e.with_billing(Billing::unknown()),
             None => e,
         }
     }
@@ -459,64 +454,6 @@ impl Accumulator {
     /// `[DONE]` came, or an `error` event: the stream is over unless more arrives.
     fn ended(&self) -> bool {
         self.done || self.error_event.is_some()
-    }
-
-    /// Reads on until the end of the body or the bound. Whitespace is nothing; the one thing that may follow an error
-    /// event is `[DONE]`; any other byte is an event after the end of the stream, and the bill is unknown. No byte
-    /// within the bound is a clean end.
-    fn after_the_end(
-        mut self,
-        chunks: &Chunks,
-        cancel: &AtomicBool,
-        sink: &mut Sink<'_>,
-        parser: &mut SseParser,
-        ids: &IdBook,
-    ) -> Result<Response, LlmError> {
-        let deadline = Instant::now() + AFTER_END;
-        let mut seen = 0usize;
-        let after = |acc: &mut Self| {
-            acc.bad("an event after the end of the stream");
-            LlmError::Stream("an event came after the end of the stream".into())
-        };
-        let mut open = parser.unfinished();
-        while !open && seen < AFTER_END_BYTES {
-            let bytes = match chunks.next_before(cancel, deadline) {
-                Ok(Wait::Bytes(c)) => c,
-                Ok(Wait::End | Wait::Timeout) => break,
-                Err(e) => return Err(self.fail(e, false)),
-            };
-            seen += bytes.len();
-            if bytes.iter().all(u8::is_ascii_whitespace) {
-                continue;
-            }
-            if let Err(m) = parser.push(&bytes) {
-                self.bad(&m);
-                return Err(self.fail(LlmError::Stream(m), false));
-            }
-            let mut events = 0;
-            loop {
-                match parser.next_event() {
-                    Ok(Some(data)) => {
-                        events += 1;
-                        if let Err(e) = self.handle(&data, sink) {
-                            return Err(self.fail(e, false));
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(m) => {
-                        self.bad(&m);
-                        return Err(self.fail(LlmError::Stream(m), false));
-                    }
-                }
-            }
-            // A line that is no event (a comment) is a byte after the end all the same.
-            if events == 0 && !parser.unfinished() {
-                let e = after(&mut self);
-                return Err(self.fail(e, false));
-            }
-            open = false;
-        }
-        self.end_of_stream(parser.unfinished(), ids)
     }
 
     /// The body ended. Clean means a terminal event came (`[DONE]`, or a finish chunk, or an `error` event that
@@ -566,8 +503,11 @@ impl Accumulator {
         }
         // Before the error: a chunk can carry both, and the usage was billed. The usage beside the error counts
         // too, whichever of the places holds it (Groq's is under `x_groq`).
+        let in_choices =
+            chunk.get("choices").and_then(Value::as_array).into_iter().flatten().map(|c| c.get("usage"));
         for u in [chunk.get("usage"), chunk.pointer("/error/usage"), chunk.pointer("/x_groq/usage")]
             .into_iter()
+            .chain(in_choices)
             .flatten()
             .filter(|u| !u.is_null())
         {
@@ -1059,8 +999,29 @@ pub(crate) fn usage_malformed(u: &Value) -> bool {
         }
     }
     let num = |v: Option<&Value>| v.and_then(Value::as_u64);
-    let disagree = |a: Option<u64>, b: Option<u64>| matches!((a, b), (Some(x), Some(y)) if x != y);
+    // A part cannot be larger than the whole it is a part of: the counts contradict each other.
+    let (prompt_total, completion_total) = (num(o.get("prompt_tokens")), num(o.get("completion_tokens")));
+    for (d, total) in details.iter().zip([prompt_total, completion_total]) {
+        if let (Some(d), Some(total)) = (d, total) {
+            if d.values().filter_map(Value::as_u64).any(|v| v > total) {
+                return true;
+            }
+        }
+    }
     let prompt = details[0];
+    let parts = |fields: &[Option<u64>]| fields.iter().flatten().fold(0u64, |a, v| a.saturating_add(*v));
+    if let Some(total) = prompt_total {
+        let cached =
+            num(prompt.and_then(|d| d.get("cached_tokens"))).or(num(o.get("prompt_cache_hit_tokens")));
+        let written = num(prompt.and_then(|d| d.get("cache_write_tokens")))
+            .or(num(prompt.and_then(|d| d.get("cache_write"))));
+        if parts(&[cached, written]) > total
+            || parts(&[num(o.get("prompt_cache_hit_tokens")), num(o.get("prompt_cache_miss_tokens"))]) > total
+        {
+            return true;
+        }
+    }
+    let disagree = |a: Option<u64>, b: Option<u64>| matches!((a, b), (Some(x), Some(y)) if x != y);
     disagree(num(prompt.and_then(|d| d.get("cached_tokens"))), num(o.get("prompt_cache_hit_tokens")))
         || disagree(
             num(prompt.and_then(|d| d.get("cache_write_tokens"))),

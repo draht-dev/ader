@@ -1959,3 +1959,213 @@ fn an_error_body_is_json_by_its_type_or_first_byte_and_otherwise_text() {
         }
     }
 }
+
+// Round 14.
+
+fn block_stop(i: u64) -> Value {
+    json!({"type": "content_block_stop", "index": i})
+}
+
+#[test]
+fn a_blank_input_after_a_delta_is_not_an_empty_object_and_stops_the_other_calls() {
+    for blank in ["", "  ", "\n"] {
+        let mut ev = vec![message_start(json!({"input_tokens": 5, "output_tokens": 1}))];
+        ev.extend([tool_start(0, "a", json!({})), input_delta(0, "{\"code\":\"return 1\"}"), block_stop(0)]);
+        ev.extend([tool_start(1, "b", json!({})), input_delta(1, blank), block_stop(1)]);
+        ev.extend(stop_with("tool_use", 9));
+        let r = run(&Mock::start(vec![Reply::sse(vec![sse(&ev)])]).client(api_key()), &request()).0.unwrap();
+        assert!(r.tool_uses.iter().all(|t| t.invalid.is_some()), "{blank:?} {:?}", r.tool_uses);
+    }
+    // No delta at all (an input given at the start, or none) is still an object.
+    let mut ev = vec![message_start(json!({"input_tokens": 5, "output_tokens": 1}))];
+    ev.extend([tool_start(0, "a", json!({})), block_stop(0)]);
+    ev.extend(stop_with("tool_use", 9));
+    let r = run(&Mock::start(vec![Reply::sse(vec![sse(&ev)])]).client(api_key()), &request()).0.unwrap();
+    assert_eq!(r.tool_uses[0].invalid, None);
+}
+
+#[test]
+fn tool_content_after_the_stop_reason_is_an_ambiguity_read_to_the_end() {
+    let head = || vec![message_start(json!({"input_tokens": 5, "output_tokens": 1}))];
+    let cases: Vec<(&str, Vec<Value>)> = vec![
+        ("an input delta", {
+            let mut ev = head();
+            ev.push(tool_start(0, "a", json!({})));
+            ev.push(input_delta(0, "{\"code\":\"1\"}"));
+            ev.push(json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 9}}));
+            ev.push(input_delta(0, ""));
+            ev.extend([block_stop(0), json!({"type": "message_stop"})]);
+            ev
+        }),
+        ("a block stop of the tool", {
+            let mut ev = head();
+            ev.push(tool_start(0, "a", json!({})));
+            ev.push(input_delta(0, "{\"code\":\"1\"}"));
+            ev.push(json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 9}}));
+            ev.extend([block_stop(0), json!({"type": "message_stop"})]);
+            ev
+        }),
+    ];
+    for (what, ev) in cases {
+        let e = refused_stream(ev);
+        assert!(
+            matches!(e.kind(), LlmError::Stream(m) if m.contains("after the end of the message")),
+            "{what}: {e:?}"
+        );
+        assert_eq!(e.billing().expect("billed").budget_tokens(), Some(14), "{what}");
+    }
+}
+
+#[test]
+fn strict_fields_name_stop_reason_text_and_a_repeated_stop() {
+    let head = || vec![message_start(json!({"input_tokens": 5, "output_tokens": 1}))];
+    let good_call = || vec![tool_start(0, "a", json!({})), input_delta(0, "{\"code\":\"1\"}"), block_stop(0)];
+    let cases: Vec<(&str, Vec<Value>)> = vec![
+        ("a numeric tool name", {
+            let mut ev = head();
+            ev.extend(good_call());
+            ev.push(json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "b", "name": 7, "input": {}}}));
+            ev.extend(stop_with("tool_use", 9));
+            ev
+        }),
+        ("a missing tool name", {
+            let mut ev = head();
+            ev.push(json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "b", "input": {}}}));
+            ev.extend(stop_with("tool_use", 9));
+            ev
+        }),
+        ("a repeated block stop", {
+            let mut ev = head();
+            ev.extend(good_call());
+            ev.push(block_stop(0));
+            ev.extend(stop_with("tool_use", 9));
+            ev
+        }),
+        ("a numeric stop reason", {
+            let mut ev = head();
+            ev.push(
+                json!({"type": "message_delta", "delta": {"stop_reason": 5}, "usage": {"output_tokens": 9}}),
+            );
+            ev.push(json!({"type": "message_stop"}));
+            ev
+        }),
+        ("a text delta that is not a string", {
+            let mut ev = head();
+            ev.push(json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}));
+            ev.push(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": 5}}));
+            ev.extend(stop_with("end_turn", 9));
+            ev
+        }),
+    ];
+    for (what, ev) in cases {
+        let e = refused_stream(ev);
+        assert!(unknown_bill_of(&e), "{what}: {e:?}");
+    }
+}
+
+#[test]
+fn a_tool_in_a_turn_that_did_not_end_in_tool_use_is_refused() {
+    for reason in ["end_turn", "error", "something_new", "pause_turn"] {
+        let mut ev = vec![message_start(json!({"input_tokens": 5, "output_tokens": 1}))];
+        ev.extend([tool_start(0, "a", json!({})), input_delta(0, "{\"code\":\"1\"}"), block_stop(0)]);
+        ev.extend(stop_with(reason, 9));
+        let e = refused_stream(ev);
+        assert!(
+            matches!(e.kind(), LlmError::Stream(m) if m.contains("did not end in tool_use")),
+            "{reason}: {e:?}"
+        );
+    }
+}
+
+#[test]
+fn usage_in_an_error_bodys_message_counts_and_a_json_type_with_no_body_is_unreadable() {
+    let body = json!({"type": "error", "error": {"type": "invalid_request_error", "message": "x"},
+        "message": {"usage": {"input_tokens": 70, "output_tokens": 8}}});
+    let mut reply = Reply::error(400, "invalid_request_error", "x");
+    reply.chunks = vec![body.to_string().into_bytes()];
+    let e = run(&Mock::start(vec![reply]).client(api_key()), &request()).0.unwrap_err();
+    assert_eq!(e.billing().expect("billed").budget_tokens(), Some(78), "{e:?}");
+    let reply = Reply {
+        status: 400,
+        headers: vec![("content-type", "application/json".into())],
+        chunks: vec![],
+        stall: Duration::ZERO,
+    };
+    let e = run(&Mock::start(vec![reply]).client(api_key()), &request()).0.unwrap_err();
+    assert!(unknown_bill_of(&e), "{e:?}");
+}
+
+#[test]
+fn the_turn_ends_within_the_bound_when_the_server_holds_the_connection_after_an_error_event() {
+    let ev = vec![
+        message_start(json!({"input_tokens": 5, "output_tokens": 1})),
+        json!({"type": "error", "error": {"type": "invalid_request_error", "message": "x"}}),
+    ];
+    let mut reply = Reply::sse(vec![sse(&ev)]);
+    reply.stall = Duration::from_secs(20);
+    let started = std::time::Instant::now();
+    let e = run(&Mock::start(vec![reply]).client(api_key()), &request()).0.unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(5), "waited {:?}", started.elapsed());
+    assert_eq!(e.billing().expect("billed").budget_tokens(), Some(6), "{e:?}");
+}
+
+#[test]
+fn an_answer_that_is_no_stream_or_is_cut_early_is_an_unknown_bill() {
+    for body in [
+        br#"{"id":"x","content":[]}"#.to_vec(),
+        b"{\"id\":\"x\"}\n".to_vec(),
+        Vec::new(),
+        b"event: mess".to_vec(),
+    ] {
+        let e = run(&Mock::start(vec![Reply::sse(vec![body])]).client(api_key()), &request()).0.unwrap_err();
+        assert!(unknown_bill_of(&e), "{e:?}");
+    }
+}
+
+fn outcome(r: Result<ader_llm::Response, LlmError>) -> String {
+    match r {
+        Ok(r) => format!("ok {:?} {:?} {}", r.text, r.usage, r.tool_uses.len()),
+        Err(e) => format!("err {:?} {:?}", e.kind(), e.billing().map(|b| b.budget_tokens())),
+    }
+}
+
+#[test]
+fn the_end_of_a_stream_is_the_same_wherever_the_reads_are_cut() {
+    let err = json!({"type": "error", "error": {"type": "invalid_request_error", "message": "x", "usage": {"input_tokens": 5, "output_tokens": 1}}});
+    let fixtures: Vec<(&str, Vec<u8>)> = vec![
+        ("a text turn", sse(&text_stream(&["é😀"]))),
+        (
+            "a text turn with events after message_stop",
+            [sse(&text_stream(&["x"])), sse(&[json!({"type": "ping"})])].concat(),
+        ),
+        (
+            "an error event",
+            sse(&[message_start(json!({"input_tokens": 5, "output_tokens": 1})), err.clone()]),
+        ),
+        (
+            "an error event and another event",
+            sse(&[
+                message_start(json!({"input_tokens": 5, "output_tokens": 1})),
+                err,
+                json!({"type": "ping"}),
+            ]),
+        ),
+    ];
+    for (name, whole) in fixtures {
+        let want =
+            outcome(run(&Mock::start(vec![Reply::sse(vec![whole.clone()])]).client(api_key()), &request()).0);
+        let cuts: Vec<usize> = (1..whole.len()).collect();
+        thread::scope(|s| {
+            for part in cuts.chunks(cuts.len().div_ceil(8).max(1)) {
+                let (want, whole) = (&want, &whole);
+                s.spawn(move || {
+                    for &cut in part {
+                        let reply = Reply::sse(vec![whole[..cut].to_vec(), whole[cut..].to_vec()]);
+                        let got = outcome(run(&Mock::start(vec![reply]).client(api_key()), &request()).0);
+                        assert_eq!(&got, want, "{name}, cut at {cut} of {}", whole.len());
+                    }
+                });
+            }
+        });
+    }
+}

@@ -124,6 +124,23 @@ pub(crate) enum Wait {
     Timeout,
 }
 
+/// What may still be read after the end of a stream (`[DONE]`, a last error event): at most this long and this much, so
+/// that a connection the server holds open does not hold the turn. Comments and blank lines in it are nothing; an event
+/// is an event after the end.
+pub(crate) struct Tail {
+    deadline: Instant,
+    seen: usize,
+}
+
+impl Tail {
+    pub(crate) const WAIT: Duration = Duration::from_secs(2);
+    pub(crate) const BYTES: usize = 64 * 1024;
+
+    pub(crate) fn start() -> Self {
+        Self { deadline: Instant::now() + Self::WAIT, seen: 0 }
+    }
+}
+
 /// How an HTTP error body is read: as JSON (strictly), as text, or as nothing.
 pub(crate) enum ErrorBody {
     Empty,
@@ -139,7 +156,8 @@ pub(crate) enum ErrorBody {
 /// member given twice are unreadable); the rest is text.
 pub(crate) fn read_error_body(raw: &[u8], json_type: bool) -> ErrorBody {
     if raw.iter().all(u8::is_ascii_whitespace) {
-        return ErrorBody::Empty;
+        // A JSON type promises a body: none is a response that cannot be read.
+        return if json_type { ErrorBody::Unreadable } else { ErrorBody::Empty };
     }
     let sniffed = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw);
     let looks_json =
@@ -255,6 +273,25 @@ impl Chunks {
                 }
             }
         }
+    }
+
+    /// The next piece of a stream: unbounded while the stream is going, bounded by the [`Tail`] once it has ended.
+    pub(crate) fn next_bounded(
+        &self,
+        cancel: &AtomicBool,
+        tail: &mut Option<Tail>,
+    ) -> Result<Wait, LlmError> {
+        let Some(t) = tail else {
+            return Ok(self.next(cancel)?.map_or(Wait::End, Wait::Bytes));
+        };
+        if t.seen >= Tail::BYTES {
+            return Ok(Wait::Timeout);
+        }
+        let got = self.next_before(cancel, t.deadline)?;
+        if let Wait::Bytes(c) = &got {
+            t.seen += c.len();
+        }
+        Ok(got)
     }
 
     /// Like [`Chunks::next`], but gives up at `deadline`.

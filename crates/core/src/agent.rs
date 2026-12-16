@@ -306,7 +306,11 @@ impl Agent {
                             if matches!(
                                 kind,
                                 Some(
-                                    "thinking" | "redacted_thinking" | "reasoning_content" | "extra_content"
+                                    "thinking"
+                                        | "redacted_thinking"
+                                        | "reasoning_content"
+                                        | "reasoning_details"
+                                        | "extra_content"
                                 )
                             ) {
                                 signed_secret |= value(block) != *block;
@@ -788,7 +792,11 @@ impl Agent {
                 };
             }
 
-            if response.stop_reason != StopReason::Refusal && !response.tool_uses.is_empty() {
+            // Only a turn that ended in tool_use (or in a plain stop, which Chat Completions servers end tool turns
+            // with) runs its calls: a turn that ended in an error, a pause or an unknown reason runs nothing.
+            if matches!(response.stop_reason, StopReason::ToolUse | StopReason::EndTurn)
+                && !response.tool_uses.is_empty()
+            {
                 pauses = 0;
                 for tool_use in &response.tool_uses {
                     if cancel.load(Ordering::Relaxed) {
