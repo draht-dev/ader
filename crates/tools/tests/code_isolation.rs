@@ -1992,3 +1992,220 @@ fn r18_a_name_that_is_parted_and_joined_keeps_the_words_of_both() {
         assert_eq!((status, reasons), uncertain_by_failed_importer(), "{spelled:?}");
     }
 }
+
+#[test]
+fn r19_a_file_that_the_enumeration_misses_is_found_by_the_words_of_its_name() {
+    let ios = suffixes("[\".ios\", \"\"]");
+    // (the specifier, the files, the configuration): the first file is what a tool loads that the enumeration does not list.
+    let cases: [(&str, [&str; 2], &str); 5] = [
+        ("./widget.jsx", ["widget.ios.d.ts", "widget.jsx"], &ios),
+        ("./button.tsx", ["button.ios.ts", "button.tsx"], &ios),
+        ("./Widget.js", ["Widget.ios.jsx", "Widget.js"], &ios),
+        ("./widget.jsx", ["widget.d.ts", "widget.jsx"], "{}"),
+        ("./model.d.ts", ["model.ts", "model.d.ts"], "{}"),
+    ];
+    for (spec, files, config) in cases {
+        let caller = importing(spec);
+        let listed = [(files[0], TARGET), (files[1], TARGET), ("caller.ts", caller.as_str())];
+        for file in files {
+            assert_eq!(outcome(&listed, &[("tsconfig.json", config)], file), ambiguous(), "{spec}: {file}");
+        }
+    }
+    // Only one file spells it: it is the one.
+    let caller = importing("./widget.jsx");
+    assert_eq!(
+        outcome(
+            &[("widget.ios.d.ts", TARGET), ("caller.ts", &caller)],
+            &[("tsconfig.json", &ios)],
+            "widget.ios.d.ts"
+        ),
+        used_for_sure()
+    );
+    // The words are those of one directory: a file of the same name elsewhere is not part of it.
+    let listed = [("widget.ios.d.ts", TARGET), ("other/widget.jsx", TARGET), ("caller.ts", caller.as_str())];
+    assert_eq!(
+        outcome(&listed, &[("tsconfig.json", &ios)], "other/widget.jsx"),
+        (json!("unreferenced"), json!(null))
+    );
+}
+
+#[test]
+fn r19_a_directory_is_its_index_whatever_the_suffix() {
+    let native = suffixes("[\".native\", \"\"]");
+    let caller = importing("./ui/");
+    // `Index.ts` is the one that only the words of a name find, on a file system that tells case.
+    let listed = [("ui/index.d.ts", TARGET), ("ui/Index.ts", TARGET), ("caller.ts", caller.as_str())];
+    for file in ["ui/index.d.ts", "ui/Index.ts"] {
+        assert_eq!(outcome(&listed, &[("tsconfig.json", &native)], file), ambiguous(), "{file}");
+    }
+}
+
+#[test]
+fn r19_a_candidate_that_the_listed_files_do_not_know_is_still_a_candidate() {
+    // Each of these files is too long for kg to index, so it is not in the graph and only the enumeration finds it. Without it the
+    // graph's file would be the one file the specifier can mean.
+    let only_ios = suffixes("[\".ios\"]");
+    let cases: [(&str, &str, &str, &str, &str); 3] = [
+        ("./Button", "Button.ios.ts", "Button.ts", &only_ios, "the plain name beside a configured suffix"),
+        ("./Foo.js", "Foo.ts", "Foo.tsx", "{}", "a .js import of a .tsx source"),
+        (
+            "./styles.css",
+            "styles.d.css.ts",
+            "styles.d.css.ios.ts",
+            &only_ios,
+            "a suffix after the arbitrary extension",
+        ),
+    ];
+    let too_long = format!("// {}\n", "x".repeat(2_100_000));
+    for (spec, listed_file, hidden, config, what) in cases {
+        let caller = importing(spec);
+        assert_eq!(
+            outcome(
+                &[(listed_file, TARGET), ("caller.ts", &caller)],
+                &[("tsconfig.json", config), (hidden, &too_long)],
+                listed_file
+            ),
+            ambiguous(),
+            "{what}"
+        );
+    }
+}
+
+/// A project of `files` whose graph says that `from` imports `to`, at `line`.
+fn project_with_import(files: &[(&str, &str)], from: &str, to: &str, line: u32) -> TempDir {
+    let files: Vec<(String, String)> =
+        files.iter().map(|(f, t)| ((*f).to_owned(), (*t).to_owned())).collect();
+    let dir = project(&files);
+    let graph = dir.path().join(DEFAULT_CODE_GRAPH);
+    let mut value: Value = serde_json::from_slice(&fs::read(&graph).unwrap()).unwrap();
+    value["edges"].as_array_mut().unwrap().push(json!({
+        "source": format!("f_{from}"), "target": format!("f_{to}"), "relation": "imports_from",
+        "source_file": from, "source_location": format!("L{line}")
+    }));
+    fs::write(&graph, serde_json::to_vec(&value).unwrap()).unwrap();
+    File::options().write(true).open(&graph).unwrap().set_modified(later(60)).unwrap();
+    dir
+}
+
+#[test]
+fn r19_an_import_that_may_be_several_files_does_not_make_a_fresh_graph_stale() {
+    for caller in [
+        "import 'node:fs'; import { value } from './protocol.js'; console.log(value)\n",
+        "import 'node:fs'\nimport { value } from './protocol.js'\nconsole.log(value)\n",
+        // The statement that made the edge names no file at all.
+        "import 'node:fs'; import { value } from './nothing/protocol.js'; console.log(value)\n",
+    ] {
+        let dir = project_with_import(
+            &[("protocol.js", TARGET), ("protocol.d.ts", TARGET), ("caller.ts", caller)],
+            "caller.ts",
+            "protocol.js",
+            1,
+        );
+        let (host, _) = self::host(dir.path(), WORKER);
+        let result = call_in(&host, 60).unwrap_or_else(|e| panic!("{caller:?}: {e:?}"));
+        assert_ne!(status_of(&result, "protocol.js:value"), json!("unreferenced"), "{caller:?}");
+    }
+}
+
+#[test]
+fn r19_module_suffixes_are_inherited_through_extends() {
+    let base = suffixes("[\".ios\", \"\"]");
+    let caller = importing("./Button");
+    let listed = [("Button.ios.ts", TARGET), ("caller.ts", caller.as_str())];
+    let both = [("Button.ios.ts", TARGET), ("Button.ts", TARGET), ("caller.ts", caller.as_str())];
+    let child = |extends: &str| format!("{{ \"extends\": {extends} }}");
+    for (config, extra) in [
+        (child("\"./base.json\""), vec![("base.json", base.as_str())]),
+        (child("\"./base\""), vec![("base.json", base.as_str())]),
+        (child("[\"./other\", \"./base.json\"]"), vec![("base.json", base.as_str()), ("other.json", "{}")]),
+        (
+            child("\"./configs/mid\""),
+            vec![("configs/mid.json", "{ \"extends\": \"../base.json\" }"), ("base.json", base.as_str())],
+        ),
+    ] {
+        let mut extra = extra;
+        extra.push(("tsconfig.json", config.as_str()));
+        assert_eq!(outcome(&listed, &extra, "Button.ios.ts"), used_for_sure(), "{config}");
+        assert_eq!(outcome(&both, &extra, "Button.ios.ts"), ambiguous(), "{config}");
+    }
+    // What the child sets replaces what it extends.
+    let caller = "import './Button'\nexport const other = 1\n";
+    let listed = [("Button.ios.ts", TARGET), ("caller.ts", caller)];
+    let android =
+        "{ \"extends\": \"./base.json\", \"compilerOptions\": { \"moduleSuffixes\": [\".android\", \"\"] } }";
+    assert_eq!(
+        outcome(&listed, &[("tsconfig.json", android), ("base.json", base.as_str())], "Button.ios.ts"),
+        (json!("unreferenced"), json!(null))
+    );
+}
+
+#[test]
+fn r19_a_config_that_extends_what_cannot_be_followed_may_name_anything() {
+    for (config, extra) in [
+        ("{ \"extends\": \"@tsconfig/node20/tsconfig.json\" }", vec![]),
+        ("{ \"extends\": \"./missing.json\" }", vec![]),
+        ("{ \"extends\": \"./a.json\" }", vec![("a.json", "{ \"extends\": \"./tsconfig.json\" }")]),
+        ("{ \"extends\": \"./a.json\" }", vec![("a.json", "{ \"compilerOptions\": ")]),
+    ] {
+        let mut extra = extra;
+        extra.push(("tsconfig.json", config));
+        let (status, reasons) = verdict_with(
+            &extra,
+            &[("a.ts", TARGET.into()), ("caller.ts", unreadable("const nothing = 1"))],
+            "a.ts:value",
+            "a.ts",
+        );
+        assert_eq!((status, reasons), uncertain_by_failed_importer(), "{config}");
+    }
+}
+
+#[test]
+fn r19_a_config_that_an_extended_one_changes_makes_the_graph_stale() {
+    let dir = project(&[("a.ts".to_owned(), TARGET.to_owned())]);
+    fs::write(dir.path().join("tsconfig.json"), "{ \"extends\": \"./base.json\" }").unwrap();
+    fs::write(dir.path().join("base.json"), "{}").unwrap();
+    let (host, _) = self::host(dir.path(), WORKER);
+    call_in(&host, 60).unwrap();
+    fs::write(dir.path().join("base.json"), suffixes("[\".ios\", \"\"]")).unwrap();
+    let err = call_in(&host, 60).unwrap_err();
+    assert_eq!(err.fields["code"], "graph_stale", "{err:?}");
+}
+
+#[test]
+fn r19_an_import_type_in_a_comment_is_a_use_of_the_module() {
+    let caller = "/** @type {import('./api.js').Payload} */\nexport const x = 1\n";
+    assert_eq!(
+        outcome(&[("api.d.ts", TARGET), ("caller.js", caller)], &[], "api.d.ts"),
+        (json!("uncertain"), json!(["namespace_import"]))
+    );
+    // A line comment is not a doc comment.
+    let caller = "// import('./api.js').Payload\nexport const x = 1\n";
+    assert_eq!(
+        outcome(&[("api.d.ts", TARGET), ("caller.js", caller)], &[], "api.d.ts"),
+        (json!("unreferenced"), json!(null))
+    );
+}
+
+#[test]
+fn r19_a_failed_file_names_a_file_by_a_percent_encoded_path() {
+    // On one line, and on several: the text is read as it is and as a specifier reads it.
+    let on_one_line = format!("import {{ value }} from './hello%20world.mjs'; /* {} */", "(".repeat(513));
+    let parted = unreadable("import { value } from './hello%\\\n20world.mjs'");
+    for caller in [on_one_line, unreadable("import { value } from './hello%20world.mjs'"), parted] {
+        let (status, reasons) = verdict(
+            &[("hello world.mjs", TARGET.into()), ("caller.mjs", caller.clone())],
+            "hello world.mjs:value",
+            "hello world.mjs",
+        );
+        assert_eq!((status, reasons), uncertain_by_failed_importer(), "{caller:?}");
+    }
+}
+
+#[test]
+fn r19_a_longer_name_is_not_the_shorter_one() {
+    // `./fr-CA.js` is `fr-CA.ts`; the words of `fr.ts` are among its words, and that is no way to it.
+    let caller = importing("./fr-CA.js");
+    let listed = [("fr.ts", TARGET), ("fr-CA.ts", TARGET), ("caller.ts", caller.as_str())];
+    assert_eq!(outcome(&listed, &[], "fr-CA.ts"), used_for_sure());
+    assert_eq!(outcome(&listed, &[], "fr.ts"), (json!("unreferenced"), json!(null)));
+}

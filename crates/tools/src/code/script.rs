@@ -484,6 +484,16 @@ impl Source {
             return false;
         }
         self.whole_module.extend(scan.required);
+        // `@type {import('./api.js').Payload}` in a block comment names a module the same way a type does.
+        for comment in &parsed.program.comments {
+            let Some(block) = text.get(comment.span.start as usize..comment.span.end as usize) else {
+                continue;
+            };
+            if block.starts_with("/*") {
+                let line = lines.of(comment.span.start);
+                self.whole_module.extend(import_types_in(block).into_iter().map(|spec| (spec, line)));
+            }
+        }
         self.dynamic = scan.dynamic;
         for statement in &parsed.program.body {
             self.statement(statement, &lines);
@@ -907,8 +917,15 @@ fn lower_words(text: &str) -> HashSet<Box<str>> {
         }
     };
     add(text);
+    // A specifier is a URL to ESM, and `./hello%20world.mjs` names `hello world.mjs`.
+    if text.contains('%') {
+        add(&percent_decoded_lossy(text));
+    }
     if let Some(view) = specifier_view(text) {
         add(&view);
+        if view.contains('%') {
+            add(&percent_decoded_lossy(&view));
+        }
         // Folding joins a letter and the accent that a break had parted into one character, which `cafe.mjs` does not
         // spell: the words of the joined view as they stand are kept too.
         for word in view.to_lowercase().split(|c: char| !is_ident(c)).filter(|w| !w.is_empty()) {
@@ -916,6 +933,20 @@ fn lower_words(text: &str) -> HashSet<Box<str>> {
         }
     }
     words
+}
+
+/// The specifiers of the `import('…')` in a comment.
+fn import_types_in(comment: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for (at, _) in comment.match_indices("import") {
+        let rest = comment[at + "import".len()..].trim_start();
+        let Some(rest) = rest.strip_prefix('(').map(str::trim_start) else { continue };
+        let Some(quote) = rest.chars().next().filter(|c| matches!(c, '\'' | '"' | '`')) else { continue };
+        if let Some(end) = rest[1..].find(quote) {
+            found.push(rest[1..1 + end].to_owned());
+        }
+    }
+    found
 }
 
 fn is_ident(c: char) -> bool {
@@ -968,6 +999,29 @@ fn declaration(ext: &str) -> Option<&'static str> {
         "cjs" => Some("d.cts"),
         _ => None,
     }
+}
+
+/// `text` with the `%XX` escapes that it has decoded, and what is not an escape as it is.
+fn percent_decoded_lossy(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let escaped = (bytes[at] == b'%')
+            .then(|| text.get(at + 1..at + 3).and_then(|hex| u8::from_str_radix(hex, 16).ok()))
+            .flatten();
+        match escaped {
+            Some(byte) => {
+                out.push(byte);
+                at += 3;
+            }
+            None => {
+                out.push(bytes[at]);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// `text` with its `%XX` escapes decoded, when they spell UTF-8.
@@ -1052,12 +1106,18 @@ fn spelled_paths(from_file: &str, spec: &str, root: &str) -> Vec<String> {
 /// fields and on `paths` that the scan does not know, so one guess hides the real target when it is wrong. The answer
 /// is the one file only when it is the only one that exists, and `Ambiguous` otherwise. `root` is the project's
 /// directory as an absolute path, which absolute specifiers and `file:` URLs are read against.
+///
+/// What a tool substitutes for an extension or a suffix is too many rules to list without a gap, so the candidates also
+/// hold every script of the directory the path points into whose name has the words of the last segment, less its
+/// extension and `.d` (`./widget.jsx` for `widget.ios.d.ts`), and of a directory the path names, its `index` files:
+/// that is `siblings`, which is given a directory and the words and answers with the files.
 pub fn resolve_with(
     from_file: &str,
     spec: &str,
     root: &str,
     suffixes: &[String],
     probe: &mut dyn FnMut(&str) -> Probe,
+    siblings: &dyn Fn(&str, &[String]) -> Vec<String>,
 ) -> Resolution {
     let path_like = spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../");
     if !path_like && !spec.starts_with('/') && !spec.starts_with("file:") {
@@ -1096,7 +1156,35 @@ pub fn resolve_with(
                 candidates.extend(declaration(ext).map(|declared| at(&format!("{stem}{suffix}.{declared}"))));
             }
         }
+        // A name that ends in the extension of a script, or in none, may be a substitution of another script's: its
+        // words without the extension, and without a `.d`, are those of the file (`./model.d.ts` is `model.ts`).
+        // A name with an extension of another kind (`./lib.json`, `./panel.generated`) is not.
+        let stem = match name.rsplit_once('.') {
+            None => Some(name),
+            Some((stem, ext))
+                if !stem.is_empty()
+                    && ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"]
+                        .contains(&ext.to_ascii_lowercase().as_str()) =>
+            {
+                Some(stem)
+            }
+            Some(_) => None,
+        };
+        if let (false, false, Some(stem)) = (directory, base.is_empty(), stem) {
+            let words = |text: &str| -> Vec<String> {
+                fold(text)
+                    .split(|c: char| !is_ident(c))
+                    .filter(|w| !w.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            };
+            candidates.extend(siblings(parent, &words(stem)));
+            if let Some(without_d) = stem.strip_suffix(".d") {
+                candidates.extend(siblings(parent, &words(without_d)));
+            }
+        }
         if base.is_empty() || probe(base) == Probe::Dir {
+            candidates.extend(siblings(base, &["index".to_owned()]));
             let inside =
                 |name: &str| if base.is_empty() { name.to_owned() } else { format!("{base}/{name}") };
             package |= probe(&inside("package.json")) == Probe::File;
@@ -1292,7 +1380,7 @@ mod tests {
     }
 
     fn resolve(from: &str, spec: &str, probe: &mut dyn FnMut(&str) -> Probe) -> Resolution {
-        resolve_with(from, spec, "/p", &[], probe)
+        resolve_with(from, spec, "/p", &[], probe, &|_, _| Vec::new())
     }
 
     fn files(existing: &[&str], dirs: &[&str]) -> impl FnMut(&str) -> Probe {

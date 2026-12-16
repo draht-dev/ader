@@ -398,6 +398,11 @@ fn name_words(name: &str) -> Vec<String> {
 /// `styles.d.css.ts` as `./styles.css`); with each of the `suffixes` of `moduleSuffixes` taken off its end; and, for
 /// an `index`, the name of its directory. A name of punctuation only has no words, and is spelled by every text.
 fn import_names(file: &str, suffixes: &[String]) -> Vec<Vec<String>> {
+    file_names(file, suffixes, true)
+}
+
+/// [`import_names`], with or without the name of the directory that an `index` is imported as.
+fn file_names(file: &str, suffixes: &[String], by_directory: bool) -> Vec<Vec<String>> {
     let mut parts = file.rsplit('/');
     let base = parts.next().unwrap_or(file);
     let mut stem = fold(base.rsplit_once('.').map_or(base, |(stem, _)| stem));
@@ -416,12 +421,35 @@ fn import_names(file: &str, suffixes: &[String]) -> Vec<Vec<String>> {
     );
     let mut names = Vec::new();
     for stem in stems {
-        if stem == "index" {
+        if stem == "index" && by_directory {
             names.extend(directory.map(name_words));
         }
         names.push(name_words(&stem));
     }
     names
+}
+
+/// The scripts of one directory by the names that their words spell, to find the ones that are what a specifier's last
+/// segment says.
+#[derive(Default)]
+struct DirNames {
+    by_name: HashMap<String, Vec<String>>,
+}
+
+impl DirNames {
+    fn add(&mut self, file: &str, names: Vec<Vec<String>>) {
+        for name in names {
+            let files = self.by_name.entry(name.join(" ")).or_default();
+            if !files.iter().any(|f| f == file) {
+                files.push(file.to_owned());
+            }
+        }
+    }
+
+    /// The files that can be imported by a name of `words`.
+    fn matching(&self, words: &[String]) -> Vec<String> {
+        self.by_name.get(&words.join(" ")).cloned().unwrap_or_default()
+    }
 }
 
 /// JSON with comments and trailing commas, as a tsconfig is written, as plain JSON. Strings are left alone.
@@ -1282,6 +1310,21 @@ impl CodeProvider {
                     if let Ok((bytes, _)) = self.read_bounded(&rel, &|why| HostError::new(why)) {
                         hash = hash_of(&bytes);
                         Self::learn(&mut aliases, name, &bytes);
+                        if matches!(name, "tsconfig.json" | "jsconfig.json") {
+                            let mut chained = Vec::new();
+                            self.learn_suffixes(&rel, &bytes, &mut aliases, &mut chained);
+                            // A config that is extended is an input of the graph's basis as much as the one that
+                            // extends it.
+                            for (path, bytes, modified) in chained {
+                                if modified > written {
+                                    stale.push(format!("`{path}` changed"));
+                                }
+                                inputs.insert(
+                                    path,
+                                    Stamp { len: bytes.len() as u64, modified, hash: hash_of(&bytes) },
+                                );
+                            }
+                        }
                         learned = true;
                     }
                 }
@@ -1434,6 +1477,90 @@ impl CodeProvider {
         ))
     }
 
+    /// The `moduleSuffixes` of the config `rel`, its own or else the ones it inherits: a config that cannot be read, or
+    /// that extends a package or something that cannot be followed, makes any name possible, as a broken one does.
+    fn learn_suffixes(
+        &self,
+        rel: &str,
+        bytes: &[u8],
+        aliases: &mut Aliases,
+        chained: &mut Vec<(String, Vec<u8>, SystemTime)>,
+    ) {
+        let config = serde_json::from_str::<Value>(&jsonc(&String::from_utf8_lossy(bytes)));
+        let Ok(config) = config else { return };
+        match self.suffixes_of(&mut vec![rel.to_owned()], &config, chained) {
+            Ok(listed) => {
+                aliases.suffixes.extend(listed.iter().map(|s| fold(s)));
+                aliases.spelled_suffixes.extend(listed);
+            }
+            Err(()) => {
+                aliases.any = true;
+                aliases.unreadable = true;
+            }
+        }
+    }
+
+    /// The `moduleSuffixes` of a config: its own, which replaces the ones it extends (as every compiler option does),
+    /// or those of the last of its `extends` that has any. Only a relative `extends` is followed, to a depth of 16.
+    fn suffixes_of(
+        &self,
+        stack: &mut Vec<String>,
+        config: &Value,
+        chained: &mut Vec<(String, Vec<u8>, SystemTime)>,
+    ) -> Result<Vec<String>, ()> {
+        if let Some(own) = config.pointer("/compilerOptions/moduleSuffixes").and_then(Value::as_array) {
+            return Ok(own.iter().filter_map(Value::as_str).map(str::to_owned).collect());
+        }
+        let extends: Vec<&str> = match config.get("extends") {
+            None => return Ok(Vec::new()),
+            Some(Value::String(one)) => vec![one.as_str()],
+            Some(Value::Array(list)) => {
+                list.iter().map(|e| e.as_str().ok_or(())).collect::<Result<_, _>>()?
+            }
+            Some(_) => return Err(()),
+        };
+        if stack.len() >= 16 {
+            return Err(());
+        }
+        for entry in extends.iter().rev() {
+            if !(entry.starts_with("./") || entry.starts_with("../")) {
+                return Err(());
+            }
+            let rel = stack.last().map_or("", String::as_str);
+            let mut parts: Vec<&str> = rel.split('/').collect();
+            parts.pop();
+            for part in entry.split('/') {
+                match part {
+                    "." | "" => {}
+                    ".." => {
+                        parts.pop().ok_or(())?;
+                    }
+                    other => parts.push(other),
+                }
+            }
+            let path = parts.join("/");
+            let with_json = if path.ends_with(".json") { path.clone() } else { format!("{path}.json") };
+            let (path, (bytes, modified)) = [with_json, path]
+                .into_iter()
+                .find_map(|p| self.read_bounded(&p, &|why| HostError::new(why)).ok().map(|read| (p, read)))
+                .ok_or(())?;
+            let parsed: Value =
+                serde_json::from_str(&jsonc(&String::from_utf8_lossy(&bytes))).map_err(|_| ())?;
+            if stack.contains(&path) {
+                return Err(());
+            }
+            chained.push((path.clone(), bytes, modified));
+            stack.push(path);
+            let inherited = self.suffixes_of(stack, &parsed, chained);
+            stack.pop();
+            let inherited = inherited?;
+            if !inherited.is_empty() || parsed.pointer("/compilerOptions/moduleSuffixes").is_some() {
+                return Ok(inherited);
+            }
+        }
+        Ok(Vec::new())
+    }
+
     /// What the manifests and tsconfigs say about names that are not paths.
     fn learn(aliases: &mut Aliases, name: &str, bytes: &[u8]) {
         match name {
@@ -1455,14 +1582,7 @@ impl CodeProvider {
                 // JSON with comments and trailing commas: what it holds is read, and what cannot be read is not known.
                 let text = String::from_utf8_lossy(bytes);
                 match serde_json::from_str::<Value>(&jsonc(&text)) {
-                    Ok(config) => {
-                        let suffixes =
-                            config.pointer("/compilerOptions/moduleSuffixes").and_then(Value::as_array);
-                        let listed: Vec<&str> =
-                            suffixes.into_iter().flatten().filter_map(Value::as_str).collect();
-                        aliases.suffixes.extend(listed.iter().copied().map(fold));
-                        aliases.spelled_suffixes.extend(listed.into_iter().map(str::to_owned));
-                    }
+                    Ok(_) => {}
                     Err(_) => {
                         aliases.any = true;
                         aliases.unreadable = true;
@@ -1528,6 +1648,17 @@ impl CodeProvider {
             Ok(m) if m.is_dir() => Probe::Dir,
             _ => Probe::Missing,
         };
+        let mut dirs: HashMap<String, DirNames> = HashMap::new();
+        for file in loaded.graph.files.iter().filter(|f| is_script(f)) {
+            let names: Vec<Vec<String>> =
+                file_names(file, &aliases.suffixes, false).into_iter().filter(|n| !n.is_empty()).collect();
+            if !names.is_empty() {
+                let dir = file.rsplit_once('/').map_or("", |(dir, _)| dir);
+                dirs.entry(dir.to_owned()).or_default().add(file, names);
+            }
+        }
+        let siblings =
+            |dir: &str, words: &[String]| dirs.get(dir).map_or_else(Vec::new, |d| d.matching(words));
         let mut resolved: HashMap<(String, String), Resolution> = HashMap::new();
         let mut index = Index::default();
         let mut transient = false;
@@ -1552,7 +1683,7 @@ impl CodeProvider {
                 let found = resolved
                     .entry((dir.clone(), spec.to_owned()))
                     .or_insert_with(|| {
-                        resolve_with(file, spec, &root_path, &aliases.spelled_suffixes, &mut probe)
+                        resolve_with(file, spec, &root_path, &aliases.spelled_suffixes, &mut probe, &siblings)
                     })
                     .clone();
                 match found {
@@ -1627,12 +1758,17 @@ impl CodeProvider {
         // manifest or config here answers to now, and no statement of the importer names that file: what made the
         // edge is gone. Judged per statement, by the line the edge has: kg also links files by guesses of its own,
         // from a relative import, which is no package.
+        // A statement that resolves to no one file (several may be meant, or none can be found) is not a statement
+        // about the edge, but it may be the one that made it.
+        let unplaced: HashSet<&String> = index.unresolved_paths.iter().map(|(file, _)| file).collect();
         let mut gone: Vec<String> = Vec::new();
         for (target, edges) in &loaded.graph.file_in {
             for edge in edges.iter().filter(|e| {
                 e.file != *target
                     && index.external.contains(&(e.file.clone(), e.line))
                     && !index.by_target.get(target).is_some_and(|uses| uses.iter().any(|(f, _)| *f == e.file))
+                    && !index.ambiguous.get(target).is_some_and(|files| files.contains(&e.file))
+                    && !unplaced.contains(&e.file)
             }) {
                 gone.push(format!(
                     "`{target}` is imported by `{}` through a name that nothing here resolves now (a manifest or a config may be gone)",
