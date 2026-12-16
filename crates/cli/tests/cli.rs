@@ -1369,3 +1369,42 @@ fn a_file_no_stack_can_parse_is_a_parse_error_and_the_binary_goes_on() {
     let a = result["exports"].as_array().unwrap().iter().find(|e| e["symbol"] == "a.ts:value").unwrap();
     assert_eq!(a["status"], "unreferenced", "{result}");
 }
+
+/// `a.ts` exports `value`; `b.ts` imports it as a namespace, as the graph records, and ends with a comment of
+/// `parens` open parentheses (more than 512 are more nesting than is read).
+fn namespace_user_project(dir: &Path, parens: usize) {
+    let b = format!(
+        "import * as ns from \"./a\"; console.log(Object.values(ns)[0]);\n// {}\n",
+        "(".repeat(parens)
+    );
+    fs::write(dir.join("a.ts"), "export const value = 42;\n").unwrap();
+    fs::write(dir.join("b.ts"), b).unwrap();
+    let graph = json!({
+        "nodes": [
+            { "id": "f_a", "label": "a.ts", "source_file": "a.ts", "source_location": "L1" },
+            { "id": "f_b", "label": "b.ts", "source_file": "b.ts", "source_location": "L1" },
+            { "id": "s_a", "label": "value", "source_file": "a.ts", "source_location": "L1" }
+        ],
+        "edges": [
+            { "source": "f_a", "target": "s_a", "relation": "defines", "source_file": "a.ts", "source_location": "L1" },
+            { "source": "f_b", "target": "f_a", "relation": "imports_from", "source_file": "b.ts", "source_location": "L1" }
+        ]
+    });
+    let path = dir.join(".planning/codebase/graph.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, graph.to_string()).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
+}
+
+#[test]
+fn an_importer_that_could_not_be_read_leaves_what_it_imports_uncertain() {
+    for (parens, reason) in [(512, "namespace_import"), (513, "importer_unparsed")] {
+        let dir = tempfile::tempdir().unwrap();
+        namespace_user_project(dir.path(), parens);
+        let result = code_exports(dir.path());
+        let a = result["exports"].as_array().unwrap().iter().find(|e| e["symbol"] == "a.ts:value").unwrap();
+        assert_eq!(a["status"], "uncertain", "{parens}: {result}");
+        assert_eq!(a["reason"], reason, "{parens}: {result}");
+    }
+}

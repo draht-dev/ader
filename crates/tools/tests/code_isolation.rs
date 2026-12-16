@@ -36,7 +36,7 @@ fn project(files: &[(String, String)]) -> TempDir {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, text).unwrap();
         nodes.push(
-            json!({ "id": format!("f_{file}"), "label": file, "source_file": file, "source_location": "L1" }),
+            json!({ "id": format!("f_{file}"), "label": file.rsplit('/').next().unwrap(), "source_file": file, "source_location": "L1" }),
         );
         let id = format!("s_{file}");
         nodes.push(json!({ "id": id, "label": "value", "source_file": file, "source_location": "L1" }));
@@ -285,7 +285,7 @@ fn r6_the_worker_has_no_environment_and_no_descriptor_but_its_pipes() {
 fn faulty(mode: &str) -> (TempDir, String) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("helper.sh");
-    fs::write(&path, format!("#!/bin/sh\nexec {FAULTY} \"$@\" {mode}\n")).unwrap();
+    fs::write(&path, format!("#!/bin/sh\nexec {FAULTY} \"$@\" {mode} {}\n", tool("sleep"))).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     let text = path.to_str().unwrap().to_owned();
     (dir, text)
@@ -529,8 +529,9 @@ fn flagged_as(flag: &Path, mode: &str) -> (TempDir, String) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("helper.sh");
     let script = format!(
-        "#!/bin/sh\nif [ -e {} ]; then exec {FAULTY} \"$@\" {mode}; else exec {WORKER} \"$@\"; fi\n",
-        flag.display()
+        "#!/bin/sh\nif [ -e {} ]; then exec {FAULTY} \"$@\" {mode} {}; else exec {WORKER} \"$@\"; fi\n",
+        flag.display(),
+        tool("sleep")
     );
     fs::write(&path, script).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -601,8 +602,8 @@ fn r8_the_third_file_that_kills_a_worker_is_remembered_too() {
 }
 
 /// Files that all spell the same two names, which each exports.
-fn same_names(count: usize, tail: &str) -> TempDir {
-    let files: Vec<(String, String)> = (0..count)
+fn same_names(count: usize, tail: &str, consumers: usize) -> TempDir {
+    let mut files: Vec<(String, String)> = (0..count)
         .map(|i| {
             (
                 format!("m{i}.ts"),
@@ -610,7 +611,12 @@ fn same_names(count: usize, tail: &str) -> TempDir {
             )
         })
         .collect();
+    // Files that sort last and spell the name without binding it: the only ones that count.
+    for i in 0..consumers {
+        files.push((format!("z{i}.ts"), format!("export const other{i} = 1\nsomething.value\n")));
+    }
     let dir = project(&files);
+    strip_symbols(dir.path(), |file| file.starts_with('z'));
     let graph = dir.path().join(DEFAULT_CODE_GRAPH);
     let mut value: Value = serde_json::from_slice(&fs::read(&graph).unwrap()).unwrap();
     let mut extra = Vec::new();
@@ -636,7 +642,7 @@ fn same_names(count: usize, tail: &str) -> TempDir {
 
 #[test]
 fn r8_the_name_guard_does_not_read_every_file_that_spells_a_name_for_each_export() {
-    let dir = same_names(6000, "");
+    let dir = same_names(6000, "", 0);
     let (host, _) = host(dir.path(), WORKER);
     call_in(&host, 300).unwrap();
     let started = Instant::now();
@@ -740,28 +746,36 @@ fn r9_an_answer_that_is_not_json_or_is_too_long_is_asked_for_again_after_recover
     }
 }
 
+/// Removes the symbols the graph defines in the files that `unbound` says are not definers.
+fn strip_symbols(dir: &Path, unbound: impl Fn(&str) -> bool) {
+    let graph = dir.join(DEFAULT_CODE_GRAPH);
+    let mut value: Value = serde_json::from_slice(&fs::read(&graph).unwrap()).unwrap();
+    let is_symbol = |v: &Value| v["label"] == "value" && unbound(v["source_file"].as_str().unwrap());
+    value["nodes"].as_array_mut().unwrap().retain(|n| !is_symbol(n));
+    value["edges"].as_array_mut().unwrap().retain(|e| !unbound(e["source_file"].as_str().unwrap()));
+    fs::write(&graph, serde_json::to_vec(&value).unwrap()).unwrap();
+    File::options().write(true).open(&graph).unwrap().set_modified(later(60)).unwrap();
+}
+
 #[test]
 fn r9_a_filename_of_punctuation_only_is_reached_by_every_file_at_any_size() {
-    let build = |others: usize| {
+    let build = |others: usize, unbound: usize| {
         let mut files: Vec<(String, String)> =
             (0..others).map(|i| (format!("src/m{i}.ts"), format!("export const value = {i}\n"))).collect();
         files.push(("src/---.ts".to_owned(), "export const value = 0\n".to_owned()));
         files.push(("consumer.js".to_owned(), "const load = require\nload('./src/---').value\n".to_owned()));
+        // Files that spell the name and bind nothing: more than the fast path of the name guard takes whole.
+        for i in 0..unbound {
+            files.push((format!("src/u{i}.js"), "export const other = 1\nsomething.value\n".to_owned()));
+        }
         let dir = project(&files);
-        // The consumer defines nothing: it only spells the name.
-        let graph = dir.path().join(DEFAULT_CODE_GRAPH);
-        let mut value: Value = serde_json::from_slice(&fs::read(&graph).unwrap()).unwrap();
-        let is_symbol = |v: &Value| v["source_file"] == "consumer.js" && v["label"] == "value";
-        value["nodes"].as_array_mut().unwrap().retain(|n| !is_symbol(n));
-        value["edges"].as_array_mut().unwrap().retain(|e| e["source_file"] != "consumer.js");
-        fs::write(&graph, serde_json::to_vec(&value).unwrap()).unwrap();
-        File::options().write(true).open(&graph).unwrap().set_modified(later(60)).unwrap();
+        strip_symbols(dir.path(), |file| file == "consumer.js" || file.starts_with("src/u"));
         let (host, _) = host(dir.path(), WORKER);
         let result = call_in(&host, 120).unwrap();
         status_of(&result, "src/---.ts:value")
     };
-    let few = build(10);
-    let many = build(80);
+    let few = build(10, 3);
+    let many = build(80, 70);
     assert_ne!(few, json!("unreferenced"));
     assert_eq!(few, many, "the verdict must not depend on how many files spell the name");
 }
@@ -813,7 +827,7 @@ fn r9_descendants_that_escaped_the_group_do_not_keep_descriptors_and_threads_of_
 fn r9_the_name_guard_is_not_quadratic_when_every_module_may_reach_every_file() {
     // Each module has a relative import that names no file, so each may reach any file; every module declares the
     // same names, so only their own spellings are left.
-    let dir = same_names(6000, "import './missing'\n");
+    let dir = same_names(6000, "import './missing'\n", 0);
     let (host, _) = host(dir.path(), WORKER);
     call_in(&host, 300).unwrap();
     let started = Instant::now();
@@ -821,5 +835,152 @@ fn r9_the_name_guard_is_not_quadratic_when_every_module_may_reach_every_file() {
     let took = started.elapsed();
     println!("warm call over 6000 files that may reach each other: {took:?}");
     assert_eq!(result["exports"].as_array().unwrap().len(), 12_000);
+    assert!(took < Duration::from_secs(5), "{took:?}");
+}
+
+fn link(dir: &Path, importer: &str, imported: &str, line: u32) {
+    let graph = dir.join(DEFAULT_CODE_GRAPH);
+    let mut value: Value = serde_json::from_slice(&fs::read(&graph).unwrap()).unwrap();
+    value["edges"].as_array_mut().unwrap().push(json!({
+        "source": format!("f_{importer}"), "target": format!("f_{imported}"), "relation": "imports_from",
+        "source_file": importer, "source_location": format!("L{line}")
+    }));
+    fs::write(&graph, serde_json::to_vec(&value).unwrap()).unwrap();
+    File::options().write(true).open(&graph).unwrap().set_modified(later(60)).unwrap();
+}
+
+/// `a.ts` is used by `b.ts` through a namespace, which is a statement of `b.ts` the graph records.
+fn namespace_user() -> Vec<(String, String)> {
+    vec![
+        ("a.ts".to_owned(), "export const value = 1\n".to_owned()),
+        (
+            "b.ts".to_owned(),
+            "export const value = 2\nimport * as ns from './a'\nconsole.log(ns.value)\n".to_owned(),
+        ),
+        ("c.ts".to_owned(), "export const value = 3\n".to_owned()),
+    ]
+}
+
+fn reasons_of(result: &Value, file: &str) -> Value {
+    result["uncertain"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["file"] == file)
+        .map_or(json!(null), |u| u["reasons"].clone())
+}
+
+#[test]
+fn r10_a_death_that_is_not_the_files_is_not_remembered() {
+    for mode in ["truncate", "closein", "exit0"] {
+        let dir = project(&namespace_user());
+        link(dir.path(), "b.ts", "a.ts", 2);
+        let (healthy, _) = self::host(dir.path(), WORKER);
+        let expected = call_in(&healthy, 60).unwrap();
+        assert_ne!(status_of(&expected, "a.ts:value"), json!("unreferenced"), "{mode}: {expected}");
+        let flag_dir = tempfile::tempdir().unwrap();
+        let flag = flag_dir.path().join("faulty");
+        fs::write(&flag, "").unwrap();
+        let (_keep, helper) = flagged_as(&flag, mode);
+        let (host, provider) = self::host(dir.path(), &helper);
+        let first = call_in(&host, 60).unwrap();
+        assert_eq!((provider.parser_requests(), provider.parser_crashes()), (3, 1), "{mode}");
+        // The importer that could not be read leaves what it imports uncertain, not unused.
+        assert_ne!(status_of(&first, "a.ts:value"), json!("unreferenced"), "{mode}: {first}");
+        fs::remove_file(&flag).unwrap();
+        let second = call_in(&host, 60).unwrap();
+        assert_eq!(second, expected, "{mode}");
+        assert_eq!(
+            provider.parser_requests(),
+            4,
+            "{mode}: only the file that was not read is asked for again"
+        );
+        let graph = dir.path().join(DEFAULT_CODE_GRAPH);
+        File::options().write(true).open(&graph).unwrap().set_modified(later(120)).unwrap();
+        assert_eq!(call_in(&host, 60).unwrap(), expected, "{mode}");
+        assert_eq!(
+            (provider.parser_requests(), provider.parser_crashes()),
+            (7, 1),
+            "{mode}: nothing is remembered"
+        );
+    }
+}
+
+#[test]
+fn r10_replies_cut_short_three_times_in_a_row_are_not_remembered() {
+    let dir = project(&namespace_user());
+    link(dir.path(), "b.ts", "a.ts", 2);
+    let (healthy, _) = self::host(dir.path(), WORKER);
+    let expected = call_in(&healthy, 60).unwrap();
+    let flag_dir = tempfile::tempdir().unwrap();
+    let flag = flag_dir.path().join("faulty");
+    fs::write(&flag, "").unwrap();
+    let (_keep, helper) = flagged_as(&flag, "truncate-all");
+    let (host, provider) = self::host(dir.path(), &helper);
+    let err = call_in(&host, 60).unwrap_err();
+    assert_eq!(code_of(&err), "parser_failed", "{err:?}");
+    assert_eq!((provider.parser_requests(), provider.parser_crashes()), (3, 3));
+    fs::remove_file(&flag).unwrap();
+    let graph = dir.path().join(DEFAULT_CODE_GRAPH);
+    File::options().write(true).open(&graph).unwrap().set_modified(later(120)).unwrap();
+    assert_eq!(call_in(&host, 60).unwrap(), expected);
+    assert_eq!(provider.parser_requests(), 6, "all three files are read again");
+}
+
+#[test]
+fn r10_a_file_that_failed_makes_what_the_graph_says_it_imports_uncertain() {
+    let build = |parens: usize, linked: bool| {
+        let mut files = namespace_user();
+        files[1].1 = format!(
+            "export const value = 2\nimport * as ns from './a'\nconsole.log(Object.values(ns)[0])\n// {}\n",
+            "(".repeat(parens)
+        );
+        let dir = project(&files);
+        if linked {
+            link(dir.path(), "b.ts", "a.ts", 2);
+        }
+        let (host, _) = self::host(dir.path(), WORKER);
+        let exports = call_in(&host, 60).unwrap();
+        let cancel = AtomicBool::new(false);
+        let references = host
+            .call(
+                "code.references",
+                json!({ "symbol": "a.ts:value" }),
+                &CallContext { deadline: Instant::now() + Duration::from_secs(60), cancel: &cancel },
+            )
+            .unwrap();
+        (exports, references)
+    };
+    let (read, read_refs) = build(512, true);
+    assert_eq!(status_of(&read, "a.ts:value"), json!("uncertain"), "{read}");
+    assert_eq!(reasons_of(&read, "a.ts"), json!(["namespace_import"]), "{read}");
+    let (failed, failed_refs) = build(513, true);
+    assert_eq!(status_of(&failed, "a.ts:value"), json!("uncertain"), "{failed}");
+    assert_eq!(reasons_of(&failed, "a.ts"), json!(["importer_unparsed"]), "{failed}");
+    assert_eq!(reasons_of(&failed, "b.ts"), json!(["parse_error"]), "{failed}");
+    assert!(
+        failed_refs.to_string().contains("importer_unparsed"),
+        "references say nothing of the failed importer: {failed_refs}"
+    );
+    assert!(read_refs.to_string().contains("namespace_import"), "{read_refs}");
+    // A failed file the graph does not say imports `a.ts` is not an importer of it: the design is that the graph
+    // names who may reach a file, and the failed file only stands for what it is recorded to import.
+    let (unrelated, _) = build(513, false);
+    assert_eq!(status_of(&unrelated, "a.ts:value"), json!("unreferenced"), "{unrelated}");
+    assert_eq!(unrelated["uncertain"].as_array().unwrap().len(), 1, "{unrelated}");
+}
+
+#[test]
+fn r10_the_name_guard_is_not_quadratic_when_the_few_files_that_count_sort_last() {
+    // Every module reaches every file and binds the names; the 65 files that spell `value` without binding it
+    // come last, and are all that counts.
+    let dir = same_names(6000, "import './missing'\n", 65);
+    let (host, _) = host(dir.path(), WORKER);
+    call_in(&host, 300).unwrap();
+    let started = Instant::now();
+    let result = call_in(&host, 300).unwrap();
+    let took = started.elapsed();
+    println!("warm call, 65 files that count sort last: {took:?}");
+    assert_eq!(result["exports"].as_array().unwrap().len(), 12_065);
     assert!(took < Duration::from_secs(5), "{took:?}");
 }

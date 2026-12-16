@@ -101,10 +101,6 @@ const KG_IGNORES: [&str; 25] = [
     "tmp",
     ".tmp",
 ];
-/// Files that may spell a name before the name guard looks for it among the files that may reach the export
-/// instead of among the files that spell it.
-const SPELLED_AT_MOST: usize = 64;
-
 const MAX_LISTED: usize = 20;
 /// Where ader keeps what its visits saw (see `Seen`), relative to the project root.
 const SEEN: &str = ".ader/code-seen.json";
@@ -184,6 +180,7 @@ pub fn register(builder: &mut CatalogBuilder) {
                             "dynamic_import",
                             "namespace_import",
                             "unresolved_import",
+                            "importer_unparsed",
                             "name_mentioned",
                             "coverage_incomplete",
                             "unparsed_exports",
@@ -397,6 +394,9 @@ struct Index {
     /// Files with a default import, re-export or whole-module use of a package, alias or directory the scan
     /// cannot tie to a file, which kg may have.
     unresolved: BTreeSet<String>,
+    /// Files that could not be read (a syntax error, nesting beyond what is read, a parser that died): the graph
+    /// says what they import, and nothing they say is known, so they may use any of it.
+    unparsed: BTreeSet<String>,
     /// Statements of a package or alias that could be a file of the project: `(file, line)`.
     maybe_project: Vec<(String, u32)>,
     /// Statements of a package that no manifest or config here names a file of the project by: `(file, line)`.
@@ -534,6 +534,19 @@ impl Reach {
             }
         }
         bound
+    }
+
+    /// How many files [`Self::reaching`] can return at most, without finding them.
+    fn reaching_at_most(&self, index: &Index) -> usize {
+        let mut most = index.anywhere.len() + self.importers.len();
+        for words in &self.stems {
+            if words.is_empty() {
+                return index.scripts.len();
+            }
+            let shortest = words.iter().map(|w| index.mentions.get(w.as_str()).map_or(0, Vec::len)).min();
+            most += shortest.unwrap_or(0);
+        }
+        most.min(index.scripts.len())
     }
 
     /// The places in `index.scripts`, ascending, of every file that `may_be_reached_by` lets through. Found from
@@ -1310,6 +1323,9 @@ impl CodeProvider {
             due(ctx)?;
             let source = self.source(loaded, ctx, file)?;
             transient |= source.transient;
+            if source.parse_error {
+                index.unparsed.insert(file.clone());
+            }
             let dir = file.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
             // `opaque`: a statement that can take the default export or any export of a module.
             let mut add = |spec: &str, line: u32, usage: Use, opaque: bool| {
@@ -1419,6 +1435,10 @@ impl CodeProvider {
             for edge in edges {
                 if edge.kind == FileEdgeKind::DynamicImport {
                     found.entry(edge.file.clone()).or_default().insert("dynamic_import");
+                } else if index.unparsed.contains(&edge.file) {
+                    // The graph says this file imports the target, and the file could not be read: any of its
+                    // statements may be a use of any export.
+                    found.entry(edge.file.clone()).or_default().insert("importer_unparsed");
                 } else if index.unresolved.contains(&edge.file) {
                     // The graph says this file imports the target. A statement of it that names a package,
                     // an alias or a directory the scan cannot read may be the one that does, whatever its
@@ -1627,9 +1647,10 @@ impl CodeProvider {
         // A name that many files spell is looked for among the files that may reach this one instead, which are
         // few: the same files are found, in the same order.
         let mut reaching: Option<Vec<usize>> = None;
+        let reach_at_most = reach.reaching_at_most(index);
         for name in &checked {
             let counting = index.counting(graph, name);
-            let candidates: &[usize] = if counting.len() > SPELLED_AT_MOST {
+            let candidates: &[usize] = if reach_at_most < counting.len() {
                 reaching.get_or_insert_with(|| reach.reaching(index))
             } else {
                 &counting

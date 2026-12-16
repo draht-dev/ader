@@ -35,7 +35,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::fd::AsFd;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -83,6 +83,14 @@ enum Fault {
     BadJson,
     /// Every answer has the right number and hash and a length no answer has.
     Oversized,
+    /// After one good answer, a reply of which only half is sent; then stdout is closed and the process lives.
+    Truncate,
+    /// The same for every request.
+    TruncateAll,
+    /// After one good answer, stdin is closed and the process lives.
+    CloseInput,
+    /// After one good answer, the process exits successfully.
+    ExitClean,
 }
 
 /// Runs the worker if the first argument asks for it. Call it first in `main`, with the sandbox's.
@@ -90,7 +98,7 @@ pub fn dispatch<I>(args: I) -> Option<ExitCode>
 where
     I: IntoIterator<Item = OsString>,
 {
-    run(args, Fault::None)
+    run(args, Fault::None, None)
 }
 
 /// [`dispatch`] for a worker that misbehaves as its last argument says (`duplicate`, `marker`). For tests.
@@ -99,17 +107,23 @@ where
     I: IntoIterator<Item = OsString>,
 {
     let args: Vec<OsString> = args.into_iter().collect();
-    let fault = match args.last().and_then(|a| a.to_str()) {
+    // The mode follows the role; a program that stays alive, for the modes that close a pipe, follows the mode.
+    let fault = match args.get(2).and_then(|a| a.to_str()) {
         Some("duplicate") => Fault::Duplicate,
         Some("marker") => Fault::Marker,
         Some("badjson") => Fault::BadJson,
         Some("oversized") => Fault::Oversized,
+        Some("truncate") => Fault::Truncate,
+        Some("truncate-all") => Fault::TruncateAll,
+        Some("closein") => Fault::CloseInput,
+        Some("exit0") => Fault::ExitClean,
         _ => Fault::None,
     };
-    run(args, fault)
+    let sleeper = args.get(3).map(PathBuf::from);
+    run(args, fault, sleeper)
 }
 
-fn run<I>(args: I, fault: Fault) -> Option<ExitCode>
+fn run<I>(args: I, fault: Fault, sleeper: Option<PathBuf>) -> Option<ExitCode>
 where
     I: IntoIterator<Item = OsString>,
 {
@@ -117,20 +131,31 @@ where
         return None;
     }
     // A thread that cannot be started is a worker that cannot work, not a call for the rest of `main`.
-    let Ok(parser) = thread::Builder::new().stack_size(WORKER_STACK).spawn(move || serve(fault)) else {
+    let Ok(parser) = thread::Builder::new().stack_size(WORKER_STACK).spawn(move || serve(fault, sleeper))
+    else {
         return Some(ExitCode::FAILURE);
     };
     Some(if parser.join().is_ok_and(|ok| ok) { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
-fn serve(fault: Fault) -> bool {
+/// Becomes `sleeper` (a program that waits) with the given ends of the pipes, so that the process lives on with
+/// one of them closed. For the faulty worker only.
+fn linger(sleeper: &Option<PathBuf>, input: Stdio, output: Stdio) {
+    if let Some(sleeper) = sleeper {
+        let _ = Command::new(sleeper).arg("30").stdin(input).stdout(output).exec();
+    }
+}
+
+fn serve(fault: Fault, sleeper: Option<PathBuf>) -> bool {
     let mut input = BufReader::new(io::stdin().lock());
     let mut output = BufWriter::new(io::stdout().lock());
     if output.write_all(HELLO).and_then(|()| output.flush()).is_err() {
         return false;
     }
+    let mut served = 0;
     loop {
         let Ok(Some(request)) = read_request(&mut input) else { return false };
+        served += 1;
         if fault == Fault::Marker && request.text.contains("CRASH_ME") {
             std::process::abort();
         }
@@ -154,11 +179,23 @@ fn serve(fault: Fault) -> bool {
         frame.extend_from_slice(&hash_of(request.text.as_bytes()).to_le_bytes());
         frame.extend_from_slice(&length.to_le_bytes());
         frame.extend_from_slice(&bytes);
+        if fault == Fault::TruncateAll || (fault == Fault::Truncate && served >= 2) {
+            let _ = output.write_all(&frame[..frame.len().min(26)]).and_then(|()| output.flush());
+            linger(&sleeper, Stdio::inherit(), Stdio::null());
+            return false;
+        }
         let times = if fault == Fault::Duplicate { 2 } else { 1 };
         for _ in 0..times {
             if output.write_all(&frame).and_then(|()| output.flush()).is_err() {
                 return false;
             }
+        }
+        if served == 1 && fault == Fault::ExitClean {
+            return true;
+        }
+        if served == 1 && fault == Fault::CloseInput {
+            linger(&sleeper, Stdio::null(), Stdio::inherit());
+            return false;
         }
     }
 }
@@ -227,11 +264,25 @@ fn kill_group(pid: u32) {
     }
 }
 
-/// The longest answer taken for a file of `text` bytes. An answer lists names and lines, a few dozen bytes for
-/// each declaration, and a declaration takes at least four bytes of text; the length of the text is bounded by
-/// `budget.max_file_kb`, so the limit is too, and it is far below what a helper could claim.
+/// The longest answer taken at all, whatever the file: a worker that works does not come near it (the answer for
+/// a file of 8 MB of nothing but declarators is under 200 MB), and a configured `budget.max_file_kb` that allows
+/// far more text must not allow a frame of that size to be asked for. A file whose answer is longer is a parse
+/// error.
+const MAX_ANSWER: u64 = 256 << 20;
+
+/// The longest answer taken for a file of `text` bytes. An answer lists names and lines: a binding takes at
+/// least two bytes of text (`var a,a,`) and its entry some fifty-five, so 32 bytes of answer for each byte of text
+/// and a megabyte over is enough, and a helper that claims more is not believed. Within [`MAX_ANSWER`].
 fn answer_limit(text: usize) -> u64 {
-    32 * text as u64 + (1 << 20)
+    (text as u64).saturating_mul(32).saturating_add(1 << 20).min(MAX_ANSWER)
+}
+
+/// A buffer of `len` zeros, or an error when there is no memory for it.
+fn buffer(len: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).map_err(io::Error::other)?;
+    bytes.resize(len, 0);
+    Ok(bytes)
 }
 
 /// The pipes are read and written without ever waiting for good: a thread that waits on a pipe that an escaped
@@ -314,6 +365,9 @@ struct Worker {
     limit: Arc<AtomicU64>,
     /// Set when the worker is ended: the threads give up the pipes.
     stop: Arc<AtomicBool>,
+    /// The number of the last request that was written whole, and whether a write failed.
+    sent: Arc<AtomicU64>,
+    failed: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -345,6 +399,9 @@ impl Worker {
         let limit = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let (reading, writing) = (Arc::clone(&limit), Arc::clone(&stop));
+        let sent = Arc::new(AtomicU64::new(0));
+        let failed = Arc::new(AtomicBool::new(false));
+        let (wrote, broke) = (Arc::clone(&sent), Arc::clone(&failed));
         let reader = if inject {
             Err(io::Error::other("injected failure"))
         } else {
@@ -366,7 +423,11 @@ impl Worker {
                         if length > reading.load(Ordering::Relaxed) {
                             return Ok(Reply::Bad);
                         }
-                        let mut bytes = vec![0; length as usize];
+                        let Ok(mut bytes) =
+                            usize::try_from(length).map_err(io::Error::other).and_then(buffer)
+                        else {
+                            return Ok(Reply::Bad);
+                        };
                         read_exact_until(&stdout, &mut bytes, &stop)?;
                         Ok(Reply::Done { number, hash, bytes })
                     })()
@@ -379,21 +440,28 @@ impl Worker {
             })
         };
         let writer = reader.and_then(|_| {
-            let failures = failures;
+            let (failures, sent, failed) = (failures, wrote, broke);
             thread::Builder::new().name("code-parse-write".into()).spawn(move || {
                 for job in queue {
-                    let mut frame = Vec::with_capacity(job.text.len() + job.path.len() + 28);
+                    let mut frame = Vec::new();
+                    let sized = frame.try_reserve_exact(job.text.len() + job.path.len() + 28);
+                    if sized.is_err() {
+                        failed.store(true, Ordering::Relaxed);
+                        send_until(&failures, Reply::Died, &writing);
+                        return;
+                    }
                     frame.extend_from_slice(&job.number.to_le_bytes());
                     frame.extend_from_slice(&job.hash.to_le_bytes());
                     frame.extend_from_slice(&(job.path.len() as u32).to_le_bytes());
                     frame.extend_from_slice(job.path.as_bytes());
                     frame.extend_from_slice(&(job.text.len() as u64).to_le_bytes());
                     frame.extend_from_slice(job.text.as_bytes());
-                    let sent = write_all_until(&stdin, &frame, &writing);
-                    if sent.is_err() {
+                    if write_all_until(&stdin, &frame, &writing).is_err() {
+                        failed.store(true, Ordering::Relaxed);
                         send_until(&failures, Reply::Died, &writing);
                         return;
                     }
+                    sent.store(job.number, Ordering::Relaxed);
                 }
             })
         });
@@ -402,7 +470,7 @@ impl Worker {
             Self::bury(&mut child);
             return Err(why);
         }
-        Ok(Self { child, jobs, replies, next: 1, limit, stop })
+        Ok(Self { child, jobs, replies, next: 1, limit, stop, sent, failed })
     }
 
     fn bury(child: &mut Child) {
@@ -424,6 +492,30 @@ impl Worker {
                 }
             }
         }
+    }
+
+    /// Whether the death of this worker, which stopped answering while request `number` was outstanding, is
+    /// the file's: the process was seen to die by a signal or a non-zero exit, and the request had been written
+    /// whole. A truncated or missing answer from a process that is alive or exited cleanly, a pipe that broke before
+    /// the request was sent, or a death that cannot be told from either says nothing of the file.
+    fn died_of(&mut self, number: u64) -> bool {
+        let until = Instant::now() + Duration::from_millis(300);
+        let mut exited = None;
+        loop {
+            if exited.is_none() {
+                exited = self.child.try_wait().ok().flatten();
+            }
+            let written = self.sent.load(Ordering::Relaxed) >= number;
+            if exited.is_some() && (written || self.failed.load(Ordering::Relaxed)) {
+                break;
+            }
+            if Instant::now() >= until {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        let written = self.sent.load(Ordering::Relaxed) >= number;
+        written && exited.is_some_and(|status| status.signal().is_some() || !status.success())
     }
 
     /// Kills the worker and what it started in its group and reaps it. The threads that talk to it give up their
@@ -750,8 +842,8 @@ impl Pool {
                 (source, wrong)
             }
             Ok(Reply::Done { .. } | Reply::Bad) => (None, true),
-            // The worker died on the file, or before it was asked: that is what is remembered.
-            Ok(_) => (None, false),
+            // Only a death that is the file's is remembered (see `died_of`).
+            Ok(_) => (None, !worker.died_of(number)),
             Err(stop) => {
                 if let Some(worker) = guard.take() {
                     self.pid.store(0, Ordering::Relaxed);
@@ -787,5 +879,25 @@ impl Pool {
             return Err((failure, (!protocol_error).then_some(failed)));
         }
         Ok((failed, !protocol_error))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_is_never_taken_beyond_the_ceiling_whatever_the_file_budget_allows() {
+        assert_eq!(answer_limit(100), 32 * 100 + (1 << 20));
+        assert_eq!(answer_limit(2 << 20), 32 * (2 << 20) + (1 << 20));
+        // A budget of tens of gigabytes of text does not allow a frame of that size to be asked for.
+        assert_eq!(answer_limit(64 << 30), MAX_ANSWER);
+        assert!(answer_limit(usize::MAX) <= MAX_ANSWER);
+    }
+
+    #[test]
+    fn a_buffer_that_cannot_be_had_is_an_error_not_an_abort() {
+        assert!(buffer(16).is_ok_and(|b| b == [0; 16]));
+        assert!(buffer(usize::MAX >> 1).is_err());
     }
 }
