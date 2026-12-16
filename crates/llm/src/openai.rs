@@ -16,10 +16,11 @@ use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
+use crate::assemble::{assemble, Fragment, Scan};
 use crate::error::LlmError;
 use crate::http::{
-    error_secrets, error_text, known_reason, new_agent, redact_secrets, safe_url, secret_forms, with_retries,
-    Call, Chunks, Failure, Sink,
+    cut_off_text, error_secrets, error_text, known_reason, new_agent, redact_secrets, safe_url, secret_forms,
+    with_retries, Call, Chunks, Failure, Sink,
 };
 use crate::sse::SseParser;
 use crate::{
@@ -126,8 +127,8 @@ impl OpenAi {
         }
         let call = Call { agent: self.agent.clone(), url: self.url.clone(), headers, body: body.to_vec() };
         let secrets = error_secrets(&self.secrets);
-        let chunks = Chunks::open(call, cancel, &|status, raw, retry_after| {
-            http_error(status, raw, retry_after, &secrets)
+        let chunks = Chunks::open(call, cancel, &|status, raw, retry_after, complete| {
+            http_error(status, raw, retry_after, complete, &secrets)
         })?;
         read_stream(&chunks, cancel, sink, &self.ids).map_err(Failure::from)
     }
@@ -210,7 +211,18 @@ pub fn openai_cost_usd(model: &str, usage: &Usage) -> Option<f64> {
 /// The server can echo the request headers in an error body, so the credential is removed before
 /// the text is cut to its length limit (a cut could leave all but a few characters of a key). A body
 /// that carries `usage` was billed: the error says so.
-fn http_error(status: u16, raw: &[u8], retry_after: Option<Duration>, secrets: &[String]) -> LlmError {
+fn http_error(
+    status: u16,
+    raw: &[u8],
+    retry_after: Option<Duration>,
+    complete: bool,
+    secrets: &[String],
+) -> LlmError {
+    // The usage may be in the part that was not read: see the Anthropic provider.
+    if !complete {
+        return classify(status, "unknown", None, cut_off_text(status), retry_after)
+            .with_billing(Billing::unknown());
+    }
     let parsed: Option<Value> = serde_json::from_slice(raw).ok();
     let err = parsed.as_ref().and_then(|v| v.get("error"));
     let message = match err {
@@ -301,23 +313,6 @@ fn read_stream(
     }
 }
 
-#[derive(Default)]
-struct PartialCall {
-    index: Option<u64>,
-    id: String,
-    name: String,
-    args: String,
-    announced: bool,
-}
-
-impl PartialCall {
-    /// Named, with arguments that already form a whole JSON object. The cheap test comes first: a
-    /// long argument text streamed in many fragments must not be parsed at every one.
-    fn complete(&self) -> bool {
-        !self.name.is_empty() && self.args.trim_end().ends_with('}') && parse_input(&self.args).is_ok()
-    }
-}
-
 /// Builds the response from stream chunks.
 #[derive(Default)]
 struct Accumulator {
@@ -325,7 +320,17 @@ struct Accumulator {
     model: String,
     text: String,
     refusal: String,
-    calls: Vec<PartialCall>,
+    /// Every `tool_calls` entry as received; [`assemble`] makes the calls of it when the stream has ended.
+    fragments: Vec<Fragment>,
+    /// Where the arguments of the calls that carry neither id nor index stand: a name that arrives while
+    /// one is still open continues it and is announced once.
+    keyless: Scan,
+    announced: HashSet<(Option<u64>, Option<String>)>,
+    /// Nonempty reasoning text arrived (DeepSeek's `reasoning_content`, OpenRouter's `reasoning`): output
+    /// that bills, whose text is never kept.
+    reasoned: bool,
+    /// A second, different `finish_reason`. The turn fails at the end of the stream, after the usage.
+    finish_conflict: Option<String>,
     /// OpenRouter's opaque reasoning blocks, in the order received.
     reasoning_details: Vec<Value>,
     finish: Option<String>,
@@ -333,9 +338,6 @@ struct Accumulator {
     /// The server used the deprecated `function_call`. The turn fails, but only once the stream is
     /// read to its end, so that the usage chunk after it is still booked.
     legacy_call: bool,
-    /// Two calls that cannot be told apart, or one call with two identities. Like `legacy_call`, it
-    /// fails the turn only at the end of the stream, after the usage that follows has been read.
-    identity_error: Option<&'static str>,
 }
 
 impl Accumulator {
@@ -349,8 +351,9 @@ impl Accumulator {
     fn has_output(&self) -> bool {
         !(self.text.is_empty()
             && self.refusal.is_empty()
-            && self.calls.is_empty()
+            && self.fragments.is_empty()
             && self.reasoning_details.is_empty()
+            && !self.reasoned
             && !self.legacy_call
             && self.finish.is_none())
     }
@@ -358,12 +361,7 @@ impl Accumulator {
     /// A call that broke off after output but before its usage was billed, in an amount nobody
     /// knows: booked as such, so that the dollar and token guards cannot take it for free.
     fn fail(&self, e: LlmError) -> LlmError {
-        let unknown = Billing {
-            usage: Usage::default(),
-            known: UsageKnown::NONE,
-            reported_cost_usd: None,
-            total_tokens: None,
-        };
+        let unknown = Billing::unknown();
         match self.billing() {
             Some(b) => e.with_billing(b),
             // A cancelled stream may never deliver its usage chunk: what it streamed was billed.
@@ -389,11 +387,19 @@ impl Accumulator {
         if let Some(u) = chunk.get("usage").filter(|u| u.is_object()) {
             merge_usage(self.usage.get_or_insert_with(|| json!({})), u);
         }
+        // Everything the chunk shows (output, finish_reason, usage) is booked before an error in it is
+        // classified: an error in the event of the finish_reason is not a call that can be repeated.
+        let shape = self.take_choice(&chunk, sink);
         if let Some(err) = chunk.get("error").filter(|e| !e.is_null()) {
             return Err(self.stream_error(err, sink));
         }
+        shape?;
+        Ok(false)
+    }
+
+    fn take_choice(&mut self, chunk: &Value, sink: &mut Sink<'_>) -> Result<(), LlmError> {
         let choices = match chunk.get("choices") {
-            None | Some(Value::Null) => return Ok(false),
+            None | Some(Value::Null) => return Ok(()),
             Some(Value::Array(c)) => c,
             Some(_) => {
                 return Err(LlmError::Stream("malformed stream chunk: `choices` is not an array".into()))
@@ -402,7 +408,7 @@ impl Accumulator {
         // One completion is requested; a server that returns more gets only the first read.
         let Some(choice) = choices.iter().find(|c| c.get("index").and_then(Value::as_u64).unwrap_or(0) == 0)
         else {
-            return Ok(false);
+            return Ok(());
         };
         if let Some(delta) = choice.get("delta").filter(|d| d.is_object()) {
             if let Some(t) = delta.get("content").and_then(Value::as_str).filter(|t| !t.is_empty()) {
@@ -416,6 +422,11 @@ impl Accumulator {
             if delta.get("function_call").is_some_and(|f| !f.is_null()) {
                 self.legacy_call = true;
             }
+            for field in ["reasoning", "reasoning_content"] {
+                if delta.get(field).and_then(Value::as_str).is_some_and(|t| !t.is_empty()) {
+                    self.reasoned = true;
+                }
+            }
             if let Some(details) = delta.get("reasoning_details").and_then(Value::as_array) {
                 for d in details {
                     self.reasoning_detail(d);
@@ -425,7 +436,7 @@ impl Accumulator {
                 None | Some(Value::Null) => {}
                 Some(Value::Array(fragments)) => {
                     for f in fragments {
-                        self.fragment(f, sink)?;
+                        self.fragment(f, sink);
                     }
                 }
                 Some(_) => {
@@ -436,19 +447,22 @@ impl Accumulator {
             }
         }
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
-            // A later chunk must not turn a cut-off or failed turn into a successful one.
+            // A later chunk must not turn a cut-off or failed turn into a successful one; the stream is read
+            // on, for its usage.
             match &self.finish {
                 Some(first) if first != reason => {
-                    return Err(LlmError::Stream(format!(
-                        "conflicting finish_reason: `{}`, then `{}`",
-                        known_reason(first),
-                        known_reason(reason)
-                    )))
+                    self.finish_conflict.get_or_insert_with(|| {
+                        format!(
+                            "conflicting finish_reason: `{}`, then `{}`",
+                            known_reason(first),
+                            known_reason(reason)
+                        )
+                    });
                 }
                 _ => self.finish = Some(reason.to_owned()),
             }
         }
-        Ok(false)
+        Ok(())
     }
 
     /// A reasoning block arrives in fragments that share an `index` and `type`; their text
@@ -478,99 +492,42 @@ impl Accumulator {
         }
     }
 
-    /// Which call a `tool_calls` entry belongs to. `index` is authoritative; a call that has the
-    /// `id` but no index yet (the index arrived after the id) takes it, and so does the only unfinished
-    /// call without an index when the fragment names no id and no other function (a late index that does
-    /// not repeat the id). Without an index the
-    /// `id` finds the call wherever it is (ids may repeat in every fragment and interleave).
-    /// With neither, the fragment continues the last call, unless it opens a new one: a
-    /// complete object-valued call, or a named call after one whose arguments are complete.
-    fn slot(&self, index: Option<u64>, id: Option<&str>, name: Option<&str>, whole: bool) -> Option<usize> {
-        if let Some(i) = index {
-            if let Some(at) = self.calls.iter().position(|c| c.index == Some(i)) {
-                return Some(at);
-            }
-            if let Some(id) = id {
-                return self.calls.iter().position(|c| c.index.is_none() && c.id == id);
-            }
-            // No id either: the index is a late one for the single unfinished call that has none and
-            // that this fragment can continue (it does not name another function). A complete call
-            // takes nothing more, and anything else is a call of its own.
-            let mut open = self.calls.iter().enumerate().filter(|(_, c)| {
-                c.index.is_none() && !c.complete() && name.is_none_or(|n| c.name.is_empty() || c.name == n)
-            });
-            return match (open.next(), open.next()) {
-                (Some((at, _)), None) => Some(at),
-                _ => None,
-            };
-        }
-        if let Some(id) = id {
-            return self.calls.iter().position(|c| c.id == id);
-        }
-        let last = self.calls.len().checked_sub(1)?;
-        let opens_new = (whole || name.is_some()) && self.calls[last].complete();
-        (!opens_new).then_some(last)
-    }
-
-    /// One `tool_calls` entry of a delta. The first fragment of a call has its `id` and
-    /// `function.name`; later ones only carry `function.arguments`.
-    fn fragment(&mut self, f: &Value, sink: &mut Sink<'_>) -> Result<(), LlmError> {
-        // Once the turn is known to be broken nothing more is collected; the stream is still read on, for its usage.
-        if self.identity_error.is_some() {
-            return Ok(());
-        }
+    /// Records one `tool_calls` entry as it came; which call it belongs to is decided at the end.
+    fn fragment(&mut self, f: &Value, sink: &mut Sink<'_>) {
         let index = f.get("index").and_then(Value::as_u64);
-        let id = f.get("id").and_then(Value::as_str).filter(|s| !s.is_empty());
+        let id = f.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
         let function = f.get("function");
-        let name = function.and_then(|x| x.get("name")).and_then(Value::as_str).filter(|n| !n.is_empty());
-        let arguments = function.and_then(|x| x.get("arguments"));
+        let name = function
+            .and_then(|x| x.get("name"))
+            .and_then(Value::as_str)
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned);
         // A few servers send the finished arguments as an object, not as JSON text.
-        let whole = matches!(arguments, Some(Value::Object(_)));
-        let at = match self.slot(index, id, name, whole) {
-            Some(at) => at,
-            None => {
-                self.calls.push(PartialCall { index, ..PartialCall::default() });
-                self.calls.len() - 1
+        let args = match function.and_then(|x| x.get("arguments")) {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(s)) => s.clone(),
+            Some(other) => other.to_string(),
+        };
+        if let Some(name) = &name {
+            let first = if index.is_some() || id.is_some() {
+                self.announced.insert((index, if index.is_some() { None } else { id.clone() }))
+            } else {
+                self.keyless.idle()
+            };
+            if first {
+                sink.emit(StreamEvent::ToolUseStart { name });
             }
-        };
-        let call = &mut self.calls[at];
-        let args = match arguments {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) => Some(s.clone()),
-            Some(other) => Some(other.to_string()),
-        };
-        // A call that is complete takes no further payload, whatever id or index the fragment carries: it
-        // is a second call with the identity of the first, which cannot be told apart from it, and joining
-        // them would only run garbage.
-        if args.as_ref().is_some_and(|a| !a.trim().is_empty()) && call.complete() {
-            self.identity_error = Some("two tool calls of one turn have the same id or index");
-            return Ok(());
         }
-        // One call has one identity: an id or an index that contradicts it is not joined to it.
-        if id.is_some_and(|id| !call.id.is_empty() && call.id != id)
-            || index.is_some_and(|i| call.index.is_some_and(|known| known != i))
-        {
-            self.identity_error =
-                Some("conflicting tool call identity: one call was given two ids or indexes");
-            return Ok(());
+        if index.is_none() && id.is_none() {
+            if name.is_some() && self.keyless.idle() {
+                self.keyless = Scan::default();
+            }
+            self.keyless.feed(&args);
         }
-        call.index = call.index.or(index);
-        if let Some(id) = id.filter(|_| call.id.is_empty()) {
-            call.id = id.to_owned();
+        if !args.is_empty() {
+            sink.emit(StreamEvent::ToolInputDelta(&args));
         }
-        // Some servers repeat the name in every fragment; the first one counts.
-        if let Some(name) = name.filter(|_| call.name.is_empty()) {
-            call.name = name.to_owned();
-        }
-        if !call.announced && !call.name.is_empty() {
-            call.announced = true;
-            sink.emit(StreamEvent::ToolUseStart { name: &call.name });
-        }
-        if let Some(a) = args.filter(|a| !a.is_empty()) {
-            call.args.push_str(&a);
-            sink.emit(StreamEvent::ToolInputDelta(&a));
-        }
-        Ok(())
+        self.fragments.push(Fragment { index, id, name, args, after_finish: self.finish.is_some() });
     }
 
     /// Before any output the error may be transient and retryable, so classify it like an
@@ -594,30 +551,22 @@ impl Accumulator {
     }
 
     fn build(&mut self, ids: &IdBook) -> Result<Response, LlmError> {
-        if let Some(message) = self.identity_error {
-            return Err(LlmError::Stream(message.into()));
-        }
         if self.legacy_call {
             return Err(LlmError::Stream(
                 "the server sent the deprecated `function_call` instead of `tool_calls`; it is not supported"
                     .into(),
             ));
         }
+        if let Some(conflict) = self.finish_conflict.take() {
+            return Err(LlmError::Stream(conflict));
+        }
         let Some(finish) = self.finish.clone() else {
             return Err(LlmError::Stream("stream ended without finish_reason".into()));
         };
+        let assembled = assemble(&self.fragments).map_err(|a| LlmError::Stream(a.to_string()))?;
         // Supplied ids first, so that a made-up id cannot repeat one that comes later.
-        let mut supplied = std::collections::HashSet::new();
-        for call in &self.calls {
-            if !call.id.is_empty() {
-                // A result is paired with its call by id: two calls with one id cannot be told apart.
-                if !supplied.insert(call.id.as_str()) {
-                    return Err(LlmError::Stream(
-                        "two tool calls of one turn have the same id or index".into(),
-                    ));
-                }
-                ids.note(&call.id);
-            }
+        for id in assembled.iter().filter_map(|c| c.id.as_deref()) {
+            ids.note(id);
         }
         let stop_reason = match finish.as_str() {
             "stop" => StopReason::EndTurn,
@@ -634,7 +583,7 @@ impl Accumulator {
             "error" => {
                 return Err(LlmError::Stream("the provider ended the turn with finish_reason `error`".into()))
             }
-            _ if !self.calls.is_empty() => {
+            _ if !assembled.is_empty() => {
                 return Err(LlmError::Stream(format!(
                     "unknown finish_reason `{}` in a turn with tool calls",
                     known_reason(&finish)
@@ -654,8 +603,8 @@ impl Accumulator {
         }
         let mut tool_uses = Vec::new();
         // A refusal can cut a call off mid-input and the partial output is to be discarded.
-        for call in self.calls.iter().filter(|_| !refused) {
-            let id = if call.id.is_empty() { ids.fresh() } else { call.id.clone() };
+        for call in assembled.iter().filter(|_| !refused) {
+            let id = call.id.clone().unwrap_or_else(|| ids.fresh());
             let (input, invalid) = match parse_input(&call.args) {
                 Ok(v) => (v, None),
                 // The block is replayed in the next request, so it needs a valid input.
@@ -694,9 +643,10 @@ impl Accumulator {
     }
 }
 
-/// Fills `into` from `more`: a field `more` has replaces the one in `into`, nested objects are
-/// merged the same way, and a field `more` lacks (or sends as null) is kept. The usage of a stream
-/// can arrive in pieces, the later ones partial.
+/// Fills `into` from `more`: nested objects are merged the same way, a field `more` lacks (or
+/// sends as null) is kept, and of two numbers the larger is kept: the usage of a stream can arrive
+/// in pieces, an interim count and then a final one, and what was billed is never less than any
+/// count the server reported.
 fn merge_usage(into: &mut Value, more: &Value) {
     match (into, more) {
         (Value::Object(into), Value::Object(more)) => {
@@ -707,6 +657,15 @@ fn merge_usage(into: &mut Value, more: &Value) {
                         into.insert(k.clone(), v.clone());
                     }
                 }
+            }
+        }
+        (Value::Number(old), Value::Number(new)) => {
+            let larger = match (old.as_u64(), new.as_u64()) {
+                (Some(a), Some(b)) => b > a,
+                _ => new.as_f64() > old.as_f64(),
+            };
+            if larger {
+                *old = new.clone();
             }
         }
         (into, more) => *into = more.clone(),

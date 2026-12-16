@@ -8,8 +8,8 @@ use serde_json::{json, Map, Value};
 
 use crate::error::LlmError;
 use crate::http::{
-    checked_base, error_secrets, error_text, known_reason, new_agent, redact_secrets, safe_url, secret_forms,
-    with_retries, Call, Chunks, Failure, Sink,
+    checked_base, cut_off_text, error_secrets, error_text, known_reason, new_agent, redact_secrets, safe_url,
+    secret_forms, with_retries, Call, Chunks, Failure, Sink,
 };
 #[cfg(test)]
 use crate::http::{parse_retry_after, MAX_RETRY_AFTER_SECS};
@@ -123,8 +123,8 @@ impl Anthropic {
             body: body.to_vec(),
         };
         let secrets = self.secrets();
-        let chunks = Chunks::open(call, cancel, &|status, raw, retry_after| {
-            http_error(status, raw, retry_after, &secrets)
+        let chunks = Chunks::open(call, cancel, &|status, raw, retry_after, complete| {
+            http_error(status, raw, retry_after, complete, &secrets)
         })?;
         read_stream(&chunks, cancel, sink).map_err(Failure::from)
     }
@@ -177,7 +177,19 @@ fn validate(req: &Request) -> Result<(), LlmError> {
 
 /// The server can echo the request headers in an error body, so the credential is removed before
 /// the text is cut to its length limit (a cut could leave all but a few characters of a key).
-fn http_error(status: u16, raw: &[u8], retry_after: Option<Duration>, secrets: &[String]) -> LlmError {
+fn http_error(
+    status: u16,
+    raw: &[u8],
+    retry_after: Option<Duration>,
+    complete: bool,
+    secrets: &[String],
+) -> LlmError {
+    // The usage may be in the part that was not read: the call may have been billed, in an unknown
+    // amount, and is not repeated.
+    if !complete {
+        return LlmError::from_api(status, "unknown", None, cut_off_text(status), retry_after)
+            .with_billing(Billing::unknown());
+    }
     let parsed: Option<Value> = serde_json::from_slice(raw).ok();
     let err = parsed.as_ref().and_then(|v| v.get("error"));
     let field = |name: &str| err.and_then(|e| e.get(name)).and_then(Value::as_str);
@@ -505,7 +517,11 @@ fn billing_of(usage: Usage, seen: UsageKnown) -> Billing {
 fn event_usage(v: &Value) -> Option<&Value> {
     // Each place is checked for an object before one is preferred: `"usage": null` beside a real
     // `error.usage` is no reason to lose the bill.
-    [v.get("usage"), v.pointer("/error/usage")].into_iter().flatten().find(|u| u.is_object())
+    // And `"usage": {}` has no count to bill: the first object with a count is the one.
+    [v.get("usage"), v.pointer("/error/usage")]
+        .into_iter()
+        .flatten()
+        .find(|u| u.as_object().is_some_and(|o| o.values().any(Value::is_number)))
 }
 
 fn cache_control() -> Value {

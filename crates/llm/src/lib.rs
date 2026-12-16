@@ -6,6 +6,7 @@
 //! (thinking blocks are signed and must not be edited).
 
 mod anthropic;
+mod assemble;
 mod error;
 mod http;
 mod openai;
@@ -120,15 +121,20 @@ pub struct Billing {
 }
 
 impl Billing {
+    /// A call that was billed in an amount nobody knows.
+    pub(crate) fn unknown() -> Self {
+        Self { usage: Usage::default(), known: UsageKnown::NONE, reported_cost_usd: None, total_tokens: None }
+    }
+
     /// Anthropic reports every count and no cost.
     pub fn anthropic(usage: Usage) -> Self {
         Self { usage, known: UsageKnown::ALL, reported_cost_usd: None, total_tokens: None }
     }
 
     /// Tokens this call counts against a token budget: input, cache and output when the
-    /// provider reported input and output, else its own total, else unknown. A total that is
-    /// below the parts the provider did report contradicts them: the call counts at least those
-    /// parts, never less, so a bad total cannot make a billed call cheap.
+    /// provider reported input and output, else its own total, else unknown. Never less than either:
+    /// a total below the parts the provider did report contradicts them, and parts below a later
+    /// total are stale, so the larger of the two counts.
     pub fn budget_tokens(&self) -> Option<u64> {
         let u = &self.usage;
         let parts = [
@@ -139,7 +145,9 @@ impl Billing {
         ];
         let known_sum = parts.iter().filter(|(known, _)| *known).fold(0u64, |a, (_, n)| a.saturating_add(*n));
         if self.known.input && self.known.output {
-            Some(u.input.saturating_add(u.cache_read).saturating_add(u.cache_write).saturating_add(u.output))
+            let sum =
+                u.input.saturating_add(u.cache_read).saturating_add(u.cache_write).saturating_add(u.output);
+            Some(self.total_tokens.map_or(sum, |total| total.max(sum)))
         } else {
             self.total_tokens.map(|total| total.max(known_sum))
         }

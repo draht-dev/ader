@@ -65,6 +65,8 @@ impl Mock {
     /// Serves one reply per connection, in order. Further connections are recorded (so a
     /// surplus attempt shows up in `requests()`) and dropped without a reply.
     fn start(replies: Vec<Reply>) -> Mock {
+        // The client reads the proxy settings of the environment; the mock is on the loopback.
+        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -1507,4 +1509,27 @@ fn heuristic_and_superseded_secrets_are_masked_in_provider_errors_even_at_the_cu
     let mock = Mock::start(vec![reply]);
     let e = run(&mock.client(Auth::ApiKey(ACTIVE.into())), &request()).0.unwrap_err();
     assert_eq!(leaked(&e), None);
+}
+
+#[test]
+fn an_empty_top_level_usage_falls_back_to_the_usage_nested_in_the_error() {
+    let nested = json!({"input_tokens": 200, "output_tokens": 20});
+    let body = json!({"type": "error", "error": {"type": "overloaded_error", "message": "busy", "usage": nested},
+        "usage": {}});
+    let mut reply = Reply::error(529, "overloaded_error", "busy");
+    reply.chunks = vec![body.to_string().into_bytes()];
+    let mock = Mock::start(vec![reply]);
+    let mut req = request();
+    req.token_allowance = Some(150);
+    let e = run(&mock.client(api_key()), &req).0.unwrap_err();
+    assert_eq!(mock.requests(), 1, "{e:?}");
+    assert_eq!(e.billing().expect("billed").budget_tokens(), Some(220), "{e:?}");
+    // The same event in a stream.
+    let events = vec![
+        message_start(json!({})),
+        json!({"type": "error", "error": {"type": "api_error", "message": "x", "usage": nested}, "usage": {}}),
+    ];
+    let mock = Mock::start(vec![Reply::sse(vec![sse(&events)])]);
+    let e = run(&mock.client(api_key()), &req).0.unwrap_err();
+    assert_eq!(e.billing().expect("billed").budget_tokens(), Some(220), "{e:?}");
 }

@@ -59,6 +59,8 @@ struct Mock {
 
 impl Mock {
     fn start(replies: Vec<Reply>) -> Mock {
+        // The client reads the proxy settings of the environment; the mock is on the loopback.
+        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -1270,7 +1272,8 @@ fn two_calls_with_the_same_provider_id_are_refused() {
         chunk(json!({}), Some("tool_calls")),
     ];
     let e = run(&one_stream(ev).client(), &request()).0.unwrap_err();
-    assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("same id")), "{e:?}");
+    // One id for two indexes: rule 3 of the assembly.
+    assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("conflicting tool call identity")), "{e:?}");
     // Distinct supplied ids and a made-up one next to them stay fine.
     let ev = vec![
         chunk(call_fragment(0, Some("c1"), Some("codemode"), "{}"), None),
@@ -1643,4 +1646,142 @@ fn heuristic_and_superseded_secrets_are_masked_in_provider_errors_even_at_the_cu
     let mock = Mock::start(vec![reply]);
     let e = run(&client(&mock), &request()).0.unwrap_err();
     assert_eq!(leaked(&e), None);
+}
+
+fn codes(r: &Response) -> Vec<Option<&str>> {
+    r.tool_uses.iter().map(|t| t.input["code"].as_str()).collect()
+}
+
+#[test]
+fn a_tool_call_after_the_finish_reason_fails_the_turn_and_the_usage_is_still_booked() {
+    let usage = usage_chunk(json!({"prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130}));
+    let events = vec![
+        fragment_of(Some("a"), Some("codemode"), "{\"code\":\"42\"}"),
+        chunk(json!({}), Some("stop")),
+        fragment_of(Some("c"), Some("codemode"), "{\"code\":\"44\"}"),
+        usage,
+    ];
+    let e = run(&one_stream(events).client(), &request()).0.unwrap_err();
+    assert!(matches!(e.kind(), LlmError::Stream(_)), "{e:?}");
+    assert_eq!(e.billing().expect("billed").budget_tokens(), Some(130), "{e:?}");
+}
+
+#[test]
+fn an_unfinished_call_and_the_named_prefix_of_an_indexed_one_stay_two_calls() {
+    let events = vec![
+        fragment_of(Some("a"), Some("codemode"), "{\"code\":"),
+        chunk(call_fragment(1, None, Some("codemode"), "{\"code\":"), None),
+        fragment_of(Some("a"), None, "\"42\"}"),
+        chunk(call_fragment(1, Some("b"), None, "\"43\"}"), None),
+        chunk(json!({}), Some("tool_calls")),
+    ];
+    let r = run(&one_stream(events).client(), &request()).0.unwrap();
+    assert_eq!(codes(&r), [Some("42"), Some("43")]);
+    assert_eq!(r.tool_uses.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+}
+
+#[test]
+fn an_empty_indexed_continuation_of_a_complete_call_is_no_second_call() {
+    for continuation in
+        [chunk(call_fragment(0, None, None, ""), None), chunk(call_fragment(0, Some("a"), None, ""), None)]
+    {
+        let events = vec![
+            fragment_of(Some("a"), Some("codemode"), "{\"code\":\"42\"}"),
+            continuation,
+            chunk(json!({}), Some("tool_calls")),
+        ];
+        let r = run(&one_stream(events).client(), &request()).0.unwrap();
+        assert_eq!(codes(&r), [Some("42")]);
+    }
+}
+
+#[test]
+fn a_conflicting_finish_reason_still_reads_the_usage_that_follows() {
+    let events = vec![
+        chunk(json!({"content": "x"}), Some("length")),
+        chunk(json!({}), Some("stop")),
+        usage_chunk(json!({"prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130})),
+    ];
+    let e = run(&one_stream(events).client(), &request()).0.unwrap_err();
+    assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("finish_reason")), "{e:?}");
+    assert_eq!(e.billing().expect("billed").budget_tokens(), Some(130), "{e:?}");
+}
+
+#[test]
+fn a_retryable_error_in_the_event_of_the_finish_reason_is_not_retried() {
+    let mut event = chunk(json!({}), Some("tool_calls"));
+    event["error"] = json!({"message": "overloaded", "code": 503});
+    let mock = Mock::start(vec![
+        Reply::sse(vec![data(&[event])]),
+        Reply::sse(vec![data(&text_stream(&["again"])), done()]),
+    ]);
+    let e = run(&mock.client(), &request()).0.unwrap_err();
+    assert_eq!(mock.requests(), 1, "{e:?}");
+    assert_eq!(e.billings().len(), 1, "{e:?}");
+}
+
+#[test]
+fn reasoning_output_before_a_disconnect_is_one_unknown_bill() {
+    for delta in [
+        json!({"reasoning_content": "thinking"}),
+        json!({"reasoning": "thinking"}),
+        json!({"reasoning_details": [{"type": "reasoning.text", "text": "t"}]}),
+    ] {
+        let e = run(&one_stream(vec![chunk(delta.clone(), None)]).client(), &request()).0.unwrap_err();
+        let b = e.billing().unwrap_or_else(|| panic!("no bill for {delta}: {e:?}"));
+        assert_eq!((b.known, b.budget_tokens()), (UsageKnown::NONE, None), "{delta}");
+    }
+    // A role-only chunk is no output.
+    let e =
+        run(&one_stream(vec![chunk(json!({"role": "assistant"}), None)]).client(), &request()).0.unwrap_err();
+    assert!(e.billing().is_none(), "{e:?}");
+}
+
+#[test]
+fn a_later_total_counts_at_least_as_much_as_the_earlier_parts_and_never_less_than_an_earlier_total() {
+    let chunks = |usages: &[Value]| {
+        let mut ev = vec![chunk(json!({"content": "x"}), Some("stop"))];
+        ev.extend(usages.iter().cloned().map(usage_chunk));
+        ev
+    };
+    for (usages, want) in [
+        (vec![json!({"prompt_tokens": 100, "completion_tokens": 20}), json!({"total_tokens": 180})], 180),
+        (vec![json!({"total_tokens": 180}), json!({"total_tokens": 100})], 180),
+        (vec![json!({"prompt_tokens": 100, "completion_tokens": 20}), json!({"total_tokens": 90})], 120),
+    ] {
+        let r = run(&one_stream(chunks(&usages)).client(), &request()).0.unwrap();
+        assert_eq!(r.billing().budget_tokens(), Some(want), "{usages:?}");
+        // The same on a call that failed after its usage: the retry gate sees it.
+        let mut ev = vec![chunk(json!({}), None)];
+        ev.extend(usages.iter().cloned().map(usage_chunk));
+        ev.push(json!({"error": {"message": "overloaded", "code": 503}}));
+        let mock =
+            Mock::start(vec![Reply::sse(vec![data(&ev)]), Reply::sse(vec![data(&text_stream(&["ok"]))])]);
+        let mut req = request();
+        req.token_allowance = Some(150);
+        let result = run(&mock.client(), &req).0;
+        assert_eq!(mock.requests(), usize::from(want < 150) + 1, "{usages:?} {result:?}");
+    }
+}
+
+#[test]
+fn an_error_body_cut_at_the_capture_limit_is_an_unknown_bill_and_is_not_retried() {
+    // A diagnostic far over the limit, with the usage after it: the capture cannot tell.
+    let big = |n: usize, usage: &str| {
+        let mut r = Reply::error(503, json!(null));
+        r.chunks = vec![format!("{{\"error\": {{\"message\": \"{}\"}}{usage}}}", "x".repeat(n)).into_bytes()];
+        r.with_header("retry-after", "0")
+    };
+    let usage = ", \"usage\": {\"prompt_tokens\": 200}";
+    let mock = Mock::start(vec![big(70_000, usage), big(70_000, usage), big(70_000, usage)]);
+    let e = run(&mock.client(), &request()).0.unwrap_err();
+    assert_eq!(mock.requests(), 1, "{e:?}");
+    let b = e.billing().expect("an unknown bill");
+    assert_eq!(b.budget_tokens(), None, "{e:?}");
+    // What was cut is not shown.
+    assert!(!format!("{e}").contains("xxxxxxxx"), "{e}");
+    // A complete body without usage is an ordinary 503: it is retried.
+    let mock = Mock::start(vec![big(10, ""), big(10, ""), big(10, "")]);
+    let e = run(&mock.client(), &request()).0.unwrap_err();
+    assert_eq!(mock.requests(), 3, "{e:?}");
 }

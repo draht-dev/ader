@@ -35,6 +35,9 @@ pub(crate) fn new_agent() -> ureq::Agent {
         .max_redirects(0)
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_per_read(Some(Duration::from_secs(60)))
+        // A peer that accepts the connection and stops reading would hold the request thread (and its
+        // body) in the write for ever: a cancel cannot reach a blocked write.
+        .timeout_send_body(Some(Duration::from_secs(120)))
         .proxy(proxy_from(&ader_credentials::var))
         .build()
         .new_agent()
@@ -107,7 +110,9 @@ enum Item {
 /// then it can hold one connection open and, if the server answers late, read a response
 /// into a channel nobody reads: at most one such thread per cancelled request.
 /// Turns an HTTP error status, its raw body and a Retry-After into an error.
-pub(crate) type Classify<'a> = dyn Fn(u16, &[u8], Option<Duration>) -> LlmError + 'a;
+/// The last argument says whether the whole body was captured: a body cut at [`ERROR_BODY_LIMIT`], or
+/// by a failed read, can hold a `usage` that was not seen.
+pub(crate) type Classify<'a> = dyn Fn(u16, &[u8], Option<Duration>, bool) -> LlmError + 'a;
 
 pub(crate) struct Chunks {
     rx: Receiver<Item>,
@@ -125,15 +130,21 @@ impl Chunks {
         let mut raw = Vec::new();
         // A failed read leaves a short body; the status alone still classifies the error.
         // A cancel is not an API error, though.
+        let mut complete = false;
         while raw.len() < ERROR_BODY_LIMIT {
             match chunks.next(cancel) {
                 Ok(Some(c)) => raw.extend_from_slice(&c),
+                Ok(None) => {
+                    complete = true;
+                    break;
+                }
                 Err(LlmError::Cancelled) => return Err(LlmError::Cancelled.into()),
-                _ => break,
+                Err(_) => break,
             }
         }
         raw.truncate(ERROR_BODY_LIMIT);
-        Err(Failure { error: classify(head.status, &raw, head.retry_after), retry_after: head.retry_after })
+        let error = classify(head.status, &raw, head.retry_after, complete);
+        Err(Failure { error, retry_after: head.retry_after })
     }
 
     fn spawn(call: Call) -> Result<Self, LlmError> {
@@ -360,6 +371,12 @@ pub(crate) fn secret_forms(raw: &str) -> Vec<String> {
 /// and keep its own suffix, which no later pass could recognise as a credential.
 pub(crate) fn error_secrets(active: &[String]) -> Vec<String> {
     active.iter().cloned().chain(ader_credentials::masking_values()).collect()
+}
+
+/// What an error says of a body that was not captured whole: its status only. Whatever was captured can
+/// end in the middle of a secret, and nothing of it is worth the risk.
+pub(crate) fn cut_off_text(status: u16) -> String {
+    format!("HTTP {status}: the error body was longer than ader reads; its text is not shown")
 }
 
 /// The text of an error body that is not JSON: every secret removed first, then cut to 500
