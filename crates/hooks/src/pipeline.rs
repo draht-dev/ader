@@ -413,7 +413,12 @@ impl Drop for Pipeline {
     /// Secrets are redacted on both paths.
     fn drop(&mut self) {
         let first = self.last_seq.load(Ordering::SeqCst) + 1;
-        for (offset, problem) in self.spills.cleanup().into_iter().enumerate() {
+        for (offset, problem) in self
+            .spills
+            .cleanup_with(&|text| self.redactor.redact_str(text).into_owned())
+            .into_iter()
+            .enumerate()
+        {
             let problem = self.redactor.redact_str(&problem).into_owned();
             let written = self.log.as_ref().zip(self.spills.root_fd()).is_some_and(|(log, root)| {
                 log.record_at(

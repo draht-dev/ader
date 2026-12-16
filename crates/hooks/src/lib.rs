@@ -546,8 +546,27 @@ mod tests {
             fs::set_permissions(&sub, fs::Permissions::from_mode(mode)).unwrap();
         }
         let problems = spills.cleanup();
-        assert_eq!(problems, Vec::<String>::new());
-        assert!(!task_dir.exists(), "left behind: {:?}", fs::read_dir(&task_dir).map(|d| d.count()));
+        if crate::teardown::recovery_available() {
+            assert_eq!(problems, Vec::<String>::new());
+            assert!(!task_dir.exists(), "left behind: {:?}", fs::read_dir(&task_dir).map(|d| d.count()));
+        } else {
+            // Without the Linux recovery the directories the owner cannot use are reported and kept.
+            for name in ["ro", "none", "outer"] {
+                let _ = fs::set_permissions(task_dir.join(name), fs::Permissions::from_mode(0o700));
+                let _ =
+                    fs::set_permissions(task_dir.join(name).join("inner"), fs::Permissions::from_mode(0o700));
+            }
+            assert!(!problems.is_empty());
+            assert!(task_dir.exists());
+        }
+    }
+
+    /// The same, as a system without the Linux recovery runs it.
+    #[test]
+    fn teardown_without_the_linux_recovery_reports_what_the_owner_cannot_change() {
+        crate::teardown::PORTABLE.with(|flag| flag.set(true));
+        teardown_removes_directories_the_owner_cannot_enter_or_change();
+        crate::teardown::PORTABLE.with(|flag| flag.set(false));
     }
 
     #[test]

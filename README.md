@@ -153,8 +153,10 @@ primary boundary. The guarantee, exactly:
 - Whatever is left, for any of these reasons, is reported once, with a shortened path (first and
   last component and how many lie between; long names by their length) and with registered
   secrets redacted: as one `@cleanup` line in the audit log, which is opened relative to the held
-  project root and never created by path, or on stderr when there is no log, it is full,
-  unusable, not yet created, or the line does not fit an entry.
+  project root, only after `.ader` and the log file are checked to be on the project's device and mount, and never created by path, or on stderr when there is no log, it is full,
+  unusable, not yet created, on another mount, or the line does not fit an entry. A script's
+  output that cannot be kept because its spill directory or the project root cannot be used (no
+  descriptor, no file; nothing is made by name) is reported the same way, once.
 Numbers that spell a registered secret, in either the
 JSON or the JavaScript rendering, are redacted in results, in the audit log and in the generated
 `omitted_bytes`.

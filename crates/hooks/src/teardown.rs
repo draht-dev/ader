@@ -53,6 +53,22 @@ fn step(_name: &str) {
     });
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Makes this thread's walks behave as on a system without the Linux recovery, so the
+    /// portable behavior is tested where CI runs.
+    pub(crate) static PORTABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether directories without owner access can be opened up: Linux and Android only.
+pub(crate) fn recovery_available() -> bool {
+    #[cfg(test)]
+    if PORTABLE.with(|flag| flag.get()) {
+        return false;
+    }
+    cfg!(any(target_os = "linux", target_os = "android"))
+}
+
 fn dir_flags() -> OFlags {
     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
 }
@@ -63,26 +79,36 @@ fn not_a_directory(e: Errno) -> bool {
     matches!(e, Errno::NOENT | Errno::LOOP | Errno::NOTDIR)
 }
 
-/// A path for a diagnostic, short whatever the tree looks like: the first and the last component
-/// and how many lie between. A component that is long is described by its length instead of
-/// being cut, so a secret in it is either shown whole (and redacted by the caller) or not at all.
-fn show(path: &Path) -> String {
-    let parts: Vec<String> = path
-        .components()
-        .map(|part| {
-            let part = part.as_os_str();
-            if part.len() > SHOWN_COMPONENT {
-                format!("<name of {} bytes>", part.len())
-            } else {
-                part.to_string_lossy().into_owned()
+/// What the walk carries: where the project root lives, and how to hide secrets in a diagnostic.
+struct Ctx<'a> {
+    home: Place,
+    redact: &'a dyn Fn(&str) -> String,
+}
+
+impl Ctx<'_> {
+    /// A path for a diagnostic, short whatever the tree looks like: the first and the last
+    /// component and how many lie between. The whole path is redacted first, so a secret that
+    /// spans components is hidden before any component is dropped; a component that is long is
+    /// described by its length instead of being cut, so a secret in it is either shown whole (and
+    /// redacted by the caller again) or not at all.
+    fn show(&self, path: &Path) -> String {
+        let hidden = (self.redact)(&path.to_string_lossy());
+        let parts: Vec<String> = hidden
+            .split('/')
+            .map(|part| {
+                if part.len() > SHOWN_COMPONENT {
+                    format!("<name of {} bytes>", part.len())
+                } else {
+                    part.to_owned()
+                }
+            })
+            .collect();
+        match parts.as_slice() {
+            [first, middle @ .., last] if middle.len() > 2 => {
+                format!("{first}/...({} more)/{last}", middle.len())
             }
-        })
-        .collect();
-    match parts.as_slice() {
-        [first, middle @ .., last] if middle.len() > 2 => {
-            format!("{first}/...({} more)/{last}", middle.len())
+            _ => parts.join("/"),
         }
-        _ => parts.join("/"),
     }
 }
 
@@ -164,13 +190,14 @@ fn open_dir(parent: &OwnedFd, name: &CStr, home: Place) -> Result<OwnedFd, Refus
 /// one line each. The task directory exists whenever this runs, so a link, a missing directory
 /// or another file system anywhere on the way is reported too: whatever the task wrote is still
 /// there.
-pub fn remove_task_dir(root: &OwnedFd, task_name: &OsStr) -> Vec<String> {
+pub fn remove_task_dir(root: &OwnedFd, task_name: &OsStr, redact: &dyn Fn(&str) -> String) -> Vec<String> {
     let mut problems = Vec::new();
     step("root");
     let Ok(home) = look(root, c"").map(|seen| seen.place) else {
         problems.push("cannot look at the project root; left alone".to_owned());
         return problems;
     };
+    let cx = Ctx { home, redact };
     let mut chain = Vec::new();
     let mut shown = std::path::PathBuf::new();
     let mut names: Vec<std::ffi::CString> = vec![c".ader".to_owned(), c"tmp".to_owned()];
@@ -184,16 +211,18 @@ pub fn remove_task_dir(root: &OwnedFd, task_name: &OsStr) -> Vec<String> {
         match open_dir(parent, name, home) {
             Ok(fd) => chain.push(fd),
             Err(Refused::Elsewhere) => {
-                problems
-                    .push(format!("{} is on another file system or a mount point; left alone", show(&shown)));
+                problems.push(format!(
+                    "{} is on another file system or a mount point; left alone",
+                    cx.show(&shown)
+                ));
                 return problems;
             }
             Err(Refused::Os(e)) if not_a_directory(e) => {
-                problems.push(format!("{} is missing or not a directory; left alone", show(&shown)));
+                problems.push(format!("{} is missing or not a directory; left alone", cx.show(&shown)));
                 return problems;
             }
             Err(Refused::Os(e)) => {
-                problems.push(format!("cannot open {}: {e}", show(&shown)));
+                problems.push(format!("cannot open {}: {e}", cx.show(&shown)));
                 return problems;
             }
         }
@@ -201,14 +230,14 @@ pub fn remove_task_dir(root: &OwnedFd, task_name: &OsStr) -> Vec<String> {
     }
     let [ader, tmp, task] = chain.as_slice() else { return problems };
     let cname = names[2].as_c_str();
-    let complete = empty_dir(task, home, &shown, 0, &mut problems);
+    let complete = empty_dir(task, &cx, &shown, 0, &mut problems);
     // Only when it is gone, and only if it is empty then: another task may be using `tmp`.
     if complete {
         match unlinkat(tmp, cname, AtFlags::REMOVEDIR) {
             Ok(()) => {
                 let _ = unlinkat(ader, "tmp", AtFlags::REMOVEDIR);
             }
-            Err(e) => problems.push(format!("cannot remove {}: {e}", show(&shown))),
+            Err(e) => problems.push(format!("cannot remove {}: {e}", cx.show(&shown))),
         }
     }
     problems
@@ -221,7 +250,7 @@ fn make_accessible(dir: &OwnedFd) {
     if let Ok(stat) = fstat(dir) {
         let mode = stat.st_mode & 0o7777;
         let readable = mode & 0o400 != 0;
-        if mode & 0o700 != 0o700 && (cfg!(any(target_os = "linux", target_os = "android")) || !readable) {
+        if mode & 0o700 != 0o700 && (recovery_available() || !readable) {
             let _ = fchmod(dir, Mode::from_raw_mode(mode | 0o700));
         }
     }
@@ -230,7 +259,7 @@ fn make_accessible(dir: &OwnedFd) {
 /// Removes everything inside `dir` (`depth` levels below the task directory), not `dir`
 /// itself. False when something is left (already reported), so the caller does not try to
 /// remove `dir` and report the same thing again for every ancestor.
-fn empty_dir(dir: &OwnedFd, home: Place, shown: &Path, depth: usize, problems: &mut Vec<String>) -> bool {
+fn empty_dir(dir: &OwnedFd, cx: &Ctx, shown: &Path, depth: usize, problems: &mut Vec<String>) -> bool {
     make_accessible(dir);
     let names: Vec<CString> = match Dir::read_from(dir) {
         Ok(entries) => entries
@@ -239,14 +268,14 @@ fn empty_dir(dir: &OwnedFd, home: Place, shown: &Path, depth: usize, problems: &
             .filter(|name| !matches!(name.to_bytes(), b"." | b".."))
             .collect(),
         Err(e) => {
-            problems.push(format!("cannot list {}: {e}", show(shown)));
+            problems.push(format!("cannot list {}: {e}", cx.show(shown)));
             return false;
         }
     };
     let mut complete = true;
     for name in names {
         let child = shown.join(OsStr::from_bytes(name.to_bytes()));
-        complete &= remove_entry(dir, home, &name, &child, depth, problems);
+        complete &= remove_entry(dir, cx, &name, &child, depth, problems);
     }
     complete
 }
@@ -254,7 +283,7 @@ fn empty_dir(dir: &OwnedFd, home: Place, shown: &Path, depth: usize, problems: &
 /// True when `name` is gone afterwards.
 fn remove_entry(
     dir: &OwnedFd,
-    home: Place,
+    cx: &Ctx,
     name: &CStr,
     shown: &Path,
     depth: usize,
@@ -264,36 +293,37 @@ fn remove_entry(
         Ok(seen) => seen,
         Err(Errno::NOENT) => return true,
         Err(e) => {
-            problems.push(format!("cannot look at {}: {e}", show(shown)));
+            problems.push(format!("cannot look at {}: {e}", cx.show(shown)));
             return false;
         }
     };
     if seen.kind != FileType::Directory {
         // A mounted file cannot be unlinked, and says so.
-        return remove_unless_gone(dir, name, AtFlags::empty(), shown, problems);
+        return remove_unless_gone(dir, cx, name, AtFlags::empty(), shown, problems);
     }
     // Before the directory is opened, let alone changed: this level is too deep.
     if depth + 1 > MAX_DEPTH {
-        problems.push(format!("{} is nested more than {MAX_DEPTH} levels deep; left alone", show(shown)));
+        problems.push(format!("{} is nested more than {MAX_DEPTH} levels deep; left alone", cx.show(shown)));
         return false;
     }
-    match open_dir(dir, name, home) {
+    match open_dir(dir, name, cx.home) {
         Ok(child) => {
-            let complete = empty_dir(&child, home, shown, depth + 1, problems);
+            let complete = empty_dir(&child, cx, shown, depth + 1, problems);
             drop(child);
-            complete && remove_unless_gone(dir, name, AtFlags::REMOVEDIR, shown, problems)
+            complete && remove_unless_gone(dir, cx, name, AtFlags::REMOVEDIR, shown, problems)
         }
         Err(Refused::Elsewhere) => {
-            problems.push(format!("{} is on another file system or a mount point; left alone", show(shown)));
+            problems
+                .push(format!("{} is on another file system or a mount point; left alone", cx.show(shown)));
             false
         }
         // Swapped for a link or a file since it was looked at: removed as what it is now.
         Err(Refused::Os(Errno::LOOP | Errno::NOTDIR)) => {
-            remove_unless_gone(dir, name, AtFlags::empty(), shown, problems)
+            remove_unless_gone(dir, cx, name, AtFlags::empty(), shown, problems)
         }
         Err(Refused::Os(Errno::NOENT)) => true,
         Err(Refused::Os(e)) => {
-            problems.push(format!("cannot open {}: {e}", show(shown)));
+            problems.push(format!("cannot open {}: {e}", cx.show(shown)));
             false
         }
     }
@@ -310,6 +340,9 @@ fn open_up(parent: &OwnedFd, name: &CStr, home: Place) -> Result<(), Refused> {
 
     use rustix::fs::{chmodat, CWD};
 
+    if !recovery_available() {
+        return Err(Refused::Os(Errno::ACCESS));
+    }
     let pinned = openat(
         parent,
         name,
@@ -341,6 +374,7 @@ fn open_up(_parent: &OwnedFd, _name: &CStr, _home: Place) -> Result<(), Refused>
 
 fn remove_unless_gone(
     dir: &OwnedFd,
+    cx: &Ctx,
     name: &CStr,
     flags: AtFlags,
     shown: &Path,
@@ -349,8 +383,13 @@ fn remove_unless_gone(
     match unlinkat(dir, name, flags) {
         Ok(()) | Err(Errno::NOENT) => true,
         Err(e) => {
-            problems.push(format!("cannot remove {}: {e}", show(shown)));
+            problems.push(format!("cannot remove {}: {e}", cx.show(shown)));
             false
         }
     }
+}
+
+/// Whether `a` and `b` are on the same device and mount.
+pub(crate) fn same_place(a: &OwnedFd, b: &OwnedFd) -> bool {
+    matches!((look(a, c""), look(b, c"")), (Ok(x), Ok(y)) if x.place == y.place)
 }

@@ -8,7 +8,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{mkdirat, openat, statat, unlinkat, AtFlags, Mode, OFlags, CWD};
@@ -98,6 +98,8 @@ pub struct TaskSpills {
     root_fd: io::Result<OwnedFd>,
     dir: OnceLock<io::Result<TaskDir>>,
     cleaned: AtomicBool,
+    /// Why a request for the spill directory was refused, until a cleanup reports it.
+    refused: Mutex<Option<String>>,
     budget: SpillBudget,
 }
 
@@ -114,9 +116,15 @@ impl TaskSpills {
         Self {
             root: root.to_owned(),
             root_fd: openat(CWD, root, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
-                .map_err(io::Error::from),
+                .map_err(|e| {
+                    io::Error::new(
+                        io::Error::from(e).kind(),
+                        format!("cannot open the project root {}: {e}", root.display()),
+                    )
+                }),
             dir: OnceLock::new(),
             cleaned: AtomicBool::new(false),
+            refused: Mutex::new(None),
             budget: SpillBudget::new(DEFAULT_SPILL_BUDGET),
         }
     }
@@ -165,11 +173,23 @@ impl TaskSpills {
 
     /// The task's directory as a descriptor, for writers that create files in it.
     pub fn dir_fd(&self) -> io::Result<Arc<OwnedFd>> {
-        self.path()?;
-        match self.dir.get() {
-            Some(Ok(dir)) => Ok(dir.fd.clone()),
+        Ok(self.target()?.1)
+    }
+
+    /// The directory's name and its descriptor from one look, for a writer that must make its
+    /// files through the descriptor and show the name. A refusal is remembered and reported once
+    /// by the next [`TaskSpills::cleanup`]: the writer then has nowhere to put its files, and
+    /// that must not pass unseen.
+    pub fn target(&self) -> io::Result<(PathBuf, Arc<OwnedFd>)> {
+        let found = self.path().map(|path| path.to_owned()).and_then(|path| match self.dir.get() {
+            Some(Ok(dir)) => Ok((path, dir.fd.clone())),
             _ => Err(io::Error::other("no spill directory")),
+        });
+        if let Err(e) = &found {
+            let mut refused = self.refused.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            refused.get_or_insert_with(|| format!("the task's output could not be kept: {e}"));
         }
+        found
     }
 
     /// The project root descriptor held since the task began.
@@ -243,6 +263,19 @@ impl TaskSpills {
     /// links. Directories without owner access are made accessible first. What still could not be
     /// removed is returned, one line each, for the caller to report.
     pub fn cleanup(&self) -> Vec<String> {
+        self.cleanup_with(&|text| text.to_owned())
+    }
+
+    /// [`TaskSpills::cleanup`] with `redact` applied to every path in a diagnostic, before it is
+    /// shortened.
+    pub fn cleanup_with(&self, redact: &dyn Fn(&str) -> String) -> Vec<String> {
+        let refused = self.refused.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+        let mut problems: Vec<String> = refused.into_iter().map(|why| redact(&why)).collect();
+        problems.extend(self.remove_all(redact));
+        problems
+    }
+
+    fn remove_all(&self, redact: &dyn Fn(&str) -> String) -> Vec<String> {
         // Not initialized for a task that never used it: nothing is done, and a later call, after
         // the first file, still removes it.
         let Some(Ok(dir)) = self.dir.get() else { return Vec::new() };
@@ -251,8 +284,8 @@ impl TaskSpills {
         }
         let Some(name) = dir.path.file_name() else { return Vec::new() };
         match &self.root_fd {
-            Ok(root) => crate::teardown::remove_task_dir(root, name),
-            Err(e) => vec![format!("cannot open the project root {}: {e}", self.root.display())],
+            Ok(root) => crate::teardown::remove_task_dir(root, name, redact),
+            Err(e) => vec![redact(&e.to_string())],
         }
     }
 }

@@ -607,13 +607,18 @@ impl Agent {
             return ToolRun { content, is_error: true, duration: None, cancelled: false };
         };
 
-        match host.spills().path() {
-            Ok(dir) => {
-                limits.spill_dir = dir.to_owned();
-                limits.spill_dir_fd = host.spills().dir_fd().ok();
+        // The name and the descriptor from one look: output is written through the descriptor
+        // or not at all, never into a directory made by name. The refusal is reported at cleanup.
+        match host.spills().target() {
+            Ok((dir, fd)) => {
+                limits.spill_dir = dir;
+                limits.spill_dir_fd = Some(fd);
             }
             // The task can continue; truncated output will be reported as not kept.
-            Err(_) => limits.spill_bytes = 0,
+            Err(_) => {
+                limits.spill_bytes = 0;
+                limits.spill_dir_fd = None;
+            }
         }
         let mut outcome = self.engine.run(code, host.clone(), limits, store, cancel);
         // The engine counts what it wrote; the file itself could have been changed by the script.

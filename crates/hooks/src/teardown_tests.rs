@@ -58,7 +58,7 @@ fn the_task_directory_without_any_access_is_removed() {
     let task_dir = task_dir_of(dir.path(), &rel);
     fs::set_permissions(&task_dir, fs::Permissions::from_mode(0o000)).unwrap();
     let problems = spills.cleanup();
-    if cfg!(any(target_os = "linux", target_os = "android")) {
+    if crate::teardown::recovery_available() {
         assert_eq!(problems, Vec::<String>::new());
         assert!(!task_dir.exists());
     } else {
@@ -82,10 +82,14 @@ fn a_project_root_that_cannot_be_opened_gets_no_spill_files_at_all() {
     let spills = TaskSpills::new(&root);
     // Files are made relative to the held root descriptor only; with none, nothing is made.
     let created = spills.create_file();
+    // What the script-output writer asks first.
+    assert!(spills.target().is_err());
     let problems = spills.cleanup();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(created.is_err());
-    assert!(problems.is_empty(), "{problems:?}");
+    // The refusal is not silent: it is reported once, with the root named.
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("cannot open the project root"), "{problems:?}");
     assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
 }
 
@@ -121,7 +125,7 @@ fn a_state_directory_without_any_access_is_opened_up_and_the_task_removed() {
     fs::set_permissions(&ader, fs::Permissions::from_mode(0o000)).unwrap();
     let problems = spills.cleanup();
     fs::set_permissions(&ader, fs::Permissions::from_mode(0o700)).unwrap();
-    if cfg!(any(target_os = "linux", target_os = "android")) {
+    if crate::teardown::recovery_available() {
         assert_eq!(problems, Vec::<String>::new());
         assert!(!task_dir.exists());
     } else {
@@ -315,13 +319,19 @@ fn a_log_that_cannot_take_a_line_says_so() {
 /// Makes `levels` nested directories called `name` in `dir`, the last one with `last_mode`,
 /// through descriptors, so the tree can be deeper and its names longer than a path may be.
 fn nest(dir: &Path, levels: usize, name: &str, last_mode: rustix::fs::RawMode) {
+    nest_names(dir, &vec![name.to_owned(); levels], last_mode);
+}
+
+/// Nested directories with these names, the last with `last_mode`.
+fn nest_names(dir: &Path, names: &[String], last_mode: rustix::fs::RawMode) {
+    let levels = names.len();
     let open = |parent: &dyn rustix::fd::AsFd, name: &str| {
         openat(parent, name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).unwrap()
     };
     let mut fd = open(&rustix::fs::CWD, &dir.to_string_lossy());
-    for level in 1..=levels {
+    for (level, name) in (1..=levels).zip(names) {
         let mode = if level == levels { last_mode } else { 0o700 };
-        mkdirat(&fd, name, Mode::from_raw_mode(mode)).unwrap();
+        mkdirat(&fd, name.as_str(), Mode::from_raw_mode(mode)).unwrap();
         if level < levels {
             fd = open(&fd, name);
         }
@@ -441,4 +451,76 @@ fn a_task_directory_that_cannot_be_reached_by_name_is_reported() {
         assert_eq!(problems.len(), 1, "{how}: {problems:?}");
         assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0, "{how}");
     }
+}
+
+#[test]
+fn a_secret_spanning_two_path_components_is_hidden_at_every_split() {
+    let secret = "qjzxqjzxqjzx";
+    for split in 2..=secret.len() - 2 {
+        let dir = tempfile::tempdir().unwrap();
+        let log = AuditLog::new(dir.path());
+        let redactor = Redactor::new([format!("{}/{}", &secret[..split], &secret[split..])]);
+        let pipeline = Pipeline::new(dir.path(), redactor, Some(log), 1);
+        let (_file, rel) = pipeline.spills().create_file().unwrap();
+        let task_dir = task_dir_of(dir.path(), &rel);
+        // Too deep to remove; the last two components together are the secret.
+        let mut names = vec!["d".to_owned(); 255];
+        names.extend([secret[..split].to_owned(), secret[split..].to_owned()]);
+        nest_names(&task_dir, &names, 0o700);
+        drop(pipeline);
+        let log = fs::read_to_string(dir.path().join(".ader/audit.jsonl")).unwrap();
+        assert!(log.contains("256 levels"), "split {split}: {log}");
+        assert!(!log.contains(&secret[split..]) && !log.contains(&secret[..split]), "split {split}: {log}");
+    }
+}
+
+#[test]
+fn a_spill_directory_that_was_renamed_is_refused_reported_and_never_made_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let spills = TaskSpills::new(dir.path());
+    let (_file, rel) = spills.create_file().unwrap();
+    let tmp = task_dir_of(dir.path(), &rel).parent().unwrap().to_owned();
+    fs::rename(&tmp, dir.path().join("tmp-away")).unwrap();
+    // The path and the descriptor come from one look: either both or nothing.
+    assert!(spills.target().is_err());
+    assert!(!tmp.exists(), "a directory was made by name");
+    let problems = spills.cleanup();
+    assert!(problems[0].contains("could not be kept"), "{problems:?}");
+}
+
+#[test]
+fn a_mount_at_the_state_directory_gets_no_cleanup_line() {
+    in_namespace("teardown_tests::a_mount_at_the_state_directory_gets_no_cleanup_line", || {
+        for how in ["bind", "tmpfs"] {
+            let dir = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            fs::write(outside.path().join("audit.jsonl"), "").unwrap();
+            fs::set_permissions(outside.path(), fs::Permissions::from_mode(0o500)).unwrap();
+            let pipeline = Pipeline::new(
+                dir.path(),
+                Redactor::new(Vec::<String>::new()),
+                Some(AuditLog::new(dir.path())),
+                1,
+            );
+            let (_file, _rel) = pipeline.spills().create_file().unwrap();
+            let ader = dir.path().join(".ader");
+            if how == "bind" {
+                mount(&["--bind", outside.path().to_str().unwrap(), ader.to_str().unwrap()]);
+            } else {
+                mount(&["-t", "tmpfs", "tmpfs", ader.to_str().unwrap()]);
+                fs::write(ader.join("audit.jsonl"), "").unwrap();
+            }
+            drop(pipeline);
+            let log = fs::read_to_string(ader.join("audit.jsonl")).unwrap();
+            assert_eq!(log, "", "{how}: a line went to the log on the mount");
+        }
+    });
+}
+
+#[test]
+fn without_the_linux_recovery_a_task_directory_and_a_state_directory_without_access_are_reported() {
+    crate::teardown::PORTABLE.with(|flag| flag.set(true));
+    the_task_directory_without_any_access_is_removed();
+    a_state_directory_without_any_access_is_opened_up_and_the_task_removed();
+    crate::teardown::PORTABLE.with(|flag| flag.set(false));
 }

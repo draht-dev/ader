@@ -1286,13 +1286,17 @@ fn events_come_in_completion_order_and_seq_is_the_invocation_order() {
 #[test]
 fn seq_follows_the_order_the_script_made_its_calls() {
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("ader.toml"), "[allow]\nexec = [\"sleep\"]\n").unwrap();
+    // 400 calls take seconds, and minutes on a loaded machine: the budget is not what is tested.
+    fs::write(dir.path().join("ader.toml"), "[allow]\nexec = [\"sleep\"]\n[budget]\nscript_s = 300\n")
+        .unwrap();
     let code = "for (let i = 0; i < 200; i++) { \
          await Promise.all([tools.exec({cmd: 'sleep', args: ['0']}), api('fs.read')]); } return 'ok'";
     let api = mock(vec![script_reply(code, 120), text_reply("done", 150)]);
     let out = with_mock(dir.path(), &api).args(["--mode", "json", "-p", "go"]).output().unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let all = events(&out);
+    let end = all.iter().find(|e| e["type"] == "script_end").unwrap();
+    assert_eq!(end["ok"].as_bool(), Some(true), "the script did not finish: {end}");
     let mut by_seq: Vec<(u64, String)> = all
         .iter()
         .filter(|e| e["type"] == "host_call")

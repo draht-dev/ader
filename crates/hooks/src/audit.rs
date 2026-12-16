@@ -228,6 +228,10 @@ impl AuditLog {
         }
         let dir = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let Ok(ader) = openat(root, ".ader", dir, Mode::empty()) else { return false };
+        // On the project's own device and mount, like everything teardown touches.
+        if !crate::teardown::same_place(root, &ader) {
+            return false;
+        }
         let flags = OFlags::WRONLY
             | OFlags::APPEND
             | OFlags::CREATE
@@ -235,6 +239,9 @@ impl AuditLog {
             | OFlags::NONBLOCK
             | OFlags::CLOEXEC;
         let Ok(fd) = openat(&ader, "audit.jsonl", flags, Mode::from_raw_mode(0o600)) else { return false };
+        if !crate::teardown::same_place(root, &fd) {
+            return false;
+        }
         let mut file = File::from(fd);
         if !file.metadata().is_ok_and(|meta| meta.is_file()) || file.write_all(line.as_bytes()).is_err() {
             return false;
