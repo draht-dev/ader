@@ -37,7 +37,9 @@ fn r02_deeply_nested_templates_do_not_overflow_the_stack() {
         .unwrap();
     let config = Config::default();
     let catalog = catalog_with_code(dir.path(), &config).unwrap();
-    let provider = CodeProvider::new(dir.path(), &config).unwrap();
+    let provider = CodeProvider::new(dir.path(), &config)
+        .unwrap()
+        .with_parse_helper(env!("CARGO_BIN_EXE_ader-code-parse").into());
     let host = ToolHost::new(dir.path().to_path_buf(), &config, Redactor::default()).unwrap();
     let catalog = Arc::new(catalog.sanitized(&Redactor::default()).unwrap());
     let host = Arc::new(host.with_catalog(catalog).unwrap().with_provider(Source::Code, Arc::new(provider)));
@@ -83,7 +85,9 @@ fn r5_sixty_thousand_braces_are_uncertain_not_an_abort_even_through_a_script() {
         .unwrap();
     let config = Config::default();
     let catalog = catalog_with_code(dir.path(), &config).unwrap();
-    let provider = CodeProvider::new(dir.path(), &config).unwrap();
+    let provider = CodeProvider::new(dir.path(), &config)
+        .unwrap()
+        .with_parse_helper(env!("CARGO_BIN_EXE_ader-code-parse").into());
     let host = ToolHost::new(dir.path().to_path_buf(), &config, Redactor::default()).unwrap();
     let catalog = Arc::new(catalog.sanitized(&Redactor::default()).unwrap());
     let host = Arc::new(host.with_catalog(catalog).unwrap().with_provider(Source::Code, Arc::new(provider)));

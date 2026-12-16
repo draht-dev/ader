@@ -123,8 +123,9 @@ fn a_script_answers_t9_through_the_agent_loop() {
         ),
         seen: seen.clone(),
     };
-    let agent =
-        Agent::new(Box::new(provider), Box::new(QuickJs)).with_code_graph(dir.path(), &config).unwrap();
+    let agent = Agent::new(Box::new(provider), Box::new(QuickJs))
+        .with_code_graph_parsing_in_process(dir.path(), &config)
+        .unwrap();
     let task = Task {
         prompt: "which exports are unused",
         project_root: dir.path(),

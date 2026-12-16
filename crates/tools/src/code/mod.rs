@@ -38,13 +38,14 @@ mod graph;
 mod script;
 #[cfg(test)]
 mod tests;
+pub mod worker;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
@@ -60,6 +61,7 @@ use self::graph::{address, FileEdgeKind, Graph, Reference};
 use self::script::{
     is_script, resolve, DeclaredExport, Import, Probe, Reexport, Resolution, Source as Script,
 };
+use self::worker::Pool;
 use crate::args::{Args, Spec};
 use crate::fs::{ignore_files_are_safe, FileLimit};
 use crate::paths::Sandbox;
@@ -213,7 +215,7 @@ pub fn register(builder: &mut CatalogBuilder) {
          are unread or not in the graph, and `unreferenced` is then withheld. `unreferenced` is evidence, \
          not proof: confirm with `exec` (grep or rg, if allowed) or `fs.read` before you delete. A failed call throws \
          CodeError with `code` (`graph_missing`, `graph_stale`, `graph_invalid`, `unknown_file`, \
-         `unknown_symbol`, `bad_symbol`, `ambiguous_symbol`, `unsupported`, `source_unreadable`) and `hint`. \
+         `unknown_symbol`, `bad_symbol`, `ambiguous_symbol`, `unsupported`, `source_unreadable`, `parser_failed`, `parser_unavailable`) and `hint`. \
          A result over hooks.truncate_kb, or a file over budget.max_file_kb, throws a Violation; its hint says \
          how to ask for less.",
     ));
@@ -628,6 +630,7 @@ pub struct CodeProvider {
     graph_path: String,
     limit: FileLimit,
     loaded: Mutex<Option<Arc<Loaded>>>,
+    parser: Pool,
 }
 
 fn stopped() -> HostError {
@@ -686,7 +689,29 @@ impl CodeProvider {
             graph_path: graph_path(config).to_owned(),
             limit: FileLimit { kb: config.budget.max_file_kb },
             loaded: Mutex::new(None),
+            parser: Pool::new(std::env::current_exe()?),
         })
+    }
+
+    /// Starts the parser worker from `helper`, which must run `worker::dispatch` (the ader binary does).
+    #[must_use]
+    pub fn with_parse_helper(mut self, helper: PathBuf) -> Self {
+        self.parser = Pool::new(helper);
+        self
+    }
+
+    /// Parses in this process. For tests that are not the ader binary; a file that overflows the stack ends
+    /// the process.
+    #[must_use]
+    pub fn parsing_in_process(mut self) -> Self {
+        self.parser = Pool::in_process();
+        self
+    }
+
+    /// The process id of the parser worker, while one runs. For tests that look at what it inherits.
+    #[doc(hidden)]
+    pub fn parser_pid(&self) -> Option<u32> {
+        self.parser.pid()
     }
 
     /// The same violation `fs.read` raises for a file over `budget.max_file_kb`.
@@ -1123,7 +1148,7 @@ impl CodeProvider {
         }
     }
 
-    fn source(&self, loaded: &Loaded, file: &str) -> Result<Arc<Script>, HostError> {
+    fn source(&self, loaded: &Loaded, ctx: &CallContext<'_>, file: &str) -> Result<Arc<Script>, HostError> {
         if let Some(found) = loaded.sources.lock().unwrap_or_else(PoisonError::into_inner).get(file) {
             return Ok(Arc::clone(found));
         }
@@ -1139,7 +1164,7 @@ impl CodeProvider {
             let mut seen = loaded.seen.lock().unwrap_or_else(PoisonError::into_inner);
             seen.record(file, bytes.len() as u64, modified, hash_of(&bytes));
         }
-        let parsed = Arc::new(Script::parse(file, &String::from_utf8_lossy(&bytes)));
+        let parsed = Arc::new(self.parser.parse(file, &String::from_utf8_lossy(&bytes), ctx)?);
         loaded
             .sources
             .lock()
@@ -1168,7 +1193,7 @@ impl CodeProvider {
         let mut index = Index::default();
         for file in loaded.graph.files.iter().filter(|f| is_script(f)) {
             due(ctx)?;
-            let source = self.source(loaded, file)?;
+            let source = self.source(loaded, ctx, file)?;
             let dir = file.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
             // `opaque`: a statement that can take the default export or any export of a module.
             let mut add = |spec: &str, line: u32, usage: Use, opaque: bool| {
@@ -1357,8 +1382,14 @@ impl CodeProvider {
     }
 
     /// The names the top-level declaration `name` of `file` is exported under; empty when not exported.
-    fn export_names(&self, loaded: &Loaded, file: &str, name: &str) -> Result<BTreeSet<String>, HostError> {
-        Ok(self.source(loaded, file)?.exported_as(name))
+    fn export_names(
+        &self,
+        loaded: &Loaded,
+        ctx: &CallContext<'_>,
+        file: &str,
+        name: &str,
+    ) -> Result<BTreeSet<String>, HostError> {
+        Ok(self.source(loaded, ctx, file)?.exported_as(name))
     }
 
     /// Every use of the symbol at `nodes` that the graph and the sources show. The statements the sources
@@ -1517,7 +1548,7 @@ impl CodeProvider {
         for file in &selected {
             let reason = if !is_script(file) {
                 Some("language")
-            } else if self.source(loaded, file)?.commonjs {
+            } else if self.source(loaded, ctx, file)?.commonjs {
                 Some("commonjs")
             } else {
                 None
@@ -1547,7 +1578,7 @@ impl CodeProvider {
             // The graph lacks declarations that kg skips (the later ones of a line, the later bindings of
             // `export const a = 1, b = 2`); the source has them, and they are listed rather than dropped.
             let mut derived: BTreeMap<String, DeclaredExport> = BTreeMap::new();
-            let parsed = self.source(loaded, file)?;
+            let parsed = self.source(loaded, ctx, file)?;
             for (n, declared) in parsed.declared_exports().into_iter().enumerate() {
                 alive(ctx, n)?;
                 if !groups.contains_key(&declared.name) {
@@ -1561,7 +1592,7 @@ impl CodeProvider {
             let broken = parsed.parse_error;
             for (name, nodes) in groups {
                 due(ctx)?;
-                let names = self.export_names(loaded, file, &name)?;
+                let names = self.export_names(loaded, ctx, file, &name)?;
                 if names.is_empty() && !broken {
                     continue;
                 }
@@ -1673,6 +1704,7 @@ impl CodeProvider {
         &self,
         loaded: &Loaded,
         index: &Index,
+        ctx: &CallContext<'_>,
         coverage: &Coverage,
         raw: &str,
     ) -> Result<Value, HostError> {
@@ -1700,7 +1732,7 @@ impl CodeProvider {
         let nodes = graph.lookup(&address(file, name));
         // A declaration kg skipped (see `exports`) is still a symbol of the file.
         let derived = if nodes.is_empty() && graph.files.contains(file) && is_script(file) {
-            self.source(loaded, file)?.declared_exports().into_iter().find(|d| d.name == name)
+            self.source(loaded, ctx, file)?.declared_exports().into_iter().find(|d| d.name == name)
         } else {
             None
         };
@@ -1741,9 +1773,9 @@ impl CodeProvider {
         let mut names = BTreeSet::new();
         let mut unparsed = None;
         let mut kind = kind;
-        if is_script(file) && !self.source(loaded, file)?.commonjs {
-            let parsed = self.source(loaded, file)?;
-            names = self.export_names(loaded, file, name)?;
+        if is_script(file) && !self.source(loaded, ctx, file)?.commonjs {
+            let parsed = self.source(loaded, ctx, file)?;
+            names = self.export_names(loaded, ctx, file, name)?;
             // A file whose exports are not all known says nothing of them, this one included.
             unparsed = if parsed.parse_error {
                 Some("parse_error")
@@ -1922,6 +1954,7 @@ impl ToolProvider for CodeProvider {
         let spec =
             spec_of(tool).ok_or_else(|| HostError::new(format!("`{}` is not a code function", tool.id())))?;
         let a = Args::parse(spec, args)?;
+        let _lease = self.parser.lease();
         let loaded = self.load()?;
         let result = self.answer(spec, &a, &loaded, ctx);
         self.persist(&loaded);
@@ -1953,7 +1986,7 @@ impl CodeProvider {
             }
             "code.references" => {
                 let index = self.index(loaded, ctx, &seen.aliases)?;
-                self.references(loaded, &index, &seen.coverage, &a.string("symbol")?)
+                self.references(loaded, &index, ctx, &seen.coverage, &a.string("symbol")?)
             }
             _ => {
                 let index = self.index(loaded, ctx, &seen.aliases)?;

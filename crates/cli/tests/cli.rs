@@ -1314,3 +1314,58 @@ fn a_global_path_with_a_plainly_absent_component_before_dot_dot_runs() {
     assert_eq!(ok.status.code(), Some(0), "{}", stderr(&ok));
     assert!(!stderr(&ok).contains("set up the tools"), "{}", stderr(&ok));
 }
+
+/// A project whose code graph defines `value` in each of `files`, written after the sources.
+fn code_project(dir: &Path, files: &[(&str, String)]) {
+    let mut nodes = Vec::new();
+    let mut edges = Vec::new();
+    for (file, text) in files {
+        fs::write(dir.join(file), text).unwrap();
+        let id = format!("s_{file}");
+        nodes.push(
+            json!({ "id": format!("f_{file}"), "label": file, "source_file": file, "source_location": "L1" }),
+        );
+        nodes.push(json!({ "id": id, "label": "value", "source_file": file, "source_location": "L1" }));
+        edges.push(json!({ "source": format!("f_{file}"), "target": id, "relation": "defines",
+            "source_file": file, "source_location": "L1" }));
+    }
+    let graph = dir.join(".planning/codebase/graph.json");
+    fs::create_dir_all(graph.parent().unwrap()).unwrap();
+    fs::write(&graph, json!({ "nodes": nodes, "edges": edges }).to_string()).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    fs::File::options().write(true).open(&graph).unwrap().set_modified(later).unwrap();
+    fs::write(dir.join("ader.toml"), "[budget]\nmax_file_kb = 16384\n").unwrap();
+}
+
+/// The `exports` of `tools.code.exports` as the binary's script sees them.
+fn code_exports(dir: &Path) -> Value {
+    let code = "const r = await tools.code.exports({}); \
+                await tools.fs.write({ path: 'out.json', content: JSON.stringify(r) }); return 'ok'";
+    let api = mock(vec![script_reply(code, 120), text_reply("done", 150)]);
+    let out = with_mock(dir, &api).args(["-p", "list the exports"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    serde_json::from_str(&fs::read_to_string(dir.join("out.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn code_exports_run_the_parser_in_a_worker_of_the_binary() {
+    let dir = tempfile::tempdir().unwrap();
+    code_project(dir.path(), &[("a.ts", "export const value = 1\n".into())]);
+    let result = code_exports(dir.path());
+    assert_eq!(result["exports"][0]["symbol"], "a.ts:value", "{result}");
+    assert_eq!(result["exports"][0]["status"], "unreferenced", "{result}");
+}
+
+#[test]
+fn a_file_no_stack_can_parse_is_a_parse_error_and_the_binary_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let levels = 1_500_000;
+    // Each `[` has a `)` in a string beside it, so the bytes show no nesting at all.
+    let deep = format!("export const x = {}1{}\n", "[\")\",".repeat(levels), "]".repeat(levels));
+    code_project(dir.path(), &[("a.ts", "export const value = 1\n".into()), ("deep.ts", deep)]);
+    let result = code_exports(dir.path());
+    assert_eq!(result["uncertain"][0]["file"], "deep.ts", "{result}");
+    assert_eq!(result["uncertain"][0]["reasons"], json!(["parse_error"]), "{result}");
+    let a = result["exports"].as_array().unwrap().iter().find(|e| e["symbol"] == "a.ts:value").unwrap();
+    assert_eq!(a["status"], "unreferenced", "{result}");
+}

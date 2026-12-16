@@ -14,7 +14,6 @@
 //! module keeps independently of the parse.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::thread;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -27,6 +26,7 @@ use oxc_parser::config::TokensParserConfig;
 use oxc_parser::{Kind, ParseOptions, Parser};
 use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, SourceType};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 const EXTENSIONS: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
 /// Words longer than this are not kept as mentions.
@@ -35,12 +35,6 @@ const MAX_WORD: usize = 128;
 const MAX_BRACKETS: usize = 512;
 /// How deep the walk of the tree may go (by expressions, statements, types and elements).
 const MAX_WALK: u32 = 2500;
-/// The stack of the thread that reads a file, before what its shape asks for, and what each level of
-/// nesting it asks for costs (a debug build has far larger frames).
-const BASE_STACK: usize = 64 << 20;
-const LEVEL_STACK: usize = if cfg!(debug_assertions) { 16 << 10 } else { 2 << 10 };
-/// The most a read may reserve; a file that needs more is not read.
-const MAX_STACK: usize = 1 << 30;
 
 fn extension(path: &str) -> Option<String> {
     path.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase())
@@ -52,7 +46,7 @@ pub fn is_script(path: &str) -> bool {
 }
 
 /// `export { a as b } from "spec"` and `export * from "spec"`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reexport {
     /// Line of the `export` keyword.
     pub line: u32,
@@ -64,7 +58,7 @@ pub struct Reexport {
 }
 
 /// `import def, { a as b } from "spec"`, `import * as ns from "spec"`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Import {
     pub line: u32,
     pub spec: String,
@@ -94,6 +88,56 @@ struct Declared {
     kind: &'static str,
 }
 
+/// A [`Declared`] as it crosses a pipe: the kind is text there and comes back as the one word of the list it is.
+#[derive(Serialize, Deserialize)]
+struct DeclaredWire {
+    name: String,
+    default: bool,
+    line: u32,
+    kind: String,
+}
+
+const KINDS: [&str; 11] = [
+    "const",
+    "let",
+    "var",
+    "function",
+    "class",
+    "interface",
+    "type",
+    "enum",
+    "namespace",
+    "alias",
+    "expression",
+];
+
+impl Serialize for Declared {
+    fn serialize<S: Serializer>(&self, out: S) -> Result<S::Ok, S::Error> {
+        DeclaredWire::from(self.clone()).serialize(out)
+    }
+}
+
+impl<'de> Deserialize<'de> for Declared {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        Self::try_from(DeclaredWire::deserialize(from)?).map_err(serde::de::Error::custom)
+    }
+}
+
+impl From<Declared> for DeclaredWire {
+    fn from(d: Declared) -> Self {
+        Self { name: d.name, default: d.default, line: d.line, kind: d.kind.to_owned() }
+    }
+}
+
+impl TryFrom<DeclaredWire> for Declared {
+    type Error = String;
+
+    fn try_from(w: DeclaredWire) -> Result<Self, String> {
+        let kind = KINDS.iter().find(|k| **k == w.kind).ok_or_else(|| format!("unknown kind {}", w.kind))?;
+        Ok(Self { name: w.name, default: w.default, line: w.line, kind })
+    }
+}
+
 /// A name an `export` declaration binds, as written in the source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeclaredExport {
@@ -102,15 +146,18 @@ pub struct DeclaredExport {
     pub kind: &'static str,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Source {
     declared: Vec<Declared>,
     /// Top-level declarations that are not exported by their own statement: what an export clause may name.
     locals: Vec<Declared>,
     /// Indexes of `declared`, `locals` and `local_exports` by name, so that a file of tens of thousands of
     /// declarators is not searched linearly for each of them.
+    #[serde(skip)]
     declared_by: HashMap<String, Vec<usize>>,
+    #[serde(skip)]
     local_by: HashMap<String, usize>,
+    #[serde(skip)]
     clause_by: HashMap<String, Vec<usize>>,
     /// `export * as ns from "spec"`: the `(spec, line)` of the entries of `whole_module` that re-export.
     pub star_as: Vec<(String, u32)>,
@@ -137,6 +184,8 @@ pub struct Source {
     /// The text is not a program the parser accepts, or is too deeply nested to be read safely: nothing
     /// is known of what the file exports or imports, and nothing of it is called unreferenced.
     pub parse_error: bool,
+    /// The parser died on this file (see `worker`), which is a parse error with a cause.
+    pub crashed: bool,
     /// A string made of dots and slashes only (`"."`, `"../.."`): a module named by no word, which is the
     /// `index` of a directory.
     dotted: bool,
@@ -150,75 +199,24 @@ pub struct Source {
     clause: HashMap<String, u32>,
 }
 
-/// Words that open a production the parser finishes by recursion (a statement, a prefix, a right-hand side).
-const CHAIN_WORDS: [&str; 25] = [
-    "if", "else", "while", "for", "do", "with", "try", "catch", "finally", "switch", "await", "yield",
-    "typeof", "void", "delete", "new", "async", "function", "class", "extends", "keyof", "readonly",
-    "unique", "infer", "asserts",
-];
-
-fn is_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
-}
-
-/// How much stack reading `text` needs, or `None` when it nests too deep to be read at all.
-///
-/// The parser descends one level for each bracket that is open and for each prefix, right-hand side or
-/// statement that is not finished yet, and nothing limits that. A level is estimated from the raw bytes, strings
-/// and comments included (a count that errs high only reserves more stack): brackets nest, and operators,
-/// keywords that open a production and words that follow one another with nothing between them add to a count
-/// that a `;` or a `,` ends.
-fn plan(text: &str) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut saved: Vec<u64> = Vec::new();
-    let mut outside = 0u64;
-    let mut chain = 0u64;
-    let mut run = 0u64;
-    let mut after_word = false;
-    let mut deepest = 0u64;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if is_word_byte(b) {
-            let end = bytes[i..].iter().position(|c| !is_word_byte(*c)).map_or(bytes.len(), |n| i + n);
-            run = if after_word { run + 1 } else { 1 };
-            after_word = true;
-            if CHAIN_WORDS.iter().any(|w| w.as_bytes() == &bytes[i..end]) {
-                chain += 1;
-            }
-            i = end;
-        } else {
-            if !b.is_ascii_whitespace() {
-                after_word = false;
-                run = 0;
-            }
-            match b {
-                b'(' | b'[' | b'{' => {
-                    if saved.len() >= MAX_BRACKETS {
-                        return None;
-                    }
-                    saved.push(chain);
-                    outside += chain;
-                    chain = 0;
+/// Whether more brackets are open at once than anything written by hand has. The count is of raw bytes, strings
+/// and comments included, and says nothing for the files it passes: the parser runs in a process of its own
+/// (see `worker`), and this only spares it the files that are plainly absurd.
+fn too_nested(text: &str) -> bool {
+    let mut open = 0usize;
+    for b in text.bytes() {
+        match b {
+            b'(' | b'[' | b'{' => {
+                open += 1;
+                if open > MAX_BRACKETS {
+                    return true;
                 }
-                b')' | b']' | b'}' => {
-                    if let Some(before) = saved.pop() {
-                        outside -= before;
-                        chain = before;
-                    }
-                }
-                b';' | b',' => chain = 0,
-                b'=' | b'?' | b'!' | b'~' | b'+' | b'-' | b'*' | b'<' | b':' | b'@' => {
-                    chain += 1;
-                }
-                _ => {}
             }
-            i += 1;
+            b')' | b']' | b'}' => open = open.saturating_sub(1),
+            _ => {}
         }
-        deepest = deepest.max(4 * saved.len() as u64 + outside + chain + run);
     }
-    let need = (deepest as usize).saturating_mul(LEVEL_STACK).saturating_add(BASE_STACK);
-    (need <= MAX_STACK).then_some(need)
+    false
 }
 
 /// Offsets of the starts of the lines, to give an offset its line.
@@ -378,24 +376,66 @@ fn export_name(name: &ModuleExportName<'_>) -> String {
 }
 
 impl Source {
-    /// Reads `text`, the contents of the file `path`.
+    /// Reads `text`, the contents of the file `path`, in this process and on this stack: for the worker
+    /// process and for tests. Anything else reads through `worker::Pool`, which survives a file that
+    /// overflows the stack.
     pub fn parse(path: &str, text: &str) -> Self {
-        let mut out = Self { words: scan_words(text), ..Self::default() };
-        let Some(stack) = plan(text) else {
-            out.parse_error = true;
-            return out;
-        };
-        let read = thread::scope(|scope| {
-            thread::Builder::new()
-                .stack_size(stack)
-                .spawn_scoped(scope, || out.read(path, text))
-                .ok()
-                .and_then(|reading| reading.join().ok())
-        });
-        if read != Some(true) {
-            out = Self { words: out.words, parse_error: true, ..Self::default() };
+        let mut out = Self::analyse(path, text);
+        out.complete(text);
+        out
+    }
+
+    /// What the parser makes of `text`, without the raw words of the whole text (see [`Source::complete`]).
+    pub(super) fn analyse(path: &str, text: &str) -> Self {
+        let mut out = Self::default();
+        if too_nested(text) || !out.read(path, text) {
+            out = Self { parse_error: true, ..Self::default() };
         }
         out
+    }
+
+    /// The result for a file whose parser died: nothing is known of it.
+    pub(super) fn crashed(text: &str) -> Self {
+        let mut out = Self { parse_error: true, crashed: true, ..Self::default() };
+        out.complete(text);
+        out
+    }
+
+    /// Adds the words of the whole text, which are found without the parser, to the string contents that the
+    /// parser kept.
+    pub(super) fn complete(&mut self, text: &str) {
+        let mut words = scan_words(text);
+        for (word, line) in std::mem::take(&mut self.words) {
+            words.entry(word).or_insert(line);
+        }
+        self.words = words;
+    }
+
+    /// Drops what the callers never ask of a result that crosses a pipe: the counts of names no export is
+    /// spelled by.
+    pub(super) fn keep_only_what_is_asked(&mut self) {
+        let mut wanted: HashSet<&str> = HashSet::from(["default"]);
+        wanted.extend(self.declared.iter().map(|d| d.name.as_str()));
+        wanted.extend(self.local_exports.iter().flat_map(|(l, e)| [l.as_str(), e.as_str()]));
+        wanted.extend(self.namespaces.iter().map(String::as_str));
+        let wanted: HashSet<String> = wanted.into_iter().map(str::to_owned).collect();
+        self.tokens.retain(|name, _| wanted.contains(&**name));
+    }
+
+    /// Rebuilds what is not sent: the indexes by name.
+    pub(super) fn reindex(&mut self) {
+        self.declared_by.clear();
+        self.local_by.clear();
+        self.clause_by.clear();
+        for (i, declared) in self.declared.iter().enumerate() {
+            self.declared_by.entry(declared.name.clone()).or_default().push(i);
+        }
+        for (i, local) in self.locals.iter().enumerate() {
+            self.local_by.entry(local.name.clone()).or_insert(i);
+        }
+        for (i, (local, _)) in self.local_exports.iter().enumerate() {
+            self.clause_by.entry(local.clone()).or_default().push(i);
+        }
     }
 
     /// Fills this from the tree of `text`; `false` when there is none.
@@ -458,7 +498,7 @@ impl Source {
                 *count = count.saturating_sub(1);
             }
         }
-        if !self.commonjs && (self.words.contains_key("module") || self.words.contains_key("exports")) {
+        if !self.commonjs && (text.contains("module") || text.contains("exports")) {
             let semantic = SemanticBuilder::new().build(&parsed.program).semantic;
             // A name no declaration of the file binds is the CommonJS object (or an alias of it), whatever the
             // file also says in ESM syntax.
@@ -642,15 +682,7 @@ impl Source {
 
     /// Fills the indexes, and discloses what the clauses name that nothing here declares.
     fn finish(&mut self) {
-        for (i, declared) in self.declared.iter().enumerate() {
-            self.declared_by.entry(declared.name.clone()).or_default().push(i);
-        }
-        for (i, local) in self.locals.iter().enumerate() {
-            self.local_by.entry(local.name.clone()).or_insert(i);
-        }
-        for (i, (local, _)) in self.local_exports.iter().enumerate() {
-            self.clause_by.entry(local.clone()).or_default().push(i);
-        }
+        self.reindex();
         let imported: HashSet<&str> = self
             .imports
             .iter()
@@ -1037,16 +1069,9 @@ mod tests {
     }
 
     #[test]
-    fn nesting_that_would_need_too_much_stack_is_a_parse_error() {
+    fn plainly_absurd_nesting_is_a_parse_error_without_the_parser() {
         let brackets = format!("export const x = {}1{}\n", "[".repeat(600), "]".repeat(600));
         assert!(parse(&brackets).parse_error);
-        let template = format!("const t = {}1{}\n", "`${".repeat(5000), "}`".repeat(5000));
-        assert!(parse(&template).parse_error);
-        let chain = format!("export const x = {}a\n", "a=".repeat(2_000_000));
-        assert!(parse(&chain).parse_error);
-        // A prefix that is no bracket nests as well, and reading it would overflow a stack of any ordinary size.
-        let keyof = format!("type X = {}A\n", "keyof ".repeat(400_000));
-        assert!(parse(&keyof).parse_error);
         let ok = format!("export const x = {}1{}\n", "[".repeat(100), "]".repeat(100));
         assert!(!parse(&ok).parse_error);
     }

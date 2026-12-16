@@ -36,6 +36,9 @@ fn main() -> ExitCode {
     if let Some(code) = ader_sandbox::dispatch(std::env::args_os()) {
         return code;
     }
+    if let Some(code) = ader_tools::code_parse_dispatch(std::env::args_os()) {
+        return code;
+    }
     // Nothing but argument parsing happens before this match, so `--version` and `--help`
     // never touch config, TLS or the script engine.
     let options = match args::parse(std::env::args_os().skip(1)) {

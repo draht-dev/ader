@@ -32,7 +32,7 @@ fn project(fixture: &str) -> tempfile::TempDir {
 #[test]
 fn the_name_guard_stops_at_the_deadline() {
     let dir = project("f3");
-    let provider = CodeProvider::new(dir.path(), &Config::default()).unwrap();
+    let provider = CodeProvider::new(dir.path(), &Config::default()).unwrap().parsing_in_process();
     let cancel = AtomicBool::new(false);
     let live = CallContext { deadline: Instant::now() + Duration::from_secs(60), cancel: &cancel };
     let loaded = provider.load().unwrap();

@@ -198,12 +198,33 @@ impl Agent {
     /// Adds `tools.code.*` when the project has a code graph (see `ader_tools::code_available`); without
     /// one the catalog, and so the prompt prefix, is the built-in one, byte for byte.
     pub fn with_code_graph(self, project_root: &Path, config: &Config) -> Result<Self, String> {
+        self.with_code_provider(project_root, config, |provider| provider)
+    }
+
+    /// [`Self::with_code_graph`] that parses in this process instead of in a worker started from the ader
+    /// binary. For tests that are not that binary; a file that overflows the stack ends the process.
+    pub fn with_code_graph_parsing_in_process(
+        self,
+        project_root: &Path,
+        config: &Config,
+    ) -> Result<Self, String> {
+        self.with_code_provider(project_root, config, ader_tools::CodeProvider::parsing_in_process)
+    }
+
+    fn with_code_provider(
+        self,
+        project_root: &Path,
+        config: &Config,
+        configure: fn(ader_tools::CodeProvider) -> ader_tools::CodeProvider,
+    ) -> Result<Self, String> {
         if !ader_tools::code_available(project_root, config) {
             return Ok(self);
         }
         let catalog = ader_tools::catalog_with_code(project_root, config).map_err(|e| e.to_string())?;
-        let provider = ader_tools::CodeProvider::new(project_root, config)
-            .map_err(|e| format!("cannot use `{}` as the project: {e}", project_root.display()))?;
+        let provider = configure(
+            ader_tools::CodeProvider::new(project_root, config)
+                .map_err(|e| format!("cannot use `{}` as the project: {e}", project_root.display()))?,
+        );
         Ok(self.with_catalog(catalog).with_provider(Source::Code, Arc::new(provider)))
     }
 

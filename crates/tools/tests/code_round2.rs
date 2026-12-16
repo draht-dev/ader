@@ -95,7 +95,9 @@ fn host(dir: &Path, tweak: impl FnOnce(&mut Config)) -> Arc<ToolHost> {
     let mut config = Config::default();
     tweak(&mut config);
     let catalog = catalog_with_code(dir, &config).unwrap();
-    let provider = CodeProvider::new(dir, &config).unwrap();
+    let provider = CodeProvider::new(dir, &config)
+        .unwrap()
+        .with_parse_helper(env!("CARGO_BIN_EXE_ader-code-parse").into());
     let host = ToolHost::new(dir.to_path_buf(), &config, Redactor::default()).unwrap();
     let catalog = Arc::new(catalog.sanitized(&Redactor::default()).unwrap());
     Arc::new(host.with_catalog(catalog).unwrap().with_provider(Source::Code, Arc::new(provider)))
