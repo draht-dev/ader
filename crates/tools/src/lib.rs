@@ -18,6 +18,10 @@ mod paths;
 mod prefix;
 mod ranking;
 mod render;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod reopen;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[path = "reopen_unsupported.rs"]
 mod reopen;
 mod sandbox;
 mod schema;

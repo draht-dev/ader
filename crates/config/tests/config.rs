@@ -330,9 +330,11 @@ fn load_within(dir: &Path, limit: std::time::Duration) -> Option<Result<Config, 
 
 #[test]
 fn a_fifo_in_place_of_the_file_is_refused_without_blocking() {
-    use rustix::fs::{mknodat, FileType, Mode, CWD};
     let dir = temp_project("fifo");
-    if mknodat(CWD, dir.join("ader.toml"), FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).is_err() {
+
+    // rustix has no `mknodat` on macOS; `mkfifo` exists on every Unix we support.
+    let made = std::process::Command::new("mkfifo").arg("-m").arg("600").arg(dir.join("ader.toml")).status();
+    if !made.is_ok_and(|s| s.success()) {
         eprintln!("skipped: cannot create a FIFO here");
         fs::remove_dir_all(dir).expect("cleanup");
         return;

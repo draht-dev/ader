@@ -231,6 +231,12 @@ mod tests {
 
     use super::*;
 
+    /// rustix has no `mknodat` on macOS; the `mkfifo` program exists on every Unix we support.
+    fn make_fifo(path: impl AsRef<Path>) -> std::io::Result<()> {
+        let status = std::process::Command::new("mkfifo").arg("-m").arg("600").arg(path.as_ref()).status()?;
+        status.success().then_some(()).ok_or_else(|| std::io::Error::other("mkfifo failed"))
+    }
+
     #[test]
     fn hooks_path_is_found_case_insensitively_and_the_last_wins() {
         let text = "[core]\n\tbare = false\n\tHooksPath = \"tools/hooks\" # mine\n[remote \"origin\"]\n\thookspath = no\n";
@@ -323,14 +329,7 @@ mod tests {
     fn a_global_config_that_is_a_fifo_is_skipped_without_blocking() {
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("global");
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            &fifo,
-            rustix::fs::FileType::Fifo,
-            rustix::fs::Mode::from_raw_mode(0o600),
-            0,
-        )
-        .unwrap();
+        make_fifo(&fifo).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let root = dir.path().join("p");
