@@ -60,7 +60,16 @@ fn main() -> ExitCode {
         Ok(Command::Run(options)) => options,
         // Answered above, before the handover.
         Ok(Command::Version | Command::Help) => return ExitCode::SUCCESS,
-        Err(message) => return usage_error(&message),
+        Err(message) => {
+            // A refused handover leaves the credentials it carried out of the redactor, and the message
+            // quotes what was typed (a value, a flag): with a refused handover nothing typed is shown.
+            return match handover.and_then(|()| ader_credentials::check_lengths(&ader_credentials::var)) {
+                Ok(()) => usage_error(&message),
+                Err(why) => usage_error(&format!(
+                    "the command line is invalid (not shown: the credential handover is refused, {why})"
+                )),
+            };
+        }
     };
     // A partial handover, or a key too short to be masked, ends the run before it starts.
     if let Err(message) = handover.and_then(|()| ader_credentials::check_lengths(&ader_credentials::var)) {

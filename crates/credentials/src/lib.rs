@@ -51,35 +51,53 @@ pub const HANDOVER_OTHER: [&str; 12] = [
 pub const PROTOCOL_WORDS: &[&str] = &[
     "ProviderDisabled",
     "additionalProperties",
+    "anthropic-claude-v1",
     "authentication_error",
+    "azure-openai-responses-v1",
+    "budget.declaration_tokens",
+    "budget.max_file_kb",
     "cache_creation_input_tokens",
     "cache_read_input_tokens",
     "cache_write_tokens",
+    "chat.completion.chunk",
     "completion_tokens",
+    "completion_tokens_details",
     "content_block_delta",
     "content_block_start",
     "content_block_stop",
     "cost_unknown_calls",
     "declaration_tokens",
+    "declarations.d.ts",
     "discarded_changes",
     "eager_input_streaming",
     "enforced_spend_limit_reached",
     "exclusiveMaximum",
     "exclusiveMinimum",
+    "google-gemini-v1",
+    "hooks.truncate_kb",
     "host_calls_dropped",
     "input_json_delta",
     "insufficient_quota",
     "invalid_request_error",
     "max_completion_tokens",
     "max_output_tokens",
+    "model.max_tokens",
+    "openai-responses-v1",
     "overloaded_error",
     "permission_error",
     "prompt_cache_hit_tokens",
     "prompt_tokens_details",
     "rate_limit_error",
+    "rate_limit_exceeded",
+    "reasoning.encrypted",
+    "reasoning.summary",
     "reasoning_details",
     "reasoning_effort",
+    "reasoning_tokens",
+    "redacted_thinking",
+    "sandbox.bwrap_path",
     "truncated_fields",
+    "xai-responses-v1",
 ];
 
 /// Holds the number of the descriptor the credentials arrive on; never a credential itself.
@@ -111,7 +129,8 @@ impl Handover {
             let (name, value) =
                 entry.split_once('=').ok_or_else(|| "a credential entry is not NAME=value".to_owned())?;
             if !CREDENTIAL_VARS.contains(&name) && !HANDOVER_OTHER.contains(&name) {
-                return Err(format!("`{name}` is not a variable a handover may carry"));
+                // The name is not quoted: an entry that is refused may be anything, a credential included.
+                return Err("an entry names a variable a handover may not carry".to_owned());
             }
             if entries.iter().any(|(n, _)| n == name) {
                 return Err(format!("`{name}` is given twice"));

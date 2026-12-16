@@ -1901,6 +1901,26 @@ fn protocol_words_are_never_masked_even_when_a_heuristic_secret_equals_one() {
     assert_eq!(result_id, "t1");
 }
 
+/// The replayed types of both providers' hidden reasoning: Anthropic `redacted_thinking` and the OpenRouter
+/// detail `reasoning.encrypted` (and `.summary`) go back to the model as they came, whatever a secret is.
+#[test]
+fn replayed_reasoning_types_survive_a_secret_that_spells_them() {
+    let words = ["redacted_thinking", "reasoning.encrypted", "reasoning.summary", "anthropic-claude-v1"];
+    let mut h = Harness::new();
+    h.redactor = Some(Redactor::with_credentials(words.map(str::to_owned), []));
+    let mut first = script("t1", "return 1");
+    first.blocks.push(json!({"type": "redacted_thinking", "data": "AAAA-opaque"}));
+    first.blocks.push(json!({"type": "reasoning_details", "details": [
+        {"type": "reasoning.encrypted", "data": "BBBB", "format": "anthropic-claude-v1", "index": 0},
+        {"type": "reasoning.summary", "summary": "s", "index": 1}]}));
+    let run = h.run(vec![ok(first), ok(done("done"))]);
+    let sent = format!("{:?}", run.requests[1].messages);
+    for word in ["redacted_thinking", "reasoning.encrypted", "reasoning.summary", "anthropic-claude-v1"] {
+        assert!(sent.contains(word), "{word}: {sent}");
+    }
+    assert!(!sent.contains("[redacted]"), "{sent}");
+}
+
 /// Every file below `dir`, with its bytes.
 fn files_below(dir: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
     let mut out = Vec::new();

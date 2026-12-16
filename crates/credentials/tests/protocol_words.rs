@@ -1,17 +1,27 @@
 //! Every word that ader writes or parses as structure is either shorter than a credential can be
 //! or listed in `PROTOCOL_WORDS`. The test reads the sources: a new long identifier-shaped string
 //! literal fails here until it is listed (or is recognised as not being structure).
+//!
+//! The sources are parsed as Rust (`syn`), so comments, raw strings, char literals and attributes
+//! cannot confuse the scan, and code under `#[cfg(test)]` (a module, inline or in its own file,
+//! a function, an import) is left out without hiding the item after it. String literals inside
+//! macro calls (`json!`, `format!`) are found in the macro's tokens.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use ader_credentials::{MIN_CREDENTIAL_BYTES, PROTOCOL_WORDS};
+use proc_macro2::{TokenStream, TokenTree};
+use syn::visit::{self, Visit};
+use syn::{Attribute, ImplItemConst, ImplItemFn, ItemConst, ItemEnum, ItemFn, ItemImpl, ItemMod, ItemStatic};
+use syn::{ItemStruct, ItemTrait, ItemType, ItemUse, LitStr, Macro};
 
-/// Identifier-shaped literals; names of environment variables (all capitals) are not structure.
+/// Identifier-shaped literals, dotted ones (`reasoning.encrypted`) too; names of environment
+/// variables (all capitals) are not structure.
 fn is_identifier_shaped(s: &str) -> bool {
     s.len() >= MIN_CREDENTIAL_BYTES
         && s.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
         && s.chars().any(|c| c.is_ascii_lowercase())
 }
 
@@ -26,90 +36,112 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// `code` without its unit-test modules: a `#[cfg(test)]` that is followed by `mod` ends where the
-/// module's braces close. A `#[cfg(test)]` on an import or a function hides nothing but that item,
-/// and the code after it is still structure.
-fn without_test_modules(code: &str) -> String {
-    let lines: Vec<&str> = code.lines().collect();
-    let mut out = String::new();
-    let mut i = 0;
-    while i < lines.len() {
-        let is_test_mod = lines[i].trim() == "#[cfg(test)]"
-            && lines[i + 1..]
-                .iter()
-                .map(|l| l.trim())
-                .find(|l| !l.is_empty() && !l.starts_with("#["))
-                .is_some_and(|l| l.starts_with("mod ") || l.starts_with("pub mod "));
-        if !is_test_mod {
-            out.push_str(lines[i]);
-            out.push('\n');
-            i += 1;
-            continue;
-        }
-        let mut depth = 0i32;
-        let mut opened = false;
-        while i < lines.len() {
-            for c in lines[i].chars() {
-                match c {
-                    '{' => {
-                        depth += 1;
-                        opened = true;
+fn is_cfg_test(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        a.path().is_ident("cfg") && a.meta.require_list().is_ok_and(|list| list.tokens.to_string() == "test")
+    })
+}
+
+/// The string literals of the code that is not compiled for tests only.
+#[derive(Default)]
+struct Literals(Vec<String>);
+
+impl Literals {
+    fn tokens(&mut self, stream: TokenStream) {
+        for tree in stream {
+            match tree {
+                TokenTree::Group(group) => self.tokens(group.stream()),
+                TokenTree::Literal(lit) => {
+                    if let Ok(s) = syn::parse_str::<LitStr>(&lit.to_string()) {
+                        self.0.push(s.value());
                     }
-                    '}' => depth -= 1,
-                    _ => {}
                 }
-            }
-            i += 1;
-            if opened && depth <= 0 {
-                break;
+                _ => {}
             }
         }
     }
-    out
+}
+
+macro_rules! skip_cfg_test {
+    ($($method:ident: $visit:path => $node:ty),* $(,)?) => {$(
+        fn $method(&mut self, node: &'ast $node) {
+            if !is_cfg_test(&node.attrs) {
+                $visit(self, node);
+            }
+        }
+    )*};
+}
+
+impl<'ast> Visit<'ast> for Literals {
+    skip_cfg_test! {
+        visit_item_mod: visit::visit_item_mod => ItemMod,
+        visit_item_fn: visit::visit_item_fn => ItemFn,
+        visit_item_impl: visit::visit_item_impl => ItemImpl,
+        visit_item_const: visit::visit_item_const => ItemConst,
+        visit_item_static: visit::visit_item_static => ItemStatic,
+        visit_item_struct: visit::visit_item_struct => ItemStruct,
+        visit_item_enum: visit::visit_item_enum => ItemEnum,
+        visit_item_trait: visit::visit_item_trait => ItemTrait,
+        visit_item_type: visit::visit_item_type => ItemType,
+        visit_item_use: visit::visit_item_use => ItemUse,
+        visit_impl_item_fn: visit::visit_impl_item_fn => ImplItemFn,
+        visit_impl_item_const: visit::visit_impl_item_const => ImplItemConst,
+    }
+
+    // `#[path = "file.rs"]`, `#[doc = "..."]`: names and prose, not words anyone writes or parses.
+    fn visit_attribute(&mut self, _: &'ast Attribute) {}
+
+    fn visit_lit_str(&mut self, lit: &'ast LitStr) {
+        self.0.push(lit.value());
+    }
+
+    fn visit_macro(&mut self, mac: &'ast Macro) {
+        self.tokens(mac.tokens.clone());
+    }
+}
+
+fn literals(code: &str) -> Vec<String> {
+    let file = syn::parse_file(code).expect("a source file of the workspace parses");
+    let mut found = Literals::default();
+    found.visit_file(&file);
+    found.0
 }
 
 #[test]
-fn only_test_modules_are_left_out_of_the_scan() {
-    let code = "#[cfg(test)]\nuse x::y;\nconst A: &str = \"content_block_start\";\n#[cfg(test)]\nmod tests {\n    fn f() { let _ = \"fixture_only_identifier\"; }\n}\nconst B: &str = \"after_the_module_word\";\n";
-    let kept = without_test_modules(code);
-    assert!(kept.contains("content_block_start") && kept.contains("after_the_module_word"));
-    assert!(!kept.contains("fixture_only_identifier"));
-}
-
-/// The string literals of `code` (ordinary ones; escapes are skipped over).
-fn literals(code: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in code.lines() {
-        if line.trim_start().starts_with("//") {
-            continue;
+fn only_code_that_is_not_for_tests_is_scanned() {
+    let code = r##"
+        // a comment with { a brace and "a_quoted_comment_word_here"
+        #[cfg(test)]
+        use x::y;
+        const A: &str = "content_block_start";
+        const BRACES: &str = "{ not a block";
+        const RAW: &str = r#"}} raw_string_with_braces_0123"#;
+        const CH: char = '{';
+        #[cfg(test)]
+        mod tests;
+        const B: &str = "after_the_external_module_word";
+        #[cfg(test)]
+        mod inline_tests {
+            fn f() { let _ = "fixture_only_identifier"; }
         }
-        let mut chars = line.chars().peekable();
-        let mut prev = ' ';
-        while let Some(c) = chars.next() {
-            if c == '"' && prev != '\\' && prev != '\'' {
-                let mut s = String::new();
-                let mut closed = false;
-                while let Some(d) = chars.next() {
-                    match d {
-                        '\\' => {
-                            chars.next();
-                            s.push('\u{1}');
-                        }
-                        '"' => {
-                            closed = true;
-                            break;
-                        }
-                        _ => s.push(d),
-                    }
-                }
-                if closed {
-                    out.push(s);
-                }
-            }
-            prev = c;
-        }
+        const C: &str = "after_the_module_word_here";
+        #[cfg(test)]
+        fn only_for_tests() -> &'static str { "test_function_only_word" }
+        fn production() -> serde_json::Value { json!({"type": "word_inside_a_macro_call"}) }
+    "##;
+    let found = literals(code);
+    for want in [
+        "content_block_start",
+        "{ not a block",
+        "after_the_external_module_word",
+        "after_the_module_word_here",
+        "word_inside_a_macro_call",
+    ] {
+        assert!(found.iter().any(|l| l == want), "{want} missing from {found:?}");
     }
-    out
+    for unwanted in ["fixture_only_identifier", "test_function_only_word", "a_quoted_comment_word_here"] {
+        assert!(!found.iter().any(|l| l == unwanted), "{unwanted} found in {found:?}");
+    }
 }
 
 #[test]
@@ -123,9 +155,7 @@ fn every_structural_word_is_short_or_listed() {
     let mut missing = std::collections::BTreeSet::new();
     for file in files {
         let text = fs::read_to_string(&file).unwrap();
-        // Unit-test modules hold fixtures, not structure.
-        let code = without_test_modules(&text);
-        for lit in literals(&code) {
+        for lit in literals(&text) {
             if is_identifier_shaped(&lit) && !PROTOCOL_WORDS.contains(&lit.as_str()) {
                 missing.insert(format!("{lit}  ({})", file.file_name().unwrap().to_string_lossy()));
             }

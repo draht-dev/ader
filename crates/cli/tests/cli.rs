@@ -2102,6 +2102,59 @@ fn help_and_version_do_not_wait_for_the_handover() {
     }
 }
 
+/// A handover that is refused leaves the redactor without the credential it carried, so an argument
+/// error must not quote the command line at all: the same bytes given as an invalid value, an unknown
+/// flag or a stray positional never reach stdout or stderr, and the exit code stays 2.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_handover_never_lets_a_usage_error_quote_its_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let long = "sk-dummy-usage-0123456789";
+    let short = "sk-short-12345";
+    let forms: [(&str, String, &str); 6] = [
+        ("an unterminated entry", format!("ANTHROPIC_API_KEY={long}"), long),
+        ("a name twice", format!("ANTHROPIC_API_KEY={long}\0ANTHROPIC_API_KEY={long}\0"), long),
+        ("a foreign name", format!("LD_PRELOAD={long}\0"), long),
+        ("a foreign name that is the credential", format!("{long}=1\0"), long),
+        ("a key under 16 bytes", format!("ANTHROPIC_API_KEY={short}\0"), short),
+        (
+            "a protocol word as the key",
+            "ANTHROPIC_API_KEY=invalid_request_error\0".to_owned(),
+            "invalid_request_error",
+        ),
+    ];
+    for (why, bytes, secret) in forms {
+        let unknown = format!("--{secret}");
+        let with_value = format!("--{secret}={secret}");
+        let arg_sets: [Vec<&str>; 5] = [
+            vec!["--mode", secret, "-p", "go"],
+            vec![&unknown, secret, "-p", "go"],
+            vec![&with_value, "-p", "go"],
+            vec!["-p", "go", secret],
+            vec!["--model", secret, "-p", "go"],
+        ];
+        for args in &arg_sets {
+            let (out, _) = run_with_descriptor(dir.path(), bytes.as_bytes(), args, &[]);
+            assert_eq!(out.status.code(), Some(2), "{why} {args:?}: {}", stderr(&out));
+            let all = format!("{}{}", stderr(&out), String::from_utf8_lossy(&out.stdout));
+            assert!(!all.contains(secret), "{why} {args:?}: {all}");
+        }
+    }
+}
+
+/// A key that equals a replayed type is refused at start like the other protocol words.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_credential_equal_to_a_replayed_reasoning_type_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    for word in ["redacted_thinking", "reasoning.encrypted"] {
+        let entries = format!("OPENROUTER_API_KEY={word}\0");
+        let (out, _) = run_with_descriptor(dir.path(), entries.as_bytes(), &["-p", "go"], &[]);
+        assert_eq!(out.status.code(), Some(1), "{word}: {}", stderr(&out));
+        assert!(stderr(&out).contains("OPENROUTER_API_KEY"), "{word}: {}", stderr(&out));
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn an_ambiguous_or_foreign_handover_ends_the_run_and_an_empty_one_is_no_credentials() {

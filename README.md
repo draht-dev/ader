@@ -62,8 +62,8 @@ and a base URL with userinfo, a query or a fragment is refused (and never quoted
 object keys included (a credential used as a tool-input property name is masked), and to numbers that spell a secret.
 One rule covers provider credentials and secret-looking environment variables (`*KEY*`, `*TOKEN*`, ...): a value is
 masked only if it is at least 16 bytes (shorter heuristic secrets are not masked, by design) and is not one of ader's
-protocol words (a fixed list of identifiers of 16 bytes or more, such as `reasoning_details` or
-`invalid_request_error`, kept in `ader-credentials`; a test fails if a longer identifier in the sources is missing from
+protocol words (a fixed list of identifiers of 16 bytes or more, dotted or hyphenated ones included, such as
+`reasoning_details`, `redacted_thinking`, `reasoning.encrypted` or `invalid_request_error`, kept in `ader-credentials`; a test fails if a longer identifier in the sources is missing from
 it). A provider credential equal to a protocol word is refused at start; a heuristic secret equal to one is not masked, so
 provider replay, tool-call pairing and RPC error codes keep their names. Masking happens once, where text leaves the process: the cli writes
 stdout and stderr only through one sink (a test reads the sources for a write that bypasses it), the agent masks the
@@ -78,7 +78,7 @@ be an anonymous pipe (`/proc/self/fd/N` reads `pipe:[...]`) and is read to EOF: 
 one validated map: an entry that is cut off, not `NAME=value`, repeated, outside the allowlist (the five credential
 variables, the four `*_BASE_URL` and the proxy variables) or not UTF-8 ends the run with exit 1 before anything is sent
 (the kit's shell parsers exit 125); an empty pipe means no credentials. The same map feeds the masking list and the
-provider lookup. `--help` and `--version` do not read the handover at all (they never wait for the launcher to close the pipe): the startup rule covers the commands that run a task. ader makes itself non-dumpable as the
+provider lookup. When the handover is refused, an argument error does not quote the command line (the redactor does not know the credentials the handover carried). `--help` and `--version` do not read the handover at all (they never wait for the launcher to close the pipe): the startup rule covers the commands that run a task. ader makes itself non-dumpable as the
 first thing it does, before it reads any argument. Limit: safe Rust cannot close a descriptor by number, so the drained
 pipe stays open in ader and is inherited by what ader starts (it holds nothing once drained; `tools.exec` children get no
 credential in their environment either, and not `ADER_CREDENTIALS_FD`). Documented limits: the output of the panic hook

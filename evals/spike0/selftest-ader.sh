@@ -379,7 +379,18 @@ printf '%s\n' '{"type":"session"}' '{"type":"assistant","usage":{"input":1,"outp
 printf '%s\n' '{"type":"session"}' '{"type":"assistant","usage":{"input":1,"output":2},"billed_tokens":3,"cost_usd":1.5}' '{"type":"summary","exit":"ok","tokens_used":3}' '{"type":"summary","exit":"error","tokens_used":3}' > "$M/twosummaries.jsonl"
 printf '%s\n' '{"type":"session"}' '{"type":"session"}' '{"type":"assistant","usage":{"input":1,"output":2},"billed_tokens":3,"cost_usd":1.5}' > "$M/twosessions.jsonl"
 printf '%s\n' '{"type":"session"}' '{"type":"assistant","usage":{"input":1,"input":9,"output":2},"billed_tokens":3,"cost_usd":1.5}' > "$M/dupusage.jsonl"
-for broken in renamed garbage truncated array nosession summaryonly assistant-summary nocalls dupcost twosummaries twosessions dupusage; do
+# The same key twice with each JSON whitespace character (space, tab, CR, LF) in every place a parser skips it: before the colon of
+# either occurrence, after the colon, in a nested object, in the summary. A record with an LF inside is two lines and not JSON.
+A='{"type":"assistant","usage":{"input":1,"output":2},"billed_tokens":3'
+printf '%s\n' '{"type":"session"}' "$A"',"cost_usd":1.5,"cost_usd"'$'\r'':0}' > "$M/dupcr1.jsonl"
+printf '%s\n' '{"type":"session"}' "$A"',"cost_usd"'$'\r'':1.5,"cost_usd":0}' > "$M/dupcr2.jsonl"
+printf '%s\n' '{"type":"session"}' '{"type":"assistant","usage":{"input":1,"output":2,"output"'$'\r'':3},"billed_tokens":3,"cost_usd":1.5}' > "$M/dupcrnested.jsonl"
+printf '%s\n' '{"type":"session"}' "$A"',"cost_usd":'$'\r''1.5,"cost_usd":'$'\r''0}' > "$M/dupcrafter.jsonl"
+printf '%s\n' '{"type":"session"}' "$A"',"cost_usd":1.5'$'\r'',"cost_usd":0}' > "$M/dupcrcomma.jsonl"
+printf '%s\n' '{"type":"session"}' "$A"',"cost_usd":1.5,"cost_usd"'$'\t'':0}' > "$M/duptab.jsonl"
+printf '%s\n' '{"type":"session"}' "$A"',"cost_usd":1.5,' '"cost_usd":0}' > "$M/duplf.jsonl"
+printf '%s\n' '{"type":"session"}' "$A"',"cost_usd":1.5}' '{"type":"summary","exit":"ok","tokens_used":3,"tokens_used"'$'\r'':4}' > "$M/dupcrsummary.jsonl"
+for broken in renamed garbage truncated array nosession summaryonly assistant-summary nocalls dupcost twosummaries twosessions dupusage dupcr1 dupcr2 dupcrnested dupcrafter dupcrcomma duptab duplf dupcrsummary; do
   check "metrics: $broken.jsonl is an error (exit 1, metricsError, no cost)" "$(metric $broken.jsonl | node -e 'const t=require("fs").readFileSync(0,"utf8");const [j,rc]=t.split("\n/");const r=JSON.parse(j);console.log(typeof r.metricsError,r.costUsd??"-",rc.trim())')" "string - 1"
 done
 check "metrics: an empty or missing file is still no session, cost known zero (ader died before it logged)" "$(for n in empty.jsonl missing.jsonl; do metric $n | node -e 'const t=require("fs").readFileSync(0,"utf8");const [j,rc]=t.split("\n/");const r=JSON.parse(j);console.log(r.exit,r.costKnown,r.costUsd,rc.trim())'; done | tr '\n' ';')" "no_session true 0 0;no_session true 0 0;"
@@ -622,7 +633,7 @@ for cut in 'OPENAI_API_KEY=sk-dummy-selftest-0123' 'OPENAI_BASE_URL=http://127.0
   check "kit_enter: a handover ending in the middle of an entry stops the runner (125)" "$rc/$(echo "$out" | grep -c 'unterminated')" "125/1"
 done
 # Strict here as well: a name twice, a name outside the allowlist and bytes that are not UTF-8 stop kit_enter (125).
-for case in 'OPENAI_API_KEY=sk-dummy-selftest-0123\0OPENAI_API_KEY=sk-dummy-selftest-0123\0:given twice' 'LD_PRELOAD=/x\0:not a variable' 'OPENAI_API_KEY=sk-\377\376-0123456789\0:not UTF-8'; do
+for case in 'OPENAI_API_KEY=sk-dummy-selftest-0123\0OPENAI_API_KEY=sk-dummy-selftest-0123\0:given twice' 'LD_PRELOAD=/x\0:may not carry' 'OPENAI_API_KEY=sk-\377\376-0123456789\0:not UTF-8'; do
   out=$(cd "$KIT" && env -i PATH="$PATH" ADER_KIT_REEXEC=1 bash ./run.sh openai/x:low ader 1 7< <(printf "${case%:*}") 2>&1); rc=$?
   check "kit_enter: a handover that is $(echo "${case#*:}") stops the runner (125)" "$rc/$(echo "$out" | grep -c "${case#*:}")" "125/1"
 done

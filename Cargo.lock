@@ -51,6 +51,10 @@ dependencies = [
 [[package]]
 name = "ader-credentials"
 version = "0.0.1"
+dependencies = [
+ "proc-macro2",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "ader-engine"

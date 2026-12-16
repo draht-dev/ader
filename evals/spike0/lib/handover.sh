@@ -19,7 +19,7 @@ handover_read() {
     [[ $entry == *=* ]] || { HANDOVER_WHY="an entry is not NAME=value"; return 1; }
     known=
     for n in "${HANDOVER_NAMES[@]}"; do [ "$name" = "$n" ] && known=1; done
-    [ -n "$known" ] || { HANDOVER_WHY="$name is not a variable a handover may carry"; return 1; }
+    [ -n "$known" ] || { HANDOVER_WHY="an entry names a variable a handover may not carry"; return 1; }
     case $seen in *" $name "*) HANDOVER_WHY="$name is given twice"; return 1;; esac
     seen="$seen$name "
     # In a UTF-8 locale the regular expression does not match a byte sequence that is not valid UTF-8.
