@@ -186,14 +186,6 @@ pub struct Source {
     pub parse_error: bool,
     /// The parser died on this file (see `worker`), which is a parse error with a cause.
     pub crashed: bool,
-    /// Of a file that could not be read only: every string of its text that reads like a module specifier,
-    /// found without the parser (see [`scan_specifiers`]). Filled by [`Source::complete`].
-    #[serde(skip)]
-    pub specifiers: Vec<Box<str>>,
-    /// The scan could not see all the file may name: it kept as many specifiers as it takes, or met a string
-    /// longer than a specifier may be. The file may import anything.
-    #[serde(skip)]
-    pub specifiers_incomplete: bool,
     /// The result of a worker that answered wrongly, which says nothing of the file: it is used by the call that
     /// got it and by no other.
     #[serde(skip)]
@@ -426,8 +418,10 @@ impl Source {
             words.entry(word).or_insert(line);
         }
         self.words = words;
+        // The parser said nothing of this file, so whether it names a directory or the project by dots only is
+        // read from the bytes.
         if self.parse_error {
-            (self.specifiers, self.specifiers_incomplete) = scan_specifiers(text);
+            self.dotted |= quotes_dots_and_slashes(text);
         }
     }
 
@@ -828,82 +822,26 @@ fn scan_words(text: &str) -> HashMap<Box<str>, u32> {
     words
 }
 
-/// The longest string taken for a module specifier.
-const MAX_SPECIFIER: usize = 512;
-/// The most distinct specifiers kept of one file.
-const MAX_SPECIFIERS: usize = 4096;
-
-/// The strings of `text` that read like a module specifier (relative, or a package-like name), found without a
-/// parser, for a file the parser rejected: what the file may import, over-approximated. Every quote is tried as
-/// the start of a string, whatever came before it, so that no string is lost to a quote in a comment or to
-/// a template; a string ends at the same quote, at a line end or a backslash (not read), or after [`MAX_SPECIFIER`]
-/// bytes. Work is at most that many bytes per quote, and nothing recurses. A specifier written
-/// with an escape is not found.
-///
-/// What the scan cannot take in is not skipped: the flag it returns says that it saw more than it kept (more
-/// than [`MAX_SPECIFIERS`] distinct strings) or a string too long to be a specifier ([`MAX_SPECIFIER`] bytes
-/// without a closing quote or a line end, counting only a quote that is not the end of a string before it on
-/// the line), and the file is then taken to import anything. Quotes that pair wrongly (an apostrophe in a comment)
-/// can hide a long string from this, which is the one case the flag does not cover.
-fn scan_specifiers(text: &str) -> (Vec<Box<str>>, bool) {
-    let mut incomplete = false;
-    // Where the last string that was closed ends: a quote before it is a closing quote or inside that string, and
-    // what follows it is code, which may run long without being a string.
-    let mut closed_until = 0;
+/// Whether `text` has, in any place, a quote, a run of dots and slashes and the same quote: `'.'`, `".."`, `'../'`.
+/// Read from the bytes with no pairing of quotes or lines, so that nothing before it can hide it. Linear.
+fn quotes_dots_and_slashes(text: &str) -> bool {
     let bytes = text.as_bytes();
-    let mut seen: HashSet<&str> = HashSet::new();
-    let mut found: Vec<Box<str>> = Vec::new();
-    for (open, &quote) in bytes.iter().enumerate() {
+    let mut at = 0;
+    while at < bytes.len() {
+        let quote = bytes[at];
+        at += 1;
         if !matches!(quote, b'"' | b'\'' | b'`') {
             continue;
         }
-        let from = open + 1;
-        let room = &bytes[from..bytes.len().min(from + MAX_SPECIFIER + 1)];
-        let Some(len) = room.iter().position(|&b| b == quote || b == b'\n' || b == b'\\') else {
-            // No end within reach: a string too long to be a specifier, or a quote that opens nothing.
-            incomplete |= open >= closed_until && room.len() > MAX_SPECIFIER;
-            continue;
-        };
-        if room[len] == quote && open >= closed_until {
-            closed_until = from + len + 1;
+        let start = at;
+        while at < bytes.len() && matches!(bytes[at], b'.' | b'/') {
+            at += 1;
         }
-        if room[len] != quote || len == 0 {
-            continue;
-        }
-        // Both ends are ASCII quotes, so the slice is on character boundaries.
-        let spec = &text[from..from + len];
-        if specifier_like(spec) && !seen.contains(spec) {
-            if found.len() >= MAX_SPECIFIERS {
-                incomplete = true;
-            } else {
-                seen.insert(spec);
-                found.push(spec.into());
-            }
+        if at > start && bytes.get(at) == Some(&quote) {
+            return true;
         }
     }
-    (found, incomplete)
-}
-
-/// The longest name of a package (npm's limit); a subpath after it is bounded by [`MAX_SPECIFIER`] only.
-const MAX_PACKAGE_NAME: usize = 214;
-
-fn specifier_like(spec: &str) -> bool {
-    let relative = spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../");
-    if relative {
-        return true;
-    }
-    // The name is `scope/name` for a scope, with its slash, and the first segment otherwise.
-    let name = if spec.starts_with('@') {
-        spec.match_indices('/').nth(1).map_or(spec, |(end, _)| &spec[..end])
-    } else {
-        spec.split('/').next().unwrap_or(spec)
-    };
-    spec.len() <= MAX_SPECIFIER
-        && name.len() <= MAX_PACKAGE_NAME
-        && spec.starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '@' | '#' | '~' | '$'))
-        && spec.chars().all(|c| {
-            c.is_ascii_alphanumeric() || matches!(c, '@' | '#' | '~' | '$' | '/' | '.' | '_' | '-' | ':')
-        })
+    false
 }
 
 fn is_ident(c: char) -> bool {
@@ -1012,36 +950,6 @@ pub fn resolve(from_file: &str, spec: &str, probe: &mut dyn FnMut(&str) -> Probe
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_package_name_is_counted_with_its_scope_and_its_slash() {
-        let scoped = |name: usize| format!("@x/{}", "q".repeat(name - 3));
-        assert!(specifier_like(&scoped(214)));
-        assert!(!specifier_like(&scoped(215)));
-        assert!(!specifier_like(&scoped(216)));
-        // The subpath is bounded by the specifier, not by the package name.
-        assert!(specifier_like(&format!("{}/{}", scoped(214), "p".repeat(200))));
-        assert!(specifier_like(&"q".repeat(214)) && !specifier_like(&"q".repeat(215)));
-    }
-
-    #[test]
-    fn the_scan_says_when_it_could_not_see_everything() {
-        let (found, incomplete) = scan_specifiers("import('./a'); 'b'");
-        assert_eq!((found.len(), incomplete), (2, false));
-        let (_, incomplete) = scan_specifiers(&format!("'{}'", "x".repeat(512)));
-        assert!(!incomplete);
-        let (_, incomplete) = scan_specifiers(&format!("'{}'", "x".repeat(513)));
-        assert!(incomplete);
-        let many: String = (0..=MAX_SPECIFIERS).map(|i| format!("'p{i}';")).collect();
-        let (found, incomplete) = scan_specifiers(&many);
-        assert_eq!((found.len(), incomplete), (MAX_SPECIFIERS, true));
-        // A quote that opens nothing before the line ends is no string; one with a long line after it cannot be told
-        // from a long string, and counts as one. A short line does not.
-        let (_, incomplete) = scan_specifiers(&format!("don't {}\n", "x".repeat(100)));
-        assert!(!incomplete);
-        let (_, incomplete) = scan_specifiers(&format!("don't {}\n", "x".repeat(2000)));
-        assert!(incomplete);
-    }
-
     use super::*;
 
     fn parse(text: &str) -> Source {

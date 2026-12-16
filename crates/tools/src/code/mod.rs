@@ -61,7 +61,7 @@ use self::graph::{address, FileEdgeKind, Graph, Reference};
 use self::script::{
     is_script, resolve, DeclaredExport, Import, Probe, Reexport, Resolution, Source as Script,
 };
-use self::worker::{Cache, Pool};
+use self::worker::{Cache, HoldAt, Pool};
 use crate::args::{Args, Spec};
 use crate::fs::{ignore_files_are_safe, FileLimit};
 use crate::paths::Sandbox;
@@ -183,7 +183,6 @@ pub fn register(builder: &mut CatalogBuilder) {
                             "namespace_import",
                             "unresolved_import",
                             "importer_unparsed",
-                            "importer_unscanned",
                             "name_mentioned",
                             "coverage_incomplete",
                             "unparsed_exports",
@@ -372,6 +371,15 @@ struct Aliases {
     any: bool,
 }
 
+/// Whether `source` spells every word of the package name `name`.
+fn names_all_words(name: &str, source: &Script) -> bool {
+    let words: Vec<&str> = name
+        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    !words.is_empty() && words.iter().all(|w| source.first_mention(w).is_some())
+}
+
 impl Aliases {
     fn could_be_a_file(&self, spec: &str) -> bool {
         if self.any || spec.starts_with('#') {
@@ -400,12 +408,8 @@ struct Index {
     /// Files that could not be read (a syntax error, nesting beyond what is read, a parser that died): the graph
     /// says what they import, and nothing they say is known, so they may use any of it.
     unparsed: BTreeSet<String>,
-    /// For each file, the files among `unparsed` whose text names it in a string that resolves to it, though the
-    /// graph records no such import (see `Source::specifiers`).
-    guessed: BTreeMap<String, BTreeSet<String>>,
-    /// Files among `unparsed` whose text the scan could not take in whole (see `Source::specifiers_incomplete`):
-    /// each may import any file.
-    unscanned: BTreeSet<String>,
+    /// Files among `unparsed` whose text spells a package name of the project: each may import any file.
+    unparsed_anywhere: BTreeSet<String>,
     /// Statements of a package or alias that could be a file of the project: `(file, line)`.
     maybe_project: Vec<(String, u32)>,
     /// Statements of a package that no manifest or config here names a file of the project by: `(file, line)`.
@@ -857,6 +861,18 @@ impl CodeProvider {
     #[doc(hidden)]
     pub fn parser_crashes(&self) -> u64 {
         self.parser.crashes()
+    }
+
+    /// Holds a call of this provider at `at` until the call is over. For tests.
+    #[doc(hidden)]
+    pub fn hold_call(&self, at: Option<HoldAt>) {
+        self.parser.hold_call(at);
+    }
+
+    /// Whether a call is held (see [`CodeProvider::hold_call`]). For tests.
+    #[doc(hidden)]
+    pub fn call_is_held(&self) -> bool {
+        self.parser.call_is_held()
     }
 
     /// Makes the name guard always find the files by `way` (`None`: by whichever is cheaper). For tests.
@@ -1374,32 +1390,9 @@ impl CodeProvider {
             let dir = file.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
             if source.parse_error {
                 index.unparsed.insert(file.clone());
-                if source.specifiers_incomplete {
-                    index.unscanned.insert(file.clone());
-                }
-                // What the graph never recorded: a file the parser rejected may import anything its text names.
-                for spec in &source.specifiers {
-                    let found = resolved
-                        .entry((dir.clone(), spec.to_string()))
-                        .or_insert_with(|| resolve(file, spec, &mut probe))
-                        .clone();
-                    match found {
-                        Resolution::File(target) => {
-                            index.guessed.entry(target).or_default().insert(file.clone());
-                        }
-                        Resolution::Ambiguous(targets) => {
-                            for target in targets {
-                                index.guessed.entry(target).or_default().insert(file.clone());
-                            }
-                        }
-                        Resolution::Unknown => {
-                            index.linkable.insert(file.clone());
-                        }
-                        Resolution::Bare if aliases.could_be_a_file(spec) => {
-                            index.linkable.insert(file.clone());
-                        }
-                        Resolution::Bare | Resolution::Missing => {}
-                    }
+                // A file that may name the project by its package: it may import anything in it.
+                if aliases.names.iter().any(|name| names_all_words(name, &source)) {
+                    index.unparsed_anywhere.insert(file.clone());
                 }
             }
             // `opaque`: a statement that can take the default export or any export of a module.
@@ -1524,11 +1517,22 @@ impl CodeProvider {
                     found.entry(edge.file.clone()).or_default().insert("unresolved_import");
                 }
             }
-            for importer in index.guessed.get(target).into_iter().flatten().filter(|i| *i != target) {
-                found.entry(importer.clone()).or_default().insert("importer_unparsed");
-            }
-            for importer in index.unscanned.iter().filter(|i| *i != target) {
-                found.entry(importer.clone()).or_default().insert("importer_unscanned");
+            // Files the parser rejected may name this one without the graph saying so: by the words of its name as a
+            // specifier spells them (a stem that is only punctuation is spelled by every file), by a string of dots
+            // and slashes, or by the project's package name. Found in the words of the raw text, which need no pairing
+            // of quotes or lines and no length: a spelling that cannot be told from an import is one.
+            for failed in index.unparsed.iter().filter(|failed| *failed != target) {
+                let Some(source) = index.by_file.get(failed).map(|at| &index.scripts[*at].1) else {
+                    continue;
+                };
+                if index.unparsed_anywhere.contains(failed)
+                    || source.has_dotted_specifier()
+                    || stem_words(target)
+                        .iter()
+                        .any(|words| words.iter().all(|w| source.first_mention(w).is_some()))
+                {
+                    found.entry(failed.clone()).or_default().insert("importer_unparsed");
+                }
             }
             for (importer, usage) in index.uses_of(target) {
                 match usage {

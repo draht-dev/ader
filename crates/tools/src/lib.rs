@@ -57,7 +57,7 @@ pub use catalog::{
     MAX_SCHEMA_DEPTH,
 };
 pub use code::worker::{
-    dispatch as code_parse_dispatch, dispatch_faulty as code_parse_faulty, ROLE as CODE_PARSE_ROLE,
+    dispatch as code_parse_dispatch, dispatch_faulty as code_parse_faulty, HoldAt, ROLE as CODE_PARSE_ROLE,
 };
 pub use code::{
     available as code_available, catalog as catalog_with_code, graph_path as code_graph_path,

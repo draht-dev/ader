@@ -38,7 +38,7 @@ use std::os::fd::AsFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitCode, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread;
@@ -91,8 +91,6 @@ enum Fault {
     CloseInput,
     /// After one good answer, the process exits successfully.
     ExitClean,
-    /// The greeting is sent only when the file that `sleeper` names (here, the gate) exists.
-    HelloOnGate,
     /// After the first request, half of the reply is sent, and the process waits for the file that `sleeper` names
     /// (here, the gate) and then exits with a failure.
     DieOnGate,
@@ -121,7 +119,6 @@ where
         Some("badjson") => Fault::BadJson,
         Some("oversized") => Fault::Oversized,
         Some("tiny") => Fault::Tiny,
-        Some("hello-on-gate") => Fault::HelloOnGate,
         Some("die-on-gate") => Fault::DieOnGate,
         Some("truncate") => Fault::Truncate,
         Some("truncate-all") => Fault::TruncateAll,
@@ -159,9 +156,6 @@ fn linger(sleeper: &Option<PathBuf>, input: Stdio, output: Stdio) {
 fn serve(fault: Fault, sleeper: Option<PathBuf>) -> bool {
     let mut input = BufReader::new(io::stdin().lock());
     let mut output = BufWriter::new(io::stdout().lock());
-    while fault == Fault::HelloOnGate && !sleeper.as_ref().is_some_and(|gate| gate.exists()) {
-        thread::sleep(Duration::from_millis(1));
-    }
     if output.write_all(HELLO).and_then(|()| output.flush()).is_err() {
         return false;
     }
@@ -537,7 +531,8 @@ impl Worker {
     ///
     /// The wait is the caller's time: it ends with the deadline, a cancel or a stop, and then nothing is known, so
     /// the file is not blamed and the call is over.
-    fn died_of(&mut self, number: u64, ctx: &CallContext<'_>) -> Result<bool, HostError> {
+    fn died_of(&mut self, number: u64, ctx: &CallContext<'_>, hold: &Hold) -> Result<bool, HostError> {
+        hold.until_over(Hold::EXIT, ctx);
         let until = (Instant::now() + Duration::from_millis(300)).min(ctx.deadline);
         let mut exited = None;
         loop {
@@ -635,6 +630,40 @@ thread_local! {
     static LOCAL: RefCell<HashMap<Key, Arc<Source>>> = RefCell::new(HashMap::new());
 }
 
+/// The moments at which a test may hold a call (see [`Pool::hold_call`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum HoldAt {
+    /// After the worker has started and before the first request is sent.
+    Start = 1,
+    /// When a worker has stopped answering, before the cause is looked for.
+    Exit = 2,
+}
+
+/// What a test asks of a call: where to hold it, and whether it is held.
+#[derive(Default)]
+struct Hold {
+    mode: AtomicU8,
+    held: AtomicBool,
+}
+
+impl Hold {
+    const START: u8 = HoldAt::Start as u8;
+    const EXIT: u8 = HoldAt::Exit as u8;
+
+    /// Waits, for at most five seconds, until the call is over, if a test holds calls at `moment`.
+    fn until_over(&self, moment: u8, ctx: &CallContext<'_>) {
+        if self.mode.load(Ordering::SeqCst) != moment {
+            return;
+        }
+        self.held.store(true, Ordering::SeqCst);
+        let until = Instant::now() + Duration::from_secs(5);
+        while !(ctx.is_cancelled() || Instant::now() >= ctx.deadline) && Instant::now() < until {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
 /// Reads files, in a worker process of its own when it has the helper to start one.
 pub struct Pool {
     helper: Option<PathBuf>,
@@ -649,6 +678,7 @@ pub struct Pool {
     crashes: AtomicU64,
     last: AtomicU32,
     inject: AtomicBool,
+    hold: Hold,
 }
 
 /// A call's claim on the pool; the worker is killed when the last claim is let go.
@@ -682,6 +712,7 @@ impl Pool {
             crashes: AtomicU64::new(0),
             last: AtomicU32::new(0),
             inject: AtomicBool::new(false),
+            hold: Hold::default(),
         }
     }
 
@@ -722,6 +753,16 @@ impl Pool {
     /// Files that a worker died on, or answered for another.
     pub fn crashes(&self) -> u64 {
         self.crashes.load(Ordering::Relaxed)
+    }
+
+    /// Holds a call at the moment `at` until it is over, for tests that need the call to end exactly there.
+    pub fn hold_call(&self, at: Option<HoldAt>) {
+        self.hold.mode.store(at.map_or(0, |at| at as u8), Ordering::SeqCst);
+    }
+
+    /// Whether a call is held (see [`Pool::hold_call`]).
+    pub fn call_is_held(&self) -> bool {
+        self.hold.held.load(Ordering::SeqCst)
     }
 
     /// Makes the next start of a worker fail where it starts the thread that talks to it.
@@ -873,6 +914,7 @@ impl Pool {
             }
         }
         // The call may have ended while the worker started: nothing is asked of it then.
+        self.hold.until_over(Hold::START, ctx);
         if ctx.is_cancelled() || Instant::now() >= ctx.deadline {
             return Err((stopped(), None));
         }
@@ -894,7 +936,7 @@ impl Pool {
             }
             Ok(Reply::Done { .. } | Reply::Bad) => (None, true),
             // Only a death that is the file's is remembered (see `died_of`).
-            Ok(_) => match worker.died_of(number, ctx) {
+            Ok(_) => match worker.died_of(number, ctx, &self.hold) {
                 Ok(attributable) => (None, !attributable),
                 Err(stop) => {
                     ended = Some(stop);
