@@ -2154,7 +2154,7 @@ fn the_spill_file_of_a_long_script_output_never_holds_a_credential() {
 }
 
 #[test]
-fn signed_thinking_blocks_go_back_byte_for_byte_or_the_task_stops_before_the_request() {
+fn signed_thinking_blocks_go_back_with_identical_field_values_or_the_task_stops_before_the_request() {
     let h = two_keys();
     let signed = |text: &str| json!({"type": "thinking", "thinking": text, "signature": "EuYBCkQYAiJA-opaque-signature=="});
     let redacted = json!({"type": "redacted_thinking", "data": "opaque-data-0123456789"});
