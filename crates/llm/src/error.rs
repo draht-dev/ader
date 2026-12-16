@@ -18,8 +18,8 @@ pub enum LlmError {
     /// HTTP 429 with `error.details.error_code == "enforced_spend_limit_reached"`: the
     /// account's spend cap, not a rate limit. Never retried; requests fail until access resumes.
     SpendLimitReached(String),
-    /// HTTP 529 (or an `overloaded_error` stream event).
-    Overloaded,
+    /// HTTP 529 or 503 (or an `overloaded_error` stream event, which has no status: 529).
+    Overloaded { status: u16 },
     /// HTTP 400, or a request rejected locally before sending (more than 4 cache
     /// breakpoints, empty user text): the request itself is wrong, retrying will not help.
     InvalidRequest(String),
@@ -57,11 +57,11 @@ impl fmt::Display for LlmError {
             Self::Setup(m) => f.write_str(m),
             Self::Auth(m) => write!(f, "authentication failed: {m}"),
             Self::RateLimited { retry_after: Some(d) } => {
-                write!(f, "rate limited, retry after {}s", d.as_secs())
+                write!(f, "rate limited (HTTP 429), retry after {}s", d.as_secs())
             }
-            Self::RateLimited { retry_after: None } => f.write_str("rate limited"),
+            Self::RateLimited { retry_after: None } => f.write_str("rate limited (HTTP 429)"),
             Self::SpendLimitReached(m) => write!(f, "spend limit reached: {m}"),
-            Self::Overloaded => f.write_str("API overloaded"),
+            Self::Overloaded { status } => write!(f, "API overloaded (HTTP {status})"),
             Self::InvalidRequest(m) => write!(f, "invalid request: {m}"),
             Self::Api { status, kind, message } => write!(f, "API error {status} ({kind}): {message}"),
             Self::Network(m) => write!(f, "network error: {m}"),
@@ -153,7 +153,7 @@ impl LlmError {
     /// Worth another attempt, provided nothing was delivered to the caller yet.
     pub fn is_retryable(&self) -> bool {
         match self.kind() {
-            Self::RateLimited { .. } | Self::Overloaded | Self::Network(_) => true,
+            Self::RateLimited { .. } | Self::Overloaded { .. } | Self::Network(_) => true,
             Self::Api { status, .. } => *status >= 500,
             _ => false,
         }
@@ -173,7 +173,7 @@ impl LlmError {
             401 | 403 => Self::Auth(message),
             429 if code == Some("enforced_spend_limit_reached") => Self::SpendLimitReached(message),
             429 => Self::RateLimited { retry_after },
-            529 => Self::Overloaded,
+            529 => Self::Overloaded { status },
             400 => Self::InvalidRequest(message),
             _ => Self::Api { status, kind: kind.to_owned(), message },
         }

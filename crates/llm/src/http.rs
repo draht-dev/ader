@@ -142,6 +142,10 @@ impl Chunks {
                 Err(_) => break,
             }
         }
+        // A body of exactly the limit is whole when the stream ends right after it.
+        if !complete && raw.len() == ERROR_BODY_LIMIT {
+            complete = matches!(chunks.next(cancel), Ok(None));
+        }
         raw.truncate(ERROR_BODY_LIMIT);
         let error = classify(head.status, &raw, head.retry_after, complete);
         Err(Failure { error, retry_after: head.retry_after })
@@ -373,10 +377,11 @@ pub(crate) fn error_secrets(active: &[String]) -> Vec<String> {
     active.iter().cloned().chain(ader_credentials::masking_values()).collect()
 }
 
-/// What an error says of a body that was not captured whole: its status only. Whatever was captured can
-/// end in the middle of a secret, and nothing of it is worth the risk.
+/// What an error says of a body that was not captured whole (longer than ader reads, or the connection
+/// failed while reading it): its status only. Whatever was captured can end in the middle of a secret,
+/// and nothing of it is worth the risk.
 pub(crate) fn cut_off_text(status: u16) -> String {
-    format!("HTTP {status}: the error body was longer than ader reads; its text is not shown")
+    format!("HTTP {status}: the error body could not be read to its end; its text is not shown")
 }
 
 /// The text of an error body that is not JSON: every secret removed first, then cut to 500

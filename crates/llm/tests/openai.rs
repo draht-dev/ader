@@ -580,7 +580,7 @@ fn server_errors_and_overload_are_retried() {
     }
     let replies = (0..3).map(|_| Reply::error(503, json!({"error": {"message": "busy"}}))).collect();
     let mock = Mock::start(replies);
-    assert_eq!(run(&mock.client(), &request()).0, Err(LlmError::Overloaded));
+    assert_eq!(run(&mock.client(), &request()).0, Err(LlmError::Overloaded { status: 503 }));
     assert_eq!(mock.requests(), 3);
 }
 
@@ -1000,7 +1000,7 @@ fn credentials_echoed_by_the_server_are_redacted_from_every_error() {
         assert_no_secret(&e);
         assert!(
             format!("{e}").contains("[redacted]")
-                || matches!(e, LlmError::RateLimited { .. } | LlmError::Overloaded),
+                || matches!(e, LlmError::RateLimited { .. } | LlmError::Overloaded { status: 529 }),
             "{status}: {e}"
         );
     }
@@ -1874,4 +1874,28 @@ fn a_malformed_tool_calls_beside_a_finish_and_an_overload_error_is_not_retried()
         assert!(r.is_err());
         assert_eq!(mock.requests(), 1, "a retry could run the call twice (finish {finish:?})");
     }
+}
+
+#[test]
+fn a_plain_text_error_body_of_exactly_the_capture_limit_is_whole() {
+    let body = |n: usize| {
+        let mut r = Reply::error(503, json!(null));
+        r.chunks = vec![vec![b'x'; n]];
+        r.with_header("retry-after", "0")
+    };
+    // 65,536 bytes then the end: a complete body without usage, an ordinary 503 that is retried.
+    let mock = Mock::start(vec![body(65_536), body(65_536), body(65_536)]);
+    let e = run(&mock.client(), &request()).0.unwrap_err();
+    assert_eq!(mock.requests(), 3, "{e:?}");
+    // One byte more is not captured whole: an unknown bill, not retried, and the status is shown.
+    let mock = Mock::start(vec![body(65_537), body(65_537), body(65_537)]);
+    let e = run(&mock.client(), &request()).0.unwrap_err();
+    assert_eq!(mock.requests(), 1, "{e:?}");
+    assert!(format!("{e}").contains("HTTP 503"), "{e}");
+}
+
+#[test]
+fn overload_and_rate_limit_diagnostics_keep_their_status() {
+    assert_eq!(LlmError::Overloaded { status: 503 }.to_string(), "API overloaded (HTTP 503)");
+    assert!(LlmError::RateLimited { retry_after: None }.to_string().contains("HTTP 429"));
 }

@@ -574,7 +574,7 @@ fn overloaded_is_retried_then_reported() {
     let replies = (0..3).map(|_| Reply::error(529, "overloaded_error", "Overloaded")).collect();
     let mock = Mock::start(replies);
     let r = run(&mock.client(api_key()), &request()).0;
-    assert_eq!(r, Err(LlmError::Overloaded));
+    assert_eq!(r, Err(LlmError::Overloaded { status: 529 }));
     assert_eq!(mock.requests(), 3);
 }
 

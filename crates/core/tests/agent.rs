@@ -531,7 +531,7 @@ fn refusal_max_tokens_provider_error_and_cut_off_script() {
     assert_eq!(r.report.final_text, "partial");
     assert!(r.report.error.unwrap().contains("model.max_tokens"));
 
-    let r = h.run(vec![Err(LlmError::Overloaded)]);
+    let r = h.run(vec![Err(LlmError::Overloaded { status: 529 })]);
     assert_eq!((r.report.exit, r.report.error.as_deref()), (Exit::Error, Some("API overloaded")));
 
     let r = h.run(vec![Err(LlmError::ToolInput("cut".into()))]);
@@ -731,7 +731,7 @@ fn overlapping_tasks_clean_up_only_their_own_script_and_exec_output() {
         if let Event::ScriptFinished { index: 1, ok: success, .. } = event {
             assert!(success);
             // Deterministically finish a second task between the first task's two scripts.
-            let inner = h.run(vec![ok(script("inner", code)), Err(LlmError::Overloaded)]);
+            let inner = h.run(vec![ok(script("inner", code)), Err(LlmError::Overloaded { status: 529 })]);
             assert_eq!(inner.report.exit, Exit::Error);
             assert_eq!(inner.report.scripts_failed, 0);
             assert_eq!(fs::read_to_string(&unrelated).unwrap(), "keep");
@@ -758,7 +758,7 @@ fn the_spill_directory_is_deleted_on_every_exit_path() {
     assert!(!spill_dirs(&h), "after done");
 
     let h = Harness::new();
-    let run = h.run(vec![ok(script("t1", BIG_OUTPUT)), Err(LlmError::Overloaded)]);
+    let run = h.run(vec![ok(script("t1", BIG_OUTPUT)), Err(LlmError::Overloaded { status: 529 })]);
     assert_eq!(run.report.exit, Exit::Error);
     assert!(!spill_dirs(&h), "after an error");
 
@@ -1580,7 +1580,7 @@ fn billed_attempts_of_a_retryable_failure_that_use_up_the_budget_end_the_task_as
     let mut h = Harness::new();
     h.config.budget.tokens = 1500;
     let attempt = ader_llm::Billing::anthropic(usage(1000, 110));
-    let failed = LlmError::Overloaded.with_earlier(vec![attempt, attempt]);
+    let failed = LlmError::Overloaded { status: 529 }.with_earlier(vec![attempt, attempt]);
     let run = h.run(vec![Err(failed)]);
     assert_eq!(run.report.exit, Exit::BudgetExceeded);
     let lines = session_lines(&run.report);

@@ -270,7 +270,7 @@ fn classify(
         // An exhausted quota or balance is not a rate limit: waiting does not help.
         402 => LlmError::SpendLimitReached(message),
         429 if code == Some("insufficient_quota") => LlmError::SpendLimitReached(message),
-        503 | 529 => LlmError::Overloaded,
+        503 | 529 => LlmError::Overloaded { status },
         422 => LlmError::InvalidRequest(message),
         _ => LlmError::from_api(status, kind, None, message, retry_after),
     }
