@@ -114,6 +114,8 @@ const KG_MAX_CHARS: u64 = 2_000_000;
 const KG_MAX_FILES: usize = 20_000;
 /// Files whose content decides how modules resolve or which files kg indexes: a change of one is a change
 /// of the graph's basis.
+/// The inputs that say what a bare module name stands for.
+const NAMING_INPUTS: [&str; 3] = ["package.json", "tsconfig.json", "jsconfig.json"];
 const INPUTS: [&str; 5] = ["package.json", "tsconfig.json", "jsconfig.json", ".gitignore", ".ignore"];
 
 const EXPORTS: Spec = Spec {
@@ -369,15 +371,38 @@ enum Use {
 struct Aliases {
     names: BTreeSet<String>,
     any: bool,
+    /// A package name that is only punctuation, which no word of a text spells: any text may name it.
+    wordless: bool,
+    /// A manifest that could not be read (a syntax error, over the file budget, not readable by the caller): it may
+    /// have named the project by any package name.
+    unreadable: bool,
 }
 
-/// Whether `source` spells every word of the package name `name`.
-fn names_all_words(name: &str, source: &Script) -> bool {
-    let words: Vec<&str> = name
-        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+/// The words of a name as a module specifier spells them, in lower case.
+fn name_words(name: &str) -> Vec<String> {
+    name.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
         .filter(|w| !w.is_empty())
-        .collect();
-    !words.is_empty() && words.iter().all(|w| source.first_mention(w).is_some())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// The names by which `file` can be imported, as lists of lower-case words that a text spells all of: its name
+/// without the extension and without the `.d` of a declaration file (`protocol.d.ts` is imported as `./protocol`),
+/// and the name of its directory for an `index`. A name of punctuation only has no words, and is spelled by every
+/// text.
+fn import_names(file: &str) -> Vec<Vec<String>> {
+    let mut parts = file.rsplit('/');
+    let base = parts.next().unwrap_or(file);
+    let stem = base.rsplit_once('.').map_or(base, |(stem, _)| stem);
+    let lower = stem.to_lowercase();
+    let stem = if lower.ends_with(".d") { &stem[..stem.len() - 2] } else { stem };
+    let mut names = vec![name_words(stem)];
+    if stem.eq_ignore_ascii_case("index") {
+        if let Some(dir) = parts.next() {
+            names.push(name_words(dir));
+        }
+    }
+    names
 }
 
 impl Aliases {
@@ -410,6 +435,13 @@ struct Index {
     unparsed: BTreeSet<String>,
     /// Files among `unparsed` whose text spells a package name of the project: each may import any file.
     unparsed_anywhere: BTreeSet<String>,
+    /// The files among `unparsed`, sorted, and for each lower-case word the places in that list of those that spell
+    /// it: a name is looked for through its rarest word and confirmed.
+    failed: Vec<String>,
+    failed_words: HashMap<Box<str>, Vec<u32>>,
+    /// The files among `unparsed` that may name any file: they spell a package name of the project, or a path
+    /// that ends in dots.
+    failed_always: Vec<String>,
     /// Statements of a package or alias that could be a file of the project: `(file, line)`.
     maybe_project: Vec<(String, u32)>,
     /// Statements of a package that no manifest or config here names a file of the project by: `(file, line)`.
@@ -1152,16 +1184,27 @@ impl CodeProvider {
                 if indexed && is_script(&rel) {
                     walked_unreadable.push(rel);
                 }
+                if is_input && NAMING_INPUTS.contains(&name) {
+                    aliases.any = true;
+                    aliases.unreadable = true;
+                }
                 continue;
             }
             let modified = metadata.modified().ok();
             if is_input {
                 let mut hash = 0;
+                let mut learned = false;
                 if metadata.len() <= self.limit.bytes() {
                     if let Ok((bytes, _)) = self.read_bounded(&rel, &|why| HostError::new(why)) {
                         hash = hash_of(&bytes);
                         Self::learn(&mut aliases, name, &bytes);
+                        learned = true;
                     }
+                }
+                // An input that was not read says nothing, which is not the same as saying nothing is there.
+                if !learned && NAMING_INPUTS.contains(&name) {
+                    aliases.any = true;
+                    aliases.unreadable = true;
                 }
                 // The change time moves with the content whatever mtime was put back to, so an input that
                 // changed after the graph was written is seen even by the first call.
@@ -1310,14 +1353,20 @@ impl CodeProvider {
     /// What the manifests and tsconfigs say about names that are not paths.
     fn learn(aliases: &mut Aliases, name: &str, bytes: &[u8]) {
         match name {
-            "package.json" => match serde_json::from_slice::<Value>(bytes) {
-                Ok(manifest) => {
-                    if let Some(package) = manifest.get("name").and_then(Value::as_str) {
-                        aliases.names.insert(package.to_owned());
+            "package.json" => {
+                match serde_json::from_slice::<Value>(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)) {
+                    Ok(manifest) => {
+                        if let Some(package) = manifest.get("name").and_then(Value::as_str) {
+                            aliases.wordless |= name_words(package).is_empty();
+                            aliases.names.insert(package.to_owned());
+                        }
+                    }
+                    Err(_) => {
+                        aliases.any = true;
+                        aliases.unreadable = true;
                     }
                 }
-                Err(_) => aliases.any = true,
-            },
+            }
             "tsconfig.json" | "jsconfig.json" => {
                 // JSON with comments: look at the text.
                 let text = String::from_utf8_lossy(bytes);
@@ -1391,7 +1440,11 @@ impl CodeProvider {
             if source.parse_error {
                 index.unparsed.insert(file.clone());
                 // A file that may name the project by its package: it may import anything in it.
-                if aliases.names.iter().any(|name| names_all_words(name, &source)) {
+                let spells = |name: &String| {
+                    let words = name_words(name);
+                    !words.is_empty() && source.spells_all_lower(&words)
+                };
+                if aliases.wordless || aliases.unreadable || aliases.names.iter().any(spells) {
                     index.unparsed_anywhere.insert(file.clone());
                 }
             }
@@ -1451,6 +1504,16 @@ impl CodeProvider {
         }
         index.resolved = resolved;
         index.look_up();
+        index.failed = index.unparsed.iter().cloned().collect();
+        for (n, failed) in index.failed.iter().enumerate() {
+            let Some(source) = index.by_file.get(failed).map(|at| &index.scripts[*at].1) else { continue };
+            if index.unparsed_anywhere.contains(failed) || source.has_dotted_specifier() {
+                index.failed_always.push(failed.clone());
+            }
+            for word in source.lower_words() {
+                index.failed_words.entry(word.clone()).or_default().push(n as u32);
+            }
+        }
         // The graph says that a file imports another at a line, and the statement there names a package that no
         // manifest or config here answers to now, and no statement of the importer names that file: what made the
         // edge is gone. Judged per statement, by the line the edge has: kg also links files by guesses of its own,
@@ -1521,17 +1584,30 @@ impl CodeProvider {
             // specifier spells them (a stem that is only punctuation is spelled by every file), by a string of dots
             // and slashes, or by the project's package name. Found in the words of the raw text, which need no pairing
             // of quotes or lines and no length: a spelling that cannot be told from an import is one.
-            for failed in index.unparsed.iter().filter(|failed| *failed != target) {
-                let Some(source) = index.by_file.get(failed).map(|at| &index.scripts[*at].1) else {
-                    continue;
+            for failed in index.failed_always.iter().filter(|failed| *failed != target) {
+                found.entry(failed.clone()).or_default().insert("importer_unparsed");
+            }
+            for words in import_names(target) {
+                // Looked for through the word that fewest of them spell; a name of no words is spelled by all.
+                let candidates: Vec<u32> = if words.is_empty() {
+                    (0..index.failed.len() as u32).collect()
+                } else {
+                    let lists: Option<Vec<&Vec<u32>>> =
+                        words.iter().map(|w| index.failed_words.get(w.as_str())).collect();
+                    let Some(rarest) = lists.and_then(|l| l.into_iter().min_by_key(|l| l.len())) else {
+                        continue;
+                    };
+                    rarest.clone()
                 };
-                if index.unparsed_anywhere.contains(failed)
-                    || source.has_dotted_specifier()
-                    || stem_words(target)
-                        .iter()
-                        .any(|words| words.iter().all(|w| source.first_mention(w).is_some()))
-                {
-                    found.entry(failed.clone()).or_default().insert("importer_unparsed");
+                for n in candidates {
+                    let failed = &index.failed[n as usize];
+                    let spelled = index
+                        .by_file
+                        .get(failed)
+                        .is_some_and(|at| index.scripts[*at].1.spells_all_lower(&words));
+                    if failed != target && spelled {
+                        found.entry(failed.clone()).or_default().insert("importer_unparsed");
+                    }
                 }
             }
             for (importer, usage) in index.uses_of(target) {

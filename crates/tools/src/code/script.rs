@@ -190,6 +190,10 @@ pub struct Source {
     /// got it and by no other.
     #[serde(skip)]
     pub transient: bool,
+    /// Of a file that could not be read only: every word of its text in lower case, whatever its length, and the
+    /// words of the text with the line breaks that a module specifier ignores taken out (see [`lower_words`]).
+    #[serde(skip)]
+    lower_words: HashSet<Box<str>>,
     /// A string made of dots and slashes only (`"."`, `"../.."`): a module named by no word, which is the
     /// `index` of a directory.
     dotted: bool,
@@ -421,7 +425,8 @@ impl Source {
         // The parser said nothing of this file, so whether it names a directory or the project by dots only is
         // read from the bytes.
         if self.parse_error {
-            self.dotted |= quotes_dots_and_slashes(text);
+            self.dotted |= ends_a_path_in_dots(text);
+            self.lower_words = lower_words(text);
         }
     }
 
@@ -780,6 +785,16 @@ impl Source {
         self.words.get(word).copied()
     }
 
+    /// Whether a file that could not be read spells every one of `words` (in lower case).
+    pub fn spells_all_lower(&self, words: &[String]) -> bool {
+        words.iter().all(|w| self.lower_words.contains(w.as_str()))
+    }
+
+    /// The lower-case words of a file that could not be read.
+    pub fn lower_words(&self) -> impl Iterator<Item = &Box<str>> {
+        self.lower_words.iter()
+    }
+
     /// Whether a string of dots and slashes only (`"."`) is there.
     pub fn has_dotted_specifier(&self) -> bool {
         self.dotted
@@ -822,26 +837,43 @@ fn scan_words(text: &str) -> HashMap<Box<str>, u32> {
     words
 }
 
-/// Whether `text` has, in any place, a quote, a run of dots and slashes and the same quote: `'.'`, `".."`, `'../'`.
-/// Read from the bytes with no pairing of quotes or lines, so that nothing before it can hide it. Linear.
-fn quotes_dots_and_slashes(text: &str) -> bool {
+/// Whether `text` has, anywhere, a quote or backtick that follows a path whose last segment is `.` or `..`, with or
+/// without a slash after it: `'.'`, `".."`, `'../'`, `\`./kid/..\``. Such a path names a directory by no word. Read from
+/// the bytes with no pairing of quotes or lines, so that nothing before it can hide it. Linear: a constant number of
+/// bytes is looked at before each quote.
+fn ends_a_path_in_dots(text: &str) -> bool {
     let bytes = text.as_bytes();
-    let mut at = 0;
-    while at < bytes.len() {
-        let quote = bytes[at];
-        at += 1;
-        if !matches!(quote, b'"' | b'\'' | b'`') {
-            continue;
+    let quote = |b: u8| matches!(b, b'"' | b'\'' | b'`');
+    (0..bytes.len()).filter(|&at| quote(bytes[at])).any(|at| {
+        let mut end = at;
+        if end > 0 && bytes[end - 1] == b'/' {
+            end -= 1;
         }
-        let start = at;
-        while at < bytes.len() && matches!(bytes[at], b'.' | b'/') {
-            at += 1;
+        let mut start = end;
+        while start > 0 && bytes[start - 1] == b'.' && end - start < 3 {
+            start -= 1;
         }
-        if at > start && bytes.get(at) == Some(&quote) {
-            return true;
+        let dots = end - start;
+        (dots == 1 || dots == 2) && start > 0 && (bytes[start - 1] == b'/' || quote(bytes[start - 1]))
+    })
+}
+
+/// The words of `text` in lower case, of any length, and the words of the text as a module specifier reads it:
+/// without a backslash that continues a line and without the tabs and line breaks that a specifier ignores (a
+/// URL does, so `./foo` and `bar.mjs` on two lines name `foobar.mjs`). The second only adds words.
+fn lower_words(text: &str) -> HashSet<Box<str>> {
+    let mut words: HashSet<Box<str>> = HashSet::new();
+    let mut add = |text: &str| {
+        for word in text.split(|c: char| !is_ident(c)).filter(|w| !w.is_empty()) {
+            words.insert(word.to_lowercase().into());
         }
+    };
+    add(text);
+    if text.contains(['\t', '\r', '\n']) {
+        let joined = text.replace("\\\r\n", "").replace("\\\n", "").replace("\\\r", "");
+        add(&joined.replace(['\t', '\r', '\n'], ""));
     }
-    false
+    words
 }
 
 fn is_ident(c: char) -> bool {

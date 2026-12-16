@@ -57,8 +57,13 @@ fn small_files(count: usize) -> Vec<(String, String)> {
 }
 
 fn host(dir: &Path, helper: &str) -> (Arc<ToolHost>, Arc<CodeProvider>) {
+    host_with_budget(dir, helper, 64 * 1024)
+}
+
+/// [`host`] with `budget.max_file_kb` of `kb`.
+fn host_with_budget(dir: &Path, helper: &str, kb: u64) -> (Arc<ToolHost>, Arc<CodeProvider>) {
     let mut config = Config::default();
-    config.budget.max_file_kb = 64 * 1024;
+    config.budget.max_file_kb = kb;
     config.hooks.truncate_kb = 64 * 1024;
     let catalog = catalog_with_code(dir, &config).unwrap();
     let provider = Arc::new(CodeProvider::new(dir, &config).unwrap().with_parse_helper(helper.into()));
@@ -1273,33 +1278,50 @@ fn failed_b(body: &str) -> Value {
 
 #[test]
 fn r14_what_a_failed_file_may_name_does_not_depend_on_quotes_lines_or_length() {
-    let long = |units: usize| format!("{}a", "./".repeat(units));
+    // A path of exactly `length` bytes that ends in `a` and means `./a`: `./` segments and, for an even length, a
+    // doubled slash.
+    let path_of = |length: usize| {
+        let path = if length % 2 == 1 {
+            format!("{}a", "./".repeat((length - 1) / 2))
+        } else {
+            format!("{}/a", "./".repeat((length - 2) / 2))
+        };
+        assert_eq!(path.len(), length);
+        path
+    };
     let import = |path: &str| {
         format!("const ns = await import('{path}', {{with:{{}}}}); console.log(Object.values(ns));")
     };
+    // Two halves of a template that is `length` bytes with its line break.
+    let split = |length: usize, newline: &str| {
+        let first = "./".repeat(128);
+        let rest = length - newline.len() - first.len();
+        let second = path_of(rest);
+        let text = format!("{first}{newline}{second}");
+        assert_eq!(text.len(), length);
+        format!("await import(`{text}`, {{with:{{}}}})")
+    };
     let cases: Vec<(String, String)> = vec![
-        ("a regex with an apostrophe before it".into(), format!("const q = /'/; {}", import(&long(254)))),
-        ("an apostrophe in a comment".into(), format!("/* don't */ {}", import(&long(254)))),
-        ("a string with a newline escape".into(), format!("const n = '\\n'; {}", import(&long(254)))),
+        ("a regex with an apostrophe before it".into(), format!("const q = /'/; {}", import(&path_of(512)))),
+        ("an apostrophe in a comment".into(), format!("/* don't */ {}", import(&path_of(512)))),
+        ("a string with a newline escape".into(), format!("const n = '\\n'; {}", import(&path_of(512)))),
         (
             "an apostrophe in an earlier template".into(),
-            format!("const t = `it's\nmore`; {}", import(&long(254))),
+            format!("const t = `it's\nmore`; {}", import(&path_of(512))),
         ),
         ("a template split by a line feed".into(), "await import(`./a.\nts`, {with:{}})".into()),
         (
             "a template split by a carriage return and a line feed".into(),
             "await import(`./a.\r\nts`, {with:{}})".into(),
         ),
-        (
-            "a template of 514 bytes over two lines".into(),
-            format!("await import(`{}\n{}`, {{with:{{}}}})", "./".repeat(128), "./".repeat(127) + "a"),
-        ),
+        ("a template of 514 bytes over two lines".into(), split(514, "\n")),
+        ("a template of 514 bytes over two lines (CRLF)".into(), split(514, "\r\n")),
         (
             "a path of 512 bytes, with carriage returns around".into(),
-            format!("\r\n{}\r\n", import(&long(255))),
+            format!("\r\n{}\r\n", import(&path_of(512))),
         ),
-        ("a path of 513 bytes".into(), import(&long(256))),
-        ("a bare carriage return before it".into(), format!("const s = '\r{}", import(&long(254)))),
+        ("a path of 513 bytes".into(), import(&path_of(513))),
+        ("a bare carriage return before it".into(), format!("const s = '\r{}", import(&path_of(512)))),
     ];
     for (why, text) in cases {
         let result = failed_b(&text);
@@ -1351,4 +1373,189 @@ fn r14_the_reasons_a_result_can_give_are_in_its_schema() {
         assert!(source.contains(&format!("\"{reason}\",")), "{reason}");
     }
     assert!(!source.contains("importer_unscanned"));
+}
+
+/// A failed file: `text`, then the comment that the parser cannot read.
+fn unreadable(text: &str) -> String {
+    format!("{text}\n// {}\n", "(".repeat(513))
+}
+
+/// `code.exports` of a project of `files`: the status of `symbol` and the reasons of `file`.
+fn verdict(files: &[(&str, String)], symbol: &str, file: &str) -> (Value, Value) {
+    let files: Vec<(String, String)> = files.iter().map(|(f, t)| ((*f).to_owned(), t.clone())).collect();
+    let dir = project(&files);
+    let (host, _) = self::host(dir.path(), WORKER);
+    let result = call_in(&host, 60).unwrap();
+    (status_of(&result, symbol), reasons_of(&result, file))
+}
+
+#[test]
+fn r15_a_declaration_file_is_imported_without_its_d() {
+    for (declaration, spelled) in [
+        ("protocol.d.ts", "./protocol"),
+        ("protocol.d.ts", "./protocol.js"),
+        ("protocol.d.mts", "./protocol.mjs"),
+        ("protocol.d.cts", "./protocol.cjs"),
+        ("kid/index.d.ts", "./kid"),
+    ] {
+        let caller =
+            unreadable(&format!("import type {{ Protocol }} from '{spelled}'\nconst pending: Protocol = x"));
+        let (status, reasons) = verdict(
+            &[(declaration, "export const value = 1\n".into()), ("caller.ts", caller)],
+            &format!("{declaration}:value"),
+            declaration,
+        );
+        assert_eq!(
+            (status, reasons),
+            (json!("uncertain"), json!(["importer_unparsed"])),
+            "{declaration} as {spelled}"
+        );
+    }
+}
+
+#[test]
+fn r15_a_name_of_any_length_is_a_name() {
+    let long = "q".repeat(129);
+    let japanese = "日本語".repeat(15);
+    let directory = format!("{}/index.ts", "d".repeat(200));
+    for (file, spelled) in [
+        (format!("{long}.ts"), format!("./{long}")),
+        (format!("{japanese}.ts"), format!("./{japanese}")),
+        (directory, format!("./{}", "d".repeat(200))),
+    ] {
+        let caller = unreadable(&format!("require('{spelled}')"));
+        let (status, reasons) = verdict(
+            &[(&file, "export const value = 1\n".into()), ("caller.ts", caller)],
+            &format!("{file}:value"),
+            &file,
+        );
+        assert_eq!((status, reasons), (json!("uncertain"), json!(["importer_unparsed"])), "{}", file.len());
+    }
+}
+
+#[test]
+fn r15_a_path_that_ends_in_dots_may_be_the_index_of_a_directory() {
+    for spelled in ["./kid/..", "./kid/../", "../x/..", ".", "./kid/./.."] {
+        let caller = unreadable(&format!("const m = require(`{spelled}`)"));
+        let (status, reasons) = verdict(
+            &[("nested/index.js", "export const value = 1\n".into()), ("nested/caller.cjs", caller)],
+            "nested/index.js:value",
+            "nested/index.js",
+        );
+        assert_eq!((status, reasons), (json!("uncertain"), json!(["importer_unparsed"])), "{spelled}");
+    }
+}
+
+#[test]
+fn r15_names_are_compared_without_regard_to_case() {
+    for (file, spelled) in
+        [("parseURL.ts", "./parseurl"), ("group/Index.ts", "./group"), ("lower.ts", "./LOWER")]
+    {
+        let (status, reasons) = verdict(
+            &[
+                (file, "export const value = 1\n".into()),
+                ("caller.ts", unreadable(&format!("import('{spelled}')"))),
+            ],
+            &format!("{file}:value"),
+            file,
+        );
+        assert_eq!(
+            (status, reasons),
+            (json!("uncertain"), json!(["importer_unparsed"])),
+            "{file} as {spelled}"
+        );
+    }
+}
+
+#[test]
+fn r15_a_package_name_that_cannot_be_read_or_spelled_is_any_name() {
+    let caller = |text: &str| unreadable(text);
+    // A name of punctuation only, imported through `exports`.
+    let dir = named(&[("a.ts", "value"), ("b.ts", "other")]);
+    fs::write(dir.path().join("package.json"), r#"{ "name": "---" }"#).unwrap();
+    fs::write(dir.path().join("b.ts"), caller("import x from '---/api'")).unwrap();
+    let (host, _) = self::host(dir.path(), WORKER);
+    assert_eq!(status_of(&call_in(&host, 60).unwrap(), "a.ts:value"), json!("uncertain"));
+    // A manifest with a byte order mark.
+    let dir = named(&[("a.ts", "value"), ("b.ts", "other")]);
+    fs::write(dir.path().join("package.json"), "\u{feff}{ \"name\": \"@pkg/lib\" }").unwrap();
+    fs::write(dir.path().join("b.ts"), caller("import x from '@pkg/lib/feature'")).unwrap();
+    let (host, _) = self::host(dir.path(), WORKER);
+    assert_eq!(status_of(&call_in(&host, 60).unwrap(), "a.ts:value"), json!("uncertain"));
+    // A manifest of 8 KiB under a budget of 4 KiB cannot be read: it may name the project by anything.
+    let dir = named(&[("a.ts", "value"), ("b.ts", "other")]);
+    let manifest = format!("{{ \"name\": \"@pkg/lib\", \"pad\": \"{}\" }}", "x".repeat(8 * 1024));
+    fs::write(dir.path().join("package.json"), manifest).unwrap();
+    fs::write(dir.path().join("b.ts"), caller("import x from '@pkg/lib/feature'")).unwrap();
+    let (host, _) = host_with_budget(dir.path(), WORKER, 4);
+    let result = call_in(&host, 60).unwrap();
+    assert_eq!(status_of(&result, "a.ts:value"), json!("uncertain"), "{result}");
+    // A manifest that is readable and names nothing the failed file spells leaves the export alone.
+    let dir = named(&[("a.ts", "value"), ("b.ts", "other")]);
+    fs::write(dir.path().join("package.json"), r#"{ "name": "somewhere-else" }"#).unwrap();
+    fs::write(dir.path().join("b.ts"), caller("import x from 'left-pad'")).unwrap();
+    let (host, _) = self::host(dir.path(), WORKER);
+    assert_eq!(status_of(&call_in(&host, 60).unwrap(), "a.ts:value"), json!("unreferenced"));
+}
+
+#[test]
+fn r15_a_name_split_by_what_a_specifier_ignores_is_one_name() {
+    // A URL drops tabs and line breaks, and a backslash that continues a line is no part of the string.
+    for (spelled, why) in [
+        ("./foo\nbar.mjs", "a line feed"),
+        ("./foo\r\nbar.mjs", "a carriage return and a line feed"),
+        ("./foo\tbar.mjs", "a tab"),
+        ("./foo\\\nbar.mjs", "a continued line"),
+        ("./fo\no\nbar.mjs", "several breaks"),
+    ] {
+        let (status, reasons) = verdict(
+            &[
+                ("foobar.mjs", "export const value = 1\n".into()),
+                ("caller.mjs", unreadable(&format!("import(`{spelled}`)"))),
+            ],
+            "foobar.mjs:value",
+            "foobar.mjs",
+        );
+        assert_eq!((status, reasons), (json!("uncertain"), json!(["importer_unparsed"])), "{why}");
+    }
+}
+
+#[test]
+fn r15_a_released_hold_is_not_held_and_a_later_call_is_served() {
+    let dir = project(&namespace_user());
+    let (host, provider) = self::host(dir.path(), WORKER);
+    let (err, held) = call_ended_at(&host, &provider, HoldAt::Start, "cancel", || {});
+    assert!(held && err.message.contains("stopped"), "{err:?}");
+    assert!(!provider.call_is_held(), "the hold was released with the call");
+    provider.hold_call(None);
+    assert_eq!(call_in(&host, 60).unwrap()["exports"].as_array().unwrap().len(), 3);
+    assert!(!provider.call_is_held());
+}
+
+#[test]
+fn r15_matching_failed_files_does_not_grow_with_files_times_failed_files() {
+    // Many files, a tenth of them unreadable; every other file names one of the failed ones by its own word.
+    let count = 12_000;
+    let mut files: Vec<(String, String)> = Vec::new();
+    for i in 0..count {
+        let text = if i % 10 == 0 {
+            unreadable(&format!("import('./m{}')", i + 1))
+        } else {
+            format!("export const v{i} = {i}\n")
+        };
+        files.push((format!("m{i}.ts"), text));
+    }
+    let dir = project(&files);
+    let (host, _) = self::host(dir.path(), WORKER);
+    call_in(&host, 600).unwrap();
+    let started = Instant::now();
+    let result = call_in(&host, 600).unwrap();
+    let took = started.elapsed();
+    println!("warm call, {count} files, {} failed: {took:?}", count / 10);
+    assert!(
+        result["exports"].as_array().unwrap().len() >= count - count / 10,
+        "{}",
+        result["exports"].as_array().unwrap().len()
+    );
+    assert!(took < Duration::from_secs(2), "{took:?}");
 }

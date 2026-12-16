@@ -661,6 +661,7 @@ impl Hold {
         while !(ctx.is_cancelled() || Instant::now() >= ctx.deadline) && Instant::now() < until {
             thread::sleep(Duration::from_millis(1));
         }
+        self.held.store(false, Ordering::SeqCst);
     }
 }
 
