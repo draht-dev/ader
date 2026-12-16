@@ -126,13 +126,22 @@ impl Billing {
     }
 
     /// Tokens this call counts against a token budget: input, cache and output when the
-    /// provider reported input and output, else its own total, else unknown.
+    /// provider reported input and output, else its own total, else unknown. A total that is
+    /// below the parts the provider did report contradicts them: the call counts at least those
+    /// parts, never less, so a bad total cannot make a billed call cheap.
     pub fn budget_tokens(&self) -> Option<u64> {
+        let u = &self.usage;
+        let parts = [
+            (self.known.input, u.input),
+            (self.known.output, u.output),
+            (self.known.cache_read, u.cache_read),
+            (self.known.cache_write, u.cache_write),
+        ];
+        let known_sum = parts.iter().filter(|(known, _)| *known).fold(0u64, |a, (_, n)| a.saturating_add(*n));
         if self.known.input && self.known.output {
-            let u = &self.usage;
             Some(u.input.saturating_add(u.cache_read).saturating_add(u.cache_write).saturating_add(u.output))
         } else {
-            self.total_tokens
+            self.total_tokens.map(|total| total.max(known_sum))
         }
     }
 }
@@ -232,11 +241,14 @@ pub trait Provider: Send + Sync {
         on_event: &mut dyn FnMut(StreamEvent<'_>),
     ) -> Result<Response, LlmError>;
 
-    /// The counts [`Provider::price`] is computed from. A call that did not report one of them
-    /// has no price from the table (an absent count is unknown, not a free zero). The default is
-    /// the Anthropic table, which prices all four.
+    /// The counts [`Provider::price`] cannot do without: a call that did not report one of them has
+    /// no price from the table. The default is input and output. An absent cache count does not
+    /// count: Anthropic's convention is that an absent cache field means no cache tokens were billed,
+    /// and an OpenAI-compatible server that omits `cached_tokens` gets the whole prompt priced as
+    /// uncached input, an upper bound. The count itself stays unknown in the logs. A provider whose
+    /// price cannot be bounded without a count (cache writes it reports and charges for) names it here.
     fn price_inputs(&self) -> UsageKnown {
-        UsageKnown::ALL
+        UsageKnown { cache_read: false, cache_write: false, ..UsageKnown::ALL }
     }
 
     /// Cost in USD from this provider's price table, `None` when the model has no known

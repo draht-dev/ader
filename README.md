@@ -57,14 +57,14 @@ active provider's; as set and whitespace-trimmed) is replaced by `[redacted]` in
 request bodies to the provider (the task text and the replayed script), tool results, the session log, the audit log,
 the json and rpc events (`text_delta`, `final_answer`, `script_start`/`script_end`, errors), stdout and stderr. A key
 that streams in pieces is masked too: ader holds back the last bytes of the streamed text until it is clear they do
-not start a key, and flushes them at the end. Provider error texts have the active key removed before they are built,
+not start a key, and flushes them at the end. Provider error texts have every configured credential (the active one and the others) removed in one pass, overlaps merged,
 and a base URL with userinfo, a query or a fragment is refused (and never quoted). Masking applies to every string of a record,
 object keys included (a credential used as a tool-input property name is masked), and to numbers that spell a secret.
 One rule covers provider credentials and secret-looking environment variables (`*KEY*`, `*TOKEN*`, ...): a value is
 masked only if it is at least 16 bytes (shorter heuristic secrets are not masked, by design) and is not one of ader's
 protocol words (a fixed list of identifiers of 16 bytes or more, dotted or hyphenated ones included, such as
 `reasoning_details`, `redacted_thinking`, `reasoning.encrypted` or `invalid_request_error`, kept in `ader-credentials`; a test fails if a longer identifier in the sources is missing from
-it). A provider credential equal to a protocol word is refused at start; a heuristic secret equal to one is not masked, so
+it). A provider credential that is a protocol word, or a part of one (any substring, `reasoning_detail` for instance), is refused at start, and a heuristic secret that is one is not masked (a protocol word inside a longer credential is no such case: that credential is masked whole), so
 provider replay, tool-call pairing and RPC error codes keep their names. Masking happens once, where text leaves the process: the cli writes
 stdout and stderr only through one sink (a test reads the sources for a write that bypasses it), the agent masks the
 whole outbound request (model, system prompt, tool declarations and every message, so a credential in a model id or an allowed path reaches no request or mock log) (so a tool-call id is masked the same way in the call and in its result), the session and audit
@@ -89,9 +89,8 @@ and the stderr of the sandbox helper are not run through the masking sink. Progr
 Accounting is per call: every provider call (each response, and each failed or cut-off call that reported usage) gets
 its own record in the session log (`assistant` or `failed_call`, with usage, `cost_usd` and `billed_tokens`). The task
 cost is the sum of the calls' own costs (price tiers apply per call), and is null only if a billed call's cost is
-unknown (`cost_unknown_calls` in the summary says how many). A price from the table needs every count it is
-computed from (an unreported cache read is not a free zero; for OpenAI cache writes are not part of the price), else the cost is null
-unless the provider reported one itself. Token budget: a provider that sends only `total_tokens`
+unknown (`cost_unknown_calls` in the summary says how many). A price from the table needs the input and output counts, else the cost is null
+unless the provider reported one itself. An absent cache field means, by Anthropic's convention, that no cache tokens were billed for that call, so it is priced as 0 cache tokens; the count itself stays null in the session log and `-` in the summaries. For an OpenAI-compatible server that omits `cached_tokens`, the whole prompt is priced as uncached input, an upper bound that is safe for budgets. A provider whose price cannot be bounded without a count (`Provider::price_inputs`) keeps the cost null without it. Token budget: a provider that sends only `total_tokens`
 is counted by it; a call with no usable count at all **fails closed**, and so does a call that an earlier, retried attempt without one preceded: ader stops before running anything more
 (exit 3, `budget_exceeded`, "token usage is unknown"), because `budget.tokens` could not be enforced. The measurements
 stay null. A final answer without usage is still delivered.

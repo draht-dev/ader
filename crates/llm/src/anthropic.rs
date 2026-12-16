@@ -8,8 +8,8 @@ use serde_json::{json, Map, Value};
 
 use crate::error::LlmError;
 use crate::http::{
-    checked_base, known_reason, new_agent, redact_secrets, safe_url, secret_forms, with_retries, Call,
-    Chunks, Failure, Sink,
+    checked_base, error_secrets, known_reason, new_agent, redact_secrets, safe_url, secret_forms,
+    with_retries, Call, Chunks, Failure, Sink,
 };
 #[cfg(test)]
 use crate::http::{parse_retry_after, MAX_RETRY_AFTER_SECS};
@@ -102,7 +102,7 @@ impl Anthropic {
 
     fn secrets(&self) -> Vec<String> {
         match &self.auth {
-            Auth::ApiKey(k) | Auth::BearerToken(k) => secret_forms(k),
+            Auth::ApiKey(k) | Auth::BearerToken(k) => error_secrets(&secret_forms(k)),
         }
     }
 

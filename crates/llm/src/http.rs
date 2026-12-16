@@ -347,6 +347,22 @@ pub(crate) fn secret_forms(raw: &str) -> Vec<String> {
     vec![raw.to_owned(), raw.trim().to_owned()]
 }
 
+/// Everything error text is masked with: `active` (this client's key, however short) and every
+/// credential of the process, active or not. All of them go into one pass of [`redact_secrets`]: with
+/// the active key alone first, a second credential that overlaps it would lose only the shared bytes
+/// and keep its own suffix, which no later pass could recognise as a credential.
+pub(crate) fn error_secrets(active: &[String]) -> Vec<String> {
+    let configured = ader_credentials::CREDENTIAL_VARS
+        .iter()
+        .filter_map(|name| ader_credentials::var(name))
+        .flat_map(|v| secret_forms(&v))
+        // The redactor of ader's output skips these too: a short value or a protocol word would mask text.
+        .filter(|v| {
+            v.len() >= ader_credentials::MIN_CREDENTIAL_BYTES && !ader_credentials::is_protocol_text(v)
+        });
+    active.iter().cloned().chain(configured).collect()
+}
+
 /// A base URL is `http(s)://host[:port][/path]`. Userinfo, a query or a fragment could carry a
 /// credential into logs and error texts, so they are refused (the message does not quote the URL).
 pub(crate) fn checked_base(name: &str, url: &str) -> Result<String, LlmError> {

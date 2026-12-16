@@ -18,8 +18,8 @@ use serde_json::{json, Map, Value};
 
 use crate::error::LlmError;
 use crate::http::{
-    known_reason, new_agent, redact_secrets, safe_url, secret_forms, with_retries, Call, Chunks, Failure,
-    Sink,
+    error_secrets, known_reason, new_agent, redact_secrets, safe_url, secret_forms, with_retries, Call,
+    Chunks, Failure, Sink,
 };
 use crate::sse::SseParser;
 use crate::{
@@ -125,8 +125,9 @@ impl OpenAi {
             headers.push(("authorization", format!("Bearer {key}")));
         }
         let call = Call { agent: self.agent.clone(), url: self.url.clone(), headers, body: body.to_vec() };
+        let secrets = error_secrets(&self.secrets);
         let chunks = Chunks::open(call, cancel, &|status, raw, retry_after| {
-            http_error(status, raw, retry_after, &self.secrets)
+            http_error(status, raw, retry_after, &secrets)
         })?;
         read_stream(&chunks, cancel, sink, &self.ids).map_err(Failure::from)
     }
@@ -155,12 +156,7 @@ impl Provider for OpenAi {
         with_retries(self.backoff, cancel, &mut sink, req.token_allowance, |sink| {
             self.attempt(&body, cancel, sink)
         })
-        .map_err(|e| e.redact(&|text| redact_secrets(text, &self.secrets)))
-    }
-
-    /// OpenAI reports no cache writes and its table does not price them; cache reads it prices.
-    fn price_inputs(&self) -> UsageKnown {
-        UsageKnown { cache_write: false, ..UsageKnown::ALL }
+        .map_err(|e| e.redact(&|text| redact_secrets(text, &error_secrets(&self.secrets))))
     }
 
     fn price(&self, model: &str, usage: &Usage) -> Option<f64> {
@@ -314,6 +310,14 @@ struct PartialCall {
     announced: bool,
 }
 
+impl PartialCall {
+    /// Named, with arguments that already form a whole JSON object. The cheap test comes first: a
+    /// long argument text streamed in many fragments must not be parsed at every one.
+    fn complete(&self) -> bool {
+        !self.name.is_empty() && self.args.trim_end().ends_with('}') && parse_input(&self.args).is_ok()
+    }
+}
+
 /// Builds the response from stream chunks.
 #[derive(Default)]
 struct Accumulator {
@@ -326,6 +330,9 @@ struct Accumulator {
     reasoning_details: Vec<Value>,
     finish: Option<String>,
     usage: Option<Value>,
+    /// The server used the deprecated `function_call`. The turn fails, but only once the stream is
+    /// read to its end, so that the usage chunk after it is still booked.
+    legacy_call: bool,
 }
 
 impl Accumulator {
@@ -340,7 +347,8 @@ impl Accumulator {
         !(self.text.is_empty()
             && self.refusal.is_empty()
             && self.calls.is_empty()
-            && self.reasoning_details.is_empty())
+            && self.reasoning_details.is_empty()
+            && !self.legacy_call)
     }
 
     /// A call that broke off after output but before its usage was billed, in an amount nobody
@@ -402,10 +410,7 @@ impl Accumulator {
                 sink.emit(StreamEvent::TextDelta(t));
             }
             if delta.get("function_call").is_some_and(|f| !f.is_null()) {
-                return Err(LlmError::Stream(
-                    "the server sent the deprecated `function_call` instead of `tool_calls`; it is not supported"
-                        .into(),
-                ));
+                self.legacy_call = true;
             }
             if let Some(details) = delta.get("reasoning_details").and_then(Value::as_array) {
                 for d in details {
@@ -470,23 +475,28 @@ impl Accumulator {
     }
 
     /// Which call a `tool_calls` entry belongs to. `index` is authoritative; a call that has the
-    /// `id` but no index yet (the index arrived after the id) takes it. Without an index the
+    /// `id` but no index yet (the index arrived after the id) takes it, and so does the only call
+    /// without an index when the fragment names neither id nor call (a late index that does not
+    /// repeat the id). Without an index the
     /// `id` finds the call wherever it is (ids may repeat in every fragment and interleave).
     /// With neither, the fragment continues the last call, unless it opens a new one: a
     /// complete object-valued call, or a named call after one whose arguments are complete.
     fn slot(&self, index: Option<u64>, id: Option<&str>, name: Option<&str>, whole: bool) -> Option<usize> {
         if let Some(i) = index {
             return self.calls.iter().position(|c| c.index == Some(i)).or_else(|| {
-                id.and_then(|id| self.calls.iter().position(|c| c.index.is_none() && c.id == id))
+                let mut unindexed = self.calls.iter().enumerate().filter(|(_, c)| c.index.is_none());
+                match (id, name, unindexed.next(), unindexed.next()) {
+                    (Some(id), _, _, _) => self.calls.iter().position(|c| c.index.is_none() && c.id == id),
+                    (None, None, Some((at, _)), None) => Some(at),
+                    _ => None,
+                }
             });
         }
         if let Some(id) = id {
             return self.calls.iter().position(|c| c.id == id);
         }
         let last = self.calls.len().checked_sub(1)?;
-        let c = &self.calls[last];
-        let finished = !c.name.is_empty() && !c.args.trim().is_empty() && parse_input(&c.args).is_ok();
-        let opens_new = finished && (whole || name.is_some());
+        let opens_new = (whole || name.is_some()) && self.calls[last].complete();
         (!opens_new).then_some(last)
     }
 
@@ -508,6 +518,20 @@ impl Accumulator {
             }
         };
         let call = &mut self.calls[at];
+        let args = match arguments {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(other) => Some(other.to_string()),
+        };
+        // An id that repeats after its call is whole, with arguments of its own, is a second call with
+        // the same id: it cannot be told apart from the first, and joining them would only run garbage.
+        if index.is_none()
+            && id.is_some()
+            && args.as_ref().is_some_and(|a| !a.trim().is_empty())
+            && call.complete()
+        {
+            return Err(LlmError::Stream("two tool calls of one turn have the same id".into()));
+        }
         // One call has one identity: an id or an index that contradicts it is not joined to it.
         if id.is_some_and(|id| !call.id.is_empty() && call.id != id)
             || index.is_some_and(|i| call.index.is_some_and(|known| known != i))
@@ -528,11 +552,6 @@ impl Accumulator {
             call.announced = true;
             sink.emit(StreamEvent::ToolUseStart { name: &call.name });
         }
-        let args = match arguments {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) => Some(s.clone()),
-            Some(other) => Some(other.to_string()),
-        };
         if let Some(a) = args.filter(|a| !a.is_empty()) {
             call.args.push_str(&a);
             sink.emit(StreamEvent::ToolInputDelta(&a));
@@ -560,6 +579,12 @@ impl Accumulator {
     }
 
     fn build(&mut self, ids: &IdBook) -> Result<Response, LlmError> {
+        if self.legacy_call {
+            return Err(LlmError::Stream(
+                "the server sent the deprecated `function_call` instead of `tool_calls`; it is not supported"
+                    .into(),
+            ));
+        }
         let Some(finish) = self.finish.clone() else {
             return Err(LlmError::Stream("stream ended without finish_reason".into()));
         };

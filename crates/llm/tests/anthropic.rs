@@ -1384,3 +1384,90 @@ fn a_null_top_level_usage_does_not_hide_the_usage_nested_in_the_error() {
     assert_eq!(mock.requests(), 1, "{e}");
     assert_eq!(e.billings().iter().map(|b| b.budget_tokens()).collect::<Vec<_>>(), [Some(220)]);
 }
+
+/// Two configured credentials that share their last and first three bytes. Both are in the
+/// handover (the process's configured set); the client holds the first.
+const ACTIVE: &str = "sk-active-0123456789ABC";
+const OTHER: &str = "ABC-second-key-zyxwvutsrq";
+
+fn install_other_credential() {
+    let bytes = format!("OPENROUTER_API_KEY={OTHER}\0");
+    // Held once per process; another test may have installed it already.
+    let _ = ader_credentials::install(ader_credentials::Handover::parse(bytes.as_bytes()).unwrap());
+}
+
+#[test]
+fn overlapping_configured_credentials_are_masked_whole_in_http_and_sse_errors() {
+    install_other_credential();
+    let echoed = format!("bad credential {}{}", ACTIVE, &OTHER[3..]);
+    let check = |e: LlmError| {
+        let text = format!("{e} | {e:?}");
+        assert!(!text.contains("second-key") && !text.contains("zyxwvutsrq"), "{text}");
+        assert!(text.contains("[redacted]"), "{text}");
+    };
+    let mock = Mock::start(vec![Reply::error(400, "invalid_request_error", &echoed)]);
+    check(run(&mock.client(Auth::ApiKey(ACTIVE.into())), &request()).0.unwrap_err());
+    let events = vec![
+        message_start(json!({"input_tokens": 1, "output_tokens": 1})),
+        json!({"type": "error", "error": {"type": "invalid_request_error", "message": echoed}}),
+    ];
+    let mock = Mock::start(vec![Reply::sse(vec![sse(&events)])]);
+    check(run(&mock.client(Auth::ApiKey(ACTIVE.into())), &request()).0.unwrap_err());
+}
+
+#[test]
+fn a_cache_count_the_server_omits_is_priced_as_no_cache_tokens_and_stays_unknown() {
+    let delta =
+        |usage: Value| json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": usage});
+    let cases = [
+        // (message_start usage, message_delta usage, cache_read known, cache_write known, cache_read, cache_write)
+        (json!({"input_tokens": 100, "output_tokens": 1}), json!({"output_tokens": 7}), false, false, 0, 0),
+        (
+            json!({"input_tokens": 100, "output_tokens": 1, "cache_read_input_tokens": 40,
+                "cache_creation_input_tokens": 10}),
+            json!({"output_tokens": 7}),
+            true,
+            true,
+            40,
+            10,
+        ),
+        (
+            json!({"input_tokens": 100, "output_tokens": 1}),
+            json!({"output_tokens": 7, "cache_read_input_tokens": 40, "cache_creation_input_tokens": 10}),
+            true,
+            true,
+            40,
+            10,
+        ),
+        (
+            json!({"input_tokens": 100, "output_tokens": 1, "cache_read_input_tokens": 40}),
+            json!({"output_tokens": 7, "cache_creation_input_tokens": 10}),
+            true,
+            true,
+            40,
+            10,
+        ),
+        (
+            json!({"input_tokens": 100, "output_tokens": 1, "cache_read_input_tokens": 0,
+                "cache_creation_input_tokens": 0}),
+            json!({"output_tokens": 7}),
+            true,
+            true,
+            0,
+            0,
+        ),
+    ];
+    for (start, end, read_known, write_known, read, write) in cases {
+        let events = vec![message_start(start.clone()), delta(end.clone()), json!({"type": "message_stop"})];
+        let mock = Mock::start(vec![Reply::sse(vec![sse(&events)])]);
+        let client = mock.client(api_key());
+        let r = run(&client, &request()).0.unwrap();
+        let what = format!("{start} {end}");
+        assert_eq!((r.known.cache_read, r.known.cache_write), (read_known, write_known), "{what}");
+        assert_eq!((r.usage.cache_read, r.usage.cache_write), (read, write), "{what}");
+        // The count itself stays unknown, but the price does not depend on it: it is a bound the
+        // convention gives (an absent cache field means no cache tokens were billed).
+        assert!(r.known.covers(client.price_inputs()), "{what}: {:?}", r.known);
+        assert!(client.price("claude-haiku-5-5", &r.usage).is_some(), "{what}");
+    }
+}

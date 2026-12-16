@@ -1310,6 +1310,127 @@ fn cancelling_after_output_books_an_unknown_bill_and_before_output_none() {
 }
 
 #[test]
+fn cancelling_before_any_output_books_nothing() {
+    let mut reply = Reply::sse(vec![]);
+    reply.stall = Duration::from_secs(5);
+    let mock = Mock::start(vec![reply]);
+    let e = cancel_after_300ms(&mock.client()).0.unwrap_err();
+    assert_eq!(e.kind(), &LlmError::Cancelled);
+    assert!(e.billings().is_empty(), "{e:?}");
+}
+
+#[test]
+fn a_total_below_the_known_parts_never_counts_less_than_the_parts() {
+    for usage in [
+        json!({"prompt_tokens": 100, "total_tokens": 50}),
+        json!({"prompt_tokens": 100, "total_tokens": 0}),
+        json!({"completion_tokens": 100, "total_tokens": 50}),
+    ] {
+        // A billed 503 with a contradictory total: the 75-token allowance is used up by the first attempt.
+        let replies = (0..3)
+            .map(|_| {
+                Reply::error(503, json!({"error": {"message": "busy"}, "usage": usage.clone()}))
+                    .with_header("retry-after", "0")
+            })
+            .collect();
+        let mock = Mock::start(replies);
+        let mut req = request();
+        req.token_allowance = Some(75);
+        let e = run(&mock.client(), &req).0.unwrap_err();
+        assert_eq!(mock.requests(), 1, "{usage}: {e:?}");
+        assert!(e.billing().unwrap().budget_tokens() >= Some(100), "{usage}: {e:?}");
+        // A finished call counts the same.
+        let stream = vec![chunk(json!({"content": "x"}), Some("stop")), usage_chunk(usage.clone())];
+        let r = run(&one_stream(stream).client(), &request()).0.unwrap();
+        assert!(r.billing().budget_tokens() >= Some(100), "{usage}: {:?}", r.billing());
+    }
+}
+
+#[test]
+fn a_legacy_function_call_keeps_the_bill_of_the_turn() {
+    let legacy = chunk(json!({"function_call": {"name": "codemode", "arguments": "{}"}}), None);
+    let usage = usage_chunk(
+        json!({"prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130, "cost": 0.00055}),
+    );
+    // The error does not cut the stream short of its usage chunk, whichever order they come in.
+    for events in [
+        vec![legacy.clone(), chunk(json!({}), Some("function_call")), usage.clone()],
+        vec![legacy.clone(), usage.clone(), chunk(json!({}), Some("function_call"))],
+    ] {
+        let e = run(&one_stream(events).client(), &request()).0.unwrap_err();
+        assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("function_call")), "{e:?}");
+        let b = e.billing().expect("billed");
+        assert_eq!((b.budget_tokens(), b.reported_cost_usd), (Some(130), Some(0.00055)), "{e:?}");
+    }
+    // No usage chunk at all: the output was billed in an unknown amount.
+    let e = run(&one_stream(vec![legacy, chunk(json!({}), Some("function_call"))]).client(), &request())
+        .0
+        .unwrap_err();
+    let b = e.billing().expect("an unknown bill");
+    assert_eq!((b.known, b.budget_tokens()), (UsageKnown::NONE, None), "{e:?}");
+}
+
+fn fragment_of(id: Option<&str>, name: Option<&str>, args: &str) -> Value {
+    let mut call = json!({"function": {"arguments": args}});
+    if let Some(id) = id {
+        call["id"] = json!(id);
+    }
+    if let Some(name) = name {
+        call["function"]["name"] = json!(name);
+    }
+    chunk(json!({"tool_calls": [call]}), None)
+}
+
+#[test]
+fn a_repeated_complete_call_makes_the_whole_turn_an_error() {
+    let events = vec![
+        fragment_of(Some("a"), Some("codemode"), "{\"code\":\"1\"}"),
+        fragment_of(Some("a"), Some("codemode"), "{\"code\":\"2\"}"),
+        fragment_of(Some("c"), Some("codemode"), "{\"code\":\"3\"}"),
+        chunk(json!({}), Some("tool_calls")),
+    ];
+    let e = run(&one_stream(events).client(), &request()).0.unwrap_err();
+    assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("same id")), "{e:?}");
+    // The id repeated in every fragment of one call, in pieces and after the end, is no duplicate.
+    let events = vec![
+        fragment_of(Some("a"), Some("codemode"), "{\"code\":"),
+        fragment_of(Some("b"), Some("codemode"), "{\"code\":"),
+        fragment_of(Some("a"), Some("codemode"), "\"one\"}"),
+        fragment_of(Some("a"), None, ""),
+        fragment_of(Some("a"), None, " "),
+        fragment_of(Some("b"), Some("codemode"), "\"two\"}"),
+        chunk(json!({}), Some("tool_calls")),
+    ];
+    let r = run(&one_stream(events).client(), &request()).0.unwrap();
+    let got: Vec<_> = r.tool_uses.iter().map(|t| (t.id.as_str(), t.input["code"].as_str())).collect();
+    assert_eq!(got, [("a", Some("one")), ("b", Some("two"))]);
+}
+
+#[test]
+fn an_index_that_follows_the_id_without_repeating_it_continues_the_call() {
+    let events = vec![
+        fragment_of(Some("a"), Some("codemode"), ""),
+        chunk(call_fragment(0, None, None, "{\"code\":\"1\"}"), None),
+        chunk(json!({}), Some("tool_calls")),
+    ];
+    let r = run(&one_stream(events).client(), &request()).0.unwrap();
+    assert_eq!(r.tool_uses.len(), 1, "{:?}", r.tool_uses);
+    assert_eq!((r.tool_uses[0].id.as_str(), &r.tool_uses[0].input["code"]), ("a", &json!("1")));
+    assert!(r.tool_uses[0].invalid.is_none());
+    // Control: indexed calls interleaved, with and without the id repeated.
+    let events = vec![
+        chunk(call_fragment(0, Some("a"), Some("codemode"), "{\"code\":"), None),
+        chunk(call_fragment(1, Some("b"), Some("codemode"), "{\"code\":"), None),
+        chunk(call_fragment(0, None, None, "\"one\"}"), None),
+        chunk(call_fragment(1, Some("b"), None, "\"two\"}"), None),
+        chunk(json!({}), Some("tool_calls")),
+    ];
+    let r = run(&one_stream(events).client(), &request()).0.unwrap();
+    let got: Vec<_> = r.tool_uses.iter().map(|t| (t.id.as_str(), t.input["code"].as_str())).collect();
+    assert_eq!(got, [("a", Some("one")), ("b", Some("two"))]);
+}
+
+#[test]
 fn a_blank_key_is_no_key() {
     let mock = Mock::start(vec![Reply::sse(vec![data(&text_stream(&["ok"])), done()])]);
     let client = OpenAi::new(OpenAiFlavor::Compatible, mock.url.clone(), Some(" \n".into()));
@@ -1329,4 +1450,27 @@ fn provider_error_text_loses_overlapping_credential_matches_whole() {
     let client = OpenAi::new(OpenAiFlavor::Compatible, mock.url.clone(), Some(key.into()));
     let e = run(&client, &request()).0.unwrap_err().to_string();
     assert!(!e.contains("0123456789012"), "{e}");
+}
+
+/// Two configured credentials that share their last and first three bytes. Both are in the
+/// handover (the process's configured set); the client holds the first.
+const ACTIVE: &str = "sk-active-0123456789ABC";
+const OTHER: &str = "ABC-second-key-zyxwvutsrq";
+
+#[test]
+fn overlapping_configured_credentials_are_masked_whole_in_http_and_sse_errors() {
+    let bytes = format!("OPENROUTER_API_KEY={OTHER}\0");
+    // Held once per process; another test may have installed it already.
+    let _ = ader_credentials::install(ader_credentials::Handover::parse(bytes.as_bytes()).unwrap());
+    let echoed = format!("bad credential {}{}", ACTIVE, &OTHER[3..]);
+    let check = |e: LlmError| {
+        let text = format!("{e} | {e:?}");
+        assert!(!text.contains("second-key") && !text.contains("zyxwvutsrq"), "{text}");
+        assert!(text.contains("[redacted]"), "{text}");
+    };
+    let client = |mock: &Mock| OpenAi::new(OpenAiFlavor::OpenAi, mock.url.clone(), Some(ACTIVE.into()));
+    let mock = Mock::start(vec![Reply::error(400, json!({"error": {"message": echoed}}))]);
+    check(run(&client(&mock), &request()).0.unwrap_err());
+    let mock = one_stream(vec![json!({"error": {"message": echoed, "code": 400}})]);
+    check(run(&client(&mock), &request()).0.unwrap_err());
 }
