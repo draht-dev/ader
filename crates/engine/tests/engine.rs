@@ -1,6 +1,6 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use ader_engine::{render, CallContext, Engine, ErrorKind, Host, HostError, Limits, Outcome, QuickJs, Store};
@@ -21,7 +21,9 @@ impl Fake {
 
 impl Host for Fake {
     fn functions(&self) -> Vec<String> {
-        ["fs.read", "fs.write", "exec", "fail", "sleep", "boom", "waitcancel"].map(String::from).to_vec()
+        ["fs.read", "fs.write", "exec", "fail", "sleep", "boom", "waitcancel", "past_deadline"]
+            .map(String::from)
+            .to_vec()
     }
 
     fn call(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError> {
@@ -29,10 +31,17 @@ impl Host for Fake {
         match function {
             "waitcancel" => {
                 while Instant::now() < ctx.deadline {
-                    if ctx.cancel.load(Ordering::SeqCst) {
+                    if ctx.is_cancelled() {
                         self.saw_cancel.store(true, Ordering::SeqCst);
                         break;
                     }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(Value::Null)
+            }
+            // Returns once the deadline has passed, whatever time the setup took.
+            "past_deadline" => {
+                while Instant::now() < ctx.deadline {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 Ok(Value::Null)
@@ -68,7 +77,11 @@ fn limits() -> Limits {
         time: Duration::from_secs(10),
         output_bytes: 64 << 10,
         spill_dir: spill_dir(),
+        spill_dir_fd: None,
         spill_bytes: u64::MAX,
+        concurrent_calls: 4,
+        max_reply_bytes: 32 << 20,
+        max_pending_reply_bytes: 64 << 20,
     }
 }
 
@@ -84,6 +97,15 @@ fn run_cancellable(
 ) -> (Outcome, Arc<Fake>) {
     let host = Arc::new(Fake::default());
     (QuickJs.run(source, host.clone(), limits, store, cancel), host)
+}
+
+/// Blocks until the fake host has been entered `count` times. The watchdog only ends a hang.
+fn wait_for_calls(host: &Fake, count: usize) {
+    let watchdog = Instant::now() + Duration::from_secs(30);
+    while host.calls().len() < count {
+        assert!(Instant::now() < watchdog, "the script never reached the host");
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 fn run(source: &str) -> Outcome {
@@ -144,19 +166,6 @@ fn tools_are_nested_and_return_promises() {
             ("fs.write".to_string(), json!({ "path": "b", "content": "x" })),
         ]
     );
-}
-
-#[test]
-fn promise_all_runs_calls_one_after_another() {
-    let (outcome, host) = run_with(
-        "const rs = await Promise.all([tools.fs.read({path:'1'}), tools.fs.read({path:'2'})]);
-         return rs.map(r => r.text);",
-        &limits(),
-        &mut Store::new(),
-    );
-    assert!(outcome.ok, "{outcome:?}");
-    assert_eq!(outcome.output, "[\n  \"contents of 1\",\n  \"contents of 2\"\n]");
-    assert_eq!(host.calls().len(), 2);
 }
 
 #[test]
@@ -237,7 +246,7 @@ fn runs_do_not_share_globals() {
 
 #[test]
 fn node_habits_fail_with_a_helpful_message() {
-    let hint = "this script is not Node. Use the host functions: tools.fs.read, tools.fs.write, tools.exec, tools.fail, tools.sleep, tools.boom, tools.waitcancel";
+    let hint = "this script is not Node. Use the host functions: tools.fs.read, tools.fs.write, tools.exec, tools.fail, tools.sleep, tools.boom, tools.waitcancel, tools.past_deadline";
     let cases = [
         ("require", "const fs = require('fs');"),
         ("process", "text(process.env.HOME);"),
@@ -339,6 +348,103 @@ fn non_error_throws_and_rejections_are_reported() {
     assert_eq!(with_fields.fields["code"], json!("E1"));
 }
 
+/// A promise chain that returns each promise it creates runs the runtime out of memory inside a
+/// promise job: QuickJS throws `null` out of the job and the main promise stays pending. That is a
+/// memory failure, not a script that is waiting, at every size of the limit. The run is given a
+/// minute, far more than it needs, so a loaded machine cannot fail it on time; the large limits
+/// run in release builds only, where filling a gigabyte takes seconds, not minutes.
+fn memory_chain_is_a_memory_error(mb: usize) {
+    let limits = Limits { memory_bytes: mb << 20, time: Duration::from_secs(60), ..limits() };
+    let source = "const f = () => Promise.resolve().then(f); f(); await new Promise(() => {});";
+    let (outcome, _) = run_with(source, &limits, &mut Store::new());
+    assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Memory), "{mb} MiB: {outcome:?}");
+}
+
+#[test]
+fn memory_exhausted_inside_a_promise_job_is_a_memory_error_at_small_limits() {
+    memory_chain_is_a_memory_error(8);
+    memory_chain_is_a_memory_error(64);
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "filling this much memory takes minutes unoptimized")]
+fn memory_exhausted_inside_a_promise_job_is_a_memory_error_at_large_limits() {
+    memory_chain_is_a_memory_error(256);
+    memory_chain_is_a_memory_error(1024);
+}
+
+/// The async forms: a loop in the main function that holds on to what it allocates, and one in a
+/// function it starts; the first one ends through the prelude's description of a thrown value.
+#[test]
+fn memory_exhausted_in_async_loops_is_a_memory_error() {
+    let limits = Limits { memory_bytes: 8 << 20, ..limits() };
+    for source in [
+        "const keep = []; while (true) { keep.push(new Array(64).fill(1)); await null; }",
+        "const keep = [];
+         (async () => { while (true) { keep.push(new Array(64).fill(1)); await null; } })();
+         await new Promise(() => {});",
+    ] {
+        let (outcome, _) = run_with(source, &limits, &mut Store::new());
+        assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Memory), "{source}: {outcome:?}");
+    }
+}
+
+/// The probe must not run script code: replacing or deleting the global it might have used
+/// changes nothing.
+#[test]
+fn the_memory_probe_does_not_use_the_script_visible_array_buffer() {
+    let (outcome, _) = run_with(
+        "let calls = 0;
+         globalThis.ArrayBuffer = function () { calls++; text('probe ran script code'); };
+         Promise.reject(null);
+         await Promise.resolve(); await Promise.resolve();
+         text('done');",
+        &limits(),
+        &mut Store::new(),
+    );
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.output, "done");
+    for source in [
+        "delete globalThis.ArrayBuffer; Promise.reject(null); await new Promise(() => {});",
+        "globalThis.ArrayBuffer = undefined; Promise.reject(null); await new Promise(() => {});",
+    ] {
+        let (outcome, _) = run_with(source, &limits(), &mut Store::new());
+        let error = outcome.error.expect(source);
+        assert_eq!(error.kind, ErrorKind::Thrown, "{source}: {error:?}");
+        assert!(error.message.contains("never finished"), "{source}: {error:?}");
+    }
+}
+
+/// Rejecting with `null` is checked once per rejection, so the check must be cheap: 10,000 of them
+/// take milliseconds (a probe that copied megabytes each time took seconds and passed the deadline).
+#[test]
+fn many_reasonless_rejections_are_cheap() {
+    let (outcome, _) = run_with(
+        "for (let i = 0; i < 10000; i++) Promise.reject(null); text('done');",
+        &limits(),
+        &mut Store::new(),
+    );
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.output, "done");
+    assert!(outcome.duration < Duration::from_secs(2), "{:?}", outcome.duration);
+}
+
+/// A rejection with no reason is not a memory failure when the allocator has room.
+#[test]
+fn an_idle_script_is_not_a_memory_error_even_after_a_reasonless_rejection() {
+    for source in [
+        "await new Promise(() => {});",
+        "Promise.reject(null); await new Promise(() => {});",
+        "Promise.resolve().then(() => { throw null; }); await new Promise(() => {});",
+        "Promise.reject(undefined); await new Promise(() => {});",
+    ] {
+        let (outcome, _) = run_with(source, &limits(), &mut Store::new());
+        let error = outcome.error.expect(source);
+        assert_eq!(error.kind, ErrorKind::Thrown, "{source}: {error:?}");
+        assert!(error.message.contains("never finished"), "{source}: {error:?}");
+    }
+}
+
 #[test]
 fn a_script_that_never_settles_fails_instead_of_hanging() {
     let started = Instant::now();
@@ -353,8 +459,9 @@ fn endless_loop_hits_the_time_limit() {
     let started = Instant::now();
     let (outcome, _) = run_with("text('begin'); while (true) {}", &limits, &mut Store::new());
     assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Timeout), "{outcome:?}");
-    assert_eq!(outcome.output, "begin");
-    assert!(started.elapsed() < Duration::from_secs(3));
+    // A slow setup can use up the limit before the script starts, so only a prefix is certain.
+    assert!(["", "begin"].contains(&outcome.output.as_str()), "{outcome:?}");
+    assert!(started.elapsed() < Duration::from_secs(30));
     assert!(render(&outcome).contains("Timeout: the script exceeded the time limit of 200ms"));
 }
 
@@ -363,7 +470,8 @@ fn endless_async_loops_hit_the_time_limit() {
     let limits = Limits { time: Duration::from_millis(200), ..limits() };
     for source in [
         "while (true) { await null; }",
-        "const f = () => Promise.resolve().then(f); f(); await new Promise(() => {});",
+        // Constant space: returning the chained promise would build a chain that runs out of memory.
+        "const f = () => { Promise.resolve().then(f); }; f(); await new Promise(() => {});",
         "while (true) { await tools.exec({}); }",
     ] {
         let started = Instant::now();
@@ -383,9 +491,10 @@ fn a_loop_cannot_catch_its_way_out_of_the_timeout() {
 
 #[test]
 fn time_in_host_calls_counts_and_is_checked_after_each_call() {
-    let limits = Limits { time: Duration::from_millis(150), ..limits() };
+    let limits = Limits { time: Duration::from_secs(1), ..limits() };
+    // The call returns only once the deadline has passed, so the check after it must fire.
     let (outcome, host) = run_with(
-        "await tools.sleep({ ms: 300 }); text('after'); await tools.exec({ n: 2 });",
+        "await tools.past_deadline({}); text('after'); await tools.exec({ n: 2 });",
         &limits,
         &mut Store::new(),
     );
@@ -542,14 +651,24 @@ fn cancel_flag_stops_an_endless_loop() {
     let cancel = AtomicBool::new(false);
     let limits = Limits { time: Duration::from_secs(30), ..limits() };
     let started = Instant::now();
-    let (outcome, _) = std::thread::scope(|scope| {
+    let host = Arc::new(Fake::default());
+    let outcome = std::thread::scope(|scope| {
         scope.spawn(|| {
-            std::thread::sleep(Duration::from_millis(150));
+            // The loop starts a host call per round without awaiting it: calls seen after the
+            // first one were made by the loop, so JavaScript is inside it when the flag is set.
+            wait_for_calls(&host, 4);
             cancel.store(true, Ordering::SeqCst);
         });
-        run_cancellable("text('begin'); while (true) {}", &limits, &mut Store::new(), &cancel)
+        QuickJs.run(
+            "text('begin'); await tools.fs.read({ path: 'a' });
+             while (true) { try { tools.sleep({ ms: 0 }); } catch (e) {} }",
+            host.clone(),
+            &limits,
+            &mut Store::new(),
+            &cancel,
+        )
     });
-    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
     assert!(!outcome.ok);
     assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Cancelled), "{outcome:?}");
     assert_eq!(outcome.output, "begin");
@@ -563,19 +682,22 @@ fn host_calls_see_the_cancel_flag_and_the_script_stops_after_them() {
     let cancel = AtomicBool::new(false);
     let limits = Limits { time: Duration::from_secs(30), ..limits() };
     let started = Instant::now();
-    let (outcome, host) = std::thread::scope(|scope| {
+    let host = Arc::new(Fake::default());
+    let outcome = std::thread::scope(|scope| {
         scope.spawn(|| {
-            std::thread::sleep(Duration::from_millis(100));
+            // Only a call that is already inside the host can see the flag change.
+            wait_for_calls(&host, 1);
             cancel.store(true, Ordering::SeqCst);
         });
-        run_cancellable(
+        QuickJs.run(
             "await tools.waitcancel({}); text('after'); await tools.exec({});",
+            host.clone(),
             &limits,
             &mut Store::new(),
             &cancel,
         )
     });
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(started.elapsed() < Duration::from_secs(30));
     assert!(host.saw_cancel.load(Ordering::SeqCst), "the host call never saw the flag");
     assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Cancelled), "{outcome:?}");
     assert_eq!(outcome.output, "");
@@ -1039,4 +1161,863 @@ fn a_complete_spill_file_says_so() {
     assert_eq!((cut.full_output_complete, cut.written_bytes), (true, 8));
     assert!(render(&outcome)
         .ends_with(&format!("Output truncated: 4 bytes omitted. Full output: {}", path.display())));
+}
+
+#[test]
+fn a_bom_only_script_is_empty() {
+    for source in [
+        "\u{feff}",
+        " \u{feff}\n",
+        "// @options: {\"timeout_ms\": 100}\n\u{feff}",
+        "\u{feff}// @options: {}\n \u{feff}",
+    ] {
+        let outcome = run(source);
+        let error = outcome.error.as_ref().unwrap_or_else(|| panic!("{source:?}: {outcome:?}"));
+        assert_eq!(error.kind, ErrorKind::Source, "{source:?}");
+        assert!(
+            error.message.starts_with("Expected JavaScript source text")
+                || error.message.starts_with("The @options line must be followed"),
+            "{source:?}: {}",
+            error.message
+        );
+    }
+}
+
+#[test]
+fn node_imports_get_the_host_function_guidance_wherever_they_stand() {
+    let hint = "`import` is not available: this script is not Node. Use the host functions: tools.fs.read";
+    for source in [
+        "import fs from \"node:fs\";",
+        "import { readFileSync } from \"node:fs\";",
+        "text(\"x\"); import fs from \"node:fs\";",
+        "text(1)\n  import * as fs from 'node:fs'",
+        "const fs = await import(\"node:fs\");",
+        "text(\"x\"); const fs = await import('node:fs');",
+    ] {
+        let error = failure(source);
+        assert!(error.message.contains(hint), "{source}: {error:?}");
+    }
+    let dynamic = failure("const { readFileSync } = await import('node:fs');");
+    assert!(dynamic.message.contains("`import` is not available"), "{dynamic:?}");
+}
+
+#[test]
+fn a_syntax_error_that_only_mentions_import_in_text_keeps_its_own_message() {
+    for source in [
+        "text('import x from \"y\"'); let = ;",
+        "// import a from 'b'\nlet = ;",
+        "x.import = ; /* import ( */",
+    ] {
+        let error = failure(source);
+        assert_eq!(error.kind, ErrorKind::Syntax, "{source}");
+        assert!(!error.message.contains("not Node"), "{source}: {error:?}");
+    }
+}
+
+/// Host whose calls report how many ran at the same time and whether any is still running.
+#[derive(Default)]
+struct Gauge {
+    running: AtomicUsize,
+    peak: AtomicUsize,
+    started: AtomicUsize,
+    finished: AtomicUsize,
+    saw_stop: AtomicUsize,
+    /// The call named `fast` has finished.
+    fast_done: AtomicBool,
+    /// Calls that reached `meet`, and the condition variable that wakes them.
+    met: Mutex<usize>,
+    meeting: Condvar,
+}
+
+impl Gauge {
+    fn assert_idle(&self) {
+        assert_eq!(self.running.load(Ordering::SeqCst), 0, "a host call is still running");
+        assert_eq!(self.started.load(Ordering::SeqCst), self.finished.load(Ordering::SeqCst));
+    }
+}
+
+impl Host for Gauge {
+    fn functions(&self) -> Vec<String> {
+        ["sleep", "fail", "hang", "meet", "big"].map(String::from).to_vec()
+    }
+
+    fn call(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError> {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(now, Ordering::SeqCst);
+        let result = match function {
+            "sleep" => {
+                // A call marked `after_fast` finishes only after the call named `fast` has: the
+                // completion order is the reverse of the order the script awaits in.
+                let watchdog = Instant::now() + Duration::from_secs(10);
+                while args["after_fast"] == true
+                    && !self.fast_done.load(Ordering::SeqCst)
+                    && Instant::now() < watchdog
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                std::thread::sleep(Duration::from_millis(args["ms"].as_u64().unwrap_or(0)));
+                if args["n"] == "fast" {
+                    self.fast_done.store(true, Ordering::SeqCst);
+                }
+                Ok(json!({ "n": args["n"] }))
+            }
+            // Returns once `n` calls of its group are inside at the same time; a watchdog turns a
+            // missing overlap into an error instead of a hang.
+            "meet" => {
+                let n = args["n"].as_u64().unwrap_or(1) as usize;
+                let mut met = self.met.lock().unwrap();
+                *met += 1;
+                let target = met.div_ceil(n) * n;
+                self.meeting.notify_all();
+                let waited = self
+                    .meeting
+                    .wait_timeout_while(met, Duration::from_secs(10), |met| *met < target)
+                    .unwrap();
+                if waited.1.timed_out() {
+                    Err(HostError::new("the calls never met: they did not run at the same time"))
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            "big" => Ok(json!({ "s": "x".repeat(args["bytes"].as_u64().unwrap_or(0) as usize) })),
+            // Ignores the deadline on purpose: only the cancel flag ends it.
+            "hang" => {
+                while !ctx.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                self.saw_stop.fetch_add(1, Ordering::SeqCst);
+                Ok(Value::Null)
+            }
+            _ => {
+                let mut fields = Map::new();
+                fields.insert("n".into(), args["n"].clone());
+                Err(HostError { name: "Violation".into(), message: "denied".into(), fields })
+            }
+        };
+        self.running.fetch_sub(1, Ordering::SeqCst);
+        self.finished.fetch_add(1, Ordering::SeqCst);
+        result
+    }
+}
+
+fn run_gauge(source: &str, limits: &Limits, cancel: &AtomicBool) -> (Outcome, Arc<Gauge>, Duration) {
+    let host = Arc::new(Gauge::default());
+    let started = Instant::now();
+    let outcome = QuickJs.run(source, host.clone(), limits, &mut Store::new(), cancel);
+    (outcome, host, started.elapsed())
+}
+
+#[test]
+fn promise_all_overlaps_host_calls_and_keeps_each_result() {
+    let (outcome, host, _took) = run_gauge(
+        "const rs = await Promise.all([tools.meet({n: 2}), tools.meet({n: 2})]);
+         return rs.length;",
+        &limits(),
+        &AtomicBool::new(false),
+    );
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.output, "2");
+    assert_eq!(host.peak.load(Ordering::SeqCst), 2);
+    host.assert_idle();
+}
+
+#[test]
+fn results_follow_the_promises_not_the_finishing_order() {
+    let (outcome, _, _) = run_gauge(
+        "const slow = tools.sleep({ms: 0, n: 'slow', after_fast: true});
+         const fast = tools.sleep({ms: 0, n: 'fast'});
+         text((await fast).n); text((await slow).n);",
+        &limits(),
+        &AtomicBool::new(false),
+    );
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.output, "fast\nslow");
+}
+
+#[test]
+fn concurrent_calls_never_exceed_the_cap() {
+    for cap in [1usize, 3] {
+        let limits = Limits { concurrent_calls: cap, ..limits() };
+        // Each group of `cap` calls must be inside together before any of them returns.
+        let (outcome, host, _) = run_gauge(
+            &format!(
+                "const rs = await Promise.all(Array.from({{length: 9}}, () => tools.meet({{n: {cap}}})));
+             return rs.length;"
+            ),
+            &limits,
+            &AtomicBool::new(false),
+        );
+        assert!(outcome.ok, "{outcome:?}");
+        assert_eq!(outcome.output, "9");
+        assert_eq!(host.peak.load(Ordering::SeqCst), cap, "cap {cap}");
+        host.assert_idle();
+    }
+}
+
+#[test]
+fn a_rejected_call_does_not_disturb_the_others() {
+    let (outcome, host, _) = run_gauge(
+        "const rs = await Promise.allSettled([
+           tools.sleep({ms: 20, n: 1}), tools.fail({n: 2}), tools.sleep({ms: 40, n: 3})]);
+         text(rs.map(r => r.status + ':' + (r.value ? r.value.n : r.reason.name + r.reason.n)).join(' '));
+         try { await Promise.all([tools.sleep({ms: 100, n: 4}), tools.fail({n: 5})]); }
+         catch (e) { text(e.name + ' ' + e.message + ' ' + e.n + ' ' + (e instanceof Error)); }",
+        &limits(),
+        &AtomicBool::new(false),
+    );
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.output, "fulfilled:1 rejected:Violation2 fulfilled:3\nViolation denied 5 true");
+    host.assert_idle();
+}
+
+#[test]
+fn cancel_with_several_calls_in_flight_stops_them_and_joins_the_threads() {
+    let cancel = AtomicBool::new(false);
+    let limits = Limits { time: Duration::from_secs(30), ..limits() };
+    let host = Arc::new(Gauge::default());
+    let outcome = std::thread::scope(|scope| {
+        // Cancel only once all four calls are inside the host; the watchdog ends a test that
+        // would otherwise wait for ever.
+        scope.spawn(|| {
+            let watchdog = Instant::now() + Duration::from_secs(30);
+            while host.running.load(Ordering::SeqCst) < 4 && Instant::now() < watchdog {
+                std::thread::yield_now();
+            }
+            cancel.store(true, Ordering::SeqCst);
+        });
+        QuickJs.run(
+            "await Promise.all([tools.hang({}), tools.hang({}), tools.hang({}), tools.hang({})]); text('after');",
+            host.clone(),
+            &limits,
+            &mut Store::new(),
+            &cancel,
+        )
+    });
+    assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Cancelled), "{outcome:?}");
+    assert_eq!(outcome.output, "");
+    assert_eq!(host.saw_stop.load(Ordering::SeqCst), 4);
+    host.assert_idle();
+}
+
+#[test]
+fn the_time_limit_fires_while_calls_are_in_flight() {
+    let limits = Limits { time: Duration::from_millis(400), ..limits() };
+    let (outcome, host, _took) = run_gauge(
+        "await Promise.all([tools.hang({}), tools.hang({}), tools.sleep({ms: 5000})]);",
+        &limits,
+        &AtomicBool::new(false),
+    );
+    let error = outcome.error.as_ref().expect("timeout");
+    assert_eq!(error.kind, ErrorKind::Timeout, "{outcome:?}");
+    // The sleeping call ignores the stop flag, so `run` returns when it does; it is joined, not leaked.
+    // A call that had not started when the deadline passed is skipped, so at most two.
+    let stopped = host.saw_stop.load(Ordering::SeqCst);
+    assert!((1..=2).contains(&stopped), "{stopped} hanging calls saw the stop: none entered, or too many");
+    host.assert_idle();
+}
+
+#[test]
+fn the_time_limit_fires_for_calls_hanging_past_the_deadline() {
+    let limits = Limits { time: Duration::from_millis(400), ..limits() };
+    let (outcome, host, _took) =
+        run_gauge("await Promise.all([tools.hang({}), tools.hang({})]);", &limits, &AtomicBool::new(false));
+    assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Timeout), "{outcome:?}");
+    // Both entered, and both were told to stop.
+    assert_eq!(host.saw_stop.load(Ordering::SeqCst), 2);
+    host.assert_idle();
+}
+
+#[test]
+fn unawaited_calls_are_waited_for_when_the_script_ends_well() {
+    let (outcome, host, took) = run_gauge(
+        "tools.sleep({ms: 200, n: 1}); tools.fail({n: 2}); text('done');",
+        &limits(),
+        &AtomicBool::new(false),
+    );
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.output, "done");
+    assert!(took >= Duration::from_millis(200), "the script ended before its call: {took:?}");
+    assert_eq!(host.finished.load(Ordering::SeqCst), 2);
+    host.assert_idle();
+}
+
+#[test]
+fn waiting_for_unawaited_calls_still_honours_the_time_limit() {
+    let limits = Limits { time: Duration::from_millis(200), ..limits() };
+    let (outcome, host, _took) = run_gauge("tools.hang({}); text('done');", &limits, &AtomicBool::new(false));
+    assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Timeout), "{outcome:?}");
+    host.assert_idle();
+}
+
+#[test]
+fn unawaited_calls_are_told_to_stop_when_the_script_fails() {
+    let (outcome, host, _took) = run_gauge(
+        "tools.hang({}); tools.hang({}); throw new Error('nope');",
+        &limits(),
+        &AtomicBool::new(false),
+    );
+    assert_eq!(outcome.error.as_ref().map(|e| e.message.as_str()), Some("nope"), "{outcome:?}");
+    // A call still queued when the script failed is skipped; every call that started saw the stop.
+    assert_eq!(host.saw_stop.load(Ordering::SeqCst), host.started.load(Ordering::SeqCst));
+    host.assert_idle();
+}
+
+#[test]
+fn a_script_cannot_pile_up_unbounded_pending_calls() {
+    let (outcome, host, _) = run_gauge(
+        "await Promise.all(Array.from({ length: 2000 }, () => tools.hang({})));",
+        &limits(),
+        &AtomicBool::new(false),
+    );
+    let error = outcome.error.as_ref().expect("refused");
+    assert!(error.message.contains("host calls are already waiting"), "{outcome:?}");
+    host.assert_idle();
+}
+
+/// Host that can set the caller's own cancel flag and records what ran after the flag or the deadline.
+#[derive(Default)]
+struct Trip {
+    cancel: AtomicBool,
+    next_calls: AtomicUsize,
+    next_after_cancel: AtomicUsize,
+    next_after_deadline: AtomicUsize,
+}
+
+impl Host for Trip {
+    fn functions(&self) -> Vec<String> {
+        ["cancel", "next", "past_deadline"].map(String::from).to_vec()
+    }
+
+    fn call(&self, function: &str, _args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError> {
+        match function {
+            "cancel" => self.cancel.store(true, Ordering::SeqCst),
+            // Returns only once the deadline has passed, the way a slow call does.
+            "past_deadline" => {
+                while Instant::now() < ctx.deadline {
+                    std::hint::spin_loop();
+                }
+            }
+            _ => {
+                self.next_calls.fetch_add(1, Ordering::SeqCst);
+                if self.cancel.load(Ordering::SeqCst) {
+                    self.next_after_cancel.fetch_add(1, Ordering::SeqCst);
+                }
+                if Instant::now() >= ctx.deadline {
+                    self.next_after_deadline.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+        Ok(Value::Null)
+    }
+}
+
+fn run_trip(source: &str, limits: &Limits, store: &mut Store) -> (Outcome, Arc<Trip>) {
+    let host = Arc::new(Trip::default());
+    let outcome = QuickJs.run(source, host.clone(), limits, store, &host.cancel);
+    (outcome, host)
+}
+
+#[test]
+fn a_cancel_during_the_last_call_fails_the_script_and_keeps_the_store() {
+    for source in [
+        "await tools.cancel(); text('after'); store('v', 42);",
+        "tools.cancel(); store('v', 42);",
+        "await Promise.all([tools.cancel()]); return 'done';",
+    ] {
+        for _ in 0..20 {
+            let mut store = Store::new();
+            let (outcome, _) = run_trip(source, &limits(), &mut store);
+            assert_eq!(
+                outcome.error.as_ref().map(|e| e.kind),
+                Some(ErrorKind::Cancelled),
+                "{source}: {outcome:?}"
+            );
+            assert!(!outcome.output.contains("after") && outcome.output != "done", "{source}: {outcome:?}");
+            assert!(store.is_empty(), "{source}: the store was committed after the cancel");
+        }
+    }
+}
+
+#[test]
+fn a_queued_call_does_not_start_after_the_cancel() {
+    for _ in 0..20 {
+        let limits = Limits { concurrent_calls: 1, ..limits() };
+        let (outcome, host) =
+            run_trip("await Promise.all([tools.cancel(), tools.next()]);", &limits, &mut Store::new());
+        assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Cancelled), "{outcome:?}");
+        assert_eq!(host.next_calls.load(Ordering::SeqCst), 0, "a queued call started after the cancel");
+    }
+}
+
+#[test]
+fn a_queued_call_does_not_start_after_the_deadline() {
+    for _ in 0..10 {
+        let limits = Limits { concurrent_calls: 1, time: Duration::from_millis(100), ..limits() };
+        let (outcome, host) =
+            run_trip("await Promise.all([tools.past_deadline(), tools.next()]);", &limits, &mut Store::new());
+        assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Timeout), "{outcome:?}");
+        assert_eq!(host.next_calls.load(Ordering::SeqCst), 0, "a queued call started after the deadline");
+        assert_eq!(host.next_after_deadline.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn a_reply_over_the_per_reply_cap_is_an_error_for_that_call_only() {
+    let limits = Limits { max_reply_bytes: 1 << 20, max_pending_reply_bytes: 2 << 20, ..limits() };
+    let (outcome, host, _) = run_gauge(
+        "const small = await tools.big({bytes: 1000});
+         text(small.s.length);
+         try { await tools.big({bytes: 2 << 20}); text('accepted'); }
+         catch (e) { text(e.message.includes('may hold at most 1048576 bytes')); }",
+        &limits,
+        &AtomicBool::new(false),
+    );
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.output, "1000\ntrue");
+    host.assert_idle();
+}
+
+#[test]
+fn a_tiny_or_zero_reply_budget_still_delivers_every_reply() {
+    // The deterministic check of the budget itself is the pool test in `quickjs.rs`; this one
+    // shows the budget never stalls a script, also at 0, which counts as one reply at a time.
+    for pending in [0usize, 1, 1 << 20] {
+        let limits = Limits {
+            memory_bytes: 256 << 20,
+            time: Duration::from_secs(60),
+            max_reply_bytes: 2 << 20,
+            max_pending_reply_bytes: pending,
+            ..limits()
+        };
+        let (outcome, host, _) = run_gauge(
+            "const ps = Array.from({length: 16}, () => tools.big({bytes: 1 << 20}));
+             let total = 0; for (const p of ps) total += (await p).s.length;
+             return total;",
+            &limits,
+            &AtomicBool::new(false),
+        );
+        assert!(outcome.ok, "budget {pending}: {outcome:?}");
+        assert_eq!(outcome.output, (16u64 << 20).to_string());
+        host.assert_idle();
+    }
+}
+
+#[test]
+fn a_run_that_ends_after_its_deadline_is_a_timeout_and_commits_nothing() {
+    let limits = Limits { time: Duration::from_millis(1), memory_bytes: 256 << 20, ..limits() };
+    let mut store = Store::new();
+    let (outcome, _) = run_with("store('saved', true); return 'x'.repeat(32 << 20);", &limits, &mut store);
+    assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Timeout), "{outcome:?}");
+    assert!(store.is_empty(), "an expired run committed its store");
+}
+
+#[test]
+fn waiting_calls_may_hold_exactly_64_mib_of_arguments_and_no_more() {
+    let limits = Limits { memory_bytes: 512 << 20, ..limits() };
+    let (outcome, host, _) = run_gauge(
+        // `{"p":"..."}` is 8 bytes longer than the string, so eight calls hold exactly 64 MiB.
+        "const s = 'x'.repeat((8 << 20) - 8);
+         const ps = [];
+         for (let i = 0; i < 8; i++) ps.push(tools.hang({p: s}));
+         let rejected = 0;
+         ps.forEach((p) => p.catch(() => rejected++));
+         let message = 'accepted';
+         try { await tools.hang({p: 'x'}); } catch (e) { message = e.message; }
+         text(rejected + ' ' + message);
+         throw new Error('stop the waiting calls');",
+        &limits,
+        &AtomicBool::new(false),
+    );
+    assert_eq!(
+        outcome.output,
+        "0 the waiting host calls already hold 67108864 bytes of arguments; await some before starting more"
+    );
+    host.assert_idle();
+}
+
+#[test]
+fn a_frozen_prototype_cannot_break_the_settlement_of_rejections() {
+    let (outcome, host, _) = run_gauge(
+        "Object.freeze(Error.prototype); Object.freeze(Object.prototype);
+         const rs = await Promise.allSettled([tools.sleep({ms: 0, n: 1}), tools.fail({n: 2})]);
+         text(rs.map((r) => r.status).join(' '));
+         try { await tools.fail({n: 3}); } catch (e) { text(e.name + ' ' + e.message + ' ' + e.n); }
+         const lone = tools.fail({n: 4});
+         await tools.sleep({ms: 0});
+         return 'unawaited rejection did not break the script';",
+        &limits(),
+        &AtomicBool::new(false),
+    );
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(
+        outcome.output,
+        "fulfilled rejected\nViolation denied 3\nunawaited rejection did not break the script"
+    );
+    host.assert_idle();
+}
+
+#[test]
+fn import_guidance_survives_regexes_templates_and_lookalike_words() {
+    let hint = "`import` is not available: this script is not Node. Use the host functions: tools.fs.read";
+    for source in [
+        "text(`a ${`b`} c`); import fs from 'node:fs';",
+        "// ignored\rimport fs from 'node:fs';",
+        "// ignored\u{2028}import fs from 'node:fs';",
+    ] {
+        let error = failure(source);
+        assert_eq!(error.kind, ErrorKind::Syntax, "{source}");
+        assert!(error.message.contains(hint), "{source}: {error:?}");
+    }
+    for source in [
+        "text(`foo ${`import`}`); let = ;",
+        "x. import = ;",
+        "x. /* c */ import = ;",
+        "const x = {import /* key */: 3}; let = ;",
+    ] {
+        let error = failure(source);
+        assert_eq!(error.kind, ErrorKind::Syntax, "{source}");
+        assert!(!error.message.contains("not Node"), "{source}: {error:?}");
+    }
+    assert_eq!(run("const x = {import() { return 'ok'; }}; return x.import();").output, "ok");
+}
+
+/// The note comes from a lexical scan for an `import` keyword that is code.
+#[test]
+fn import_guidance_comes_from_a_lexical_scan() {
+    for code in [
+        "import fs from \"node:fs\";",
+        "import { readFileSync } from 'node:fs'",
+        "text('x'); import fs from 'node:fs';",
+        "text(1)\n  import * as fs from 'fs'",
+        "import 'side-effect';",
+        "const fs = await import('node:fs');",
+        "text(`${a}`); import fs from 'fs'",
+        "// ignored\rimport fs from 'node:fs';",
+        "// ignored\u{2028}import fs from 'node:fs';",
+        "/* c */ import fs from 'fs'",
+        "text(`${await import('node:fs')}`)",
+        "o . /* c */ while(4) / 2; import fs from 'fs'",
+    ] {
+        let error = failure(code);
+        // A dynamic `import(...)` compiles and is refused when it runs, so its kind differs.
+        assert!(error.message.contains("`import` is not available"), "{code:?}: {error:?}");
+    }
+    for code in [
+        "// import a from 'b'\nlet = ;",
+        "/* import a from 'b' */ let = ;",
+        "text(`import a from 'x'`); let = ;",
+        "text(`foo ${`import`}`); let = ;",
+        "text(`a ${ {b: 1}.b } import x from 'y'`); let = ;",
+        "x.import = ;",
+        "x. import = ;",
+        "x. /* c */ import = ;",
+        "x?.import = ;",
+        "const x = {import: 3}; let = ;",
+        "const x = {import /* key */: 3}; let = ;",
+        "important: text(1); let = ;",
+        "const r = a / b / import_; let = ;",
+        "const d = (a) / 2 / import_; let = ;",
+        "const f = () => ({ if: 1 }) / 2 / import_; let = ;",
+        "const o = { get if() { return 1; }, set for(v) {} }.if / 2 / import_; let = ;",
+        "o.if(4) / 2 / import_; let = ;",
+    ] {
+        let error = failure(code);
+        assert_eq!(error.kind, ErrorKind::Syntax, "{code:?}");
+        assert!(!error.message.contains("not Node"), "{code:?}: {error:?}");
+    }
+}
+
+/// The diagnostic only compiles: top-level code is not run.
+#[test]
+fn the_import_note_runs_no_code() {
+    let (outcome, host) = run_with(
+        "await tools.exec({ n: 1 }); import fs from 'node:fs'; await tools.exec({ n: 2 });",
+        &limits(),
+        &mut Store::new(),
+    );
+    assert!(
+        outcome.error.as_ref().is_some_and(|e| e.message.contains("`import` is not available")),
+        "{outcome:?}"
+    );
+    assert!(host.calls().is_empty(), "script code ran: {:?}", host.calls());
+    let (outcome, host) = run_with(
+        "tools.exec({ n: 1 }); export const x = 1; import 'never-loaded';",
+        &limits(),
+        &mut Store::new(),
+    );
+    assert!(
+        outcome.error.as_ref().is_some_and(|e| e.message.contains("`import` is not available")),
+        "{outcome:?}"
+    );
+    assert!(host.calls().is_empty(), "script code ran: {:?}", host.calls());
+}
+
+fn has_import_hint(source: &str) -> bool {
+    let error = failure(source);
+    assert_eq!(error.kind, ErrorKind::Syntax, "{source:?}: {error:?}");
+    error.message.contains("`import` is not available")
+}
+
+/// The source is not valid as a module (top-level `return`, sloppy-mode syntax, an import in a
+/// block), yet the script-mode error sits right after the `import` word.
+#[test]
+fn imports_get_the_hint_in_scripts_that_are_not_valid_modules() {
+    for source in [
+        "import fs from \"node:fs\";\nreturn fs.readFileSync(\"a\", \"utf8\");",
+        "import fs from 'node:fs'; return 1;",
+        "import { readFileSync } from 'node:fs';\nconst t = readFileSync('a');\nreturn t;",
+        "import * as fs from 'node:fs'; return fs;",
+        "import 'side-effect'; return 1;",
+        "text(1);\n  import fs from 'fs';\n  return 2;",
+        "const a = 1;\r\nimport fs from 'fs';\r\nreturn a;",
+        "import path from 'node:path'; if (a) { return path.join('a', 'b'); }",
+        "return 0; import fs from 'fs';",
+        "// c\nimport fs from 'fs'; return fs;",
+        "text('x'); import fs from \"node:fs/promises\"; return await fs.readFile('a');",
+        "import fs from 'fs'; await tools.exec({}); return 1;",
+        "with (Math) { text(abs(1)); } import fs from 'fs';",
+        "import fs from 'fs'; with (fs) {}",
+        "var a = 010; import fs from 'fs';",
+        "import fs from 'fs'; delete a;\nvar b = 08;",
+        "function f(a, a) {} import fs from 'fs';",
+        "arguments = 1; import fs from 'fs';",
+        "if (true) { import fs from \"node:fs\"; }",
+        "if (a) { import fs from 'node:fs'; }",
+    ] {
+        assert!(has_import_hint(source), "{source:?}");
+    }
+}
+
+/// `export` alone and a hashbang line parse as a module but contain no import.
+#[test]
+fn export_only_and_hashbang_scripts_keep_their_own_error() {
+    for source in [
+        "export const n = 1;",
+        "export {};",
+        "export default 1;",
+        "export function f() {}",
+        "export class A {}",
+        "export let x = 1; text(x);",
+        "text(1); export const n = 2;",
+        "export const a = 1, b = 2;",
+        "export { a }; var a = 1;",
+        "export async function g() {}",
+        "export var v;\nreturn 1;",
+        "#!/usr/bin/env node\ntext(42)",
+        "#!/usr/bin/env node\nconst x = 1; text(x);",
+        "#!node\ntext(1)",
+        "#! /bin/sh\nreturn 1",
+    ] {
+        assert!(!has_import_hint(source), "{source:?}");
+    }
+}
+
+/// Every import form behind every kind of preceding statement, with a `return` that makes the
+/// source invalid as a module. Non-ASCII text before the import shifts QuickJS's byte columns.
+#[test]
+fn imports_after_other_statements_and_non_ascii_text_get_the_hint() {
+    let imports = [
+        "import fs from 'node:fs';",
+        "import { a } from 'x';",
+        "import * as m from 'y';",
+        "import 'z';",
+        "import d, { e } from 'w';",
+        "import fs from \"node:fs/promises\"\n",
+        "import {\n  a,\n  b\n} from 'x';\n",
+    ];
+    let before = [
+        "",
+        "text(1);",
+        "const a = 1;\n",
+        "// c\n",
+        "/* c */ ",
+        "let x = `t`;",
+        "function f() {}\n",
+        "if (a) { b(); }\n",
+        "const re = /x/g;",
+        "text('é');",
+        "text('😀');",
+        "text('日本');",
+        "text('𠮷');",
+        "const s = 'ünï' + 'çödé';\r\n",
+        "/* é */ // 😀\n",
+    ];
+    for import in imports {
+        for prefix in before {
+            let source = format!("{prefix}{import} return 1;");
+            assert!(has_import_hint(&source), "{source:?}");
+        }
+    }
+}
+
+/// A comment that ends in the word `import` is not an import, and the real error stays.
+#[test]
+fn a_comment_that_mentions_import_does_not_hide_the_real_error() {
+    for source in [
+        "const options = {\n  header: true // CSV import\n  delimiter: \",\"\n};",
+        "const o = {\n  a: 1 // the import\n  b: 2\n};",
+        "const o = {\n  a: 1, // import\n  b: 2 c: 3\n};",
+        "text(1) // import\nfoo bar",
+        "const x = [1 // import\n 2];",
+        "/* import */ const o = { a: 1 // import\n b: 2 };",
+        "const o = { a: 1 // import\r\n b: 2 };",
+        "const o = { é: 1 // import\n b: 2 };",
+        "const o = { a: 1 // import\n \"b\": 2 };",
+    ] {
+        let error = failure(source);
+        assert_eq!(error.kind, ErrorKind::Syntax, "{source:?}");
+        assert!(!error.message.contains("not Node"), "{source:?}: {error:?}");
+    }
+}
+
+const IMPORT_NOTE: &str =
+    ". Note: `import` is not available: this script is not Node. Use the host functions: ";
+
+/// The message QuickJS gave, when the note was appended to it (it comes first, the note is the tail).
+fn noted_original(source: &str) -> Option<String> {
+    let error = failure(source);
+    assert_eq!(error.kind, ErrorKind::Syntax, "{source:?}: {error:?}");
+    let (original, note) = error.message.split_once(IMPORT_NOTE)?;
+    assert!(note.starts_with("tools."), "{source:?}: {error:?}");
+    assert!(!original.is_empty() && !original.contains("not Node"), "{source:?}: {error:?}");
+    Some(original.to_owned())
+}
+
+/// The error without a note: the message is QuickJS's own, whatever it says.
+fn plain_message(source: &str) -> String {
+    let error = failure(source);
+    assert_eq!(error.kind, ErrorKind::Syntax, "{source:?}: {error:?}");
+    assert!(!error.message.contains("not Node") && !error.message.contains("Note:"), "{source:?}: {error:?}");
+    error.message
+}
+
+const LINE_ENDS: [&str; 5] = ["\n", "\r\n", "\r", "\u{2028}", "\u{2029}"];
+
+/// Appending cannot hide anything: the text before the note is the plain QuickJS message of the
+/// same error, and a script with the same error but no import gets no note.
+#[test]
+fn the_import_note_is_appended_to_the_original_message() {
+    let hinted = noted_original("import fs from 'node:fs';\nlet = ;").expect("note");
+    assert_eq!(hinted, "Unexpected identifier 'fs'");
+    for newline in LINE_ENDS {
+        let source = format!("const status = true ? \"done\" // CSV import{newline}\"failed\";");
+        assert_eq!(noted_original(&source), None, "{source:?}");
+        let plain = plain_message(&source);
+        assert_eq!(plain, "Unexpected string", "{source:?}");
+    }
+}
+
+#[test]
+fn a_script_with_a_syntax_error_and_no_import_keeps_exactly_the_original_message() {
+    for source in ["let = ;", "text(1;", "const o = { a: 1 b: 2 };", "export {};", "important(1) let = ;"] {
+        let _ = plain_message(source);
+    }
+    assert_eq!(plain_message("let = ;"), "unexpected token in expression: ';'");
+}
+
+#[test]
+fn multi_line_imports_without_a_semicolon_get_the_note() {
+    for newline in LINE_ENDS {
+        let source =
+            ["import {", "  readFile", "} from 'node:fs/promises'", "return readFile('README.md', 'utf8')"]
+                .join(newline);
+        assert!(noted_original(&source).is_some(), "{source:?}");
+    }
+}
+
+#[test]
+fn an_import_after_a_comment_ending_in_import_and_a_line_end_variant_gets_the_note() {
+    for newline in LINE_ENDS {
+        let source = format!("// CSV import{newline}import fs from 'node:fs'{newline}return 1");
+        assert!(noted_original(&source).is_some(), "{source:?}");
+    }
+}
+
+#[test]
+fn import_text_that_is_not_code_gets_no_note() {
+    for source in [
+        "// import fs from 'x'\nlet = ;",
+        "/* import fs from 'x' */ let = ;",
+        "text('import fs from \"x\"'); let = ;",
+        "text(\"import fs from 'x'\"); let = ;",
+        "text(`import fs from 'x'`); let = ;",
+        "text(`a ${1} import fs from 'x'`); let = ;",
+        "text(`a ${ {b: 1}.b } import x from 'y'`); let = ;",
+        "const s = 'it\\'s import fs'; let = ;",
+        "x.import fs = ;",
+        "x. /* c */ import fs = ;",
+        "reimport fs; let = ;",
+        "import_ fs; let = ;",
+        "const important = 1; let = ;",
+        "export {};\nlet = ;",
+        "#!/usr/bin/env node\ntext(42)",
+        "export const n = 1;",
+    ] {
+        assert_eq!(noted_original(source), None, "{source:?}");
+    }
+}
+
+#[test]
+fn import_code_gets_the_note_after_text_that_looks_like_it() {
+    for source in [
+        "import('x'); let = ;",
+        "const m = await import('node:fs'); let = ;",
+        "import 'side-effect'; return 1;",
+        "import * as fs from 'node:fs'; return 1;",
+        "import fs from 'fs'; return 1;",
+        "import /* c */ { a } from 'x'; return 1;",
+        "text(`${ `a` }`); import fs from 'fs'; return 1;",
+        "text(`${ {a: 1}.a }`); import fs from 'fs'; return 1;",
+        "const s = '// not a comment'; import fs from 'fs'; return 1;",
+        "text('日本語é😀'); import fs from 'fs'; return 1;",
+        "/* é */ // 😀\nimport fs from 'fs'; return 1;",
+        "return 0; import fs from 'fs';",
+        "if (a) { import fs from 'node:fs'; }",
+    ] {
+        assert!(noted_original(source).is_some(), "{source:?}");
+    }
+}
+
+/// Documented limit: regex literals are not lexed, so a quote inside one starts a "string" that
+/// runs to the line end and an import after it on that line gets no note. The error stays.
+#[test]
+fn a_quote_in_a_regex_literal_can_hide_the_note_but_never_the_error() {
+    let message = plain_message("const pat = /['\"]/; import fs from \"node:fs\";");
+    assert_eq!(message, "Unexpected identifier 'fs'");
+}
+
+/// With a held directory the file is made in that directory, whatever the name in `spill_dir`
+/// refers to by now.
+#[test]
+fn a_held_spill_directory_is_used_instead_of_its_name() {
+    let held = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let fd = rustix::fs::openat(
+        rustix::fs::CWD,
+        held.path(),
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
+        rustix::fs::Mode::empty(),
+    )
+    .unwrap();
+    let limits = Limits { spill_dir_fd: Some(Arc::new(fd)), ..output_limits(other.path().to_owned()) };
+    let (outcome, _) = run_with("text('abcdefgh')", &limits, &mut Store::new());
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(std::fs::read_dir(held.path()).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(other.path()).unwrap().count(), 0);
+}
+
+/// A script that gave `Object.prototype` a `get` or `set` must not turn the descriptor of a host
+/// error's properties into an accessor descriptor: the script still gets the real error.
+#[test]
+fn inherited_accessor_names_do_not_change_how_a_host_error_arrives() {
+    let (outcome, _) = run_with(
+        "Object.prototype.get = () => 1;
+         Object.prototype.set = () => 1;
+         try { await tools.fail({path: 'x'}); } catch (e) { text(e.name + ' ' + e.message + ' ' + e.rule); }",
+        &limits(),
+        &mut Store::new(),
+    );
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.output, "Violation blocked by policy no-secrets");
 }

@@ -90,11 +90,7 @@ fn host(dir: &Path, tweak: impl FnOnce(&mut Config)) -> Arc<ToolHost> {
 
 fn call(host: &ToolHost, function: &str, args: Value) -> Result<Value, HostError> {
     let cancel = AtomicBool::new(false);
-    host.call(
-        function,
-        args,
-        &CallContext { deadline: Instant::now() + Duration::from_secs(60), cancel: &cancel },
-    )
+    host.call(function, args, &CallContext::new(Instant::now() + Duration::from_secs(60), &cancel))
 }
 
 fn code_of(err: &HostError) -> &str {
@@ -433,7 +429,7 @@ fn r5_the_deadline_and_cancellation_are_kept_between_files_that_each_take_a_whil
     let h = host(dir.path(), |c| c.hooks.truncate_kb = 64 * 1024);
     let cancel = AtomicBool::new(false);
     let started = Instant::now();
-    let ctx = CallContext { deadline: Instant::now() + Duration::from_millis(500), cancel: &cancel };
+    let ctx = CallContext::new(Instant::now() + Duration::from_millis(500), &cancel);
     let result = h.call("code.exports", json!({}), &ctx);
     assert!(result.is_err(), "a call that cannot finish in time does not answer");
     assert!(started.elapsed() < Duration::from_secs(5), "stopped after {:?}", started.elapsed());

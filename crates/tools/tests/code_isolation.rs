@@ -73,7 +73,7 @@ fn call_in(host: &ToolHost, seconds: u64) -> Result<Value, HostError> {
     host.call(
         "code.exports",
         json!({}),
-        &CallContext { deadline: Instant::now() + Duration::from_secs(seconds), cancel: &cancel },
+        &CallContext::new(Instant::now() + Duration::from_secs(seconds), &cancel),
     )
 }
 
@@ -216,7 +216,7 @@ fn r6_the_deadline_and_cancellation_kill_a_worker_in_the_middle_of_a_parse_and_r
         }
         let started = Instant::now();
         let wait = if cancelled { 30_000 } else { 300 };
-        let ctx = CallContext { deadline: Instant::now() + Duration::from_millis(wait), cancel: &cancel };
+        let ctx = CallContext::new(Instant::now() + Duration::from_millis(wait), &cancel);
         let err = host.call("code.exports", json!({}), &ctx).unwrap_err();
         let latency = started.elapsed();
         stop.store(true, Ordering::Relaxed);
@@ -318,7 +318,7 @@ fn exports_of(host: &ToolHost, file: &str, seconds: u64) -> Result<Value, HostEr
     host.call(
         "code.exports",
         json!({ "file": file }),
-        &CallContext { deadline: Instant::now() + Duration::from_secs(seconds), cancel: &cancel },
+        &CallContext::new(Instant::now() + Duration::from_secs(seconds), &cancel),
     )
 }
 
@@ -410,7 +410,7 @@ fn r7_a_call_waiting_behind_another_keeps_its_own_deadline_and_cancellation() {
     let first = {
         let (host, stop) = (host.clone(), stop.clone());
         thread::spawn(move || {
-            let ctx = CallContext { deadline: Instant::now() + Duration::from_secs(60), cancel: &stop };
+            let ctx = CallContext::new(Instant::now() + Duration::from_secs(60), &stop);
             host.call("code.exports", json!({}), &ctx)
         })
     };
@@ -426,7 +426,7 @@ fn r7_a_call_waiting_behind_another_keeps_its_own_deadline_and_cancellation() {
         }
         let started = Instant::now();
         let wait = if cancelled { Duration::from_secs(30) } else { Duration::from_millis(100) };
-        let ctx = CallContext { deadline: Instant::now() + wait, cancel: &cancel };
+        let ctx = CallContext::new(Instant::now() + wait, &cancel);
         let err = host.call("code.exports", json!({}), &ctx).unwrap_err();
         let late = started.elapsed().saturating_sub(Duration::from_millis(100));
         println!("cancelled={cancelled}: returned {late:?} after its own deadline");
@@ -464,7 +464,7 @@ fn r7_a_grandchild_that_holds_the_pipes_does_not_hold_the_call_back() {
     let pids = watch(&provider, &stop, Some);
     let cancel = AtomicBool::new(false);
     let started = Instant::now();
-    let ctx = CallContext { deadline: Instant::now() + Duration::from_millis(300), cancel: &cancel };
+    let ctx = CallContext::new(Instant::now() + Duration::from_millis(300), &cancel);
     let err = host.call("code.exports", json!({}), &ctx).unwrap_err();
     let late = started.elapsed().saturating_sub(Duration::from_millis(300));
     stop.store(true, Ordering::Relaxed);
@@ -711,7 +711,7 @@ fn r9_a_transient_result_never_reaches_an_index_another_call_can_use() {
     }
     // A call that gives up while the first still reads.
     let cancel = AtomicBool::new(false);
-    let ctx = CallContext { deadline: Instant::now() + Duration::from_millis(100), cancel: &cancel };
+    let ctx = CallContext::new(Instant::now() + Duration::from_millis(100), &cancel);
     assert!(host.call("code.exports", json!({}), &ctx).is_err());
     first.join().unwrap().unwrap();
     // Later healthy calls must see what `b.ts` really says, as a host that never met the bad answer does.
@@ -807,7 +807,7 @@ fn r9_descendants_that_escaped_the_group_do_not_keep_descriptors_and_threads_of_
     let (host, _) = host(dir.path(), &helper);
     for _ in 0..3 {
         let cancel = AtomicBool::new(false);
-        let ctx = CallContext { deadline: Instant::now() + Duration::from_millis(150), cancel: &cancel };
+        let ctx = CallContext::new(Instant::now() + Duration::from_millis(150), &cancel);
         assert!(host.call("code.exports", json!({}), &ctx).is_err());
     }
     // The descendants are still there. What ader holds of their pipes (which other tests' workers do not
@@ -946,7 +946,7 @@ fn r10_a_file_that_failed_makes_what_the_graph_says_it_imports_uncertain() {
             .call(
                 "code.references",
                 json!({ "symbol": "a.ts:value" }),
-                &CallContext { deadline: Instant::now() + Duration::from_secs(60), cancel: &cancel },
+                &CallContext::new(Instant::now() + Duration::from_secs(60), &cancel),
             )
             .unwrap();
         (exports, references)

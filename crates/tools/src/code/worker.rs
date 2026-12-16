@@ -486,7 +486,7 @@ impl Worker {
                 Ok(reply) => return Ok(reply),
                 Err(RecvTimeoutError::Disconnected) => return Ok(Reply::Died),
                 Err(RecvTimeoutError::Timeout) => {
-                    if ctx.cancel.load(Ordering::Relaxed) || Instant::now() >= ctx.deadline {
+                    if ctx.is_cancelled() || Instant::now() >= ctx.deadline {
                         return Err(stopped());
                     }
                 }
@@ -541,7 +541,7 @@ impl Slot {
             if let Some(done) = outcome.as_ref() {
                 return Ok(done.clone());
             }
-            if ctx.cancel.load(Ordering::Relaxed) || Instant::now() >= ctx.deadline {
+            if ctx.is_cancelled() || Instant::now() >= ctx.deadline {
                 return Err(stopped());
             }
             outcome = self.done.wait_timeout(outcome, POLL).unwrap_or_else(PoisonError::into_inner).0;
@@ -690,7 +690,7 @@ impl Pool {
                 Ok(worker) => return Ok(worker),
                 Err(TryLockError::Poisoned(p)) => return Ok(p.into_inner()),
                 Err(TryLockError::WouldBlock) => {
-                    if ctx.cancel.load(Ordering::Relaxed) || Instant::now() >= ctx.deadline {
+                    if ctx.is_cancelled() || Instant::now() >= ctx.deadline {
                         return Err(stopped());
                     }
                     thread::sleep(Duration::from_millis(1));

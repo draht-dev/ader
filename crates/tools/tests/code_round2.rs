@@ -105,11 +105,7 @@ fn host(dir: &Path, tweak: impl FnOnce(&mut Config)) -> Arc<ToolHost> {
 
 fn call(host: &ToolHost, function: &str, args: Value) -> Result<Value, HostError> {
     let cancel = AtomicBool::new(false);
-    host.call(
-        function,
-        args,
-        &CallContext { deadline: Instant::now() + Duration::from_secs(60), cancel: &cancel },
-    )
+    host.call(function, args, &CallContext::new(Instant::now() + Duration::from_secs(60), &cancel))
 }
 
 fn code_of(err: &HostError) -> &str {
@@ -867,7 +863,7 @@ fn r4_a_file_with_very_many_declarators_keeps_to_the_deadline_and_to_cancellatio
     let h = host(dir.path(), |c| c.hooks.truncate_kb = 64 * 1024);
     let cancel = AtomicBool::new(false);
     let start = Instant::now();
-    let ctx = CallContext { deadline: Instant::now() + Duration::from_secs(2), cancel: &cancel };
+    let ctx = CallContext::new(Instant::now() + Duration::from_secs(2), &cancel);
     let _ = h.call("code.exports", json!({}), &ctx);
     assert!(start.elapsed() < Duration::from_secs(6), "the deadline was kept to {:?}", start.elapsed());
     let dir = declarators_project(40_000);
@@ -879,7 +875,7 @@ fn r4_a_file_with_very_many_declarators_keeps_to_the_deadline_and_to_cancellatio
             std::thread::sleep(Duration::from_millis(300));
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         });
-        let ctx = CallContext { deadline: Instant::now() + Duration::from_secs(60), cancel: &cancel };
+        let ctx = CallContext::new(Instant::now() + Duration::from_secs(60), &cancel);
         let _ = h.call("code.exports", json!({}), &ctx);
     });
     assert!(start.elapsed() < Duration::from_secs(4), "cancellation took {:?}", start.elapsed());

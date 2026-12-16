@@ -46,7 +46,6 @@ use std::hash::{DefaultHasher, Hasher};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -65,7 +64,9 @@ use self::worker::{Cache, Pool};
 use crate::args::{Args, Spec};
 use crate::fs::{ignore_files_are_safe, FileLimit};
 use crate::paths::Sandbox;
-use crate::{CatalogBuilder, CatalogError, NamespaceInfo, Source, ToolCatalog, ToolEntry, ToolProvider};
+use crate::{
+    CatalogBuilder, CatalogError, NamespaceInfo, ProjectAccess, Source, ToolCatalog, ToolEntry, ToolProvider,
+};
 
 /// Where `draht-tools kg build` writes the graph.
 pub const DEFAULT_GRAPH: &str = ".planning/codebase/graph.json";
@@ -734,7 +735,7 @@ fn stopped() -> HostError {
 }
 
 fn alive(ctx: &CallContext<'_>, n: usize) -> Result<(), HostError> {
-    if n.is_multiple_of(256) && (ctx.cancel.load(Ordering::Relaxed) || Instant::now() >= ctx.deadline) {
+    if n.is_multiple_of(256) && (ctx.is_cancelled() || Instant::now() >= ctx.deadline) {
         return Err(stopped());
     }
     Ok(())
@@ -2051,6 +2052,10 @@ fn audit_args(spec: &Spec, args: &Value) -> Value {
 }
 
 impl ToolProvider for CodeProvider {
+    fn project_access(&self, _tool: &ToolEntry) -> ProjectAccess {
+        ProjectAccess::Read
+    }
+
     fn policy(&self, tool: &ToolEntry, args: &Value) -> Result<(), HostError> {
         let spec =
             spec_of(tool).ok_or_else(|| HostError::new(format!("`{}` is not a code function", tool.id())))?;

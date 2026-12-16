@@ -44,7 +44,7 @@ fn r02_deeply_nested_templates_do_not_overflow_the_stack() {
     let catalog = Arc::new(catalog.sanitized(&Redactor::default()).unwrap());
     let host = Arc::new(host.with_catalog(catalog).unwrap().with_provider(Source::Code, Arc::new(provider)));
     let cancel = AtomicBool::new(false);
-    let ctx = CallContext { deadline: Instant::now() + Duration::from_secs(60), cancel: &cancel };
+    let ctx = CallContext::new(Instant::now() + Duration::from_secs(60), &cancel);
     // Nesting that deep is not read: the file is uncertain as a whole, and nothing of it is unreferenced.
     let deep: Value = host.call("code.exports", json!({ "file": "deep.ts" }), &ctx).unwrap();
     assert_eq!(deep["uncertain"][0]["reasons"], json!(["parse_error"]), "{deep}");
@@ -96,7 +96,11 @@ fn r5_sixty_thousand_braces_are_uncertain_not_an_abort_even_through_a_script() {
         time: Duration::from_secs(60),
         output_bytes: 1 << 20,
         spill_dir: dir.path().join(".ader/tmp"),
+        spill_dir_fd: None,
         spill_bytes: 0,
+        concurrent_calls: 4,
+        max_reply_bytes: 32 << 20,
+        max_pending_reply_bytes: 64 << 20,
     };
     let outcome = QuickJs.run(
         "const r = await tools.code.exports({ file: \"lib.ts\" });

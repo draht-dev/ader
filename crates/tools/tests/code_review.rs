@@ -81,11 +81,7 @@ fn host(dir: &Path, tweak: impl FnOnce(&mut Config)) -> Arc<ToolHost> {
 
 fn call(host: &ToolHost, function: &str, args: Value) -> Result<Value, HostError> {
     let cancel = AtomicBool::new(false);
-    host.call(
-        function,
-        args,
-        &CallContext { deadline: Instant::now() + Duration::from_secs(60), cancel: &cancel },
-    )
+    host.call(function, args, &CallContext::new(Instant::now() + Duration::from_secs(60), &cancel))
 }
 
 fn code_of(err: &HostError) -> &str {

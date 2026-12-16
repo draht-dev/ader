@@ -65,11 +65,7 @@ fn host(dir: &Path, tweak: impl FnOnce(&mut Config)) -> Arc<ToolHost> {
 
 fn call(host: &ToolHost, function: &str, args: Value) -> Result<Value, HostError> {
     let cancel = AtomicBool::new(false);
-    host.call(
-        function,
-        args,
-        &CallContext { deadline: Instant::now() + Duration::from_secs(60), cancel: &cancel },
-    )
+    host.call(function, args, &CallContext::new(Instant::now() + Duration::from_secs(60), &cancel))
 }
 
 fn script(host: &Arc<ToolHost>, dir: &Path, source: &str) -> String {
@@ -78,7 +74,11 @@ fn script(host: &Arc<ToolHost>, dir: &Path, source: &str) -> String {
         time: Duration::from_secs(60),
         output_bytes: 1 << 20,
         spill_dir: dir.join(".ader/tmp"),
+        spill_dir_fd: None,
         spill_bytes: 0,
+        concurrent_calls: 4,
+        max_reply_bytes: 32 << 20,
+        max_pending_reply_bytes: 64 << 20,
     };
     let outcome = QuickJs.run(source, host.clone(), &limits, &mut Store::new(), &AtomicBool::new(false));
     assert!(outcome.ok, "{outcome:?}");

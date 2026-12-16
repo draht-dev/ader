@@ -27,29 +27,29 @@ mod sandbox;
 mod schema;
 mod stage;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use ader_config::Config;
 use ader_engine::{CallContext, Host, HostError};
 pub use ader_hooks::TruncateField;
-use ader_hooks::{Call, HostCall, Pipeline, Prepared, Redactor, TaskSpills};
+use ader_hooks::{Call, HostCall, Pipeline, Prepared, Redactor, TaskSpills, Until};
 use serde_json::Value;
 
 use crate::args::Spec;
 use crate::discovery::fit_answer;
 use crate::exec::{ExecEnv, Program};
 use crate::fs::FileLimit;
-use crate::lock::ProjectLock;
 use crate::paths::Sandbox;
 use crate::sandbox::SandboxRuntime;
+
+pub use crate::lock::{ExclusiveGuard, LockError, ProjectLock, SharedGuard};
 
 pub use catalog::{
     CatalogBuilder, CatalogError, Namespace, NamespaceInfo, SanitizedCatalog, Signature, Source, ToolCatalog,
@@ -66,6 +66,18 @@ pub use code::{
 pub use ranking::{rank_documents, tokenize, tool_search_text, SearchDocument};
 pub use schema::{schema_to_type, schema_work, schema_work_until};
 
+/// How a provider's tool touches the project's files; see [`ToolProvider::project_access`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectAccess {
+    /// Neither reads nor writes project files (pure metadata such as discovery). No lock is held.
+    None,
+    /// Reads project files and changes nothing: the shared lock, like `fs.read`.
+    Read,
+    /// Creates, changes or removes project files, or runs programs: the exclusive lock, like
+    /// `fs.write` and `exec`.
+    Write,
+}
+
 /// Runs the tools of one [`Source`] that is not built in. Registered with [`ToolHost::with_provider`]
 /// next to the entries it serves in the catalog.
 ///
@@ -80,7 +92,18 @@ pub use schema::{schema_to_type, schema_work, schema_work_until};
 /// every later call of its tools fails at once with `ProviderDisabled`, also audited. Rust's
 /// default panic hook still prints the payload to stderr (the user's terminal, not the model).
 /// `log_args` and `truncate` run inside the same boundary as `policy`, `budget` and `call`.
+///
+/// Locking contract: a provider declares in [`ToolProvider::project_access`] how its tools touch the
+/// project's files. The host holds the project lock in that mode from before `policy` until the
+/// call is complete (`budget`, `call`, redaction and truncation included), exactly as for the
+/// built-in tools, so a provider that writes waits for a running `exec` or `fs.write` and
+/// is waited for by them. A provider that declares less than it does gets no protection and may
+/// race with other host calls.
 pub trait ToolProvider: Send + Sync {
+    /// How the tool touches the project's files, which picks the project lock the host holds around
+    /// the call. There is no default: a provider says what it does.
+    fn project_access(&self, tool: &ToolEntry) -> ProjectAccess;
+
     /// Hard limits and argument checks; return a `Violation` to refuse. The host has already
     /// checked that `args` is an object. There is no default: a provider says what it allows.
     fn policy(&self, tool: &ToolEntry, args: &Value) -> Result<(), HostError>;
@@ -128,12 +151,18 @@ pub struct ToolHost {
     programs: Vec<Program>,
     confinement: SandboxRuntime,
     exec_allowed: bool,
-    /// Taken by `exec` for a whole call and by the host functions that change files.
-    project_lock: ProjectLock,
     catalog: Arc<SanitizedCatalog>,
     /// Sources whose provider panicked; see [`ToolProvider`].
     disabled: Mutex<BTreeSet<Source>>,
     providers: BTreeMap<Source, Arc<dyn ToolProvider>>,
+    lock: Arc<ProjectLock>,
+    /// Runs after the budget step of every call, to hold a call there in tests.
+    #[cfg(test)]
+    after_budget: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Runs when the discovery answer is built, before it is redacted and checked against the
+    /// deadline, to let a test make the deadline pass or the task be cancelled at that point.
+    #[cfg(test)]
+    after_discovery: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl ToolHost {
@@ -187,6 +216,8 @@ impl ToolHost {
             catalog,
             disabled: Mutex::new(BTreeSet::new()),
             providers: BTreeMap::new(),
+            // The root the sandbox resolved, so two hosts for one project cannot end up with two locks.
+            lock: ProjectLock::for_root(&root),
             confinement: SandboxRuntime::new(
                 config.sandbox.backend,
                 root,
@@ -195,7 +226,10 @@ impl ToolHost {
                 dirs,
             ),
             exec_allowed: !config.allow.exec.is_empty(),
-            project_lock: ProjectLock::default(),
+            #[cfg(test)]
+            after_budget: Mutex::new(None),
+            #[cfg(test)]
+            after_discovery: Mutex::new(None),
         })
     }
 
@@ -301,15 +335,124 @@ impl ToolHost {
         self.pipeline.take_calls()
     }
 
+    /// The lock every host call holds from its policy check to its end: exclusive for
+    /// `fs.write`, `fs.remove`, `fs.rename` and `exec`, shared for `fs.read` and `fs.list`. Code
+    /// that stages files for `exec` takes it the same way.
+    pub fn project_lock(&self) -> &ProjectLock {
+        &self.lock
+    }
+
+    /// The project lock in the mode `access` needs, waiting until the deadline, a cancel or a stop.
+    fn hold(&self, access: ProjectAccess, ctx: &CallContext<'_>) -> Result<Held<'_>, LockError> {
+        Ok(match access {
+            ProjectAccess::None => (None, None),
+            ProjectAccess::Read => {
+                (Some(self.lock.shared_until_or(ctx.deadline, ctx.cancel, ctx.stop)?), None)
+            }
+            ProjectAccess::Write => {
+                (None, Some(self.lock.exclusive_until_or(ctx.deadline, ctx.cancel, ctx.stop)?))
+            }
+        })
+    }
+
+    /// Runs `run` holding the project lock in the mode `function` needs; gives up when the
+    /// deadline passes or the task is cancelled while waiting. An unknown function takes no lock.
+    fn locked(
+        &self,
+        function: &str,
+        ctx: &CallContext<'_>,
+        run: impl FnOnce() -> Result<Value, HostError>,
+    ) -> Result<Value, HostError> {
+        let access = match function {
+            "fs.read" | "fs.list" => ProjectAccess::Read,
+            "fs.write" | "fs.remove" | "fs.rename" | "exec" => ProjectAccess::Write,
+            _ => ProjectAccess::None,
+        };
+        // A refusal is a call that did not run, and is audited like one.
+        let refuse = |why| {
+            let error = refusal(function, why);
+            self.call_refused(function, ctx.seq, &error.message, ctx);
+            error
+        };
+        let _held = self.hold(access, ctx).map_err(refuse)?;
+        // The wait may have used up the time: a body must not start after the deadline or a cancel.
+        if let Some(why) = lock_refusal(ctx) {
+            return Err(refuse(why));
+        }
+        run()
+    }
+
     /// Script output uses the same task directory as host output.
     pub fn spills(&self) -> &TaskSpills {
         self.pipeline.spills()
     }
 }
 
+/// A project lock hold, kept only for its `Drop`.
+type Held<'a> = (Option<SharedGuard<'a>>, Option<ExclusiveGuard<'a>>);
+
+fn lock_refusal(ctx: &CallContext<'_>) -> Option<LockError> {
+    if ctx.is_cancelled() {
+        Some(LockError::Cancelled)
+    } else if Instant::now() >= ctx.deadline {
+        Some(LockError::Deadline)
+    } else {
+        None
+    }
+}
+
+fn not_started(function: &str, why: LockError) -> HostError {
+    let why = match why {
+        LockError::Deadline => "the time limit passed before it could act",
+        LockError::Cancelled => "the task was cancelled before it could act",
+    };
+    HostError::new(format!("`{function}` was not started: {why}"))
+}
+
+fn refusal(function: &str, why: LockError) -> HostError {
+    let why = match why {
+        LockError::Deadline => "the time limit passed while it waited for other host calls",
+        LockError::Cancelled => "the task was cancelled while it waited for other host calls",
+    };
+    HostError::new(format!("`{function}` was not started: {why}"))
+}
+
 impl Host for ToolHost {
     fn functions(&self) -> Vec<String> {
         self.catalog.ids()
+    }
+
+    fn call_number(&self) -> Option<u64> {
+        Some(self.pipeline.next_seq())
+    }
+
+    fn call_refused(&self, function: &str, seq: Option<u64>, reason: &str, _ctx: &CallContext<'_>) {
+        // Only a name the host knows is written down: the engine passes what the script called.
+        if function != DISCOVERY && self.catalog.get(function).is_none() {
+            return;
+        }
+        let _ = self.pipeline.run_prepared_until(
+            function,
+            || Ok(Prepared { log_args: Value::Null, truncate: &[], refuse_over_limit: None }),
+            || Err::<(), _>(HostError::new(reason)),
+            |()| Ok(()),
+            |()| Ok(Value::Null),
+            Until { stop: &|| false, seq },
+        );
+    }
+
+    fn call_refused_unknown(&self, display: &str, seq: Option<u64>, reason: &str, _ctx: &CallContext<'_>) {
+        // Written down too, so every refused call has its event and line, but under a label no
+        // registered identifier can have: a name cut for display may spell another tool's.
+        let label = format!("(unregistered) {display}");
+        let _ = self.pipeline.run_prepared_until(
+            &label,
+            || Ok(Prepared { log_args: Value::Null, truncate: &[], refuse_over_limit: None }),
+            || Err::<(), _>(HostError::new(reason)),
+            |()| Ok(()),
+            |()| Ok(Value::Null),
+            Until { stop: &|| false, seq },
+        );
     }
 
     fn call(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError> {
@@ -320,7 +463,7 @@ impl Host for ToolHost {
             // its truncation marker: nothing redacts or cuts after that.
             let truncated = Cell::new(false);
             // Deadline and cancel are checked after the redaction too, as for a provider's call.
-            let stop = || ctx.cancel.load(Ordering::Relaxed) || Instant::now() >= ctx.deadline;
+            let stop = || ctx.is_cancelled() || Instant::now() >= ctx.deadline;
             let answered = self.pipeline.run_prepared_until(
                 DISCOVERY,
                 || Ok(Prepared { log_args: Value::Null, truncate: &[], refuse_over_limit: None }),
@@ -331,9 +474,13 @@ impl Host for ToolHost {
                         args["names"].as_array().ok_or_else(|| HostError::new("api() expects names"))?;
                     let (body, cut) = self.catalog.api_parts_until(names, &stop)?;
                     truncated.set(cut);
+                    #[cfg(test)]
+                    if let Some(hook) = &*self.after_discovery.lock().unwrap_or_else(|e| e.into_inner()) {
+                        hook();
+                    }
                     Ok(Value::String(body))
                 },
-                &stop,
+                Until { stop: &stop, seq: ctx.seq },
             );
             return answered.map(|answer| match answer {
                 Value::String(text) => Value::String(fit_answer(&text, truncated.get())),
@@ -358,7 +505,10 @@ impl Host for ToolHost {
         };
         // Everything that runs provider code, including the audit arguments and the truncation
         // fields, is inside the pipeline's boundary, so a failure there is an audited error.
-        let stop = || ctx.cancel.load(Ordering::Relaxed) || Instant::now() >= ctx.deadline;
+        let stop = || ctx.is_cancelled() || Instant::now() >= ctx.deadline;
+        // Taken in the policy step, so the declaration is read inside the failure boundary, and
+        // kept until the result has been processed.
+        let held = RefCell::new(None);
         self.pipeline.run_prepared_until(
             function,
             || {
@@ -372,11 +522,19 @@ impl Host for ToolHost {
                 if !args.is_object() {
                     return Err(HostError::new(format!("`{function}` takes one argument object")));
                 }
+                let access = self.guard(&entry.source, function, || provider.project_access(entry))?;
+                *held.borrow_mut() = Some(self.hold(access, ctx).map_err(|why| refusal(function, why))?);
                 self.guard(&entry.source, function, || provider.policy(entry, &args))?
             },
             |()| self.guard(&entry.source, function, || provider.budget(entry, &args))?,
-            |()| self.guard(&entry.source, function, || provider.call(entry, &args, ctx))?,
-            &stop,
+            |()| {
+                // Budget may have taken long enough for a cancel or the deadline to come.
+                if let Some(why) = lock_refusal(ctx) {
+                    return Err(not_started(function, why));
+                }
+                self.guard(&entry.source, function, || provider.call(entry, &args, ctx))?
+            },
+            Until { stop: &stop, seq: ctx.seq },
         )
     }
 }
@@ -409,16 +567,45 @@ impl ToolHost {
 }
 
 impl ToolHost {
+    /// The pipeline, with a last look at cancel and deadline between the budget and the body: the
+    /// body is the side effect, and policy or budget may have taken long enough for either to
+    /// have come.
+    fn run<P>(
+        &self,
+        ctx: &CallContext<'_>,
+        function: &str,
+        call: &Call<'_>,
+        policy: impl FnOnce() -> Result<P, HostError>,
+        budget: impl FnOnce(&P) -> Result<(), HostError>,
+        body: impl FnOnce(P) -> Result<Value, HostError>,
+    ) -> Result<Value, HostError> {
+        self.pipeline.run_numbered(
+            ctx.seq,
+            call,
+            policy,
+            |p| {
+                budget(p)?;
+                #[cfg(test)]
+                if let Some(hook) = &*self.after_budget.lock().unwrap_or_else(|e| e.into_inner()) {
+                    hook();
+                }
+                Ok(())
+            },
+            |p| {
+                if let Some(why) = lock_refusal(ctx) {
+                    return Err(not_started(function, why));
+                }
+                body(p)
+            },
+        )
+    }
+
     fn call_builtin(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError> {
+        self.locked(function, ctx, || self.dispatch(function, args, ctx))
+    }
+
+    fn dispatch(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError> {
         let sb = &self.sandbox;
-        // Held from the policy check to the end of the body: the policy reads the project, and exec
-        // applies its staged changes at the end.
-        let _shared;
-        let _exclusive;
-        match function {
-            "fs.read" | "fs.list" => _shared = Some(self.project_lock.shared(ctx)?),
-            _ => _exclusive = Some(self.project_lock.exclusive(ctx)?),
-        }
         let limit = self.limit;
         let call = |spec: &Spec, truncate| Call {
             function,
@@ -426,31 +613,41 @@ impl ToolHost {
             truncate,
         };
         match function {
-            "fs.read" => self.pipeline.run(
+            "fs.read" => self.run(
+                ctx,
+                function,
                 &call(&fs::READ, &[]),
                 || fs::read_policy(sb, &args),
                 |r| fs::read_budget(limit, r),
                 |r| fs::read_body(limit, self.pipeline.redactor(), r),
             ),
-            "fs.write" => self.pipeline.run(
+            "fs.write" => self.run(
+                ctx,
+                function,
                 &call(&fs::WRITE, &[]),
                 || fs::write_policy(sb, &args),
                 |r| fs::write_budget(limit, r),
                 fs::write_body,
             ),
-            "fs.remove" => self.pipeline.run(
+            "fs.remove" => self.run(
+                ctx,
+                function,
                 &call(&fs::REMOVE, &[]),
                 || fs::remove_policy(sb, &args),
                 |_| Ok(()),
                 fs::remove_body,
             ),
-            "fs.rename" => self.pipeline.run(
+            "fs.rename" => self.run(
+                ctx,
+                function,
                 &call(&fs::RENAME, &[]),
                 || fs::rename_policy(sb, &args),
                 |_| Ok(()),
                 fs::rename_body,
             ),
-            "fs.list" => self.pipeline.run(
+            "fs.list" => self.run(
+                ctx,
+                function,
                 &call(&fs::LIST, &[]),
                 || fs::list_policy(sb, &args),
                 |_| Ok(()),
@@ -465,7 +662,9 @@ impl ToolHost {
                     sb,
                     sandbox: &self.confinement,
                 };
-                self.pipeline.run(
+                self.run(
+                    ctx,
+                    function,
                     &call(&exec::EXEC, &EXEC_TRUNCATE),
                     || exec::policy(sb, &self.programs, &self.confinement, &args),
                     |_| Ok(()),
@@ -481,7 +680,236 @@ impl ToolHost {
 mod tests {
     use std::collections::BTreeSet;
 
+    use serde_json::json;
+
     use super::*;
+
+    /// A write is paused between its policy check and its body while a rename that would make
+    /// the write's target protected is started. The rename must wait for the write to finish.
+    #[test]
+    fn a_mutation_cannot_land_between_policy_and_body() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // `staging/data` is a git directory, so once it is renamed to `live/data` it is protected.
+        std::fs::create_dir_all(root.join("staging/data/HEAD")).unwrap();
+        let host = ToolHost::new(root.to_path_buf(), &Config::default(), Redactor::default()).unwrap();
+        let cancel = AtomicBool::new(false);
+        let ctx = CallContext::new(Instant::now() + Duration::from_secs(30), &cancel);
+        let (paused, at_pause) = mpsc::channel::<()>();
+        let (resume, resumed) = mpsc::channel::<()>();
+        let (go, going) = mpsc::channel::<()>();
+        let going = std::sync::Mutex::new(going);
+        let (renamed, rename_done) = mpsc::channel::<()>();
+        let write_args = json!({"path": "live/data/note", "content": "note"});
+        // The write itself goes through the public `call`, which must take the lock; the hook
+        // pauses it once, between its budget and its body, and lets every later call through.
+        let first = std::sync::atomic::AtomicBool::new(true);
+        let (paused, resumed) = (std::sync::Mutex::new(paused), std::sync::Mutex::new(resumed));
+        *host.after_budget.lock().unwrap() = Some(Box::new(move || {
+            if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                paused.lock().unwrap().send(()).unwrap();
+                resumed.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+        }));
+
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| host.call("fs.write", write_args.clone(), &ctx));
+            let renamer = scope.spawn(|| {
+                going.lock().unwrap().recv().unwrap();
+                let result = host.call("fs.rename", json!({"from": "staging", "to": "live"}), &ctx);
+                renamed.send(()).unwrap();
+                result
+            });
+            at_pause.recv_timeout(Duration::from_secs(10)).unwrap();
+            go.send(()).unwrap();
+            assert!(
+                rename_done.recv_timeout(Duration::from_millis(300)).is_err(),
+                "the rename ran between the write's policy check and its body"
+            );
+            resume.send(()).unwrap();
+            let written = writer.join().unwrap();
+            assert!(written.is_ok(), "{written:?}");
+            renamer.join().unwrap().ok();
+        });
+        assert!(root.join("live/data/note").exists());
+    }
+
+    #[test]
+    fn calls_wait_for_the_lock_only_until_their_deadline_or_cancel() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = ToolHost::new(dir.path().to_path_buf(), &Config::default(), Redactor::default()).unwrap();
+        let cancel = AtomicBool::new(false);
+        let ctx = CallContext::new(Instant::now() + Duration::from_millis(100), &cancel);
+        let _held = host.project_lock().exclusive();
+        let error = host.call("fs.list", json!({"path": "."}), &ctx).unwrap_err();
+        assert!(error.message.contains("time limit passed while it waited"), "{error:?}");
+        let error = host.call("fs.write", json!({"path": "a", "content": "b"}), &ctx).unwrap_err();
+        assert!(error.message.contains("was not started"), "{error:?}");
+        cancel.store(true, Ordering::SeqCst);
+        let far = CallContext::new(Instant::now() + Duration::from_secs(60), &cancel);
+        let error = host.call("fs.read", json!({"path": "a"}), &far).unwrap_err();
+        assert!(error.message.contains("cancelled while it waited"), "{error:?}");
+    }
+
+    /// A call the project lock refused did not run, and the audit log says so: one line each, with
+    /// the numbers the calls were given.
+    #[test]
+    fn a_call_the_project_lock_refused_is_in_the_audit_log() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = ToolHost::new(dir.path().to_path_buf(), &Config::default(), Redactor::default()).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut ctx = CallContext::new(Instant::now() + Duration::from_millis(100), &cancel);
+        let _held = host.project_lock().exclusive();
+        ctx.seq = Some(7);
+        host.call("fs.list", json!({"path": "."}), &ctx).unwrap_err();
+        ctx.seq = Some(8);
+        host.call("fs.write", json!({"path": "a", "content": "b"}), &ctx).unwrap_err();
+        let log = std::fs::read_to_string(dir.path().join(".ader/audit.jsonl")).unwrap();
+        let lines: Vec<Value> = log.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let seen: Vec<(String, u64, String)> = lines
+            .iter()
+            .map(|l| {
+                (
+                    l["function"].as_str().unwrap().to_owned(),
+                    l["seq"].as_u64().unwrap(),
+                    l["outcome"].to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [("fs.list".into(), 7, "\"error\"".into()), ("fs.write".into(), 8, "\"error\"".into())],
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_or_expired_call_writes_nothing_even_with_a_free_lock() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = ToolHost::new(dir.path().to_path_buf(), &Config::default(), Redactor::default()).unwrap();
+        let args = json!({"path": "out.txt", "content": "x"});
+        let cancelled = AtomicBool::new(true);
+        let ctx = CallContext::new(Instant::now() + Duration::from_secs(60), &cancelled);
+        assert!(host.call("fs.write", args.clone(), &ctx).is_err());
+        let live = AtomicBool::new(false);
+        let expired = CallContext::new(Instant::now(), &live);
+        assert!(host.call("fs.write", args, &expired).is_err());
+        assert!(!dir.path().join("out.txt").exists());
+    }
+
+    /// Policy and budget can take any time; whatever came due meanwhile must stop the write, which
+    /// is the call's side effect. The injected step runs after the budget and ends only when the
+    /// event it stands for has happened.
+    #[test]
+    fn a_cancel_or_deadline_that_comes_after_the_budget_stops_the_write() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let args = json!({"path": "out.txt", "content": "x"});
+        for cancel_comes in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let host =
+                ToolHost::new(dir.path().to_path_buf(), &Config::default(), Redactor::default()).unwrap();
+            let cancel = Arc::new(AtomicBool::new(false));
+            // Far enough that the call reaches the hook first, whatever the machine is doing.
+            let near = Instant::now() + Duration::from_secs(2);
+            let deadline = if cancel_comes { Instant::now() + Duration::from_secs(60) } else { near };
+            let flag = cancel.clone();
+            let ran = Arc::new(AtomicBool::new(false));
+            let hook_ran = ran.clone();
+            *host.after_budget.lock().unwrap() = Some(Box::new(move || {
+                hook_ran.store(true, Ordering::SeqCst);
+                if cancel_comes {
+                    flag.store(true, Ordering::SeqCst);
+                } else {
+                    while Instant::now() < near {
+                        std::thread::yield_now();
+                    }
+                }
+            }));
+            let error =
+                host.call("fs.write", args.clone(), &CallContext::new(deadline, &cancel)).unwrap_err();
+            // The refusal of the check after the budget, not one of the wait for the lock.
+            assert!(
+                ran.load(Ordering::SeqCst),
+                "cancel_comes={cancel_comes}: the call never reached the hook"
+            );
+            assert!(error.message.contains("before it could act"), "cancel_comes={cancel_comes}: {error:?}");
+            assert!(!dir.path().join("out.txt").exists(), "cancel_comes={cancel_comes}");
+        }
+    }
+
+    /// Redaction of the answer can take long; whatever comes due before it is done must fail the
+    /// call, and the answer must not be returned as a success. The hook stands for that time.
+    #[test]
+    fn discovery_is_not_a_success_when_the_deadline_or_a_cancel_comes_after_the_answer_is_built() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        for cancel_comes in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let host =
+                ToolHost::new(dir.path().to_path_buf(), &Config::default(), Redactor::default()).unwrap();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let near = Instant::now() + Duration::from_millis(300);
+            let deadline = if cancel_comes { Instant::now() + Duration::from_secs(60) } else { near };
+            let flag = cancel.clone();
+            *host.after_discovery.lock().unwrap() = Some(Box::new(move || {
+                if cancel_comes {
+                    flag.store(true, Ordering::SeqCst);
+                } else {
+                    while Instant::now() < near {
+                        std::thread::yield_now();
+                    }
+                }
+            }));
+            let ctx = CallContext::new(deadline, &cancel);
+            let error = host.call("@api", json!({"names": ["fs.read"]}), &ctx).unwrap_err();
+            assert!(
+                error.message.contains("deadline passed or the task was cancelled"),
+                "cancel_comes={cancel_comes}: {}",
+                error.message
+            );
+        }
+        // Without it the same call succeeds.
+        let dir = tempfile::tempdir().unwrap();
+        let host = ToolHost::new(dir.path().to_path_buf(), &Config::default(), Redactor::default()).unwrap();
+        let cancel = AtomicBool::new(false);
+        let ctx = CallContext::new(Instant::now() + Duration::from_secs(60), &cancel);
+        assert!(host.call("@api", json!({"names": ["fs.read"]}), &ctx).is_ok());
+    }
+
+    #[test]
+    fn two_hosts_on_one_root_exclude_each_other() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let first = ToolHost::new(dir.path().to_path_buf(), &Config::default(), Redactor::default()).unwrap();
+        let second =
+            ToolHost::new(dir.path().to_path_buf(), &Config::default(), Redactor::default()).unwrap();
+        // One lock for the one project, not one per host.
+        assert!(Arc::ptr_eq(&first.lock, &second.lock));
+        let cancel = AtomicBool::new(false);
+        let _held = first.project_lock().exclusive();
+        // A live context that waits for the lock: the refusal is the lock's own, at the deadline.
+        let ctx = CallContext::new(Instant::now() + Duration::from_millis(300), &cancel);
+        let error = second.call("fs.list", json!({"path": "."}), &ctx).unwrap_err();
+        assert!(error.message.contains("time limit passed while it waited"), "{error:?}");
+    }
 
     #[test]
     fn declarations_name_every_host_function() {

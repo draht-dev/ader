@@ -34,17 +34,17 @@ fn the_name_guard_stops_at_the_deadline() {
     let dir = project("f3");
     let provider = CodeProvider::new(dir.path(), &Config::default()).unwrap().parsing_in_process();
     let cancel = AtomicBool::new(false);
-    let live = CallContext { deadline: Instant::now() + Duration::from_secs(60), cancel: &cancel };
+    let live = CallContext::new(Instant::now() + Duration::from_secs(60), &cancel);
     let loaded = provider.load().unwrap();
     let seen = provider.check_fresh(&loaded, &live).unwrap();
     let index = provider.index(&loaded, &live, &seen.aliases).unwrap();
     let ok = provider.exports(&loaded, &index, &live, &seen.coverage, None, None).unwrap();
     assert!(ok["exports"].as_array().unwrap().iter().any(|e| e["status"] == "unreferenced"), "{ok}");
-    let expired = CallContext { deadline: Instant::now(), cancel: &cancel };
+    let expired = CallContext::new(Instant::now(), &cancel);
     let err = provider.exports(&loaded, &index, &expired, &seen.coverage, None, None).unwrap_err();
     assert!(err.message.contains("time limit"), "{err:?}");
     let stopped = AtomicBool::new(true);
-    let cancelled = CallContext { deadline: Instant::now() + Duration::from_secs(60), cancel: &stopped };
+    let cancelled = CallContext::new(Instant::now() + Duration::from_secs(60), &stopped);
     let err = provider.exports(&loaded, &index, &cancelled, &seen.coverage, None, None).unwrap_err();
     assert!(err.message.contains("cancelled"), "{err:?}");
 }
