@@ -126,8 +126,16 @@ for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
         [ -n "$METRICS_ERR" ] || METRICS_ERR="lib/metrics-ader.mjs failed"
       elif [ "$RC" = 0 ] && [ "$(echo "$M" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0)).exit)')" = no_session ]; then
         METRICS_ERR="ader exited 0 but wrote no session log"
+      elif [ "$RC" = 124 ] && [ "$(echo "$M" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0)).exit)')" = no_session ]; then
+        # Killed by the time limit before it logged anything: it may have been billed, so the cost is not known (not 0).
+        METRICS_ERR="ader was stopped by the time limit and wrote no session log"
       fi;;
-    *) M=$(node "$KIT/lib/metrics.mjs" "$EV");;
+    *)
+      # Fail closed here too: an event record or charge draht's log holds that cannot be read is an unknown cost, not 0.
+      if ! M=$(node "$KIT/lib/metrics.mjs" "$EV"); then
+        METRICS_ERR=$(echo "$M" | node -e 'try { console.log(JSON.parse(require("fs").readFileSync(0)).metricsError ?? "") } catch { }')
+        [ -n "$METRICS_ERR" ] || METRICS_ERR="lib/metrics.mjs failed"
+      fi;;
   esac
   if [ -n "$METRICS_ERR" ]; then
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$t" "$m" "$rep" "$P" "$WALL" $'\t\t\t\t\t\t\tmetrics_error\t' | tee -a "$OUT/results.tsv"
@@ -142,7 +150,7 @@ for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
   case $m in ader|ader0) if [ "$(echo "$M" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0)).costKnown===false?"unknown":"")')" = unknown ]; then
     if [ -z "$UNMETERED_WARNED" ]; then UNMETERED_WARNED=1; WHY=$(echo "$M" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0)).costUnknownWhy)')
       # ader prices OpenAI models from its table only at api.openai.com: on any other endpoint the table is off, whatever the model.
-      case "$MODEL:$WHY" in openai/*:the\ model\ is\ not*) WHY="$WHY; ader's OpenAI price table applies only at api.openai.com, so no table price is used on another endpoint";; esac
+      case "$MODEL:$WHY" in openai/*:the\ model\ is\ not*) WHY="ader's OpenAI price table applies only at api.openai.com, so no table price is used on another endpoint; the provider reported no cost";; esac
       echo "UNMETERED: the cost of $MODEL is unknown ($WHY), so the dollar budget of \$$BUDGET cannot be enforced; ADER_TOKENS ($ADER_TOKENS) still limits each run" | tee -a "$OUT/meta.txt" >&2; fi
     [ "${ALLOW_UNMETERED_COST:-}" = 1 ] || { echo "UNMETERED STOP: no further paid runs; set ALLOW_UNMETERED_COST=1 (exactly 1) to run on without a dollar budget" | tee -a "$OUT/meta.txt" >&2; exit 4; }
   fi;; esac
@@ -150,4 +158,6 @@ for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
   TOTAL_N=$((TOTAL_N + RUN_N)); (( RUN_N > MAX_RUN_N )) && MAX_RUN_N=$RUN_N
   (( TOTAL_N > BUDGET_N )) && { echo "BUDGET STOP: \$$(usd $TOTAL_N) > \$$BUDGET" | tee -a "$OUT/meta.txt"; exit 2; }
 done; done; done
-echo "total cost \$$(usd $TOTAL_N)" | tee -a "$OUT/meta.txt"; echo "results: $OUT/results.tsv"
+# A run of unknown cost added 0 (it was accepted with ALLOW_UNMETERED_COST=1): the sum is then a subtotal, not a total.
+if [ -n "$UNMETERED_WARNED" ]; then echo "known-cost subtotal \$$(usd $TOTAL_N); the total is unknown (at least one run was not metered)" | tee -a "$OUT/meta.txt"
+else echo "total cost \$$(usd $TOTAL_N)" | tee -a "$OUT/meta.txt"; fi; echo "results: $OUT/results.tsv"

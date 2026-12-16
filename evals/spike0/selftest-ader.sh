@@ -93,10 +93,10 @@ C1_THRESHOLD=0.95 node "$KIT/lib/check-cache.mjs" "$T/solve/results/"*/T1-fix-fa
 # Credentials never reach a check: whatever the caller exports, the project's code (bun test in the T1 check) runs with no
 # provider variable. A bun shim in front of the real one records the environment it is started with.
 mkdir -p "$T/shim"; REALBUN="$(command -v bun)"
-{ echo '#!/bin/sh'; echo "env | grep -aE '^(ANTHROPIC|OPENAI|OPENROUTER|ALL_PROXY|all_proxy|http_proxy|HTTP_PROXY)' >> $T/bun-leak.txt; echo called >> $T/bun-calls.txt"; echo "exec $REALBUN \"\$@\""; } > "$T/shim/bun"; chmod +x "$T/shim/bun"
+{ echo '#!/bin/sh'; printf 'env | grep -aE %s >> "%s"; echo called >> "%s"\n' "'^(ANTHROPIC|OPENAI|OPENROUTER|ALL_PROXY|all_proxy|http_proxy|HTTP_PROXY)'" "$T/bun-leak.txt" "$T/bun-calls.txt"; printf 'exec "%s" "$@"\n' "$REALBUN"; } > "$T/shim/bun"; chmod +x "$T/shim/bun"
 # The same for git, which the task setup (prepare.sh) runs in the workdir.
 REALGIT="$(command -v git)"
-{ echo '#!/bin/sh'; echo "env | grep -aE '^(ANTHROPIC|OPENAI|OPENROUTER|ALL_PROXY|all_proxy|http_proxy|HTTP_PROXY)' >> $T/git-leak.txt; echo called >> $T/git-calls.txt"; echo "exec $REALGIT \"\$@\""; } > "$T/shim/git"; chmod +x "$T/shim/git"
+{ echo '#!/bin/sh'; printf 'env | grep -aE %s >> "%s"; echo called >> "%s"\n' "'^(ANTHROPIC|OPENAI|OPENROUTER|ALL_PROXY|all_proxy|http_proxy|HTTP_PROXY)'" "$T/git-leak.txt" "$T/git-calls.txt"; printf 'exec "%s" "$@"\n' "$REALGIT"; } > "$T/shim/git"; chmod +x "$T/shim/git"
 : > "$T/git-leak.txt"; : > "$T/git-calls.txt"; : > "$T/mock-leak.txt"
 : > "$T/bun-leak.txt"; : > "$T/bun-calls.txt"
 SMODEL=openrouter/anthropic/claude-haiku-5-5:low
@@ -236,7 +236,14 @@ disk_run() { # $1 case; runs agent_run with a private TMPDIR, prints the exit st
       badutf8) printf 'OPENAI_API_KEY=sk-\377\376-0123456789\0' | bash "$KIT/lib/agent-exec.sh" env touch "$T/disk/started" 3<&0 2>/dev/null; echo $?;;
       empty) printf '' | bash "$KIT/lib/agent-exec.sh" env touch "$T/disk/started" 3<&0 2>/dev/null; echo $?;;
       complete) printf 'OPENAI_BASE_URL=http://127.0.0.1:1\0' | bash "$KIT/lib/agent-exec.sh" env touch "$T/disk/started" 3<&0 2>/dev/null; echo $?;;
-      killed) PATH="$T/disk/slow:$PATH"; clean_env_args; agent_env_args openai/x; agent_run 5 true & p=$!; sleep 0.5; kill -9 "$p" 2>/dev/null; kill -9 "$(cat "$T/disk/slow.pid" 2>/dev/null)" 2>/dev/null; wait "$p" 2>/dev/null; echo killed;;
+      # Interrupt the launcher once the stand-in for `timeout` has really started (its PID file exists), require both kills to
+      # succeed (otherwise nothing was interrupted: "not-killed"), and leave no stand-in behind.
+      killed) PATH="$T/disk/slow:$PATH"; clean_env_args; agent_env_args openai/x; rm -f "$T/disk/slow.pid"; agent_run 5 true & p=$!
+        for _ in $(seq 100); do [ -s "$T/disk/slow.pid" ] && break; sleep 0.1; done
+        sp=$(cat "$T/disk/slow.pid" 2>/dev/null); r=killed
+        kill -9 "$p" 2>/dev/null || r=not-killed
+        { [ -n "$sp" ] && kill -9 "$sp" 2>/dev/null; } || r=not-killed
+        wait "$p" 2>/dev/null; echo $r;;
     esac )
 }
 check "disk: the program cannot be started (127)" "$(disk_run noprogram)" 127
@@ -294,7 +301,7 @@ SMODEL=openai/gpt-4o-mini:low
 EXPECT_RC=4 scenario solve ader
 check "unmetered: run.sh stops with exit 4 and says why" "$(grep -c 'UNMETERED STOP' "$R/../../run.log")" 1
 check "unmetered: warns at once" "$(grep -c '^UNMETERED: the cost of openai/gpt-4o-mini:low is unknown' "$R/../../run.log")" 1
-check "unmetered: the warning says the OpenAI table is off on another endpoint" "$(grep -c "^UNMETERED: .*the provider reported no cost; ader's OpenAI price table applies only at api.openai.com, so no table price is used on another endpoint)" "$R/../../run.log")" 1
+check "unmetered: the warning says the OpenAI table is off on another endpoint" "$(grep -c "^UNMETERED: the cost of [^ ]* is unknown (ader's OpenAI price table applies only at api.openai.com, so no table price is used on another endpoint; the provider reported no cost)" "$R/../../run.log")" 1
 check "unmetered: the row of the run is kept" "$(col 4)" PASS
 # ... unless the caller accepts that:
 ALLOW_UNMETERED_COST=1 scenario solve ader
@@ -669,11 +676,20 @@ check "kit_enter: an empty handover is no credentials, not a refusal" "$out" 0
 
 # The credentials of the caller are not in the environment of the process kit_enter starts to clean up: a shim named env logs
 # its own environ (exec env, which inherited everything exported, was the old way and shows the key here).
-mkdir -p "$T/envshim"; REALENV=$(command -v env); REALTR=$(command -v tr)
-printf '#!/bin/sh\necho ran >> "%s/envshim.log"\n"%s" "\\0" "\\n" < /proc/$$/environ >> "%s/envshim.log"\nexec "%s" "$@"\n' "$T" "$REALTR" "$T" "$REALENV" > "$T/envshim/env"; chmod +x "$T/envshim/env"
+mkdir -p "$T/envshim"; REALENV=$(command -v env); REALTR=$(command -v tr); REALWC=$(command -v wc)
+# Besides the names (a credential would show), the shim logs how many entries its environment has: an empty environment is
+# "entries=0", which the absence of a key in the log would not prove (the shim might not have been started at all).
+cat > "$T/envshim/env" <<SHIM
+#!/bin/sh
+echo ran >> "$T/envshim.log"
+"$REALTR" "\0" "\n" < /proc/\$\$/environ >> "$T/envshim.log"
+echo "entries=\$("$REALTR" -cd "\0" < /proc/\$\$/environ | "$REALWC" -c | "$REALTR" -d ' ')" >> "$T/envshim.log"
+exec "$REALENV" "\$@"
+SHIM
+chmod +x "$T/envshim/env"
 : > "$T/envshim.log"
 ( cd "$KIT" && PATH="$T/envshim:$PATH" OPENAI_API_KEY=sk-dummy-envshim-0123456789 GATE_DRY=1 timeout 5 bash ./gate.sh openai/x:low 1 > /dev/null 2>&1 < /dev/null )
-check "kit_enter: the env process it starts has an empty environment (no credential, nothing exported)" "$(grep -c '^ran$' "$T/envshim.log" | awk '{print ($1 > 0)}')/$(grep -c 'sk-dummy-envshim' "$T/envshim.log")" "1/0"
+check "kit_enter: the env process it starts has an empty environment (no credential, nothing exported)" "$(grep -c '^ran$' "$T/envshim.log" | awk '{print ($1 > 0)}')/$(grep -c 'sk-dummy-envshim' "$T/envshim.log")/$(grep '^entries=' "$T/envshim.log" | sort -u | tr '\n' ' ')" "1/0/entries=0 "
 
 # No selftest path can reach a public API: every base URL of the handover is a closed loopback port (kit_loopback_guard), and
 # ader started with a dummy key for each provider ends in "Connection refused" instead of a call to the provider's default endpoint.
@@ -691,5 +707,14 @@ kit_loopback_guard
 check "loopback guard: no proxy variable is left in the environment" "$(env | grep -ci '_proxy=')" 0
 scenario solve ader
 check "loopback guard: with a closed proxy inherited the mock still receives the requests and T1 passes" "$(col 1,4 | tr '\t' ' ')" "$TASK PASS"
+# draht's event log: a record that is not JSON, or a charge that is not a cost, is an unknown cost (exit 1, metricsError), not 0.
+mkdir -p "$T/dm"
+printf '%s\n' '{"type":"turn_end"}' '{"type":"message_end","message":{"role":"assistant","usage":{"input":1,"output":2,"cost":{"total":0.5}}}}' > "$T/dm/good.jsonl"
+printf '%s\n' '{"type":"turn_end"}' '{"type":"message_end","message":{"role":"assistant","usage":{"input":1' > "$T/dm/torn.jsonl"
+printf '%s\n' '{"type":"message_end","message":{"role":"assistant","usage":{"input":1,"output":2,"cost":{"total":"free"}}}}' > "$T/dm/charge.jsonl"
+check "draht metrics: a readable log is summed" "$(node "$KIT/lib/metrics.mjs" "$T/dm/good.jsonl" | node -e 'const r=JSON.parse(require("fs").readFileSync(0));console.log(r.turns,r.costUsd)')" "1 0.5"
+for bad_log in torn charge; do
+  check "draht metrics: $bad_log log is an error and exit 1" "$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" | grep -c metricsError)/$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" > /dev/null; echo $?)" "1/1"
+done
 [ "$bad" = 0 ] && echo "selftest-ader: all ok" || echo "selftest-ader: FAILED"
 exit $bad

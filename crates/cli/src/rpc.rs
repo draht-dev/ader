@@ -582,10 +582,10 @@ mod tests {
     fn a_task_that_panicked_ends_with_unknown_usage_not_zero() {
         let end = lost_task_end();
         assert_eq!((end["type"].clone(), end["exit"].clone()), (json!("task_end"), json!("error")));
-        assert_eq!(
-            (&end["turns"], &end["scripts"], &end["scripts_failed"]),
-            (&Value::Null, &Value::Null, &Value::Null)
-        );
+        // A missing key also indexes to null: the fields must be present and null.
+        for field in ["turns", "scripts", "scripts_failed"] {
+            assert_eq!(end.get(field), Some(&Value::Null), "{field}");
+        }
         assert_eq!(
             end["usage"],
             json!({"input": null, "output": null, "cache_read": null, "cache_write": null})

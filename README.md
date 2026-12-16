@@ -34,7 +34,7 @@ able to send a key to a host of its choosing; `[model] base_url` is not a settin
 
 | `--model` | key | base URL (default) |
 |---|---|---|
-| `anthropic/claude-haiku-5-5` | `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` | `ANTHROPIC_BASE_URL` (api.anthropic.com) |
+| `anthropic/claude-haiku-5-5` | `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` | `ANTHROPIC_BASE_URL` (https://api.anthropic.com) |
 | `openai/<model>` | `OPENAI_API_KEY` (optional when `OPENAI_BASE_URL` is set) | `OPENAI_BASE_URL` (https://api.openai.com/v1) |
 | `openrouter/<vendor>/<model>` | `OPENROUTER_API_KEY` | `OPENROUTER_BASE_URL` (https://openrouter.ai/api/v1) |
 | `openai-compat/<model>` | `OPENAI_COMPAT_API_KEY` (optional) | `OPENAI_COMPAT_BASE_URL` (required: llama.cpp, vLLM, Ollama `/v1`) |
@@ -95,8 +95,12 @@ is counted by it; a call with no usable count at all **fails closed**, and so do
 (exit 3, `budget_exceeded`, "token usage is unknown"), because `budget.tokens` could not be enforced. The measurements
 stay null. A final answer without usage is still delivered.
 
+Every event of a response is booked before it is judged: text, reasoning (`reasoning`, `reasoning_content`, `reasoning_details`), a tool fragment, a `finish_reason` or a legacy `function_call` all count as output, so an error in the same event, or a disconnect after any of them, is one unknown bill and is not retried. Usage keeps the larger figure of repeated chunks (an interim 120 then a total of 180 counts 180), and `budget.tokens` counts the larger of the total and the sum of its known parts. An error body that was cut at ader's 64 KiB read limit, or could not be read to its end, shows only the status; it is an unknown bill too (the call may have been billed), and is not retried. An Anthropic `usage: {}` falls back to the usage nested in the error, like `null`. Uploading a request has a 120 s deadline, so a cancelled or stalled request cannot keep a worker blocked.
+
+A `thinking` or `redacted_thinking` block is replayed byte for byte, because the provider's signature covers it and a masked block would fail the next request. If a configured credential is inside one, the task stops before the request (it can be sent neither unchanged nor masked).
+
 A turn whose `finish_reason` is `error`, `function_call` (the deprecated shape), unknown (with tool calls) or changes later (`length` then `stop`) never runs
-its tool calls; two calls with the same id, or one index given two ids, end the turn with an error. A turn that ends in `stop` with complete tool calls does run them, deliberately: Ollama-style servers end their tool turns with `stop`, and the calls were received whole (`length` and `content_filter` never do); `delta.refusal` is a refusal. OpenRouter's `reasoning_details` are kept in order and replayed on the
+its tool calls. Tool calls are put together only when the stream has ended (`crates/llm/src/assemble.rs` holds the rules): every fragment is recorded as received; an id or index binds a fragment, a fragment with neither joins the one open call or none; conflicting ids, indexes or names, the same id on two indexes, arguments that are not exactly one JSON value, a tool-call fragment after the `finish_reason`, or a fragment that fits more than one call make the whole turn a stream error, with no tool run and the usage still read and billed. A turn that ends in `stop` with complete tool calls does run them, deliberately: Ollama-style servers end their tool turns with `stop`, and the calls were received whole (`length` and `content_filter` never do); `delta.refusal` is a refusal. OpenRouter's `reasoning_details` are kept in order and replayed on the
 assistant message. For api.openai.com the completion limit is capped per model (gpt-4o: 16384) and `reasoning_effort`
 is sent only to o-series and gpt-5 models.
 

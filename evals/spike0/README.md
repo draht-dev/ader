@@ -77,10 +77,12 @@ The runners need readable Linux procfs (`/proc/<pid>/environ` and `/proc/<pid>/f
 Live acceptance, each one command from `evals/spike0` (needs the ader binary: `cargo build --release -p ader` in the repo root; costs real money):
 
 ```sh
+# Choose the model first (a placeholder here, not a runnable value), then paste the rest unchanged.
+MODEL='openrouter/<vendor>/<model>:low'
 # T1 through the OpenAI-compatible provider; compare PASS and turns with the Anthropic row of the same task
-OPENROUTER_API_KEY=... ./run.sh openrouter/<vendor>/<model>:low ader T1-fix-failing-test 1.00 3
+OPENROUTER_API_KEY=... ./run.sh "$MODEL" ader T1-fix-failing-test 1.00 3
 # C1 cache-read share on the full gate (every ader row gets its C1 line; the table has the median share)
-OPENROUTER_API_KEY=... ./gate.sh openrouter/<vendor>/<model>:low 3 30
+OPENROUTER_API_KEY=... ./gate.sh "$MODEL" 3 30
 ```
 
 Use `openai/<model>` with `OPENAI_API_KEY` for OpenAI directly. Without a key, `GATE_DRY=1 ./gate.sh openrouter/x/y` runs the
@@ -94,6 +96,8 @@ dollar budget of `run.sh` cannot stop the run: it stops after that run (see "Dol
 **Credentials and the kit.** The checks (`bun test` runs code the model may have edited), the `git` calls in the workdir and
 task setup, reference solutions, `git apply` and the rescoring run from an empty environment plus an allowlist (`lib/provider-env.sh`: `clean_env_args`: PATH, HOME, locale, TZ, TMPDIR, the kit's KIT and SPIKE_WORK, bun's cache variables), not from the caller's environment minus known names, so a variable whose name has a `-`, a `.` or a non-UTF-8 byte cannot get through either. The ader invocation gets that plus its own provider's variables and proxy settings (`agent_env_args`). In dry
 mode a mock replaces an inherited key. `selftest-ader.sh` asserts it with a `bun` shim.
+
+**Scope of the credential guarantees.** The two statements below cover the runners and ader's own start (`agent_run`, descriptor handover). They do not cover the draht modes: `agent_run_env` exports the model's key in the environment of the draht process and of what it starts, so for those runs a key is visible to that process tree.
 
 **The runners hold no credential in their own environment.** `run.sh`, `rescore.sh`, `gate.sh` and `selftest.sh` start with `kit_enter` (lib/provider-env.sh): if their environment is not exactly the kit's allowlist (the clean names, the kit's own settings such as ADER, ADER_TOKENS, RESULTS_DIR, and bash's `_ PWD OLDPWD SHLVL`), they hand the selected provider variables (the model's, and proxy settings) to an inherited pipe and start themselves again from an empty environment plus the allowlist. The new process keeps them in shell memory only (never exported, never in an argument) and closes the pipe; `gate.sh` passes them on to `run.sh` the same way. So no kit process, and no project command that descends from one, finds a credential in `/proc/<pid>/environ` or `cmdline` of an ancestor, or in a descriptor or file it holds. Whether the environment is clean is decided by reading `/proc/<pid>/environ`, never by a variable the caller could set (the old `ADER_KIT_CLEAN` marker is gone; `ADER_KIT_REEXEC` only ends a loop and makes a caller's still-dirty start an error). The draht modes get the same environment as ader (the allowlist plus the model's provider variables); HOME is kept for its login. **Limits:** processes outside the kit (the caller's interactive shell, which exported the key) are out of the kit's reach. Model-run commands are kept away from them by ader's OS sandbox: bubblewrap's PID namespace hides every other process (issue #13). The Landlock fallback cannot hide other processes of the same user, and neither can running without a sandbox: there a model-run command can read the `/proc/<pid>/environ` of the caller's shell. Reading the memory of a kit shell (`/proc/<pid>/mem`, where the held credentials are) needs ptrace permission, which Yama's default (`ptrace_scope` 1) denies to a descendant.
 
