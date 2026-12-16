@@ -678,7 +678,7 @@ check "kit_enter: an empty handover is no credentials, not a refusal" "$out" 0
 # its own environ (exec env, which inherited everything exported, was the old way and shows the key here).
 mkdir -p "$T/envshim"; REALENV=$(command -v env); REALTR=$(command -v tr); REALWC=$(command -v wc)
 # Besides the names (a credential would show), the shim logs how many entries its environment has: an empty environment is
-# "entries=0", which the absence of a key in the log would not prove (the shim might not have been started at all).
+# "entries=0" in the first record (the cleaning env itself; later records are the project's own env calls), which the absence of a key in the log would not prove (the shim might not have been started at all).
 cat > "$T/envshim/env" <<SHIM
 #!/bin/sh
 echo ran >> "$T/envshim.log"
@@ -689,7 +689,7 @@ SHIM
 chmod +x "$T/envshim/env"
 : > "$T/envshim.log"
 ( cd "$KIT" && PATH="$T/envshim:$PATH" OPENAI_API_KEY=sk-dummy-envshim-0123456789 GATE_DRY=1 timeout 5 bash ./gate.sh openai/x:low 1 > /dev/null 2>&1 < /dev/null )
-check "kit_enter: the env process it starts has an empty environment (no credential, nothing exported)" "$(grep -c '^ran$' "$T/envshim.log" | awk '{print ($1 > 0)}')/$(grep -c 'sk-dummy-envshim' "$T/envshim.log")/$(grep '^entries=' "$T/envshim.log" | sort -u | tr '\n' ' ')" "1/0/entries=0 "
+check "kit_enter: the env process it starts has an empty environment (no credential, nothing exported)" "$(grep -c '^ran$' "$T/envshim.log" | awk '{print ($1 > 0)}')/$(grep -c 'sk-dummy-envshim' "$T/envshim.log")/$(grep -m1 '^entries=' "$T/envshim.log")" "1/0/entries=0"
 
 # No selftest path can reach a public API: every base URL of the handover is a closed loopback port (kit_loopback_guard), and
 # ader started with a dummy key for each provider ends in "Connection refused" instead of a call to the provider's default endpoint.
