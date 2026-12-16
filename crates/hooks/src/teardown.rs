@@ -114,8 +114,8 @@ impl Ctx<'_> {
 
 /// Where an entry lives: its device and, on Linux, its mount id. Two entries of one tree with
 /// different places are separated by a mount point.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Place {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Place {
     dev: u64,
     /// `None` where the kernel does not report it (before Linux 5.8, other systems): only the
     /// device is compared then, and a bind mount of the same device cannot be told apart.
@@ -468,6 +468,17 @@ fn remove_unless_gone(
             false
         }
     }
+}
+
+/// The place of `fd`, and whether it is a regular file, from one look. `None` when it cannot be
+/// looked at.
+pub(crate) fn place_and_regular(fd: &OwnedFd) -> Option<(Place, bool)> {
+    look(fd, c"").ok().map(|seen| (seen.place, seen.kind == FileType::RegularFile))
+}
+
+/// The place of `fd`; `None` when it cannot be looked at.
+pub(crate) fn place_of(fd: &OwnedFd) -> Option<Place> {
+    place_and_regular(fd).map(|(place, _)| place)
 }
 
 /// Whether `a` and `b` are on the same device and mount.

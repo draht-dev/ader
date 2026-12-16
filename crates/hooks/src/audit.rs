@@ -99,6 +99,8 @@ pub struct AuditLog {
     /// whatever has taken the path's place since. A root that cannot be opened gets no log for the
     /// run (see [`AuditLog::disabled`]): by path, a line could land in a project that replaced it.
     root_fd: Option<OwnedFd>,
+    /// Where the root is, looked at once: what is opened under it must be there too.
+    root_place: Option<crate::teardown::Place>,
     path: PathBuf,
     limit: u64,
     state: Mutex<LogState>,
@@ -139,7 +141,17 @@ impl AuditLog {
                 project_root.display()
             )
         });
+        let root_place = root_fd.as_ref().ok().and_then(crate::teardown::place_of);
+        let disabled = disabled.or_else(|| {
+            root_place.is_none().then(|| {
+                format!(
+                    "cannot look at the project root {}, so there is no way to write the log safely",
+                    project_root.display()
+                )
+            })
+        });
         Self {
+            root_place,
             root_fd: root_fd.ok(),
             path: project_root.join(".ader").join("audit.jsonl"),
             limit: limit_bytes,
@@ -220,7 +232,10 @@ impl AuditLog {
         let Some(root) = &self.root_fd else {
             return Err(plain(std::io::Error::other("the project root is not open")));
         };
-        let ader = crate::state::ensure_state_dir_at(root).map_err(plain)?;
+        let Some(home) = self.root_place else {
+            return Err(plain(std::io::Error::other("the project root's place is not known")));
+        };
+        let ader = crate::state::ensure_state_dir_in(root, home).map_err(plain)?;
         let flags = OFlags::WRONLY
             | OFlags::APPEND
             | OFlags::CREATE
@@ -230,19 +245,18 @@ impl AuditLog {
         let opened = openat(&ader, "audit.jsonl", flags, Mode::from_raw_mode(0o600))
             .map_err(std::io::Error::from)
             .and_then(|fd| {
-                // On the project's own device and mount, like `.ader` and like the cleanup lines
-                // `record_at` writes: a log mounted over `audit.jsonl` gets no line.
-                if crate::teardown::same_place(root, &fd) {
-                    Ok(File::from(fd))
-                } else {
-                    Err(std::io::Error::other("audit.jsonl is on another file system or a mount point"))
-                }
-            })
-            .and_then(|file| {
-                if file.metadata()?.is_file() {
-                    Ok(file)
-                } else {
-                    Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"))
+                // One look at the opened descriptor answers both questions. On the project's own
+                // device and mount, like `.ader` and like the cleanup lines `record_at` writes: a
+                // log mounted over `audit.jsonl` gets no line. And a plain file.
+                match crate::teardown::place_and_regular(&fd) {
+                    Some((place, regular)) if place == home => {
+                        if regular {
+                            Ok(File::from(fd))
+                        } else {
+                            Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"))
+                        }
+                    }
+                    _ => Err(std::io::Error::other("audit.jsonl is on another file system or a mount point")),
                 }
             });
         opened.map_err(|e| {

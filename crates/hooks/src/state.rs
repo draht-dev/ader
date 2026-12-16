@@ -322,8 +322,15 @@ impl Drop for TaskSpills {
 /// own file system, with the `.gitignore` a fresh one gets so ader's files never show up as changes
 /// in the user's repository. Nothing is resolved by path.
 pub(crate) fn ensure_state_dir_at(root: &OwnedFd) -> io::Result<OwnedFd> {
+    let home =
+        crate::teardown::place_of(root).ok_or_else(|| io::Error::other("cannot look at the project root"))?;
+    ensure_state_dir_in(root, home)
+}
+
+/// [`ensure_state_dir_at`] for a caller that knows the project root's place already.
+pub(crate) fn ensure_state_dir_in(root: &OwnedFd, home: crate::teardown::Place) -> io::Result<OwnedFd> {
     let ader = ensure_dir_at(root, STATE_DIR)?;
-    if !crate::teardown::same_place(root, &ader) {
+    if crate::teardown::place_of(&ader) != Some(home) {
         return Err(io::Error::other(format!("{STATE_DIR} is on another file system or a mount point")));
     }
     let ignore = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -342,17 +349,25 @@ fn dir_flags() -> OFlags {
 /// Opens `name` in `parent` as a directory, making it (mode 0700) if it is missing; a link or a
 /// file in its place is refused, so ader never writes through a link a script planted.
 fn ensure_dir_at(parent: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
+    let open = || {
+        openat(parent, name, dir_flags(), Mode::empty()).map_err(|e| match e {
+            rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{name} exists but is a symlink or not a directory"),
+            ),
+            e => e.into(),
+        })
+    };
+    // The common case is a directory that is there: one call, no attempt to make it.
+    match openat(parent, name, dir_flags(), Mode::empty()) {
+        Err(rustix::io::Errno::NOENT) => {}
+        _ => return open(),
+    }
     match mkdirat(parent, name, Mode::from_raw_mode(0o700)) {
         Ok(()) | Err(rustix::io::Errno::EXIST) => {}
         Err(e) => return Err(e.into()),
     }
-    openat(parent, name, dir_flags(), Mode::empty()).map_err(|e| match e {
-        rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{name} exists but is a symlink or not a directory"),
-        ),
-        e => e.into(),
-    })
+    open()
 }
 
 fn ensure_dir(dir: &Path, mode: u32) -> io::Result<()> {
