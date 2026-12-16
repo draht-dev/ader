@@ -56,7 +56,9 @@ pub use catalog::{
     ToolEntry, MAX_CATALOG_TEXT_BYTES, MAX_DESCRIPTION_BYTES, MAX_INSTRUCTIONS_BYTES, MAX_NAMESPACE_DEPTH,
     MAX_SCHEMA_DEPTH,
 };
-pub use code::worker::{dispatch as code_parse_dispatch, ROLE as CODE_PARSE_ROLE};
+pub use code::worker::{
+    dispatch as code_parse_dispatch, dispatch_faulty as code_parse_faulty, ROLE as CODE_PARSE_ROLE,
+};
 pub use code::{
     available as code_available, catalog as catalog_with_code, graph_path as code_graph_path,
     register as register_code, CodeProvider, DEFAULT_GRAPH as DEFAULT_CODE_GRAPH,

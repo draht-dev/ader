@@ -9,33 +9,44 @@
 //! next one, and a call fails only when worker after worker dies.
 //!
 //! The worker is given the text, not a path, and nothing else: an empty environment, no descriptor but its
-//! two pipes, a null standard error. A worker lives for the calls that use it and is killed and reaped when
-//! the last of them ends, at the deadline, and on cancellation; it also ends by itself when its input does,
-//! which is what happens when ader is killed.
+//! two pipes (any other descriptor that ader was started with and did not mark close-on-exec is inherited:
+//! closing it takes `unsafe`, and ader opens none), a null standard error. A worker lives for the calls that
+//! use it and is killed, with its whole process group, and reaped when the last of them ends, at the
+//! deadline, and on cancellation; it also ends by itself when its input does, which is what happens when
+//! ader is killed.
+//!
+//! Every request has a number and the hash of its text, and the answer must say both: an answer for another
+//! request (a duplicated one, a late one) is a protocol error, not a result, and the worker that sent it is
+//! killed. The answers of a file that killed a worker are kept while the file is unchanged, and a file that
+//! several calls meet at once is parsed once.
 //!
 //! Frames, all integers little-endian. Worker to parent, once at the start: the eight bytes [`HELLO`]. Parent
-//! to worker: `u32` length of the path, the path, `u64` length of the text, the text. Worker to parent: `u64`
-//! length, that many bytes of JSON ([`Source`] without the counts nobody asks for).
+//! to worker: `u64` number, `u64` hash of the text, `u32` length of the path, the path, `u64` length of the
+//! text, the text. Worker to parent: `u64` number, `u64` hash, `u64` length, that many bytes of JSON
+//! ([`Source`] without the counts nobody asks for).
 
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitCode, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use ader_engine::{CallContext, HostError};
+use rustix::process::{kill_process_group, Pid, Signal};
 
 use super::script::Source;
 use super::{error, stopped};
 
 /// The first argument of the helper role.
 pub const ROLE: &str = "__code-parse";
-const HELLO: &[u8; 8] = b"ADERCP01";
+const HELLO: &[u8; 8] = b"ADERCP02";
 /// The stack of the thread that parses in the worker. A file that needs more kills the worker, not ader.
 const WORKER_STACK: usize = 256 << 20;
 /// How many files in a row may kill a worker before the call is given up.
@@ -44,80 +55,156 @@ const CRASHES_IN_A_ROW: u32 = 3;
 const MAX_ANSWER: u64 = 1 << 30;
 /// How often a waiting call looks at its deadline and at cancellation.
 const POLL: Duration = Duration::from_millis(10);
+/// How many files that killed a worker are remembered.
+const MAX_REMEMBERED: usize = 4096;
+
+/// A hash of the text that every build of the worker agrees on.
+fn hash_of(text: &[u8]) -> u64 {
+    text.iter()
+        .fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// What a worker may do wrong, for the tests of the parent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    None,
+    /// Every answer is sent twice.
+    Duplicate,
+    /// A file that says `CRASH_ME` ends the process.
+    Marker,
+}
 
 /// Runs the worker if the first argument asks for it. Call it first in `main`, with the sandbox's.
 pub fn dispatch<I>(args: I) -> Option<ExitCode>
 where
     I: IntoIterator<Item = OsString>,
 {
-    let mut args = args.into_iter().skip(1);
-    if args.next()? != ROLE {
-        return None;
-    }
-    let served = thread::Builder::new().stack_size(WORKER_STACK).spawn(serve).ok()?.join();
-    Some(if served.is_ok_and(|ok| ok) { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+    run(args, Fault::None)
 }
 
-fn serve() -> bool {
+/// [`dispatch`] for a worker that misbehaves as its last argument says (`duplicate`, `marker`). For tests.
+pub fn dispatch_faulty<I>(args: I) -> Option<ExitCode>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let args: Vec<OsString> = args.into_iter().collect();
+    let fault = match args.last().and_then(|a| a.to_str()) {
+        Some("duplicate") => Fault::Duplicate,
+        Some("marker") => Fault::Marker,
+        _ => Fault::None,
+    };
+    run(args, fault)
+}
+
+fn run<I>(args: I, fault: Fault) -> Option<ExitCode>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    if args.into_iter().nth(1)? != ROLE {
+        return None;
+    }
+    // A thread that cannot be started is a worker that cannot work, not a call for the rest of `main`.
+    let Ok(parser) = thread::Builder::new().stack_size(WORKER_STACK).spawn(move || serve(fault)) else {
+        return Some(ExitCode::FAILURE);
+    };
+    Some(if parser.join().is_ok_and(|ok| ok) { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
+fn serve(fault: Fault) -> bool {
     let mut input = BufReader::new(io::stdin().lock());
     let mut output = BufWriter::new(io::stdout().lock());
     if output.write_all(HELLO).and_then(|()| output.flush()).is_err() {
         return false;
     }
     loop {
-        let Ok(Some((path, text))) = read_request(&mut input) else { return false };
-        let mut source = Source::analyse(&path, &text);
+        let Ok(Some(request)) = read_request(&mut input) else { return false };
+        if fault == Fault::Marker && request.text.contains("CRASH_ME") {
+            std::process::abort();
+        }
+        let mut source = Source::analyse(&request.path, &request.text);
         source.keep_only_what_is_asked();
         let Ok(bytes) = serde_json::to_vec(&source) else { return false };
-        if output
-            .write_all(&(bytes.len() as u64).to_le_bytes())
-            .and_then(|()| output.write_all(&bytes))
-            .and_then(|()| output.flush())
-            .is_err()
-        {
-            return false;
+        let mut frame = Vec::with_capacity(bytes.len() + 24);
+        frame.extend_from_slice(&request.number.to_le_bytes());
+        frame.extend_from_slice(&hash_of(request.text.as_bytes()).to_le_bytes());
+        frame.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        frame.extend_from_slice(&bytes);
+        let times = if fault == Fault::Duplicate { 2 } else { 1 };
+        for _ in 0..times {
+            if output.write_all(&frame).and_then(|()| output.flush()).is_err() {
+                return false;
+            }
         }
     }
 }
 
+struct Request {
+    number: u64,
+    path: String,
+    text: String,
+}
+
+fn read_u64(input: &mut impl Read) -> io::Result<u64> {
+    let mut bytes = [0u8; 8];
+    input.read_exact(&mut bytes)?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
 /// The next request; `None` at the end of the input, which is how a worker is told to stop.
-fn read_request(input: &mut impl Read) -> io::Result<Option<(String, String)>> {
-    let mut length = [0u8; 4];
-    match input.read(&mut length[..1])? {
-        0 => return Ok(None),
-        _ => input.read_exact(&mut length[1..])?,
+fn read_request(input: &mut impl Read) -> io::Result<Option<Request>> {
+    let mut first = [0u8; 1];
+    if input.read(&mut first)? == 0 {
+        return Ok(None);
     }
+    let mut rest = [0u8; 7];
+    input.read_exact(&mut rest)?;
+    let number =
+        u64::from_le_bytes([first[0], rest[0], rest[1], rest[2], rest[3], rest[4], rest[5], rest[6]]);
+    let _hash = read_u64(input)?;
+    let mut length = [0u8; 4];
+    input.read_exact(&mut length)?;
     let mut path = vec![0; u32::from_le_bytes(length) as usize];
     input.read_exact(&mut path)?;
-    let mut length = [0u8; 8];
-    input.read_exact(&mut length)?;
-    let mut text = vec![0; usize::try_from(u64::from_le_bytes(length)).map_err(io::Error::other)?];
+    let mut text = vec![0; usize::try_from(read_u64(input)?).map_err(io::Error::other)?];
     input.read_exact(&mut text)?;
-    let text = String::from_utf8(text).map_err(io::Error::other)?;
-    Ok(Some((String::from_utf8(path).map_err(io::Error::other)?, text)))
+    Ok(Some(Request {
+        number,
+        path: String::from_utf8(path).map_err(io::Error::other)?,
+        text: String::from_utf8(text).map_err(io::Error::other)?,
+    }))
 }
 
 enum Reply {
     Hello,
-    Done(Vec<u8>),
+    Done { number: u64, hash: u64, bytes: Vec<u8> },
     Died,
 }
 
 struct Job {
+    number: u64,
+    hash: u64,
     path: String,
     text: String,
+}
+
+/// Ends a worker and everything it started: it has a process group of its own, so a grandchild that holds
+/// its pipes cannot outlive it.
+fn kill_group(pid: u32) {
+    if let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
+        let _ = kill_process_group(pid, Signal::KILL);
+    }
 }
 
 /// One worker process, and the thread that talks to it.
 struct Worker {
     child: Child,
-    jobs: Option<Sender<Job>>,
+    jobs: Sender<Job>,
     replies: Receiver<Reply>,
-    io: Option<JoinHandle<()>>,
+    next: u64,
 }
 
 impl Worker {
-    fn spawn(helper: &PathBuf) -> io::Result<Self> {
+    fn spawn(helper: &PathBuf, last: &AtomicU32, inject: bool) -> io::Result<Self> {
         let mut child = Command::new(helper)
             .arg(ROLE)
             .env_clear()
@@ -128,51 +215,61 @@ impl Worker {
             // Not in ader's own group: a ^C meant for ader is not a crash of the parser.
             .process_group(0)
             .spawn()?;
+        last.store(child.id(), Ordering::Relaxed);
         let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            let _ = child.kill();
-            let _ = child.wait();
+            Self::bury(&mut child);
             return Err(io::Error::other("no pipes"));
         };
         let (jobs, queue) = mpsc::channel::<Job>();
         let (reply, replies) = mpsc::channel::<Reply>();
-        let io = thread::spawn(move || {
-            let mut hello = [0u8; 8];
-            if stdout.read_exact(&mut hello).is_err() || &hello != HELLO {
-                let _ = reply.send(Reply::Died);
-                return;
-            }
-            let _ = reply.send(Reply::Hello);
-            for job in queue {
-                let sent = (|| -> io::Result<Vec<u8>> {
-                    stdin.write_all(&(job.path.len() as u32).to_le_bytes())?;
-                    stdin.write_all(job.path.as_bytes())?;
-                    stdin.write_all(&(job.text.len() as u64).to_le_bytes())?;
-                    stdin.write_all(job.text.as_bytes())?;
-                    stdin.flush()?;
-                    let mut length = [0u8; 8];
-                    stdout.read_exact(&mut length)?;
-                    let length = u64::from_le_bytes(length);
-                    if length > MAX_ANSWER {
-                        return Err(io::Error::other("answer too long"));
-                    }
-                    let mut bytes = vec![0; length as usize];
-                    stdout.read_exact(&mut bytes)?;
-                    Ok(bytes)
-                })();
-                match sent {
-                    Ok(bytes) => {
-                        if reply.send(Reply::Done(bytes)).is_err() {
-                            return;
+        let started = if inject {
+            Err(io::Error::other("injected failure"))
+        } else {
+            thread::Builder::new().name("code-parse-io".into()).spawn(move || {
+                let mut hello = [0u8; 8];
+                if stdout.read_exact(&mut hello).is_err() || &hello != HELLO {
+                    let _ = reply.send(Reply::Died);
+                    return;
+                }
+                let _ = reply.send(Reply::Hello);
+                for job in queue {
+                    let answer = (|| -> io::Result<Reply> {
+                        stdin.write_all(&job.number.to_le_bytes())?;
+                        stdin.write_all(&job.hash.to_le_bytes())?;
+                        stdin.write_all(&(job.path.len() as u32).to_le_bytes())?;
+                        stdin.write_all(job.path.as_bytes())?;
+                        stdin.write_all(&(job.text.len() as u64).to_le_bytes())?;
+                        stdin.write_all(job.text.as_bytes())?;
+                        stdin.flush()?;
+                        let number = read_u64(&mut stdout)?;
+                        let hash = read_u64(&mut stdout)?;
+                        let length = read_u64(&mut stdout)?;
+                        if length > MAX_ANSWER {
+                            return Err(io::Error::other("answer too long"));
                         }
-                    }
-                    Err(_) => {
-                        let _ = reply.send(Reply::Died);
+                        let mut bytes = vec![0; length as usize];
+                        stdout.read_exact(&mut bytes)?;
+                        Ok(Reply::Done { number, hash, bytes })
+                    })()
+                    .unwrap_or(Reply::Died);
+                    let died = matches!(answer, Reply::Died);
+                    if reply.send(answer).is_err() || died {
                         return;
                     }
                 }
-            }
-        });
-        Ok(Self { child, jobs: Some(jobs), replies, io: Some(io) })
+            })
+        };
+        if let Err(why) = started {
+            Self::bury(&mut child);
+            return Err(why);
+        }
+        Ok(Self { child, jobs, replies, next: 1 })
+    }
+
+    fn bury(child: &mut Child) {
+        kill_group(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     /// The next reply, unless the call is over first.
@@ -190,31 +287,74 @@ impl Worker {
         }
     }
 
-    /// Kills the process, reaps it and ends the thread that talked to it.
+    /// Kills the worker and what it started and reaps it. The thread that talked to it ends by itself when its
+    /// pipes do, and is not waited for: a process that got out of the group could keep them open.
     fn end(mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        self.jobs = None;
-        if let Some(io) = self.io.take() {
-            let _ = io.join();
-        }
+        Self::bury(&mut self.child);
     }
 }
 
-struct State {
-    worker: Option<Worker>,
-    /// Calls that may still need the worker.
-    active: usize,
-    /// Files in a row the parser has died on.
-    crashes: u32,
+/// What a call that parses a file sees: one outcome, shared by the calls that wait for it.
+struct Slot {
+    outcome: Mutex<Option<Option<Arc<Source>>>>,
+    done: Condvar,
+}
+
+impl Slot {
+    /// The result, or `None` when the call that was parsing gave up and the file is nobody's.
+    fn wait(&self, ctx: &CallContext<'_>) -> Result<Option<Arc<Source>>, HostError> {
+        let mut outcome = self.outcome.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(done) = outcome.as_ref() {
+                return Ok(done.clone());
+            }
+            if ctx.cancel.load(Ordering::Relaxed) || Instant::now() >= ctx.deadline {
+                return Err(stopped());
+            }
+            outcome = self.done.wait_timeout(outcome, POLL).unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+
+    fn set(&self, result: Option<Arc<Source>>) {
+        *self.outcome.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
+        self.done.notify_all();
+    }
+}
+
+type Key = (String, u64);
+
+#[derive(Default)]
+struct Shared {
+    inflight: HashMap<Key, Arc<Slot>>,
+    /// Files that killed a worker, until they change.
+    killers: HashMap<Key, Arc<Source>>,
+}
+
+enum Claim {
+    Known(Arc<Source>),
+    Follow(Arc<Slot>),
+    Lead(Arc<Slot>),
+}
+
+thread_local! {
+    /// Files in a row that killed a worker, in the call that runs on this thread.
+    static CRASHES: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Reads files, in a worker process of its own when it has the helper to start one.
 pub struct Pool {
     helper: Option<PathBuf>,
-    /// The process id of the worker, 0 for none; kept apart from the state, which a long parse holds.
+    /// The process id of the worker, 0 for none; kept apart from the worker, which a long parse holds.
     pid: AtomicU32,
-    state: Mutex<State>,
+    /// Calls that may still need the worker.
+    active: Mutex<usize>,
+    /// The worker; whoever holds this is parsing.
+    worker: Mutex<Option<Worker>>,
+    shared: Mutex<Shared>,
+    requests: AtomicU64,
+    crashes: AtomicU64,
+    last: AtomicU32,
+    inject: AtomicBool,
 }
 
 /// A call's claim on the pool; the worker is killed when the last claim is let go.
@@ -222,11 +362,14 @@ pub struct Lease<'a>(&'a Pool);
 
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
-        let mut state = self.0.lock_unconditionally();
-        state.active = state.active.saturating_sub(1);
-        if state.active == 0 {
-            if let Some(worker) = state.worker.take() {
-                self.0.pid.store(0, Ordering::Relaxed);
+        let pool = self.0;
+        let mut active = pool.active.lock().unwrap_or_else(PoisonError::into_inner);
+        *active = active.saturating_sub(1);
+        if *active == 0 {
+            // Nobody parses without a claim, so the lock is free; killing first keeps it so.
+            kill_group(pool.pid.load(Ordering::Relaxed));
+            if let Some(worker) = pool.worker.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                pool.pid.store(0, Ordering::Relaxed);
                 worker.end();
             }
         }
@@ -234,32 +377,36 @@ impl Drop for Lease<'_> {
 }
 
 impl Pool {
+    fn with(helper: Option<PathBuf>) -> Self {
+        Self {
+            helper,
+            pid: AtomicU32::new(0),
+            active: Mutex::new(0),
+            worker: Mutex::new(None),
+            shared: Mutex::default(),
+            requests: AtomicU64::new(0),
+            crashes: AtomicU64::new(0),
+            last: AtomicU32::new(0),
+            inject: AtomicBool::new(false),
+        }
+    }
+
     /// A pool that starts `helper`, which must run [`dispatch`] (the ader binary does).
     pub fn new(helper: PathBuf) -> Self {
-        Self {
-            helper: Some(helper),
-            pid: AtomicU32::new(0),
-            state: Mutex::new(State { worker: None, active: 0, crashes: 0 }),
-        }
+        Self::with(Some(helper))
     }
 
     /// A pool that reads in this process, on this stack. For tests that are not the ader binary: a file that
     /// overflows the stack ends the process.
     pub fn in_process() -> Self {
-        Self {
-            helper: None,
-            pid: AtomicU32::new(0),
-            state: Mutex::new(State { worker: None, active: 0, crashes: 0 }),
-        }
+        Self::with(None)
     }
 
+    /// Starts the claim of a call, which also starts its count of files that killed a worker.
     pub fn lease(&self) -> Lease<'_> {
-        self.lock_unconditionally().active += 1;
+        *self.active.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        CRASHES.set(0);
         Lease(self)
-    }
-
-    fn lock_unconditionally(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The process id of the worker, while there is one.
@@ -267,11 +414,32 @@ impl Pool {
         Some(self.pid.load(Ordering::Relaxed)).filter(|pid| *pid != 0)
     }
 
-    /// The lock, unless the call is over before it is free: another call may be parsing a long file.
-    fn lock(&self, ctx: &CallContext<'_>) -> Result<MutexGuard<'_, State>, HostError> {
+    /// The process id of the worker that was started last, whatever became of it.
+    pub fn last_pid(&self) -> Option<u32> {
+        Some(self.last.load(Ordering::Relaxed)).filter(|pid| *pid != 0)
+    }
+
+    /// Files sent to a worker.
+    pub fn requests(&self) -> u64 {
+        self.requests.load(Ordering::Relaxed)
+    }
+
+    /// Files that a worker died on, or answered for another.
+    pub fn crashes(&self) -> u64 {
+        self.crashes.load(Ordering::Relaxed)
+    }
+
+    /// Makes the next start of a worker fail where it starts the thread that talks to it.
+    pub fn fail_next_thread(&self) {
+        self.inject.store(true, Ordering::Relaxed);
+    }
+
+    /// The lock of the worker, unless the call is over before it is free: another call may be parsing a long
+    /// file.
+    fn lock(&self, ctx: &CallContext<'_>) -> Result<MutexGuard<'_, Option<Worker>>, HostError> {
         loop {
-            match self.state.try_lock() {
-                Ok(state) => return Ok(state),
+            match self.worker.try_lock() {
+                Ok(worker) => return Ok(worker),
                 Err(TryLockError::Poisoned(p)) => return Ok(p.into_inner()),
                 Err(TryLockError::WouldBlock) => {
                     if ctx.cancel.load(Ordering::Relaxed) || Instant::now() >= ctx.deadline {
@@ -283,12 +451,66 @@ impl Pool {
         }
     }
 
+    fn claim(&self, key: &Key) -> Claim {
+        let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(known) = shared.killers.get(key) {
+            return Claim::Known(Arc::clone(known));
+        }
+        if let Some(slot) = shared.inflight.get(key) {
+            return Claim::Follow(Arc::clone(slot));
+        }
+        let slot = Arc::new(Slot { outcome: Mutex::new(None), done: Condvar::new() });
+        shared.inflight.insert(key.clone(), Arc::clone(&slot));
+        Claim::Lead(slot)
+    }
+
     /// What the parser makes of `text`, the contents of `path`. A worker that dies on it makes the file a parse
     /// error (`crashed`); the call fails when the deadline or cancellation comes first, when the worker cannot
-    /// be started, or when it has died on several files in a row.
-    pub fn parse(&self, path: &str, text: &str, ctx: &CallContext<'_>) -> Result<Source, HostError> {
-        let Some(helper) = &self.helper else { return Ok(Source::parse(path, text)) };
-        let mut state = self.lock(ctx)?;
+    /// be started, or when workers have died on several files in a row in this call. A file that another call is
+    /// reading is waited for, not read again.
+    pub fn parse(&self, path: &str, text: &str, ctx: &CallContext<'_>) -> Result<Arc<Source>, HostError> {
+        let Some(helper) = &self.helper else { return Ok(Arc::new(Source::parse(path, text))) };
+        let key = (path.to_owned(), hash_of(text.as_bytes()));
+        loop {
+            let slot = match self.claim(&key) {
+                Claim::Known(source) => return Ok(source),
+                Claim::Follow(slot) => match slot.wait(ctx)? {
+                    Some(source) => return Ok(source),
+                    None => continue,
+                },
+                Claim::Lead(slot) => slot,
+            };
+            let led = self.lead(helper, path, text, key.1, ctx);
+            let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            shared.inflight.remove(&key);
+            let outcome = match &led {
+                Ok((source, remember)) => {
+                    if *remember {
+                        if shared.killers.len() >= MAX_REMEMBERED {
+                            shared.killers.clear();
+                        }
+                        shared.killers.insert(key.clone(), Arc::clone(source));
+                    }
+                    Some(Arc::clone(source))
+                }
+                Err(_) => None,
+            };
+            drop(shared);
+            slot.set(outcome);
+            return led.map(|(source, _)| source);
+        }
+    }
+
+    /// Reads the file in a worker. The flag says whether the file is to be remembered as one that kills.
+    fn lead(
+        &self,
+        helper: &PathBuf,
+        path: &str,
+        text: &str,
+        hash: u64,
+        ctx: &CallContext<'_>,
+    ) -> Result<(Arc<Source>, bool), HostError> {
+        let mut guard = self.lock(ctx)?;
         let unavailable = |why: String| {
             error(
                 "parser_unavailable",
@@ -296,12 +518,13 @@ impl Pool {
                 "Run the project's calls again, or read the files directly.",
             )
         };
-        if state.worker.is_none() {
-            let worker = Worker::spawn(helper).map_err(|e| unavailable(e.to_string()))?;
+        if guard.is_none() {
+            let inject = self.inject.swap(false, Ordering::Relaxed);
+            let worker = Worker::spawn(helper, &self.last, inject).map_err(|e| unavailable(e.to_string()))?;
             match worker.wait(ctx) {
                 Ok(Reply::Hello) => {
                     self.pid.store(worker.child.id(), Ordering::Relaxed);
-                    state.worker = Some(worker);
+                    *guard = Some(worker);
                 }
                 Ok(_) => {
                     worker.end();
@@ -313,48 +536,50 @@ impl Pool {
                 }
             }
         }
-        let Some(worker) = state.worker.as_ref() else { return Err(unavailable("no worker".into())) };
-        let sent = worker
-            .jobs
-            .as_ref()
-            .is_some_and(|jobs| jobs.send(Job { path: path.to_owned(), text: text.to_owned() }).is_ok());
-        let reply = if sent { worker.wait(ctx) } else { Ok(Reply::Died) };
-        let decoded = match reply {
-            Ok(Reply::Done(bytes)) => serde_json::from_slice::<Source>(&bytes).ok(),
-            Ok(_) => None,
+        let Some(worker) = guard.as_mut() else { return Err(unavailable("no worker".into())) };
+        let number = worker.next;
+        worker.next += 1;
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        let job = Job { number, hash, path: path.to_owned(), text: text.to_owned() };
+        let reply = if worker.jobs.send(job).is_ok() { worker.wait(ctx) } else { Ok(Reply::Died) };
+        // What the file is as far as the worker says; `None` when the worker died or lied.
+        let (decoded, remember) = match reply {
+            Ok(Reply::Done { number: n, hash: h, bytes }) if n == number && h == hash => {
+                (serde_json::from_slice::<Source>(&bytes).ok(), true)
+            }
+            // An answer for another request is the helper's fault, not a property of the file.
+            Ok(Reply::Done { .. }) => (None, false),
+            Ok(_) => (None, true),
             Err(stop) => {
-                if let Some(worker) = state.worker.take() {
+                if let Some(worker) = guard.take() {
                     self.pid.store(0, Ordering::Relaxed);
                     worker.end();
                 }
                 return Err(stop);
             }
         };
-        match decoded {
-            Some(mut source) => {
-                state.crashes = 0;
-                source.reindex();
-                source.complete(text);
-                Ok(source)
-            }
-            None => {
-                if let Some(worker) = state.worker.take() {
-                    self.pid.store(0, Ordering::Relaxed);
-                    worker.end();
-                }
-                state.crashes += 1;
-                if state.crashes >= CRASHES_IN_A_ROW {
-                    state.crashes = 0;
-                    return Err(error(
-                        "parser_failed",
-                        format!(
-                            "the code parser died on {CRASHES_IN_A_ROW} files in a row, the last `{path}`"
-                        ),
-                        "Read the files directly, or call again for a smaller part of the project.",
-                    ));
-                }
-                Ok(Source::crashed(text))
-            }
+        if let Some(mut source) = decoded {
+            CRASHES.set(0);
+            source.reindex();
+            source.complete(text);
+            return Ok((Arc::new(source), false));
         }
+        if let Some(worker) = guard.take() {
+            self.pid.store(0, Ordering::Relaxed);
+            worker.end();
+        }
+        drop(guard);
+        self.crashes.fetch_add(1, Ordering::Relaxed);
+        let crashes = CRASHES.get() + 1;
+        CRASHES.set(crashes);
+        if crashes >= CRASHES_IN_A_ROW {
+            CRASHES.set(0);
+            return Err(error(
+                "parser_failed",
+                format!("the code parser died on {CRASHES_IN_A_ROW} files in a row, the last `{path}`"),
+                "Read the files directly, or call again for a smaller part of the project.",
+            ));
+        }
+        Ok((Arc::new(Source::crashed(text)), remember))
     }
 }

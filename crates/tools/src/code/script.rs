@@ -6,9 +6,9 @@
 //! guessed from the look of a line. What the tree shows but cannot be put down as a name (a computed key
 //! in an exported pattern, an export clause that names nothing the file declares) sets `unparsed`, and a
 //! file that does not parse at all sets `parse_error`; the callers call neither unreferenced. The tree is
-//! walked by recursion, which the shape of a hostile file could make as deep as its length, so the text is
-//! measured first ([`plan`]): the stack the read needs is reserved for it on a thread of its own, and a
-//! file that would need more than a fixed amount is a parse error rather than an abort.
+//! walked by recursion, which the shape of a hostile file could make as deep as its length; the
+//! walk is capped, and the parser itself runs in a process of its own (see `worker`), so a file that nests
+//! deeper than any stack is a parse error rather than an abort.
 //!
 //! The name guard of `mod.rs` does not trust the tree: it reads the raw words of the text, which this
 //! module keeps independently of the parse.
@@ -754,6 +754,11 @@ impl Source {
             .extend(self.reexports.iter().flat_map(|r| r.names.iter().map(|(_, exported)| exported.clone())));
         names.extend(self.namespaces.iter().cloned());
         names
+    }
+
+    /// Every word of the text.
+    pub fn words(&self) -> impl Iterator<Item = &str> {
+        self.words.keys().map(|w| &**w)
     }
 
     /// The line where `word` first occurs in the text, a comment or a string included.

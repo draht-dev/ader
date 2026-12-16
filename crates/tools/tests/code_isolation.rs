@@ -18,6 +18,9 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 
 const WORKER: &str = env!("CARGO_BIN_EXE_ader-code-parse");
+const FAULTY: &str = env!("CARGO_BIN_EXE_ader-code-parse-faulty");
+/// What a worker says first.
+const HELLO: &str = "ADERCP02";
 
 fn later(seconds: u64) -> SystemTime {
     SystemTime::now() + Duration::from_secs(seconds)
@@ -89,7 +92,7 @@ fn stub(rest: &str) -> (TempDir, String) {
     let rest = rest.replace("SLEEP", sleep.to_str().unwrap());
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("helper.sh");
-    fs::write(&path, format!("#!/bin/sh\nprintf ADERCP01\n{rest}\n")).unwrap();
+    fs::write(&path, format!("#!/bin/sh\nprintf {HELLO}\n{rest}\n")).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     let text = path.to_str().unwrap().to_owned();
     (dir, text)
@@ -219,7 +222,8 @@ fn r6_the_deadline_and_cancellation_kill_a_worker_in_the_middle_of_a_parse_and_r
         stop.store(true, Ordering::Relaxed);
         let pids = pids.join().unwrap();
         assert!(err.message.contains("stopped"), "{err:?}");
-        assert!(latency < Duration::from_millis(1500), "cancelled={cancelled}: {latency:?}");
+        // A generous bound: what is asserted is that a kill is not waited for, not how fast a loaded machine is.
+        assert!(latency < Duration::from_secs(5), "cancelled={cancelled}: {latency:?}");
         assert!(!pids.is_empty(), "the worker was never seen");
         assert!(pids.iter().all(|pid| gone(*pid)), "a worker was left behind or not reaped: {pids:?}");
         assert!(provider.parser_pid().is_none());
@@ -265,9 +269,224 @@ fn r6_the_worker_has_no_environment_and_no_descriptor_but_its_pipes() {
     stop.store(true, Ordering::Relaxed);
     let looks = looks.join().unwrap();
     assert!(!looks.is_empty(), "the worker was never looked at");
+    let mut whole = 0;
     for (environ, mut fds) in looks {
         assert!(environ.is_empty(), "{:?}", String::from_utf8_lossy(&environ));
         fds.sort();
-        assert_eq!(fds, ["0", "1", "2"]);
+        // A worker that is being killed has closed some of them already; it never has another.
+        assert!(fds.iter().all(|fd| ["0", "1", "2"].contains(&fd.as_str())), "{fds:?}");
+        whole += usize::from(fds == ["0", "1", "2"]);
     }
+    assert!(whole > 0, "no look at a worker that was whole");
+}
+
+/// A helper that is the faulty worker in `mode`: `duplicate` sends every answer twice, `marker` dies on a file
+/// that says `CRASH_ME`.
+fn faulty(mode: &str) -> (TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("helper.sh");
+    fs::write(&path, format!("#!/bin/sh\nexec {FAULTY} \"$@\" {mode}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    let text = path.to_str().unwrap().to_owned();
+    (dir, text)
+}
+
+/// A project of files that each export one name, the graph defining it.
+fn named(files: &[(&str, &str)]) -> TempDir {
+    let files: Vec<(String, String)> =
+        files.iter().map(|(file, name)| ((*file).to_owned(), format!("export const {name} = 1\n"))).collect();
+    let dir = project(&files);
+    let graph = dir.path().join(DEFAULT_CODE_GRAPH);
+    let mut value: Value = serde_json::from_slice(&fs::read(&graph).unwrap()).unwrap();
+    for node in value["nodes"].as_array_mut().unwrap() {
+        if node["label"] == "value" {
+            let file = node["source_file"].as_str().unwrap().to_owned();
+            node["label"] = files
+                .iter()
+                .find(|(f, _)| *f == file)
+                .map(|(_, text)| text.split(' ').nth(2).unwrap().into())
+                .unwrap();
+        }
+    }
+    fs::write(&graph, serde_json::to_vec(&value).unwrap()).unwrap();
+    File::options().write(true).open(&graph).unwrap().set_modified(later(60)).unwrap();
+    dir
+}
+
+fn exports_of(host: &ToolHost, file: &str, seconds: u64) -> Result<Value, HostError> {
+    let cancel = AtomicBool::new(false);
+    host.call(
+        "code.exports",
+        json!({ "file": file }),
+        &CallContext { deadline: Instant::now() + Duration::from_secs(seconds), cancel: &cancel },
+    )
+}
+
+#[test]
+fn r7_concurrent_calls_on_healthy_files_are_not_failed_by_one_bad_file() {
+    let (_keep, helper) = faulty("marker");
+    for round in 0..10 {
+        let mut files = small_files(40);
+        files.push(("bad.ts".to_owned(), "export const value = 1 // CRASH_ME\n".to_owned()));
+        let dir = project(&files);
+        let (host, provider) = host(dir.path(), &helper);
+        let calls: Vec<_> = (0..20)
+            .map(|i| {
+                let host = host.clone();
+                thread::spawn(move || exports_of(&host, &format!("f{i}.ts"), 60))
+            })
+            .collect();
+        for (i, call) in calls.into_iter().enumerate() {
+            let result = call.join().unwrap();
+            assert!(result.is_ok(), "round {round}, call {i}: {result:?}");
+        }
+        // The one bad file is parsed once, however many calls meet it at the same time.
+        assert_eq!(provider.parser_crashes(), 1, "round {round}");
+    }
+}
+
+#[test]
+fn r7_a_file_that_killed_the_parser_is_not_parsed_again_until_it_changes() {
+    let (_keep, helper) = faulty("marker");
+    let mut files = small_files(5);
+    files.push(("bad.ts".to_owned(), "export const value = 1 // CRASH_ME\n".to_owned()));
+    let dir = project(&files);
+    let (host, provider) = host(dir.path(), &helper);
+    call_in(&host, 60).unwrap();
+    assert_eq!((provider.parser_requests(), provider.parser_crashes()), (6, 1));
+    // A rebuilt graph is a new generation: the healthy files are read again, the bad one is not.
+    let graph = dir.path().join(DEFAULT_CODE_GRAPH);
+    File::options().write(true).open(&graph).unwrap().set_modified(later(120)).unwrap();
+    call_in(&host, 60).unwrap();
+    assert_eq!((provider.parser_requests(), provider.parser_crashes()), (11, 1));
+    // Changed, it is read again.
+    fs::write(dir.path().join("bad.ts"), "export const value = 2\n").unwrap();
+    File::options().write(true).open(&graph).unwrap().set_modified(later(180)).unwrap();
+    let result = call_in(&host, 60).unwrap();
+    assert!(result["uncertain"].as_array().unwrap().is_empty(), "{result}");
+}
+
+#[test]
+fn r7_a_reply_that_comes_twice_is_a_protocol_error_and_shifts_nothing() {
+    let (_keep, helper) = faulty("duplicate");
+    let dir = named(&[("a.ts", "a"), ("b.ts", "b"), ("c.ts", "c")]);
+    let (host, provider) = host(dir.path(), &helper);
+    let result = call_in(&host, 60).unwrap();
+    let status = |symbol: &str| {
+        result["exports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["symbol"] == symbol)
+            .map(|e| e["status"].clone())
+    };
+    assert_eq!(status("a.ts:a"), Some(json!("unreferenced")), "{result}");
+    assert_eq!(status("b.ts:b"), Some(json!("uncertain")), "{result}");
+    assert_eq!(status("c.ts:c"), Some(json!("unreferenced")), "{result}");
+    assert_eq!(result["uncertain"].as_array().unwrap().len(), 1, "{result}");
+    assert_eq!(result["uncertain"][0]["file"], "b.ts", "{result}");
+    assert_eq!(result["exports"].as_array().unwrap().len(), 3, "{result}");
+    assert_eq!(provider.parser_crashes(), 1);
+}
+
+/// Waits until the provider has a worker, which it has while a call parses.
+fn worker_of(provider: &CodeProvider) -> u32 {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(pid) = provider.parser_pid() {
+            return pid;
+        }
+        assert!(Instant::now() < until, "no worker started");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn r7_a_call_waiting_behind_another_keeps_its_own_deadline_and_cancellation() {
+    let dir = project(&small_files(5));
+    let (_keep, helper) = stub("exec SLEEP 60");
+    let (host, provider) = host(dir.path(), &helper);
+    let stop = Arc::new(AtomicBool::new(false));
+    let first = {
+        let (host, stop) = (host.clone(), stop.clone());
+        thread::spawn(move || {
+            let ctx = CallContext { deadline: Instant::now() + Duration::from_secs(60), cancel: &stop };
+            host.call("code.exports", json!({}), &ctx)
+        })
+    };
+    let pid = worker_of(&provider);
+    for cancelled in [false, true] {
+        let cancel = Arc::new(AtomicBool::new(false));
+        if cancelled {
+            let cancel = cancel.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(100));
+                cancel.store(true, Ordering::Relaxed);
+            });
+        }
+        let started = Instant::now();
+        let wait = if cancelled { Duration::from_secs(30) } else { Duration::from_millis(100) };
+        let ctx = CallContext { deadline: Instant::now() + wait, cancel: &cancel };
+        let err = host.call("code.exports", json!({}), &ctx).unwrap_err();
+        let late = started.elapsed().saturating_sub(Duration::from_millis(100));
+        println!("cancelled={cancelled}: returned {late:?} after its own deadline");
+        assert!(err.message.contains("stopped"), "{err:?}");
+        // The target is about 50 ms, and it is a few ms when nothing else runs; the bound only tells it from the
+        // 60 s the call used to wait, so that a loaded machine does not fail the test.
+        assert!(late < Duration::from_secs(2), "cancelled={cancelled}: {late:?}");
+        assert!(!gone(pid), "the other call's worker must not be touched by a call that gave up");
+    }
+    stop.store(true, Ordering::Relaxed);
+    let err = first.join().unwrap().unwrap_err();
+    assert!(err.message.contains("stopped"), "{err:?}");
+    assert!(gone(pid));
+}
+
+/// Whether a process of the group `pgid` is alive (a zombie is not).
+fn group_alive(pgid: u32) -> bool {
+    fs::read_dir("/proc").unwrap().filter_map(Result::ok).any(|entry| {
+        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else { return false };
+        let Some((_, rest)) = stat.rsplit_once(')') else { return false };
+        let mut fields = rest.split_whitespace();
+        let state = fields.next();
+        let _parent = fields.next();
+        let group = fields.next().and_then(|g| g.parse::<u32>().ok());
+        group == Some(pgid) && state != Some("Z")
+    })
+}
+
+#[test]
+fn r7_a_grandchild_that_holds_the_pipes_does_not_hold_the_call_back() {
+    let dir = project(&small_files(5));
+    let (_keep, helper) = stub("SLEEP 60 &\nexec SLEEP 60");
+    let (host, provider) = host(dir.path(), &helper);
+    let stop = Arc::new(AtomicBool::new(false));
+    let pids = watch(&provider, &stop, Some);
+    let cancel = AtomicBool::new(false);
+    let started = Instant::now();
+    let ctx = CallContext { deadline: Instant::now() + Duration::from_millis(300), cancel: &cancel };
+    let err = host.call("code.exports", json!({}), &ctx).unwrap_err();
+    let late = started.elapsed().saturating_sub(Duration::from_millis(300));
+    stop.store(true, Ordering::Relaxed);
+    let pids = pids.join().unwrap();
+    println!("returned {late:?} after its deadline");
+    assert!(err.message.contains("stopped"), "{err:?}");
+    assert!(late < Duration::from_secs(2), "{late:?}");
+    assert!(!pids.is_empty());
+    for pid in pids {
+        assert!(gone(pid));
+        assert!(!group_alive(pid), "the grandchild of the worker was left running");
+    }
+}
+
+#[test]
+fn r7_a_thread_that_cannot_be_started_leaves_no_zombie_and_does_not_disable_the_provider() {
+    let dir = project(&small_files(5));
+    let (host, provider) = host(dir.path(), WORKER);
+    provider.fail_next_parser_thread();
+    let err = call_in(&host, 30).unwrap_err();
+    assert_eq!(code_of(&err), "parser_unavailable", "{err:?}");
+    let pid = provider.last_parser_pid().expect("a worker was started");
+    assert!(gone(pid), "the worker of the failed start is still there (a zombie if /proc says Z)");
+    assert_eq!(call_in(&host, 30).unwrap()["exports"].as_array().unwrap().len(), 5);
 }

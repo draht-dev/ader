@@ -404,6 +404,11 @@ struct Index {
     explicit: BTreeMap<String, BTreeSet<String>>,
     /// Every readable script file of the graph, sorted: where a name is looked for.
     scripts: Vec<(String, Arc<Script>)>,
+    /// The place of each file in `scripts`.
+    by_file: HashMap<String, usize>,
+    /// For each word that any script spells, the places in `scripts` of the files that do, ascending: the name
+    /// guard looks a name up instead of reading every file for it.
+    mentions: HashMap<Box<str>, Vec<usize>>,
     /// What each module specifier of a directory resolves to, as the statements of its files used them.
     resolved: HashMap<(String, String), Resolution>,
 }
@@ -712,6 +717,30 @@ impl CodeProvider {
     #[doc(hidden)]
     pub fn parser_pid(&self) -> Option<u32> {
         self.parser.pid()
+    }
+
+    /// The process id of the worker started last. For tests.
+    #[doc(hidden)]
+    pub fn last_parser_pid(&self) -> Option<u32> {
+        self.parser.last_pid()
+    }
+
+    /// Files sent to a worker so far. For tests.
+    #[doc(hidden)]
+    pub fn parser_requests(&self) -> u64 {
+        self.parser.requests()
+    }
+
+    /// Files a worker died on, or answered wrongly for, so far. For tests.
+    #[doc(hidden)]
+    pub fn parser_crashes(&self) -> u64 {
+        self.parser.crashes()
+    }
+
+    /// Makes the next start of a worker fail as if its thread could not be created. For tests.
+    #[doc(hidden)]
+    pub fn fail_next_parser_thread(&self) {
+        self.parser.fail_next_thread();
     }
 
     /// The same violation `fs.read` raises for a file over `budget.max_file_kb`.
@@ -1164,7 +1193,7 @@ impl CodeProvider {
             let mut seen = loaded.seen.lock().unwrap_or_else(PoisonError::into_inner);
             seen.record(file, bytes.len() as u64, modified, hash_of(&bytes));
         }
-        let parsed = Arc::new(self.parser.parse(file, &String::from_utf8_lossy(&bytes), ctx)?);
+        let parsed = self.parser.parse(file, &String::from_utf8_lossy(&bytes), ctx)?;
         loaded
             .sources
             .lock()
@@ -1250,6 +1279,12 @@ impl CodeProvider {
             index.scripts.push((file.clone(), source));
         }
         index.resolved = resolved;
+        for (at, (file, source)) in index.scripts.iter().enumerate() {
+            index.by_file.insert(file.clone(), at);
+            for word in source.words() {
+                index.mentions.entry(word.into()).or_default().push(at);
+            }
+        }
         // The graph says that a file imports another at a line, and the statement there names a package that no
         // manifest or config here answers to now, and no statement of the importer names that file: what made the
         // edge is gone. Judged per statement, by the line the edge has: kg also links files by guesses of its own,
@@ -1504,8 +1539,9 @@ impl CodeProvider {
         }
         // A call that cannot finish this loop fails: an export it has not checked is not `unreferenced`.
         for name in &checked {
-            for (n, (other, source)) in index.scripts.iter().enumerate() {
+            for (n, at) in index.mentions.get(*name).into_iter().flatten().enumerate() {
                 alive(ctx, n)?;
+                let (other, source) = &index.scripts[*at];
                 if other == file || !reach.may_be_reached_by(index, other, source) {
                     continue;
                 }
@@ -1516,7 +1552,7 @@ impl CodeProvider {
                 }
             }
         }
-        let Some(own) = index.scripts.iter().find(|(f, _)| f == file).map(|(_, s)| s) else {
+        let Some(own) = index.by_file.get(file).map(|at| &index.scripts[*at].1) else {
             return Ok(None);
         };
         checked.insert(local);
