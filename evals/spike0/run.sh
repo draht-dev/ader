@@ -140,7 +140,7 @@ for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
   # A run whose cost is unknown (a model ader has no price for, no cost from the provider) adds 0 to TOTAL, so the dollar
   # budget below could never stop anything: say so at once and stop the paid runs unless the caller accepts that.
   case $m in ader|ader0) if [ "$(echo "$M" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0)).costKnown===false?"unknown":"")')" = unknown ]; then
-    if [ -z "$UNMETERED_WARNED" ]; then UNMETERED_WARNED=1; echo "UNMETERED: the cost of $MODEL is unknown (not in ader's price table, none reported by the provider), so the dollar budget of \$$BUDGET cannot be enforced; ADER_TOKENS ($ADER_TOKENS) still limits each run" | tee -a "$OUT/meta.txt" >&2; fi
+    if [ -z "$UNMETERED_WARNED" ]; then UNMETERED_WARNED=1; echo "UNMETERED: the cost of $MODEL is unknown ($(echo "$M" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0)).costUnknownWhy)')), so the dollar budget of \$$BUDGET cannot be enforced; ADER_TOKENS ($ADER_TOKENS) still limits each run" | tee -a "$OUT/meta.txt" >&2; fi
     [ "${ALLOW_UNMETERED_COST:-}" = 1 ] || { echo "UNMETERED STOP: no further paid runs; set ALLOW_UNMETERED_COST=1 (exactly 1) to run on without a dollar budget" | tee -a "$OUT/meta.txt" >&2; exit 4; }
   fi;; esac
   RUN_N=$(echo "$M" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0)).costNano)')

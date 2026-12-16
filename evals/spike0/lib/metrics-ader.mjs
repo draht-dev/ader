@@ -27,6 +27,7 @@ const file = process.argv[2];
 let unpriced = 0, nano = 0n, summed = 0, summedUnknown = false, summaryTokens = null;
 const FIELDS = [["input", "input"], ["output", "output"], ["cacheRead", "cache_read"], ["cacheWrite", "cache_write"]];
 const unknown = new Set();
+const missingForPrice = new Set();
 const fail = (message) => { console.log(JSON.stringify({ metricsError: `${file}: ${message}` })); process.exit(1); };
 // Whether a "session" record was read: r.exit cannot say, a summary overwrites it.
 let records = 0, sawSession = false, summaryCost = 0, summaries = 0, sessions = 0;
@@ -68,7 +69,11 @@ for (const [i, line] of (existsSync(file) ? readFileSync(file, "utf8").split("\n
     if (typeof e.billed_tokens === "number") summed += e.billed_tokens; else summedUnknown = true;
     const u = e.usage ?? {};
     for (const [key, name] of FIELDS) { if (typeof u[name] === "number") r[key] += u[name]; else unknown.add(key); }
-    try { nano += chargeNano(e.cost_usd); } catch { unpriced++; }
+    try { nano += chargeNano(e.cost_usd); } catch {
+      unpriced++;
+      // Without a cost, say why: a count the price is computed from was missing, or the model has no price.
+      for (const [key, name] of FIELDS) if ((key === "input" || key === "output") && typeof u[name] !== "number") missingForPrice.add(key);
+    }
     if (e.type === "assistant") r.stopReason = e.stop_reason ?? r.stopReason;
     for (const b of e.blocks ?? []) if (b.type === "tool_use") r.toolCalls[b.name] = (r.toolCalls[b.name] ?? 0) + 1;
   }
@@ -84,8 +89,9 @@ r.cacheHitRate = prompt > 0 && !unknown.has("input") && !unknown.has("cacheRead"
 for (const key of unknown) r[key] = null;
 r.costNano = String(nano); r.costUsd = Number(formatNano(nano));
 r.costKnown = unpriced === 0;
+r.costUnknownWhy = unpriced === 0 ? null : missingForPrice.size > 0 ? `a count its price needs was not reported (${[...missingForPrice].join(", ")})` : "the model is not in ader's price table and the provider reported no cost";
 r.budgetTokens = summaryTokens ?? (r.calls > 0 && !summedUnknown ? summed : r.calls === 0 ? 0 : null);
 // An unpriced turn counts as $0 in costUsd and would silently defeat run.sh's dollar budget stop; ADER_TOKENS still applies.
-if (unpriced) console.error(`metrics-ader: ${unpriced} turn(s) without a cost (model not in ader's price table and the provider reported none), cost is understated and the dollar budget cannot stop this run`);
+if (unpriced) console.error(`metrics-ader: ${unpriced} turn(s) without a cost (${r.costUnknownWhy}), cost is understated and the dollar budget cannot stop this run`);
 if ([...unknown].some((k) => k !== "cacheWrite")) console.error(`metrics-ader: not reported by the provider: ${[...unknown].join(", ")} (null, not 0)`);
 console.log(JSON.stringify(r));

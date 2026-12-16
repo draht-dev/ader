@@ -109,7 +109,7 @@ agent_env_args() {
 # on descriptor 7. Whether the environment is clean is decided by looking at it (/proc/<pid>/environ, so names bash
 # cannot read count too), never by a flag the caller could set. ADER_KIT_REEXEC only stops a loop: it is in the
 # environment of the process that was started again and means "if this is still not clean, give up".
-RUNNER_NAMES=(ADER ADER_TOKENS ADER_EXEC_WANT RESULTS_DIR PRIOR_MAX_NANO ALLOW_UNMETERED_COST DRAHT GATE_DRY GATE_RESULTS MOCK_ECHO MOCK_TURN1_COST C1_THRESHOLD)
+RUNNER_NAMES=(ADER ADER_TOKENS ADER_EXEC_WANT RESULTS_DIR PRIOR_MAX_NANO ALLOW_UNMETERED_COST DRAHT GATE_DRY GATE_RESULTS MOCK_ECHO MOCK_TURN1_COST MOCK_OMIT_CACHE C1_THRESHOLD)
 
 # What bash itself puts into the environment of a command it starts (the last command, the directory, the shell level).
 BASH_NAMES=(_ PWD OLDPWD SHLVL)

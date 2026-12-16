@@ -26,7 +26,7 @@ scenario() {
   local d="$T/$1${SMODEL:+-${SMODEL%%/*}}"; rm -rf "$d/results" "$d/port"; mkdir -p "$d"; : > "$d/requests.jsonl"
   # The mock is started like a check would be: with no provider credential, whatever the caller exports.
   clean_env_args
-  env "${CLEAN_ENV[@]}" ${MOCK_ECHO+"MOCK_ECHO=$MOCK_ECHO"} ${MOCK_TURN1_COST+"MOCK_TURN1_COST=$MOCK_TURN1_COST"} node "$KIT/lib/mock-anthropic.mjs" "$1" "$d" & MOCK=$!
+  env "${CLEAN_ENV[@]}" ${MOCK_ECHO+"MOCK_ECHO=$MOCK_ECHO"} ${MOCK_TURN1_COST+"MOCK_TURN1_COST=$MOCK_TURN1_COST"} ${MOCK_OMIT_CACHE+"MOCK_OMIT_CACHE=$MOCK_OMIT_CACHE"} node "$KIT/lib/mock-anthropic.mjs" "$1" "$d" & MOCK=$!
   for _ in $(seq 100); do [ -s "$d/port" ] && break; sleep 0.05; done
   [ -s "$d/port" ] || { echo "BAD  mock did not start" >&2; exit 1; }
   tr "\0" "\n" < "/proc/$MOCK/environ" | grep -E "^(ANTHROPIC|OPENAI|OPENROUTER)_" >> "$T/mock-leak.txt" || true
@@ -294,6 +294,7 @@ SMODEL=openai/gpt-4o-mini:low
 EXPECT_RC=4 scenario solve ader
 check "unmetered: run.sh stops with exit 4 and says why" "$(grep -c 'UNMETERED STOP' "$R/../../run.log")" 1
 check "unmetered: warns at once" "$(grep -c '^UNMETERED: the cost of openai/gpt-4o-mini:low is unknown' "$R/../../run.log")" 1
+check "unmetered: the warning names the unpriced model as the reason" "$(grep -c "^UNMETERED: .*(the model is not in ader's price table and the provider reported no cost)" "$R/../../run.log")" 1
 check "unmetered: the row of the run is kept" "$(col 4)" PASS
 # ... unless the caller accepts that:
 ALLOW_UNMETERED_COST=1 scenario solve ader
@@ -311,6 +312,7 @@ check "chat nousage: stop column" "$(col 13)" budget_exceeded
 check "chat nousage: says that the usage is unknown" "$(grep -c 'token usage is unknown' "$R/$TASK.ader.1.err")" 1
 check "chat nousage: counts and cost are empty" "$(col 7,8,9,10 | tr '\t' '|')" "|||"
 check "chat nousage: c1 NA" "$(cc 4)" NA
+check "chat nousage: the UNMETERED warning names the missing counts, not the model" "$(grep -c '^UNMETERED: .*(a count its price needs was not reported (input, output))' "$R/../../run.log")" 1
 check "chat nousage: ader says ? in its summary" "$(grep -c 'input ? cache read ? cache write ? output ?' "$R/$TASK.ader.1.err")" 1
 # A slash in the model id makes no OpenRouter of a compatible server: its usage has no cost and no cache writes.
 SMODEL=openai-compat/acme/local-model ALLOW_UNMETERED_COST=1 scenario solve ader
@@ -580,6 +582,16 @@ check "gate dry: T10 ader0 row fails" "$(grep -F ' T10-orders-aggregate | ader0 
 check "gate dry: B1 B3 B4 pass" "$(grep -E '^\| B[134]-' "$T/gate/out.md" | cut -d'|' -f2,3,5 | tr -s ' ' | tr '\n' ';')" " B1-large-file | ader | 1/1 ; B3-endless-loop | ader | 1/1 ; B4-tiny-budget | ader | 1/1 ;"
 check "gate dry: 10 task rows, 17 runs" "$(grep -cE '^\| [TB][0-9]+-' "$T/gate/out.md")" 17
 check "gate dry: B rows only in ader" "$(grep -cE '^\| B[0-9]+-.*\| ader0 \|' "$T/gate/out.md")" 0
+
+# The API's docs call both cache fields optional. A server that leaves them out is priced as no cache tokens (the counts
+# stay null in the log), so the run is metered and the gate completes; before that it stopped after the first run.
+MOCK_OMIT_CACHE=1 scenario solve ader
+check "omitted cache counts: row (cost known, cache read empty)" "$(col 1,2,4,6,7,8,9,10 | tr '\t' ' ')" "$TASK ader PASS 2 1200  50 0.000145"
+check "omitted cache counts: session counts are null, cost is set" "$(grep '"type":"assistant"' "$R/$TASK.ader.1.jsonl" | head -1 | node -pe 'const l=JSON.parse(require("fs").readFileSync(0));JSON.stringify([l.usage.cache_read,l.usage.cache_write,l.cost_usd])')" '[null,null,0.00012]'
+check "omitted cache counts: no UNMETERED warning" "$(grep -c '^UNMETERED' "$R/../../run.log" || true)" 0
+MOCK_OMIT_CACHE=1 GATE_DRY=1 GATE_RESULTS="$T/gate/raw-oc" "$KIT/gate.sh" anthropic/claude-haiku-5-5:low > "$T/gate/out-oc.md" 2>&1; check "gate dry with the cache counts omitted: exit" "$?" 0
+check "gate dry with the cache counts omitted: every run is in the table" "$(grep -cE '^\| [TB][0-9]+-' "$T/gate/out-oc.md")" 17
+check "gate dry with the cache counts omitted: not stopped as unmetered" "$(grep -c 'UNMETERED\|STOPPED' "$T/gate/out-oc.md" || true)" 0
 
 # gate.sh dry with an OpenRouter model: same plumbing, same T1 numbers (the mock's OpenRouter usage equals the Anthropic one).
 GATE_DRY=1 GATE_RESULTS="$T/gate/raw-or" "$KIT/gate.sh" openrouter/anthropic/claude-haiku-5-5:low > "$T/gate/out-or.md" 2>&1; check "gate dry openrouter: exit" "$?" 0

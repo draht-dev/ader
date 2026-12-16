@@ -25,7 +25,7 @@ G="$(mktemp -d)"; MOCK=
 cleanup() { [ -n "$MOCK" ] && kill "$MOCK" 2>/dev/null; rm -rf "$G"; }; trap cleanup EXIT
 if [ -n "${GATE_DRY:-}" ]; then
   REPEATS=1; mkdir -p "$G/mock"; : > "$G/mock/requests.jsonl"
-  env "${CLEAN_ENV[@]}" ${MOCK_ECHO+"MOCK_ECHO=$MOCK_ECHO"} ${MOCK_TURN1_COST+"MOCK_TURN1_COST=$MOCK_TURN1_COST"} node "$KIT/lib/mock-anthropic.mjs" gate "$G/mock" & MOCK=$!
+  env "${CLEAN_ENV[@]}" ${MOCK_ECHO+"MOCK_ECHO=$MOCK_ECHO"} ${MOCK_TURN1_COST+"MOCK_TURN1_COST=$MOCK_TURN1_COST"} ${MOCK_OMIT_CACHE+"MOCK_OMIT_CACHE=$MOCK_OMIT_CACHE"} node "$KIT/lib/mock-anthropic.mjs" gate "$G/mock" & MOCK=$!
   for _ in $(seq 100); do [ -s "$G/mock/port" ] && break; sleep 0.05; done
   [ -s "$G/mock/port" ] || { echo "mock did not start" >&2; exit 1; }
   MOCK_KEY=sk-dummy-gate-dry kit_mock_secrets "$MODEL" "http://127.0.0.1:$(cat "$G/mock/port")"
