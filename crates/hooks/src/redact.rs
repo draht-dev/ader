@@ -263,14 +263,22 @@ fn text(bytes: Vec<u8>) -> String {
 }
 
 /// [`StreamMasker`] for bytes: the output of a program, written to a file piece by piece.
+///
+/// A run of touching occurrences is one marker. When the run reaches the held-back end it is not
+/// kept whole: its marker is written at once and only the last bytes (those inside the hold-back
+/// window) stay, remembered as already covered by that marker. What is retained is therefore
+/// bounded by the longest secret, however long the run of adjacent occurrences gets.
 pub struct ByteMasker {
     redactor: Redactor,
     pending: Vec<u8>,
+    /// `Some(n)`: the first `n` bytes of `pending` are part of a run whose marker is already written
+    /// (`Some(0)`: the run ends exactly where `pending` starts, so a match there still merges).
+    covered: Option<usize>,
 }
 
 impl ByteMasker {
     pub fn new(redactor: &Redactor) -> Self {
-        Self { redactor: redactor.clone(), pending: Vec::new() }
+        Self { redactor: redactor.clone(), pending: Vec::new(), covered: None }
     }
 
     pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
@@ -283,8 +291,7 @@ impl ByteMasker {
         self.take(self.pending.len())
     }
 
-    /// Where the bytes stop being final: before the longest end that begins a secret, and before
-    /// every occurrence that reaches that point or the end (it can still merge with more).
+    /// Where the bytes stop being final: before the longest end that begins a secret.
     fn safe_cut(&self) -> usize {
         let held = &self.pending;
         let mut cut = held.len();
@@ -298,18 +305,44 @@ impl ByteMasker {
                 }
             }
         }
-        for r in self.redactor.byte_ranges(held) {
-            if r.start < cut && r.end >= cut {
-                cut = r.start;
-            }
-        }
         cut
     }
 
     fn take(&mut self, cut: usize) -> Vec<u8> {
-        let rest = self.pending.split_off(cut);
-        let head = std::mem::replace(&mut self.pending, rest);
-        self.redactor.redact_part(&head, 0..head.len()).unwrap_or(head)
+        if cut == 0 {
+            return Vec::new();
+        }
+        let held = &self.pending;
+        let mut runs = self.redactor.byte_ranges(held);
+        if let Some(n) = self.covered {
+            match runs.first_mut() {
+                Some(first) if first.start <= n => {
+                    first.start = 0;
+                    first.end = first.end.max(n);
+                }
+                _ => runs.insert(0, 0..n),
+            }
+        }
+        let mut out = Vec::with_capacity(cut);
+        let mut pos = 0;
+        let mut covered = None;
+        for run in runs {
+            if run.start >= cut {
+                break;
+            }
+            out.extend_from_slice(&held[pos..run.start]);
+            if !(run.start == 0 && self.covered.is_some()) {
+                out.extend_from_slice(MARKER.as_bytes());
+            }
+            pos = run.end.min(cut);
+            if run.end >= cut {
+                covered = Some(run.end - cut);
+            }
+        }
+        out.extend_from_slice(&held[pos..cut]);
+        self.pending.drain(..cut);
+        self.covered = covered;
+        out
     }
 }
 
@@ -681,6 +714,41 @@ mod credential_tests {
             out.extend(mask.push(&input.as_bytes()[at..]));
             out.extend(mask.finish());
             assert_eq!(String::from_utf8(out).unwrap(), whole, "split {at}");
+        }
+    }
+
+    #[test]
+    fn a_long_run_of_touching_occurrences_is_one_marker_and_holds_back_a_bounded_tail() {
+        let secret = "a".repeat(16);
+        let r = Redactor::new([secret.clone()]);
+        let mut mask = ByteMasker::new(&r);
+        let mut out = Vec::new();
+        let mut most_held = 0;
+        for _ in 0..4096 {
+            out.extend(mask.push(secret.as_bytes()));
+            most_held = most_held.max(mask.pending.len());
+        }
+        out.extend(mask.push(b"tail"));
+        out.extend(mask.finish());
+        assert_eq!(String::from_utf8(out).unwrap(), "[redacted]tail");
+        assert!(most_held <= 2 * secret.len(), "held {most_held} bytes");
+    }
+
+    #[test]
+    fn touching_occurrences_merge_at_every_split() {
+        let secret = "a".repeat(16);
+        let r = Redactor::new([secret]);
+        let input = format!("x{}y{}", "a".repeat(40), "a".repeat(16));
+        let whole = r.redact_str(&input).into_owned();
+        for first in 0..=input.len() {
+            for second in first..=input.len() {
+                let mut mask = ByteMasker::new(&r);
+                let mut out = mask.push(&input.as_bytes()[..first]);
+                out.extend(mask.push(&input.as_bytes()[first..second]));
+                out.extend(mask.push(&input.as_bytes()[second..]));
+                out.extend(mask.finish());
+                assert_eq!(String::from_utf8(out).unwrap(), whole, "splits {first} {second}");
+            }
         }
     }
 
