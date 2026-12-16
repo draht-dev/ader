@@ -814,6 +814,25 @@ printf '%s\n' '{"type":"message_start","message":{"role":"assistant"}}' '{"type"
 for bad_log in updatethenstart twostarts; do
   check "draht metrics: $bad_log log (a pending charge, then another assistant message_start) is an unknown cost (error, exit 1)" "$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" | grep -c metricsError)/$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" > /dev/null; echo $?)" "1/1"
 done
+# draht's assistant message is in several records (message_start, message_update, message_end, turn_end.message and its entry of
+# agent_end.messages): of each field the largest counts, and records that cannot be matched to the turns make the cost unknown.
+amsg() { printf '{"role":"assistant","usage":{"input":1,"output":2,"cacheRead":0,"cacheWrite":0,"cost":{"total":%s}}}' "$1"; }
+ev() { printf '{"type":"%s"%s}\n' "$1" "${2:-}"; }
+dlog() { # name, then the records
+  local name=$1; shift; printf '%s\n' "$@" > "$T/dm/$name.jsonl"; }
+dlog snapok "$(ev agent_start)" "$(ev turn_start)" "$(ev message_start ",\"message\":$(amsg 0)")" "$(ev message_update ',"usage":{"input":1,"output":2,"cost":{"total":0.2}}')" "$(ev message_end ",\"message\":$(amsg 0.5)")" "$(ev turn_end ",\"message\":$(amsg 0.5),\"toolResults\":[]")" "$(ev agent_end ",\"messages\":[{\"role\":\"user\"},$(amsg 0.5)]")"
+dlog snapturn "$(ev agent_start)" "$(ev message_start ",\"message\":$(amsg 0)")" "$(ev message_end ",\"message\":$(amsg 0.1)")" "$(ev turn_end ",\"message\":$(amsg 0.4),\"toolResults\":[]")" "$(ev turn_start)" "$(ev agent_end ",\"messages\":[$(amsg 0.4)]")"
+dlog snapstart "$(ev message_start ",\"message\":$(amsg 0.6)")" "$(ev message_end ",\"message\":$(amsg 0.1)")" "$(ev turn_end)"
+dlog agenthigher "$(ev agent_start)" "$(ev message_start ",\"message\":$(amsg 0)")" "$(ev message_end ",\"message\":$(amsg 0.1)")" "$(ev turn_end)" "$(ev agent_end ",\"messages\":[$(amsg 0.3)]")"
+dlog agentmore "$(ev agent_start)" "$(ev message_start ",\"message\":$(amsg 0)")" "$(ev message_end ",\"message\":$(amsg 0.1)")" "$(ev turn_end)" "$(ev agent_end ",\"messages\":[$(amsg 0.1),$(amsg 0.1)]")"
+dlog agentfewer "$(ev agent_start)" "$(ev message_start ",\"message\":$(amsg 0)")" "$(ev message_end ",\"message\":$(amsg 0.1)")" "$(ev turn_end)" "$(ev message_start ",\"message\":$(amsg 0)")" "$(ev message_end ",\"message\":$(amsg 0.1)")" "$(ev turn_end)" "$(ev agent_end ",\"messages\":[$(amsg 0.1)]")"
+dlog turnorphan "$(ev turn_end ",\"message\":$(amsg 0.4),\"toolResults\":[]")" "$(ev message_start ",\"message\":$(amsg 0)")" "$(ev message_end ",\"message\":$(amsg 0.1)")"
+check "draht metrics: every snapshot of a message is read, the matching ones agree (cost 0.5)" "$(node "$KIT/lib/metrics.mjs" "$T/dm/snapok.jsonl" | node -e 'const r=JSON.parse(require("fs").readFileSync(0));console.log(r.costUsd)')" "0.5"
+check "draht metrics: a turn_end.message that charges more than the message_end counts (0.4)" "$(node "$KIT/lib/metrics.mjs" "$T/dm/snapturn.jsonl" | node -e 'const r=JSON.parse(require("fs").readFileSync(0));console.log(r.costUsd)')" "0.4"
+check "draht metrics: a message_start that already charges more than the message_end counts (0.6)" "$(node "$KIT/lib/metrics.mjs" "$T/dm/snapstart.jsonl" | node -e 'const r=JSON.parse(require("fs").readFileSync(0));console.log(r.costUsd)')" "0.6"
+for bad_log in agenthigher agentmore agentfewer turnorphan; do
+  check "draht metrics: $bad_log log (snapshots that do not match the counted turns) is an unknown cost (error, exit 1)" "$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" | grep -c metricsError)/$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" > /dev/null; echo $?)" "1/1"
+done
 check "draht metrics: a key twice in one record is an error" "$(node "$KIT/lib/metrics.mjs" "$T/dm/dupkey.jsonl" | grep -c metricsError)/$(node "$KIT/lib/metrics.mjs" "$T/dm/dupkey.jsonl" > /dev/null; echo $?)" "1/1"
 # A key pasted where the model belongs (a synthetic 18-byte placeholder): no runner starts, nothing is written, the value is not shown.
 CREDKEY=sk-dummy-model-001

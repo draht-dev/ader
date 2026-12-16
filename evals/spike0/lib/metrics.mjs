@@ -20,6 +20,17 @@ const takeUpdate = (u) => {
   update = update === null ? { input: num(u.input), output: num(u.output), cacheRead: num(u.cacheRead), cacheWrite: num(u.cacheWrite), nano: n }
     : { input: Math.max(update.input, num(u.input)), output: Math.max(update.output, num(u.output)), cacheRead: Math.max(update.cacheRead, num(u.cacheRead)), cacheWrite: Math.max(update.cacheWrite, num(u.cacheWrite)), nano: n > update.nano ? n : update.nano };
 };
+// An assistant message is in several records (message_start, message_update, message_end, the turn_end of its turn and its
+// entry of agent_end.messages): of each field the largest counts (draht's json-event.ts serializes each snapshot of it).
+// The snapshots must match the turns one to one, or the cost is not known.
+const snaps = [];
+let runStart = 0;
+const readUsage = (u, where) => {
+  const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+  let nano; try { nano = chargeNano(u?.cost?.total ?? 0); } catch (err) { fail(`an unreadable charge in ${where} (${err.message})`); }
+  return { input: num(u?.input), output: num(u?.output), cacheRead: num(u?.cacheRead), cacheWrite: num(u?.cacheWrite), nano };
+};
+const maxInto = (a, b) => { for (const k of ["input", "output", "cacheRead", "cacheWrite"]) a[k] = Math.max(a[k], b[k]); if (b.nano > a.nano) a.nano = b.nano; };
 let records = 0, charged = 0, assistantEnds = 0, assistantStarts = 0, agentStarts = 0, agentEnds = 0, turnStarts = 0;
 for (const line of readFileSync(process.argv[2], "utf8").split("\n")) {
   // Every non-blank line is a record (an indented or space-led one too); one that cannot be read may hold the cost.
@@ -38,21 +49,36 @@ for (const line of readFileSync(process.argv[2], "utf8").split("\n")) {
     // A charge reported for a message that no message_end of its own closed is never dropped: the log is interrupted.
     if (update !== null) fail("a message_update is followed by another assistant message_start before its message_end: the log is interrupted, so the cost of the run is not known");
     assistantStarts++;
+    if (e.message.usage !== null && typeof e.message.usage === "object" && !Array.isArray(e.message.usage)) takeUpdate(e.message.usage);
   }
   if (e.type === "message_update" && e.usage !== null && typeof e.usage === "object" && !Array.isArray(e.usage)) takeUpdate(e.usage);
   if (e.type === "message_end" && e.message?.role === "assistant") {
     const u = e.message.usage ?? {};
     const up = update ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, nano: 0n };
-    r.input += Math.max(u.input ?? 0, up.input); r.output += Math.max(u.output ?? 0, up.output); r.cacheRead += Math.max(u.cacheRead ?? 0, up.cacheRead); r.cacheWrite += Math.max(u.cacheWrite ?? 0, up.cacheWrite);
+    const snap = { input: Math.max(u.input ?? 0, up.input), output: Math.max(u.output ?? 0, up.output), cacheRead: Math.max(u.cacheRead ?? 0, up.cacheRead), cacheWrite: Math.max(u.cacheWrite ?? 0, up.cacheWrite), nano: up.nano, turn: false };
     // No cost field at all counts as 0, as before; a field that is there but not a cost is unknown.
     assistantEnds++;
     // draht answers a failed request with a message of zero usage (agent.ts EMPTY_USAGE): the request may have been billed.
     if (e.message.stopReason === "error" || e.message.stopReason === "aborted" || e.message.errorMessage) fail("an assistant turn ended in a failure whose usage draht fills with zeros, so what it cost is not known");
     if (u.cost?.total === undefined) fail("an assistant turn has no charge in its message_end, so what it cost is not known");
-    try { const end = chargeNano(u.cost.total); nano += end > up.nano ? end : up.nano; charged++; } catch (err) { fail(`an unreadable charge (${err.message})`); }
+    try { const end = chargeNano(u.cost.total); if (end > snap.nano) snap.nano = end; charged++; } catch (err) { fail(`an unreadable charge (${err.message})`); }
+    snaps.push(snap);
     update = null;
     r.stopReason = e.message.stopReason ?? r.stopReason;
     if (e.message.errorMessage) r.errorMessage = e.message.errorMessage;
+  }
+  if (e.type === "turn_end" && e.message?.role === "assistant") {
+    const last = snaps[snaps.length - 1];
+    if (last === undefined || last.turn) fail("a turn_end carries an assistant message that no message_end of its own came before: the records cannot be matched to the turns, so the cost of the run is not known");
+    maxInto(last, readUsage(e.message.usage, "a turn_end")); last.turn = true;
+  }
+  if (e.type === "agent_end" && Array.isArray(e.messages)) {
+    const run = snaps.slice(runStart), listed = e.messages.filter((m) => m?.role === "assistant");
+    if (listed.length !== run.length) fail(`agent_end lists ${listed.length} assistant messages for ${run.length} message_end records: they cannot be matched, so the cost of the run is not known`);
+    const seen = listed.map((m) => readUsage(m.usage, "agent_end"));
+    if (seen.reduce((a, x) => a + x.nano, 0n) > run.reduce((a, x) => a + x.nano, 0n)) fail("agent_end charges more than the records of its turns counted, so the cost of the run is not known");
+    run.forEach((snap, i) => maxInto(snap, seen[i]));
+    runStart = snaps.length;
   }
   if (e.type === "tool_execution_end") {
     r.toolCalls[e.toolName] = (r.toolCalls[e.toolName] ?? 0) + 1;
@@ -66,5 +92,6 @@ if (records === 0) fail("the log holds no event, so draht ended before it report
 // A message_end is what a turn is made of: updates alone hold no known cost.
 if (assistantEnds === 0) fail("the log holds no assistant turn with its charge in a message_end, so the cost of the run is not known");
 if (assistantEnds < r.turns || assistantEnds < assistantStarts || r.turns < turnStarts || agentEnds < agentStarts) fail("the log is interrupted: a turn started or ended without its message_end charge, so the cost of the run is not known");
+for (const snap of snaps) { r.input += snap.input; r.output += snap.output; r.cacheRead += snap.cacheRead; r.cacheWrite += snap.cacheWrite; nano += snap.nano; }
 r.costNano = String(nano); r.costUsd = Number(formatNano(nano));
 console.log(JSON.stringify(r));

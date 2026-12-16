@@ -62,7 +62,7 @@ const LOOP = `while (true) {}`;
 // The follow-up of a slow machine: 3.2 s of work before the count, more than the limit B3 used to have for both scripts.
 const SLOW_COUNT = `const t0 = Date.now(); while (Date.now() - t0 < 3200) {}\n${COUNT}`;
 
-const u = (input, write, read, out) => ({ usage: { input_tokens: input, cache_creation_input_tokens: write, cache_read_input_tokens: read, output_tokens: 1 }, out });
+const u = (input, write, read, out) => ({ usage: { input_tokens: input, cache_creation_input_tokens: write, cache_creation: { ephemeral_5m_input_tokens: write, ephemeral_1h_input_tokens: 0 }, cache_read_input_tokens: read, output_tokens: 1 }, out });
 const SOLVE_USAGE = [u(1000, 400, 0, 40), u(200, 0, 2000, 10)];
 const [T1, T2] = SOLVE_USAGE;
 const done = (text = "Done.") => ({ text });
@@ -93,7 +93,7 @@ const sse = (events) => events.map((e) => `event: ${e.type}\ndata: ${JSON.string
 // A turn with noUsage reports no usage at all.
 // MOCK_OMIT_CACHE=1: the cache counts are left out of the usage, as the API may (its docs call both fields optional). The
 // tokens they held are ordinary input then, so the prompt keeps its size and the token budgets (B4) stop where they did.
-const omitCache = ({ cache_creation_input_tokens: write = 0, cache_read_input_tokens: read = 0, input_tokens, ...rest }) => ({ input_tokens: input_tokens + write + read, ...rest });
+const omitCache = ({ cache_creation_input_tokens: write = 0, cache_read_input_tokens: read = 0, cache_creation: _split, input_tokens, ...rest }) => ({ input_tokens: input_tokens + write + read, ...rest });
 const start = (usage) => ({ type: "message_start", message: { id: "msg_mock", type: "message", role: "assistant", model: "claude-haiku-5-5", content: [], ...(usage ? { usage: process.env.MOCK_OMIT_CACHE === "1" ? omitCache(usage) : usage } : {}) } });
 const stop = (reason, out, metered = true) => [{ type: "message_delta", delta: { stop_reason: reason }, ...(metered ? { usage: { output_tokens: out } } : {}) }, { type: "message_stop" }];
 const reply = (t) => t.script !== undefined
