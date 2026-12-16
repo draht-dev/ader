@@ -303,12 +303,22 @@ impl Agent {
                         .map(|block| {
                             let kind = block.get("type").and_then(Value::as_str);
                             // The fields of a signed block are what the signature covers.
-                            if matches!(kind, Some("thinking" | "redacted_thinking")) {
+                            if matches!(
+                                kind,
+                                Some(
+                                    "thinking" | "redacted_thinking" | "reasoning_content" | "extra_content"
+                                )
+                            ) {
                                 signed_secret |= value(block) != *block;
                                 return block.clone();
                             }
                             let mut masked = value(block);
-                            if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                            if kind == Some("tool_use") {
+                                // A provider's opaque companion of a call (a signature) goes back verbatim.
+                                if let Some(extra) = block.get("extra_content") {
+                                    signed_secret |= value(extra) != *extra;
+                                    masked["extra_content"] = extra.clone();
+                                }
                                 if let Some(id) = block.get("id").and_then(Value::as_str) {
                                     masked["id"] = Value::String(alias(id));
                                 }
@@ -326,7 +336,7 @@ impl Agent {
             })
             .collect();
         if signed_secret {
-            return Err("a signed thinking block of the conversation holds a configured credential: it can be \
+            return Err("a signed or provider-opaque block of the conversation (thinking, reasoning, extra content) holds a configured credential: it can be \
                         sent neither unchanged (it would expose it) nor masked (its signature would fail), so \
                         the task stops before the request"
                 .to_owned());

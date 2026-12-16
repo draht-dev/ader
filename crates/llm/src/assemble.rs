@@ -17,8 +17,9 @@
 //!    id and name may be on any of its fragments but must agree (one id, one name per index), and an
 //!    id must not be on two indexes.
 //! 2. If no fragment has an index, a fragment with an id opens or continues that id's call (one name
-//!    per id). A fragment with neither continues the single call that is open, that is, whose
-//!    arguments are not yet one whole JSON value; a keyless fragment that carries a name starts a call
+//!    per id). A fragment with neither continues the single call that is open, that is, one that has an
+//!    id, a name or arguments but whose arguments are not yet one whole JSON value (a call with only an
+//!    id is open: its payload is still to come); a keyless fragment that carries a name starts a call
 //!    of its own when none is open (an Ollama-style stream of whole calls). With several calls open,
 //!    or none open and no name, the turn is ambiguous. A later fragment never binds a key to an
 //!    earlier one: there is no late pairing.
@@ -31,11 +32,15 @@
 //! 4. Any tool-call fragment after the `finish_reason` is an ambiguity, and so is a call that never
 //!    got a name.
 //! 5. Calls come out in the order of their earliest fragment.
+//!
+//! Once placed, the arguments of every call are parsed strictly by the caller (one object, no member
+//! given twice, no value `serde_json` cannot hold). A turn runs all its tools or none: if one call
+//! fails that, no call of the turn runs.
 
 use std::collections::{BTreeSet, HashMap};
 
 /// One entry of a `tool_calls` array, as received.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Fragment {
     pub(crate) index: Option<u64>,
     pub(crate) id: Option<String>,
@@ -44,16 +49,20 @@ pub(crate) struct Fragment {
     pub(crate) args: String,
     /// The entry had an `arguments` field (not absent, not null).
     pub(crate) args_present: bool,
+    /// Provider fields of the call that are sent back as they came (Gemini's `extra_content`).
+    pub(crate) extra: Option<serde_json::Value>,
     /// It came after a `finish_reason`.
     pub(crate) after_finish: bool,
 }
 
 /// A call as the rules place it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct AssembledCall {
     pub(crate) id: Option<String>,
     pub(crate) name: String,
     pub(crate) args: String,
+    /// The `extra_content` of its last fragment that had one.
+    pub(crate) extra: Option<serde_json::Value>,
 }
 
 /// Why the fragments cannot be assembled into calls.
@@ -206,6 +215,7 @@ struct Group {
     id: Option<String>,
     name: Option<String>,
     args: String,
+    extra: Option<serde_json::Value>,
     scan: Scan,
     /// Position of its first fragment: the order the calls come out in.
     first: usize,
@@ -213,12 +223,13 @@ struct Group {
 
 impl Group {
     fn new(first: usize) -> Self {
-        Self { id: None, name: None, args: String::new(), scan: Scan::default(), first }
+        Self { id: None, name: None, args: String::new(), extra: None, scan: Scan::default(), first }
     }
 
-    /// Has begun (a name or argument text) and is not yet a whole value.
+    /// Has begun (an id, a name or argument text) and is not yet a whole value: a call that is only an
+    /// id is open, its arguments are still to come.
     fn open(&self) -> bool {
-        (self.name.is_some() || !self.args.trim().is_empty()) && !self.scan.done
+        (self.name.is_some() || self.id.is_some() || !self.args.trim().is_empty()) && !self.scan.done
     }
 
     fn add(&mut self, f: &Fragment) -> Result<(), Ambiguity> {
@@ -228,6 +239,9 @@ impl Group {
                 (None, Some(b)) => *known = Some(b.clone()),
                 _ => {}
             }
+        }
+        if f.extra.is_some() {
+            self.extra = f.extra.clone();
         }
         self.args.push_str(&f.args);
         self.scan.feed(&f.args);
@@ -299,7 +313,7 @@ pub(crate) fn assemble(fragments: &[Fragment]) -> Result<Vec<AssembledCall>, Amb
         let Some(name) = group.name else {
             return Err(Ambiguity::Nameless);
         };
-        calls.push(AssembledCall { id: group.id, name, args: group.args });
+        calls.push(AssembledCall { id: group.id, name, args: group.args, extra: group.extra });
     }
     Ok(calls)
 }
@@ -315,6 +329,7 @@ mod tests {
             name: name.map(str::to_owned),
             args: args.to_owned(),
             args_present: true,
+            extra: None,
             after_finish: false,
         }
     }

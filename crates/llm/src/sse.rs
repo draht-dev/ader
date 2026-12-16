@@ -35,6 +35,12 @@ impl SseParser {
         Ok(())
     }
 
+    /// The input ended inside an event: data lines without the blank line that ends them, or a `data` line
+    /// without its terminator.
+    pub(crate) fn unfinished(&self) -> bool {
+        !self.data.is_empty() || self.buf.starts_with(b"data:")
+    }
+
     /// Next complete event's `data` payload (multi-line data joined with `\n`).
     /// The `event:` name is ignored: the API repeats it as `type` inside the JSON.
     /// Lines end in `\n`, `\r\n` or a bare `\r`, as the SSE spec says.
@@ -60,8 +66,13 @@ impl SseParser {
                     None => self.skip_lf = true,
                 }
             }
-            // Only whole lines are decoded, so a multi-byte char split across reads is safe.
-            let line = String::from_utf8_lossy(&self.buf[..end]).into_owned();
+            // Only whole lines are decoded, so a multi-byte char split across reads is safe. A `data` line that is
+            // not valid UTF-8 is an error, never repaired: the replacement character would change what was sent.
+            let raw = &self.buf[..end];
+            if raw.starts_with(b"data:") && std::str::from_utf8(raw).is_err() {
+                return Err("an event holds bytes that are not valid UTF-8".to_owned());
+            }
+            let line = String::from_utf8_lossy(raw).into_owned();
             self.buf.drain(..consumed);
             self.scanned = 0;
             if line.is_empty() {

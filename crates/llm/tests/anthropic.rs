@@ -950,7 +950,8 @@ fn oversized_sse_line_is_a_stream_error() {
     let mock = Mock::start(vec![Reply::sse(chunks)]);
     let e = run(&mock.client(api_key()), &request()).0.unwrap_err();
     assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("too large")), "{e:?}");
-    assert_eq!(e.usage().map(|u| u.input), Some(2));
+    // A line that cannot be read may have held the usage: the bill is unknown, not the 2 seen before it.
+    assert_eq!(e.billing().expect("billed").budget_tokens(), None, "{e:?}");
 }
 
 #[test]
@@ -1567,7 +1568,8 @@ fn a_later_smaller_count_never_lowers_what_was_billed() {
 #[test]
 fn a_top_level_usage_with_no_count_ader_reads_falls_back_to_the_nested_one() {
     let nested = json!({"input_tokens": 200, "output_tokens": 20});
-    for top in [json!({"service_tier": 3}), json!({"input_tokens": "x"}), json!({"output_tokens": 1.5})] {
+    {
+        let top = json!({"service_tier": 3});
         let body = json!({"type": "error", "error": {"type": "overloaded_error", "message": "busy", "usage": nested},
             "usage": top});
         let mut reply = Reply::error(529, "overloaded_error", "busy");
@@ -1613,4 +1615,141 @@ fn usage_inside_the_error_counts_beside_the_outer_usage() {
     let e = run(&mock.client(api_key()), &req).0.unwrap_err();
     assert_eq!(mock.requests(), 1, "{e:?}");
     assert_eq!(e.billing().expect("billed").budget_tokens(), Some(220), "{e:?}");
+}
+
+#[test]
+fn a_usage_with_a_count_that_is_not_a_whole_number_is_an_unknown_bill_not_a_lower_one() {
+    let nested = json!({"input_tokens": 200, "output_tokens": 20});
+    let mut req = request();
+    req.token_allowance = Some(150);
+    for top in
+        [json!({"input_tokens": "x"}), json!({"output_tokens": 1.5}), json!({"input_tokens": -1}), json!([])]
+    {
+        let body = json!({"type": "error", "error": {"type": "overloaded_error", "message": "busy", "usage": nested},
+            "usage": top});
+        let mut reply = Reply::error(529, "overloaded_error", "busy");
+        reply.chunks = vec![body.to_string().into_bytes()];
+        let mock = Mock::start(vec![reply, Reply::sse(vec![sse(&text_stream(&["ok"]))])]);
+        let e = run(&mock.client(api_key()), &req).0.unwrap_err();
+        assert_eq!(mock.requests(), 1, "{top} {e:?}");
+        assert_eq!(e.billing().expect("billed").budget_tokens(), None, "{top} {e:?}");
+        // In a stream.
+        let ev = vec![message_start(json!({})), json!({"type": "message_delta", "delta": {}, "usage": top})];
+        let mock =
+            Mock::start(vec![Reply::sse(vec![sse(&ev)]), Reply::sse(vec![sse(&text_stream(&["ok"]))])]);
+        let e = run(&mock.client(api_key()), &req).0.unwrap_err();
+        assert_eq!(mock.requests(), 1, "{top} {e:?}");
+        assert_eq!(e.billing().expect("billed").budget_tokens(), None, "{top} {e:?}");
+    }
+}
+
+// Rules M and T for the Anthropic stream.
+
+fn tool_start(index: u64, id: &str, input: Value) -> Value {
+    json!({"type": "content_block_start", "index": index, "content_block":
+        {"type": "tool_use", "id": id, "name": "codemode", "input": input}})
+}
+
+fn input_delta(index: u64, text: &str) -> Value {
+    json!({"type": "content_block_delta", "index": index,
+        "delta": {"type": "input_json_delta", "partial_json": text}})
+}
+
+fn stop_with(reason: &str, output: u64) -> [Value; 2] {
+    [
+        json!({"type": "message_delta", "delta": {"stop_reason": reason}, "usage": {"output_tokens": output}}),
+        json!({"type": "message_stop"}),
+    ]
+}
+
+fn refused_stream(events: Vec<Value>) -> LlmError {
+    run(&Mock::start(vec![Reply::sse(vec![sse(&events)])]).client(api_key()), &request()).0.unwrap_err()
+}
+
+#[test]
+fn two_tool_use_blocks_with_one_id_or_input_given_twice_or_a_tool_after_the_stop_fail_the_turn() {
+    let head = || vec![message_start(json!({"input_tokens": 5, "output_tokens": 1}))];
+    let close = |i: u64| json!({"type": "content_block_stop", "index": i});
+    let cases: Vec<(&str, Vec<Value>)> = vec![
+        ("same id", {
+            let mut ev = head();
+            ev.extend([tool_start(0, "t", json!({})), input_delta(0, "{}"), close(0)]);
+            ev.extend([tool_start(1, "t", json!({})), input_delta(1, "{}"), close(1)]);
+            ev.extend(stop_with("tool_use", 9));
+            ev
+        }),
+        ("start input and deltas", {
+            let mut ev = head();
+            ev.extend([
+                tool_start(0, "t", json!({"code": "return 1"})),
+                input_delta(0, "{\"code\":\"return 2\"}"),
+                close(0),
+            ]);
+            ev.extend(stop_with("tool_use", 9));
+            ev
+        }),
+        ("tool after max_tokens", {
+            let mut ev = head();
+            ev.push(json!({"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": {"output_tokens": 9}}));
+            ev.extend([tool_start(0, "t", json!({})), input_delta(0, "{}"), close(0)]);
+            ev.push(json!({"type": "message_stop"}));
+            ev
+        }),
+        ("tool after message_stop", {
+            let mut ev = head();
+            ev.extend(stop_with("end_turn", 9));
+            ev.extend([tool_start(0, "t", json!({})), input_delta(0, "{}"), close(0)]);
+            ev
+        }),
+    ];
+    for (what, ev) in cases {
+        let e = refused_stream(ev);
+        assert!(matches!(e.kind(), LlmError::Stream(_) | LlmError::ToolInput(_)), "{what}: {e:?}");
+    }
+}
+
+#[test]
+fn an_input_at_the_start_with_no_deltas_is_still_a_call() {
+    let mut ev = vec![message_start(json!({"input_tokens": 5, "output_tokens": 1}))];
+    ev.extend([
+        tool_start(0, "t", json!({"code": "return 1"})),
+        json!({"type": "content_block_stop", "index": 0}),
+    ]);
+    ev.extend(stop_with("tool_use", 9));
+    let r = run(&Mock::start(vec![Reply::sse(vec![sse(&ev)])]).client(api_key()), &request()).0.unwrap();
+    assert_eq!(r.tool_uses[0].input, json!({"code": "return 1"}));
+}
+
+#[test]
+fn a_usage_in_message_start_and_message_stop_takes_part_in_the_maximum() {
+    let ev = vec![
+        message_start(json!({"input_tokens": 5, "output_tokens": 1})),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 7}}),
+        json!({"type": "message_stop", "usage": {"input_tokens": 50, "output_tokens": 70}}),
+    ];
+    let r = run(&Mock::start(vec![Reply::sse(vec![sse(&ev)])]).client(api_key()), &request()).0.unwrap();
+    assert_eq!((r.usage.input, r.usage.output), (50, 70));
+}
+
+#[test]
+fn a_member_given_twice_or_an_unfinished_last_event_is_an_unknown_bill() {
+    let good = sse(&[message_start(json!({"input_tokens": 5, "output_tokens": 1}))]);
+    let dup = b"event: ping\ndata: {\"type\":\"ping\",\"type\":\"ping\"}\n\n".to_vec();
+    let unfinished =
+        b"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":900}}"
+            .to_vec();
+    let mut utf = b"event: ping\ndata: {\"type\":\"ping\",\"x\":\"a".to_vec();
+    utf.push(0xff);
+    utf.extend_from_slice(b"\"}\n\n");
+    let huge = b"event: ping\ndata: {\"type\":\"ping\",\"x\":1e9999}\n\n".to_vec();
+    for bad in [dup, unfinished, utf, huge] {
+        let mock = Mock::start(vec![Reply::sse(vec![good.clone(), bad.clone()])]);
+        let e = run(&mock.client(api_key()), &request()).0.unwrap_err();
+        assert_eq!(
+            e.billing().expect("billed").budget_tokens(),
+            None,
+            "{} {e:?}",
+            String::from_utf8_lossy(&bad)
+        );
+    }
 }

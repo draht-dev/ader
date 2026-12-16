@@ -23,6 +23,7 @@ use crate::http::{
     with_retries, Call, Chunks, Failure, Sink,
 };
 use crate::sse::SseParser;
+use crate::strict;
 use crate::{
     Billing, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage, UsageKnown,
 };
@@ -223,7 +224,13 @@ fn http_error(
         return classify(status, "unknown", None, cut_off_text(status), retry_after)
             .with_billing(Billing::unknown());
     }
-    let parsed: Option<Value> = serde_json::from_slice(raw).ok();
+    let parsed: Option<Value> = strict::parse(raw).ok();
+    // A body that looks like JSON and is not strict JSON (a member twice, a number out of range, bad UTF-8) may
+    // hold a usage that cannot be read: its bill is unknown, whatever the text says.
+    if parsed.is_none() && raw.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
+        return classify(status, "unknown", None, cut_off_text(status), retry_after)
+            .with_billing(Billing::unknown());
+    }
     let err = parsed.as_ref().and_then(|v| v.get("error"));
     let message = match err {
         Some(Value::String(s)) => s.clone(),
@@ -241,10 +248,16 @@ fn http_error(
     let error = classify(status, &kind, code.as_deref(), message, retry_after);
     // Both places count (the outer usage and the one inside the error), the larger figure of each field.
     let mut usage: Option<Value> = None;
-    for u in parsed.iter().flat_map(|v| [v.get("usage"), v.pointer("/error/usage")]).flatten() {
-        if u.is_object() {
-            merge_usage(usage.get_or_insert_with(|| json!({})), u);
+    for u in parsed
+        .iter()
+        .flat_map(|v| [v.get("usage"), v.pointer("/error/usage"), v.pointer("/x_groq/usage")])
+        .flatten()
+        .filter(|u| !u.is_null())
+    {
+        if usage_malformed(u) {
+            return error.with_billing(Billing::unknown());
         }
+        merge_usage(usage.get_or_insert_with(|| json!({})), u);
     }
     match usage {
         Some(u) => error.with_billing(normalize_usage(&u).billing()),
@@ -294,6 +307,11 @@ fn read_stream(
     loop {
         let chunk = match chunks.next(cancel) {
             Ok(Some(c)) => c,
+            // The input ended inside an event: it may have held the usage, so the bill is unknown.
+            Ok(None) if parser.unfinished() => {
+                acc.bad("the stream ended inside an event");
+                return Err(acc.fail(LlmError::Stream("the stream ended inside an event".into())));
+            }
             // Some servers close the connection without `[DONE]`; what matters is `finish_reason`.
             Ok(None) if acc.finish.is_some() => return acc.finish(ids),
             Ok(None) => {
@@ -301,12 +319,18 @@ fn read_stream(
             }
             Err(e) => return Err(acc.fail(e)),
         };
-        parser.push(&chunk).map_err(|m| acc.fail(LlmError::Stream(m)))?;
+        if let Err(m) = parser.push(&chunk) {
+            acc.bad(&m);
+            return Err(acc.fail(LlmError::Stream(m)));
+        }
         loop {
             let data = match parser.next_event() {
                 Ok(Some(d)) => d,
                 Ok(None) => break,
-                Err(m) => return Err(acc.fail(LlmError::Stream(m))),
+                Err(m) => {
+                    acc.bad(&m);
+                    return Err(acc.fail(LlmError::Stream(m)));
+                }
             };
             if cancel.load(Ordering::Relaxed) {
                 return Err(acc.fail(LlmError::Cancelled));
@@ -351,6 +375,14 @@ struct Accumulator {
     /// The server contradicted itself in a way that makes the turn unusable (two entries for the
     /// one choice in one chunk). The turn fails at the end of the stream, after the usage.
     contradiction: Option<String>,
+    /// Something in the turn is malformed (an event that is not strict JSON, a field of the wrong type, a usage
+    /// that cannot be taken as it is, an event cut off at the end). The turn fails at once and what it billed
+    /// is unknown: a known number that might be lower than the truth is never booked.
+    malformed: Option<String>,
+    /// DeepSeek's `reasoning_content`, kept to be sent back with the assistant message.
+    reasoning_content: String,
+    /// `extra_content` of the message (Gemini's thought signatures), kept verbatim.
+    extra_content: Option<Value>,
 }
 
 impl Accumulator {
@@ -376,6 +408,9 @@ impl Accumulator {
     /// knows: booked as such, so that the dollar and token guards cannot take it for free.
     fn fail(&self, e: LlmError) -> LlmError {
         let unknown = Billing::unknown();
+        if self.malformed.is_some() {
+            return e.with_billing(unknown);
+        }
         match self.billing() {
             Some(b) => e.with_billing(b),
             // A cancelled stream may never deliver its usage chunk: what it streamed was billed.
@@ -389,28 +424,39 @@ impl Accumulator {
         if data.trim() == "[DONE]" {
             return Ok(true);
         }
-        let chunk: Value = serde_json::from_str(data)
-            .map_err(|e| LlmError::Stream(format!("malformed stream chunk (invalid JSON): {e}")))?;
+        let chunk: Value = match strict::parse_str(data) {
+            Ok(v) => v,
+            Err(e) => {
+                let why = format!("malformed stream chunk: {e}");
+                self.malformed = Some(why.clone());
+                return Err(LlmError::Stream(why));
+            }
+        };
         if let Some(id) = chunk.get("id").and_then(Value::as_str).filter(|_| self.id.is_empty()) {
             self.id = id.to_owned();
         }
         if let Some(model) = chunk.get("model").and_then(Value::as_str).filter(|_| self.model.is_empty()) {
             self.model = model.to_owned();
         }
-        // Before the error: a chunk can carry both, and the usage was billed.
-        // The usage beside the error counts too, whichever of the two places holds it.
-        for u in [chunk.get("usage"), chunk.pointer("/error/usage")]
+        // Before the error: a chunk can carry both, and the usage was billed. The usage beside the error counts
+        // too, whichever of the places holds it (Groq's is under `x_groq`).
+        for u in [chunk.get("usage"), chunk.pointer("/error/usage"), chunk.pointer("/x_groq/usage")]
             .into_iter()
             .flatten()
-            .filter(|u| u.is_object())
+            .filter(|u| !u.is_null())
         {
-            merge_usage(self.usage.get_or_insert_with(|| json!({})), u);
+            if usage_malformed(u) {
+                self.bad("a usage object that cannot be taken as it is");
+            } else {
+                merge_usage(self.usage.get_or_insert_with(|| json!({})), u);
+            }
         }
         // Everything the chunk shows (output, finish_reason, usage) is booked before an error in it is
         // classified: an error in the event of the finish_reason is not a call that can be repeated.
-        // A malformed delta is recorded, not returned: the stream is read on to its usage, and the turn
-        // fails at its end.
         let _ = self.take_choice(&chunk, sink);
+        if let Some(why) = &self.malformed {
+            return Err(LlmError::Stream(format!("malformed stream chunk: {why}")));
+        }
         if let Some(err) = chunk.get("error").filter(|e| !e.is_null()) {
             return Err(self.stream_error(err, sink));
         }
@@ -422,87 +468,121 @@ impl Accumulator {
             None | Some(Value::Null) => return Ok(()),
             Some(Value::Array(c)) => c,
             Some(_) => {
-                self.defect("malformed stream chunk: `choices` is not an array");
+                self.bad("`choices` is not an array");
                 return Ok(());
             }
         };
         // One completion is requested, so only choice 0 is read (the others are another completion that
         // nothing asked for). Two entries for it in one chunk contradict each other: each is read, in
         // order, so what they carry is booked, and the turn fails at its end.
-        let mut mine = choices.iter().filter(|c| c.get("index").and_then(Value::as_u64).unwrap_or(0) == 0);
-        let mut first_error = None;
         let mut entries = 0;
-        for choice in mine.by_ref() {
-            entries += 1;
-            if let Err(e) = self.take_entry(choice, sink) {
-                first_error.get_or_insert(e);
+        for choice in choices {
+            let index = match choice.get("index") {
+                None | Some(Value::Null) => Some(0),
+                Some(v) => v.as_u64(),
+            };
+            if index.is_none() || !choice.is_object() {
+                self.bad("a choice with an index that is not a whole number");
+                continue;
+            }
+            if index == Some(0) {
+                entries += 1;
+                self.take_entry(choice, sink);
             }
         }
         if entries > 1 {
             self.contradiction
                 .get_or_insert_with(|| "the server sent two entries for one choice in one chunk".into());
         }
-        first_error.map_or(Ok(()), Err)
-    }
-
-    fn take_entry(&mut self, choice: &Value, sink: &mut Sink<'_>) -> Result<(), LlmError> {
-        if let Some(delta) = choice.get("delta").filter(|d| d.is_object()) {
-            if let Some(t) = delta.get("content").and_then(Value::as_str).filter(|t| !t.is_empty()) {
-                self.text.push_str(t);
-                sink.emit(StreamEvent::TextDelta(t));
-            }
-            if let Some(t) = delta.get("refusal").and_then(Value::as_str).filter(|t| !t.is_empty()) {
-                self.refusal.push_str(t);
-                sink.emit(StreamEvent::TextDelta(t));
-            }
-            if delta.get("function_call").is_some_and(|f| !f.is_null()) {
-                self.legacy_call = true;
-            }
-            for field in ["reasoning", "reasoning_content"] {
-                if delta.get(field).and_then(Value::as_str).is_some_and(|t| !t.is_empty()) {
-                    self.reasoned = true;
-                }
-            }
-            if let Some(details) = delta.get("reasoning_details").and_then(Value::as_array) {
-                for d in details {
-                    self.reasoning_detail(d);
-                }
-            }
-            match delta.get("tool_calls") {
-                None | Some(Value::Null) => {}
-                Some(Value::Array(fragments)) => {
-                    for f in fragments {
-                        self.fragment(f, sink);
-                    }
-                }
-                Some(_) => {
-                    self.unreadable = true;
-                    self.defect("malformed stream chunk: `tool_calls` is not an array");
-                }
-            }
-        }
-        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
-            // A later chunk must not turn a cut-off or failed turn into a successful one; the stream is read
-            // on, for its usage.
-            match &self.finish {
-                Some(first) if first != reason => {
-                    self.finish_conflict.get_or_insert_with(|| {
-                        format!(
-                            "conflicting finish_reason: `{}`, then `{}`",
-                            known_reason(first),
-                            known_reason(reason)
-                        )
-                    });
-                }
-                _ => self.finish = Some(reason.to_owned()),
-            }
-        }
         Ok(())
     }
 
-    /// The server sent something unusable; the turn fails when the stream has ended (the first one wins).
-    fn defect(&mut self, what: &str) {
-        self.contradiction.get_or_insert_with(|| what.to_owned());
+    /// The text of a delta field: absent or null is nothing, anything but a string is malformed.
+    fn text_of<'a>(&mut self, delta: &'a Value, field: &str) -> Option<&'a str> {
+        match delta.get(field) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(t)) => Some(t.as_str()),
+            Some(_) => {
+                self.bad(&format!("`{field}` is not a string"));
+                None
+            }
+        }
+    }
+
+    fn take_entry(&mut self, choice: &Value, sink: &mut Sink<'_>) {
+        match choice.get("delta") {
+            None | Some(Value::Null) => {}
+            Some(delta) if !delta.is_object() => self.bad("`delta` is not an object"),
+            Some(delta) => {
+                if let Some(t) = self.text_of(delta, "content").filter(|t| !t.is_empty()) {
+                    self.text.push_str(t);
+                    sink.emit(StreamEvent::TextDelta(t));
+                }
+                if let Some(t) = self.text_of(delta, "refusal").filter(|t| !t.is_empty()) {
+                    self.refusal.push_str(t);
+                    sink.emit(StreamEvent::TextDelta(t));
+                }
+                if delta.get("function_call").is_some_and(|f| !f.is_null()) {
+                    self.legacy_call = true;
+                }
+                if self.text_of(delta, "reasoning").is_some_and(|t| !t.is_empty()) {
+                    self.reasoned = true;
+                }
+                if let Some(t) = self.text_of(delta, "reasoning_content").filter(|t| !t.is_empty()) {
+                    self.reasoned = true;
+                    self.reasoning_content.push_str(t);
+                }
+                if let Some(extra) = delta.get("extra_content").filter(|e| !e.is_null()) {
+                    self.extra_content = Some(extra.clone());
+                }
+                match delta.get("reasoning_details") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::Array(details)) => {
+                        for d in details {
+                            self.reasoning_detail(d);
+                        }
+                    }
+                    Some(_) => self.bad("`reasoning_details` is not an array"),
+                }
+                match delta.get("tool_calls") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::Array(fragments)) => {
+                        for f in fragments {
+                            self.fragment(f, sink);
+                        }
+                    }
+                    Some(_) => {
+                        self.unreadable = true;
+                        self.bad("`tool_calls` is not an array");
+                    }
+                }
+            }
+        }
+        match choice.get("finish_reason") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(reason)) => {
+                // A later chunk must not turn a cut-off or failed turn into a successful one; the stream is
+                // read on, for its usage.
+                match &self.finish {
+                    Some(first) if first != reason => {
+                        self.finish_conflict.get_or_insert_with(|| {
+                            format!(
+                                "conflicting finish_reason: `{}`, then `{}`",
+                                known_reason(first),
+                                known_reason(reason)
+                            )
+                        });
+                    }
+                    _ => self.finish = Some(reason.clone()),
+                }
+            }
+            Some(_) => self.bad("`finish_reason` is not a string"),
+        }
+    }
+
+    /// The turn is malformed; the first reason is kept.
+    fn bad(&mut self, what: &str) {
+        self.malformed.get_or_insert_with(|| what.to_owned());
     }
 
     /// A reasoning block arrives in fragments that share an `index` and `type`; their text
@@ -532,23 +612,58 @@ impl Accumulator {
         }
     }
 
-    /// Records one `tool_calls` entry as it came; which call it belongs to is decided at the end.
+    /// Records one `tool_calls` entry as it came; which call it belongs to is decided at the end. No field is
+    /// dropped on the way: one of the wrong type makes the turn malformed.
     fn fragment(&mut self, f: &Value, sink: &mut Sink<'_>) {
-        let index = f.get("index").and_then(Value::as_u64);
-        let id = f.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
-        let function = f.get("function");
-        let name = function
-            .and_then(|x| x.get("name"))
-            .and_then(Value::as_str)
-            .filter(|n| !n.is_empty())
-            .map(str::to_owned);
-        // A few servers send the finished arguments as an object, not as JSON text.
-        let args_present = !matches!(function.and_then(|x| x.get("arguments")), None | Some(Value::Null));
-        let args = match function.and_then(|x| x.get("arguments")) {
-            None | Some(Value::Null) => String::new(),
-            Some(Value::String(s)) => s.clone(),
-            Some(other) => other.to_string(),
+        if !f.is_object() {
+            self.bad("a tool call that is not an object");
+            return;
+        }
+        let index = match f.get("index") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let n = v.as_u64();
+                if n.is_none() {
+                    self.bad("a tool call index that is not a whole number");
+                }
+                n
+            }
         };
+        let id = match f.get("id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()).filter(|s| !s.is_empty()),
+            Some(_) => {
+                self.bad("a tool call id that is not a string");
+                None
+            }
+        };
+        let function = match f.get("function") {
+            None | Some(Value::Null) => None,
+            Some(v) if v.is_object() => Some(v),
+            Some(_) => {
+                self.bad("a tool call `function` that is not an object");
+                None
+            }
+        };
+        let name = match function.and_then(|x| x.get("name")) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(n)) => Some(n.clone()).filter(|n| !n.is_empty()),
+            Some(_) => {
+                self.bad("a tool call name that is not a string");
+                None
+            }
+        };
+        // A few servers send the finished arguments as an object, not as JSON text.
+        let (args, args_present) = match function.and_then(|x| x.get("arguments")) {
+            None | Some(Value::Null) => (String::new(), false),
+            Some(Value::String(s)) => (s.clone(), true),
+            Some(o @ Value::Object(_)) => (o.to_string(), true),
+            Some(_) => {
+                self.bad("tool call arguments that are neither text nor an object");
+                (String::new(), true)
+            }
+        };
+        let extra = f.get("extra_content").filter(|e| !e.is_null()).cloned();
         if let Some(name) = &name {
             let first = if index.is_some() || id.is_some() {
                 self.announced.insert((index, if index.is_some() { None } else { id.clone() }))
@@ -574,6 +689,7 @@ impl Accumulator {
             name,
             args,
             args_present,
+            extra,
             after_finish: self.finish.is_some(),
         });
     }
@@ -649,6 +765,12 @@ impl Accumulator {
         if !self.reasoning_details.is_empty() {
             blocks.push(json!({"type": "reasoning_details", "details": self.reasoning_details}));
         }
+        if !self.reasoning_content.is_empty() {
+            blocks.push(json!({"type": "reasoning_content", "text": self.reasoning_content}));
+        }
+        if let Some(extra) = self.extra_content.take() {
+            blocks.push(json!({"type": "extra_content", "value": extra}));
+        }
         if !self.text.is_empty() {
             blocks.push(json!({"type": "text", "text": self.text}));
         }
@@ -663,8 +785,20 @@ impl Accumulator {
                     (Value::Object(Map::new()), Some(format!("{reason}; raw input: {}", call.args)))
                 }
             };
-            blocks.push(json!({"type": "tool_use", "id": id, "name": call.name, "input": input}));
+            let mut block = json!({"type": "tool_use", "id": id, "name": call.name, "input": input});
+            if let Some(extra) = &call.extra {
+                block["extra_content"] = extra.clone();
+            }
+            blocks.push(block);
             tool_uses.push(ToolUse { id, name: call.name.clone(), input, invalid });
+        }
+        // A turn runs all its calls or none: when one has arguments that are not one strict JSON object,
+        // the others are not run either (a script may depend on the one that failed). Each gets an error
+        // result, so the model can try again.
+        if tool_uses.iter().any(|t| t.invalid.is_some()) {
+            for t in tool_uses.iter_mut().filter(|t| t.invalid.is_none()) {
+                t.invalid = Some("not run: a call in this turn had invalid arguments".to_owned());
+            }
         }
         // Truncation can still yield valid-looking JSON, so a cut-off turn never yields tools.
         if stop_reason == StopReason::MaxTokens && !tool_uses.is_empty() {
@@ -744,11 +878,58 @@ fn parse_input(partial: &str) -> Result<Value, String> {
     if partial.trim().is_empty() {
         return Ok(Value::Object(Map::new()));
     }
-    match serde_json::from_str::<Value>(partial) {
+    match strict::parse_str(partial) {
         Ok(v) if v.is_object() => Ok(v),
         Ok(_) => Err("tool input is not a JSON object".into()),
-        Err(e) => Err(format!("tool input is not valid JSON: {e}")),
+        Err(e) => Err(format!("tool input is not valid JSON (read strictly): {e}")),
     }
+}
+
+/// Whether a usage cannot be taken as it is: not an object, a count or the cost that is not a valid number
+/// (a fraction, a string, a negative number), a details object that is not an object, or two spellings of one
+/// count that disagree. What such a usage billed is unknown, and no number is booked for it.
+pub(crate) fn usage_malformed(u: &Value) -> bool {
+    let Some(o) = u.as_object() else { return true };
+    let bad_count = |v: Option<&Value>| v.is_some_and(|v| !v.is_null() && v.as_u64().is_none());
+    if [
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "prompt_cache_hit_tokens",
+        "prompt_cache_miss_tokens",
+    ]
+    .iter()
+    .any(|k| bad_count(o.get(*k)))
+    {
+        return true;
+    }
+    if o.get("cost").is_some_and(|v| !v.is_null() && !v.as_f64().is_some_and(|c| c.is_finite() && c >= 0.0)) {
+        return true;
+    }
+    let mut details = Vec::new();
+    for key in ["prompt_tokens_details", "completion_tokens_details"] {
+        match o.get(key) {
+            None | Some(Value::Null) => details.push(None),
+            Some(Value::Object(d)) => {
+                if ["cached_tokens", "cache_write_tokens", "cache_write", "reasoning_tokens"]
+                    .iter()
+                    .any(|k| bad_count(d.get(*k)))
+                {
+                    return true;
+                }
+                details.push(Some(d));
+            }
+            Some(_) => return true,
+        }
+    }
+    let num = |v: Option<&Value>| v.and_then(Value::as_u64);
+    let disagree = |a: Option<u64>, b: Option<u64>| matches!((a, b), (Some(x), Some(y)) if x != y);
+    let prompt = details[0];
+    disagree(num(prompt.and_then(|d| d.get("cached_tokens"))), num(o.get("prompt_cache_hit_tokens")))
+        || disagree(
+            num(prompt.and_then(|d| d.get("cache_write_tokens"))),
+            num(prompt.and_then(|d| d.get("cache_write"))),
+        )
 }
 
 /// The usage object of the last chunk, normalised.
@@ -818,19 +999,29 @@ fn assistant_message(blocks: &[Value]) -> Value {
     let mut text = String::new();
     let mut calls = Vec::new();
     let mut details = None;
+    let mut reasoning_content = None;
+    let mut extra_content = None;
     for b in blocks {
         match b.get("type").and_then(Value::as_str) {
             Some("text") => text.push_str(b.get("text").and_then(Value::as_str).unwrap_or_default()),
-            Some("tool_use") => calls.push(json!({
-                "id": b.get("id").and_then(Value::as_str).unwrap_or_default(),
-                "type": "function",
-                "function": {
-                    "name": b.get("name").and_then(Value::as_str).unwrap_or_default(),
-                    // serde_json sorts object keys, so the same input always gives the same bytes.
-                    "arguments": b.get("input").cloned().unwrap_or_else(|| json!({})).to_string(),
-                },
-            })),
+            Some("tool_use") => {
+                let mut call = json!({
+                    "id": b.get("id").and_then(Value::as_str).unwrap_or_default(),
+                    "type": "function",
+                    "function": {
+                        "name": b.get("name").and_then(Value::as_str).unwrap_or_default(),
+                        // serde_json sorts object keys, so the same input always gives the same bytes.
+                        "arguments": b.get("input").cloned().unwrap_or_else(|| json!({})).to_string(),
+                    },
+                });
+                if let Some(extra) = b.get("extra_content") {
+                    call["extra_content"] = extra.clone();
+                }
+                calls.push(call);
+            }
             Some("reasoning_details") => details = b.get("details").cloned(),
+            Some("reasoning_content") => reasoning_content = b.get("text").cloned(),
+            Some("extra_content") => extra_content = b.get("value").cloned(),
             // Anthropic thinking and unknown block types have no Chat Completions counterpart.
             _ => {}
         }
@@ -842,6 +1033,12 @@ fn assistant_message(blocks: &[Value]) -> Value {
     }
     if let Some(details) = details {
         message["reasoning_details"] = details;
+    }
+    if let Some(text) = reasoning_content {
+        message["reasoning_content"] = text;
+    }
+    if let Some(extra) = extra_content {
+        message["extra_content"] = extra;
     }
     message
 }

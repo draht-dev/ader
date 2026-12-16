@@ -12,6 +12,7 @@ mod http;
 mod openai;
 mod provider;
 mod sse;
+mod strict;
 
 use std::sync::atomic::AtomicBool;
 

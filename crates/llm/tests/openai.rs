@@ -1789,13 +1789,16 @@ fn an_error_body_cut_at_the_capture_limit_is_an_unknown_bill_and_is_not_retried(
 }
 
 /// A turn that ends in a tool call with the given usage chunks, and the same stream cut by an overload
-/// error: what each one books, against an allowance of 150 tokens.
-fn usage_in_both_variants(usages: &[Value]) -> (Option<u64>, usize) {
+/// error: what each one books, against an allowance of 150 tokens. (What the tool turn books: the tokens
+/// it counts, or None when its bill is unknown; whether it failed; how many requests the cut stream made.)
+fn usage_in_both_variants(usages: &[Value]) -> (Option<u64>, bool, usize) {
     let mut ev =
         vec![chunk(call_fragment(0, Some("a"), Some("codemode"), "{\"code\":\"42\"}"), Some("tool_calls"))];
     ev.extend(usages.iter().cloned().map(usage_chunk));
-    let r = run(&one_stream(ev).client(), &request()).0.unwrap();
-    let booked = r.billing().budget_tokens();
+    let (booked, failed) = match run(&one_stream(ev).client(), &request()).0 {
+        Ok(r) => (r.billing().budget_tokens(), false),
+        Err(e) => (e.billing().and_then(|b| b.budget_tokens()), true),
+    };
     let mut ev = vec![chunk(json!({}), None)];
     ev.extend(usages.iter().cloned().map(usage_chunk));
     ev.push(json!({"error": {"message": "overloaded", "code": 503}}));
@@ -1803,26 +1806,29 @@ fn usage_in_both_variants(usages: &[Value]) -> (Option<u64>, usize) {
     let mut req = request();
     req.token_allowance = Some(150);
     let _ = run(&mock.client(), &req);
-    (booked, mock.requests())
+    (booked, failed, mock.requests())
 }
 
 #[test]
-fn an_invalid_count_never_replaces_a_valid_one() {
+fn a_usage_with_an_invalid_count_is_an_unknown_bill_in_either_order() {
     let parts = json!({"prompt_tokens": 70, "completion_tokens": 50});
     let with_total = |total: Value| {
         let mut p = parts.clone();
         p["total_tokens"] = total;
         p
     };
-    for bad in [json!(220.5), json!("220"), json!(-1), json!(true)] {
+    for bad in [json!(220.5), json!("220"), json!(-1), json!(true), json!({}), json!([])] {
         for usages in [
             vec![json!({"total_tokens": 220}), with_total(bad.clone())],
             vec![with_total(bad.clone()), json!({"total_tokens": 220})],
         ] {
-            // 220 was billed: more than the 150 left, so no retry.
-            assert_eq!(usage_in_both_variants(&usages), (Some(220), 1), "{usages:?}");
+            // Never a lower known number: the tool turn fails with no bill, and the cut stream is not retried.
+            assert_eq!(usage_in_both_variants(&usages), (None, true, 1), "{usages:?}");
         }
     }
+    // Well-formed sequences keep the larger figure of each count.
+    let usages = vec![json!({"total_tokens": 220}), parts.clone()];
+    assert_eq!(usage_in_both_variants(&usages), (Some(220), false, 1));
 }
 
 #[test]
@@ -1938,20 +1944,20 @@ fn keyless_pieces_keep_a_space_between_them() {
 }
 
 #[test]
-fn a_value_that_is_not_a_count_never_replaces_or_lowers_a_valid_one() {
-    let parts = json!({"prompt_tokens": 70, "completion_tokens": 50});
-    for bad in [json!({}), json!([]), json!("220"), json!(220.5), json!(-1), json!(true)] {
-        let mut second = parts.clone();
-        second["total_tokens"] = bad.clone();
-        let usages = vec![json!({"total_tokens": 220}), second];
-        // 220 was billed: more than the 150 left, so no retry, and the tool turn books 220.
-        assert_eq!(usage_in_both_variants(&usages), (Some(220), 1), "{bad}");
+fn a_cost_that_is_not_a_cost_is_an_unknown_bill() {
+    for bad in [json!({}), json!("0.01"), json!(-0.5), json!([])] {
+        let ev = vec![
+            chunk(call_fragment(0, Some("a"), Some("codemode"), "{}"), Some("tool_calls")),
+            usage_chunk(json!({"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.31})),
+            usage_chunk(json!({"cost": bad})),
+        ];
+        let e = refused(ev);
+        assert_eq!(e.billing().expect("billed").budget_tokens(), None, "{bad} {e:?}");
     }
-    // The same for the cost: 0.31 stays against an object and against a smaller figure.
+    // Well-formed costs: the larger one counts.
     let ev = vec![
         chunk(call_fragment(0, Some("a"), Some("codemode"), "{}"), Some("tool_calls")),
         usage_chunk(json!({"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.31})),
-        usage_chunk(json!({"cost": {}})),
         usage_chunk(json!({"cost": 0.01})),
     ];
     let r = run(&one_stream(ev).client(), &request()).0.unwrap();
@@ -1991,7 +1997,7 @@ fn usage_inside_the_error_counts_beside_the_outer_usage_on_http_and_stream_error
 }
 
 #[test]
-fn a_malformed_delta_does_not_stop_the_stream_before_its_usage() {
+fn a_malformed_delta_is_an_unknown_bill_never_the_usage_seen_so_far() {
     let interim = usage_chunk(json!({"prompt_tokens": 2, "completion_tokens": 1}));
     let last = usage_chunk(json!({"prompt_tokens": 200, "completion_tokens": 20}));
     let other_choice = |bad: Value| {
@@ -2004,9 +2010,233 @@ fn a_malformed_delta_does_not_stop_the_stream_before_its_usage() {
         chunk(json!({"tool_calls": "x"}), Some("stop")),
         other_choice(json!({"tool_calls": {}})),
         json!({"id": "x", "choices": {}}),
+        chunk(json!({"content": 5}), None),
+        chunk(
+            json!({"tool_calls": [{"index": "0", "function": {"name": "codemode", "arguments": "{}"}}]}),
+            None,
+        ),
+        chunk(
+            json!({"tool_calls": [{"index": 0, "id": 7, "function": {"name": "codemode", "arguments": "{}"}}]}),
+            None,
+        ),
+        chunk(json!({"tool_calls": [{"index": 0, "function": "codemode"}]}), None),
+        chunk(json!({"tool_calls": [{"index": 0, "function": {"name": "codemode", "arguments": 5}}]}), None),
     ] {
         let events = vec![interim.clone(), bad_event.clone(), last.clone()];
         let e = refused(events);
-        assert_eq!(e.billing().expect("billed").budget_tokens(), Some(220), "{bad_event} {e:?}");
+        assert_eq!(e.billing().expect("billed").budget_tokens(), None, "{bad_event} {e:?}");
     }
+}
+
+// Rule M: anything malformed makes the bill unknown, never a lower number.
+
+fn raw_stream(chunks: Vec<Vec<u8>>) -> Mock {
+    Mock::start(vec![Reply::sse(chunks)])
+}
+
+fn unknown_bill(mock: &Mock) -> LlmError {
+    let e = run(&mock.client(), &request()).0.unwrap_err();
+    assert_eq!(e.billing().expect("billed").budget_tokens(), None, "{e:?}");
+    e
+}
+
+#[test]
+fn a_member_given_twice_in_an_event_is_an_unknown_bill() {
+    let good = data(&[usage_chunk(json!({"prompt_tokens": 2, "completion_tokens": 1}))]);
+    let dup =
+        b"data: {\"id\":\"a\",\"id\":\"b\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"}}]}\n\n"
+            .to_vec();
+    let dup_usage =
+        b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"prompt_tokens\":9}}\n\n".to_vec();
+    for bad in [dup, dup_usage] {
+        unknown_bill(&raw_stream(vec![good.clone(), bad, done()]));
+    }
+}
+
+#[test]
+fn bytes_that_are_not_utf8_in_an_event_are_an_unknown_bill() {
+    let good = data(&[usage_chunk(json!({"prompt_tokens": 2, "completion_tokens": 1}))]);
+    let mut bad = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a".to_vec();
+    bad.push(0xff);
+    bad.extend_from_slice(b"b\"}}]}\n\n");
+    unknown_bill(&raw_stream(vec![good, bad, done()]));
+}
+
+#[test]
+fn an_unfinished_last_event_is_an_unknown_bill_even_after_a_usage_was_seen() {
+    let usage = data(&[usage_chunk(json!({"prompt_tokens": 2, "completion_tokens": 1}))]);
+    let stop = data(&[chunk(json!({}), Some("stop"))]);
+    // The final event lacks its blank line: it may have been the one that carried the real count.
+    let cut = b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":2000,\"completion_tokens\":900}}".to_vec();
+    unknown_bill(&raw_stream(vec![usage.clone(), stop.clone(), cut]));
+    // Even without any usage seen before.
+    unknown_bill(&raw_stream(vec![stop, b"data: {\"choices\":[],\"usa".to_vec()]));
+}
+
+#[test]
+fn a_number_out_of_range_anywhere_in_an_event_is_an_unknown_bill() {
+    let good = data(&[usage_chunk(json!({"prompt_tokens": 2, "completion_tokens": 1}))]);
+    let bad = b"data: {\"id\":\"x\",\"created\":1e9999,\"choices\":[]}\n\n".to_vec();
+    unknown_bill(&raw_stream(vec![good, bad, done()]));
+}
+
+#[test]
+fn a_http_error_body_that_is_not_strict_json_is_an_unknown_bill_and_not_retried() {
+    for body in [
+        "{\"error\":{\"message\":\"x\"},\"error\":{\"message\":\"y\"}}",
+        "{\"error\":{\"message\":\"x\"},\"usage\":{\"prompt_tokens\":-3}}",
+        "{\"error\":{\"message\":\"x\"},\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":\"1\"}}",
+    ] {
+        let mock = Mock::start(vec![Reply {
+            status: 500,
+            headers: vec![("content-type", "application/json".into())],
+            chunks: vec![body.as_bytes().to_vec()],
+            stall: Duration::ZERO,
+        }]);
+        let e = run(&mock.client(), &request()).0.unwrap_err();
+        assert_eq!(e.billing().expect("billed").budget_tokens(), None, "{body} {e:?}");
+        assert_eq!(mock.requests(), 1, "{body}");
+    }
+}
+
+#[test]
+fn two_spellings_of_one_count_that_disagree_are_an_unknown_bill() {
+    for usage in [
+        json!({"prompt_tokens": 100, "completion_tokens": 1, "prompt_cache_hit_tokens": 40,
+            "prompt_tokens_details": {"cached_tokens": 50}}),
+        json!({"prompt_tokens": 100, "completion_tokens": 1,
+            "prompt_tokens_details": {"cache_write": 5, "cache_write_tokens": 6}}),
+        json!({"prompt_tokens": 100, "completion_tokens": 1, "prompt_tokens_details": 7}),
+    ] {
+        let events = vec![chunk(json!({"content": "x"}), Some("stop")), usage_chunk(usage.clone())];
+        let e = refused(events);
+        assert_eq!(e.billing().expect("billed").budget_tokens(), None, "{usage} {e:?}");
+    }
+    // The same value spelled twice is fine.
+    let ok = usage_chunk(json!({"prompt_tokens": 100, "completion_tokens": 1, "prompt_cache_hit_tokens": 40,
+        "prompt_tokens_details": {"cached_tokens": 40}}));
+    let events = vec![chunk(json!({"content": "x"}), Some("stop")), ok];
+    assert!(run(&one_stream(events).client(), &request()).0.is_ok());
+}
+
+// Rule T: a turn runs all its tools or none.
+
+#[test]
+fn one_call_with_arguments_that_are_not_strict_json_stops_every_call_of_the_turn() {
+    for bad in ["{\"code\":\"a\",\"code\":\"b\"}", "{\"code\":1e9999}", "{\"code\":[1,{\"k\":1,\"k\":2}]}"] {
+        let ev = vec![
+            chunk(call_fragment(0, Some("call_1"), Some("codemode"), "{\"code\":\"return 1\"}"), None),
+            chunk(call_fragment(1, Some("call_2"), Some("codemode"), bad), None),
+            chunk(json!({}), Some("tool_calls")),
+        ];
+        let r = run(&one_stream(ev).client(), &request()).0.unwrap();
+        assert_eq!(r.tool_uses.len(), 2, "{bad}");
+        assert!(r.tool_uses.iter().all(|t| t.invalid.is_some()), "{bad} {:?}", r.tool_uses);
+        assert!(r.tool_uses[0].invalid.as_deref().unwrap().contains("not run"), "{bad}");
+    }
+    // A well-formed single call still runs.
+    let ev = vec![
+        chunk(call_fragment(0, Some("call_1"), Some("codemode"), "{\"code\":\"return 1\"}"), None),
+        chunk(json!({}), Some("tool_calls")),
+    ];
+    let r = run(&one_stream(ev).client(), &request()).0.unwrap();
+    assert_eq!(r.tool_uses[0].invalid, None);
+}
+
+#[test]
+fn identity_fields_of_the_wrong_type_make_the_turn_malformed() {
+    let bad_fragments = [
+        json!({"index": 0, "id": 7, "function": {"name": "codemode", "arguments": "{}"}}),
+        json!({"index": 1.5, "function": {"name": "codemode", "arguments": "{}"}}),
+        json!({"index": 0, "function": "codemode"}),
+    ];
+    for f in bad_fragments {
+        let e = refused(vec![
+            chunk(json!({"tool_calls": [f.clone()]}), None),
+            chunk(json!({}), Some("tool_calls")),
+        ]);
+        assert_eq!(e.billing().map(|b| b.budget_tokens()), Some(None), "{f} {e:?}");
+    }
+    // Two `arguments` members of one function object are a member given twice.
+    let raw = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"codemode\",\"arguments\":\"{}\",\"arguments\":\"{}\"}}]}}]}\n\n".to_vec();
+    unknown_bill(&raw_stream(vec![raw, done()]));
+}
+
+#[test]
+fn an_id_only_call_is_open_so_a_keyless_fragment_cannot_pick_between_calls() {
+    let ev = vec![
+        chunk(fragment_delta(Some("a"), Some("codemode"), "{\"code\":\"return 4"), None),
+        chunk(fragment_delta(Some("b"), None, ""), None),
+        chunk(fragment_delta(None, None, "2\"}"), None),
+        chunk(json!({}), Some("tool_calls")),
+    ];
+    let e = refused(ev);
+    assert!(
+        matches!(e.kind(), LlmError::Stream(m) if m.contains("same id or index") || m.contains("cannot be placed")),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn an_id_only_fragment_then_its_keyless_named_arguments_is_one_call_when_one_call_is_open() {
+    let ev = vec![
+        chunk(fragment_delta(Some("a"), None, ""), None),
+        chunk(fragment_delta(None, Some("codemode"), "{\"code\":\"return 1\"}"), None),
+        chunk(json!({}), Some("tool_calls")),
+    ];
+    let r = run(&one_stream(ev).client(), &request()).0.unwrap();
+    assert_eq!(r.tool_uses.len(), 1);
+    assert_eq!((r.tool_uses[0].id.as_str(), r.tool_uses[0].invalid.clone()), ("a", None));
+}
+
+// Rule P: what real providers add.
+
+#[test]
+fn groq_usage_in_x_groq_is_read() {
+    let ev = vec![
+        chunk(json!({"content": "x"}), Some("stop")),
+        json!({"id": "x", "choices": [], "x_groq": {"usage": {"prompt_tokens": 300, "completion_tokens": 20}}}),
+    ];
+    let r = run(&one_stream(ev).client(), &request()).0.unwrap();
+    assert_eq!((r.usage.input, r.usage.output, r.known.input, r.known.output), (300, 20, true, true));
+}
+
+#[test]
+fn reasoning_content_and_extra_content_are_kept_and_replayed_verbatim() {
+    let sig = json!({"google": {"thought_signature": "sig-abc"}});
+    let call_sig = json!({"google": {"thought_signature": "call-sig"}});
+    let ev = vec![
+        chunk(json!({"reasoning_content": "think "}), None),
+        chunk(json!({"reasoning_content": "hard", "extra_content": sig.clone()}), None),
+        chunk(
+            json!({"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "codemode", "arguments": "{\"code\":\"return 1\"}"},
+                "extra_content": call_sig.clone()}]}),
+            None,
+        ),
+        chunk(json!({}), Some("tool_calls")),
+        usage_chunk(json!({"prompt_tokens": 10, "completion_tokens": 5})),
+    ];
+    let r = run(&one_stream(ev).client(), &request()).0.unwrap();
+    assert!(r.blocks.contains(&json!({"type": "reasoning_content", "text": "think hard"})), "{:?}", r.blocks);
+    assert!(r.blocks.contains(&json!({"type": "extra_content", "value": sig})), "{:?}", r.blocks);
+    let call = r.blocks.iter().find(|b| b["type"] == "tool_use").unwrap();
+    assert_eq!(call["extra_content"], call_sig);
+
+    let mut req = request();
+    req.messages.push(Message::Assistant { blocks: r.blocks.clone() });
+    req.messages.push(Message::ToolResult {
+        tool_use_id: "c1".into(),
+        content: "1".into(),
+        is_error: false,
+        cache: false,
+    });
+    let mock = Mock::start((0..2).map(|_| Reply::sse(vec![data(&text_stream(&["x"])), done()])).collect());
+    run(&mock.client(), &req).0.unwrap();
+    run(&mock.client(), &req).0.unwrap();
+    let (_, body, raw) = mock.nth(0);
+    let assistant = &body["messages"][1];
+    assert_eq!(assistant["reasoning_content"], "think hard");
+    assert_eq!(assistant["extra_content"], sig);
+    assert_eq!(assistant["tool_calls"][0]["extra_content"], call_sig);
+    assert_eq!(raw, mock.nth(1).2);
 }

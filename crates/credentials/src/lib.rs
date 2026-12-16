@@ -87,6 +87,7 @@ pub const PROTOCOL_WORDS: &[&str] = &[
     "overloaded_error",
     "permission_error",
     "prompt_cache_hit_tokens",
+    "prompt_cache_miss_tokens",
     "prompt_tokens_details",
     "rate_limit_error",
     "rate_limit_exceeded",

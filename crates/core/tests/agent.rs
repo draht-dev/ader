@@ -2174,3 +2174,37 @@ fn signed_thinking_blocks_go_back_with_identical_field_values_or_the_task_stops_
     assert!(run.report.error.clone().unwrap().contains("signed"), "{:?}", run.report.error);
     assert!(!format!("{:?}", run.requests).contains(KEY_ACTIVE));
 }
+
+#[test]
+fn provider_opaque_blocks_go_back_verbatim_or_the_task_stops_before_the_request() {
+    let h = two_keys();
+    let reasoning = json!({"type": "reasoning_content", "text": "plain reasoning"});
+    let extra =
+        json!({"type": "extra_content", "value": {"google": {"thought_signature": "sig-0123456789"}}});
+    let mut first = script("t1", "return 1");
+    first.blocks.splice(0..0, [reasoning.clone(), extra.clone()]);
+    first.blocks.iter_mut().find(|b| b["type"] == "tool_use").unwrap()["extra_content"] =
+        json!({"google": {"thought_signature": "call-sig-0123456789"}});
+    let run = h.run(vec![ok(first), ok(done("done"))]);
+    assert_eq!(run.report.exit, Exit::Ok);
+    let Message::Assistant { blocks } = &run.requests[1].messages[1] else { panic!("no assistant message") };
+    assert_eq!(&blocks[..2], [reasoning, extra]);
+    let call = blocks.iter().find(|b| b["type"] == "tool_use").unwrap();
+    assert_eq!(call["extra_content"], json!({"google": {"thought_signature": "call-sig-0123456789"}}));
+    // A credential inside any of them stops the task: it can be neither sent nor changed.
+    for place in 0..3 {
+        let mut first = script("t1", "return 1");
+        let secret = format!("key {KEY_ACTIVE}");
+        match place {
+            0 => first.blocks.insert(0, json!({"type": "reasoning_content", "text": secret})),
+            1 => first.blocks.insert(0, json!({"type": "extra_content", "value": {"k": secret}})),
+            _ => {
+                first.blocks.iter_mut().find(|b| b["type"] == "tool_use").unwrap()["extra_content"] =
+                    json!({"k": secret})
+            }
+        }
+        let run = h.run(vec![ok(first), ok(done("done"))]);
+        assert_eq!((run.report.exit, run.requests.len()), (Exit::Error, 1), "place {place}");
+        assert!(!format!("{:?}", run.requests).contains(KEY_ACTIVE), "place {place}");
+    }
+}
