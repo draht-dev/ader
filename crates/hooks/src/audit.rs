@@ -270,6 +270,12 @@ mod tests {
 
     use super::*;
 
+    /// rustix has no `mknodat` on macOS; the `mkfifo` program exists on every Unix we support.
+    fn make_fifo(path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+        let status = std::process::Command::new("mkfifo").arg("-m").arg("600").arg(path.as_ref()).status()?;
+        status.success().then_some(()).ok_or_else(|| std::io::Error::other("mkfifo failed"))
+    }
+
     #[test]
     fn formats_known_instants() {
         assert_eq!(format_rfc3339(0, 0), "1970-01-01T00:00:00.000Z");
@@ -356,14 +362,7 @@ mod tests {
     }
 
     fn mkfifo(path: &std::path::Path) {
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            path,
-            rustix::fs::FileType::Fifo,
-            rustix::fs::Mode::from_raw_mode(0o600),
-            0,
-        )
-        .unwrap();
+        make_fifo(path).unwrap();
     }
 
     #[test]
