@@ -1175,10 +1175,11 @@ fn cache_fields_the_provider_does_not_report_stay_null_while_the_rest_is_counted
     assert!((report.cache_hit_rate.unwrap() - 0.9).abs() < 1e-9);
 }
 
-/// As `Priced`, but the price does not depend on cache writes (the OpenAI table).
-struct PricedWithoutWrites(Priced);
+/// As `Priced`, but its price cannot be bounded without the cache writes (a provider that reports
+/// and charges for them).
+struct PricedNeedingWrites(Priced);
 
-impl Provider for PricedWithoutWrites {
+impl Provider for PricedNeedingWrites {
     fn send(
         &self,
         req: &Request,
@@ -1193,37 +1194,48 @@ impl Provider for PricedWithoutWrites {
     }
 
     fn price_inputs(&self) -> ader_llm::UsageKnown {
-        ader_llm::UsageKnown { cache_write: false, ..ader_llm::UsageKnown::ALL }
+        ader_llm::UsageKnown { cache_read: false, ..ader_llm::UsageKnown::ALL }
     }
 }
 
 #[test]
-fn a_price_needs_every_count_it_is_computed_from() {
-    let no_read = ader_llm::UsageKnown { input: true, output: true, cache_read: false, cache_write: true };
-    let no_write = ader_llm::UsageKnown { input: true, output: true, cache_read: true, cache_write: false };
-    // The default table uses all four counts: an absent one is unknown, not a free zero.
-    assert_eq!(run_priced("priced-model", vec![unknown(done("x"), no_read, None)]).0.cost_usd, None);
-    assert_eq!(run_priced("priced-model", vec![unknown(done("x"), no_write, None)]).0.cost_usd, None);
-    assert!(run_priced("priced-model", vec![unknown(done("x"), ader_llm::UsageKnown::ALL, None)])
-        .0
-        .cost_usd
-        .is_some());
-    // A provider that does not price cache writes is not made unknown by their absence, but by cache reads'.
-    let run = |known| {
+fn a_price_needs_the_counts_it_cannot_be_bounded_without() {
+    let known = |input, output, cache_read, cache_write| ader_llm::UsageKnown {
+        input,
+        output,
+        cache_read,
+        cache_write,
+    };
+    // Absent cache counts are priced as no cache tokens (Anthropic's convention; for an
+    // OpenAI-compatible server the whole prompt is priced as uncached input): the call has a cost.
+    for k in [known(true, true, false, false), known(true, true, true, false), known(true, true, false, true)]
+    {
+        assert_eq!(
+            run_priced("priced-model", vec![unknown(done("x"), k, None)]).0.cost_usd,
+            Some(0.1),
+            "{k:?}"
+        );
+    }
+    // Input or output missing: the table price is unknown.
+    for k in [known(false, true, true, true), known(true, false, true, true)] {
+        assert_eq!(run_priced("priced-model", vec![unknown(done("x"), k, None)]).0.cost_usd, None, "{k:?}");
+    }
+    // A provider that cannot bound its price without the cache writes stays unknown without them.
+    let run = |k| {
         let h = Harness::new();
         let mut config = h.config.clone();
         config.model.use_ = "openai/priced-model".into();
         let fake = Fake {
-            replies: Mutex::new(vec![unknown(done("x"), known, None)].into()),
+            replies: Mutex::new(vec![unknown(done("x"), k, None)].into()),
             seen: Arc::default(),
             delta_chars: None,
         };
-        let agent = Agent::new(Box::new(PricedWithoutWrites(Priced(fake))), Box::new(QuickJs));
+        let agent = Agent::new(Box::new(PricedNeedingWrites(Priced(fake))), Box::new(QuickJs));
         let task = Task { prompt: "go", project_root: h.path(), config: &config, session: true };
         agent.run(&task, &AtomicBool::new(false), &mut |_| {}).cost_usd
     };
-    assert!(run(no_write).is_some());
-    assert_eq!(run(no_read), None);
+    assert_eq!(run(known(true, true, true, false)), None);
+    assert!(run(known(true, true, false, true)).is_some());
 }
 
 #[test]
@@ -1498,6 +1510,20 @@ fn an_unmetered_earlier_attempt_stops_the_task_before_its_tools_run() {
     metered.earlier_attempts = vec![ader_llm::Billing::anthropic(usage(10, 1))];
     let run = h.run(vec![ok(metered), ok(done("x"))]);
     assert_eq!((run.report.exit, run.report.scripts), (Exit::Ok, 1));
+}
+
+#[test]
+fn a_total_below_the_reported_parts_does_not_get_a_tool_turn_under_the_budget() {
+    let mut h = Harness::new();
+    h.config.budget.tokens = 75;
+    let known = ader_llm::UsageKnown { input: true, ..ader_llm::UsageKnown::NONE };
+    for total in [50, 0] {
+        let mut first = script("t1", "return 1");
+        first.usage = Usage { input: 100, ..Usage::default() };
+        first.total_tokens = Some(total);
+        let run = h.run(vec![unknown(first, known, None), ok(done("x"))]);
+        assert_eq!((run.report.exit, run.report.scripts), (Exit::BudgetExceeded, 0), "total {total}");
+    }
 }
 
 #[test]

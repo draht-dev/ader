@@ -1,4 +1,4 @@
-//! The JSONL event stream of `--mode json` and `--mode rpc`, schema version 1.
+//! The JSONL event stream of `--mode json` and `--mode rpc`, schema version 2.
 //! Documented in docs/events.md; every change to a line here changes that document.
 
 use std::sync::atomic::AtomicBool;
@@ -130,7 +130,7 @@ fn task_end(report: &Report) -> Value {
 }
 
 /// A field the provider did not report is null, not 0 (as in the session log).
-fn usage_json(usage: &Usage, known: UsageKnown) -> Value {
+pub(crate) fn usage_json(usage: &Usage, known: UsageKnown) -> Value {
     let field = |known: bool, n: u64| if known { json!(n) } else { Value::Null };
     json!({
         "input": field(known.input, usage.input),

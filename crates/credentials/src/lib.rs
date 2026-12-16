@@ -215,7 +215,7 @@ pub fn check_key(name: &str, value: &str) -> Result<(), String> {
     }
     if is_protocol_text(v) {
         return Err(format!(
-            "{name} equals a word ader or the providers use as structure, which masking would rewrite; use another key"
+            "{name} is, or is part of, a word ader or the providers use as structure, which masking would rewrite; use another key"
         ));
     }
     Ok(())

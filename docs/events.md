@@ -47,8 +47,8 @@ Notes:
   ader holds back the last bytes of a streaming text until they cannot start a key, so a delta can arrive
   later than the model wrote it, and the held-back bytes are flushed at the end of the response. The same
   rule applies to object keys (a credential used as a property name is masked). ader's own words are
-  safe because a secret must be at least 16 bytes and may not equal one of the protocol words (a fixed list, see
-  README: a credential equal to one is refused at start, a heuristic secret equal to one is not masked). Every line passes one
+  safe because a secret must be at least 16 bytes and may not equal one of the protocol words or be a part of one (a fixed list, see
+  README: a credential that is one, or a substring of one, is refused at start, a heuristic secret equal to one is not masked). Every line passes one
   sink before it is written, so ids ader echoes (`task_end.session`, an rpc request `id`) and startup errors that
   quote the model string are masked as well. Credentials that overlap or touch become one `[redacted]`.
 - Usage. Unknown is not 0: a count the provider did not report is `null` in `turn.usage` and
@@ -143,4 +143,4 @@ Framing, `id` correlation, the `response` record (`command`, `success`, `data`, 
 - `abort` answers `{"aborted": ...}` data; draht answers without data.
 - A prompt is an independent task; draht continues the session.
 
-If a task thread fails unexpectedly, the client gets an `error` event and a `task_end` with exit `error`, all counters zero and `usage` zeros.
+If a task thread fails unexpectedly, the client gets an `error` event and a `task_end` with exit `error`, `turns`, `scripts` and `scripts_failed` zero, and `usage` null in every field (what the task billed before it failed is not known).
