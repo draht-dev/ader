@@ -176,7 +176,8 @@ fn write_reply(conn: &mut TcpStream, r: &Reply) -> std::io::Result<()> {
 fn sse(events: &[Value]) -> Vec<u8> {
     let mut out = String::new();
     for e in events {
-        let name = e["type"].as_str().unwrap();
+        // A fixture may have no type, or a type that is no string.
+        let name = e["type"].as_str().unwrap_or("untyped");
         out.push_str(&format!("event: {name}\ndata: {e}\n\n"));
     }
     out.into_bytes()
@@ -1299,7 +1300,7 @@ fn usage_in_a_stream_error_event_is_booked_and_counts_against_the_allowance() {
 #[test]
 fn a_response_without_usage_is_unmetered() {
     let mut ev = tool_stream(&["{\"code\": \"1\"}"], "tool_use", true);
-    ev.retain(|e| e["type"] != "message_start");
+    ev[0]["message"].as_object_mut().unwrap().remove("usage");
     for e in &mut ev {
         if e["type"] == "message_delta" {
             e.as_object_mut().unwrap().remove("usage");
@@ -2469,4 +2470,169 @@ fn a_line_is_judged_by_its_own_size_not_by_what_a_read_brought() {
     let e = run(&Mock::start(vec![Reply::sse(pieces)]).client(api_key()), &request()).0.unwrap_err();
     assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("too large")), "{e:?}");
     assert!(bill_is_unknown(&e), "{e:?}");
+}
+
+// Round 16.
+
+fn usage_stream(start: Value, end: Value) -> Vec<Value> {
+    let mut ev = text_stream(&["x"]);
+    ev[0] = message_start(start);
+    let at = ev.len() - 2;
+    ev[at]["usage"] = end;
+    ev
+}
+
+fn run_events(ev: Vec<Value>) -> Result<ader_llm::Response, LlmError> {
+    run(&Mock::start(vec![Reply::sse(vec![sse(&ev)])]).client(api_key()), &request()).0
+}
+
+#[test]
+fn every_event_has_a_string_type_and_an_unknown_one_is_skipped_only_while_no_tool_is_open() {
+    let pieces = |middle: Value| {
+        let mut ev = vec![
+            message_start(json!({"input_tokens": 5, "output_tokens": 1})),
+            tool_start(0, "t", json!({})),
+        ];
+        ev.extend([input_delta(0, "{\"code\":\"return 4"), middle, input_delta(0, "2\"}"), block_stop(0)]);
+        ev.extend(stop_with("tool_use", 9));
+        ev
+    };
+    let typeless = json!({"index": 0, "delta": {"type": "input_json_delta", "partial_json": "9"}});
+    for middle in [
+        typeless,
+        json!({"type": 5, "index": 0, "delta": {"type": "input_json_delta", "partial_json": "9"}}),
+        json!({"type": null}),
+        json!({"type": "mystery_event"}),
+    ] {
+        let e = run_events(pieces(middle.clone())).unwrap_err();
+        assert!(bill_is_unknown(&e), "{middle}: {e:?}");
+    }
+    // With no tool open an event type the API may add later is skipped, and one with no type never is.
+    let mut ev = text_stream(&["x"]);
+    ev.insert(2, json!({"type": "mystery_event", "data": 1}));
+    assert!(run_events(ev).is_ok());
+    for bad in [json!({"data": 1}), json!({"type": 7}), json!({"type": null})] {
+        let mut ev = text_stream(&["x"]);
+        ev.insert(2, bad.clone());
+        let e = run_events(ev).unwrap_err();
+        assert!(bill_is_unknown(&e), "{bad}: {e:?}");
+    }
+}
+
+#[test]
+fn the_message_starts_the_stream_and_has_no_stop_reason_yet() {
+    for first in [
+        json!({"type": "ping"}),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "message_stop"}),
+    ] {
+        let mut ev = text_stream(&["x"]);
+        ev.insert(0, first.clone());
+        let e = run_events(ev).unwrap_err();
+        assert!(bill_is_unknown(&e), "{first}: {e:?}");
+    }
+    for reason in [json!("end_turn"), json!("tool_use"), json!(5)] {
+        let mut ev = text_stream(&["x"]);
+        ev[0]["message"]["stop_reason"] = reason.clone();
+        let e = run_events(ev).unwrap_err();
+        assert!(bill_is_unknown(&e), "{reason}: {e:?}");
+    }
+    let mut ev = text_stream(&["x"]);
+    ev[0]["message"]["stop_reason"] = Value::Null;
+    assert!(run_events(ev).is_ok());
+    // An error before the message starts is still the API's answer, and a retry stays possible.
+    let err = json!({"type": "error", "error": {"type": "overloaded_error", "message": "x"}});
+    let mock = Mock::start(vec![
+        Reply::sse(vec![sse(std::slice::from_ref(&err))]),
+        Reply::sse(vec![sse(&text_stream(&["x"]))]),
+    ]);
+    assert!(run(&mock.client(api_key()), &request()).0.is_ok());
+}
+
+#[test]
+fn cache_lifetimes_are_maxima_of_their_own_summed_and_then_joined_with_the_flat_count() {
+    // 100 five-minute writes in one event and 80 one-hour writes in another: 180 of cache, 186 in all.
+    let r = run_events(usage_stream(
+        json!({"input_tokens": 5, "output_tokens": 1, "cache_creation": {"ephemeral_5m_input_tokens": 100}}),
+        json!({"output_tokens": 1, "cache_creation": {"ephemeral_1h_input_tokens": 80}}),
+    ))
+    .unwrap();
+    assert_eq!((r.usage.cache_write, r.billing().budget_tokens()), (180, Some(186)));
+    // The same counts in `message.usage` and at the top level of an event: the larger of each lifetime.
+    let mut ev = usage_stream(
+        json!({"input_tokens": 5, "output_tokens": 1, "cache_creation": {"ephemeral_5m_input_tokens": 100, "ephemeral_1h_input_tokens": 10}}),
+        json!({"output_tokens": 1, "cache_creation": {"ephemeral_5m_input_tokens": 60, "ephemeral_1h_input_tokens": 80}}),
+    );
+    let stop = ev.len() - 1;
+    ev[stop]["usage"] = json!({"cache_creation": {"ephemeral_5m_input_tokens": 100}});
+    assert_eq!(run_events(ev).unwrap().usage.cache_write, 180);
+    // The flat count is a floor under the sum, never added to it.
+    for (flat, want) in [(150, 180), (300, 300)] {
+        let r = run_events(usage_stream(
+            json!({"input_tokens": 5, "output_tokens": 1, "cache_creation_input_tokens": flat, "cache_creation": {"ephemeral_5m_input_tokens": 100}}),
+            json!({"output_tokens": 1, "cache_creation": {"ephemeral_1h_input_tokens": 80}}),
+        ))
+        .unwrap();
+        assert_eq!(r.usage.cache_write, want, "flat {flat}");
+    }
+}
+
+#[test]
+fn thinking_tokens_without_output_tokens_are_an_unknown_bill() {
+    let e = run_events(usage_stream(
+        json!({"input_tokens": 5}),
+        json!({"output_tokens_details": {"thinking_tokens": 3}}),
+    ))
+    .unwrap_err();
+    assert!(bill_is_unknown(&e), "{e:?}");
+    let body = json!({"type": "error", "error": {"type": "overloaded_error", "message": "x"},
+        "usage": {"output_tokens_details": {"thinking_tokens": 3}}});
+    let mut reply = Reply::error(529, "overloaded_error", "x");
+    reply.chunks = vec![body.to_string().into_bytes()];
+    let e = run(&Mock::start(vec![reply]).client(api_key()), &request()).0.unwrap_err();
+    assert!(bill_is_unknown(&e), "{e:?}");
+}
+
+#[test]
+fn one_hour_cache_writes_cost_twice_the_input_price_and_an_unsplit_count_is_bounded_above() {
+    let mock = Mock::start(vec![]);
+    let client = mock.client(api_key());
+    let price = |start: Value| {
+        let r = run_events(usage_stream(start, json!({"output_tokens": 7}))).unwrap();
+        client.price_billing("claude-haiku-5-5", &r.billing()).unwrap()
+    };
+    let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-12, "{a} against {b}");
+    // Input 10 and output 7 cost 0.0000045 at Haiku 5.5's prices.
+    close(
+        price(
+            json!({"input_tokens": 10, "output_tokens": 1, "cache_creation": {"ephemeral_1h_input_tokens": 1000}}),
+        ),
+        0.0002045,
+    );
+    close(
+        price(
+            json!({"input_tokens": 10, "output_tokens": 1, "cache_creation": {"ephemeral_5m_input_tokens": 1000}}),
+        ),
+        0.0001295,
+    );
+    close(
+        price(
+            json!({"input_tokens": 10, "output_tokens": 1, "cache_creation": {"ephemeral_5m_input_tokens": 600, "ephemeral_1h_input_tokens": 400}}),
+        ),
+        0.0001595,
+    );
+    // Only the flat count: the lifetime is not known, so the price is the upper bound (all at the 1-hour rate).
+    close(
+        price(json!({"input_tokens": 10, "output_tokens": 1, "cache_creation_input_tokens": 1000})),
+        0.0002045,
+    );
+    // A flat count above the split: the rest is bounded the same way.
+    close(
+        price(
+            json!({"input_tokens": 10, "output_tokens": 1, "cache_creation_input_tokens": 1000, "cache_creation": {"ephemeral_5m_input_tokens": 600}}),
+        ),
+        0.0001595,
+    );
+    // No cache writes: the plain price.
+    close(price(json!({"input_tokens": 10, "output_tokens": 1})), 0.0000045);
 }

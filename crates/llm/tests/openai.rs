@@ -2980,3 +2980,226 @@ fn a_line_is_judged_by_its_own_size_not_by_what_a_read_brought() {
     assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("too large")), "{e:?}");
     assert!(e.billing().is_some_and(|b| b.budget_tokens().is_none()), "{e:?}");
 }
+
+// Round 16.
+
+/// Azure OpenAI's asynchronous content-filter chunks: an empty `id`, no delta, only annotations.
+fn azure_stream(middle: Vec<Value>, finish: Option<&str>, usage: Value) -> Vec<Value> {
+    let annotation = |finish: Option<&str>, filtered: bool| {
+        json!({"id": "", "object": "", "created": 0, "model": "", "choices": [{
+            "index": 0, "finish_reason": finish,
+            "content_filter_offsets": {"check_offset": 44, "start_offset": 44, "end_offset": 198},
+            "content_filter_results": {"hate": {"filtered": filtered, "severity": if filtered { "high" } else { "safe" }}}}]})
+    };
+    let mut ev = vec![
+        json!({"id": "", "object": "", "created": 0, "model": "", "choices": [], "prompt_filter_results": [
+            {"prompt_index": 0, "content_filter_results": {"hate": {"filtered": false, "severity": "safe"}}}]}),
+        chunk(json!({"role": "assistant"}), None),
+    ];
+    ev.extend(middle);
+    ev.push(annotation(None, finish == Some("content_filter")));
+    if finish == Some("content_filter") {
+        ev.push(annotation(finish, true));
+    } else {
+        ev.push(chunk(json!({}), finish));
+    }
+    ev.push(usage_chunk(usage));
+    ev
+}
+
+#[test]
+fn azure_content_filter_chunks_with_an_empty_id_are_metadata() {
+    let usage = json!({"prompt_tokens": 5, "completion_tokens": 1});
+    // Microsoft's passing example: the annotations come between normal chunks.
+    let ev = azure_stream(vec![chunk(json!({"content": "Hello"}), None)], Some("stop"), usage.clone());
+    let r = run(&one_stream(ev).client(), &request()).0.unwrap();
+    assert_eq!(
+        (r.text.as_str(), r.stop_reason.clone(), r.billing().budget_tokens()),
+        ("Hello", StopReason::EndTurn, Some(6))
+    );
+    assert_eq!(r.id, "chatcmpl-1");
+    // And the blocked one: the filter ends the turn.
+    let ev =
+        azure_stream(vec![chunk(json!({"content": "Hel"}), None)], Some("content_filter"), usage.clone());
+    let r = run(&one_stream(ev).client(), &request()).0.unwrap();
+    assert_eq!((r.stop_reason.clone(), r.billing().budget_tokens()), (StopReason::Refusal, Some(6)));
+    // A chunk with an empty id that carries content or a call is another completion's.
+    for delta in [
+        json!({"content": "x"}),
+        json!({"tool_calls": [{"index": 0, "id": "c", "function": {"name": "codemode"}}]}),
+    ] {
+        let mut stray = chunk(delta.clone(), None);
+        stray["id"] = json!("");
+        let ev = vec![
+            chunk(json!({"content": "Hello"}), None),
+            stray,
+            chunk(json!({}), Some("stop")),
+            usage_chunk(usage.clone()),
+        ];
+        let e = refused(ev);
+        assert!(e.billing().is_some_and(|b| b.budget_tokens().is_none()), "{delta}: {e:?}");
+    }
+}
+
+#[test]
+fn a_completion_id_that_is_no_string_is_malformed() {
+    for id in [json!(1), json!(null), json!(true), json!({"a": 1}), json!(["x"])] {
+        let mut c = chunk(json!({"content": "x"}), Some("stop"));
+        c["id"] = id.clone();
+        let e = refused(vec![c, usage_chunk(json!({"prompt_tokens": 1, "completion_tokens": 1}))]);
+        assert!(e.billing().is_some_and(|b| b.budget_tokens().is_none()), "{id}: {e:?}");
+    }
+    // Numeric ids that differ never combine two completions.
+    let mut a = chunk(json!({"content": "return 4"}), None);
+    a["id"] = json!(1);
+    let mut b = chunk(json!({"content": "1"}), Some("stop"));
+    b["id"] = json!(2);
+    let e = refused(vec![a, b]);
+    assert!(e.billing().is_some_and(|b| b.budget_tokens().is_none()), "{e:?}");
+}
+
+#[test]
+fn eos_is_the_end_of_a_turn_like_stop() {
+    let usage = usage_chunk(json!({"prompt_tokens": 5, "completion_tokens": 1}));
+    let r = run(
+        &one_stream(vec![chunk(json!({"content": "x"}), Some("eos")), usage.clone()]).client(),
+        &request(),
+    )
+    .0
+    .unwrap();
+    assert_eq!(r.stop_reason, StopReason::EndTurn);
+    // `stop` and `eos` in one stream are not a conflict.
+    let ev = vec![chunk(json!({"content": "x"}), Some("stop")), chunk(json!({}), Some("eos")), usage.clone()];
+    assert!(run(&one_stream(ev).client(), &request()).0.is_ok());
+    // A call that comes with it runs, as with `stop`.
+    let ev =
+        vec![chunk(call_fragment(0, Some("a"), Some("codemode"), "{\"code\":\"1\"}"), Some("eos")), usage];
+    let r = run(&one_stream(ev).client(), &request()).0.unwrap();
+    assert_eq!((r.tool_uses.len(), r.stop_reason), (1, StopReason::EndTurn));
+}
+
+fn reported_cost(usage: Value) -> Option<f64> {
+    let ev = vec![chunk(json!({"content": "x"}), Some("stop")), usage_chunk(usage)];
+    run(&one_stream(ev).client(), &request()).0.unwrap().reported_cost_usd
+}
+
+#[test]
+fn an_openrouter_byok_call_costs_the_fee_plus_the_upstream_cost_as_draht_computes_it() {
+    let base = |extra: Value| {
+        let mut u = json!({"prompt_tokens": 5, "completion_tokens": 1});
+        u.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        u
+    };
+    let details = |up: Value| json!({"upstream_inference_cost": up, "upstream_inference_prompt_cost": 0.6, "upstream_inference_completions_cost": 0.3});
+    // draht's fixtures.
+    assert_eq!(
+        reported_cost(base(json!({"cost": 0, "is_byok": false, "cost_details": details(json!(0))}))),
+        Some(0.0)
+    );
+    assert_eq!(
+        reported_cost(base(json!({"cost": 0.1, "is_byok": true, "cost_details": details(json!(0.9))}))),
+        Some(1.0)
+    );
+    let c = reported_cost(base(json!({"cost": 0.1, "is_byok": true, "cost_details": details(json!(null))})))
+        .unwrap();
+    assert!((c - 1.0).abs() < 1e-9, "{c}");
+    // The fee can be 0: the call is the upstream cost.
+    assert_eq!(
+        reported_cost(base(json!({"cost": 0, "is_byok": true, "cost_details": details(json!(0.9))}))),
+        Some(0.9)
+    );
+    // Accounting that cannot be completed is no cost, not the fee alone.
+    assert_eq!(reported_cost(base(json!({"cost": 0.1, "is_byok": true, "cost_details": null}))), None);
+    assert_eq!(reported_cost(base(json!({"cost": 0.1, "is_byok": true}))), None);
+    assert_eq!(
+        reported_cost(base(
+            json!({"cost": 0.1, "is_byok": true, "cost_details": {"upstream_inference_cost": null}})
+        )),
+        None
+    );
+    // A call that is not BYOK, and a server that names no `is_byok`, charge the `cost`.
+    assert_eq!(reported_cost(base(json!({"cost": 0.5, "is_byok": false}))), Some(0.5));
+    assert_eq!(reported_cost(base(json!({"cost": 0.75}))), Some(0.75));
+    // The pieces in separate chunks and in an HTTP error body count alike.
+    let ev = vec![
+        chunk(json!({"content": "x"}), Some("stop")),
+        usage_chunk(json!({"prompt_tokens": 5, "completion_tokens": 1, "cost": 0.1, "is_byok": true})),
+        usage_chunk(json!({"cost_details": details(json!(0.9))})),
+    ];
+    assert_eq!(run(&one_stream(ev).client(), &request()).0.unwrap().reported_cost_usd, Some(1.0));
+    let body = json!({"error": {"message": "x", "code": 503}, "usage": base(json!({"cost": 0, "is_byok": true, "cost_details": details(json!(0.9))}))});
+    let mock =
+        Mock::start(vec![Reply::error(503, body), Reply::sse(vec![data(&text_stream(&["x"])), done()])]);
+    let r = run(&mock.client(), &request()).0.unwrap();
+    assert_eq!(r.earlier_attempts[0].reported_cost_usd, Some(0.9));
+}
+
+#[test]
+fn prompt_and_completion_details_together_never_exceed_the_total() {
+    let bad = [
+        json!({"total_tokens": 100, "prompt_tokens_details": {"cached_tokens": 80}, "completion_tokens_details": {"reasoning_tokens": 80}}),
+        json!({"total_tokens": 150, "prompt_tokens": 100, "completion_tokens": 100, "prompt_tokens_details": {"cached_tokens": 90}, "completion_tokens_details": {"reasoning_tokens": 90}}),
+        // Within one side: cached and audio together are more than the prompt.
+        json!({"prompt_tokens": 90, "completion_tokens": 60, "total_tokens": 150, "prompt_tokens_details": {"cached_tokens": 80, "audio_tokens": 20}}),
+        json!({"prompt_tokens": 100, "completion_tokens": 10, "prompt_tokens_details": {"cached_tokens": 60}, "prompt_cache_miss_tokens": 30, "prompt_cache_hit_tokens": 60, "completion_tokens_details": {"reasoning_tokens": 10, "audio_tokens": 5}}),
+    ];
+    for usage in bad {
+        // One chunk.
+        let e = refused(vec![chunk(json!({"content": "x"}), Some("stop")), usage_chunk(usage.clone())]);
+        assert!(e.billing().is_some_and(|b| b.budget_tokens().is_none()), "sse {usage} {e:?}");
+        // The two sides in chunks of their own.
+        let (mut prompt, mut completion) = (usage.clone(), usage.clone());
+        prompt.as_object_mut().unwrap().remove("completion_tokens_details");
+        completion
+            .as_object_mut()
+            .unwrap()
+            .retain(|k, _| k == "completion_tokens_details" || k == "total_tokens");
+        let e = refused(vec![
+            chunk(json!({"content": "x"}), Some("stop")),
+            usage_chunk(prompt),
+            usage_chunk(completion),
+        ]);
+        assert!(e.billing().is_some_and(|b| b.budget_tokens().is_none()), "split {usage} {e:?}");
+        // An HTTP error body.
+        let e = run(
+            &Mock::start(vec![Reply::error(400, json!({"error": {"message": "x"}, "usage": usage.clone()}))])
+                .client(),
+            &request(),
+        )
+        .0
+        .unwrap_err();
+        assert!(e.billing().is_some_and(|b| b.budget_tokens().is_none()), "http {usage} {e:?}");
+    }
+    // What fits stays a bill.
+    let ok = json!({"total_tokens": 100, "prompt_tokens": 90, "completion_tokens": 10, "prompt_tokens_details": {"cached_tokens": 80, "audio_tokens": 10}, "completion_tokens_details": {"reasoning_tokens": 10}});
+    assert!(run(
+        &one_stream(vec![chunk(json!({"content": "x"}), Some("stop")), usage_chunk(ok)]).client(),
+        &request()
+    )
+    .0
+    .is_ok());
+}
+
+#[test]
+fn a_signature_only_reasoning_text_is_normalised_to_empty_text() {
+    let one = |d: Value| {
+        let ev = vec![
+            chunk(json!({"reasoning_details": [d]}), None),
+            chunk(json!({"content": "ok"}), Some("stop")),
+        ];
+        run(&one_stream(ev).client(), &request()).0.unwrap().blocks[0]["details"].clone()
+    };
+    let want = json!([{"type": "reasoning.text", "text": "", "signature": "sha256:s", "format": "anthropic-claude-v1", "index": 0}]);
+    assert_eq!(
+        one(
+            json!({"type": "reasoning.text", "text": null, "signature": "sha256:s", "format": "anthropic-claude-v1", "index": 0})
+        ),
+        want
+    );
+    assert_eq!(
+        one(
+            json!({"type": "reasoning.text", "signature": "sha256:s", "format": "anthropic-claude-v1", "index": 0})
+        ),
+        want
+    );
+}

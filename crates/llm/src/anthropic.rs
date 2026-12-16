@@ -151,6 +151,12 @@ impl Provider for Anthropic {
         })
         .map_err(|e| e.redact(&|text| redact_secrets(text, &secrets)))
     }
+
+    /// One-hour cache writes cost twice the input price, 5-minute ones 1.25 times. A write count with no split by
+    /// lifetime (only the flat count was reported) is priced at the 1-hour rate: an upper bound, never an undercount.
+    fn price_billing(&self, model: &str, billing: &Billing) -> Option<f64> {
+        crate::cost_usd_by_lifetime(model, &billing.usage, billing.cache_write_5m)
+    }
 }
 
 /// Rejects what the API would answer with a 400, before spending a round trip on it.
@@ -214,23 +220,23 @@ fn http_error(
         return error.with_billing(Billing::unknown());
     }
     // A failed attempt can have been billed; the budget needs to know before the retry decision.
-    let (mut usage, mut seen, mut thinking) = (Usage::default(), UsageKnown::default(), 0);
+    let mut counts = Counts::default();
     for u in parsed.iter().flat_map(event_usages) {
-        merge_usage(&mut usage, &mut seen, &mut thinking, u);
+        counts.merge(u);
     }
     if parsed
         .iter()
         .flat_map(|v| [v.get("usage"), v.pointer("/message/usage"), v.pointer("/error/usage")])
         .flatten()
         .any(usage_malformed)
-        || (seen.output && thinking > usage.output)
+        || counts.contradicts()
     {
         return error.with_billing(Billing::unknown());
     }
-    if seen == UsageKnown::default() {
+    if counts.is_empty() {
         return error;
     }
-    error.with_billing(billing_of(usage, seen))
+    error.with_billing(counts.billing())
 }
 
 fn read_stream(chunks: &Chunks, cancel: &AtomicBool, sink: &mut Sink<'_>) -> Result<Response, LlmError> {
@@ -287,11 +293,7 @@ struct Accumulator {
     /// Completed tool_use blocks whose input was unusable: (block index, reason and raw text).
     invalid: Vec<(usize, String)>,
     stop_reason: Option<String>,
-    usage: Usage,
-    /// Which usage fields the server sent. A field it never sent is unknown, not 0.
-    seen: UsageKnown,
-    /// The largest `output_tokens_details.thinking_tokens` reported: a part of the output, never more than it.
-    thinking: u64,
+    counts: Counts,
     /// `message_start` seen: from here on errors carry the usage.
     started: bool,
     /// An event that is not strict JSON, or a usage that cannot be taken as it is: what the call billed is unknown.
@@ -306,12 +308,11 @@ struct Accumulator {
 impl Accumulator {
     /// What the call billed so far, with the fields the server never reported marked unknown.
     fn billing(&self) -> Billing {
-        billing_of(self.usage, self.seen)
+        self.counts.billing()
     }
 
-    /// The counts reported disagree with each other (more thinking tokens than output tokens).
     fn contradicts(&self) -> bool {
-        self.seen.output && self.thinking > self.usage.output
+        self.counts.contradicts()
     }
 
     /// What a failed call billed, decided in this one place (Rule C). The bill is known only if the stream ended
@@ -323,7 +324,7 @@ impl Accumulator {
             // The request was sent and the answer began (HTTP 200): what is missing may have held the usage.
             return e.with_billing(Billing::unknown());
         }
-        if self.started || self.seen != UsageKnown::NONE {
+        if self.started || !self.counts.is_empty() {
             e.with_billing(self.billing())
         } else {
             e
@@ -363,6 +364,14 @@ impl Accumulator {
             Ok(_) => return Err(self.bad("an event that is not a JSON object")),
             Err(e) => return Err(self.bad(&format!("invalid event JSON: {e}"))),
         };
+        // The type says what the event is: with none, it could be any of them (a delta of a tool's input, say).
+        let Some(kind) = ev.get("type").and_then(Value::as_str) else {
+            return Err(self.bad("an event with no string type"));
+        };
+        // The message starts the stream (an error can still come first, and is the API's answer).
+        if !self.started && !matches!(kind, "message_start" | "error") {
+            return Err(self.bad("an event before message_start"));
+        }
         // Every place a usage can be, on any event (`message_start` and `message_stop` carry one at the top and
         // inside `message`): all of it is checked, and all of it counts, the larger figure of each field.
         let usages: Vec<&Value> = [ev.get("usage"), ev.pointer("/message/usage"), ev.pointer("/error/usage")]
@@ -373,7 +382,7 @@ impl Accumulator {
             return Err(self.bad("a usage that cannot be taken as it is"));
         }
         for u in usages {
-            merge_usage(&mut self.usage, &mut self.seen, &mut self.thinking, u);
+            self.counts.merge(u);
         }
         let index = match ev.get("index") {
             None => None,
@@ -382,11 +391,15 @@ impl Accumulator {
                 None => return Err(self.bad("a block index that is not a whole number")),
             },
         };
-        match ev.get("type").and_then(Value::as_str) {
-            Some("message_start") => {
+        match kind {
+            "message_start" => {
                 // Two messages in one stream: what they carry cannot be told apart.
                 if self.started {
                     return Err(self.bad("a second message_start"));
+                }
+                // A message that has stopped is not one that is starting.
+                if ev.pointer("/message/stop_reason").is_some_and(|r| !r.is_null()) {
+                    return Err(self.bad("a message_start with a stop_reason"));
                 }
                 self.started = true;
                 let msg = ev.get("message");
@@ -396,7 +409,7 @@ impl Accumulator {
                 self.id = s("id");
                 self.model = s("model");
             }
-            Some("content_block_start") => {
+            "content_block_start" => {
                 let Some(block) = ev.get("content_block").cloned() else {
                     return Err(self.bad("content_block_start without block"));
                 };
@@ -439,9 +452,9 @@ impl Accumulator {
                 }
                 self.blocks.push(block);
             }
-            Some("content_block_delta") => self.delta(&ev, index, sink)?,
-            Some("content_block_stop") => self.close_block(index)?,
-            Some("message_delta") => {
+            "content_block_delta" => self.delta(&ev, index, sink)?,
+            "content_block_stop" => self.close_block(index)?,
+            "message_delta" => {
                 match ev.pointer("/delta/stop_reason") {
                     None | Some(Value::Null) | Some(Value::String(_)) => {}
                     Some(_) => return Err(self.bad("a stop reason that is not a string")),
@@ -453,10 +466,13 @@ impl Accumulator {
                     }
                 }
             }
-            Some("message_stop") => return Ok(true),
-            Some("error") => self.error_event = Some(self.stream_error(&ev, sink)),
-            // `ping` and event types added later.
-            _ => {}
+            "message_stop" => return Ok(true),
+            "error" => self.error_event = Some(self.stream_error(&ev, sink)),
+            "ping" => {}
+            // Event types added later are skipped, but not while a tool's input is open: the event could be a
+            // part of it.
+            _ if self.open_tool.is_none() => {}
+            _ => return Err(self.bad("an event of an unknown type while a tool_use block is open")),
         }
         Ok(false)
     }
@@ -658,6 +674,7 @@ impl Accumulator {
                 "max_tokens reached in a turn with a tool call; its input may be truncated".into(),
             ));
         }
+        let billing = self.billing();
         Ok(Response {
             id: std::mem::take(&mut self.id),
             model: std::mem::take(&mut self.model),
@@ -665,10 +682,11 @@ impl Accumulator {
             text,
             tool_uses,
             stop_reason,
-            usage: self.usage,
-            known: self.billing().known,
+            usage: billing.usage,
+            known: billing.known,
             reported_cost_usd: None,
             total_tokens: None,
+            cache_write_5m: billing.cache_write_5m,
             earlier_attempts: Vec::new(),
         })
     }
@@ -680,36 +698,81 @@ fn append(block: &mut Value, key: &str, extra: &str) {
     }
 }
 
-/// Per field, the largest count any event reported (what was billed is never less than a count the
-/// server reported, and a later event may carry a smaller interim one); fields absent from an event
-/// keep their earlier value. `seen` records the counts that arrived.
-fn merge_usage(usage: &mut Usage, seen: &mut UsageKnown, thinking: &mut u64, u: &Value) {
-    let set = |count: Option<u64>, slot: &mut u64, seen: &mut bool| {
-        if let Some(n) = count {
-            *slot = if *seen { (*slot).max(n) } else { n };
-            *seen = true;
-        }
-    };
-    let count = |key: &str| u.get(key).and_then(Value::as_u64);
-    set(count("input_tokens"), &mut usage.input, &mut seen.input);
-    set(count("output_tokens"), &mut usage.output, &mut seen.output);
-    set(count("cache_read_input_tokens"), &mut usage.cache_read, &mut seen.cache_read);
-    set(count("cache_creation_input_tokens"), &mut usage.cache_write, &mut seen.cache_write);
-    // The cache writes by lifetime add up to the cache writes: a count of either kind is a count of them.
-    let nested = ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"]
-        .iter()
-        .filter_map(|k| u.pointer(&format!("/cache_creation/{k}")).and_then(Value::as_u64))
-        .reduce(u64::saturating_add);
-    set(nested, &mut usage.cache_write, &mut seen.cache_write);
-    if let Some(n) = u.pointer("/output_tokens_details/thinking_tokens").and_then(Value::as_u64) {
-        *thinking = (*thinking).max(n);
-    }
+/// What the usage objects of one response reported, merged: of each count the largest any event gave (what was billed
+/// is never less than a count the server reported, and a later event may carry a smaller interim one); a count an
+/// event lacks keeps its earlier value.
+#[derive(Default, Clone, Copy)]
+struct Counts {
+    usage: Usage,
+    /// Which counts were reported. A count the server never sent is unknown, not 0, whether or not input and
+    /// output arrived: the flags stay per field.
+    seen: UsageKnown,
+    /// The largest `output_tokens_details.thinking_tokens`: a part of the output, never more than it.
+    thinking: Option<u64>,
+    /// The largest cache write count of each lifetime (`cache_creation`), whichever event and place gave it.
+    write_5m: Option<u64>,
+    write_1h: Option<u64>,
 }
 
-/// The billing for counts and the fields that were reported. A cache count the server did not
-/// send is unknown, not 0, whether or not input and output arrived: the flags stay per field.
-fn billing_of(usage: Usage, seen: UsageKnown) -> Billing {
-    Billing { usage, known: seen, reported_cost_usd: None, total_tokens: None }
+impl Counts {
+    fn merge(&mut self, u: &Value) {
+        let set = |count: Option<u64>, slot: &mut u64, seen: &mut bool| {
+            if let Some(n) = count {
+                *slot = if *seen { (*slot).max(n) } else { n };
+                *seen = true;
+            }
+        };
+        let count = |key: &str| u.get(key).and_then(Value::as_u64);
+        set(count("input_tokens"), &mut self.usage.input, &mut self.seen.input);
+        set(count("output_tokens"), &mut self.usage.output, &mut self.seen.output);
+        set(count("cache_read_input_tokens"), &mut self.usage.cache_read, &mut self.seen.cache_read);
+        // The flat count is kept apart from the lifetimes until the two are put together (see [`Counts::writes`]).
+        let flat = count("cache_creation_input_tokens");
+        set(flat, &mut self.usage.cache_write, &mut self.seen.cache_write);
+        let nested = |key: &str| u.pointer(&format!("/cache_creation/{key}")).and_then(Value::as_u64);
+        let larger = |old: &mut Option<u64>, new: Option<u64>| *old = (*old).max(new);
+        larger(&mut self.write_5m, nested("ephemeral_5m_input_tokens"));
+        larger(&mut self.write_1h, nested("ephemeral_1h_input_tokens"));
+        larger(
+            &mut self.thinking,
+            u.pointer("/output_tokens_details/thinking_tokens").and_then(Value::as_u64),
+        );
+    }
+
+    /// The cache writes: each lifetime's largest count summed, and the larger of that and the flat count.
+    fn writes(&self) -> u64 {
+        let lifetimes = self.write_5m.unwrap_or(0).saturating_add(self.write_1h.unwrap_or(0));
+        self.usage.cache_write.max(lifetimes)
+    }
+
+    /// Nothing that bills was reported.
+    fn is_empty(&self) -> bool {
+        self.seen == UsageKnown::NONE
+            && self.thinking.is_none()
+            && self.write_5m.is_none()
+            && self.write_1h.is_none()
+    }
+
+    /// The counts disagree with each other, or cannot be checked: thinking tokens are a part of the output, so more
+    /// of them than output tokens, or any with no output count, is a contradiction.
+    fn contradicts(&self) -> bool {
+        self.thinking.is_some_and(|t| !self.seen.output || t > self.usage.output)
+    }
+
+    /// The billing of these counts. A cache count the server did not send is unknown, not 0.
+    fn billing(&self) -> Billing {
+        let known = UsageKnown {
+            cache_write: self.seen.cache_write || self.write_5m.is_some() || self.write_1h.is_some(),
+            ..self.seen
+        };
+        Billing {
+            usage: Usage { cache_write: self.writes(), ..self.usage },
+            known,
+            reported_cost_usd: None,
+            total_tokens: None,
+            cache_write_5m: self.write_5m.unwrap_or(0).min(self.writes()),
+        }
+    }
 }
 
 /// The `usage` objects of an error body or event: at the top level and inside `error`.

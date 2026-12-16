@@ -119,17 +119,26 @@ pub struct Billing {
     pub reported_cost_usd: Option<f64>,
     /// The provider's own total, for when the parts are missing.
     pub total_tokens: Option<u64>,
+    /// How many of the cache writes are known to be 5-minute writes (Anthropic reports the split by lifetime).
+    /// The rest of `usage.cache_write` may be 1-hour writes, which cost more.
+    pub cache_write_5m: u64,
 }
 
 impl Billing {
     /// A call that was billed in an amount nobody knows.
     pub(crate) fn unknown() -> Self {
-        Self { usage: Usage::default(), known: UsageKnown::NONE, reported_cost_usd: None, total_tokens: None }
+        Self {
+            usage: Usage::default(),
+            known: UsageKnown::NONE,
+            reported_cost_usd: None,
+            total_tokens: None,
+            cache_write_5m: 0,
+        }
     }
 
     /// Anthropic reports every count and no cost.
     pub fn anthropic(usage: Usage) -> Self {
-        Self { usage, known: UsageKnown::ALL, reported_cost_usd: None, total_tokens: None }
+        Self { usage, known: UsageKnown::ALL, reported_cost_usd: None, total_tokens: None, cache_write_5m: 0 }
     }
 
     /// Tokens this call counts against a token budget: input, cache and output when the
@@ -211,6 +220,8 @@ pub struct Response {
     pub reported_cost_usd: Option<f64>,
     /// The provider's own total, for when the parts are missing.
     pub total_tokens: Option<u64>,
+    /// How many of the cache writes are known to be 5-minute writes (see [`Billing::cache_write_5m`]).
+    pub cache_write_5m: u64,
     /// Earlier attempts of this call that failed and were retried, but were billed.
     pub earlier_attempts: Vec<Billing>,
 }
@@ -222,6 +233,7 @@ impl Response {
             known: self.known,
             reported_cost_usd: self.reported_cost_usd,
             total_tokens: self.total_tokens,
+            cache_write_5m: self.cache_write_5m,
         }
     }
 }
@@ -266,6 +278,12 @@ pub trait Provider: Send + Sync {
     fn price(&self, model: &str, usage: &Usage) -> Option<f64> {
         cost_usd(model, usage)
     }
+
+    /// Like [`Provider::price`], for a whole billing: what a provider prices by more than the counts (the
+    /// lifetime of a cache write) it reads from the billing.
+    fn price_billing(&self, model: &str, billing: &Billing) -> Option<f64> {
+        self.price(model, &billing.usage)
+    }
 }
 
 /// (input, output, cache read) in USD per million tokens. `prompt` is the call's prompt size
@@ -285,12 +303,21 @@ fn prices(model: &str, prompt: u64) -> Option<(f64, f64, Option<f64>)> {
 /// Claude Haiku 5.5 costs $0.10 / $0.50 per million up to a 100K-token prompt and
 /// $0.50 / $2.50 above it, applied to the whole call.
 pub fn cost_usd(model: &str, usage: &Usage) -> Option<f64> {
+    cost_usd_by_lifetime(model, usage, usage.cache_write)
+}
+
+/// Like [`cost_usd`], with `cache_write_5m` of the cache writes known to be 5-minute writes (1.25x input). The
+/// rest may be 1-hour writes, which Anthropic charges 2x input for: priced at that rate, an upper bound.
+pub fn cost_usd_by_lifetime(model: &str, usage: &Usage, cache_write_5m: u64) -> Option<f64> {
     let prompt = usage.input.saturating_add(usage.cache_read).saturating_add(usage.cache_write);
     let (input, output, read) = prices(model, prompt)?;
     let read = read.unwrap_or(input * 0.1);
+    let short = cache_write_5m.min(usage.cache_write);
+    let long = usage.cache_write - short;
     let total = usage.input as f64 * input
         + usage.output as f64 * output
         + usage.cache_read as f64 * read
-        + usage.cache_write as f64 * input * 1.25;
+        + short as f64 * input * 1.25
+        + long as f64 * input * 2.0;
     Some(total / 1_000_000.0)
 }

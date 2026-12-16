@@ -80,6 +80,7 @@ fn response(text: &str, tool_uses: Vec<ToolUse>, stop: StopReason, usage: Usage)
         known: ader_llm::UsageKnown::ALL,
         reported_cost_usd: None,
         total_tokens: None,
+        cache_write_5m: 0,
         earlier_attempts: Vec::new(),
     }
 }
@@ -505,6 +506,34 @@ fn a_call_that_fails_the_tool_schema_stops_every_sibling_in_either_order() {
             let good_result = results.iter().find(|r| r.0 == "g").unwrap();
             assert!(good_result.1.contains("Not run"), "{}", good_result.1);
             assert_eq!((run.report.scripts, run.report.scripts_failed), (2, 2));
+        }
+    }
+}
+
+#[test]
+fn input_is_checked_against_the_advertised_schema_and_one_that_fails_stops_its_siblings() {
+    // The schema allows exactly one property, `code`, a string: another one, or none, or another type, fails it.
+    for bad in [
+        json!({"code": "return 43", "extra": true}),
+        json!({"extra": 1}),
+        json!({"code": "return 1", "additionalProperties": {}}),
+        json!({"code": ["return 1"]}),
+        json!({"code": {"a": 1}}),
+    ] {
+        for single in [true, false] {
+            let h = Harness::new();
+            let good = tool_use("g", "codemode", json!({"code": "return 'ran'"}));
+            let call = tool_use("b", "codemode", bad.clone());
+            let calls = if single { vec![call] } else { vec![call, good] };
+            let n = calls.len() as u32;
+            let run = h.run(vec![ok(response("", calls, StopReason::ToolUse, usage(10, 1))), ok(done("ok"))]);
+            let results = last_tool_results(&run.requests[1]);
+            assert_eq!(results.len(), n as usize);
+            for (id, content, is_error) in &results {
+                assert!(*is_error, "{id}: {content}");
+                assert!(!content.ends_with("ran") && !content.contains("43"), "{id}: {content}");
+            }
+            assert_eq!((run.report.scripts, run.report.scripts_failed), (n, n), "{bad:?}");
         }
     }
 }
@@ -1331,6 +1360,7 @@ fn billed_error(usage: Usage, cost: Option<f64>) -> LlmError {
             known: ader_llm::UsageKnown::ALL,
             reported_cost_usd: cost,
             total_tokens: None,
+            cache_write_5m: 0,
         },
     }
 }
@@ -1510,6 +1540,7 @@ fn unmetered_attempt() -> ader_llm::Billing {
         known: ader_llm::UsageKnown::NONE,
         reported_cost_usd: None,
         total_tokens: None,
+        cache_write_5m: 0,
     }
 }
 

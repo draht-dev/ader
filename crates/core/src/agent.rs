@@ -397,7 +397,7 @@ impl Agent {
         let priced = b
             .known
             .covers(self.provider.price_inputs())
-            .then(|| self.provider.price(model, &b.usage))
+            .then(|| self.provider.price_billing(model, b))
             .flatten();
         priced.or(b.reported_cost_usd)
     }
@@ -800,13 +800,15 @@ impl Agent {
                 pauses = 0;
                 // A turn runs all its calls or none: one that the tool cannot take (arguments that fail its schema,
                 // another tool's name) may be what the others depend on, so they do not run either.
-                let sibling_refused = response.tool_uses.iter().any(|t| refusal_of(t).is_some());
+                let schema = &prefix.tool.input_schema;
+                let sibling_refused = response.tool_uses.iter().any(|t| refusal_of(t, schema).is_some());
                 for tool_use in &response.tool_uses {
                     if cancel.load(Ordering::Relaxed) {
                         return Finish::cancelled();
                     }
                     let result = self.run_tool_use(
                         tool_use,
+                        schema,
                         sibling_refused,
                         task,
                         &host,
@@ -899,6 +901,7 @@ impl Agent {
     fn run_tool_use(
         &self,
         tool_use: &ToolUse,
+        schema: &Value,
         sibling_refused: bool,
         task: &Task,
         host: &Arc<ToolHost>,
@@ -913,7 +916,7 @@ impl Agent {
         on_event(Event::ScriptStarted { index });
 
         let code = tool_use.input.get("code").and_then(Value::as_str);
-        let rejection = refusal_of(tool_use).or_else(|| {
+        let rejection = refusal_of(tool_use, schema).or_else(|| {
             sibling_refused.then(|| {
                 format!("Not run: another call in this turn was refused, and a turn runs all its calls or none. {EXPECTED_INPUT}")
             })
@@ -982,18 +985,73 @@ impl Agent {
     }
 }
 
-/// Why the tool cannot take this call: arguments that are not one valid object, another tool's name, or no string
-/// `code`.
-fn refusal_of(tool_use: &ToolUse) -> Option<String> {
+/// Why the tool cannot take this call: arguments that are not one valid object, another tool's name, or an input that
+/// fails the schema the tool was advertised with (an object with exactly the allowed properties, the required ones
+/// present, each of its type).
+fn refusal_of(tool_use: &ToolUse, schema: &Value) -> Option<String> {
     if let Some(reason) = &tool_use.invalid {
         Some(format!("{reason}\n{EXPECTED_INPUT}"))
     } else if tool_use.name != TOOL_NAME {
         Some(format!("Unknown tool `{}`. The only tool is `{TOOL_NAME}`; {EXPECTED_INPUT}", tool_use.name))
-    } else if tool_use.input.get("code").and_then(Value::as_str).is_none() {
-        Some(format!("Invalid input for `{TOOL_NAME}`: expected a string field `code`. {EXPECTED_INPUT}"))
     } else {
-        None
+        schema_violation(schema, &tool_use.input)
+            .map(|why| format!("Invalid input for `{TOOL_NAME}`: {why}. {EXPECTED_INPUT}"))
     }
+}
+
+/// What of `value` the schema does not allow, for the keywords the tool's schema uses: `type`, `properties`,
+/// `required` and `additionalProperties` (`false`).
+fn schema_violation(schema: &Value, value: &Value) -> Option<String> {
+    let declared = |ty: &str| match ty {
+        "object" => value.is_object(),
+        "string" => value.is_string(),
+        "number" => value.is_number(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "boolean" => value.is_boolean(),
+        "array" => value.is_array(),
+        "null" => value.is_null(),
+        _ => true,
+    };
+    match schema.get("type") {
+        Some(Value::String(ty)) if !declared(ty) => return Some(format!("expected a {ty}")),
+        Some(Value::Array(types)) if !types.iter().filter_map(Value::as_str).any(declared) => {
+            return Some("the value is of another type than the schema allows".to_owned())
+        }
+        _ => {}
+    }
+    let (Some(object), Some(properties)) =
+        (value.as_object(), schema.get("properties").and_then(Value::as_object))
+    else {
+        return None;
+    };
+    let type_of = |name: &str| properties.get(name).and_then(|p| p.get("type")).and_then(Value::as_str);
+    for name in
+        schema.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
+    {
+        if !object.contains_key(name) {
+            return Some(match type_of(name) {
+                Some(ty) => format!("expected a {ty} field `{name}`"),
+                None => format!("the field `{name}` is missing"),
+            });
+        }
+    }
+    for (name, field) in object {
+        match properties.get(name) {
+            Some(sub) => {
+                if let Some(why) = schema_violation(sub, field) {
+                    return Some(match type_of(name) {
+                        Some(ty) if sub.get("type").is_some() => format!("expected a {ty} field `{name}`"),
+                        _ => format!("the field `{name}`: {why}"),
+                    });
+                }
+            }
+            None if schema.get("additionalProperties") == Some(&Value::Bool(false)) => {
+                return Some(format!("the field `{name}` is not allowed"));
+            }
+            None => {}
+        }
+    }
+    None
 }
 
 struct ToolRun {

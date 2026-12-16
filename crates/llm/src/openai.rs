@@ -266,6 +266,25 @@ fn http_error(
     }
 }
 
+/// A chunk whose choices carry no content: no delta, or one with nothing in it but a role (Azure's content-filter
+/// results and offsets, and the `finish_reason` of a blocked answer, come in chunks of this kind).
+fn annotation_only(chunk: &Value) -> bool {
+    let empty = |v: &Value| match v {
+        Value::Null => true,
+        Value::String(s) => s.is_empty(),
+        Value::Object(o) => o.is_empty(),
+        Value::Array(a) => a.is_empty(),
+        _ => false,
+    };
+    chunk.get("choices").and_then(Value::as_array).is_some_and(|choices| {
+        choices.iter().all(|c| match c.get("delta") {
+            None | Some(Value::Null) => true,
+            Some(Value::Object(d)) => d.iter().all(|(k, v)| k == "role" || empty(v)),
+            Some(_) => false,
+        })
+    })
+}
+
 /// Every place a usage can be in a chunk or an error body: the outer one, the one inside the error, Groq's, and the
 /// one of each choice.
 fn usages_of(v: &Value) -> impl Iterator<Item = &Value> {
@@ -497,13 +516,18 @@ impl Accumulator {
                 return Err(LlmError::Stream(why));
             }
         };
-        if let Some(id) = chunk.get("id").and_then(Value::as_str) {
-            if self.id.is_empty() {
-                self.id = id.to_owned();
-            } else if self.id != id {
-                // Two completions in one stream: what they carry (a call's arguments, say) cannot be told apart.
+        match chunk.get("id") {
+            None => {}
+            // Azure's asynchronous content-filter annotations carry an empty id and no content: metadata of the
+            // completion, not another one.
+            Some(Value::String(id)) if id.is_empty() && annotation_only(&chunk) => {}
+            Some(Value::String(id)) if self.id.is_empty() => self.id = id.clone(),
+            // Two completions in one stream: what they carry (a call's arguments, say) cannot be told apart.
+            Some(Value::String(id)) if *id != self.id => {
                 self.bad("a chunk of another completion (a different `id`)");
             }
+            Some(Value::String(_)) => {}
+            Some(_) => self.bad("a completion id that is not a string"),
         }
         if let Some(model) = chunk.get("model").and_then(Value::as_str).filter(|_| self.model.is_empty()) {
             self.model = model.to_owned();
@@ -631,6 +655,8 @@ impl Accumulator {
         match choice.get("finish_reason") {
             None | Some(Value::Null) => {}
             Some(Value::String(reason)) => {
+                // Together's `eos` is the end of the turn, as `stop` is.
+                let reason = &if reason == "eos" { "stop".to_owned() } else { reason.clone() };
                 // A later chunk must not turn a cut-off or failed turn into a successful one; the stream is
                 // read on, for its usage.
                 match &self.finish {
@@ -667,6 +693,7 @@ impl Accumulator {
         };
         let kind = new.get("type").and_then(Value::as_str);
         let last = self.reasoning_details.last_mut().and_then(Value::as_object_mut);
+        let normalised;
         let Some(old) = last.filter(|old| {
             matches!(kind, Some("reasoning.text" | "reasoning.summary"))
                 && old.get("type").and_then(Value::as_str) == kind
@@ -675,7 +702,16 @@ impl Accumulator {
                     _ => true,
                 }
         }) else {
-            self.reasoning_details.push(d.clone());
+            // A signature with no text, standing alone, has an empty text (draht normalises it so).
+            let signed = kind == Some("reasoning.text")
+                && new.get("text").is_none_or(Value::is_null)
+                && new.get("signature").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+            normalised = signed.then(|| {
+                let mut with_text = new.clone();
+                with_text.insert("text".to_owned(), Value::String(String::new()));
+                Value::Object(with_text)
+            });
+            self.reasoning_details.push(normalised.unwrap_or_else(|| d.clone()));
             return;
         };
         let field = if kind == Some("reasoning.text") { "text" } else { "summary" };
@@ -915,6 +951,7 @@ impl Accumulator {
             known: UsageKnown::NONE,
             reported_cost_usd: None,
             total_tokens: None,
+            cache_write_5m: 0,
         });
         Ok(Response {
             id: std::mem::take(&mut self.id),
@@ -927,6 +964,7 @@ impl Accumulator {
             known: billing.known,
             reported_cost_usd: billing.reported_cost_usd,
             total_tokens: billing.total_tokens,
+            cache_write_5m: 0,
             earlier_attempts: Vec::new(),
         })
     }
@@ -950,6 +988,8 @@ fn merge_usage_at(into: &mut Value, more: &Value, money: bool) {
         _ => false,
     };
     match (&mut *into, more) {
+        // `is_byok`: a call that was on the caller's own key in any chunk is one.
+        (Value::Bool(old), Value::Bool(new)) => *old |= *new,
         (Value::Object(into), Value::Object(more)) => {
             for (k, v) in more.iter().filter(|(_, v)| !v.is_null()) {
                 match into.get_mut(k) {
@@ -1004,8 +1044,27 @@ pub(crate) fn usage_malformed(u: &Value) -> bool {
     {
         return true;
     }
-    if o.get("cost").is_some_and(|v| !v.is_null() && !v.as_f64().is_some_and(|c| c.is_finite() && c >= 0.0)) {
+    let bad_money = |v: Option<&Value>| {
+        v.is_some_and(|v| !v.is_null() && !v.as_f64().is_some_and(|c| c.is_finite() && c >= 0.0))
+    };
+    if bad_money(o.get("cost")) || o.get("is_byok").is_some_and(|b| !b.is_null() && !b.is_boolean()) {
         return true;
+    }
+    match o.get("cost_details") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(d)) => {
+            if [
+                "upstream_inference_cost",
+                "upstream_inference_prompt_cost",
+                "upstream_inference_completions_cost",
+            ]
+            .iter()
+            .any(|k| bad_money(d.get(*k)))
+            {
+                return true;
+            }
+        }
+        Some(_) => return true,
     }
     let mut details = Vec::new();
     for key in ["prompt_tokens_details", "completion_tokens_details"] {
@@ -1026,37 +1085,43 @@ pub(crate) fn usage_malformed(u: &Value) -> bool {
     let num = |v: Option<&Value>| v.and_then(Value::as_u64);
     // A part cannot be larger than the whole it is a part of: the counts contradict each other. The wholes are
     // the ones the bill uses, so a count the server left out and a total lets one be derived first; with neither
-    // whole known, the total bounds both sides.
+    // whole known, the total bounds both sides. The details of one side are disjoint (cached, written, missed and
+    // audio tokens of the prompt; reasoning and audio tokens of the completion), so they are summed, and the two
+    // sides together are no more than the total.
     let (prompt, completion) = derived_parts(u);
     let total = num(o.get("total_tokens"));
     let (prompt_total, completion_total) = (prompt.or(total), completion.or(total));
-    for (d, total) in details.iter().zip([prompt_total, completion_total]) {
-        if let (Some(d), Some(total)) = (d, total) {
-            if d.values().filter_map(Value::as_u64).any(|v| v > total) {
-                return true;
-            }
-        }
-    }
     let prompt_details = details[0];
-    let parts = |fields: &[Option<u64>]| fields.iter().flatten().fold(0u64, |a, v| a.saturating_add(*v));
-    if let Some(total) = prompt_total {
-        // Every spelling of the cached count: the hits of DeepSeek's miss figure are the same cached tokens.
-        let cached = num(prompt_details.and_then(|d| d.get("cached_tokens")))
-            .or(num(o.get("prompt_cache_hit_tokens")));
-        let written = num(prompt_details.and_then(|d| d.get("cache_write_tokens")))
-            .or(num(prompt_details.and_then(|d| d.get("cache_write"))));
-        if parts(&[cached, written]) > total
-            || parts(&[cached, num(o.get("prompt_cache_miss_tokens"))]) > total
-        {
-            return true;
-        }
+    let detail = |d: Option<&Map<String, Value>>, key: &str| num(d.and_then(|d| d.get(key)));
+    let sum = |d: Option<&Map<String, Value>>, skip: &[&str]| {
+        d.map_or(0u64, |d| {
+            d.iter()
+                .filter(|(k, _)| !skip.contains(&k.as_str()))
+                .filter_map(|(_, v)| v.as_u64())
+                .fold(0, u64::saturating_add)
+        })
+    };
+    // Two spellings of one count are one count: `cache_write` is `cache_write_tokens`, DeepSeek's hits are the
+    // cached tokens.
+    let own_write = detail(prompt_details, "cache_write_tokens").is_some();
+    let hits_apart = if detail(prompt_details, "cached_tokens").is_some() {
+        0
+    } else {
+        num(o.get("prompt_cache_hit_tokens")).unwrap_or(0)
+    };
+    let prompt_side = sum(prompt_details, if own_write { &["cache_write"] } else { &[] })
+        .saturating_add(hits_apart)
+        .saturating_add(num(o.get("prompt_cache_miss_tokens")).unwrap_or(0));
+    let completion_side = sum(details[1], &[]);
+    if prompt_total.is_some_and(|t| prompt_side > t)
+        || completion_total.is_some_and(|t| completion_side > t)
+        || total.is_some_and(|t| prompt_side.saturating_add(completion_side) > t)
+    {
+        return true;
     }
     let disagree = |a: Option<u64>, b: Option<u64>| matches!((a, b), (Some(x), Some(y)) if x != y);
-    disagree(num(prompt_details.and_then(|d| d.get("cached_tokens"))), num(o.get("prompt_cache_hit_tokens")))
-        || disagree(
-            num(prompt_details.and_then(|d| d.get("cache_write_tokens"))),
-            num(prompt_details.and_then(|d| d.get("cache_write"))),
-        )
+    disagree(detail(prompt_details, "cached_tokens"), num(o.get("prompt_cache_hit_tokens")))
+        || disagree(detail(prompt_details, "cache_write_tokens"), detail(prompt_details, "cache_write"))
 }
 
 /// The usage object of the last chunk, normalised.
@@ -1076,6 +1141,7 @@ impl Normalized {
             known: self.known,
             reported_cost_usd: self.cost,
             total_tokens: self.total,
+            cache_write_5m: 0,
         }
     }
 }
@@ -1090,6 +1156,26 @@ fn derived_parts(u: &Value) -> (Option<u64>, Option<u64>) {
         (None, Some(c), Some(t)) if t >= c => (Some(t - c), Some(c)),
         (p, c, _) => (p, c),
     }
+}
+
+/// What the server charged, as draht reads it (packages/ai/src/utils/openrouter-cost.ts): the `cost`, and for a call on
+/// the caller's own upstream key (`is_byok`) that fee plus the upstream inference cost, which is the total of
+/// the prompt and completion costs when the total itself is not given. Accounting that cannot be completed is no cost
+/// (the fee alone would undercount), not a guess. A server that says nothing of `is_byok` charged its `cost`.
+fn reported_cost(u: &Value) -> Option<f64> {
+    let money = |v: Option<&Value>| v.and_then(Value::as_f64).filter(|c| c.is_finite() && *c >= 0.0);
+    let fee = money(u.get("cost"))?;
+    if u.get("is_byok").and_then(Value::as_bool) != Some(true) {
+        return Some(fee);
+    }
+    let details = u.get("cost_details")?;
+    let upstream = money(details.get("upstream_inference_cost")).or_else(|| {
+        Some(
+            money(details.get("upstream_inference_prompt_cost"))?
+                + money(details.get("upstream_inference_completions_cost"))?,
+        )
+    })?;
+    Some(fee + upstream)
 }
 
 /// Splits the API's usage object into the four counts ader tracks, without counting a token
@@ -1123,7 +1209,7 @@ pub(crate) fn normalize_usage(u: &Value) -> Normalized {
         cache_read: read.unwrap_or(0),
         cache_write: write.unwrap_or(0),
     };
-    let cost = u.get("cost").and_then(Value::as_f64).filter(|c| c.is_finite() && *c >= 0.0);
+    let cost = reported_cost(u);
     Normalized { usage, known, cost, total }
 }
 
