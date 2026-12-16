@@ -109,7 +109,7 @@ Exact dollars: `lib/dollars.mjs` keeps money as integer nano-dollars. Each call'
 **Columns.** `results.tsv` has a last column `budget_tokens`: what ader counted against `budget.tokens` (the summary's
 `tokens_used`: cache writes and provider totals included, billed failed calls included). The gate table uses it.
 `metrics-ader.mjs` includes billed failed calls (`calls`). `cache.tsv`'s `cache_write` is the sum of the writes the provider
-reported, `<sum>+` if some turn reported none, empty if none did. The summarizer shows an unknown count or cost as `-`.
+reported, `<sum>+` if some turn reported none, empty if none did. The summarizer shows an unknown count or cost as `-` (ader's own summary line uses `?`).
 
 
 **C1 for providers without explicit cache writes** (`lib/check-cache.mjs`, rule 2 in its header). ader sends no breakpoints to these

@@ -294,7 +294,7 @@ SMODEL=openai/gpt-4o-mini:low
 EXPECT_RC=4 scenario solve ader
 check "unmetered: run.sh stops with exit 4 and says why" "$(grep -c 'UNMETERED STOP' "$R/../../run.log")" 1
 check "unmetered: warns at once" "$(grep -c '^UNMETERED: the cost of openai/gpt-4o-mini:low is unknown' "$R/../../run.log")" 1
-check "unmetered: the warning names the unpriced model as the reason" "$(grep -c "^UNMETERED: .*(the model is not in ader's price table and the provider reported no cost)" "$R/../../run.log")" 1
+check "unmetered: the warning says the OpenAI table is off on another endpoint" "$(grep -c "^UNMETERED: .*the provider reported no cost; ader's OpenAI price table applies only at api.openai.com, so no table price is used on another endpoint)" "$R/../../run.log")" 1
 check "unmetered: the row of the run is kept" "$(col 4)" PASS
 # ... unless the caller accepts that:
 ALLOW_UNMETERED_COST=1 scenario solve ader
@@ -586,10 +586,11 @@ check "gate dry: B rows only in ader" "$(grep -cE '^\| B[0-9]+-.*\| ader0 \|' "$
 # The API's docs call both cache fields optional. A server that leaves them out is priced as no cache tokens (the counts
 # stay null in the log), so the run is metered and the gate completes; before that it stopped after the first run.
 MOCK_OMIT_CACHE=1 scenario solve ader
-check "omitted cache counts: row (cost known, cache read empty)" "$(col 1,2,4,6,7,8,9,10 | tr '\t' ' ')" "$TASK ader PASS 2 1200  50 0.000145"
-check "omitted cache counts: session counts are null, cost is set" "$(grep '"type":"assistant"' "$R/$TASK.ader.1.jsonl" | head -1 | node -pe 'const l=JSON.parse(require("fs").readFileSync(0));JSON.stringify([l.usage.cache_read,l.usage.cache_write,l.cost_usd])')" '[null,null,0.00012]'
+check "omitted cache counts: row (cost known, cache read empty)" "$(col 1,2,4,6,7,8,9,10 | tr '\t' ' ')" "$TASK ader PASS 2 3600  50 0.000385"
+check "omitted cache counts: session counts are null, cost is set" "$(grep '"type":"assistant"' "$R/$TASK.ader.1.jsonl" | head -1 | node -pe 'const l=JSON.parse(require("fs").readFileSync(0));JSON.stringify([l.usage.cache_read,l.usage.cache_write,l.cost_usd])')" '[null,null,0.00016]'
 check "omitted cache counts: no UNMETERED warning" "$(grep -c '^UNMETERED' "$R/../../run.log" || true)" 0
 MOCK_OMIT_CACHE=1 GATE_DRY=1 GATE_RESULTS="$T/gate/raw-oc" "$KIT/gate.sh" anthropic/claude-haiku-5-5:low > "$T/gate/out-oc.md" 2>&1; check "gate dry with the cache counts omitted: exit" "$?" 0
+check "gate dry with the cache counts omitted: B1 B3 B4 pass, B4 still stops on its token budget" "$(grep -E '^\| B[134]-' "$T/gate/out-oc.md" | cut -d'|' -f2,3,5 | tr -s ' ' | tr '\n' ';')" " B1-large-file | ader | 1/1 ; B3-endless-loop | ader | 1/1 ; B4-tiny-budget | ader | 1/1 ;"
 check "gate dry with the cache counts omitted: every run is in the table" "$(grep -cE '^\| [TB][0-9]+-' "$T/gate/out-oc.md")" 17
 check "gate dry with the cache counts omitted: not stopped as unmetered" "$(grep -c 'UNMETERED\|STOPPED' "$T/gate/out-oc.md" || true)" 0
 

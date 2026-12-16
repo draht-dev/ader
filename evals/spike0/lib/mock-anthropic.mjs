@@ -91,8 +91,9 @@ if (!(scenario in SCENARIOS) && scenario !== "gate" || !dir) { console.error(`us
 
 const sse = (events) => events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join("");
 // A turn with noUsage reports no usage at all.
-// MOCK_OMIT_CACHE=1: the cache counts are left out of the usage, as the API may (its docs call both fields optional).
-const omitCache = ({ cache_creation_input_tokens: _w, cache_read_input_tokens: _r, ...rest }) => rest;
+// MOCK_OMIT_CACHE=1: the cache counts are left out of the usage, as the API may (its docs call both fields optional). The
+// tokens they held are ordinary input then, so the prompt keeps its size and the token budgets (B4) stop where they did.
+const omitCache = ({ cache_creation_input_tokens: write = 0, cache_read_input_tokens: read = 0, input_tokens, ...rest }) => ({ input_tokens: input_tokens + write + read, ...rest });
 const start = (usage) => ({ type: "message_start", message: { id: "msg_mock", type: "message", role: "assistant", model: "claude-haiku-5-5", content: [], ...(usage ? { usage: process.env.MOCK_OMIT_CACHE === "1" ? omitCache(usage) : usage } : {}) } });
 const stop = (reason, out, metered = true) => [{ type: "message_delta", delta: { stop_reason: reason }, ...(metered ? { usage: { output_tokens: out } } : {}) }, { type: "message_stop" }];
 const reply = (t) => t.script !== undefined
