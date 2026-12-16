@@ -59,6 +59,32 @@ impl Reply {
 struct Mock {
     url: String,
     seen: Arc<Mutex<Vec<Recorded>>>,
+    /// Ends the server thread when the mock is dropped: a test that starts hundreds of mocks must not leave a thread
+    /// blocked in `accept` behind each of them.
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Mock {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The next connection, or `None` once the mock was dropped (or the listener failed).
+fn accept_until(listener: &TcpListener, stop: &AtomicBool) -> Option<TcpStream> {
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        match listener.accept() {
+            Ok((conn, _)) => {
+                conn.set_nonblocking(false).ok()?;
+                return Some(conn);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(2)),
+            Err(_) => return None,
+        }
+    }
 }
 
 impl Mock {
@@ -71,22 +97,23 @@ impl Mock {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen2 = seen.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        listener.set_nonblocking(true).unwrap();
         thread::spawn(move || {
             for reply in replies {
-                let Ok((mut conn, _)) = listener.accept() else {
-                    return;
-                };
+                let Some(mut conn) = accept_until(&listener, &stop2) else { return };
                 let rec = read_request(&mut conn);
                 seen2.lock().unwrap().push(rec);
                 let _ = write_reply(&mut conn, &reply);
             }
-            while let Ok((mut conn, _)) = listener.accept() {
+            while let Some(mut conn) = accept_until(&listener, &stop2) {
                 if let Some(rec) = try_read_request(&mut conn) {
                     seen2.lock().unwrap().push(rec);
                 }
             }
         });
-        Mock { url, seen }
+        Mock { url, seen, stop }
     }
 
     fn client(&self, auth: Auth) -> Anthropic {
@@ -2156,7 +2183,7 @@ fn the_end_of_a_stream_is_the_same_wherever_the_reads_are_cut() {
             outcome(run(&Mock::start(vec![Reply::sse(vec![whole.clone()])]).client(api_key()), &request()).0);
         let cuts: Vec<usize> = (1..whole.len()).collect();
         thread::scope(|s| {
-            for part in cuts.chunks(cuts.len().div_ceil(8).max(1)) {
+            for part in cuts.chunks(cuts.len().div_ceil(4).max(1)) {
                 let (want, whole) = (&want, &whole);
                 s.spawn(move || {
                     for &cut in part {
