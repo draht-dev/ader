@@ -470,6 +470,22 @@ for mode in bare after marker; do
   check "error session (no call record, or a first call of \$0 and then the error), $mode: run.sh $( [ "$want" = 2/1 ] && echo stops as unknown || echo records a known zero )" "$rc/$(echo "$NRUN" | grep -c '^BUDGET STOP: the cost of T1-fix-failing-test.ader.1 cannot be read')" "$want"
 done
 
+# A draht that does not exit 0 may have been cut off in a request whose charge is not in its log: the cost is unknown, whatever the log
+# shows, and run.sh stops. The stub writes a complete, charged log and exits with the code in $T/draht-rc.
+cat > "$T/draht-stub" <<'DRAHTSTUB'
+#!/bin/sh
+[ "$1" = --version ] && { echo "draht stub"; exit 0; }
+printf '%s\n' '{"type":"turn_end"}' '{"type":"message_end","message":{"role":"assistant","usage":{"input":1,"output":2,"cost":{"total":0.01}}}}'
+exit "$(cat "${0%/*}/draht-rc")"
+DRAHTSTUB
+chmod +x "$T/draht-stub"
+for rc in 0 9; do
+  echo $rc > "$T/draht-rc"
+  DRUN=$(ANTHROPIC_API_KEY=sk-dummy-draht-0123456789 DRAHT="$T/draht-stub" SPIKE_WORK="$T/work" RESULTS_DIR="$T/draht-rc$rc" "$KIT/run.sh" anthropic/claude-haiku-5-5 std "T1-fix-failing-test" 1.00 1 2>&1); drc=$?
+  case $rc in 0) want="0/0";; *) want="2/1";; esac
+  check "draht exiting $rc with a complete charged log: run.sh $( [ "$want" = 2/1 ] && echo stops as unknown || echo records the cost )" "$drc/$(echo "$DRUN" | grep -c '^BUDGET STOP: the cost of T1-fix-failing-test.std.1 cannot be read')" "$want"
+done
+
 # Draht modes skip the ader-only tasks with a line (DRAHT=true: nothing of draht is started, no row is written).
 SKIPOUT=$(DRAHT="$(command -v true)" SPIKE_WORK="$T/work" RESULTS_DIR="$T/skip" "$KIT/run.sh" anthropic/claude-haiku-5-5 std "B1-large-file B3-endless-loop B4-tiny-budget" 1.00 1 2>&1)
 check "skip: lines" "$(echo "$SKIPOUT" | grep -c '^skip B[134]-.* in mode std: ader-only task')" 3
@@ -786,7 +802,10 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","usage":{"inp
 printf '%s\n' '{"type":"session"}' > "$T/dm/sessiononly.jsonl"
 printf '%s\n' '{"type":"message_update","message":{"role":"assistant","usage":{"input":1,"output":2,"cost":{"total":0.5}}}}' > "$T/dm/updateonly.jsonl"
 printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"HTTP 400","usage":{"input":0,"output":0,"cost":{"total":0}}}}' > "$T/dm/failed.jsonl"
-for bad_log in empty noend started noagentend nocharge sessiononly updateonly failed; do
+printf '%s\n' '{"type":"message_start","message":{"role":"assistant"}}' '{"type":"message_update","usage":{"input":1,"output":2,"cost":{"total":0.5}}}' '{"type":"message_end","message":{"role":"assistant","usage":{"input":0,"output":0,"cost":{"total":0}}}}' '{"type":"turn_end"}' > "$T/dm/upd.jsonl"
+check "draht metrics: an update of 0.5 and a final usage of 0 counts 0.5 (cumulative usage, the larger of each field)" "$(node "$KIT/lib/metrics.mjs" "$T/dm/upd.jsonl" | node -e 'const r=JSON.parse(require("fs").readFileSync(0));console.log(r.costUsd,r.input,r.output)')" "0.5 1 2"
+printf '%s\n' '{"type":"message_update","usage":{"input":1,"output":2,"cost":{"total":0.5}}}' > "$T/dm/updatecut.jsonl"
+for bad_log in empty noend started noagentend nocharge sessiononly updateonly updatecut failed; do
   check "draht metrics: $bad_log log is an unknown cost (error, exit 1)" "$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" | grep -c metricsError)/$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" > /dev/null; echo $?)" "1/1"
 done
 check "draht metrics: a key twice in one record is an error" "$(node "$KIT/lib/metrics.mjs" "$T/dm/dupkey.jsonl" | grep -c metricsError)/$(node "$KIT/lib/metrics.mjs" "$T/dm/dupkey.jsonl" > /dev/null; echo $?)" "1/1"
