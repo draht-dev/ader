@@ -46,7 +46,7 @@ use std::hash::{DefaultHasher, Hasher};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -61,7 +61,7 @@ use self::graph::{address, FileEdgeKind, Graph, Reference};
 use self::script::{
     is_script, resolve, DeclaredExport, Import, Probe, Reexport, Resolution, Source as Script,
 };
-use self::worker::Pool;
+use self::worker::{Cache, Pool};
 use crate::args::{Args, Spec};
 use crate::fs::{ignore_files_are_safe, FileLimit};
 use crate::paths::Sandbox;
@@ -101,6 +101,10 @@ const KG_IGNORES: [&str; 25] = [
     "tmp",
     ".tmp",
 ];
+/// Files that may spell a name before the name guard looks for it among the files that may reach the export
+/// instead of among the files that spell it.
+const SPELLED_AT_MOST: usize = 64;
+
 const MAX_LISTED: usize = 20;
 /// Where ader keeps what its visits saw (see `Seen`), relative to the project root.
 const SEEN: &str = ".ader/code-seen.json";
@@ -409,6 +413,9 @@ struct Index {
     /// For each word that any script spells, the places in `scripts` of the files that do, ascending: the name
     /// guard looks a name up instead of reading every file for it.
     mentions: HashMap<Box<str>, Vec<usize>>,
+    /// The places in `scripts` of the files in `linkable`, and of those with a string of dots and slashes only:
+    /// who may reach any file.
+    anywhere: Vec<usize>,
     /// What each module specifier of a directory resolves to, as the statements of its files used them.
     resolved: HashMap<(String, String), Resolution>,
 }
@@ -481,6 +488,27 @@ impl Reach {
             }
         }
         bound
+    }
+
+    /// The places in `index.scripts`, ascending, of every file that `may_be_reached_by` lets through. Found from
+    /// what reaches, not by asking every file: the cost does not grow with the files that spell a name.
+    fn reaching(&self, index: &Index) -> Vec<usize> {
+        let mut found: Vec<usize> = index.anywhere.clone();
+        found.extend(self.importers.iter().filter_map(|file| index.by_file.get(file)));
+        for words in &self.stems {
+            // Files that spell every word of the stem, starting from the word that fewest files spell.
+            let lists: Option<Vec<&Vec<usize>>> =
+                words.iter().map(|w| index.mentions.get(w.as_str())).collect();
+            let Some(lists) = lists else { continue };
+            let Some(shortest) = lists.iter().min_by_key(|l| l.len()) else { continue };
+            found.extend(shortest.iter().copied().filter(|at| {
+                let source = &index.scripts[*at].1;
+                words.iter().all(|w| source.first_mention(w).is_some())
+            }));
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
     }
 
     /// Whether `other` could name the file: it is an importer, or has a statement that names no file the
@@ -590,6 +618,9 @@ struct Loaded {
     seen: Mutex<Seen>,
     /// The graph files that the last check found as the graph saw them, which a read may seal.
     clean: Mutex<BTreeSet<String>>,
+    /// Whether `sources` or `index` hold what a worker that answered wrongly made of a file: the next call forgets
+    /// it, since it says nothing of the file.
+    transient: AtomicBool,
 }
 
 /// What is not covered by the answers of a call: script files it has not seen.
@@ -814,6 +845,7 @@ impl CodeProvider {
             baseline: Mutex::new(None),
             seen: Mutex::new(self.read_seen((bytes.len() as u64, modified))),
             clean: Mutex::default(),
+            transient: AtomicBool::new(false),
         });
         *slot = Some(Arc::clone(&loaded));
         Ok(loaded)
@@ -1193,13 +1225,23 @@ impl CodeProvider {
             let mut seen = loaded.seen.lock().unwrap_or_else(PoisonError::into_inner);
             seen.record(file, bytes.len() as u64, modified, hash_of(&bytes));
         }
-        let parsed = self.parser.parse(file, &String::from_utf8_lossy(&bytes), ctx)?;
-        loaded
-            .sources
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(file.to_owned(), Arc::clone(&parsed));
-        Ok(parsed)
+        let lookup = || loaded.sources.lock().unwrap_or_else(PoisonError::into_inner).get(file).cloned();
+        let publish = |parsed: &Arc<Script>| {
+            if parsed.transient {
+                loaded.transient.store(true, Ordering::Relaxed);
+            }
+            loaded
+                .sources
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(file.to_owned(), Arc::clone(parsed));
+        };
+        self.parser.parse(
+            file,
+            &String::from_utf8_lossy(&bytes),
+            ctx,
+            &Cache { lookup: &lookup, publish: &publish },
+        )
     }
 
     /// The index over every script file of the graph, built once per graph.
@@ -1281,6 +1323,9 @@ impl CodeProvider {
         index.resolved = resolved;
         for (at, (file, source)) in index.scripts.iter().enumerate() {
             index.by_file.insert(file.clone(), at);
+            if index.linkable.contains(file) || source.has_dotted_specifier() {
+                index.anywhere.push(at);
+            }
             for word in source.words() {
                 index.mentions.entry(word.into()).or_default().push(at);
             }
@@ -1538,8 +1583,17 @@ impl CodeProvider {
             }
         }
         // A call that cannot finish this loop fails: an export it has not checked is not `unreferenced`.
+        // A name that many files spell is looked for among the files that may reach this one instead, which are
+        // few: the same files are found, in the same order.
+        let mut reaching: Option<Vec<usize>> = None;
         for name in &checked {
-            for (n, at) in index.mentions.get(*name).into_iter().flatten().enumerate() {
+            let Some(spelling) = index.mentions.get(*name) else { continue };
+            let candidates: &[usize] = if spelling.len() > SPELLED_AT_MOST {
+                reaching.get_or_insert_with(|| reach.reaching(index))
+            } else {
+                spelling
+            };
+            for (n, at) in candidates.iter().enumerate() {
                 alive(ctx, n)?;
                 let (other, source) = &index.scripts[*at];
                 if other == file || !reach.may_be_reached_by(index, other, source) {
@@ -1992,6 +2046,14 @@ impl ToolProvider for CodeProvider {
         let a = Args::parse(spec, args)?;
         let _lease = self.parser.lease();
         let loaded = self.load()?;
+        if loaded.transient.swap(false, Ordering::Relaxed) {
+            loaded
+                .sources
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|_, parsed| !parsed.transient);
+            *loaded.index.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
         let result = self.answer(spec, &a, &loaded, ctx);
         self.persist(&loaded);
         result

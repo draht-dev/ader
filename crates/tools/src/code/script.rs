@@ -186,6 +186,10 @@ pub struct Source {
     pub parse_error: bool,
     /// The parser died on this file (see `worker`), which is a parse error with a cause.
     pub crashed: bool,
+    /// The result of a worker that answered wrongly, which says nothing of the file: it is used by the call that
+    /// got it and by no other.
+    #[serde(skip)]
+    pub transient: bool,
     /// A string made of dots and slashes only (`"."`, `"../.."`): a module named by no word, which is the
     /// `index` of a directory.
     dotted: bool,

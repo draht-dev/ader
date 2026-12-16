@@ -174,9 +174,9 @@ fn r6_three_workers_dying_in_a_row_fail_the_call_with_a_typed_error_and_it_does_
     for rest in [
         "exit 1",
         "kill -9 $$",
-        // A length no answer has, and an answer that is not one.
-        "printf '\\377\\377\\377\\377\\377\\377\\377\\377'; SLEEP 5",
-        "printf '\\004\\000\\000\\000\\000\\000\\000\\000nope'; SLEEP 5",
+        // Whole headers (number 1, a hash, a length) of an answer too long and of one that is not JSON.
+        "printf '\\001\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\377\\377\\377\\377\\377\\377\\377\\377\\377'; SLEEP 5",
+        "printf '\\001\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\004\\000\\000\\000\\000\\000\\000\\000nope'; SLEEP 5",
     ] {
         let (_keep, helper) = stub(rest);
         let (host, provider) = host(dir.path(), &helper);
@@ -489,4 +489,155 @@ fn r7_a_thread_that_cannot_be_started_leaves_no_zombie_and_does_not_disable_the_
     let pid = provider.last_parser_pid().expect("a worker was started");
     assert!(gone(pid), "the worker of the failed start is still there (a zombie if /proc says Z)");
     assert_eq!(call_in(&host, 30).unwrap()["exports"].as_array().unwrap().len(), 5);
+}
+
+fn parallel_calls(host: &Arc<ToolHost>, names: &[String]) -> Vec<Result<Value, HostError>> {
+    let barrier = Arc::new(std::sync::Barrier::new(names.len()));
+    let calls: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let (host, barrier, name) = (host.clone(), barrier.clone(), name.clone());
+            thread::spawn(move || {
+                barrier.wait();
+                exports_of(&host, &name, 60)
+            })
+        })
+        .collect();
+    calls.into_iter().map(|c| c.join().unwrap()).collect()
+}
+
+#[test]
+fn r8_healthy_files_that_calls_meet_at_once_are_parsed_exactly_once() {
+    for round in 0..10 {
+        let dir = project(&small_files(40));
+        let (host, provider) = host(dir.path(), WORKER);
+        let names: Vec<String> = (0..20).map(|i| format!("f{i}.ts")).collect();
+        for result in parallel_calls(&host, &names) {
+            result.unwrap();
+        }
+        assert_eq!(provider.parser_requests(), 40, "round {round}");
+    }
+}
+
+/// A helper that is the faulty worker while `flag` exists and the real one after.
+fn flagged(flag: &Path) -> (TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("helper.sh");
+    let script = format!(
+        "#!/bin/sh\nif [ -e {} ]; then exec {FAULTY} \"$@\" duplicate; else exec {WORKER} \"$@\"; fi\n",
+        flag.display()
+    );
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    let text = path.to_str().unwrap().to_owned();
+    (dir, text)
+}
+
+#[test]
+fn r8_a_protocol_error_is_not_kept_by_any_cache() {
+    let dir = named(&[("a.ts", "a"), ("b.ts", "b"), ("c.ts", "c")]);
+    let flag_dir = tempfile::tempdir().unwrap();
+    let flag = flag_dir.path().join("faulty");
+    fs::write(&flag, "").unwrap();
+    let (_keep, helper) = flagged(&flag);
+    let (host, provider) = host(dir.path(), &helper);
+    let first = call_in(&host, 60).unwrap();
+    assert_eq!(first["uncertain"][0]["file"], "b.ts", "{first}");
+    assert_eq!(provider.parser_requests(), 3);
+    fs::remove_file(&flag).unwrap();
+    let second = call_in(&host, 60).unwrap();
+    assert!(second["uncertain"].as_array().unwrap().is_empty(), "{second}");
+    let status = |symbol: &str| {
+        second["exports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["symbol"] == symbol)
+            .map(|e| e["status"].clone())
+    };
+    assert_eq!(status("b.ts:b"), Some(json!("unreferenced")), "{second}");
+    assert_eq!(provider.parser_requests(), 4, "only the file that was not read is asked for again");
+}
+
+#[test]
+fn r8_a_duplicate_of_a_large_reply_is_found_at_once_and_does_not_block_the_pipes() {
+    // The answer for `a.ts` is large, and so is the request for `b.ts`: with the answer sent twice, both sides
+    // would be writing and neither reading.
+    let many: Vec<String> = (0..12_000).map(|i| format!("a{i} = {i}")).collect();
+    let files = vec![
+        ("a.ts".to_owned(), format!("export const {}\n", many.join(", "))),
+        ("b.ts".to_owned(), format!("export const value = 1\n// {}\n", "x".repeat(500_000))),
+    ];
+    let dir = project(&files);
+    let (_keep, helper) = faulty("duplicate");
+    let (host, provider) = host(dir.path(), &helper);
+    let started = Instant::now();
+    let result = call_in(&host, 60).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(15), "{:?}", started.elapsed());
+    assert_eq!(provider.parser_crashes(), 1);
+    assert_eq!(result["uncertain"][0]["file"], "b.ts", "{result}");
+}
+
+#[test]
+fn r8_the_third_file_that_kills_a_worker_is_remembered_too() {
+    let (_keep, helper) = faulty("marker");
+    let files: Vec<(String, String)> =
+        (0..3).map(|i| (format!("bad{i}.ts"), format!("export const value = {i} // CRASH_ME\n"))).collect();
+    let dir = project(&files);
+    let (host, provider) = host(dir.path(), &helper);
+    let err = call_in(&host, 60).unwrap_err();
+    assert_eq!(code_of(&err), "parser_failed", "{err:?}");
+    assert_eq!((provider.parser_requests(), provider.parser_crashes()), (3, 3));
+    let graph = dir.path().join(DEFAULT_CODE_GRAPH);
+    File::options().write(true).open(&graph).unwrap().set_modified(later(120)).unwrap();
+    let again = call_in(&host, 60).unwrap();
+    assert_eq!(again["uncertain"].as_array().unwrap().len(), 3, "{again}");
+    assert_eq!((provider.parser_requests(), provider.parser_crashes()), (3, 3), "nothing is sent again");
+}
+
+/// Files that all spell the same two names, which each exports.
+fn same_names(count: usize) -> TempDir {
+    let files: Vec<(String, String)> = (0..count)
+        .map(|i| {
+            (
+                format!("m{i}.ts"),
+                format!("export const value = {i}\nexport function get() {{ return value }}\n"),
+            )
+        })
+        .collect();
+    let dir = project(&files);
+    let graph = dir.path().join(DEFAULT_CODE_GRAPH);
+    let mut value: Value = serde_json::from_slice(&fs::read(&graph).unwrap()).unwrap();
+    let mut extra = Vec::new();
+    for node in value["nodes"].as_array().unwrap().iter().filter(|n| n["label"] == "value") {
+        let file = node["source_file"].as_str().unwrap().to_owned();
+        let id = format!("g_{file}");
+        extra.push((
+            json!({ "id": id, "label": "get", "source_file": file, "source_location": "L2" }),
+            json!({
+                "source": format!("f_{file}"), "target": id, "relation": "defines",
+                "source_file": file, "source_location": "L2"
+            }),
+        ));
+    }
+    for (node, edge) in extra {
+        value["nodes"].as_array_mut().unwrap().push(node);
+        value["edges"].as_array_mut().unwrap().push(edge);
+    }
+    fs::write(&graph, serde_json::to_vec(&value).unwrap()).unwrap();
+    File::options().write(true).open(&graph).unwrap().set_modified(later(60)).unwrap();
+    dir
+}
+
+#[test]
+fn r8_the_name_guard_does_not_read_every_file_that_spells_a_name_for_each_export() {
+    let dir = same_names(6000);
+    let (host, _) = host(dir.path(), WORKER);
+    call_in(&host, 300).unwrap();
+    let started = Instant::now();
+    let result = call_in(&host, 300).unwrap();
+    let took = started.elapsed();
+    println!("warm call over 6000 files that spell the same names: {took:?}");
+    assert_eq!(result["exports"].as_array().unwrap().len(), 12_000);
+    assert!(took < Duration::from_secs(10), "{took:?}");
 }
