@@ -1981,7 +1981,7 @@ fn usage_inside_the_error_counts_beside_the_outer_usage_on_http_and_stream_error
         json!({"error": {"message": "busy", "code": 503, "usage": nested}}),
     ] {
         let mock = Mock::start(vec![
-            Reply::sse(vec![data(&[event.clone()])]),
+            Reply::sse(vec![data(std::slice::from_ref(&event))]),
             Reply::sse(vec![data(&text_stream(&["ok"]))]),
         ]);
         let e = run(&mock.client(), &req).0.unwrap_err();
