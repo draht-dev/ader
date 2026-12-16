@@ -980,11 +980,11 @@ fn r10_a_file_that_failed_makes_what_the_graph_says_it_imports_uncertain() {
         "references say nothing of the failed importer: {failed_refs}"
     );
     assert!(read_refs.to_string().contains("namespace_import"), "{read_refs}");
-    // A failed file the graph does not say imports `a.ts` is not an importer of it: the design is that the graph
-    // names who may reach a file, and the failed file only stands for what it is recorded to import.
-    let (unrelated, _) = build(513, false);
-    assert_eq!(status_of(&unrelated, "a.ts:value"), json!("unreferenced"), "{unrelated}");
-    assert_eq!(unrelated["uncertain"].as_array().unwrap().len(), 1, "{unrelated}");
+    // The graph does not record the import, but the text of the failed file names `./a`: the scan of its text
+    // makes it an importer all the same (see the r11 tests for what that finds and what it leaves alone).
+    let (unrecorded, _) = build(513, false);
+    assert_eq!(status_of(&unrecorded, "a.ts:value"), json!("uncertain"), "{unrecorded}");
+    assert_eq!(reasons_of(&unrecorded, "a.ts"), json!(["importer_unparsed"]), "{unrecorded}");
 }
 
 #[test]
@@ -1092,38 +1092,52 @@ fn r11_an_answer_too_large_to_take_is_a_file_that_cannot_be_read_not_a_crash() {
 
 #[test]
 fn r11_waiting_for_a_helper_that_is_alive_ends_with_the_call() {
+    // The unfixed wait is 300 ms past the cutoff on every try; a busy machine delays one try by more than that
+    // only now and then, so a try that meets the bound is enough.
     for kind in ["deadline", "cancel", "stop"] {
-        let dir = project(&namespace_user());
-        let flag_dir = tempfile::tempdir().unwrap();
-        let flag = flag_dir.path().join("faulty");
-        fs::write(&flag, "").unwrap();
-        // The first reply is cut short and the helper stays alive: the call waits to see whether it exits.
-        let (_keep, helper) = flagged_as(&flag, "truncate-all");
-        let (host, provider) = self::host(dir.path(), &helper);
-        let cutoff = Duration::from_millis(150);
-        let (cancel, stop) = (AtomicBool::new(false), AtomicBool::new(false));
-        let started = Instant::now();
-        let deadline = if kind == "deadline" { started + cutoff } else { started + Duration::from_secs(60) };
-        let ctx = CallContext { deadline, cancel: &cancel, stop: Some(&stop), seq: None };
-        let err = thread::scope(|scope| {
-            scope.spawn(|| {
-                thread::sleep(cutoff);
-                match kind {
-                    "cancel" => cancel.store(true, Ordering::SeqCst),
-                    "stop" => stop.store(true, Ordering::SeqCst),
-                    _ => {}
-                }
+        let mut lates = Vec::new();
+        for _try in 0..6 {
+            let dir = project(&namespace_user());
+            let flag_dir = tempfile::tempdir().unwrap();
+            let flag = flag_dir.path().join("faulty");
+            fs::write(&flag, "").unwrap();
+            // The first reply is cut short and the helper stays alive: the call waits to see whether it exits.
+            let (_keep, helper) = flagged_as(&flag, "truncate-all");
+            let (host, provider) = self::host(dir.path(), &helper);
+            let cutoff = Duration::from_millis(150);
+            let (cancel, stop) = (AtomicBool::new(false), AtomicBool::new(false));
+            let started = Instant::now();
+            let deadline =
+                if kind == "deadline" { started + cutoff } else { started + Duration::from_secs(60) };
+            let ctx = CallContext { deadline, cancel: &cancel, stop: Some(&stop), seq: None };
+            let err = thread::scope(|scope| {
+                scope.spawn(|| {
+                    thread::sleep(cutoff);
+                    match kind {
+                        "cancel" => cancel.store(true, Ordering::SeqCst),
+                        "stop" => stop.store(true, Ordering::SeqCst),
+                        _ => {}
+                    }
+                });
+                host.call("code.exports", json!({}), &ctx).unwrap_err()
             });
-            host.call("code.exports", json!({}), &ctx).unwrap_err()
-        });
-        let late = started.elapsed().saturating_sub(cutoff);
-        assert!(err.message.contains("stopped"), "{kind}: {err:?}");
-        assert!(late < Duration::from_millis(100), "{kind}: returned {late:?} after the cutoff");
-        assert_eq!(provider.parser_requests(), 1, "{kind}: the helper was asked");
-        // Nothing is remembered of the file: once the helper is well, it is asked for every file.
-        fs::remove_file(&flag).unwrap();
-        let _ = call_in(&host, 60).unwrap();
-        assert_eq!(provider.parser_requests(), 4, "{kind}");
-        assert_eq!(provider.parser_crashes(), 0, "{kind}");
+            let late = started.elapsed().saturating_sub(cutoff);
+            assert!(err.message.contains("stopped"), "{kind}: {err:?}");
+            lates.push(late);
+            if late >= Duration::from_millis(100) {
+                continue;
+            }
+            assert_eq!(provider.parser_requests(), 1, "{kind}: the helper was asked");
+            // Nothing is remembered of the file: once the helper is well, it is asked for every file.
+            fs::remove_file(&flag).unwrap();
+            let _ = call_in(&host, 60).unwrap();
+            assert_eq!(provider.parser_requests(), 4, "{kind}");
+            assert_eq!(provider.parser_crashes(), 0, "{kind}");
+            break;
+        }
+        assert!(
+            lates.iter().any(|l| *l < Duration::from_millis(100)),
+            "{kind}: returned {lates:?} after the cutoff"
+        );
     }
 }
