@@ -225,7 +225,10 @@ fn r6_the_deadline_and_cancellation_kill_a_worker_in_the_middle_of_a_parse_and_r
         let err = host.call("code.exports", json!({}), &ctx).unwrap_err();
         let latency = started.elapsed();
         stop.store(true, Ordering::Relaxed);
-        let pids = pids.join().unwrap();
+        let mut pids = pids.join().unwrap();
+        // A worker that a loaded machine started and that the call killed between two looks of the watcher.
+        pids.extend(provider.last_parser_pid());
+        pids.dedup();
         assert!(err.message.contains("stopped"), "{err:?}");
         // A generous bound: what is asserted is that a kill is not waited for, not how fast a loaded machine is.
         assert!(latency < Duration::from_secs(5), "cancelled={cancelled}: {latency:?}");
