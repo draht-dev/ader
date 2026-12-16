@@ -1129,7 +1129,7 @@ fn a_name_only_fragment_and_its_object_arguments_are_one_call() {
 #[test]
 fn a_made_up_id_never_repeats_one_in_the_conversation() {
     let ev = vec![
-        chunk(call_fragment(0, Some("call_ader_1"), Some("codemode"), "{}"), None),
+        fragment_of(Some("call_ader_1"), Some("codemode"), "{}"),
         json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"function": {"name": "codemode", "arguments": {}}}]}}]}),
         chunk(json!({}), Some("tool_calls")),
     ];
@@ -1239,18 +1239,15 @@ fn a_stream_that_breaks_after_output_and_before_usage_is_billed_with_unknown_amo
 }
 
 #[test]
-fn an_index_that_arrives_after_the_id_keeps_one_call() {
+fn an_index_that_arrives_after_the_id_is_refused() {
     let first = chunk(
         json!({"tool_calls": [{"id": "c1", "function": {"name": "codemode", "arguments": "{\"code\":"}}]}),
         None,
     );
     let second =
         chunk(json!({"tool_calls": [{"id": "c1", "index": 0, "function": {"arguments": "\"x\"}"}}]}), None);
-    let mock = one_stream(vec![first, second, chunk(json!({}), Some("tool_calls"))]);
-    let r = run(&mock.client(), &request()).0.unwrap();
-    assert_eq!(r.tool_uses.len(), 1, "{:?}", r.tool_uses);
-    assert_eq!(r.tool_uses[0].input, json!({"code": "x"}));
-    assert!(r.tool_uses[0].invalid.is_none());
+    let e = refused(vec![first, second, chunk(json!({}), Some("tool_calls"))]);
+    assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("cannot be placed")), "{e:?}");
 }
 
 #[test]
@@ -1410,16 +1407,13 @@ fn a_repeated_complete_call_makes_the_whole_turn_an_error() {
 }
 
 #[test]
-fn an_index_that_follows_the_id_without_repeating_it_continues_the_call() {
+fn an_index_that_follows_the_id_is_refused_and_indexed_calls_interleave() {
     let events = vec![
         fragment_of(Some("a"), Some("codemode"), ""),
         chunk(call_fragment(0, None, None, "{\"code\":\"1\"}"), None),
         chunk(json!({}), Some("tool_calls")),
     ];
-    let r = run(&one_stream(events).client(), &request()).0.unwrap();
-    assert_eq!(r.tool_uses.len(), 1, "{:?}", r.tool_uses);
-    assert_eq!((r.tool_uses[0].id.as_str(), &r.tool_uses[0].input["code"]), ("a", &json!("1")));
-    assert!(r.tool_uses[0].invalid.is_none());
+    assert!(matches!(refused(events).kind(), LlmError::Stream(m) if m.contains("cannot be placed")));
     // Control: indexed calls interleaved, with and without the id repeated.
     let events = vec![
         chunk(call_fragment(0, Some("a"), Some("codemode"), "{\"code\":"), None),
@@ -1524,8 +1518,15 @@ fn a_call_that_is_complete_never_takes_a_second_payload_whatever_its_index() {
         events.push(chunk(tail[0].clone(), None));
         events.push(chunk(json!({}), Some("tool_calls")));
         let e = run(&one_stream(events).client(), &request()).0.unwrap_err();
-        assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("same id or index")), "{e:?}");
+        assert!(
+            matches!(e.kind(), LlmError::Stream(m) if m.contains("same id or index") || m.contains("cannot be placed")),
+            "{e:?}"
+        );
     }
+}
+
+fn refused(events: Vec<Value>) -> LlmError {
+    run(&one_stream(events).client(), &request()).0.unwrap_err()
 }
 
 fn fragment_delta(id: Option<&str>, name: Option<&str>, args: &str) -> Value {
@@ -1540,36 +1541,29 @@ fn fragment_delta(id: Option<&str>, name: Option<&str>, args: &str) -> Value {
 }
 
 #[test]
-fn a_late_index_with_the_function_name_repeated_continues_the_open_call() {
-    let events = vec![
-        fragment_of(Some("a"), Some("codemode"), ""),
-        chunk(call_fragment(0, None, Some("codemode"), "{\"code\":\"1\"}"), None),
-        chunk(json!({}), Some("tool_calls")),
-    ];
-    let r = run(&one_stream(events).client(), &request()).0.unwrap();
-    assert_eq!(r.tool_uses.len(), 1, "{:?}", r.tool_uses);
-    assert_eq!((r.tool_uses[0].id.as_str(), &r.tool_uses[0].input["code"]), ("a", &json!("1")));
-    assert!(r.tool_uses[0].invalid.is_none());
-    // A different name is another call.
-    let events = vec![
-        fragment_of(Some("a"), Some("codemode"), ""),
-        chunk(call_fragment(0, None, Some("other"), "{}"), None),
-        chunk(json!({}), Some("tool_calls")),
-    ];
-    assert_eq!(run(&one_stream(events).client(), &request()).0.unwrap().tool_uses.len(), 2);
+fn an_index_that_arrives_late_never_binds_to_an_earlier_id_only_call() {
+    // Some fragments with an index and some without: no late pairing, the turn is refused.
+    for name in ["codemode", "other"] {
+        let events = vec![
+            fragment_of(Some("a"), Some("codemode"), ""),
+            chunk(call_fragment(0, None, Some(name), "{\"code\":\"1\"}"), None),
+            chunk(json!({}), Some("tool_calls")),
+        ];
+        let e = refused(events);
+        assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("cannot be placed")), "{e:?}");
+    }
 }
 
 #[test]
-fn the_argument_prefix_of_an_indexed_call_does_not_attach_to_a_complete_one() {
+fn indexed_and_id_only_calls_in_one_turn_are_refused_so_nothing_runs() {
     let events = vec![
         fragment_of(Some("a"), Some("codemode"), "{\"code\":\"1\"}"),
         chunk(call_fragment(1, None, None, "{\"code\":"), None),
         chunk(call_fragment(1, Some("b"), Some("codemode"), "\"2\"}"), None),
         chunk(json!({}), Some("tool_calls")),
     ];
-    let r = run(&one_stream(events).client(), &request()).0.unwrap();
-    let got: Vec<_> = r.tool_uses.iter().map(|t| (t.id.as_str(), t.input["code"].as_str())).collect();
-    assert_eq!(got, [("a", Some("1")), ("b", Some("2"))]);
+    let e = refused(events);
+    assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("cannot be placed")), "{e:?}");
 }
 
 #[test]
@@ -1667,11 +1661,11 @@ fn a_tool_call_after_the_finish_reason_fails_the_turn_and_the_usage_is_still_boo
 }
 
 #[test]
-fn an_unfinished_call_and_the_named_prefix_of_an_indexed_one_stay_two_calls() {
+fn an_unfinished_call_and_the_named_prefix_of_another_stay_two_calls_when_all_are_indexed() {
     let events = vec![
-        fragment_of(Some("a"), Some("codemode"), "{\"code\":"),
+        chunk(call_fragment(0, Some("a"), Some("codemode"), "{\"code\":"), None),
         chunk(call_fragment(1, None, Some("codemode"), "{\"code\":"), None),
-        fragment_of(Some("a"), None, "\"42\"}"),
+        chunk(call_fragment(0, None, None, "\"42\"}"), None),
         chunk(call_fragment(1, Some("b"), None, "\"43\"}"), None),
         chunk(json!({}), Some("tool_calls")),
     ];
@@ -1681,18 +1675,26 @@ fn an_unfinished_call_and_the_named_prefix_of_an_indexed_one_stay_two_calls() {
 }
 
 #[test]
-fn an_empty_indexed_continuation_of_a_complete_call_is_no_second_call() {
+fn an_empty_continuation_of_a_complete_call_is_no_second_call_and_a_mixed_one_is_refused() {
+    // All indexed, the id repeated or not: one call.
     for continuation in
         [chunk(call_fragment(0, None, None, ""), None), chunk(call_fragment(0, Some("a"), None, ""), None)]
     {
         let events = vec![
-            fragment_of(Some("a"), Some("codemode"), "{\"code\":\"42\"}"),
+            chunk(call_fragment(0, Some("a"), Some("codemode"), "{\"code\":\"42\"}"), None),
             continuation,
             chunk(json!({}), Some("tool_calls")),
         ];
         let r = run(&one_stream(events).client(), &request()).0.unwrap();
         assert_eq!(codes(&r), [Some("42")]);
     }
+    // An id-only call followed by an indexed continuation: refused.
+    let events = vec![
+        fragment_of(Some("a"), Some("codemode"), "{\"code\":\"42\"}"),
+        chunk(call_fragment(0, None, None, ""), None),
+        chunk(json!({}), Some("tool_calls")),
+    ];
+    assert!(matches!(refused(events).kind(), LlmError::Stream(m) if m.contains("cannot be placed")));
 }
 
 #[test]
@@ -1898,4 +1900,39 @@ fn a_plain_text_error_body_of_exactly_the_capture_limit_is_whole() {
 fn overload_and_rate_limit_diagnostics_keep_their_status() {
     assert_eq!(LlmError::Overloaded { status: 503 }.to_string(), "API overloaded (HTTP 503)");
     assert!(LlmError::RateLimited { retry_after: None }.to_string().contains("HTTP 429"));
+}
+
+#[test]
+fn a_scalar_before_an_object_is_two_values_and_the_other_call_does_not_run() {
+    for first in ["true ", "null", "123", "\"x\""] {
+        let events = vec![
+            chunk(call_fragment(0, Some("a"), Some("codemode"), first), None),
+            chunk(call_fragment(0, None, None, "{\"code\":\"return 42\"}"), None),
+            chunk(
+                call_fragment(1, Some("c"), Some("codemode"), "{\"code\":\"return 44\"}"),
+                Some("tool_calls"),
+            ),
+        ];
+        let e = refused(events);
+        assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("same id or index")), "{first:?} {e:?}");
+    }
+}
+
+#[test]
+fn keyless_pieces_keep_a_space_between_them() {
+    let piece = |name: Option<&str>, args: &str| {
+        let mut f = json!({"function": {"arguments": args}});
+        if let Some(n) = name {
+            f["function"]["name"] = json!(n);
+        }
+        chunk(json!({"tool_calls": [f]}), None)
+    };
+    let events = vec![
+        piece(Some("codemode"), "{\"code\":\"return 'a"),
+        piece(None, " "),
+        piece(None, "b'\"}"),
+        chunk(json!({}), Some("tool_calls")),
+    ];
+    let r = run(&one_stream(events).client(), &request()).0.unwrap();
+    assert_eq!(codes(&r), [Some("return 'a b'")]);
 }

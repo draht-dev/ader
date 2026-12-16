@@ -528,6 +528,7 @@ impl Accumulator {
             .filter(|n| !n.is_empty())
             .map(str::to_owned);
         // A few servers send the finished arguments as an object, not as JSON text.
+        let args_present = !matches!(function.and_then(|x| x.get("arguments")), None | Some(Value::Null));
         let args = match function.and_then(|x| x.get("arguments")) {
             None | Some(Value::Null) => String::new(),
             Some(Value::String(s)) => s.clone(),
@@ -552,7 +553,14 @@ impl Accumulator {
         if !args.is_empty() {
             sink.emit(StreamEvent::ToolInputDelta(&args));
         }
-        self.fragments.push(Fragment { index, id, name, args, after_finish: self.finish.is_some() });
+        self.fragments.push(Fragment {
+            index,
+            id,
+            name,
+            args,
+            args_present,
+            after_finish: self.finish.is_some(),
+        });
     }
 
     /// Before any output the error may be transient and retryable, so classify it like an
