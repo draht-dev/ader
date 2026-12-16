@@ -1161,12 +1161,13 @@ fn r12_a_package_subpath_of_any_length_up_to_the_bound_is_found_in_a_failed_file
     }
 }
 
-/// The helper `die_on_gate` makes: a reply cut short, and an exit with a failure once `gate` exists.
-fn gated(flag: &Path, gate: &Path) -> (TempDir, String) {
+/// A helper that is the faulty worker in `mode` (`die-on-gate`, `hello-on-gate`) while `flag` exists, with `gate` as
+/// the file it waits for.
+fn gated(flag: &Path, gate: &Path, mode: &str) -> (TempDir, String) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("helper.sh");
     let script = format!(
-        "#!/bin/sh\nif [ -e {} ]; then exec {FAULTY} \"$@\" die-on-gate {}; else exec {WORKER} \"$@\"; fi\n",
+        "#!/bin/sh\nif [ -e {} ]; then exec {FAULTY} \"$@\" {mode} {}; else exec {WORKER} \"$@\"; fi\n",
         flag.display(),
         gate.display()
     );
@@ -1176,43 +1177,163 @@ fn gated(flag: &Path, gate: &Path) -> (TempDir, String) {
     (dir, text)
 }
 
+/// Waits until `ready` holds, for at most five seconds; `false` when it did not.
+fn within_five_seconds(ready: impl Fn() -> bool) -> bool {
+    let until = Instant::now() + Duration::from_secs(5);
+    while !ready() {
+        if Instant::now() >= until {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+/// Stops the call the way `kind` says, once the helper is at its gate and `ready` says so, and only then opens
+/// the gate. Returns whether the helper was ready and the gate was opened after the stop.
+fn stop_then_open(
+    kind: &str,
+    (cancel, stop): (&AtomicBool, &AtomicBool),
+    deadline: Instant,
+    gate: &Path,
+    ready: impl Fn() -> bool,
+) -> bool {
+    if !within_five_seconds(ready) {
+        // Let the call end whatever happens, so that the test fails and does not hang.
+        cancel.store(true, Ordering::SeqCst);
+        return false;
+    }
+    match kind {
+        "cancel" => cancel.store(true, Ordering::SeqCst),
+        "stop" => stop.store(true, Ordering::SeqCst),
+        _ => thread::sleep(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(5)),
+    }
+    fs::write(gate, "").unwrap();
+    true
+}
+
 #[test]
 fn r12_an_exit_that_comes_after_the_call_was_stopped_is_not_the_files() {
+    // A few rounds each: the helper's exit has to reach the classification before the call's own tick sees it
+    // stopped, which it nearly always does and which nothing in the call can wait for.
+    for (kind, rounds) in [("deadline", 2), ("cancel", 3), ("stop", 3)] {
+        for round in 0..rounds {
+            let dir = project(&namespace_user());
+            let flag_dir = tempfile::tempdir().unwrap();
+            let flag = flag_dir.path().join("faulty");
+            let gate = flag_dir.path().join("gate");
+            fs::write(&flag, "").unwrap();
+            let (_keep, helper) = gated(&flag, &gate, "die-on-gate");
+            let (host, provider) = self::host(dir.path(), &helper);
+            let (cancel, stop) = (AtomicBool::new(false), AtomicBool::new(false));
+            let started = Instant::now();
+            // The deadline is far enough for the helper to start and be asked, whatever the machine is doing.
+            let deadline = if kind == "deadline" {
+                started + Duration::from_secs(1)
+            } else {
+                started + Duration::from_secs(60)
+            };
+            let ctx = CallContext { deadline, cancel: &cancel, stop: Some(&stop), seq: None };
+            let (err, opened) = thread::scope(|scope| {
+                let opener = scope.spawn(|| {
+                    stop_then_open(kind, (&cancel, &stop), deadline, &gate, || provider.parser_requests() > 0)
+                });
+                let err = host.call("code.exports", json!({}), &ctx).unwrap_err();
+                (err, opener.join().unwrap())
+            });
+            assert!(opened, "{kind} {round}: the helper was not asked in time");
+            assert!(err.message.contains("stopped"), "{kind} {round}: {err:?}");
+            assert_eq!(provider.parser_requests(), 1, "{kind} {round}");
+            fs::remove_file(&flag).unwrap();
+            let _ = call_in(&host, 60).unwrap();
+            assert_eq!(
+                provider.parser_requests(),
+                4,
+                "{kind} {round}: the file was remembered as one that kills"
+            );
+        }
+    }
+}
+
+#[test]
+fn r13_a_call_that_ends_while_the_helper_starts_sends_it_no_request() {
     for kind in ["deadline", "cancel", "stop"] {
         let dir = project(&namespace_user());
         let flag_dir = tempfile::tempdir().unwrap();
         let flag = flag_dir.path().join("faulty");
         let gate = flag_dir.path().join("gate");
         fs::write(&flag, "").unwrap();
-        let (_keep, helper) = gated(&flag, &gate);
+        let (_keep, helper) = gated(&flag, &gate, "hello-on-gate");
         let (host, provider) = self::host(dir.path(), &helper);
         let (cancel, stop) = (AtomicBool::new(false), AtomicBool::new(false));
-        let cutoff = Duration::from_millis(100);
-        let started = Instant::now();
-        let deadline = if kind == "deadline" { started + cutoff } else { started + Duration::from_secs(60) };
+        let deadline = Instant::now() + Duration::from_secs(if kind == "deadline" { 1 } else { 60 });
         let ctx = CallContext { deadline, cancel: &cancel, stop: Some(&stop), seq: None };
-        let err = thread::scope(|scope| {
-            scope.spawn(|| {
-                // The request is out and the helper is waiting at the gate; the call is stopped first, and only
-                // then does the helper exit with a failure, the same instant for the call as its own stop.
-                while provider.parser_requests() == 0 {
-                    thread::sleep(Duration::from_millis(1));
-                }
-                match kind {
-                    "cancel" => cancel.store(true, Ordering::SeqCst),
-                    "stop" => stop.store(true, Ordering::SeqCst),
-                    _ => thread::sleep(
-                        deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(5),
-                    ),
-                }
-                fs::write(&gate, "").unwrap();
+        let (err, opened) = thread::scope(|scope| {
+            let opener = scope.spawn(|| {
+                stop_then_open(kind, (&cancel, &stop), deadline, &gate, || {
+                    provider.last_parser_pid().is_some()
+                })
             });
-            host.call("code.exports", json!({}), &ctx).unwrap_err()
+            let err = host.call("code.exports", json!({}), &ctx).unwrap_err();
+            (err, opener.join().unwrap())
         });
+        assert!(opened, "{kind}: no helper was started in time");
         assert!(err.message.contains("stopped"), "{kind}: {err:?}");
-        assert_eq!(provider.parser_requests(), 1, "{kind}");
-        fs::remove_file(&flag).unwrap();
-        let _ = call_in(&host, 60).unwrap();
-        assert_eq!(provider.parser_requests(), 4, "{kind}: the file was remembered as one that kills");
+        assert_eq!(provider.parser_requests(), 0, "{kind}: a request went to a helper nobody waits for");
+    }
+}
+
+/// `code.exports` of a project whose `b.ts` is unreadable and holds `body`.
+fn failed_b(body: &str) -> Value {
+    exports_with_failed_b(body, None)
+}
+
+#[test]
+fn r13_a_file_the_scan_cannot_take_in_whole_leaves_what_it_may_import_uncertain() {
+    let statements = |count: usize| (0..count).map(|i| format!("'p{i}';\n")).collect::<String>();
+    let import_a =
+        "const ns = await import('./a', {with:{}}); console.log(Object.values(ns)); export const other = 1;";
+    // Under the limit, the import is found.
+    let below = failed_b(&format!("{}{import_a}", statements(4000)));
+    assert_eq!(reasons_of(&below, "a.ts"), json!(["importer_unparsed"]), "{below}");
+    // At the limit, a long package string takes the last slot and the import does not fit: the scan says so.
+    let long = format!("'foo/{}';\n", "x".repeat(211));
+    let full = failed_b(&format!("{}{long}{import_a}", statements(4095)));
+    assert_eq!(status_of(&full, "a.ts:value"), json!("uncertain"), "{full}");
+    assert!(reasons_of(&full, "a.ts").to_string().contains("importer_unscanned"), "{full}");
+    // And a file with nothing to name that is not saturated leaves the other files alone.
+    let calm = failed_b("const s = 'left-pad'");
+    assert_eq!(status_of(&calm, "a.ts:value"), json!("unreferenced"), "{calm}");
+}
+
+#[test]
+fn r13_a_string_too_long_to_be_a_specifier_makes_the_failed_file_uncertain() {
+    for (length, found) in
+        [(512usize, "importer_unparsed"), (513, "importer_unscanned"), (514, "importer_unscanned")]
+    {
+        // Segments of `./` and, for an even length, one doubled slash: all of them mean the same file.
+        let path = if length % 2 == 1 {
+            format!("{}a", "./".repeat((length - 1) / 2))
+        } else {
+            format!("{}/a", "./".repeat((length - 2) / 2))
+        };
+        assert_eq!(path.len(), length);
+        let result = failed_b(&format!("const ns = await import('{path}', {{with:{{}}}}); console.log(ns)"));
+        assert_eq!(status_of(&result, "a.ts:value"), json!("uncertain"), "{length}: {result}");
+        assert!(reasons_of(&result, "a.ts").to_string().contains(found), "{length}: {result}");
+    }
+    // The same for a package name of the project.
+    for length in [512usize, 513, 514] {
+        let dir = named(&[("a.ts", "value"), ("b.ts", "other")]);
+        fs::write(dir.path().join("package.json"), r#"{ "name": "@pkg/lib" }"#).unwrap();
+        let spec = format!("@pkg/lib/{}", "x".repeat(length - "@pkg/lib/".len()));
+        fs::write(
+            dir.path().join("b.ts"),
+            format!("import x from \"{spec}\"\nconsole.log(value)\n// {}\n", "(".repeat(513)),
+        )
+        .unwrap();
+        let (host, _) = self::host(dir.path(), WORKER);
+        let result = call_in(&host, 60).unwrap();
+        assert_eq!(status_of(&result, "a.ts:value"), json!("uncertain"), "{length}: {result}");
     }
 }

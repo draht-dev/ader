@@ -183,6 +183,7 @@ pub fn register(builder: &mut CatalogBuilder) {
                             "namespace_import",
                             "unresolved_import",
                             "importer_unparsed",
+                            "importer_unscanned",
                             "name_mentioned",
                             "coverage_incomplete",
                             "unparsed_exports",
@@ -402,6 +403,9 @@ struct Index {
     /// For each file, the files among `unparsed` whose text names it in a string that resolves to it, though the
     /// graph records no such import (see `Source::specifiers`).
     guessed: BTreeMap<String, BTreeSet<String>>,
+    /// Files among `unparsed` whose text the scan could not take in whole (see `Source::specifiers_incomplete`):
+    /// each may import any file.
+    unscanned: BTreeSet<String>,
     /// Statements of a package or alias that could be a file of the project: `(file, line)`.
     maybe_project: Vec<(String, u32)>,
     /// Statements of a package that no manifest or config here names a file of the project by: `(file, line)`.
@@ -1370,6 +1374,9 @@ impl CodeProvider {
             let dir = file.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
             if source.parse_error {
                 index.unparsed.insert(file.clone());
+                if source.specifiers_incomplete {
+                    index.unscanned.insert(file.clone());
+                }
                 // What the graph never recorded: a file the parser rejected may import anything its text names.
                 for spec in &source.specifiers {
                     let found = resolved
@@ -1519,6 +1526,9 @@ impl CodeProvider {
             }
             for importer in index.guessed.get(target).into_iter().flatten().filter(|i| *i != target) {
                 found.entry(importer.clone()).or_default().insert("importer_unparsed");
+            }
+            for importer in index.unscanned.iter().filter(|i| *i != target) {
+                found.entry(importer.clone()).or_default().insert("importer_unscanned");
             }
             for (importer, usage) in index.uses_of(target) {
                 match usage {

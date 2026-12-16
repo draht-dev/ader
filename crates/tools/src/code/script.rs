@@ -190,6 +190,10 @@ pub struct Source {
     /// found without the parser (see [`scan_specifiers`]). Filled by [`Source::complete`].
     #[serde(skip)]
     pub specifiers: Vec<Box<str>>,
+    /// The scan could not see all the file may name: it kept as many specifiers as it takes, or met a string
+    /// longer than a specifier may be. The file may import anything.
+    #[serde(skip)]
+    pub specifiers_incomplete: bool,
     /// The result of a worker that answered wrongly, which says nothing of the file: it is used by the call that
     /// got it and by no other.
     #[serde(skip)]
@@ -423,7 +427,7 @@ impl Source {
         }
         self.words = words;
         if self.parse_error {
-            self.specifiers = scan_specifiers(text);
+            (self.specifiers, self.specifiers_incomplete) = scan_specifiers(text);
         }
     }
 
@@ -835,7 +839,17 @@ const MAX_SPECIFIERS: usize = 4096;
 /// a template; a string ends at the same quote, at a line end or a backslash (not read), or after [`MAX_SPECIFIER`]
 /// bytes. Work is at most that many bytes per quote, and nothing recurses. A specifier written
 /// with an escape is not found.
-fn scan_specifiers(text: &str) -> Vec<Box<str>> {
+///
+/// What the scan cannot take in is not skipped: the flag it returns says that it saw more than it kept (more
+/// than [`MAX_SPECIFIERS`] distinct strings) or a string too long to be a specifier ([`MAX_SPECIFIER`] bytes
+/// without a closing quote or a line end, counting only a quote that is not the end of a string before it on
+/// the line), and the file is then taken to import anything. Quotes that pair wrongly (an apostrophe in a comment)
+/// can hide a long string from this, which is the one case the flag does not cover.
+fn scan_specifiers(text: &str) -> (Vec<Box<str>>, bool) {
+    let mut incomplete = false;
+    // Where the last string that was closed ends: a quote before it is a closing quote or inside that string, and
+    // what follows it is code, which may run long without being a string.
+    let mut closed_until = 0;
     let bytes = text.as_bytes();
     let mut seen: HashSet<&str> = HashSet::new();
     let mut found: Vec<Box<str>> = Vec::new();
@@ -845,17 +859,29 @@ fn scan_specifiers(text: &str) -> Vec<Box<str>> {
         }
         let from = open + 1;
         let room = &bytes[from..bytes.len().min(from + MAX_SPECIFIER + 1)];
-        let Some(len) = room.iter().position(|&b| b == quote || b == b'\n' || b == b'\\') else { continue };
+        let Some(len) = room.iter().position(|&b| b == quote || b == b'\n' || b == b'\\') else {
+            // No end within reach: a string too long to be a specifier, or a quote that opens nothing.
+            incomplete |= open >= closed_until && room.len() > MAX_SPECIFIER;
+            continue;
+        };
+        if room[len] == quote && open >= closed_until {
+            closed_until = from + len + 1;
+        }
         if room[len] != quote || len == 0 {
             continue;
         }
         // Both ends are ASCII quotes, so the slice is on character boundaries.
         let spec = &text[from..from + len];
-        if specifier_like(spec) && found.len() < MAX_SPECIFIERS && seen.insert(spec) {
-            found.push(spec.into());
+        if specifier_like(spec) && !seen.contains(spec) {
+            if found.len() >= MAX_SPECIFIERS {
+                incomplete = true;
+            } else {
+                seen.insert(spec);
+                found.push(spec.into());
+            }
         }
     }
-    found
+    (found, incomplete)
 }
 
 /// The longest name of a package (npm's limit); a subpath after it is bounded by [`MAX_SPECIFIER`] only.
@@ -866,11 +892,14 @@ fn specifier_like(spec: &str) -> bool {
     if relative {
         return true;
     }
-    let mut segments = spec.splitn(if spec.starts_with('@') { 3 } else { 2 }, '/');
-    let name_len: usize =
-        segments.by_ref().take(if spec.starts_with('@') { 2 } else { 1 }).map(str::len).sum();
+    // The name is `scope/name` for a scope, with its slash, and the first segment otherwise.
+    let name = if spec.starts_with('@') {
+        spec.match_indices('/').nth(1).map_or(spec, |(end, _)| &spec[..end])
+    } else {
+        spec.split('/').next().unwrap_or(spec)
+    };
     spec.len() <= MAX_SPECIFIER
-        && name_len <= MAX_PACKAGE_NAME
+        && name.len() <= MAX_PACKAGE_NAME
         && spec.starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '@' | '#' | '~' | '$'))
         && spec.chars().all(|c| {
             c.is_ascii_alphanumeric() || matches!(c, '@' | '#' | '~' | '$' | '/' | '.' | '_' | '-' | ':')
@@ -983,6 +1012,36 @@ pub fn resolve(from_file: &str, spec: &str, probe: &mut dyn FnMut(&str) -> Probe
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_package_name_is_counted_with_its_scope_and_its_slash() {
+        let scoped = |name: usize| format!("@x/{}", "q".repeat(name - 3));
+        assert!(specifier_like(&scoped(214)));
+        assert!(!specifier_like(&scoped(215)));
+        assert!(!specifier_like(&scoped(216)));
+        // The subpath is bounded by the specifier, not by the package name.
+        assert!(specifier_like(&format!("{}/{}", scoped(214), "p".repeat(200))));
+        assert!(specifier_like(&"q".repeat(214)) && !specifier_like(&"q".repeat(215)));
+    }
+
+    #[test]
+    fn the_scan_says_when_it_could_not_see_everything() {
+        let (found, incomplete) = scan_specifiers("import('./a'); 'b'");
+        assert_eq!((found.len(), incomplete), (2, false));
+        let (_, incomplete) = scan_specifiers(&format!("'{}'", "x".repeat(512)));
+        assert!(!incomplete);
+        let (_, incomplete) = scan_specifiers(&format!("'{}'", "x".repeat(513)));
+        assert!(incomplete);
+        let many: String = (0..=MAX_SPECIFIERS).map(|i| format!("'p{i}';")).collect();
+        let (found, incomplete) = scan_specifiers(&many);
+        assert_eq!((found.len(), incomplete), (MAX_SPECIFIERS, true));
+        // A quote that opens nothing before the line ends is no string; one with a long line after it cannot be told
+        // from a long string, and counts as one. A short line does not.
+        let (_, incomplete) = scan_specifiers(&format!("don't {}\n", "x".repeat(100)));
+        assert!(!incomplete);
+        let (_, incomplete) = scan_specifiers(&format!("don't {}\n", "x".repeat(2000)));
+        assert!(incomplete);
+    }
+
     use super::*;
 
     fn parse(text: &str) -> Source {

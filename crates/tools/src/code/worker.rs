@@ -91,6 +91,8 @@ enum Fault {
     CloseInput,
     /// After one good answer, the process exits successfully.
     ExitClean,
+    /// The greeting is sent only when the file that `sleeper` names (here, the gate) exists.
+    HelloOnGate,
     /// After the first request, half of the reply is sent, and the process waits for the file that `sleeper` names
     /// (here, the gate) and then exits with a failure.
     DieOnGate,
@@ -119,6 +121,7 @@ where
         Some("badjson") => Fault::BadJson,
         Some("oversized") => Fault::Oversized,
         Some("tiny") => Fault::Tiny,
+        Some("hello-on-gate") => Fault::HelloOnGate,
         Some("die-on-gate") => Fault::DieOnGate,
         Some("truncate") => Fault::Truncate,
         Some("truncate-all") => Fault::TruncateAll,
@@ -156,6 +159,9 @@ fn linger(sleeper: &Option<PathBuf>, input: Stdio, output: Stdio) {
 fn serve(fault: Fault, sleeper: Option<PathBuf>) -> bool {
     let mut input = BufReader::new(io::stdin().lock());
     let mut output = BufWriter::new(io::stdout().lock());
+    while fault == Fault::HelloOnGate && !sleeper.as_ref().is_some_and(|gate| gate.exists()) {
+        thread::sleep(Duration::from_millis(1));
+    }
     if output.write_all(HELLO).and_then(|()| output.flush()).is_err() {
         return false;
     }
@@ -535,11 +541,6 @@ impl Worker {
         let until = (Instant::now() + Duration::from_millis(300)).min(ctx.deadline);
         let mut exited = None;
         loop {
-            // First: once the call is over, an exit seen now may be the one the call caused by being cancelled, and
-            // says nothing of the file.
-            if ctx.is_cancelled() || Instant::now() >= ctx.deadline {
-                return Err(stopped());
-            }
             if exited.is_none() {
                 exited = self.child.try_wait().ok().flatten();
             }
@@ -547,11 +548,16 @@ impl Worker {
             if exited.is_some() && (written || self.failed.load(Ordering::Relaxed)) {
                 break;
             }
+            if ctx.is_cancelled() || Instant::now() >= ctx.deadline {
+                return Err(stopped());
+            }
             if Instant::now() >= until {
                 break;
             }
             thread::sleep(Duration::from_millis(2));
         }
+        // Once the call is over, an exit that was seen may be the one its own stop caused, and says nothing of
+        // the file; this is the only check for an exit that was seen before the loop looked at the call.
         if ctx.is_cancelled() || Instant::now() >= ctx.deadline {
             return Err(stopped());
         }
@@ -865,6 +871,10 @@ impl Pool {
                     return Err((stop, None));
                 }
             }
+        }
+        // The call may have ended while the worker started: nothing is asked of it then.
+        if ctx.is_cancelled() || Instant::now() >= ctx.deadline {
+            return Err((stopped(), None));
         }
         let Some(worker) = guard.as_mut() else { return Err(unavailable("no worker".into())) };
         let number = worker.next;
