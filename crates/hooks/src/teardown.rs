@@ -177,6 +177,11 @@ fn ident(fd: &OwnedFd) -> rustix::io::Result<Ident> {
     Ok((stat.st_dev as u64, stat.st_ino as u64))
 }
 
+#[allow(clippy::unnecessary_cast)]
+fn is_ident(stat: &rustix::fs::Stat, want: Ident) -> bool {
+    (stat.st_dev as u64, stat.st_ino as u64) == want
+}
+
 /// `Ok` when `expect` is none or names what `fd` is.
 fn is_expected(fd: &OwnedFd, expect: Option<Ident>) -> Result<(), Refused> {
     match expect {
@@ -228,6 +233,12 @@ pub fn remove_task_dir(
         return problems;
     };
     let cx = Ctx { home, redact };
+    // Without the held directory's identity nothing can tell the task's directory from another
+    // that took its name, so nothing is removed.
+    let Ok(held_ident) = ident(held) else {
+        problems.push("cannot look at the task directory; left alone".to_owned());
+        return problems;
+    };
     let mut chain = Vec::new();
     let mut shown = std::path::PathBuf::new();
     let mut names: Vec<std::ffi::CString> = vec![c".ader".to_owned(), c"tmp".to_owned()];
@@ -239,7 +250,7 @@ pub fn remove_task_dir(
         shown.push(OsStr::from_bytes(name.to_bytes()));
         let parent = chain.last().unwrap_or(root);
         // The last one must be the directory the task made, not another that took its name.
-        let expect = if i == 2 { ident(held).ok() } else { None };
+        let expect = (i == 2).then_some(held_ident);
         match open_dir(parent, name, home, expect) {
             Ok(fd) => chain.push(fd),
             Err(Refused::Elsewhere) => {
@@ -269,6 +280,17 @@ pub fn remove_task_dir(
     let complete = empty_dir(task, &cx, &shown, 0, &mut problems);
     // Only when it is gone, and only if it is empty then: another task may be using `tmp`.
     if complete {
+        // The name may have been given to another directory since it was opened. Looking again
+        // just before the removal leaves one window: a swap between this look and the unlink
+        // makes `unlinkat` try the replacement, which it removes only if it is empty.
+        let still_the_task = match statat(tmp, cname, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => Some(is_ident(&stat, held_ident)),
+            Err(_) => None,
+        };
+        if still_the_task == Some(false) {
+            problems.push(format!("{} is not the directory the task made; left alone", cx.show(&shown)));
+            return problems;
+        }
         match unlinkat(tmp, cname, AtFlags::REMOVEDIR) {
             Ok(()) => {
                 let _ = unlinkat(ader, "tmp", AtFlags::REMOVEDIR);

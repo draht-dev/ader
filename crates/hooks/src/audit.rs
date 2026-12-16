@@ -1,10 +1,9 @@
 //! Append-only audit log of host calls: `<project>/.ader/audit.jsonl`.
 
 use std::borrow::Cow;
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
 use std::io::Write;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,7 +13,6 @@ use serde::Serialize;
 use serde_json::{json, Map, Number, Value};
 
 use crate::redact::{Redactor, MARKER};
-use crate::state::{open_regular, state_dir};
 
 /// One line of the audit log.
 #[derive(Debug, Clone, Serialize)]
@@ -97,10 +95,9 @@ pub(crate) fn recorded(entry: &AuditEntry, redactor: &Redactor) -> Option<Value>
 /// Writes [`AuditEntry`] lines. The file and its directory are created on the first write.
 #[derive(Debug)]
 pub struct AuditLog {
-    root: PathBuf,
     /// The project root, opened when the log was made: lines go to the project the task began in,
-    /// whatever has taken the path's place since. Without it (the root cannot be opened) the log
-    /// falls back to the path.
+    /// whatever has taken the path's place since. A root that cannot be opened gets no log for the
+    /// run (see [`AuditLog::disabled`]): by path, a line could land in a project that replaced it.
     root_fd: Option<OwnedFd>,
     path: PathBuf,
     limit: u64,
@@ -134,18 +131,19 @@ impl AuditLog {
 
     /// Like [`AuditLog::new`] with another per-run limit; for tests and unusual setups.
     pub fn with_limit(project_root: &std::path::Path, limit_bytes: u64) -> Self {
-        Self {
-            root: project_root.to_path_buf(),
-            root_fd: openat(
-                CWD,
-                project_root,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
+        let root_fd =
+            openat(CWD, project_root, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty());
+        let disabled = root_fd.as_ref().err().map(|e| {
+            format!(
+                "cannot open the project root {} ({e}); the audit log is off for this run",
+                project_root.display()
             )
-            .ok(),
+        });
+        Self {
+            root_fd: root_fd.ok(),
             path: project_root.join(".ader").join("audit.jsonl"),
             limit: limit_bytes,
-            state: Mutex::new(LogState::default()),
+            state: Mutex::new(LogState { disabled, ..LogState::default() }),
         }
     }
 
@@ -220,10 +218,9 @@ impl AuditLog {
     /// the log's name is taken by something that is not a plain file.
     fn open_log(&self) -> Result<File, (std::io::Error, bool)> {
         let plain = |e| (e, false);
+        // Never missing while logging is on: without the root the log starts switched off.
         let Some(root) = &self.root_fd else {
-            state_dir(&self.root).map_err(plain)?;
-            return open_regular(OpenOptions::new().create(true).append(true).mode(0o600), &self.path)
-                .map_err(|e| (e, fs::symlink_metadata(&self.path).is_ok_and(|m| !m.is_file())));
+            return Err(plain(std::io::Error::other("the project root is not open")));
         };
         let ader = crate::state::ensure_state_dir_at(root).map_err(plain)?;
         let flags = OFlags::WRONLY
@@ -366,8 +363,8 @@ fn format_rfc3339(secs: u64, millis: u32) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::os::unix::fs::{symlink, OpenOptionsExt};
+    use std::fs::{self, OpenOptions};
+    use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
 
     use rustix::fs::OFlags;
 
@@ -456,6 +453,29 @@ mod tests {
         symlink(&target, dir.path().join(".ader/audit.jsonl")).unwrap();
         AuditLog::new(dir.path()).record(&entry(json!({})));
         assert_eq!(fs::read_to_string(&target).unwrap(), "keep\n");
+    }
+
+    #[test]
+    fn a_root_that_cannot_be_opened_gets_no_log_even_if_another_project_takes_its_place() {
+        let scratch = tempfile::tempdir().unwrap();
+        if crate::teardown_tests::skip_without_permissions(scratch.path()) {
+            return;
+        }
+        let root = scratch.path().join("project");
+        fs::create_dir(&root).unwrap();
+        // Search without read: the path is walkable, the directory cannot be opened for reading.
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o300)).unwrap();
+        let log = AuditLog::new(&root);
+        let moved = scratch.path().join("moved");
+        fs::rename(&root, &moved).unwrap();
+        fs::create_dir_all(root.join(".ader")).unwrap();
+        log.record(&entry(json!({})));
+        log.record(&entry(json!({})));
+        fs::set_permissions(&moved, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!root.join(".ader/audit.jsonl").exists(), "a line went into the replacement project");
+        assert!(!moved.join(".ader/audit.jsonl").exists());
+        let reason = log.disabled().unwrap_or_default();
+        assert!(reason.contains("audit log is off for this run"), "{reason:?}");
     }
 
     /// Runs `f` on a thread and fails the test, instead of hanging it, when `f` takes too long.

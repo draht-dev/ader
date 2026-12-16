@@ -1609,6 +1609,20 @@ fn a_secret_that_crosses_the_argument_cutoff_is_not_logged_in_part() {
     assert!(!audit.contains(&"s".repeat(30)), "{audit}");
 }
 
+#[test]
+fn a_refused_call_to_an_unregistered_name_is_recorded_under_its_own_label() {
+    let dir = TempDir::new().unwrap();
+    let h = host(dir.path());
+    // The engine passes a cut name, which may spell a registered tool.
+    h.call_refused_unknown("fs.read", Some(7), "too many calls");
+    h.call_refused("fs.read", Some(8), "too many calls");
+    let (calls, _) = h.take_calls();
+    let seen: Vec<(String, Value)> = calls.iter().map(|c| (c.function.clone(), c.seq.clone())).collect();
+    assert_eq!(seen, vec![("(unregistered) fs.read".to_owned(), json!(7)), ("fs.read".to_owned(), json!(8))]);
+    let audit = fs::read_to_string(dir.path().join(".ader/audit.jsonl")).unwrap();
+    assert_eq!(audit.lines().count(), 2, "{audit}");
+}
+
 // The global configuration is protected for every host function, whatever the project allows.
 
 /// A project whose `allow.write` names `allow_write`, layered over a global file that pins

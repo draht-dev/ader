@@ -426,6 +426,20 @@ impl Host for ToolHost {
         );
     }
 
+    fn call_refused_unknown(&self, display: &str, seq: Option<u64>, reason: &str) {
+        // Written down too, so every refused call has its event and line, but under a label no
+        // registered identifier can have: a name cut for display may spell another tool's.
+        let label = format!("(unregistered) {display}");
+        let _ = self.pipeline.run_prepared_until(
+            &label,
+            || Ok(Prepared { log_args: Value::Null, truncate: &[] }),
+            || Err::<(), _>(HostError::new(reason)),
+            |()| Ok(()),
+            |()| Ok(Value::Null),
+            Until { stop: &|| false, seq },
+        );
+    }
+
     fn call(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError> {
         // The discovery global, under a name no tool identifier can have, so a tool called `api`
         // is just another tool.

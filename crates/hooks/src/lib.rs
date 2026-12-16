@@ -512,6 +512,31 @@ mod tests {
     }
 
     #[test]
+    fn teardown_leaves_a_directory_that_took_the_task_directorys_name() {
+        // The task directory is renamed away after the walk opened it and an empty one is made
+        // under its name. Emptying the original is right; removing the stranger by name is not.
+        let dir = tempfile::tempdir().unwrap();
+        let spills = TaskSpills::new(dir.path());
+        let (_file, rel) = spills.create_file().unwrap();
+        let task_dir = dir.path().join(&rel).parent().unwrap().to_owned();
+        let moved = dir.path().join("moved-task");
+        let (from, to) = (task_dir.clone(), moved.clone());
+        crate::teardown::HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |step| {
+                if step == "task" {
+                    fs::rename(&from, &to).unwrap();
+                    fs::create_dir(&from).unwrap();
+                }
+            }));
+        });
+        let problems = spills.cleanup();
+        crate::teardown::HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert!(task_dir.is_dir(), "the replacement was removed");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("not the directory the task made"), "{problems:?}");
+    }
+
+    #[test]
     fn teardown_removes_a_symlink_inside_the_task_directory_as_a_link() {
         let dir = tempfile::tempdir().unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
@@ -584,8 +609,8 @@ mod tests {
         let tmp = dir.path().join(&rel).parent().unwrap().parent().unwrap().to_owned();
         // The task directory cannot be unlinked from a directory without write access.
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o500)).unwrap();
-        if fs::File::create(tmp.join("probe")).is_ok() {
-            // Running as a user for whom permissions mean nothing: nothing to show.
+        if crate::teardown_tests::skip_without_permissions(dir.path()) {
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700)).unwrap();
             return;
         }
         let problems = spills.cleanup();
@@ -823,12 +848,18 @@ mod tests {
     #[test]
     fn a_secret_that_spells_the_call_number_does_not_hide_it() {
         let dir = tempfile::tempdir().unwrap();
-        let p =
-            Pipeline::new(dir.path(), Redactor::new(["1".to_string()]), Some(AuditLog::new(dir.path())), 1);
-        p.run(&call(&[]), || Ok(()), |()| Ok(()), |()| Ok(json!(0))).unwrap();
+        // Eight bytes: the redactor ignores shorter secrets, so a shorter one would pass
+        // whether or not the number is exempt.
+        let p = Pipeline::new(
+            dir.path(),
+            Redactor::new(["12345678".to_string()]),
+            Some(AuditLog::new(dir.path())),
+            1,
+        );
+        p.run_numbered(Some(12345678), &call(&[]), || Ok(()), |()| Ok(()), |()| Ok(json!(0))).unwrap();
         let (calls, _) = p.take_calls();
-        assert_eq!(calls[0].seq, json!(1));
-        assert_eq!(log_lines(dir.path())[0]["seq"], json!(1));
+        assert_eq!(calls[0].seq, json!(12345678));
+        assert_eq!(log_lines(dir.path())[0]["seq"], json!(12345678));
     }
 
     #[test]

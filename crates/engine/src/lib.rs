@@ -50,10 +50,19 @@ pub trait Host: Send + Sync {
     /// waiting). Report it as a refused call with the number taken for it; the script has already
     /// got the error. Called in the order of the calls, with their numbers. Default: nothing.
     ///
-    /// Reports wait in a queue of 256; a script that goes on calling while the host is slow here
-    /// waits (until its deadline or the cancel flag) instead of growing the queue, and no report
-    /// is dropped. A function name over 256 bytes is cut in the report.
+    /// Reports are made on a thread of their own, so a slow callback never delays the cancel flag or
+    /// the deadline reaching the script. They wait in a queue of 256: a script that goes on calling
+    /// while the host is slow here waits for room. If the deadline or the cancel flag ends that
+    /// wait, the call that was waiting is treated like one made after the script was stopped: the
+    /// script gets the stop error, and the call is not numbered or reported. Every call that was
+    /// queued is reported before `run` returns. A name the host does not know goes to
+    /// [`Host::call_refused_unknown`], shortened to 256 bytes.
     fn call_refused(&self, _function: &str, _seq: Option<u64>, _reason: &str) {}
+
+    /// Like [`Host::call_refused`] for a call to a name the host does not have: `display` is the
+    /// start of that name (at most 256 bytes) and may spell a function the host does have, which
+    /// this call was not. Default: nothing.
+    fn call_refused_unknown(&self, _display: &str, _seq: Option<u64>, _reason: &str) {}
 }
 
 /// What a host call may use up: the time left for the script, and the user's cancel flag.
