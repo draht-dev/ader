@@ -58,8 +58,15 @@ fn the_task_directory_without_any_access_is_removed() {
     let task_dir = task_dir_of(dir.path(), &rel);
     fs::set_permissions(&task_dir, fs::Permissions::from_mode(0o000)).unwrap();
     let problems = spills.cleanup();
-    assert_eq!(problems, Vec::<String>::new());
-    assert!(!task_dir.exists());
+    if cfg!(any(target_os = "linux", target_os = "android")) {
+        assert_eq!(problems, Vec::<String>::new());
+        assert!(!task_dir.exists());
+    } else {
+        // No pinned way to open it up here: reported, and left as it was.
+        fs::set_permissions(&task_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(task_dir.exists());
+    }
 }
 
 #[test]
@@ -114,8 +121,13 @@ fn a_state_directory_without_any_access_is_opened_up_and_the_task_removed() {
     fs::set_permissions(&ader, fs::Permissions::from_mode(0o000)).unwrap();
     let problems = spills.cleanup();
     fs::set_permissions(&ader, fs::Permissions::from_mode(0o700)).unwrap();
-    assert_eq!(problems, Vec::<String>::new());
-    assert!(!task_dir.exists());
+    if cfg!(any(target_os = "linux", target_os = "android")) {
+        assert_eq!(problems, Vec::<String>::new());
+        assert!(!task_dir.exists());
+    } else {
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(task_dir.exists());
+    }
 }
 
 #[test]
@@ -302,7 +314,7 @@ fn a_log_that_cannot_take_a_line_says_so() {
 
 /// Makes `levels` nested directories called `name` in `dir`, the last one with `last_mode`,
 /// through descriptors, so the tree can be deeper and its names longer than a path may be.
-fn nest(dir: &Path, levels: usize, name: &str, last_mode: u32) {
+fn nest(dir: &Path, levels: usize, name: &str, last_mode: rustix::fs::RawMode) {
     let open = |parent: &dyn rustix::fd::AsFd, name: &str| {
         openat(parent, name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).unwrap()
     };
