@@ -120,7 +120,7 @@ for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
   # Headless runs cannot answer approvals. draht asks for codemode itself by default, so allow it;
   # every tool call inside a script still passes the same gate as in std mode.
   case $m in code*) printf "rules:\n  - tool: codemode\n    action: allow\n" > "$W/.draht/permissions.yml";; esac
-  (cd "$W" && agent_run_env 900 "$DRAHT" --no-session --no-mcp --mode json -a --model "$MODEL" --tools "$TOOLS" ${EXTRA[@]+"${EXTRA[@]}"} -p "$(cat "$KIT/tasks/$t/prompt.txt")" > "$EV" 2> "$OUT/$ID.err" < /dev/null);;
+  (cd "$W" && agent_run_env 900 "$DRAHT" --no-session --no-mcp --mode json -a --model "$MODEL" --tools "$TOOLS" ${EXTRA[@]+"${EXTRA[@]}"} -p "$(cat "$KIT/tasks/$t/prompt.txt")" > "$EV" 2> "$OUT/$ID.err" < /dev/null); RC=$?;;
   esac
   WALL=$(node -e "console.log((($(date +%s.%N))-($S)).toFixed(1))")
   CHECK_ENV=(${B4_MAX_WALL_S+B4_MAX_WALL_S="$B4_MAX_WALL_S"}); case $m in ader|ader0) CHECK_ENV+=(ADER_SESSION="$EV" ADER_AUDIT="$OUT/$ID.audit.jsonl" ADER_FINAL="$OUT/$ID.out");; esac
@@ -138,16 +138,20 @@ for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
         # No log is a known zero only when ader shows that no provider call happened. Creating the log can fail while the run
         # goes on (a warning, by design), a run can be killed before it logs: either may have been billed, so it is unknown, not 0.
         METRICS_ERR="ader wrote no session log (exit $RC) and nothing shows that it sent no request"
-      elif [ "$(echo "$M" | node -e 'const r=JSON.parse(require("fs").readFileSync(0));console.log((r.exit==="error"||r.exit==="cancelled")&&r.calls===0?"open":"")')" = open ]  && ! ader_made_no_request "$RC" "$OUT/$ID.err"; then
-        # A request that ended in an error with no usage in its answer (a plain HTTP 400) leaves no call record, but it was sent: it is
-        # an unknown bill, not a free session.
-        METRICS_ERR="ader's session ended in an error with no billed call and nothing shows that it sent no request"
+      elif [ "$(echo "$M" | node -e 'const r=JSON.parse(require("fs").readFileSync(0));console.log(r.exit==="error"||r.exit==="cancelled"?"open":"")')" = open ]  && ! ader_made_no_request "$RC" "$OUT/$ID.err"; then
+        # A request that ended in an error with no usage in its answer (a plain HTTP 400) leaves no call record, but it was sent: the
+        # call records cannot show every request of a session that ended in an error, so its bill is unknown, whatever the earlier
+        # calls cost (a first turn of $0 and then a 400 is two requests and one record).
+        METRICS_ERR="ader's session ended in an error and its call records cannot show every request (nothing shows that it sent none)"
       fi;;
     *)
       # Fail closed here too: an event record or charge draht's log holds that cannot be read is an unknown cost, not 0.
       if ! M=$(node "$KIT/lib/metrics.mjs" "$EV"); then
         METRICS_ERR=$(echo "$M" | node -e 'try { console.log(JSON.parse(require("fs").readFileSync(0)).metricsError ?? "") } catch { }')
         [ -n "$METRICS_ERR" ] || METRICS_ERR="lib/metrics.mjs failed"
+      elif [ "$RC" != 0 ]; then
+        # A draht that did not exit 0 may have been cut off in a request whose charge is not in the log: only a clean exit makes it known.
+        METRICS_ERR="draht exited $RC, so the log may end before the charge of a request"
       fi;;
   esac
   if [ -n "$METRICS_ERR" ]; then

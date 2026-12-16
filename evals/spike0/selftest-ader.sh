@@ -453,7 +453,8 @@ cat > "$T/ader-errsession" <<'ERRSESSION'
 #!/bin/sh
 [ "$1" = --version ] && { echo "ader errsession-stub"; exit 0; }
 mkdir -p .ader/sessions
-printf '%s\n' '{"type":"session","provider":"anthropic"}' '{"type":"summary","exit":"error","calls":0,"cost_usd":0,"cost_known":true,"cost_unknown_calls":0,"unmetered_calls":0,"tokens_used":0,"error":"HTTP 400: bad request"}' > .ader/sessions/x.jsonl
+CALLREC=; [ "$(cat "${0%/*}/errsession-mode")" = after ] && CALLREC='{"type":"assistant","usage":{"input":1,"output":2,"cache_read":0,"cache_write":0},"billed_tokens":3,"cost_usd":0}'
+printf '%s\n' '{"type":"session","provider":"anthropic"}' ${CALLREC:+"$CALLREC"} '{"type":"summary","exit":"error","calls":0,"cost_usd":0,"cost_known":true,"cost_unknown_calls":0,"unmetered_calls":0,"tokens_used":0,"error":"HTTP 400: bad request"}' > .ader/sessions/x.jsonl
 case $(cat "${0%/*}/errsession-mode") in
   marker) echo "ader: the task did not start, so no request was sent" >&2;;
   *) echo "ader: HTTP 400: bad request" >&2;;
@@ -461,11 +462,11 @@ esac
 exit 1
 ERRSESSION
 chmod +x "$T/ader-errsession"
-for mode in bare marker; do
+for mode in bare after marker; do
   echo $mode > "$T/errsession-mode"
   NRUN=$(ANTHROPIC_API_KEY=sk-dummy-errsession-0123456789 ADER="$T/ader-errsession" SPIKE_WORK="$T/work" RESULTS_DIR="$T/errsession-$mode" "$KIT/run.sh" anthropic/claude-haiku-5-5:low ader "T1-fix-failing-test" 1.00 1 2>&1); rc=$?
-  case $mode in bare) want="2/1";; *) want="0/0";; esac
-  check "error session with no call record, $mode: run.sh $( [ "$want" = 2/1 ] && echo stops as unknown || echo records a known zero )" "$rc/$(echo "$NRUN" | grep -c '^BUDGET STOP: the cost of T1-fix-failing-test.ader.1 cannot be read')" "$want"
+  case $mode in bare|after) want="2/1";; *) want="0/0";; esac
+  check "error session (no call record, or a first call of \$0 and then the error), $mode: run.sh $( [ "$want" = 2/1 ] && echo stops as unknown || echo records a known zero )" "$rc/$(echo "$NRUN" | grep -c '^BUDGET STOP: the cost of T1-fix-failing-test.ader.1 cannot be read')" "$want"
 done
 
 # Draht modes skip the ader-only tasks with a line (DRAHT=true: nothing of draht is started, no row is written).
@@ -781,7 +782,10 @@ printf '%s\n' '{"type":"turn_start"}' '{"type":"message_start","message":{"role"
 printf '%s\n' '{"type":"agent_start"}' '{"type":"message_end","message":{"role":"assistant","usage":{"input":1,"output":2,"cost":{"total":0.5}}}}' > "$T/dm/noagentend.jsonl"
 printf '%s\n' '{"type":"message_end","message":{"role":"assistant","usage":{"input":1,"output":2}}}' > "$T/dm/nocharge.jsonl"
 : > "$T/dm/empty.jsonl"
-for bad_log in empty noend started noagentend nocharge; do
+printf '%s\n' '{"type":"session"}' > "$T/dm/sessiononly.jsonl"
+printf '%s\n' '{"type":"message_update","message":{"role":"assistant","usage":{"input":1,"output":2,"cost":{"total":0.5}}}}' > "$T/dm/updateonly.jsonl"
+printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"HTTP 400","usage":{"input":0,"output":0,"cost":{"total":0}}}}' > "$T/dm/failed.jsonl"
+for bad_log in empty noend started noagentend nocharge sessiononly updateonly failed; do
   check "draht metrics: $bad_log log is an unknown cost (error, exit 1)" "$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" | grep -c metricsError)/$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" > /dev/null; echo $?)" "1/1"
 done
 check "draht metrics: a key twice in one record is an error" "$(node "$KIT/lib/metrics.mjs" "$T/dm/dupkey.jsonl" | grep -c metricsError)/$(node "$KIT/lib/metrics.mjs" "$T/dm/dupkey.jsonl" > /dev/null; echo $?)" "1/1"
@@ -792,11 +796,12 @@ for runner in run.sh gate.sh; do
   check "credential in the model argument: $runner refuses (exit 1), says nothing of the value, writes nothing" "$rc/$(echo "$CRED_OUT" | grep -c "$CREDKEY")/$(echo "$CRED_OUT" | grep -c 'model argument contains a configured credential')/$(ls "$T/credmodel" 2>/dev/null | wc -l | tr -d ' ')" "1/0/1/0"
 done
 # The credential minimum is 16 bytes, not characters, and ader trims a key: both forms are found in the model argument, in any locale.
-for form in multibyte padded; do
+for form in multibyte padded nbsp; do
   rm -rf "$T/credbytes"
   case $form in
     multibyte) MARG='openai/x-éééééééé:low'; CRED_OUT=$(env LC_ALL=C.UTF-8 ANTHROPIC_API_KEY=éééééééé RESULTS_DIR="$T/credbytes" GATE_RESULTS="$T/credbytes" "$KIT/gate.sh" "$MARG" 1 0 2>&1); rc=$?;;
     padded) MARG='openai/x-abcdefghijklmnop:low'; CRED_OUT=$(env ANTHROPIC_API_KEY="  abcdefghijklmnop " RESULTS_DIR="$T/credbytes" GATE_RESULTS="$T/credbytes" "$KIT/gate.sh" "$MARG" 1 0 2>&1); rc=$?;;
+    nbsp) MARG='openai/x-abcdefghijklmnop:low'; CRED_OUT=$(env ANTHROPIC_API_KEY=$'\xc2\xa0abcdefghijklmnop\xc2\xa0' RESULTS_DIR="$T/credbytes" GATE_RESULTS="$T/credbytes" "$KIT/gate.sh" "$MARG" 1 0 2>&1); rc=$?;;
   esac
   check "$form key in the model argument: gate.sh refuses (exit 1), shows no value, writes nothing" "$rc/$(echo "$CRED_OUT" | grep -c 'abcdefghijklmnop\|éééééééé')/$(echo "$CRED_OUT" | grep -c 'model argument contains a configured credential')/$(ls "$T/credbytes" 2>/dev/null | wc -l | tr -d ' ')" "1/0/1/0"
 done

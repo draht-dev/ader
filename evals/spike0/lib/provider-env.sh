@@ -154,11 +154,12 @@ kit_refuse_credential_in() {
 kit_credential_refusal() { echo "$1: the model argument contains a configured credential value; not starting (the value is not shown)" >&2; exit 1; }
 
 # Whether $1 holds the credential $2, as ader reads it: the value as it is and trimmed of whitespace. The minimum (16) is bytes, not
-# characters, whatever the locale: a value of eight two-byte characters is a credential.
+# characters, whatever the locale: a value of eight two-byte characters is a credential. A value that is blank is no credential.
 kit_text_holds_credential() {
-  local text="$1" raw="$2" form len
-  for form in "$raw" "$(kit_trim "$raw")"; do
-    case $form in *[![:space:]]*) ;; *) continue;; esac
+  local text="$1" raw="$2" form len trimmed
+  trimmed=$(kit_trim "$raw"; printf x); trimmed="${trimmed%x}"
+  [ -n "$trimmed" ] || return 1
+  for form in "$raw" "$trimmed"; do
     len=$(LC_ALL=C; echo "${#form}")
     [ "$len" -ge 16 ] || continue
     case $text in *"$form"*) return 0;; esac
@@ -166,11 +167,21 @@ kit_text_holds_credential() {
   return 1
 }
 
-# $1 without leading and trailing whitespace (space, tab, CR, LF), byte-wise.
+# $1 without the leading and trailing whitespace ader trims (Rust's `str::trim`: the Unicode White_Space set, the no-break space
+# and the line separators included), byte-wise so that the locale does not matter. Builtins only.
 kit_trim() {
-  local LC_ALL=C v="$1"
-  v="${v#"${v%%[![:space:]]*}"}"
-  printf '%s' "${v%"${v##*[![:space:]]}"}"
+  local LC_ALL=C v="$1" p changed=1
+  local ws=(" " $'\t' $'\n' $'\v' $'\f' $'\r' $'\xc2\x85' $'\xc2\xa0' $'\xe1\x9a\x80' $'\xe2\x80\x80' $'\xe2\x80\x81' $'\xe2\x80\x82'
+    $'\xe2\x80\x83' $'\xe2\x80\x84' $'\xe2\x80\x85' $'\xe2\x80\x86' $'\xe2\x80\x87' $'\xe2\x80\x88' $'\xe2\x80\x89' $'\xe2\x80\x8a'
+    $'\xe2\x80\xa8' $'\xe2\x80\xa9' $'\xe2\x80\xaf' $'\xe2\x81\x9f' $'\xe3\x80\x80')
+  while [ "$changed" = 1 ]; do
+    changed=0
+    for p in "${ws[@]}"; do
+      while [[ $v == "$p"* ]]; do v="${v#"$p"}"; changed=1; done
+      while [[ $v == *"$p" ]]; do v="${v%"$p"}"; changed=1; done
+    done
+  done
+  printf '%s' "$v"
 }
 
 # First command of a runner: kit_enter "$0" "<model or empty>" "$@".

@@ -31,6 +31,8 @@ for (const line of readFileSync(process.argv[2], "utf8").split("\n")) {
     r.input += u.input ?? 0; r.output += u.output ?? 0; r.cacheRead += u.cacheRead ?? 0; r.cacheWrite += u.cacheWrite ?? 0;
     // No cost field at all counts as 0, as before; a field that is there but not a cost is unknown.
     assistantEnds++;
+    // draht answers a failed request with a message of zero usage (agent.ts EMPTY_USAGE): the request may have been billed.
+    if (e.message.stopReason === "error" || e.message.stopReason === "aborted" || e.message.errorMessage) fail("an assistant turn ended in a failure whose usage draht fills with zeros, so what it cost is not known");
     if (u.cost?.total === undefined) fail("an assistant turn has no charge in its message_end, so what it cost is not known");
     try { nano += chargeNano(u.cost.total); charged++; } catch (err) { fail(`an unreadable charge (${err.message})`); }
     r.stopReason = e.message.stopReason ?? r.stopReason;
@@ -44,6 +46,8 @@ for (const line of readFileSync(process.argv[2], "utf8").split("\n")) {
   }
 }
 if (records === 0) fail("the log holds no event, so draht ended before it reported anything and the cost of the run is not known");
+// A charge is read from message_end only (not from message_update), so a log without one holds no known cost.
+if (assistantEnds === 0) fail("the log holds no assistant turn with its charge in a message_end, so the cost of the run is not known");
 if (assistantEnds < r.turns || assistantEnds < assistantStarts || r.turns < turnStarts || agentEnds < agentStarts) fail("the log is interrupted: a turn started or ended without its message_end charge, so the cost of the run is not known");
 r.costNano = String(nano); r.costUsd = Number(formatNano(nano));
 console.log(JSON.stringify(r));
