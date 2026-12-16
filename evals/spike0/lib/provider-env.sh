@@ -143,12 +143,34 @@ kit_refuse_credential_in() {
   [ -n "$text" ] || return 0
   for n in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN OPENAI_API_KEY OPENROUTER_API_KEY OPENAI_COMPAT_API_KEY; do
     v="${!n-}"
-    if [ "${#v}" -ge 16 ]; then case $text in *"$v"*) echo "$self: the model argument contains a configured credential value; not starting (the value is not shown)" >&2; exit 1;; esac; fi
+    kit_text_holds_credential "$text" "$v" && kit_credential_refusal "$self"
   done
   for e in ${KIT_SECRETS[@]+"${KIT_SECRETS[@]}"}; do
-    v="${e#*=}"
-    if [ "${#v}" -ge 16 ]; then case $text in *"$v"*) echo "$self: the model argument contains a configured credential value; not starting (the value is not shown)" >&2; exit 1;; esac; fi
+    kit_text_holds_credential "$text" "${e#*=}" && kit_credential_refusal "$self"
   done
+  return 0
+}
+
+kit_credential_refusal() { echo "$1: the model argument contains a configured credential value; not starting (the value is not shown)" >&2; exit 1; }
+
+# Whether $1 holds the credential $2, as ader reads it: the value as it is and trimmed of whitespace. The minimum (16) is bytes, not
+# characters, whatever the locale: a value of eight two-byte characters is a credential.
+kit_text_holds_credential() {
+  local text="$1" raw="$2" form len
+  for form in "$raw" "$(kit_trim "$raw")"; do
+    case $form in *[![:space:]]*) ;; *) continue;; esac
+    len=$(LC_ALL=C; echo "${#form}")
+    [ "$len" -ge 16 ] || continue
+    case $text in *"$form"*) return 0;; esac
+  done
+  return 1
+}
+
+# $1 without leading and trailing whitespace (space, tab, CR, LF), byte-wise.
+kit_trim() {
+  local LC_ALL=C v="$1"
+  v="${v#"${v%%[![:space:]]*}"}"
+  printf '%s' "${v%"${v##*[![:space:]]}"}"
 }
 
 # First command of a runner: kit_enter "$0" "<model or empty>" "$@".

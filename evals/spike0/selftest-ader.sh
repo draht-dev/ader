@@ -350,7 +350,8 @@ node "$KIT/lib/check-cache.mjs" "$T/auto-hash.jsonl" > /dev/null; check "c1 auto
 for SM in anthropic/claude-haiku-5-5:low openrouter/anthropic/claude-haiku-5-5:low; do
   SMODEL=$SM SKEY=review-secret-0123456789 MOCK_ECHO=review-secret-0123456789 scenario badfinish ader
   check "badfinish $SM: the unknown reason is a placeholder in stderr, stdout and the session log" "$(grep -rc 'review-secret' "$R" "$WD/.ader" | grep -vc ':0$')/$(grep -c 'unexpected stop reason `<unrecognized>`' "$R/$TASK.ader.1.err")" "0/1"
-  SMODEL=$SM SKEY=abcxyz-0123456789 scenario auth401 ader
+  # The 401 answer carries no usage: the run is an unknown bill (BUDGET STOP, exit 2), not a free one.
+  EXPECT_RC=2 SMODEL=$SM SKEY=abcxyz-0123456789 scenario auth401 ader
   check "auth401 $SM: a key inside a longer word is redacted everywhere" "$(grep -rc 'abcxyz-0123456789' "$R" "$WD/.ader" | grep -vc ':0$')/$(grep -c 'token_\[redacted\]_suffix' "$R/$TASK.ader.1.err")" "0/1"
 done
 # A key named like a session field is refused at start (a key under 16 bytes could rename a field of the log, or mask ordinary text).
@@ -444,6 +445,27 @@ for mode in billed failed usage marker zero; do
   NRUN=$(ANTHROPIC_API_KEY=sk-dummy-nolog-0123456789 ADER="$T/ader-nolog" SPIKE_WORK="$T/work" RESULTS_DIR="$T/nolog-$mode" "$KIT/run.sh" anthropic/claude-haiku-5-5:low ader "T1-fix-failing-test" 1.00 1 2>&1); rc=$?
   case $mode in billed|failed|zero) want="2/1";; *) want="0/0";; esac
   check "no session log, ader $mode: run.sh $( [ "$want" = 2/1 ] && echo stops as unknown || echo records a known zero )" "$rc/$(echo "$NRUN" | grep -c '^BUDGET STOP: the cost of T1-fix-failing-test.ader.1 cannot be read')" "$want"
+done
+
+# A request that ended in an error with no usage (a plain HTTP 400) leaves a complete session of no call records: that is no proof of
+# a free run. Only the marker line (the task never started) makes it a known zero.
+cat > "$T/ader-errsession" <<'ERRSESSION'
+#!/bin/sh
+[ "$1" = --version ] && { echo "ader errsession-stub"; exit 0; }
+mkdir -p .ader/sessions
+printf '%s\n' '{"type":"session","provider":"anthropic"}' '{"type":"summary","exit":"error","calls":0,"cost_usd":0,"cost_known":true,"cost_unknown_calls":0,"unmetered_calls":0,"tokens_used":0,"error":"HTTP 400: bad request"}' > .ader/sessions/x.jsonl
+case $(cat "${0%/*}/errsession-mode") in
+  marker) echo "ader: the task did not start, so no request was sent" >&2;;
+  *) echo "ader: HTTP 400: bad request" >&2;;
+esac
+exit 1
+ERRSESSION
+chmod +x "$T/ader-errsession"
+for mode in bare marker; do
+  echo $mode > "$T/errsession-mode"
+  NRUN=$(ANTHROPIC_API_KEY=sk-dummy-errsession-0123456789 ADER="$T/ader-errsession" SPIKE_WORK="$T/work" RESULTS_DIR="$T/errsession-$mode" "$KIT/run.sh" anthropic/claude-haiku-5-5:low ader "T1-fix-failing-test" 1.00 1 2>&1); rc=$?
+  case $mode in bare) want="2/1";; *) want="0/0";; esac
+  check "error session with no call record, $mode: run.sh $( [ "$want" = 2/1 ] && echo stops as unknown || echo records a known zero )" "$rc/$(echo "$NRUN" | grep -c '^BUDGET STOP: the cost of T1-fix-failing-test.ader.1 cannot be read')" "$want"
 done
 
 # Draht modes skip the ader-only tasks with a line (DRAHT=true: nothing of draht is started, no row is written).
@@ -746,14 +768,37 @@ done
 printf '%s\n' '{"type":"session"}' '{"type":"assistant","usage":{"input":1,"output":2},"billed_tokens":3,"cost_usd":0.01}' > "$M/nosummary.jsonl"
 printf '%s\n' '{"type":"session"}' '{"type":"assistant","usage":{"input":1,"output":2},"billed_tokens":3,"cost_usd":0.01}' '{"type":"summary","exit":"ok","calls":2,"tokens_used":6,"cost_usd":0.31,"cost_known":true}' > "$M/larger.jsonl"
 check "metrics: a session with no summary is an error (unknown cost)" "$(metric nosummary.jsonl | node -e 'const t=require("fs").readFileSync(0,"utf8");const [j,rc]=t.split("\n/");const r=JSON.parse(j);console.log(typeof r.metricsError,rc.trim())')" "string 1"
-check "metrics: summary 2 calls \$0.31 against one \$0.01 record counts \$0.31" "$(metric larger.jsonl | node -e 'const t=require("fs").readFileSync(0,"utf8");const [j,rc]=t.split("\n/");const r=JSON.parse(j);console.log(r.costUsd,r.budgetTokens,rc.trim())')" "0.31 6 0"
+check "metrics: a summary that counts 2 calls against one call record is an error (a record was lost)" "$(metric larger.jsonl | node -e 'const t=require("fs").readFileSync(0,"utf8");const [j,rc]=t.split("\n/");const r=JSON.parse(j);console.log(typeof r.metricsError,r.costUsd??"-",rc.trim())')" "string - 1"
+# What ader's own summary says about the cost cannot be made known again by the call records.
+SUMMARY_OK='"type":"summary","exit":"ok","calls":1,"tokens_used":3'
+for field in '"cost_known":false,"cost_usd":1.5' '"cost_unknown_calls":1,"cost_usd":1.5' '"cost_usd":null' '"unmetered_calls":1,"cost_usd":1.5'; do
+  printf '%s\n' '{"type":"session"}' '{"type":"assistant","usage":{"input":1,"output":2},"billed_tokens":3,"cost_usd":1.5}' "{$SUMMARY_OK,$field}" > "$M/summary-unknown.jsonl"
+  check "metrics: a summary with $field makes the cost unknown (costKnown false, exit 0)" "$(metric summary-unknown.jsonl | node -e 'const t=require("fs").readFileSync(0,"utf8");const [j,rc]=t.split("\n/");const r=JSON.parse(j);console.log(r.costKnown,rc.trim())')" "false 0"
+done
 printf '%s\n' '{"type":"message_end","message":{"role":"assistant","usage":{"input":1,"output":2,"cost":{"total":0.31,"total":0}}}}' > "$T/dm/dupkey.jsonl"
+printf '%s\n' '{"type":"turn_end"}' > "$T/dm/noend.jsonl"
+printf '%s\n' '{"type":"turn_start"}' '{"type":"message_start","message":{"role":"assistant"}}' > "$T/dm/started.jsonl"
+printf '%s\n' '{"type":"agent_start"}' '{"type":"message_end","message":{"role":"assistant","usage":{"input":1,"output":2,"cost":{"total":0.5}}}}' > "$T/dm/noagentend.jsonl"
+printf '%s\n' '{"type":"message_end","message":{"role":"assistant","usage":{"input":1,"output":2}}}' > "$T/dm/nocharge.jsonl"
+: > "$T/dm/empty.jsonl"
+for bad_log in empty noend started noagentend nocharge; do
+  check "draht metrics: $bad_log log is an unknown cost (error, exit 1)" "$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" | grep -c metricsError)/$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" > /dev/null; echo $?)" "1/1"
+done
 check "draht metrics: a key twice in one record is an error" "$(node "$KIT/lib/metrics.mjs" "$T/dm/dupkey.jsonl" | grep -c metricsError)/$(node "$KIT/lib/metrics.mjs" "$T/dm/dupkey.jsonl" > /dev/null; echo $?)" "1/1"
 # A key pasted where the model belongs (a synthetic 18-byte placeholder): no runner starts, nothing is written, the value is not shown.
 CREDKEY=sk-dummy-model-001
 for runner in run.sh gate.sh; do
   CRED_OUT=$(ANTHROPIC_API_KEY=$CREDKEY RESULTS_DIR="$T/credmodel" GATE_RESULTS="$T/credmodel" "$KIT/$runner" "anthropic/claude-$CREDKEY:low" 2>&1); rc=$?
   check "credential in the model argument: $runner refuses (exit 1), says nothing of the value, writes nothing" "$rc/$(echo "$CRED_OUT" | grep -c "$CREDKEY")/$(echo "$CRED_OUT" | grep -c 'model argument contains a configured credential')/$(ls "$T/credmodel" 2>/dev/null | wc -l | tr -d ' ')" "1/0/1/0"
+done
+# The credential minimum is 16 bytes, not characters, and ader trims a key: both forms are found in the model argument, in any locale.
+for form in multibyte padded; do
+  rm -rf "$T/credbytes"
+  case $form in
+    multibyte) MARG='openai/x-éééééééé:low'; CRED_OUT=$(env LC_ALL=C.UTF-8 ANTHROPIC_API_KEY=éééééééé RESULTS_DIR="$T/credbytes" GATE_RESULTS="$T/credbytes" "$KIT/gate.sh" "$MARG" 1 0 2>&1); rc=$?;;
+    padded) MARG='openai/x-abcdefghijklmnop:low'; CRED_OUT=$(env ANTHROPIC_API_KEY="  abcdefghijklmnop " RESULTS_DIR="$T/credbytes" GATE_RESULTS="$T/credbytes" "$KIT/gate.sh" "$MARG" 1 0 2>&1); rc=$?;;
+  esac
+  check "$form key in the model argument: gate.sh refuses (exit 1), shows no value, writes nothing" "$rc/$(echo "$CRED_OUT" | grep -c 'abcdefghijklmnop\|éééééééé')/$(echo "$CRED_OUT" | grep -c 'model argument contains a configured credential')/$(ls "$T/credbytes" 2>/dev/null | wc -l | tr -d ' ')" "1/0/1/0"
 done
 [ "$bad" = 0 ] && echo "selftest-ader: all ok" || echo "selftest-ader: FAILED"
 exit $bad

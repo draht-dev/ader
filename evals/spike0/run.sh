@@ -138,6 +138,10 @@ for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
         # No log is a known zero only when ader shows that no provider call happened. Creating the log can fail while the run
         # goes on (a warning, by design), a run can be killed before it logs: either may have been billed, so it is unknown, not 0.
         METRICS_ERR="ader wrote no session log (exit $RC) and nothing shows that it sent no request"
+      elif [ "$(echo "$M" | node -e 'const r=JSON.parse(require("fs").readFileSync(0));console.log((r.exit==="error"||r.exit==="cancelled")&&r.calls===0?"open":"")')" = open ]  && ! ader_made_no_request "$RC" "$OUT/$ID.err"; then
+        # A request that ended in an error with no usage in its answer (a plain HTTP 400) leaves no call record, but it was sent: it is
+        # an unknown bill, not a free session.
+        METRICS_ERR="ader's session ended in an error with no billed call and nothing shows that it sent no request"
       fi;;
     *)
       # Fail closed here too: an event record or charge draht's log holds that cannot be read is an unknown cost, not 0.
