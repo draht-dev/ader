@@ -393,7 +393,8 @@ fn read_stream(
 /// Builds the response from stream chunks.
 #[derive(Default)]
 struct Accumulator {
-    id: String,
+    /// The id of the completion, as the first chunk that carried content gave it (an empty one included).
+    id: Option<String>,
     model: String,
     text: String,
     refusal: String,
@@ -521,12 +522,12 @@ impl Accumulator {
             // Azure's asynchronous content-filter annotations carry an empty id and no content: metadata of the
             // completion, not another one.
             Some(Value::String(id)) if id.is_empty() && annotation_only(&chunk) => {}
-            Some(Value::String(id)) if self.id.is_empty() => self.id = id.clone(),
-            // Two completions in one stream: what they carry (a call's arguments, say) cannot be told apart.
-            Some(Value::String(id)) if *id != self.id => {
-                self.bad("a chunk of another completion (a different `id`)");
-            }
-            Some(Value::String(_)) => {}
+            Some(Value::String(id)) => match &self.id {
+                None => self.id = Some(id.clone()),
+                // Two completions in one stream: what they carry (a call's arguments, say) cannot be told apart.
+                Some(first) if first != id => self.bad("a chunk of another completion (a different `id`)"),
+                Some(_) => {}
+            },
             Some(_) => self.bad("a completion id that is not a string"),
         }
         if let Some(model) = chunk.get("model").and_then(Value::as_str).filter(|_| self.model.is_empty()) {
@@ -954,7 +955,7 @@ impl Accumulator {
             cache_write_5m: 0,
         });
         Ok(Response {
-            id: std::mem::take(&mut self.id),
+            id: self.id.take().unwrap_or_default(),
             model: std::mem::take(&mut self.model),
             blocks,
             text: std::mem::take(&mut self.text),
@@ -978,7 +979,7 @@ impl Accumulator {
 /// Every value is merged on its own: a count that is not a valid one (a fraction, a string, a
 /// negative number) never replaces a valid count, so a bad `total_tokens` beside a good breakdown
 /// loses neither. `money` fields (`cost`, `cost_details`) are valid as any finite number.
-fn merge_usage(into: &mut Value, more: &Value) {
+pub(crate) fn merge_usage(into: &mut Value, more: &Value) {
     merge_usage_at(into, more, false);
 }
 
@@ -1026,24 +1027,9 @@ fn parse_input(partial: &str) -> Result<Value, String> {
     }
 }
 
-/// Whether a usage cannot be taken as it is: not an object, a count or the cost that is not a valid number
-/// (a fraction, a string, a negative number), a details object that is not an object, or two spellings of one
-/// count that disagree. What such a usage billed is unknown, and no number is booked for it.
-pub(crate) fn usage_malformed(u: &Value) -> bool {
-    let Some(o) = u.as_object() else { return true };
-    let bad_count = |v: Option<&Value>| v.is_some_and(|v| !v.is_null() && v.as_u64().is_none());
-    if [
-        "prompt_tokens",
-        "completion_tokens",
-        "total_tokens",
-        "prompt_cache_hit_tokens",
-        "prompt_cache_miss_tokens",
-    ]
-    .iter()
-    .any(|k| bad_count(o.get(*k)))
-    {
-        return true;
-    }
+/// Whether the cost fields of a usage cannot be taken as they are: a `cost` or an upstream cost that is not a
+/// finite amount, an `is_byok` that is no boolean, `cost_details` that is no object.
+pub(crate) fn money_malformed(o: &Map<String, Value>) -> bool {
     let bad_money = |v: Option<&Value>| {
         v.is_some_and(|v| !v.is_null() && !v.as_f64().is_some_and(|c| c.is_finite() && c >= 0.0))
     };
@@ -1066,15 +1052,37 @@ pub(crate) fn usage_malformed(u: &Value) -> bool {
         }
         Some(_) => return true,
     }
+    false
+}
+
+/// Whether a usage cannot be taken as it is: not an object, a count or the cost that is not a valid number
+/// (a fraction, a string, a negative number), a details object that is not an object, or two spellings of one
+/// count that disagree. What such a usage billed is unknown, and no number is booked for it.
+pub(crate) fn usage_malformed(u: &Value) -> bool {
+    let Some(o) = u.as_object() else { return true };
+    let bad_count = |v: Option<&Value>| v.is_some_and(|v| !v.is_null() && v.as_u64().is_none());
+    if [
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "prompt_cache_hit_tokens",
+        "prompt_cache_miss_tokens",
+    ]
+    .iter()
+    .any(|k| bad_count(o.get(*k)))
+    {
+        return true;
+    }
+    if money_malformed(o) {
+        return true;
+    }
     let mut details = Vec::new();
     for key in ["prompt_tokens_details", "completion_tokens_details"] {
         match o.get(key) {
             None | Some(Value::Null) => details.push(None),
             Some(Value::Object(d)) => {
-                if ["cached_tokens", "cache_write_tokens", "cache_write", "reasoning_tokens"]
-                    .iter()
-                    .any(|k| bad_count(d.get(*k)))
-                {
+                // Every count of a details object (audio, text, cached, reasoning, predictions...) is a whole number.
+                if d.values().any(|v| !v.is_null() && !v.is_object() && v.as_u64().is_none()) {
                     return true;
                 }
                 details.push(Some(d));
@@ -1085,37 +1093,27 @@ pub(crate) fn usage_malformed(u: &Value) -> bool {
     let num = |v: Option<&Value>| v.and_then(Value::as_u64);
     // A part cannot be larger than the whole it is a part of: the counts contradict each other. The wholes are
     // the ones the bill uses, so a count the server left out and a total lets one be derived first; with neither
-    // whole known, the total bounds both sides. The details of one side are disjoint (cached, written, missed and
-    // audio tokens of the prompt; reasoning and audio tokens of the completion), so they are summed, and the two
-    // sides together are no more than the total.
+    // whole known, the total bounds both sides. Details are not summed (text, audio and cached tokens of a prompt
+    // overlap): each is bounded by its own side, prompt and completion are disjoint, so the largest detail of each
+    // side together stay within `total_tokens`, and DeepSeek's hit and miss counts, which are disjoint, within the
+    // prompt.
     let (prompt, completion) = derived_parts(u);
     let total = num(o.get("total_tokens"));
     let (prompt_total, completion_total) = (prompt.or(total), completion.or(total));
     let prompt_details = details[0];
     let detail = |d: Option<&Map<String, Value>>, key: &str| num(d.and_then(|d| d.get(key)));
-    let sum = |d: Option<&Map<String, Value>>, skip: &[&str]| {
-        d.map_or(0u64, |d| {
-            d.iter()
-                .filter(|(k, _)| !skip.contains(&k.as_str()))
-                .filter_map(|(_, v)| v.as_u64())
-                .fold(0, u64::saturating_add)
-        })
-    };
-    // Two spellings of one count are one count: `cache_write` is `cache_write_tokens`, DeepSeek's hits are the
-    // cached tokens.
-    let own_write = detail(prompt_details, "cache_write_tokens").is_some();
-    let hits_apart = if detail(prompt_details, "cached_tokens").is_some() {
-        0
-    } else {
-        num(o.get("prompt_cache_hit_tokens")).unwrap_or(0)
-    };
-    let prompt_side = sum(prompt_details, if own_write { &["cache_write"] } else { &[] })
-        .saturating_add(hits_apart)
-        .saturating_add(num(o.get("prompt_cache_miss_tokens")).unwrap_or(0));
-    let completion_side = sum(details[1], &[]);
-    if prompt_total.is_some_and(|t| prompt_side > t)
-        || completion_total.is_some_and(|t| completion_side > t)
-        || total.is_some_and(|t| prompt_side.saturating_add(completion_side) > t)
+    let largest = |d: Option<&Map<String, Value>>| d.and_then(|d| d.values().filter_map(Value::as_u64).max());
+    let (hit, miss) = (
+        detail(prompt_details, "cached_tokens").or(num(o.get("prompt_cache_hit_tokens"))),
+        num(o.get("prompt_cache_miss_tokens")),
+    );
+    let prompt_largest = [largest(prompt_details), hit, miss].into_iter().flatten().max().unwrap_or(0);
+    let completion_largest = largest(details[1]).unwrap_or(0);
+    if prompt_total.is_some_and(|t| prompt_largest > t)
+        || completion_total.is_some_and(|t| completion_largest > t)
+        || total.is_some_and(|t| prompt_largest.saturating_add(completion_largest) > t)
+        || (hit.is_some()
+            && miss.is_some_and(|m| prompt_total.is_some_and(|t| hit.unwrap_or(0).saturating_add(m) > t)))
     {
         return true;
     }
@@ -1162,19 +1160,25 @@ fn derived_parts(u: &Value) -> (Option<u64>, Option<u64>) {
 /// the caller's own upstream key (`is_byok`) that fee plus the upstream inference cost, which is the total of
 /// the prompt and completion costs when the total itself is not given. Accounting that cannot be completed is no cost
 /// (the fee alone would undercount), not a guess. A server that says nothing of `is_byok` charged its `cost`.
-fn reported_cost(u: &Value) -> Option<f64> {
+pub(crate) fn reported_cost(u: &Value) -> Option<f64> {
     let money = |v: Option<&Value>| v.and_then(Value::as_f64).filter(|c| c.is_finite() && *c >= 0.0);
     let fee = money(u.get("cost"))?;
     if u.get("is_byok").and_then(Value::as_bool) != Some(true) {
         return Some(fee);
     }
     let details = u.get("cost_details")?;
-    let upstream = money(details.get("upstream_inference_cost")).or_else(|| {
+    // The charge upstream is the larger of the total and the sum of its parts: pieces of the accounting can come in
+    // chunks of their own, and a total of 0 beside parts of 0.6 and 0.3 is a part that was not yet known.
+    let parts = || {
         Some(
             money(details.get("upstream_inference_prompt_cost"))?
                 + money(details.get("upstream_inference_completions_cost"))?,
         )
-    })?;
+    };
+    let upstream = match (money(details.get("upstream_inference_cost")), parts()) {
+        (Some(total), Some(parts)) => total.max(parts),
+        (total, parts) => total.or(parts)?,
+    };
     Some(fee + upstream)
 }
 

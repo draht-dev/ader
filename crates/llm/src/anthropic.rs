@@ -154,8 +154,12 @@ impl Provider for Anthropic {
 
     /// One-hour cache writes cost twice the input price, 5-minute ones 1.25 times. A write count with no split by
     /// lifetime (only the flat count was reported) is priced at the 1-hour rate: an upper bound, never an undercount.
+    ///
+    /// A cost the server reports (an Anthropic-compatible router such as OpenRouter) is what it charged: it wins.
     fn price_billing(&self, model: &str, billing: &Billing) -> Option<f64> {
-        crate::cost_usd_by_lifetime(model, &billing.usage, billing.cache_write_5m)
+        billing
+            .reported_cost_usd
+            .or_else(|| crate::cost_usd_by_lifetime(model, &billing.usage, billing.cache_write_5m))
     }
 }
 
@@ -242,7 +246,8 @@ fn http_error(
 fn read_stream(chunks: &Chunks, cancel: &AtomicBool, sink: &mut Sink<'_>) -> Result<Response, LlmError> {
     let mut parser = SseParser::default();
     let mut acc = Accumulator::default();
-    // Set when an `error` event came: the rest is read through the same parser, but only within the tail's bound.
+    // Set when `message_stop` or an `error` event came: the rest is read through the same parser, but only within the
+    // tail's bound.
     let mut tail: Option<Tail> = None;
     loop {
         let chunk = match chunks.next_bounded(cancel, &mut tail) {
@@ -264,13 +269,13 @@ fn read_stream(chunks: &Chunks, cancel: &AtomicBool, sink: &mut Sink<'_>) -> Res
             if cancel.load(Ordering::Relaxed) {
                 return Err(acc.fail(LlmError::Cancelled, false));
             }
-            // The message ends at `message_stop`: whatever comes after it is not read.
-            match acc.handle(&data, sink) {
-                Ok(true) => return acc.finish(),
-                Ok(false) => {}
-                Err(e) => return Err(acc.fail(e, false)),
+            let name = parser.event_name().map(str::to_owned);
+            if let Err(e) = acc.handle(&data, name.as_deref(), sink) {
+                return Err(acc.fail(e, false));
             }
-            if tail.is_none() && acc.error_event.is_some() {
+            // The message ends at `message_stop`, and so does an error event: the rest of the body is read through the
+            // same parser, within the tail's bound.
+            if tail.is_none() && (acc.error_event.is_some() || acc.stopped) {
                 tail = Some(Tail::start(&mut parser));
             }
         }
@@ -303,6 +308,8 @@ struct Accumulator {
     conflict: Option<LlmError>,
     /// An `error` event, kept until the stream ends: it is the end of the stream only if it is the last event.
     error_event: Option<LlmError>,
+    /// `message_stop` came: nothing may follow it.
+    stopped: bool,
 }
 
 impl Accumulator {
@@ -340,6 +347,9 @@ impl Accumulator {
         if let Some(e) = self.error_event.take() {
             return Err(self.fail(e, true));
         }
+        if self.stopped {
+            return self.finish();
+        }
         Err(self.fail(LlmError::Stream("connection closed before message_stop".into()), false))
     }
 
@@ -354,10 +364,13 @@ impl Accumulator {
         self.conflict.get_or_insert_with(|| LlmError::Stream(what.to_owned()));
     }
 
-    /// Returns `true` at `message_stop`.
-    fn handle(&mut self, data: &str, sink: &mut Sink<'_>) -> Result<bool, LlmError> {
+    /// `name` is the `event:` line of the event, when it had one.
+    fn handle(&mut self, data: &str, name: Option<&str>, sink: &mut Sink<'_>) -> Result<(), LlmError> {
         if self.error_event.is_some() {
             return Err(self.bad("an event after an error event"));
+        }
+        if self.stopped {
+            return Err(self.bad("an event after message_stop"));
         }
         let ev: Value = match strict::parse_str(data) {
             Ok(v) if v.is_object() => v,
@@ -368,6 +381,10 @@ impl Accumulator {
         let Some(kind) = ev.get("type").and_then(Value::as_str) else {
             return Err(self.bad("an event with no string type"));
         };
+        // The name and the type are two statements about one event: where they differ, which is it?
+        if name.is_some_and(|n| n != kind) {
+            return Err(self.bad("an event whose name is not its type"));
+        }
         // The message starts the stream (an error can still come first, and is the API's answer).
         if !self.started && !matches!(kind, "message_start" | "error") {
             return Err(self.bad("an event before message_start"));
@@ -466,7 +483,7 @@ impl Accumulator {
                     }
                 }
             }
-            "message_stop" => return Ok(true),
+            "message_stop" => self.stopped = true,
             "error" => self.error_event = Some(self.stream_error(&ev, sink)),
             "ping" => {}
             // Event types added later are skipped, but not while a tool's input is open: the event could be a
@@ -474,7 +491,7 @@ impl Accumulator {
             _ if self.open_tool.is_none() => {}
             _ => return Err(self.bad("an event of an unknown type while a tool_use block is open")),
         }
-        Ok(false)
+        Ok(())
     }
 
     fn delta(&mut self, ev: &Value, index: Option<usize>, sink: &mut Sink<'_>) -> Result<(), LlmError> {
@@ -684,7 +701,7 @@ impl Accumulator {
             stop_reason,
             usage: billing.usage,
             known: billing.known,
-            reported_cost_usd: None,
+            reported_cost_usd: billing.reported_cost_usd,
             total_tokens: None,
             cache_write_5m: billing.cache_write_5m,
             earlier_attempts: Vec::new(),
@@ -701,7 +718,7 @@ fn append(block: &mut Value, key: &str, extra: &str) {
 /// What the usage objects of one response reported, merged: of each count the largest any event gave (what was billed
 /// is never less than a count the server reported, and a later event may carry a smaller interim one); a count an
 /// event lacks keeps its earlier value.
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 struct Counts {
     usage: Usage,
     /// Which counts were reported. A count the server never sent is unknown, not 0, whether or not input and
@@ -712,6 +729,9 @@ struct Counts {
     /// The largest cache write count of each lifetime (`cache_creation`), whichever event and place gave it.
     write_5m: Option<u64>,
     write_1h: Option<u64>,
+    /// What an Anthropic-compatible router adds to the usage: `cost`, `is_byok` and `cost_details`, merged as
+    /// OpenRouter's own usage is (the larger of each amount, any `is_byok` true).
+    money: Option<Value>,
 }
 
 impl Counts {
@@ -737,6 +757,13 @@ impl Counts {
             &mut self.thinking,
             u.pointer("/output_tokens_details/thinking_tokens").and_then(Value::as_u64),
         );
+        let money: Map<String, Value> = ["cost", "is_byok", "cost_details"]
+            .iter()
+            .filter_map(|k| u.get(*k).filter(|v| !v.is_null()).map(|v| ((*k).to_owned(), v.clone())))
+            .collect();
+        if !money.is_empty() {
+            crate::openai::merge_usage(self.money.get_or_insert_with(|| json!({})), &Value::Object(money));
+        }
     }
 
     /// The cache writes: each lifetime's largest count summed, and the larger of that and the flat count.
@@ -751,6 +778,7 @@ impl Counts {
             && self.thinking.is_none()
             && self.write_5m.is_none()
             && self.write_1h.is_none()
+            && self.money.is_none()
     }
 
     /// The counts disagree with each other, or cannot be checked: thinking tokens are a part of the output, so more
@@ -768,7 +796,7 @@ impl Counts {
         Billing {
             usage: Usage { cache_write: self.writes(), ..self.usage },
             known,
-            reported_cost_usd: None,
+            reported_cost_usd: self.money.as_ref().and_then(crate::openai::reported_cost),
             total_tokens: None,
             cache_write_5m: self.write_5m.unwrap_or(0).min(self.writes()),
         }
@@ -784,6 +812,7 @@ fn event_usages(v: &Value) -> impl Iterator<Item = &Value> {
         |u| {
             COUNT_FIELDS.iter().any(|k| u.get(*k).and_then(Value::as_u64).is_some())
                 || NESTED_COUNTS.iter().any(|p| u.pointer(p).and_then(Value::as_u64).is_some())
+                || ["cost", "is_byok", "cost_details"].iter().any(|k| u.get(*k).is_some_and(|v| !v.is_null()))
         },
     )
 }
@@ -795,7 +824,7 @@ fn usage_malformed(u: &Value) -> bool {
     }
     let Some(o) = u.as_object() else { return true };
     let bad_count = |v: Option<&Value>| v.is_some_and(|v| !v.is_null() && v.as_u64().is_none());
-    if COUNT_FIELDS.iter().any(|k| bad_count(o.get(*k))) {
+    if COUNT_FIELDS.iter().any(|k| bad_count(o.get(*k))) || crate::openai::money_malformed(o) {
         return true;
     }
     // The details are objects of counts (or nothing).

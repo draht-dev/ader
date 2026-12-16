@@ -1815,13 +1815,14 @@ fn the_turn_ends_at_message_stop_even_when_the_server_holds_the_connection() {
 }
 
 #[test]
-fn nothing_after_message_stop_is_read() {
-    // A tool call and a different stop reason after the end of the message change nothing.
+fn an_event_after_message_stop_within_the_bound_is_an_unknown_bill() {
+    // A tool call and a different stop reason after the end of the message are not read as part of it: the
+    // stream is not clean, and what the later events billed is not known.
     let mut ev = full_tool_turn("{\"code\":\"return 1\"}");
     ev.extend(stop_with("max_tokens", 99));
     ev.extend([tool_start(1, "late", json!({})), input_delta(1, "{}")]);
-    let r = run(&Mock::start(vec![Reply::sse(vec![sse(&ev)])]).client(api_key()), &request()).0.unwrap();
-    assert_eq!((r.stop_reason, r.tool_uses.len(), r.usage.output), (StopReason::ToolUse, 1, 9));
+    let e = run(&Mock::start(vec![Reply::sse(vec![sse(&ev)])]).client(api_key()), &request()).0.unwrap_err();
+    assert!(bill_is_unknown(&e), "{e:?}");
 }
 
 #[test]
@@ -2635,4 +2636,149 @@ fn one_hour_cache_writes_cost_twice_the_input_price_and_an_unsplit_count_is_boun
     );
     // No cache writes: the plain price.
     close(price(json!({"input_tokens": 10, "output_tokens": 1})), 0.0000045);
+}
+
+// Round 17.
+
+/// The events as an SSE body, each with the `event:` name given for it (the type of the event when none).
+fn sse_named(events: &[(Option<&str>, Value)]) -> Vec<u8> {
+    let mut out = String::new();
+    for (name, e) in events {
+        if let Some(name) = name.or_else(|| e["type"].as_str()) {
+            out.push_str(&format!("event: {name}\n"));
+        }
+        out.push_str(&format!("data: {e}\n\n"));
+    }
+    out.into_bytes()
+}
+
+#[test]
+fn the_event_name_must_be_the_type_of_the_event() {
+    let mut ev =
+        vec![message_start(json!({"input_tokens": 5, "output_tokens": 1})), tool_start(0, "t", json!({}))];
+    ev.push(input_delta(0, "{\"code\":\"return 4"));
+    let mid = input_delta(0, "2\"}");
+    ev.extend([block_stop(0)]);
+    ev.extend(stop_with("tool_use", 9));
+    let named = |name: &str| {
+        let mut all: Vec<(Option<&str>, Value)> = ev.iter().map(|e| (None, e.clone())).collect();
+        all.insert(3, (Some(if name.is_empty() { "content_block_delta" } else { name }), mid.clone()));
+        sse_named(&all)
+    };
+    // The same event under the name `content_block_delta` is the one it says it is.
+    let r = run(&Mock::start(vec![Reply::sse(vec![named("")])]).client(api_key()), &request()).0.unwrap();
+    assert_eq!(r.tool_uses[0].input, json!({"code": "return 42"}));
+    // Under the name of another event it is two things at once: malformed.
+    for other in ["ping", "message_delta", "mystery"] {
+        let e = run(&Mock::start(vec![Reply::sse(vec![named(other)])]).client(api_key()), &request())
+            .0
+            .unwrap_err();
+        assert!(bill_is_unknown(&e), "{other}: {e:?}");
+    }
+    // The type `ping` that carries an input delta, under the name of a delta (the repro).
+    let ping =
+        json!({"type": "ping", "index": 0, "delta": {"type": "input_json_delta", "partial_json": "9"}});
+    let mut all: Vec<(Option<&str>, Value)> = ev.iter().map(|e| (None, e.clone())).collect();
+    all.insert(3, (Some("content_block_delta"), ping));
+    let e = run(&Mock::start(vec![Reply::sse(vec![sse_named(&all)])]).client(api_key()), &request())
+        .0
+        .unwrap_err();
+    assert!(bill_is_unknown(&e), "{e:?}");
+    // A stream with no event: lines at all is read by the types.
+    let mut body = Vec::new();
+    for e in &text_stream(&["x"]) {
+        body.extend_from_slice(format!("data: {e}\n\n").as_bytes());
+    }
+    assert!(run(&Mock::start(vec![Reply::sse(vec![body])]).client(api_key()), &request()).0.is_ok());
+}
+
+#[test]
+fn after_message_stop_the_body_is_read_to_its_end_within_the_bound() {
+    let whole = || sse(&text_stream(&["hi"]));
+    // Any event, a usage event included, makes the bill unknown.
+    for late in [
+        json!({"type": "ping"}),
+        json!({"type": "message_delta", "delta": {}, "usage": {"output_tokens": 999}}),
+        json!({"type": "message_stop"}),
+    ] {
+        let body = [whole(), sse(std::slice::from_ref(&late))].concat();
+        let e = run(&Mock::start(vec![Reply::sse(vec![body])]).client(api_key()), &request()).0.unwrap_err();
+        assert!(bill_is_unknown(&e), "{late}: {e:?}");
+    }
+    // A line cut off at the end of the body, too.
+    let body = [whole(), b"event: pi".to_vec()].concat();
+    let e = run(&Mock::start(vec![Reply::sse(vec![body])]).client(api_key()), &request()).0.unwrap_err();
+    assert!(bill_is_unknown(&e), "{e:?}");
+    // Comments and blank lines are nothing.
+    let body = [whole(), b": keep-alive\n\n\n".to_vec()].concat();
+    assert!(run(&Mock::start(vec![Reply::sse(vec![body])]).client(api_key()), &request()).0.is_ok());
+    // A body shorter than its Content-Length: the connection broke after the message, and what it still owed is unknown.
+    let mut reply = Reply::sse(vec![whole()]);
+    reply.headers.push(("content-length", "100000".into()));
+    let e = run(&Mock::start(vec![reply]).client(api_key()), &request()).0.unwrap_err();
+    assert!(bill_is_unknown(&e), "{e:?}");
+    // Silence until the bound is a clean end.
+    let mut reply = Reply::sse(vec![whole()]);
+    reply.stall = Duration::from_secs(20);
+    let started = std::time::Instant::now();
+    assert!(run(&Mock::start(vec![reply]).client(api_key()), &request()).0.is_ok());
+    assert!(started.elapsed() < Duration::from_secs(5), "waited {:?}", started.elapsed());
+}
+
+#[test]
+fn a_cost_that_an_anthropic_compatible_router_reports_is_booked_like_draht_books_it() {
+    let mock = Mock::start(vec![]);
+    let client = mock.client(api_key());
+    // draht's production-derived fixture (anthropic-sse-parsing.test.ts): 12 in, 5 out, cost 0.004.
+    let r = run_events(usage_stream(
+        json!({"input_tokens": 12, "output_tokens": 1}),
+        json!({"output_tokens": 5, "cost": 0.004, "is_byok": false, "cost_details": {"upstream_inference_cost": 0.003}}),
+    ))
+    .unwrap();
+    assert_eq!((r.usage.input, r.usage.output, r.reported_cost_usd), (12, 5, Some(0.004)));
+    // The reported cost wins over a table price, and is the price of a model the table does not know.
+    assert_eq!(client.price_billing("anthropic/claude-haiku-4.5", &r.billing()), Some(0.004));
+    assert_eq!(client.price_billing("claude-haiku-5-5", &r.billing()), Some(0.004));
+    // A call on the caller's own key: the fee and the upstream cost.
+    let r = run_events(usage_stream(
+        json!({"input_tokens": 12, "output_tokens": 1}),
+        json!({"output_tokens": 5, "cost": 0.1, "is_byok": true, "cost_details": {"upstream_inference_cost": 0.9}}),
+    ))
+    .unwrap();
+    assert_eq!(r.reported_cost_usd, Some(1.0));
+    // The pieces in two events, in either order.
+    for (a, b) in [
+        (
+            json!({"cost": 0, "is_byok": true, "cost_details": {"upstream_inference_cost": 0}}),
+            json!({"cost_details": {"upstream_inference_prompt_cost": 0.6, "upstream_inference_completions_cost": 0.3}}),
+        ),
+        (
+            json!({"cost_details": {"upstream_inference_prompt_cost": 0.6, "upstream_inference_completions_cost": 0.3}}),
+            json!({"cost": 0, "is_byok": true, "cost_details": {"upstream_inference_cost": 0}}),
+        ),
+    ] {
+        let mut ev =
+            usage_stream(json!({"input_tokens": 12, "output_tokens": 1}), json!({"output_tokens": 5}));
+        ev[0]["message"]["usage"].as_object_mut().unwrap().extend(a.as_object().unwrap().clone());
+        let at = ev.len() - 2;
+        ev[at]["usage"].as_object_mut().unwrap().extend(b.as_object().unwrap().clone());
+        let c = run_events(ev).unwrap().reported_cost_usd.unwrap();
+        assert!((c - 0.9).abs() < 1e-9, "{c}");
+    }
+    // A cost that is not a cost is an unknown bill.
+    let e = run_events(usage_stream(
+        json!({"input_tokens": 12, "output_tokens": 1}),
+        json!({"output_tokens": 5, "cost": "free"}),
+    ))
+    .unwrap_err();
+    assert!(bill_is_unknown(&e), "{e:?}");
+    // An HTTP 503 whose usage is only a cost: booked, over the budget's reach, and not retried for free.
+    let body = json!({"type": "error", "error": {"type": "overloaded_error", "message": "x"}, "usage": {"cost": 0.9}});
+    let mut reply = Reply::error(503, "overloaded_error", "x");
+    reply.chunks = vec![body.to_string().into_bytes()];
+    let mock = Mock::start(vec![reply, Reply::sse(vec![sse(&text_stream(&["x"]))])]);
+    let e = run(&mock.client(api_key()), &request()).0.unwrap_err();
+    let b = e.billing().expect("billed");
+    assert_eq!((b.reported_cost_usd, b.budget_tokens()), (Some(0.9), None), "{e:?}");
+    assert_eq!(mock.requests(), 1, "an attempt that billed $0.90 is not retried");
 }

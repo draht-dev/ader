@@ -2546,7 +2546,6 @@ fn counts_that_contradict_their_totals_are_an_unknown_bill() {
         json!({"prompt_tokens": 100, "completion_tokens": 5, "prompt_cache_hit_tokens": 80, "prompt_cache_miss_tokens": 40}),
         json!({"prompt_tokens": 100, "completion_tokens": 5, "completion_tokens_details": {"reasoning_tokens": 9}}),
         json!({"prompt_tokens": 100, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 101}}),
-        json!({"prompt_tokens": 100, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 60, "cache_write_tokens": 50}}),
         json!({"prompt_tokens": 100, "completion_tokens": 5, "prompt_tokens_details": {"audio_tokens": 500}}),
     ] {
         let e = refused(vec![chunk(json!({"content": "x"}), Some("stop")), usage_chunk(usage.clone())]);
@@ -3139,9 +3138,6 @@ fn prompt_and_completion_details_together_never_exceed_the_total() {
     let bad = [
         json!({"total_tokens": 100, "prompt_tokens_details": {"cached_tokens": 80}, "completion_tokens_details": {"reasoning_tokens": 80}}),
         json!({"total_tokens": 150, "prompt_tokens": 100, "completion_tokens": 100, "prompt_tokens_details": {"cached_tokens": 90}, "completion_tokens_details": {"reasoning_tokens": 90}}),
-        // Within one side: cached and audio together are more than the prompt.
-        json!({"prompt_tokens": 90, "completion_tokens": 60, "total_tokens": 150, "prompt_tokens_details": {"cached_tokens": 80, "audio_tokens": 20}}),
-        json!({"prompt_tokens": 100, "completion_tokens": 10, "prompt_tokens_details": {"cached_tokens": 60}, "prompt_cache_miss_tokens": 30, "prompt_cache_hit_tokens": 60, "completion_tokens_details": {"reasoning_tokens": 10, "audio_tokens": 5}}),
     ];
     for usage in bad {
         // One chunk.
@@ -3202,4 +3198,113 @@ fn a_signature_only_reasoning_text_is_normalised_to_empty_text() {
         ),
         want
     );
+}
+
+// Round 17.
+
+fn books(usage: Value) -> Option<u64> {
+    let ev = vec![chunk(json!({"content": "x"}), Some("stop")), usage_chunk(usage)];
+    run(&one_stream(ev).client(), &request()).0.ok().map(|r| r.billing().budget_tokens().unwrap())
+}
+
+#[test]
+fn details_that_overlap_are_each_bounded_by_their_own_side_and_never_summed() {
+    // LiteLLM's published shape: text and cached tokens overlap (BerriAI/litellm#14849).
+    let litellm = json!({"prompt_tokens": 262960, "completion_tokens": 1744, "total_tokens": 264704,
+        "prompt_tokens_details": {"text_tokens": 262960, "cached_tokens": 257955}});
+    assert_eq!(books(litellm), Some(264_704));
+    // A cached prompt with audio in it (Azure caches input_audio).
+    let audio = json!({"prompt_tokens": 1280, "completion_tokens": 20, "total_tokens": 1300,
+        "prompt_tokens_details": {"cached_tokens": 1024, "audio_tokens": 800}});
+    assert_eq!(books(audio), Some(1300));
+    // Cached tokens beside cache writes, as OpenRouter reports them.
+    let written = json!({"prompt_tokens": 100, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 60, "cache_write_tokens": 50}});
+    assert!(books(written).is_some());
+    // A detail above its own side, and prompt and completion details that cannot both be true, are unknown.
+    for usage in [
+        json!({"total_tokens": 100, "prompt_tokens_details": {"cached_tokens": 80}, "completion_tokens_details": {"reasoning_tokens": 80}}),
+        json!({"prompt_tokens": 100, "completion_tokens": 5, "prompt_tokens_details": {"audio_tokens": 500}}),
+        json!({"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110, "prompt_tokens_details": {"cached_tokens": 90}, "completion_tokens_details": {"reasoning_tokens": 20}}),
+        json!({"prompt_tokens": 100, "completion_tokens": 5, "prompt_cache_hit_tokens": 70, "prompt_cache_miss_tokens": 40}),
+    ] {
+        let e = refused(vec![chunk(json!({"content": "x"}), Some("stop")), usage_chunk(usage.clone())]);
+        assert!(e.billing().is_some_and(|b| b.budget_tokens().is_none()), "{usage} {e:?}");
+    }
+}
+
+#[test]
+fn every_detail_count_is_validated_like_any_other_count() {
+    for bad in [json!(100.5), json!("500"), json!(-1), json!(true), json!([1])] {
+        for details in ["prompt_tokens_details", "completion_tokens_details"] {
+            for key in ["audio_tokens", "text_tokens", "image_tokens", "accepted_prediction_tokens"] {
+                let usage =
+                    json!({"prompt_tokens": 1000, "completion_tokens": 1000, details: {key: bad.clone()}});
+                let e =
+                    refused(vec![chunk(json!({"content": "x"}), Some("stop")), usage_chunk(usage.clone())]);
+                assert!(e.billing().is_some_and(|b| b.budget_tokens().is_none()), "{usage} {e:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_empty_completion_id_is_an_identity_like_any_other() {
+    let with_id = |id: &str, delta: Value, finish: Option<&str>| {
+        let mut c = chunk(delta, finish);
+        c["id"] = json!(id);
+        c
+    };
+    let call = |args: &str| call_fragment(0, Some("c"), Some("codemode"), args);
+    let ev = vec![
+        with_id("", call("{\"code\":\"return 4"), None),
+        with_id("B", json!({"tool_calls": [{"index": 0, "function": {"arguments": "2\"}"}}]}), None),
+        with_id("B", json!({}), Some("tool_calls")),
+        {
+            let mut u = usage_chunk(json!({"prompt_tokens": 10, "completion_tokens": 5}));
+            u["id"] = json!("B");
+            u
+        },
+    ];
+    let e = refused(ev);
+    assert!(e.billing().is_some_and(|b| b.budget_tokens().is_none()), "{e:?}");
+    // One empty id throughout is one completion, and a content-free annotation with another id is not content.
+    let ev = vec![
+        with_id("", json!({"content": "a"}), None),
+        with_id("", json!({"content": "b"}), Some("stop")),
+        {
+            let mut u = usage_chunk(json!({"prompt_tokens": 1, "completion_tokens": 1}));
+            u["id"] = json!("");
+            u
+        },
+    ];
+    assert_eq!(run(&one_stream(ev).client(), &request()).0.unwrap().text, "ab");
+}
+
+#[test]
+fn byok_accounting_is_completed_across_chunks_and_places_in_either_order() {
+    let a = json!({"prompt_tokens": 5, "completion_tokens": 1, "cost": 0, "is_byok": true, "cost_details": {"upstream_inference_cost": 0}});
+    let b = json!({"cost_details": {"upstream_inference_cost": null, "upstream_inference_prompt_cost": 0.6, "upstream_inference_completions_cost": 0.3}});
+    for pair in [[a.clone(), b.clone()], [b.clone(), a.clone()]] {
+        let ev = vec![
+            chunk(json!({"content": "x"}), Some("stop")),
+            usage_chunk(pair[0].clone()),
+            usage_chunk(pair[1].clone()),
+        ];
+        let c = run(&one_stream(ev).client(), &request()).0.unwrap().reported_cost_usd.unwrap();
+        assert!((c - 0.9).abs() < 1e-9, "{c}");
+    }
+    // The larger of the total and the sum of its parts, in one object, too.
+    let both = json!({"prompt_tokens": 5, "completion_tokens": 1, "cost": 0.1, "is_byok": true, "cost_details": {"upstream_inference_cost": 0.2, "upstream_inference_prompt_cost": 0.6, "upstream_inference_completions_cost": 0.3}});
+    let ev = vec![chunk(json!({"content": "x"}), Some("stop")), usage_chunk(both)];
+    let c = run(&one_stream(ev).client(), &request()).0.unwrap().reported_cost_usd.unwrap();
+    assert!((c - 1.0).abs() < 1e-9, "{c}");
+    // An HTTP error body: the outer usage and the one inside the error.
+    for (outer, inner) in [(a.clone(), b.clone()), (b, a)] {
+        let body = json!({"error": {"message": "x", "code": 503, "usage": inner}, "usage": outer});
+        let mock =
+            Mock::start(vec![Reply::error(503, body), Reply::sse(vec![data(&text_stream(&["x"])), done()])]);
+        let r = run(&mock.client(), &request()).0.unwrap();
+        let c = r.earlier_attempts[0].reported_cost_usd.unwrap();
+        assert!((c - 0.9).abs() < 1e-9, "{c}");
+    }
 }

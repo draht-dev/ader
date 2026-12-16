@@ -11,6 +11,9 @@ pub(crate) struct SseParser {
     /// belongs to that terminator.
     skip_lf: bool,
     data: Vec<String>,
+    /// The `event:` name given since the last event was dispatched, and the one of the event dispatched last.
+    name: Option<String>,
+    last_name: Option<String>,
     data_len: usize,
     limit: usize,
     /// Whether a line was read yet: a byte order mark may only be where the stream begins, and is refused there.
@@ -30,6 +33,8 @@ impl SseParser {
             scanned: 0,
             skip_lf: false,
             data: Vec::new(),
+            name: None,
+            last_name: None,
             data_len: 0,
             limit,
             started: false,
@@ -40,6 +45,11 @@ impl SseParser {
     /// what a read happened to bring, so the outcome does not depend on where the reads were cut.
     pub(crate) fn push(&mut self, bytes: &[u8]) {
         self.buf.extend_from_slice(bytes);
+    }
+
+    /// The `event:` name of the event [`SseParser::next_event`] returned last, if it had one.
+    pub(crate) fn event_name(&self) -> Option<&str> {
+        self.last_name.as_deref()
     }
 
     /// Bytes pushed that no line has consumed yet.
@@ -108,8 +118,10 @@ impl SseParser {
             self.buf.drain(..consumed);
             self.scanned = 0;
             if line.is_empty() {
+                let name = self.name.take();
                 if !self.data.is_empty() {
                     self.data_len = 0;
+                    self.last_name = name;
                     return Ok(Some(std::mem::take(&mut self.data).join("\n")));
                 }
             } else if let Some(rest) = line.strip_prefix("data:") {
@@ -119,8 +131,10 @@ impl SseParser {
                     return Err(format!("SSE event too large (over {} bytes)", self.limit));
                 }
                 self.data.push(rest.to_owned());
+            } else if let Some(rest) = line.strip_prefix("event:") {
+                self.name = Some(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
             }
-            // `event:`, `id:`, `retry:` and `:` comments carry nothing we use.
+            // `id:`, `retry:` and `:` comments carry nothing we use.
         }
     }
 }
@@ -146,6 +160,18 @@ mod tests {
         let mut p = SseParser::default();
         p.push(STREAM.as_bytes());
         assert_eq!(drain(&mut p), expected());
+    }
+
+    #[test]
+    fn the_event_name_belongs_to_the_event_it_precedes() {
+        let mut p = SseParser::default();
+        p.push(b"event: one\ndata: a\n\ndata: b\n\nevent: lost\n\nevent: three\r\nevent: four\ndata: c\n\n");
+        let mut got = Vec::new();
+        while let Some(d) = p.next_event().unwrap() {
+            got.push((p.event_name().map(str::to_owned), d));
+        }
+        let some = |n: &str, d: &str| (Some(n.to_owned()), d.to_owned());
+        assert_eq!(got, [some("one", "a"), (None, "b".to_owned()), some("four", "c")]);
     }
 
     #[test]
