@@ -8,8 +8,10 @@ const fail = (message) => { console.log(JSON.stringify({ metricsError: `${proces
 const r = { turns: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0, costNano: "0", toolCalls: {}, toolErrors: 0, codemodeFailed: 0, stopReason: null, errorMessage: null };
 let nano = 0n;
 for (const line of readFileSync(process.argv[2], "utf8").split("\n")) {
-  if (!line.startsWith("{")) continue;
+  // Every non-blank line is a record (an indented or space-led one too); one that cannot be read may hold the cost.
+  if (line.trim() === "") continue;
   let e; try { e = JSON.parse(line); } catch { fail("an event record is not valid JSON, so the cost of the run is not known"); }
+  if (e === null || typeof e !== "object" || Array.isArray(e)) fail("an event record is not a JSON object, so the cost of the run is not known");
   if (e.type === "turn_end") r.turns++;
   if (e.type === "message_end" && e.message?.role === "assistant") {
     const u = e.message.usage ?? {};

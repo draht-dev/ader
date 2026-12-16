@@ -26,6 +26,9 @@ use sanitize::{one_line, sanitize};
 
 /// Exit code of a run that ended on a usage error or a project file that loosens the global one.
 const USAGE_ERROR: u8 = 2;
+/// Last stderr line of every run that ended before its task started (see `die`): no provider call was
+/// made, so nothing was billed.
+const NO_REQUEST_LINE: &str = "ader: the task did not start, so no request was sent";
 /// Exit codes of a run stopped by a signal: 128 + SIGINT's number is kept for SIGTERM as well.
 const EXIT_CANCELLED: i32 = 130;
 const EXIT_HANGUP: i32 = 129;
@@ -108,6 +111,9 @@ fn usage_error(message: &str) -> ExitCode {
 /// `error` event on stdout.
 fn die(mode: Mode, code: u8, line: impl std::fmt::Display, message: impl std::fmt::Display) -> ExitCode {
     say(line);
+    // The eval kit reads this line: a run without a session log is a known zero cost only if it can
+    // show that no request was sent.
+    say(NO_REQUEST_LINE);
     if mode != Mode::Text {
         events::write_line(&events::error(&sanitize(&message.to_string()), i32::from(code)));
     }

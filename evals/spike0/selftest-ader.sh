@@ -424,6 +424,28 @@ check "corrupt session log: run.sh exits 2 with a BUDGET STOP that names the log
 check "corrupt session log: one row (stop = metrics_error), the second task never started" "$(sed -n 2p "$CR/results.tsv" | cut -f1,2,13)/$(wc -l < "$CR/results.tsv" | tr -d ' ')" "T1-fix-failing-test	ader	metrics_error/2"
 check "corrupt session log: the stop is in meta.txt too" "$(grep -c '^BUDGET STOP' "$CR/meta.txt")" 1
 
+# No session log is a known zero cost only when ader shows that it sent no request (run.sh: ader_made_no_request). The stub writes no
+# log and behaves as $T/nolog-mode says.
+cat > "$T/ader-nolog" <<'NOLOG'
+#!/bin/sh
+[ "$1" = --version ] && { echo "ader nolog-stub"; exit 0; }
+case $(cat "${0%/*}/nolog-mode") in
+  billed) echo "ader: warning: cannot create the session log: disk full" >&2
+          echo "2 turns, 1 scripts (0 failed), tokens: input 100 cache read 0 cache write 0 output 20" >&2; exit 0;;
+  failed) echo "ader: the provider did not answer" >&2; exit 1;;
+  usage) echo "ader: usage" >&2; exit 2;;
+  marker) echo "ader: key too short" >&2; echo "ader: the task did not start, so no request was sent" >&2; exit 1;;
+  zero) echo "0 turns, 0 scripts (0 failed), tokens: input 0 cache read 0 cache write ? output 0" >&2; exit 1;;
+esac
+NOLOG
+chmod +x "$T/ader-nolog"
+for mode in billed failed usage marker zero; do
+  echo $mode > "$T/nolog-mode"
+  NRUN=$(ANTHROPIC_API_KEY=sk-dummy-nolog-0123456789 ADER="$T/ader-nolog" SPIKE_WORK="$T/work" RESULTS_DIR="$T/nolog-$mode" "$KIT/run.sh" anthropic/claude-haiku-5-5:low ader "T1-fix-failing-test" 1.00 1 2>&1); rc=$?
+  case $mode in billed|failed) want="2/1";; *) want="0/0";; esac
+  check "no session log, ader $mode: run.sh $( [ "$want" = 2/1 ] && echo stops as unknown || echo records a known zero )" "$rc/$(echo "$NRUN" | grep -c '^BUDGET STOP: the cost of T1-fix-failing-test.ader.1 cannot be read')" "$want"
+done
+
 # Draht modes skip the ader-only tasks with a line (DRAHT=true: nothing of draht is started, no row is written).
 SKIPOUT=$(DRAHT="$(command -v true)" SPIKE_WORK="$T/work" RESULTS_DIR="$T/skip" "$KIT/run.sh" anthropic/claude-haiku-5-5 std "B1-large-file B3-endless-loop B4-tiny-budget" 1.00 1 2>&1)
 check "skip: lines" "$(echo "$SKIPOUT" | grep -c '^skip B[134]-.* in mode std: ader-only task')" 3
@@ -713,7 +735,10 @@ printf '%s\n' '{"type":"turn_end"}' '{"type":"message_end","message":{"role":"as
 printf '%s\n' '{"type":"turn_end"}' '{"type":"message_end","message":{"role":"assistant","usage":{"input":1' > "$T/dm/torn.jsonl"
 printf '%s\n' '{"type":"message_end","message":{"role":"assistant","usage":{"input":1,"output":2,"cost":{"total":"free"}}}}' > "$T/dm/charge.jsonl"
 check "draht metrics: a readable log is summed" "$(node "$KIT/lib/metrics.mjs" "$T/dm/good.jsonl" | node -e 'const r=JSON.parse(require("fs").readFileSync(0));console.log(r.turns,r.costUsd)')" "1 0.5"
-for bad_log in torn charge; do
+printf ' %s\n' '{"type":"message_end","message":{"role":"assistant","usage":{"input":1,"output":2,"cost":{"total":0.5}}}}' > "$T/dm/indent.jsonl"
+printf '  %s\n' '{"type":"message_end","message":{"role":"assistant","usage":{"input":1' > "$T/dm/indenttorn.jsonl"
+check "draht metrics: a record with leading space is still counted" "$(node "$KIT/lib/metrics.mjs" "$T/dm/indent.jsonl" | node -e 'const r=JSON.parse(require("fs").readFileSync(0));console.log(r.costUsd)')" "0.5"
+for bad_log in torn charge indenttorn; do
   check "draht metrics: $bad_log log is an error and exit 1" "$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" | grep -c metricsError)/$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" > /dev/null; echo $?)" "1/1"
 done
 [ "$bad" = 0 ] && echo "selftest-ader: all ok" || echo "selftest-ader: FAILED"

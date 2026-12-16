@@ -22,7 +22,8 @@
 # least as large as the dearest run so far; the first run needs a positive budget, as no run has shown what one costs. When it
 # cannot be shown that the budget covers another run, run.sh stops with BUDGET STOP (exit 2) instead of starting it.
 # PRIOR_MAX_NANO (nano-dollars, default 0) seeds "the dearest run so far" with the dearest run of an earlier stage.
-# A session log that cannot be read (lib/metrics-ader.mjs: not an ader log, or ader exited 0 without one) makes the cost of the run unknown:
+# A session log that cannot be read (lib/metrics-ader.mjs: not an ader log) or is missing without proof that ader sent no request
+# (ader_made_no_request) makes the cost of the run unknown:
 # BUDGET STOP, exit 2, stop column metrics_error. The first thing run.sh does is move the caller's provider credentials out of its
 # environment (lib/provider-env.sh: kit_enter), so no project command finds them in /proc/<pid>/environ of an ancestor.
 set -uo pipefail
@@ -50,6 +51,15 @@ EXEC_TOML=$(IFS=,; echo "${ADER_EXEC[*]-}"); EXEC_TOML="${EXEC_TOML//,/, }"
 MODEL="${1:?model, e.g. anthropic/claude-haiku-5-5:low}"; MODES="${2:-std code}"; TASKS="${3:-all}"; BUDGET="${4:-3.00}"; REPEATS="${5:-1}"
 BUDGET_N=$(node "$KIT/lib/dollars.mjs" budget "$BUDGET") || { echo "budget_usd must be a plain decimal number of dollars such as 3.00, not '$BUDGET'" >&2; exit 1; }
 usd() { node "$KIT/lib/dollars.mjs" format "$1"; }
+# $1 ader's exit status, $2 its stderr: whether ader shows that it sent no request, so that a missing session log is a known zero.
+# Three signals, each one ader gives before a request can happen: exit 2 (usage, config or refusal of the project file), the line
+# ader prints when it ends before its task started, and a summary of 0 turns with known zero input and output tokens.
+ader_made_no_request() {
+  [ "$1" = 2 ] && return 0
+  [ -f "$2" ] || return 1
+  grep -qxF 'ader: the task did not start, so no request was sent' "$2" && return 0
+  grep -Eq '(^|[^0-9])0 turns, 0 scripts \(0 failed\), tokens: input 0 cache read [^ ]+ cache write [^ ]+ output 0( |,|$)' "$2"
+}
 # PRIOR_MAX_NANO: the dearest run of an earlier stage of the same job (gate.sh sets it), so that the rule below holds across stages.
 PRIOR_MAX_NANO="${PRIOR_MAX_NANO:-0}"; case $PRIOR_MAX_NANO in ''|*[!0-9]*) echo "PRIOR_MAX_NANO must be an integer number of nano-dollars" >&2; exit 1;; esac
 [ -f "$KIT/lib/codemode-hint.txt" ] || { echo "missing lib/codemode-hint.txt" >&2; exit 1; }
@@ -124,11 +134,10 @@ for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
       if ! M=$(node "$KIT/lib/metrics-ader.mjs" "$EV"); then
         METRICS_ERR=$(echo "$M" | node -e 'try { console.log(JSON.parse(require("fs").readFileSync(0)).metricsError ?? "") } catch { }')
         [ -n "$METRICS_ERR" ] || METRICS_ERR="lib/metrics-ader.mjs failed"
-      elif [ "$RC" = 0 ] && [ "$(echo "$M" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0)).exit)')" = no_session ]; then
-        METRICS_ERR="ader exited 0 but wrote no session log"
-      elif [ "$RC" = 124 ] && [ "$(echo "$M" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0)).exit)')" = no_session ]; then
-        # Killed by the time limit before it logged anything: it may have been billed, so the cost is not known (not 0).
-        METRICS_ERR="ader was stopped by the time limit and wrote no session log"
+      elif [ "$(echo "$M" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0)).exit)')" = no_session ] && ! ader_made_no_request "$RC" "$OUT/$ID.err"; then
+        # No log is a known zero only when ader shows that no provider call happened. Creating the log can fail while the run
+        # goes on (a warning, by design), a run can be killed before it logs: either may have been billed, so it is unknown, not 0.
+        METRICS_ERR="ader wrote no session log (exit $RC) and nothing shows that it sent no request"
       fi;;
     *)
       # Fail closed here too: an event record or charge draht's log holds that cannot be read is an unknown cost, not 0.

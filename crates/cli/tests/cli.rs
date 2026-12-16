@@ -1557,6 +1557,8 @@ fn a_sixteen_byte_key_is_masked_everywhere_and_a_shorter_one_is_refused() {
         assert!(err.contains("OPENROUTER_API_KEY must be at least 16 bytes"), "{err}");
         assert!(err.contains("leave OPENROUTER_API_KEY unset"), "{err}");
         assert!(!err.contains(short), "{err}");
+        // The kit reads this line to know that nothing was billed when no session log exists.
+        assert_eq!(err.lines().last(), Some("ader: the task did not start, so no request was sent"), "{err}");
         assert!(api.bodies.lock().unwrap().is_empty());
     }
 }
