@@ -409,6 +409,8 @@ mod tests {
         calls.map(|v| v.into_iter().map(|c| (c.id.unwrap_or_default(), c.name, c.args)).collect())
     }
 
+    type Expected = Result<Vec<(String, String, String)>, Ambiguity>;
+
     fn call(id: &str, name: &str, args: &str) -> (String, String, String) {
         (id.to_owned(), name.to_owned(), args.to_owned())
     }
@@ -417,7 +419,7 @@ mod tests {
     #[test]
     fn the_rules_give_one_answer_for_every_shape_that_was_raised() {
         let n = Some("codemode");
-        let cases: Vec<(&str, Vec<Fragment>, Result<Vec<(String, String, String)>, Ambiguity>)> = vec![
+        let cases: Vec<(&str, Vec<Fragment>, Expected)> = vec![
             ("nothing", vec![], Ok(vec![])),
             (
                 "role-only entries carry nothing",
