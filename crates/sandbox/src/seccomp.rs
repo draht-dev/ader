@@ -14,6 +14,13 @@ use crate::spec::Net;
 
 type Rules = BTreeMap<i64, Vec<SeccompRule>>;
 
+/// `kexec_file_load`. The `libc` crate has no constant for it on aarch64 musl; arm64 uses the
+/// generic syscall table (`include/uapi/asm-generic/unistd.h`), where it is 294.
+#[cfg(all(target_arch = "aarch64", target_env = "musl"))]
+const SYS_KEXEC_FILE_LOAD: i64 = 294;
+#[cfg(not(all(target_arch = "aarch64", target_env = "musl")))]
+const SYS_KEXEC_FILE_LOAD: i64 = libc::SYS_kexec_file_load;
+
 /// Denied with `EPERM`, whatever the arguments.
 const DENIED: &[i64] = &[
     libc::SYS_ptrace,
@@ -38,7 +45,7 @@ const DENIED: &[i64] = &[
     libc::SYS_finit_module,
     libc::SYS_delete_module,
     libc::SYS_kexec_load,
-    libc::SYS_kexec_file_load,
+    SYS_KEXEC_FILE_LOAD,
     libc::SYS_add_key,
     libc::SYS_request_key,
     libc::SYS_keyctl,
