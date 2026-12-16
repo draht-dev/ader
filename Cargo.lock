@@ -54,6 +54,7 @@ dependencies = [
  "fastrand",
  "libc",
  "rquickjs",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use ader_config::Config;
 use ader_engine::{CallContext, Host, HostError};
 use ader_hooks::Redactor;
+use ader_tools::ProjectAccess;
 use ader_tools::{
     schema_to_type, CatalogBuilder, CatalogError, NamespaceInfo, Source, ToolCatalog, ToolEntry, ToolHost,
     ToolProvider, TruncateField,
@@ -158,7 +159,7 @@ fn host(
 
 fn call_until(host: &ToolHost, name: &str, args: Value, deadline: Instant) -> Result<Value, HostError> {
     let cancel = AtomicBool::new(false);
-    host.call(name, args, &CallContext { deadline, cancel: &cancel })
+    host.call(name, args, &CallContext::new(deadline, &cancel))
 }
 
 fn call(host: &ToolHost, name: &str, args: Value) -> Result<Value, HostError> {
@@ -179,6 +180,10 @@ fn the_host_stops_discovery_at_the_script_deadline() {
 struct Echo;
 
 impl ToolProvider for Echo {
+    fn project_access(&self, _tool: &ToolEntry) -> ProjectAccess {
+        ProjectAccess::None
+    }
+
     fn policy(&self, _tool: &ToolEntry, _args: &Value) -> Result<(), HostError> {
         Ok(())
     }
@@ -249,6 +254,10 @@ const SECRET: &str = "sk-provider-secret-value";
 struct Provider;
 
 impl ToolProvider for Provider {
+    fn project_access(&self, _tool: &ToolEntry) -> ProjectAccess {
+        ProjectAccess::None
+    }
+
     fn policy(&self, tool: &ToolEntry, args: &Value) -> Result<(), HostError> {
         if args["path"] == "/etc/passwd" {
             let mut err = HostError::new(format!("{} may not read that", tool.id()));
@@ -588,6 +597,10 @@ struct Minimal {
 }
 
 impl ToolProvider for Minimal {
+    fn project_access(&self, _tool: &ToolEntry) -> ProjectAccess {
+        ProjectAccess::None
+    }
+
     fn policy(&self, _tool: &ToolEntry, _args: &Value) -> Result<(), HostError> {
         Ok(())
     }

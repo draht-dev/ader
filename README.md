@@ -117,9 +117,74 @@ result is cut; only the host sets it.
 At run time, a provider result is cut to `hooks.truncate_kb`; its full text goes to a spill file
 only while the task's spill budget (256 MiB, shared with `exec` output) has room, else it is cut
 without `full_output`. A result is dropped, and a partial spill file deleted, when the script's
-deadline passes or the task is cancelled. Numbers that spell a registered secret, in either the
+deadline passes or the task is cancelled. A spill's budget is given back only when its bytes are
+provably gone: ader keeps the file open, unlinks the name only while it still refers to that
+file, and refunds only when no link is left, so a hard link, a rename or a move keeps the bytes
+charged. The task's spill directory is scratch
+space: whatever is in it is removed when the task ends, and nothing outside it is touched.
+
+Threat model of that removal: it defends against anything a script can do to the project tree
+under the sandbox, which is renaming, replacing with links, changing permissions and building deep
+trees. A sandboxed script cannot make mounts (bwrap's mounts stay in its own namespace, and the
+Landlock backend's seccomp filter denies `mount` and `unshare`); with the sandbox backend `off` a
+script can do anything anyway. The mount checks below are therefore defense in depth, not the
+primary boundary. The guarantee, exactly:
+
+- The project root is opened once when the task begins and that descriptor is held. Spill
+  directories and files are made relative to it, never by path, and the removal starts from it and
+  never resolves the project's path again, so renaming the project and putting a link in its place
+  leads nowhere. `.ader`, `tmp` and the task directory are opened relative to it with
+  `O_NOFOLLOW`, and everything is removed by `unlinkat` relative to descriptors. Without a root
+  descriptor no spill file is made.
+- No link is followed: a link inside is removed as a link and its target is untouched. A link, a
+  missing directory or another file system at `.ader`, `tmp` or the task directory means nothing
+  is removed, and that is reported, because the task's files are still somewhere.
+- It stays on the project's file system and mount, like `rm --one-file-system`: every opened
+  directory (checked on the descriptor, before any `chmod`, `unlink` or descent) is compared with
+  the project root's device and, on Linux 5.8 and later, mount id; a mismatch is reported and
+  nothing at or below it is changed or removed. Elsewhere only the device is compared and a
+  same-device bind mount cannot be recognized.
+- The task directory is the one that was opened, not whatever has its name now: the held
+  descriptor's device and inode must match when it is opened, and the name is looked at once more
+  just before the final `rmdir`, and the `rmdir` is made only when that look confirms it: a
+  directory that took the name, or a look that fails, leaves the name alone and is reported. One
+  window remains, between that look and the `rmdir` itself, and only a directory that is empty
+  at that moment is removed in it. A task directory whose identity cannot be read is not touched.
+- The audit log is written through the same held root. A project root that cannot be opened as a
+  descriptor (no read permission) gets no audit log for the run, with one warning, rather than
+  one written by path into whatever has replaced the project.
+- Directories more than 256 levels below the task directory (its children are level 1; level 256
+  is removed, 257 is not) are left exactly as they are, with no `chmod` and no descent, and
+  reported once per subtree; the task directory then stays, and so does the shared `tmp`.
+- Directories the user cannot read or write (a program's `chmod 0500` or `0000`) are made
+  accessible to their owner first, through a pinned descriptor that was checked to be on the
+  project's mount (Linux only; elsewhere a directory that cannot be opened is reported).
+- Whatever is left, for any of these reasons, is reported once, with a shortened path (first and
+  last component and how many lie between; long names by their length) and with registered
+  secrets redacted: as one `@cleanup` line in the audit log, which is opened relative to the held
+  project root, only after `.ader` and the log file are checked to be on the project's device and mount, and never created by path, or on stderr when there is no log, it is full,
+  unusable, not yet created, on another mount, or the line does not fit an entry. A script's
+  output that cannot be kept because its spill directory or the project root cannot be used (no
+  descriptor, no file; nothing is made by name) is reported the same way, once.
+Numbers that spell a registered secret, in either the
 JSON or the JavaScript rendering, are redacted in results, in the audit log and in the generated
 `omitted_bytes`.
+
+A script that runs out of memory is reported as `Memory` (`MemoryLimit`) when the runtime raises
+its out-of-memory error. Inside a promise job QuickJS can instead throw `null` and leave the
+script's main promise pending. While that exception is pending ader tries one allocation of
+64 KiB (once per such exception, and never again after it has failed); if it fails the run stops
+and is reported as `Memory`. This is best effort: a failure that left room before the probe keeps
+the older error (`never finished` or `threw a non-Error value`), and a script that throws `null`
+on purpose while fewer than 64 KiB are free can be reported as `Memory`.
+
+A provider declares how its tools touch the project (`ToolProvider::project_access`): `None`
+(pure metadata such as discovery; no lock), `Read` (the shared project lock, like `fs.read`) or
+`Write` (the exclusive lock, like `fs.write` and `exec`). The host holds that lock from before the
+provider's policy check until the call is complete, so a writing provider waits for a running
+`exec` and built-in writes wait for it. A provider that declares less than it does is not protected.
+The lock is process-local: another `ader` process or an editor on the same tree is not excluded.
+No provider body starts once the deadline has passed, the task is cancelled or the script has ended.
 
 ## Develop
 

@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::io::{self, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -47,10 +48,19 @@ pub struct Prepared<'a> {
 /// Longest `field` and `prefix` of a [`TruncateField`] that is accepted.
 const MAX_DESCRIPTOR_BYTES: usize = 128;
 
+/// When a call gives up, and the invocation number it already has.
+pub struct Until<'s> {
+    /// True once the task's deadline passed or it was cancelled.
+    pub stop: &'s dyn Fn() -> bool,
+    /// The number from [`Pipeline::next_seq`]; `None`: the call takes the next one on entry.
+    pub seq: Option<u64>,
+}
+
 /// How a call is run: when to give up, and whether its function is ader's own.
 #[derive(Clone, Copy)]
 struct Origin<'s> {
     stop: &'s dyn Fn() -> bool,
+    seq: Option<u64>,
     host_made: bool,
 }
 
@@ -62,6 +72,8 @@ pub const MAX_PENDING_CALLS: usize = 10_000;
 /// redacted exactly like the audit log's.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct HostCall {
+    /// Invocation number of the call, from 1, as in the audit record; events are in completion order.
+    pub seq: Value,
     pub function: String,
     pub args: Value,
     pub outcome: Outcome,
@@ -89,6 +101,8 @@ pub struct Pipeline {
     log: Option<AuditLog>,
     truncate_bytes: usize,
     pending: Mutex<Pending>,
+    /// Last invocation number handed out.
+    last_seq: AtomicU64,
 }
 
 impl Pipeline {
@@ -101,6 +115,7 @@ impl Pipeline {
             log,
             truncate_bytes,
             pending: Mutex::default(),
+            last_seq: AtomicU64::new(0),
         }
     }
 
@@ -131,6 +146,14 @@ impl Pipeline {
         (pending.calls, pending.dropped)
     }
 
+    /// The next invocation number, from 1. Numbers never repeat. A front end that knows the order
+    /// calls were made in (the engine) takes them in that order and passes each to
+    /// [`Pipeline::run_numbered`] or [`Pipeline::run_prepared_until`] (in [`Until`]); a call given none takes the
+    /// next one when it enters the pipeline.
+    pub fn next_seq(&self) -> u64 {
+        self.last_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
     /// The `hooks.truncate_kb` cap in bytes.
     pub fn truncate_bytes(&self) -> usize {
         self.truncate_bytes
@@ -147,6 +170,19 @@ impl Pipeline {
         budget: impl FnOnce(&P) -> Result<(), HostError>,
         body: impl FnOnce(P) -> Result<Value, HostError>,
     ) -> Result<Value, HostError> {
+        self.run_numbered(None, call, policy, budget, body)
+    }
+
+    /// [`Pipeline::run`] for a call that already has its invocation number (`None`: it gets the
+    /// next one now).
+    pub fn run_numbered<P>(
+        &self,
+        seq: Option<u64>,
+        call: &Call<'_>,
+        policy: impl FnOnce() -> Result<P, HostError>,
+        budget: impl FnOnce(&P) -> Result<(), HostError>,
+        body: impl FnOnce(P) -> Result<Value, HostError>,
+    ) -> Result<Value, HostError> {
         let prepare = || Ok(Prepared { log_args: call.log_args.clone(), truncate: call.truncate });
         // The function is the host's own: the metadata it already put in the result is its own.
         self.run_inner(
@@ -155,7 +191,7 @@ impl Pipeline {
             policy,
             budget,
             body,
-            Origin { stop: &|| false, host_made: true },
+            Origin { stop: &|| false, seq, host_made: true },
         )
     }
 
@@ -171,7 +207,7 @@ impl Pipeline {
         budget: impl FnOnce(&P) -> Result<(), HostError>,
         body: impl FnOnce(P) -> Result<Value, HostError>,
     ) -> Result<Value, HostError> {
-        self.run_prepared_until(function, prepare, policy, budget, body, &|| false)
+        self.run_prepared_until(function, prepare, policy, budget, body, Until { stop: &|| false, seq: None })
     }
 
     /// [`Pipeline::run_prepared`] that gives up once `stop` returns true (the task's deadline passed
@@ -185,9 +221,10 @@ impl Pipeline {
         policy: impl FnOnce() -> Result<P, HostError>,
         budget: impl FnOnce(&P) -> Result<(), HostError>,
         body: impl FnOnce(P) -> Result<Value, HostError>,
-        stop: &dyn Fn() -> bool,
+        until: Until<'_>,
     ) -> Result<Value, HostError> {
-        self.run_inner(function, prepare, policy, budget, body, Origin { stop, host_made: false })
+        let Until { stop, seq } = until;
+        self.run_inner(function, prepare, policy, budget, body, Origin { stop, seq, host_made: false })
     }
 
     /// `host_made`: the function is ader's own, so truncation metadata in its result is the
@@ -202,7 +239,8 @@ impl Pipeline {
         body: impl FnOnce(P) -> Result<Value, HostError>,
         how: Origin<'_>,
     ) -> Result<Value, HostError> {
-        let Origin { stop, host_made } = how;
+        let Origin { stop, seq, host_made } = how;
+        let seq = seq.unwrap_or_else(|| self.next_seq());
         let started = Instant::now();
         let mut prepared = None;
         // A panic is an error of this call, logged like any other; its payload may hold anything the
@@ -232,7 +270,7 @@ impl Pipeline {
             Err(err) => Err(self.redact_error(err)),
         };
         let log_args = prepared.map_or(Value::Null, |p| p.log_args);
-        self.log_call(function, log_args, &outcome, started);
+        self.log_call(seq, function, log_args, &outcome, started);
         outcome
     }
 
@@ -314,6 +352,7 @@ impl Pipeline {
 
     fn log_call(
         &self,
+        seq: u64,
         function: &str,
         log_args: Value,
         outcome: &Result<Value, HostError>,
@@ -330,6 +369,7 @@ impl Pipeline {
         let args = sanitize_args(&log_args, &self.redactor);
         let entry = AuditEntry {
             time: now_rfc3339(),
+            seq,
             // The name is a catalog identifier, which a catalog never builds from a secret; this
             // does not rely on that.
             function: self.safe(function).into_owned(),
@@ -339,12 +379,16 @@ impl Pipeline {
             duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             result_bytes,
         };
+        let recorded = recorded(&entry, &self.redactor);
+        // One lock for both streams: parallel calls finish in any order, and the event and the audit
+        // line of a call must take the same place in both.
+        let mut pending = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         // The front end gets the call as the audit log records it, after the last redaction,
         // whether or not the log is on.
-        if let Some(recorded) = recorded(&entry, &self.redactor) {
-            let mut pending = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(recorded) = recorded {
             if pending.calls.len() < MAX_PENDING_CALLS {
                 pending.calls.push(HostCall {
+                    seq: recorded["seq"].clone(),
                     function: recorded["function"].as_str().unwrap_or_default().to_owned(),
                     args: recorded["args"].clone(),
                     outcome: kind,
@@ -358,6 +402,44 @@ impl Pipeline {
         }
         if let Some(log) = &self.log {
             log.record_with(&entry, &self.redactor);
+        }
+    }
+}
+
+impl Drop for Pipeline {
+    /// Removes the task's output directory; what could not be removed goes to the audit log as one
+    /// `@cleanup` line each, written through the held project root and never by path, and to stderr
+    /// when there is no log or it cannot take the line, so a file left behind is never silent.
+    /// Secrets are redacted on both paths.
+    fn drop(&mut self) {
+        let first = self.last_seq.load(Ordering::SeqCst) + 1;
+        for (offset, problem) in self
+            .spills
+            .cleanup_with(&|text| self.redactor.redact_str(text).into_owned())
+            .into_iter()
+            .enumerate()
+        {
+            let problem = self.redactor.redact_str(&problem).into_owned();
+            let written = self.log.as_ref().zip(self.spills.root_fd()).is_some_and(|(log, root)| {
+                log.record_at(
+                    &AuditEntry {
+                        time: now_rfc3339(),
+                        seq: first + offset as u64,
+                        function: "@cleanup".into(),
+                        args: json!({ "error": problem }),
+                        outcome: Outcome::Error,
+                        rule: None,
+                        duration_ms: 0,
+                        result_bytes: 0,
+                    },
+                    &self.redactor,
+                    root,
+                )
+            });
+            if !written {
+                // Not `eprintln!`: that panics when stderr fails, and this runs in `Drop`.
+                let _ = writeln!(std::io::stderr(), "ader: cleaning up the task's output files: {problem}");
+            }
         }
     }
 }
@@ -446,8 +528,7 @@ fn write_spill(bytes: &[u8], size: u64, spills: &TaskSpills, stop: &dyn Fn() -> 
     match written {
         Ok(()) => Ok(path),
         Err(e) => {
-            drop(file);
-            if spills.remove_file(&path) {
+            if spills.remove_file(&path, &file) {
                 spills.budget().release(size);
             }
             Err(e)

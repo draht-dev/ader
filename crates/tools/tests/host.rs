@@ -18,8 +18,7 @@ trait Invoke {
 impl<T: Host> Invoke for T {
     fn invoke(&self, function: &str, args: Value) -> Result<Value, HostError> {
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let ctx =
-            CallContext { deadline: std::time::Instant::now() + Duration::from_secs(600), cancel: &cancel };
+        let ctx = CallContext::new(std::time::Instant::now() + Duration::from_secs(600), &cancel);
         self.call(function, args, &ctx)
     }
 }
@@ -484,7 +483,7 @@ fn invoke_until(
     deadline: Instant,
     cancel: &AtomicBool,
 ) -> Result<Value, HostError> {
-    h.call(function, args, &CallContext { deadline, cancel })
+    h.call(function, args, &CallContext::new(deadline, cancel))
 }
 
 fn host_on_path(dir: &Path, search: &str, tweak: impl FnOnce(&mut Config)) -> ToolHost {
@@ -1205,6 +1204,34 @@ fn exec_spill_files_share_one_byte_budget_per_host() {
     assert_eq!(small["stdout"], "hi\n");
 }
 
+/// A program that renames its own live spill file must not get its reservation back when the
+/// spill is later dropped: the bytes are still on disk under the new name.
+#[test]
+fn a_renamed_exec_spill_file_keeps_its_share_of_the_spill_budget() {
+    let dir = TempDir::new().unwrap();
+    let h = host_with(dir.path(), |c| {
+        c.allow.exec = strings(&["sh"]);
+        c.hooks.truncate_kb = 1;
+    })
+    .with_spill_budget(4096);
+    let run = |script: &str| {
+        h.invoke("exec", json!({"cmd": "sh", "args": ["-c", script], "timeout_s": 30})).unwrap()
+    };
+    let first = run("head -c 2048 /dev/zero | tr '\\0' 'a'; \
+         i=0; until ls .ader/tmp/run-*/out-*.txt >/dev/null 2>&1; do sleep 0.05; i=$((i+1)); [ $i -lt 200 ] || exit 3; done; \
+         for f in .ader/tmp/run-*/out-*.txt; do mv \"$f\" \"${f%/*}/kept\" || exit 4; done; \
+         head -c 4096 /dev/zero | tr '\\0' 'b'");
+    assert_eq!(first["output_cap_hit"], true, "{first}");
+    assert!(first["code"] != 3 && first["code"] != 4, "the tampering did not happen: {first}");
+    let task_dir = h.spills().path().unwrap().to_owned();
+    assert!(task_dir.join("kept").exists(), "the spill file was not renamed");
+    let second = run("head -c 4096 /dev/zero | tr '\\0' 'c'");
+    assert!(second.get("full_output").is_none(), "{second}");
+    let on_disk: u64 =
+        fs::read_dir(h.spills().path().unwrap()).unwrap().map(|e| e.unwrap().metadata().unwrap().len()).sum();
+    assert!(on_disk <= 4096, "{on_disk} bytes of spill files against a budget of 4096");
+}
+
 // Review and audit round 4
 
 fn rename_ok(h: &ToolHost, from: &str, to: &str) -> Result<Value, HostError> {
@@ -1580,6 +1607,22 @@ fn a_secret_that_crosses_the_argument_cutoff_is_not_logged_in_part() {
     assert!(!shown.contains(&"s".repeat(30)), "{shown}");
     let audit = fs::read_to_string(dir.path().join(".ader/audit.jsonl")).unwrap();
     assert!(!audit.contains(&"s".repeat(30)), "{audit}");
+}
+
+#[test]
+fn a_refused_call_to_an_unregistered_name_is_recorded_under_its_own_label() {
+    let dir = TempDir::new().unwrap();
+    let h = host(dir.path());
+    // The engine passes a cut name, which may spell a registered tool.
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let ctx = CallContext::new(std::time::Instant::now() + Duration::from_secs(60), &cancel);
+    h.call_refused_unknown("fs.read", Some(7), "too many calls", &ctx);
+    h.call_refused("fs.read", Some(8), "too many calls", &ctx);
+    let (calls, _) = h.take_calls();
+    let seen: Vec<(String, Value)> = calls.iter().map(|c| (c.function.clone(), c.seq.clone())).collect();
+    assert_eq!(seen, vec![("(unregistered) fs.read".to_owned(), json!(7)), ("fs.read".to_owned(), json!(8))]);
+    let audit = fs::read_to_string(dir.path().join(".ader/audit.jsonl")).unwrap();
+    assert_eq!(audit.lines().count(), 2, "{audit}");
 }
 
 // The global configuration is protected for every host function, whatever the project allows.

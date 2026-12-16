@@ -161,7 +161,7 @@ pub fn call(h: &ToolHost, args: Value) -> Result<Value, HostError> {
 
 pub fn call_tool(h: &ToolHost, tool: &str, args: Value) -> Result<Value, HostError> {
     let cancel = AtomicBool::new(false);
-    h.call(tool, args, &CallContext { deadline: Instant::now() + Duration::from_secs(60), cancel: &cancel })
+    h.call(tool, args, &CallContext::new(Instant::now() + Duration::from_secs(60), &cancel))
 }
 
 /// `sh -c script`; the result object. A refused call (a violation) is shown as code -2 with the

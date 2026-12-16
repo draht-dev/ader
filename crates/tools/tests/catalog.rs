@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use ader_config::Config;
 use ader_engine::{CallContext, Host, HostError};
 use ader_hooks::Redactor;
+use ader_tools::ProjectAccess;
 use ader_tools::{
     CatalogBuilder, CatalogError, NamespaceInfo, Source, ToolCatalog, ToolEntry, ToolHost, ToolProvider,
 };
@@ -245,6 +246,10 @@ fn a_changed_schema_changes_the_declarations() {
 struct Echo;
 
 impl ToolProvider for Echo {
+    fn project_access(&self, _tool: &ToolEntry) -> ProjectAccess {
+        ProjectAccess::None
+    }
+
     fn policy(&self, _tool: &ToolEntry, _args: &Value) -> Result<(), HostError> {
         Ok(())
     }
@@ -276,7 +281,7 @@ fn host_with(catalog: ToolCatalog, provider: Option<Arc<dyn ToolProvider>>) -> (
 
 fn call(host: &ToolHost, name: &str, args: Value) -> Result<Value, HostError> {
     let cancel = AtomicBool::new(false);
-    host.call(name, args, &CallContext { deadline: Instant::now() + Duration::from_secs(5), cancel: &cancel })
+    host.call(name, args, &CallContext::new(Instant::now() + Duration::from_secs(5), &cancel))
 }
 
 #[test]

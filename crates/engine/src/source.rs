@@ -68,13 +68,22 @@ fn parse_options(directive: &str) -> Result<(Option<u64>, Option<Duration>), Str
 
 /// Leading whitespace as JavaScript sees it: Rust's `trim_start` keeps the byte-order mark U+FEFF.
 fn trim_leading(line: &str) -> &str {
-    line.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+    line.trim_start_matches(is_js_space)
+}
+
+fn is_js_space(c: char) -> bool {
+    c.is_whitespace() || c == '\u{feff}'
+}
+
+/// JavaScript's `text.trim() === ""`, which counts the byte-order mark as blank too.
+fn is_blank(text: &str) -> bool {
+    text.trim_matches(is_js_space).is_empty()
 }
 
 /// Splits an optional first-line `// @options: {...}` from the script. Fails for empty input,
 /// invalid options, and an options line that is not the first line (it would be ignored silently).
 pub(crate) fn parse(input: &str) -> Result<Parsed, String> {
-    if input.trim().is_empty() {
+    if is_blank(input) {
         return Err("Expected JavaScript source text (non-empty). Provide JS only, optionally with a first line `// @options: {\"max_output_tokens\": 1000}`.".into());
     }
     if let Some(index) = input
@@ -95,7 +104,7 @@ pub(crate) fn parse(input: &str) -> Result<Parsed, String> {
         return Ok(Parsed { code: input.into(), max_output_tokens: None, timeout: None });
     };
     let code = newline.map_or("", |n| &input[n..]);
-    if code.trim().is_empty() {
+    if is_blank(code) {
         return Err("The @options line must be followed by JavaScript source on subsequent lines".into());
     }
     let (max_output_tokens, timeout) = parse_options(directive.trim())?;
@@ -174,6 +183,16 @@ mod tests {
         let cases = [
             ("", "Expected JavaScript source text (non-empty)"),
             ("  \n", "Expected JavaScript source text (non-empty)"),
+            ("\u{feff}", "Expected JavaScript source text (non-empty)"),
+            (" \u{feff}\n\u{feff} ", "Expected JavaScript source text (non-empty)"),
+            (
+                "// @options: {\"timeout_ms\": 1}\n\u{feff}",
+                "The @options line must be followed by JavaScript source on subsequent lines",
+            ),
+            (
+                "\u{feff}// @options: {\"timeout_ms\": 1}\n \u{feff}\n",
+                "The @options line must be followed by JavaScript source on subsequent lines",
+            ),
             ("// @options:\ntext(1)", "@options must be a JSON object with supported fields"),
             ("// @options: {timeout_ms: 1}\ntext(1)", "@options must be valid JSON with supported fields"),
             ("// @options: [1]\ntext(1)", "@options must be a JSON object with supported fields"),
