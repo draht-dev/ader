@@ -8,8 +8,14 @@
 //!
 //! Like `rm --one-file-system`, nothing on another file system or behind another mount point
 //! (a different `st_dev`, or a different mount id where the kernel reports one) is entered,
-//! changed or removed; it is reported and left alone. Directories nested deeper than
-//! [`MAX_DEPTH`] are reported once and left alone too.
+//! changed or removed; it is reported and left alone. The check is made on the opened
+//! descriptor (a pinned `O_PATH` one where the directory cannot be opened for reading), before
+//! any `chmod`, `unlink` or descent, and compares with the project root's device and mount.
+//! A sandboxed script cannot make mounts, so this is defense in depth, not the boundary.
+//!
+//! Directories more than [`MAX_DEPTH`] levels below the task directory are left exactly as they
+//! are (no `chmod`, no descent) and reported once; so is everything above them up to the task
+//! directory, which stays in place.
 
 use std::ffi::{CStr, CString, OsStr};
 use std::os::fd::OwnedFd;
@@ -19,9 +25,13 @@ use std::path::Path;
 use rustix::fs::{fchmod, fstat, openat, statat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags};
 use rustix::io::Errno;
 
-/// Directories nested deeper than this are reported, not followed: the walk recurses. The limit
-/// leaves a script's ordinary trees alone and keeps the stack use bounded.
+/// Directories nested more than this many levels below the task directory, whose children are
+/// level 1, are reported, not followed: the walk recurses. The limit leaves a script's ordinary
+/// trees alone and keeps the stack use bounded.
 const MAX_DEPTH: usize = 256;
+
+/// Longest path component shown as it is; a longer one is described by its length.
+const SHOWN_COMPONENT: usize = 80;
 
 #[cfg(test)]
 type StepHook = Box<dyn Fn(&str)>;
@@ -47,10 +57,33 @@ fn dir_flags() -> OFlags {
     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
 }
 
-/// Whether the failure means "there is no such directory here" (absent, or a link or a file where
-/// a directory should be). Nothing is removed then, and nothing is wrong.
+/// Whether the failure means "there is no directory here" (absent, or a link or a file where a
+/// directory should be).
 fn not_a_directory(e: Errno) -> bool {
     matches!(e, Errno::NOENT | Errno::LOOP | Errno::NOTDIR)
+}
+
+/// A path for a diagnostic, short whatever the tree looks like: the first and the last component
+/// and how many lie between. A component that is long is described by its length instead of
+/// being cut, so a secret in it is either shown whole (and redacted by the caller) or not at all.
+fn show(path: &Path) -> String {
+    let parts: Vec<String> = path
+        .components()
+        .map(|part| {
+            let part = part.as_os_str();
+            if part.len() > SHOWN_COMPONENT {
+                format!("<name of {} bytes>", part.len())
+            } else {
+                part.to_string_lossy().into_owned()
+            }
+        })
+        .collect();
+    match parts.as_slice() {
+        [first, middle @ .., last] if middle.len() > 2 => {
+            format!("{first}/...({} more)/{last}", middle.len())
+        }
+        _ => parts.join("/"),
+    }
 }
 
 /// Where an entry lives: its device and, on Linux, its mount id. Two entries of one tree with
@@ -100,96 +133,104 @@ fn look_plain(dir: &OwnedFd, name: &CStr) -> rustix::io::Result<Seen> {
     })
 }
 
+/// Why a directory could not be opened for the walk.
+enum Refused {
+    Os(Errno),
+    /// On another device or behind a mount point.
+    Elsewhere,
+}
+
+/// Opens the directory `name` in `parent` and checks, on the opened descriptor, that it lies
+/// where the project root does. A directory the owner cannot open is pinned with `O_PATH`,
+/// checked the same way, and only then given owner access.
+fn open_dir(parent: &OwnedFd, name: &CStr, home: Place) -> Result<OwnedFd, Refused> {
+    let checked = |fd: OwnedFd| match look(&fd, c"") {
+        Ok(seen) if seen.place == home => Ok(fd),
+        Ok(_) => Err(Refused::Elsewhere),
+        Err(e) => Err(Refused::Os(e)),
+    };
+    match openat(parent, name, dir_flags(), Mode::empty()) {
+        Ok(fd) => checked(fd),
+        Err(Errno::ACCESS) => {
+            open_up(parent, name, home)?;
+            checked(openat(parent, name, dir_flags(), Mode::empty()).map_err(Refused::Os)?)
+        }
+        Err(e) => Err(Refused::Os(e)),
+    }
+}
+
 /// Removes `.ader/tmp/<task_name>` under the project root `root` (a descriptor held since the
 /// task began), and then `.ader/tmp` if that is left empty. Returns what could not be removed,
-/// one line each; a link or a missing directory anywhere on the way means nothing is removed and
-/// nothing is reported.
+/// one line each. The task directory exists whenever this runs, so a link, a missing directory
+/// or another file system anywhere on the way is reported too: whatever the task wrote is still
+/// there.
 pub fn remove_task_dir(root: &OwnedFd, task_name: &OsStr) -> Vec<String> {
     let mut problems = Vec::new();
     step("root");
-    let mut chain = Vec::new();
-    for (parent_label, component) in [("", ".ader"), (".ader", "tmp")] {
-        let parent = chain.last().unwrap_or(root);
-        match openat(parent, component, dir_flags(), Mode::empty()) {
-            Ok(fd) => chain.push(fd),
-            Err(e) if not_a_directory(e) => return problems,
-            Err(e) => {
-                let shown = Path::new(parent_label).join(component);
-                problems.push(format!("cannot open {}: {e}", shown.display()));
-                return problems;
-            }
-        }
-        step(component);
-    }
-    let [ader, tmp] = chain.as_slice() else { return problems };
-    let Ok(cname) = CString::new(task_name.as_bytes()) else { return problems };
-    let shown = Path::new(".ader/tmp").join(task_name);
-    let opened = match openat(tmp, &cname, dir_flags(), Mode::empty()) {
-        Err(Errno::ACCESS) => {
-            let _ = open_up(tmp, &cname);
-            openat(tmp, &cname, dir_flags(), Mode::empty())
-        }
-        other => other,
+    let Ok(home) = look(root, c"").map(|seen| seen.place) else {
+        problems.push("cannot look at the project root; left alone".to_owned());
+        return problems;
     };
-    match opened {
-        Ok(task) => {
-            step("task");
-            let here = look(&task, c"").ok().map(|seen| seen.place);
-            let beside = look(tmp, c".").ok().map(|seen| seen.place);
-            if here.is_some() && here == beside {
-                let complete = empty_dir(&task, here, &shown, 0, &mut problems);
-                drop(task);
-                if complete {
-                    if let Err(e) = unlinkat(tmp, &cname, AtFlags::REMOVEDIR) {
-                        problems.push(format!("cannot remove {}: {e}", shown.display()));
-                    }
-                }
-            } else {
-                problems.push(format!(
-                    "{} is on another file system or a mount point; left alone",
-                    shown.display()
-                ));
+    let mut chain = Vec::new();
+    let mut shown = std::path::PathBuf::new();
+    let mut names: Vec<std::ffi::CString> = vec![c".ader".to_owned(), c"tmp".to_owned()];
+    names.extend(CString::new(task_name.as_bytes()));
+    if names.len() != 3 {
+        return problems;
+    }
+    for (i, name) in names.iter().enumerate() {
+        shown.push(OsStr::from_bytes(name.to_bytes()));
+        let parent = chain.last().unwrap_or(root);
+        match open_dir(parent, name, home) {
+            Ok(fd) => chain.push(fd),
+            Err(Refused::Elsewhere) => {
+                problems
+                    .push(format!("{} is on another file system or a mount point; left alone", show(&shown)));
+                return problems;
+            }
+            Err(Refused::Os(e)) if not_a_directory(e) => {
+                problems.push(format!("{} is missing or not a directory; left alone", show(&shown)));
+                return problems;
+            }
+            Err(Refused::Os(e)) => {
+                problems.push(format!("cannot open {}: {e}", show(&shown)));
                 return problems;
             }
         }
-        Err(e) if not_a_directory(e) => return problems,
-        Err(e) => {
-            problems.push(format!("cannot open {}: {e}", shown.display()));
-            return problems;
+        step([".ader", "tmp", "task"].get(i).copied().unwrap_or("task"));
+    }
+    let [ader, tmp, task] = chain.as_slice() else { return problems };
+    let cname = names[2].as_c_str();
+    let complete = empty_dir(task, home, &shown, 0, &mut problems);
+    // Only when it is gone, and only if it is empty then: another task may be using `tmp`.
+    if complete {
+        match unlinkat(tmp, cname, AtFlags::REMOVEDIR) {
+            Ok(()) => {
+                let _ = unlinkat(ader, "tmp", AtFlags::REMOVEDIR);
+            }
+            Err(e) => problems.push(format!("cannot remove {}: {e}", show(&shown))),
         }
     }
-    // Only if it is empty now: another task may be using it.
-    let _ = unlinkat(ader, "tmp", AtFlags::REMOVEDIR);
     problems
 }
 
-/// Gives the owner read, write and search on `dir`, through its descriptor.
+/// Gives the owner read, write and search on `dir`, through its descriptor. Outside Linux and
+/// Android a directory the owner can read is left as it is: there is no pinned way to change
+/// the modes of the ones that cannot be opened, so the whole recovery is Linux's.
 fn make_accessible(dir: &OwnedFd) {
     if let Ok(stat) = fstat(dir) {
         let mode = stat.st_mode & 0o7777;
-        if mode & 0o700 != 0o700 {
+        let readable = mode & 0o400 != 0;
+        if mode & 0o700 != 0o700 && (cfg!(any(target_os = "linux", target_os = "android")) || !readable) {
             let _ = fchmod(dir, Mode::from_raw_mode(mode | 0o700));
         }
     }
 }
 
-/// Removes everything inside `dir` (which lies at `place`), not `dir` itself. False when
-/// something is left (already reported), so the caller does not try to remove `dir` and report
-/// the same thing again for every ancestor.
-fn empty_dir(
-    dir: &OwnedFd,
-    place: Option<Place>,
-    shown: &Path,
-    depth: usize,
-    problems: &mut Vec<String>,
-) -> bool {
-    if depth >= MAX_DEPTH {
-        problems.push(format!(
-            "{} is nested too deeply to remove (more than {MAX_DEPTH} levels)",
-            shown.display()
-        ));
-        return false;
-    }
+/// Removes everything inside `dir` (`depth` levels below the task directory), not `dir`
+/// itself. False when something is left (already reported), so the caller does not try to
+/// remove `dir` and report the same thing again for every ancestor.
+fn empty_dir(dir: &OwnedFd, home: Place, shown: &Path, depth: usize, problems: &mut Vec<String>) -> bool {
     make_accessible(dir);
     let names: Vec<CString> = match Dir::read_from(dir) {
         Ok(entries) => entries
@@ -198,14 +239,14 @@ fn empty_dir(
             .filter(|name| !matches!(name.to_bytes(), b"." | b".."))
             .collect(),
         Err(e) => {
-            problems.push(format!("cannot list {}: {e}", shown.display()));
+            problems.push(format!("cannot list {}: {e}", show(shown)));
             return false;
         }
     };
     let mut complete = true;
     for name in names {
         let child = shown.join(OsStr::from_bytes(name.to_bytes()));
-        complete &= remove_entry(dir, place, &name, &child, depth, problems);
+        complete &= remove_entry(dir, home, &name, &child, depth, problems);
     }
     complete
 }
@@ -213,7 +254,7 @@ fn empty_dir(
 /// True when `name` is gone afterwards.
 fn remove_entry(
     dir: &OwnedFd,
-    place: Option<Place>,
+    home: Place,
     name: &CStr,
     shown: &Path,
     depth: usize,
@@ -223,77 +264,79 @@ fn remove_entry(
         Ok(seen) => seen,
         Err(Errno::NOENT) => return true,
         Err(e) => {
-            problems.push(format!("cannot look at {}: {e}", shown.display()));
+            problems.push(format!("cannot look at {}: {e}", show(shown)));
             return false;
         }
     };
     if seen.kind != FileType::Directory {
-        // A file on another device is a mount point's content only if its directory is one; a
-        // mounted file (a bind mount over a file) cannot be unlinked and says so.
+        // A mounted file cannot be unlinked, and says so.
         return remove_unless_gone(dir, name, AtFlags::empty(), shown, problems);
     }
-    if place.is_some_and(|here| here != seen.place) {
-        problems.push(format!("{} is on another file system or a mount point; left alone", shown.display()));
+    // Before the directory is opened, let alone changed: this level is too deep.
+    if depth + 1 > MAX_DEPTH {
+        problems.push(format!("{} is nested more than {MAX_DEPTH} levels deep; left alone", show(shown)));
         return false;
     }
-    let opened = match openat(dir, name, dir_flags(), Mode::empty()) {
-        Err(Errno::ACCESS) => {
-            let _ = open_up(dir, name);
-            openat(dir, name, dir_flags(), Mode::empty())
-        }
-        other => other,
-    };
-    match opened {
+    match open_dir(dir, name, home) {
         Ok(child) => {
-            // Looked at before it was opened: what was opened must be what was checked.
-            if look(dir, name).map(|now| now.place).ok() != Some(seen.place) {
-                problems.push(format!("{} changed while it was removed; left alone", shown.display()));
-                return false;
-            }
-            let complete = empty_dir(&child, place, shown, depth + 1, problems);
+            let complete = empty_dir(&child, home, shown, depth + 1, problems);
             drop(child);
             complete && remove_unless_gone(dir, name, AtFlags::REMOVEDIR, shown, problems)
         }
+        Err(Refused::Elsewhere) => {
+            problems.push(format!("{} is on another file system or a mount point; left alone", show(shown)));
+            false
+        }
         // Swapped for a link or a file since it was looked at: removed as what it is now.
-        Err(Errno::LOOP | Errno::NOTDIR) => remove_unless_gone(dir, name, AtFlags::empty(), shown, problems),
-        Err(Errno::NOENT) => true,
-        Err(e) => {
-            problems.push(format!("cannot open {}: {e}", shown.display()));
+        Err(Refused::Os(Errno::LOOP | Errno::NOTDIR)) => {
+            remove_unless_gone(dir, name, AtFlags::empty(), shown, problems)
+        }
+        Err(Refused::Os(Errno::NOENT)) => true,
+        Err(Refused::Os(e)) => {
+            problems.push(format!("cannot open {}: {e}", show(shown)));
             false
         }
     }
 }
 
-/// Gives the owner access to the directory `name` in `dir` although it cannot be opened for
-/// reading. The directory is pinned with `O_PATH | O_NOFOLLOW` (a link or a file is refused), and
-/// the mode is changed through `/proc/self/fd`, which names exactly that inode: `chmod` by name
-/// could be redirected by a swap, and `fchmod` does not work on an `O_PATH` descriptor.
+/// Gives the owner access to the directory `name` in `parent` although it cannot be opened for
+/// reading. The directory is pinned with `O_PATH | O_NOFOLLOW` (a link or a file is refused),
+/// checked to be where `home` is, and the mode is changed through `/proc/self/fd`, which names
+/// exactly that inode: `chmod` by name could be redirected by a swap, and `fchmod` does not work
+/// on an `O_PATH` descriptor.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn open_up(dir: &OwnedFd, name: &CStr) -> rustix::io::Result<()> {
+fn open_up(parent: &OwnedFd, name: &CStr, home: Place) -> Result<(), Refused> {
     use std::os::fd::AsRawFd;
 
     use rustix::fs::{chmodat, CWD};
 
     let pinned = openat(
-        dir,
+        parent,
         name,
         OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
-    )?;
-    let mode = fstat(&pinned)?.st_mode & 0o7777;
+    )
+    .map_err(Refused::Os)?;
+    match look(&pinned, c"") {
+        Ok(seen) if seen.place == home => {}
+        Ok(_) => return Err(Refused::Elsewhere),
+        Err(e) => return Err(Refused::Os(e)),
+    }
+    let mode = fstat(&pinned).map_err(Refused::Os)?.st_mode & 0o7777;
     chmodat(
         CWD,
         format!("/proc/self/fd/{}", pinned.as_raw_fd()),
         Mode::from_raw_mode(mode | 0o700),
         AtFlags::empty(),
     )
+    .map_err(Refused::Os)
 }
 
 /// Without `O_PATH` there is no way to change a directory's mode that cannot be redirected, so a
-/// directory the owner cannot open stays as it is and is reported by the caller as not removable.
+/// directory the owner cannot open stays as it is and is reported as not openable.
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn open_up(_dir: &OwnedFd, _name: &CStr) -> rustix::io::Result<()> {
-    Err(Errno::NOSYS)
+fn open_up(_parent: &OwnedFd, _name: &CStr, _home: Place) -> Result<(), Refused> {
+    Err(Refused::Os(Errno::ACCESS))
 }
 
 fn remove_unless_gone(
@@ -306,7 +349,7 @@ fn remove_unless_gone(
     match unlinkat(dir, name, flags) {
         Ok(()) | Err(Errno::NOENT) => true,
         Err(e) => {
-            problems.push(format!("cannot remove {}: {e}", shown.display()));
+            problems.push(format!("cannot remove {}: {e}", show(shown)));
             false
         }
     }

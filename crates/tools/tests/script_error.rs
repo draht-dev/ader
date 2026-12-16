@@ -131,6 +131,7 @@ fn limits(spill_dir: PathBuf) -> Limits {
         time: Duration::from_secs(60),
         output_bytes: 4096,
         spill_dir,
+        spill_dir_fd: None,
         spill_bytes: 0,
         concurrent_calls: 4,
         max_reply_bytes: 1 << 20,

@@ -121,26 +121,40 @@ deadline passes or the task is cancelled. A spill's budget is given back only wh
 provably gone: ader keeps the file open, unlinks the name only while it still refers to that
 file, and refunds only when no link is left, so a hard link, a rename or a move keeps the bytes
 charged. The task's spill directory is scratch
-space: whatever is in it is removed when the task ends, and nothing outside it is touched. The
-guarantee, exactly:
+space: whatever is in it is removed when the task ends, and nothing outside it is touched.
 
-- The project root is opened once when the task begins and that descriptor is held; the removal
-  starts from it and never resolves the project's path again, so renaming the project and putting
-  a link in its place leads nowhere. `.ader`, `tmp` and the task directory are opened relative to
-  it with `O_NOFOLLOW`, and everything is removed by `unlinkat` relative to descriptors.
-- No link is followed: a link on the way means nothing is removed, a link inside is removed as a
-  link and its target is untouched.
-- It stays on one file system, like `rm --one-file-system`: a directory on another device, or
-  one with another mount id (a bind mount; the mount id is read on Linux 5.8 and later, elsewhere
-  only the device is compared and a same-device bind mount cannot be recognized), is neither
-  entered, changed nor removed.
-- Directories nested deeper than 256 levels are left alone.
+Threat model of that removal: it defends against anything a script can do to the project tree
+under the sandbox, which is renaming, replacing with links, changing permissions and building deep
+trees. A sandboxed script cannot make mounts (bwrap's mounts stay in its own namespace, and the
+Landlock backend's seccomp filter denies `mount` and `unshare`); with the sandbox backend `off` a
+script can do anything anyway. The mount checks below are therefore defense in depth, not the
+primary boundary. The guarantee, exactly:
+
+- The project root is opened once when the task begins and that descriptor is held. Spill
+  directories and files are made relative to it, never by path, and the removal starts from it and
+  never resolves the project's path again, so renaming the project and putting a link in its place
+  leads nowhere. `.ader`, `tmp` and the task directory are opened relative to it with
+  `O_NOFOLLOW`, and everything is removed by `unlinkat` relative to descriptors. Without a root
+  descriptor no spill file is made.
+- No link is followed: a link inside is removed as a link and its target is untouched. A link, a
+  missing directory or another file system at `.ader`, `tmp` or the task directory means nothing
+  is removed, and that is reported, because the task's files are still somewhere.
+- It stays on the project's file system and mount, like `rm --one-file-system`: every opened
+  directory (checked on the descriptor, before any `chmod`, `unlink` or descent) is compared with
+  the project root's device and, on Linux 5.8 and later, mount id; a mismatch is reported and
+  nothing at or below it is changed or removed. Elsewhere only the device is compared and a
+  same-device bind mount cannot be recognized.
+- Directories more than 256 levels below the task directory (its children are level 1; level 256
+  is removed, 257 is not) are left exactly as they are, with no `chmod` and no descent, and
+  reported once per subtree; the task directory then stays, and so does the shared `tmp`.
 - Directories the user cannot read or write (a program's `chmod 0500` or `0000`) are made
-  accessible to their owner first, through a pinned descriptor (Linux only; elsewhere they are
-  reported instead).
-- Whatever is left, for any of these reasons, is reported once, with a path that has the
-  registered secrets redacted, as one `@cleanup` line in the audit log, or on stderr when the log
-  is off, full or unusable; a project root that cannot be opened is reported the same way.
+  accessible to their owner first, through a pinned descriptor that was checked to be on the
+  project's mount (Linux only; elsewhere a directory that cannot be opened is reported).
+- Whatever is left, for any of these reasons, is reported once, with a shortened path (first and
+  last component and how many lie between; long names by their length) and with registered
+  secrets redacted: as one `@cleanup` line in the audit log, which is opened relative to the held
+  project root and never created by path, or on stderr when there is no log, it is full,
+  unusable, not yet created, or the line does not fit an entry.
 Numbers that spell a registered secret, in either the
 JSON or the JavaScript rendering, are redacted in results, in the audit log and in the generated
 `omitted_bytes`.

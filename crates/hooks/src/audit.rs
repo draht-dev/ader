@@ -1,13 +1,15 @@
 //! Append-only audit log of host calls: `<project>/.ader/audit.jsonl`.
 
 use std::borrow::Cow;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rustix::fs::{openat, Mode, OFlags};
 use serde::Serialize;
 use serde_json::{json, Map, Number, Value};
 
@@ -202,6 +204,43 @@ impl AuditLog {
             return true;
         }
         false
+    }
+}
+
+impl AuditLog {
+    /// Appends `entry` for the task's cleanup, which runs after the project may have been renamed
+    /// and something else put in its place: the log is opened relative to `root`, the project
+    /// root descriptor the task held, and nothing is created by path (no `.ader`, no
+    /// `.gitignore`). False when the line did not reach the log, for any reason, including one
+    /// that is too large for an entry: the caller then reports it elsewhere.
+    pub(crate) fn record_at(&self, entry: &AuditEntry, redactor: &Redactor, root: &OwnedFd) -> bool {
+        let Ok(mut line) = serde_json::to_string(&Line::new(entry, redactor)) else { return false };
+        if line.len() > MAX_ENTRY_BYTES {
+            return false;
+        }
+        line.push('\n');
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.full
+            || state.disabled.is_some()
+            || state.written + line.len() as u64 + FULL_LINE_RESERVE > self.limit
+        {
+            return false;
+        }
+        let dir = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let Ok(ader) = openat(root, ".ader", dir, Mode::empty()) else { return false };
+        let flags = OFlags::WRONLY
+            | OFlags::APPEND
+            | OFlags::CREATE
+            | OFlags::NOFOLLOW
+            | OFlags::NONBLOCK
+            | OFlags::CLOEXEC;
+        let Ok(fd) = openat(&ader, "audit.jsonl", flags, Mode::from_raw_mode(0o600)) else { return false };
+        let mut file = File::from(fd);
+        if !file.metadata().is_ok_and(|meta| meta.is_file()) || file.write_all(line.as_bytes()).is_err() {
+            return false;
+        }
+        state.written += line.len() as u64;
+        true
     }
 }
 

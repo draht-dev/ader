@@ -77,6 +77,7 @@ fn limits() -> Limits {
         time: Duration::from_secs(10),
         output_bytes: 64 << 10,
         spill_dir: spill_dir(),
+        spill_dir_fd: None,
         spill_bytes: u64::MAX,
         concurrent_calls: 4,
         max_reply_bytes: 32 << 20,
@@ -1965,4 +1966,24 @@ fn import_code_gets_the_note_after_text_that_looks_like_it() {
 fn a_quote_in_a_regex_literal_can_hide_the_note_but_never_the_error() {
     let message = plain_message("const pat = /['\"]/; import fs from \"node:fs\";");
     assert_eq!(message, "Unexpected identifier 'fs'");
+}
+
+/// With a held directory the file is made in that directory, whatever the name in `spill_dir`
+/// refers to by now.
+#[test]
+fn a_held_spill_directory_is_used_instead_of_its_name() {
+    let held = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let fd = rustix::fs::openat(
+        rustix::fs::CWD,
+        held.path(),
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
+        rustix::fs::Mode::empty(),
+    )
+    .unwrap();
+    let limits = Limits { spill_dir_fd: Some(Arc::new(fd)), ..output_limits(other.path().to_owned()) };
+    let (outcome, _) = run_with("text('abcdefgh')", &limits, &mut Store::new());
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(std::fs::read_dir(held.path()).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(other.path()).unwrap().count(), 0);
 }

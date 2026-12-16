@@ -408,14 +408,15 @@ impl Pipeline {
 
 impl Drop for Pipeline {
     /// Removes the task's output directory; what could not be removed goes to the audit log as one
-    /// `@cleanup` line each, and to stderr when there is no log or it cannot take the line, so a
-    /// file left behind is never silent. Secrets are redacted on both paths.
+    /// `@cleanup` line each, written through the held project root and never by path, and to stderr
+    /// when there is no log or it cannot take the line, so a file left behind is never silent.
+    /// Secrets are redacted on both paths.
     fn drop(&mut self) {
         let first = self.last_seq.load(Ordering::SeqCst) + 1;
         for (offset, problem) in self.spills.cleanup().into_iter().enumerate() {
             let problem = self.redactor.redact_str(&problem).into_owned();
-            let written = self.log.as_ref().is_some_and(|log| {
-                log.record_with(
+            let written = self.log.as_ref().zip(self.spills.root_fd()).is_some_and(|(log, root)| {
+                log.record_at(
                     &AuditEntry {
                         time: now_rfc3339(),
                         seq: first + offset as u64,
@@ -427,6 +428,7 @@ impl Drop for Pipeline {
                         result_bytes: 0,
                     },
                     &self.redactor,
+                    root,
                 )
             });
             if !written {

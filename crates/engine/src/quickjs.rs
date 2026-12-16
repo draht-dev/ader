@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::os::fd::OwnedFd;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -99,6 +100,7 @@ impl Engine for QuickJs {
             memory_bytes: limits.memory_bytes,
             output_cap,
             spill_dir: limits.spill_dir.clone(),
+            spill_dir_fd: limits.spill_dir_fd.clone(),
             spill_bytes: limits.spill_bytes,
             store: store.clone(),
             host: host.clone(),
@@ -561,6 +563,7 @@ struct Job {
     memory_bytes: usize,
     output_cap: usize,
     spill_dir: PathBuf,
+    spill_dir_fd: Option<Arc<OwnedFd>>,
     spill_bytes: u64,
     store: Store,
     calls: mpsc::Sender<Msg>,
@@ -734,7 +737,12 @@ impl Shared {
 fn execute(job: Job, cancelled: Arc<AtomicBool>, results: mpsc::Receiver<Reply>) -> Done {
     let store_bytes = job.store.iter().map(|(key, value)| entry_bytes(key, value)).sum();
     let shared = Rc::new(Shared {
-        sink: RefCell::new(Sink::new(job.output_cap, job.spill_dir.clone(), job.spill_bytes)),
+        sink: RefCell::new(Sink::new(
+            job.output_cap,
+            job.spill_dir.clone(),
+            job.spill_dir_fd.clone(),
+            job.spill_bytes,
+        )),
         store: RefCell::new(job.store.clone()),
         store_bytes: Cell::new(store_bytes),
         expired: Arc::new(AtomicBool::new(false)),
@@ -1493,6 +1501,7 @@ mod tests {
             time: Duration::from_secs(60),
             output_bytes: 4096,
             spill_dir: std::env::temp_dir(),
+            spill_dir_fd: None,
             spill_bytes: 0,
             concurrent_calls: 4,
             max_reply_bytes: 1 << 20,

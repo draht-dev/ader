@@ -5,6 +5,7 @@
 //! of the backend, so a second backend (for example Python via Monty) fits behind [`Engine`].
 
 use std::collections::BTreeMap;
+use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -105,6 +106,10 @@ pub struct Limits {
     /// Where the complete output of a truncated run is written (created if missing, files are
     /// private to the user). The caller owns cleanup.
     pub spill_dir: PathBuf,
+    /// The same directory as a descriptor, when the caller holds one. Spill files are then made
+    /// relative to it and never by the name in `spill_dir`, which something else may have
+    /// replaced since the caller made the directory; `spill_dir` only names them in the result.
+    pub spill_dir_fd: Option<Arc<OwnedFd>>,
     /// The most this run may write to its spill file, output and error text together. At the
     /// limit the file is closed where it is. `0` writes no spill file.
     pub spill_bytes: u64,

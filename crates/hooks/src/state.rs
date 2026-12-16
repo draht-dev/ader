@@ -8,10 +8,10 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rustix::fs::{openat, Mode, OFlags, CWD};
+use rustix::fs::{mkdirat, openat, statat, unlinkat, AtFlags, Mode, OFlags, CWD};
 
 const STATE_DIR: &str = ".ader";
 
@@ -96,9 +96,17 @@ pub struct TaskSpills {
     /// The project root, opened when the task began and held until it ends: teardown starts from
     /// this descriptor, so a rename of the project and a link put in its place lead nowhere.
     root_fd: io::Result<OwnedFd>,
-    dir: OnceLock<io::Result<PathBuf>>,
+    dir: OnceLock<io::Result<TaskDir>>,
     cleaned: AtomicBool,
     budget: SpillBudget,
+}
+
+/// The task's directory: its name, and a descriptor of it opened when it was made, so files
+/// are created in the directory the task made whatever happens to the names around it.
+#[derive(Debug)]
+struct TaskDir {
+    path: PathBuf,
+    fd: Arc<OwnedFd>,
 }
 
 impl TaskSpills {
@@ -113,21 +121,32 @@ impl TaskSpills {
         }
     }
 
-    fn create_dir(&self) -> io::Result<PathBuf> {
-        state_dir(&self.root)?;
-        let parent = spill_dir(&self.root);
-        let dir = parent.join(format!("run-{}", unpredictable_token()));
-        // Another task may remove the empty parent between mkdir calls. Only claim a
-        // directory we created ourselves, never an existing entry.
-        let create = || {
-            ensure_dir(&parent, 0o700)?;
-            DirBuilder::new().mode(0o700).create(&dir)
+    /// Makes `.ader/tmp/run-<token>` relative to the held root descriptor, never by path, so the
+    /// task's files are made where teardown will look even if the project was renamed and
+    /// something else put in its place since the task began.
+    fn create_dir(&self) -> io::Result<TaskDir> {
+        let root = self.root_fd.as_ref().map_err(|e| io::Error::new(e.kind(), e.to_string()))?;
+        let name = format!("run-{}", unpredictable_token());
+        // Another task may remove the empty parent between mkdir calls: once more from the top.
+        let made = match self.make_task_dir(root, &name) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => self.make_task_dir(root, &name)?,
+            made => made?,
         };
-        match create() {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => create()?,
-            result => result?,
+        Ok(TaskDir { path: spill_dir(&self.root).join(&name), fd: Arc::new(made) })
+    }
+
+    fn make_task_dir(&self, root: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
+        let ader = ensure_dir_at(root, STATE_DIR)?;
+        // A fresh state directory gets its `.gitignore`, as `state_dir` does by path.
+        let ignore = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        match openat(&ader, ".gitignore", ignore, Mode::from_raw_mode(0o666)) {
+            Ok(fd) => File::from(fd).write_all(b"*\n")?,
+            Err(rustix::io::Errno::EXIST) => {}
+            Err(e) => return Err(e.into()),
         }
-        Ok(dir)
+        let tmp = ensure_dir_at(&ader, "tmp")?;
+        mkdirat(&tmp, name, Mode::from_raw_mode(0o700))?;
+        Ok(openat(&tmp, name, dir_flags(), Mode::empty())?)
     }
 
     pub fn path(&self) -> io::Result<&Path> {
@@ -136,17 +155,31 @@ impl TaskSpills {
             .get_or_init(|| self.create_dir())
             .as_ref()
             .map_err(|e| io::Error::new(e.kind(), e.to_string()))?;
-        for path in dir.ancestors().take(3) {
+        for path in dir.path.ancestors().take(3) {
             if !fs::symlink_metadata(path)?.is_dir() {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid spill directory"));
             }
         }
-        Ok(dir)
+        Ok(&dir.path)
+    }
+
+    /// The task's directory as a descriptor, for writers that create files in it.
+    pub fn dir_fd(&self) -> io::Result<Arc<OwnedFd>> {
+        self.path()?;
+        match self.dir.get() {
+            Some(Ok(dir)) => Ok(dir.fd.clone()),
+            _ => Err(io::Error::other("no spill directory")),
+        }
+    }
+
+    /// The project root descriptor held since the task began.
+    pub(crate) fn root_fd(&self) -> Option<&OwnedFd> {
+        self.root_fd.as_ref().ok()
     }
 
     /// Return only project-relative names of files directly in this task's directory.
     pub fn relative_path(&self, path: &Path) -> Option<PathBuf> {
-        let dir = self.dir.get()?.as_ref().ok()?;
+        let dir = &self.dir.get()?.as_ref().ok()?.path;
         if path.parent()? != dir {
             return None;
         }
@@ -155,7 +188,10 @@ impl TaskSpills {
 
     pub fn create_file(&self) -> io::Result<(File, String)> {
         let path = self.path()?.join(format!("out-{}.txt", unpredictable_token()));
-        let file = open_regular(OpenOptions::new().write(true).create_new(true).mode(0o600), &path)?;
+        let dir = self.dir_fd()?;
+        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let name = path.file_name().ok_or_else(|| io::Error::other("invalid spill file path"))?;
+        let file = File::from(openat(&*dir, name, flags | OFlags::NONBLOCK, Mode::from_raw_mode(0o600))?);
         let rel = self.relative_path(&path).ok_or_else(|| io::Error::other("invalid spill file path"))?;
         Ok((file, rel.to_string_lossy().into_owned()))
     }
@@ -169,15 +205,23 @@ impl TaskSpills {
     /// the bytes on disk, so the reservation stays.
     pub fn remove_file(&self, relative: &str, file: &File) -> bool {
         let path = self.root.join(relative);
-        if self.relative_path(&path).is_none() || self.path().is_err() {
+        let (Some(_), Some(Ok(dir)), Some(name)) =
+            (self.relative_path(&path), self.dir.get(), path.file_name())
+        else {
             return false;
-        }
+        };
         let Ok(ours) = file.metadata() else { return false };
-        match fs::symlink_metadata(&path) {
-            Ok(named) if named.dev() == ours.dev() && named.ino() == ours.ino() => {}
+        // Through the task directory's descriptor: the name is looked up where the file was made.
+        // The widths of `st_dev` and `st_ino` differ between systems.
+        #[allow(clippy::unnecessary_cast)]
+        let same =
+            |named: &rustix::fs::Stat| named.st_dev as u64 == ours.dev() && named.st_ino as u64 == ours.ino();
+        match statat(&*dir.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(named) if same(&named) => {}
             _ => return false,
         }
-        fs::remove_file(&path).is_ok() && file.metadata().is_ok_and(|after| after.nlink() == 0)
+        unlinkat(&*dir.fd, name, AtFlags::empty()).is_ok()
+            && file.metadata().is_ok_and(|after| after.nlink() == 0)
     }
 
     /// The space all spill files of this task share.
@@ -205,7 +249,7 @@ impl TaskSpills {
         if self.cleaned.swap(true, Ordering::SeqCst) {
             return Vec::new();
         }
-        let Some(name) = dir.file_name() else { return Vec::new() };
+        let Some(name) = dir.path.file_name() else { return Vec::new() };
         match &self.root_fd {
             Ok(root) => crate::teardown::remove_task_dir(root, name),
             Err(e) => vec![format!("cannot open the project root {}: {e}", self.root.display())],
@@ -221,6 +265,26 @@ impl Drop for TaskSpills {
             eprintln!("ader: cleaning up the task's output files: {problem}");
         }
     }
+}
+
+fn dir_flags() -> OFlags {
+    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+/// Opens `name` in `parent` as a directory, making it (mode 0700) if it is missing; a link or a
+/// file in its place is refused, so ader never writes through a link a script planted.
+fn ensure_dir_at(parent: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
+    match mkdirat(parent, name, Mode::from_raw_mode(0o700)) {
+        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+        Err(e) => return Err(e.into()),
+    }
+    openat(parent, name, dir_flags(), Mode::empty()).map_err(|e| match e {
+        rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{name} exists but is a symlink or not a directory"),
+        ),
+        e => e.into(),
+    })
 }
 
 fn ensure_dir(dir: &Path, mode: u32) -> io::Result<()> {

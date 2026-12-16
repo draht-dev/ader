@@ -360,6 +360,7 @@ impl Agent {
             output_bytes: SCRIPT_OUTPUT_BYTES,
             // Set before each script, once the task's directory has been checked.
             spill_dir: PathBuf::new(),
+            spill_dir_fd: None,
             // What is left of the task's allowance; every run subtracts what it wrote.
             spill_bytes: self.spill_allowance,
             concurrent_calls: DEFAULT_CONCURRENT_CALLS,
@@ -607,7 +608,10 @@ impl Agent {
         };
 
         match host.spills().path() {
-            Ok(dir) => limits.spill_dir = dir.to_owned(),
+            Ok(dir) => {
+                limits.spill_dir = dir.to_owned();
+                limits.spill_dir_fd = host.spills().dir_fd().ok();
+            }
             // The task can continue; truncated output will be reported as not kept.
             Err(_) => limits.spill_bytes = 0,
         }
