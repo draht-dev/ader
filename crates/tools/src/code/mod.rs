@@ -59,7 +59,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use self::graph::{address, FileEdgeKind, Graph, Reference};
 use self::script::{
-    is_script, resolve, DeclaredExport, Import, Probe, Reexport, Resolution, Source as Script,
+    fold, is_script, resolve, DeclaredExport, Import, Probe, Reexport, Resolution, Source as Script,
 };
 use self::worker::{Cache, HoldAt, Pool};
 use crate::args::{Args, Spec};
@@ -376,33 +376,101 @@ struct Aliases {
     /// A manifest that could not be read (a syntax error, over the file budget, not readable by the caller): it may
     /// have named the project by any package name.
     unreadable: bool,
+    /// The `moduleSuffixes` of a tsconfig or jsconfig, folded: `Button.ios.ts` may be imported as `./Button`.
+    suffixes: Vec<String>,
 }
 
-/// The words of a name as a module specifier spells them, in lower case.
+/// The words of a name as a module specifier spells them, folded (see `script::fold`).
 fn name_words(name: &str) -> Vec<String> {
-    name.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+    fold(name)
+        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
         .filter(|w| !w.is_empty())
-        .map(str::to_lowercase)
+        .map(str::to_owned)
         .collect()
 }
 
-/// The names by which `file` can be imported, as lists of lower-case words that a text spells all of: its name
-/// without the extension and without the `.d` of a declaration file (`protocol.d.ts` is imported as `./protocol`),
-/// and the name of its directory for an `index`. A name of punctuation only has no words, and is spelled by every
-/// text.
-fn import_names(file: &str) -> Vec<Vec<String>> {
+/// The names by which `file` can be imported, as lists of folded words that a text spells all of: its name without
+/// the extension; without the `.d` of a declaration file (`protocol.d.ts` is imported as `./protocol`, and
+/// `styles.d.css.ts` as `./styles.css`); with each of the `suffixes` of `moduleSuffixes` taken off its end; and, for
+/// an `index`, the name of its directory. A name of punctuation only has no words, and is spelled by every text.
+fn import_names(file: &str, suffixes: &[String]) -> Vec<Vec<String>> {
     let mut parts = file.rsplit('/');
     let base = parts.next().unwrap_or(file);
-    let stem = base.rsplit_once('.').map_or(base, |(stem, _)| stem);
-    let lower = stem.to_lowercase();
-    let stem = if lower.ends_with(".d") { &stem[..stem.len() - 2] } else { stem };
-    let mut names = vec![name_words(stem)];
-    if stem.eq_ignore_ascii_case("index") {
-        if let Some(dir) = parts.next() {
-            names.push(name_words(dir));
+    let mut stem = fold(base.rsplit_once('.').map_or(base, |(stem, _)| stem));
+    if stem.ends_with(".d") {
+        stem.truncate(stem.len() - 2);
+    } else if let Some(at) = stem.rfind(".d.") {
+        stem.replace_range(at..at + 2, "");
+    }
+    let directory = parts.next();
+    let mut stems = vec![stem.clone()];
+    stems.extend(
+        suffixes
+            .iter()
+            .filter(|s| !s.is_empty() && stem.ends_with(s.as_str()))
+            .map(|s| stem[..stem.len() - s.len()].to_owned()),
+    );
+    let mut names = Vec::new();
+    for stem in stems {
+        if stem == "index" {
+            names.extend(directory.map(name_words));
         }
+        names.push(name_words(&stem));
     }
     names
+}
+
+/// JSON with comments and trailing commas, as a tsconfig is written, as plain JSON. Strings are left alone.
+fn jsonc(text: &str) -> String {
+    let chars: Vec<char> = text.trim_start_matches('\u{feff}').chars().collect();
+    let mut out: Vec<char> = Vec::with_capacity(chars.len());
+    let mut at = 0;
+    while at < chars.len() {
+        let c = chars[at];
+        match c {
+            '"' => {
+                out.push(c);
+                at += 1;
+                while at < chars.len() {
+                    out.push(chars[at]);
+                    if chars[at] == '\\' && at + 1 < chars.len() {
+                        at += 1;
+                        out.push(chars[at]);
+                    } else if chars[at] == '"' {
+                        break;
+                    }
+                    at += 1;
+                }
+            }
+            '/' if chars.get(at + 1) == Some(&'/') => {
+                while at < chars.len() && chars[at] != '\n' {
+                    at += 1;
+                }
+                continue;
+            }
+            '/' if chars.get(at + 1) == Some(&'*') => {
+                at += 2;
+                while at < chars.len() && !(chars[at] == '*' && chars.get(at + 1) == Some(&'/')) {
+                    at += 1;
+                }
+                at += 2;
+                continue;
+            }
+            '}' | ']' => {
+                let mut last = out.len();
+                while last > 0 && out[last - 1].is_whitespace() {
+                    last -= 1;
+                }
+                if last > 0 && out[last - 1] == ',' {
+                    out.remove(last - 1);
+                }
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+        at += 1;
+    }
+    out.into_iter().collect()
 }
 
 impl Aliases {
@@ -442,6 +510,8 @@ struct Index {
     /// The files among `unparsed` that may name any file: they spell a package name of the project, or a path
     /// that ends in dots.
     failed_always: Vec<String>,
+    /// The `moduleSuffixes` of the project (see `Aliases::suffixes`).
+    suffixes: Vec<String>,
     /// Statements of a package or alias that could be a file of the project: `(file, line)`.
     maybe_project: Vec<(String, u32)>,
     /// Statements of a package that no manifest or config here names a file of the project by: `(file, line)`.
@@ -1368,8 +1438,21 @@ impl CodeProvider {
                 }
             }
             "tsconfig.json" | "jsconfig.json" => {
-                // JSON with comments: look at the text.
+                // JSON with comments and trailing commas: what it holds is read, and what cannot be read is not known.
                 let text = String::from_utf8_lossy(bytes);
+                match serde_json::from_str::<Value>(&jsonc(&text)) {
+                    Ok(config) => {
+                        let suffixes =
+                            config.pointer("/compilerOptions/moduleSuffixes").and_then(Value::as_array);
+                        aliases
+                            .suffixes
+                            .extend(suffixes.into_iter().flatten().filter_map(Value::as_str).map(fold));
+                    }
+                    Err(_) => {
+                        aliases.any = true;
+                        aliases.unreadable = true;
+                    }
+                }
                 if ["\"paths\"", "\"baseUrl\"", "\"extends\"", "\"rootDirs\""]
                     .iter()
                     .any(|k| text.contains(k))
@@ -1504,6 +1587,7 @@ impl CodeProvider {
         }
         index.resolved = resolved;
         index.look_up();
+        index.suffixes = aliases.suffixes.clone();
         index.failed = index.unparsed.iter().cloned().collect();
         for (n, failed) in index.failed.iter().enumerate() {
             let Some(source) = index.by_file.get(failed).map(|at| &index.scripts[*at].1) else { continue };
@@ -1587,7 +1671,7 @@ impl CodeProvider {
             for failed in index.failed_always.iter().filter(|failed| *failed != target) {
                 found.entry(failed.clone()).or_default().insert("importer_unparsed");
             }
-            for words in import_names(target) {
+            for words in import_names(target, &index.suffixes) {
                 // Looked for through the word that fewest of them spell; a name of no words is spelled by all.
                 let candidates: Vec<u32> = if words.is_empty() {
                     (0..index.failed.len() as u32).collect()

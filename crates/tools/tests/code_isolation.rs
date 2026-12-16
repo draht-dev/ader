@@ -1562,3 +1562,179 @@ fn r15_matching_failed_files_does_not_grow_with_files_times_failed_files() {
     );
     assert!(took < Duration::from_secs(2), "{took:?}");
 }
+
+/// [`verdict`] for a project that also has the plain files `extra` (a tsconfig, a manifest).
+fn verdict_with(
+    extra: &[(&str, &str)],
+    files: &[(&str, String)],
+    symbol: &str,
+    file: &str,
+) -> (Value, Value) {
+    let files: Vec<(String, String)> = files.iter().map(|(f, t)| ((*f).to_owned(), t.clone())).collect();
+    let dir = project(&files);
+    for (name, text) in extra {
+        fs::write(dir.path().join(name), text).unwrap();
+    }
+    let (host, _) = self::host(dir.path(), WORKER);
+    let result = call_in(&host, 60).unwrap();
+    (status_of(&result, symbol), reasons_of(&result, file))
+}
+
+fn uncertain_by_failed_importer() -> (Value, Value) {
+    (json!("uncertain"), json!(["importer_unparsed"]))
+}
+
+#[test]
+fn r16_a_path_that_ends_in_dots_and_any_number_of_slashes_may_be_an_index() {
+    for (spelled, caller) in [
+        (".//", "nested/caller.cjs"),
+        (".///", "nested/caller.cjs"),
+        ("..//", "nested/sub/caller.cjs"),
+        ("..///", "nested/sub/caller.cjs"),
+        ("./sub/..//", "nested/caller.cjs"),
+    ] {
+        let (status, reasons) = verdict(
+            &[
+                ("nested/index.js", "export const value = 1\n".into()),
+                (caller, unreadable(&format!("const m = require(`{spelled}`)"))),
+            ],
+            "nested/index.js:value",
+            "nested/index.js",
+        );
+        assert_eq!((status, reasons), uncertain_by_failed_importer(), "{spelled} from {caller}");
+    }
+}
+
+#[test]
+fn r16_module_suffixes_name_a_file_without_them() {
+    // A tsconfig with comments and a trailing comma, as TypeScript reads it.
+    let tsconfig = "{ // platform files\n  \"compilerOptions\": { \"moduleSuffixes\": [\".ios\", \"\",], /* more */ }\n}\n";
+    for (config, file, spelled) in [
+        ("tsconfig.json", "Button.ios.ts", "./Button"),
+        ("jsconfig.json", "Button.ios.ts", "./Button"),
+        ("tsconfig.json", "ui/index.ios.ts", "./ui"),
+    ] {
+        let (status, reasons) = verdict_with(
+            &[(config, tsconfig)],
+            &[
+                (file, "export const value = 1\n".into()),
+                ("caller.ts", unreadable(&format!("import('{spelled}')"))),
+            ],
+            &format!("{file}:value"),
+            file,
+        );
+        assert_eq!((status, reasons), uncertain_by_failed_importer(), "{config}: {file} as {spelled}");
+    }
+    // Without the setting the suffix is part of the name, and nothing names this file.
+    let (status, _) = verdict(
+        &[
+            ("Button.ios.ts", "export const value = 1\n".into()),
+            ("caller.ts", unreadable("import('./Button')")),
+        ],
+        "Button.ios.ts:value",
+        "Button.ios.ts",
+    );
+    assert_eq!(status, json!("unreferenced"));
+}
+
+#[test]
+fn r16_a_declaration_of_a_file_that_is_not_script_is_imported_with_its_extension() {
+    for (file, spelled) in [
+        ("styles.d.css.ts", "./styles.css"),
+        ("data.d.json.mts", "./data.json"),
+        ("sheet.d.css.cts", "./sheet.css"),
+        ("Styles.D.CSS.ts", "./styles.css"),
+    ] {
+        let (status, reasons) = verdict(
+            &[
+                (file, "export const value = 1\n".into()),
+                ("caller.ts", unreadable(&format!("import '{spelled}'"))),
+            ],
+            &format!("{file}:value"),
+            file,
+        );
+        assert_eq!((status, reasons), uncertain_by_failed_importer(), "{file} as {spelled}");
+    }
+}
+
+#[test]
+fn r16_a_continued_line_of_any_kind_and_a_break_inside_dots_are_ignored() {
+    for (spelled, why) in [
+        ("./foo\\\u{2028}bar.mjs", "a backslash and U+2028"),
+        ("./foo\\\u{2029}bar.mjs", "a backslash and U+2029"),
+    ] {
+        let (status, reasons) = verdict(
+            &[
+                ("foobar.mjs", "export const value = 1\n".into()),
+                ("caller.mjs", unreadable(&format!("import(`{spelled}`)"))),
+            ],
+            "foobar.mjs:value",
+            "foobar.mjs",
+        );
+        assert_eq!((status, reasons), uncertain_by_failed_importer(), "{why}");
+    }
+    for (spelled, why) in [
+        (".\\\n/", "a continued line"),
+        (".\n/", "a line feed"),
+        (".\t/", "a tab"),
+        ("..\\\u{2028}/", "U+2028"),
+    ] {
+        let (status, reasons) = verdict(
+            &[
+                ("nested/index.js", "export const value = 1\n".into()),
+                ("nested/sub/caller.cjs", unreadable(&format!("require(`{spelled}`)"))),
+                ("nested/other/caller.cjs", unreadable("1")),
+            ],
+            "nested/index.js:value",
+            "nested/index.js",
+        );
+        assert_eq!((status, reasons), uncertain_by_failed_importer(), "{why}");
+    }
+}
+
+#[test]
+fn r16_names_are_compared_in_normal_form_and_by_full_case_folding() {
+    let nfc = "caf\u{e9}";
+    let nfd = "cafe\u{301}";
+    for (file, spelled, why) in [
+        (format!("{nfc}.ts"), format!("./{nfd}"), "NFC file, NFD import"),
+        (format!("{nfd}.ts"), format!("./{nfc}"), "NFD file, NFC import"),
+        ("\u{130}zmir.ts".to_owned(), "./i\u{307}zmir".to_owned(), "dotted capital I, decomposed"),
+        ("i\u{307}zmir.ts".to_owned(), "./\u{130}ZMIR".to_owned(), "decomposed, dotted capital I"),
+        ("Stra\u{df}e.ts".to_owned(), "./STRASSE".to_owned(), "sharp s, SS"),
+        ("strasse.ts".to_owned(), "./Stra\u{df}e".to_owned(), "ss, sharp s"),
+        ("a\u{3c2}.ts".to_owned(), "./a\u{3c3}".to_owned(), "final sigma, sigma"),
+        ("a\u{3c3}.ts".to_owned(), "./A\u{3a3}".to_owned(), "sigma, capital sigma"),
+    ] {
+        let (status, reasons) = verdict(
+            &[
+                (&file, "export const value = 1\n".into()),
+                ("caller.ts", unreadable(&format!("import('{spelled}')"))),
+            ],
+            &format!("{file}:value"),
+            &file,
+        );
+        assert_eq!((status, reasons), uncertain_by_failed_importer(), "{why}");
+    }
+}
+
+#[test]
+fn r16_a_config_that_cannot_be_parsed_may_name_the_project_by_anything() {
+    for config in ["tsconfig.json", "jsconfig.json"] {
+        let (status, reasons) = verdict_with(
+            &[(config, "{\"")],
+            &[("a.ts", "export const value = 1\n".into()), ("b.ts", unreadable("import x from 'left-pad'"))],
+            "a.ts:value",
+            "a.ts",
+        );
+        assert_eq!((status, reasons), uncertain_by_failed_importer(), "{config}");
+        // The same file written as the tools write it leaves a failed file that names nothing alone.
+        let (status, _) = verdict_with(
+            &[(config, "{ /* ok */ \"compilerOptions\": { \"strict\": true, }, }")],
+            &[("a.ts", "export const value = 1\n".into()), ("b.ts", unreadable("import x from 'left-pad'"))],
+            "a.ts:value",
+            "a.ts",
+        );
+        assert_eq!(status, json!("unreferenced"), "{config}");
+    }
+}

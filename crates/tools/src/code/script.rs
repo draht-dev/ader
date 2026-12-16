@@ -27,6 +27,7 @@ use oxc_parser::{Kind, ParseOptions, Parser};
 use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, SourceType};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use unicode_normalization::UnicodeNormalization;
 
 const EXTENSIONS: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
 /// Words longer than this are not kept as mentions.
@@ -425,7 +426,8 @@ impl Source {
         // The parser said nothing of this file, so whether it names a directory or the project by dots only is
         // read from the bytes.
         if self.parse_error {
-            self.dotted |= ends_a_path_in_dots(text);
+            self.dotted |= ends_a_path_in_dots(text)
+                || specifier_view(text).is_some_and(|view| ends_a_path_in_dots(&view));
             self.lower_words = lower_words(text);
         }
     }
@@ -838,15 +840,15 @@ fn scan_words(text: &str) -> HashMap<Box<str>, u32> {
 }
 
 /// Whether `text` has, anywhere, a quote or backtick that follows a path whose last segment is `.` or `..`, with or
-/// without a slash after it: `'.'`, `".."`, `'../'`, `\`./kid/..\``. Such a path names a directory by no word. Read from
-/// the bytes with no pairing of quotes or lines, so that nothing before it can hide it. Linear: a constant number of
-/// bytes is looked at before each quote.
+/// without slashes after it (any number): `'.'`, `".."`, `'../'`, `'.//'`, `\`./kid/..\``. Such a path names a directory
+/// by no word. Read from the bytes with no pairing of quotes or lines, so that nothing before it can hide it. Linear: the
+/// bytes before a quote are looked at once, since a run of slashes belongs to the quote that follows it.
 fn ends_a_path_in_dots(text: &str) -> bool {
     let bytes = text.as_bytes();
     let quote = |b: u8| matches!(b, b'"' | b'\'' | b'`');
     (0..bytes.len()).filter(|&at| quote(bytes[at])).any(|at| {
         let mut end = at;
-        if end > 0 && bytes[end - 1] == b'/' {
+        while end > 0 && bytes[end - 1] == b'/' {
             end -= 1;
         }
         let mut start = end;
@@ -858,20 +860,48 @@ fn ends_a_path_in_dots(text: &str) -> bool {
     })
 }
 
-/// The words of `text` in lower case, of any length, and the words of the text as a module specifier reads it:
-/// without a backslash that continues a line and without the tabs and line breaks that a specifier ignores (a
-/// URL does, so `./foo` and `bar.mjs` on two lines name `foobar.mjs`). The second only adds words.
+/// The text as a module specifier reads it, when that differs: without a backslash that continues a line (before a
+/// line feed, a carriage return, U+2028 or U+2029) and without the tabs and line breaks that a specifier ignores (a
+/// URL does, so `./foo` and `bar.mjs` on two lines name `foobar.mjs`).
+pub(super) fn specifier_view(text: &str) -> Option<String> {
+    let continued = ["\\\u{2028}", "\\\u{2029}"].iter().any(|c| text.contains(c));
+    if !continued && !text.contains(['\t', '\r', '\n']) {
+        return None;
+    }
+    let joined = text
+        .replace("\\\r\n", "")
+        .replace("\\\n", "")
+        .replace("\\\r", "")
+        .replace("\\\u{2028}", "")
+        .replace("\\\u{2029}", "");
+    Some(joined.replace(['\t', '\r', '\n'], ""))
+}
+
+/// `text` as a name is compared: in Unicode normal form C, in lower case, with the full case foldings that
+/// lower-casing leaves (`ß` is `ss`, a final `ς` is `σ`). A file system that ignores case and normalisation (macOS by
+/// default) names a file by any of its spellings. Done before the text is split into words, so that a letter and its
+/// accent are one character.
+pub(super) fn fold(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    let lower: String = text.nfc().collect::<String>().to_lowercase();
+    lower.replace('ß', "ss").replace('ς', "σ").nfc().collect()
+}
+
+/// The words of `text` folded (see [`fold`]), of any length, and the words of the text as a specifier reads it (see
+/// [`specifier_view`]); the second only adds words.
 fn lower_words(text: &str) -> HashSet<Box<str>> {
     let mut words: HashSet<Box<str>> = HashSet::new();
     let mut add = |text: &str| {
         for word in text.split(|c: char| !is_ident(c)).filter(|w| !w.is_empty()) {
-            words.insert(word.to_lowercase().into());
+            words.insert(word.into());
         }
     };
-    add(text);
-    if text.contains(['\t', '\r', '\n']) {
-        let joined = text.replace("\\\r\n", "").replace("\\\n", "").replace("\\\r", "");
-        add(&joined.replace(['\t', '\r', '\n'], ""));
+    let folded = fold(text);
+    add(&folded);
+    if let Some(view) = specifier_view(&folded) {
+        add(&view);
     }
     words
 }
