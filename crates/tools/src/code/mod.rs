@@ -14,7 +14,9 @@
 //! sources that were analysed. A static analysis of JavaScript and TypeScript cannot say more. It does not
 //! follow tsconfig `paths` aliases, symlinked or workspace packages, a `require` or `import()` whose
 //! specifier is not a literal, files that are not JavaScript or TypeScript (Vue, Svelte), escaped
-//! identifiers, a package `main` in a subfolder, or code outside `allow.read`, and the answer tells the
+//! identifiers, a package `main` or `exports`, or code outside `allow.read`; and it does not resolve what a
+//! language server would: a package or unreadable `extends` (`moduleSuffixes` unknown), a `.d` specifier with
+//! suffixed declarations, a JSDoc import (a multi-line `import(`, `@import`). The answer tells the
 //! model to confirm with `exec` of a permitted grep or rg, else `fs.read`, before it deletes anything. Two cheap checks make the verdict less
 //! wrong; they are not to grow into a proof. The coverage gate: `unreferenced` is only given when every
 //! script file of the project is read and in the graph (`coverage.complete`, which also counts the files
@@ -219,7 +221,8 @@ pub fn register(builder: &mut CatalogBuilder) {
          Symbols are addressed `file:name`, never by a bare name. TypeScript and JavaScript only for \
          `exported`. Answers cover the readable files only; `coverage.complete: false` says script files \
          are unread or not in the graph, and `unreferenced` is then withheld. `unreferenced` is evidence, \
-         not proof: confirm with `exec` (grep or rg, if allowed) or `fs.read` before you delete. A failed call throws \
+         not proof: it means no reference was found in the graph ader built (see `code.exports` for what it misses). \
+         Check with `exec` (grep or rg, if allowed) or `fs.read` before you delete. A failed call throws \
          CodeError with `code` (`graph_missing`, `graph_stale`, `graph_invalid`, `unknown_file`, \
          `unknown_symbol`, `bad_symbol`, `ambiguous_symbol`, `unsupported`, `source_unreadable`, `parser_failed`, `parser_unavailable`) and `hint`. \
          A result over hooks.truncate_kb, or a file over budget.max_file_kb, throws a Violation; its hint says \
@@ -229,9 +232,11 @@ pub fn register(builder: &mut CatalogBuilder) {
         ToolEntry::new(&["code"], "exports", Source::Code)
             .description(
                 "Exported TS/JS symbols and whether another file references them. `unreferenced` is \
-                 evidence, not proof: nothing was found in the graph and sources read. Blind spots: path \
-                 aliases, symlinked/workspace packages, non-literal require/import, Vue/Svelte files, code \
-                 outside allow.read. Confirm with `exec` (grep/rg, if allowed) or `fs.read` before deleting. unreferenced: true \
+                 evidence, not proof: no reference was found in the graph ader built. Not covered: path aliases, \
+                 symlinked/workspace packages, package entry points (main/exports), non-literal specifiers, \
+                 Vue/Svelte, package or unreadable `extends`, `.d` specifiers with suffixed declarations, JSDoc \
+                 imports (multi-line `import(`, `@import`), code outside allow.read. Confirm with `exec` \
+                 (grep/rg, if allowed) or `fs.read` before deleting. unreferenced: true \
                  lists only those; false only the used ones. `uncertain` (`reason`, `at`) when the file is \
                  imported as a whole or through an import the scan cannot resolve, its exports are not all known \
                  (`unparsed_exports`, `parse_error`), or `coverage.complete` is false. `skipped`: files whose exports cannot be derived (other languages, CommonJS).",
@@ -405,20 +410,27 @@ fn import_names(file: &str, suffixes: &[String]) -> Vec<Vec<String>> {
 fn file_names(file: &str, suffixes: &[String], by_directory: bool) -> Vec<Vec<String>> {
     let mut parts = file.rsplit('/');
     let base = parts.next().unwrap_or(file);
-    let mut stem = fold(base.rsplit_once('.').map_or(base, |(stem, _)| stem));
+    let literal = fold(base.rsplit_once('.').map_or(base, |(stem, _)| stem));
+    let mut stem = literal.clone();
     if stem.ends_with(".d") {
         stem.truncate(stem.len() - 2);
     } else if let Some(at) = stem.rfind(".d.") {
         stem.replace_range(at..at + 2, "");
     }
     let directory = parts.next();
-    let mut stems = vec![stem.clone()];
-    stems.extend(
-        suffixes
-            .iter()
-            .filter(|s| !s.is_empty() && stem.ends_with(s.as_str()))
-            .map(|s| stem[..stem.len() - s.len()].to_owned()),
-    );
+    // The stem as it is and without its `.d`, each with a `moduleSuffixes` entry taken off its end: a suffix may itself
+    // hold the `.d` (`foo.d.web.ts` for `./foo` with `.d.web`), which the stem without it no longer ends in.
+    let mut stems: Vec<String> = Vec::new();
+    for stem in [&literal, &stem] {
+        stems.push(stem.clone());
+        stems.extend(
+            suffixes
+                .iter()
+                .filter(|s| !s.is_empty() && stem.ends_with(s.as_str()))
+                .map(|s| stem[..stem.len() - s.len()].to_owned()),
+        );
+    }
+    stems.dedup();
     let mut names = Vec::new();
     for stem in stems {
         if stem == "index" && by_directory {
@@ -544,10 +556,10 @@ struct Index {
     failed_always: Vec<String>,
     /// The files that an import of a file may be meant for, by importer: a specifier that can resolve to several files
     /// (or to one in a directory with a `package.json`) is the use of none of them, and a possible use of each.
-    ambiguous: BTreeMap<String, BTreeSet<String>>,
+    ambiguous: BTreeMap<String, BTreeSet<(String, u32)>>,
     /// Specifiers that name no file the scan can find: `(importer, specifier)`. Each may name a file by its
     /// words (see `unresolved_words`).
-    unresolved_paths: Vec<(String, String)>,
+    unresolved_paths: Vec<(String, String, u32)>,
     /// For each folded word of those specifiers, the places in `unresolved_paths` of those that spell it, and the
     /// words of each.
     unresolved_words: HashMap<String, Vec<u32>>,
@@ -814,10 +826,19 @@ impl Seal {
 #[derive(Default)]
 struct Seen {
     files: BTreeMap<String, Seal>,
+    /// The configs that a tsconfig or jsconfig extends: inputs of the graph's basis that no name says are inputs, so
+    /// that one that is gone is known to have been.
+    bases: BTreeSet<String>,
     dirty: bool,
 }
 
 impl Seen {
+    fn record_base(&mut self, rel: &str) {
+        if self.bases.insert(rel.to_owned()) {
+            self.dirty = true;
+        }
+    }
+
     fn record(&mut self, rel: &str, len: u64, modified: SystemTime, hash: u64) {
         let seal = Seal::new(len, modified, hash);
         if self.files.get(rel) != Some(&seal) {
@@ -1164,6 +1185,13 @@ impl CodeProvider {
                 seen.files.insert(rel.clone(), Seal { len, secs, nanos, hash });
             }
         }
+        seen.bases = value["bases"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
         seen
     }
 
@@ -1180,8 +1208,11 @@ impl CodeProvider {
             .iter()
             .map(|(rel, s)| (rel.clone(), json!([s.len, s.secs, s.nanos, s.hash])))
             .collect();
-        let document =
-            json!({ "graph": [loaded.stamp.0, since.as_secs(), since.subsec_nanos()], "files": files });
+        let document = json!({
+            "graph": [loaded.stamp.0, since.as_secs(), since.subsec_nanos()],
+            "files": files,
+            "bases": seen.bases,
+        });
         // `state_dir` refuses a link in place of the directory. The temporary file is made exclusively, and
         // `open_regular` does not follow a link either, so a name a script planted there is not written through;
         // a link at the final name is not replaced.
@@ -1316,13 +1347,24 @@ impl CodeProvider {
                             // A config that is extended is an input of the graph's basis as much as the one that
                             // extends it.
                             for (path, bytes, modified) in chained {
+                                let (len, hash) = (bytes.len() as u64, hash_of(&bytes));
+                                let inode = fs::metadata(root.join(&path)).ok().and_then(|m| changed(&m));
+                                let mut seen = loaded.seen.lock().unwrap_or_else(PoisonError::into_inner);
+                                seen.record_base(&path);
                                 if modified > written {
                                     stale.push(format!("`{path}` changed"));
+                                } else if inode.is_some_and(|c| c > written) {
+                                    suspects.push(Suspect {
+                                        rel: path.clone(),
+                                        len,
+                                        modified,
+                                        hash: Some(hash),
+                                    });
+                                } else {
+                                    seen.record(&path, len, modified, hash);
                                 }
-                                inputs.insert(
-                                    path,
-                                    Stamp { len: bytes.len() as u64, modified, hash: hash_of(&bytes) },
-                                );
+                                drop(seen);
+                                inputs.insert(path, Stamp { len, modified, hash });
                             }
                         }
                         learned = true;
@@ -1399,7 +1441,7 @@ impl CodeProvider {
             // content may have told what a name stands for.
             for rel in seen.files.keys() {
                 let name = rel.rsplit('/').next().unwrap_or(rel);
-                if INPUTS.contains(&name) && !inputs.contains_key(rel) {
+                if (INPUTS.contains(&name) || seen.bases.contains(rel)) && !inputs.contains_key(rel) {
                     if self.sandbox.check_read(rel).is_ok() {
                         stale.push(format!("`{rel}` is gone"));
                     } else {
@@ -1490,6 +1532,7 @@ impl CodeProvider {
         let Ok(config) = config else { return };
         match self.suffixes_of(&mut vec![rel.to_owned()], &config, chained) {
             Ok(listed) => {
+                let listed = listed.unwrap_or_default();
                 aliases.suffixes.extend(listed.iter().map(|s| fold(s)));
                 aliases.spelled_suffixes.extend(listed);
             }
@@ -1501,18 +1544,22 @@ impl CodeProvider {
     }
 
     /// The `moduleSuffixes` of a config: its own, which replaces the ones it extends (as every compiler option does),
-    /// or those of the last of its `extends` that has any. Only a relative `extends` is followed, to a depth of 16.
+    /// or those of the last of its `extends` that has any; `None` when no config of the chain sets them. Only a
+    /// relative `extends` is followed, to a depth of 16, and every file of the chain is read and put in `chained`
+    /// whichever of them says the option, because each is an input of the graph's basis. `Err` when the answer
+    /// could be in a file that is not followed or read.
     fn suffixes_of(
         &self,
         stack: &mut Vec<String>,
         config: &Value,
         chained: &mut Vec<(String, Vec<u8>, SystemTime)>,
-    ) -> Result<Vec<String>, ()> {
-        if let Some(own) = config.pointer("/compilerOptions/moduleSuffixes").and_then(Value::as_array) {
-            return Ok(own.iter().filter_map(Value::as_str).map(str::to_owned).collect());
-        }
+    ) -> Result<Option<Vec<String>>, ()> {
+        let own = config
+            .pointer("/compilerOptions/moduleSuffixes")
+            .and_then(Value::as_array)
+            .map(|own| own.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>());
         let extends: Vec<&str> = match config.get("extends") {
-            None => return Ok(Vec::new()),
+            None => return Ok(own),
             Some(Value::String(one)) => vec![one.as_str()],
             Some(Value::Array(list)) => {
                 list.iter().map(|e| e.as_str().ok_or(())).collect::<Result<_, _>>()?
@@ -1522,43 +1569,62 @@ impl CodeProvider {
         if stack.len() >= 16 {
             return Err(());
         }
+        // The last of the `extends` that sets the option wins; one that cannot be read before it is found may have.
+        let mut inherited: Option<Vec<String>> = None;
+        let mut blocked = false;
         for entry in extends.iter().rev() {
-            if !(entry.starts_with("./") || entry.starts_with("../")) {
-                return Err(());
-            }
-            let rel = stack.last().map_or("", String::as_str);
-            let mut parts: Vec<&str> = rel.split('/').collect();
-            parts.pop();
-            for part in entry.split('/') {
-                match part {
-                    "." | "" => {}
-                    ".." => {
-                        parts.pop().ok_or(())?;
-                    }
-                    other => parts.push(other),
-                }
-            }
-            let path = parts.join("/");
-            let with_json = if path.ends_with(".json") { path.clone() } else { format!("{path}.json") };
-            let (path, (bytes, modified)) = [with_json, path]
-                .into_iter()
-                .find_map(|p| self.read_bounded(&p, &|why| HostError::new(why)).ok().map(|read| (p, read)))
-                .ok_or(())?;
-            let parsed: Value =
-                serde_json::from_str(&jsonc(&String::from_utf8_lossy(&bytes))).map_err(|_| ())?;
-            if stack.contains(&path) {
-                return Err(());
-            }
-            chained.push((path.clone(), bytes, modified));
-            stack.push(path);
-            let inherited = self.suffixes_of(stack, &parsed, chained);
-            stack.pop();
-            let inherited = inherited?;
-            if !inherited.is_empty() || parsed.pointer("/compilerOptions/moduleSuffixes").is_some() {
-                return Ok(inherited);
+            let found = self.extended(stack, entry, chained);
+            match found {
+                Ok(Some(listed)) if inherited.is_none() && !blocked => inherited = Some(listed),
+                Ok(_) => {}
+                Err(()) => blocked |= inherited.is_none(),
             }
         }
-        Ok(Vec::new())
+        match own.or(inherited) {
+            Some(listed) => Ok(Some(listed)),
+            None if blocked => Err(()),
+            None => Ok(None),
+        }
+    }
+
+    /// The `moduleSuffixes` of the config that `entry` (an `extends` of the top of `stack`) names.
+    fn extended(
+        &self,
+        stack: &mut Vec<String>,
+        entry: &str,
+        chained: &mut Vec<(String, Vec<u8>, SystemTime)>,
+    ) -> Result<Option<Vec<String>>, ()> {
+        if !(entry.starts_with("./") || entry.starts_with("../")) {
+            return Err(());
+        }
+        let rel = stack.last().map_or("", String::as_str);
+        let mut parts: Vec<&str> = rel.split('/').collect();
+        parts.pop();
+        for part in entry.split('/') {
+            match part {
+                "." | "" => {}
+                ".." => {
+                    parts.pop().ok_or(())?;
+                }
+                other => parts.push(other),
+            }
+        }
+        let path = parts.join("/");
+        let with_json = if path.ends_with(".json") { path.clone() } else { format!("{path}.json") };
+        let (path, (bytes, modified)) = [with_json, path]
+            .into_iter()
+            .find_map(|p| self.read_bounded(&p, &|why| HostError::new(why)).ok().map(|read| (p, read)))
+            .ok_or(())?;
+        let parsed = serde_json::from_str::<Value>(&jsonc(&String::from_utf8_lossy(&bytes)));
+        chained.push((path.clone(), bytes, modified));
+        let parsed = parsed.map_err(|_| ())?;
+        if stack.contains(&path) {
+            return Err(());
+        }
+        stack.push(path);
+        let inherited = self.suffixes_of(stack, &parsed, chained);
+        stack.pop();
+        inherited
     }
 
     /// What the manifests and tsconfigs say about names that are not paths.
@@ -1693,7 +1759,7 @@ impl CodeProvider {
                     Resolution::Ambiguous(targets) => {
                         index.linkable.insert(file.clone());
                         for target in targets {
-                            index.ambiguous.entry(target).or_default().insert(file.clone());
+                            index.ambiguous.entry(target).or_default().insert((file.clone(), line));
                         }
                     }
                     Resolution::Missing => {
@@ -1702,7 +1768,7 @@ impl CodeProvider {
                             index.unresolved.insert(file.clone());
                         }
                         // A path that names nothing may still name a file by its words.
-                        index.unresolved_paths.push((file.clone(), spec.to_owned()));
+                        index.unresolved_paths.push((file.clone(), spec.to_owned(), line));
                     }
                     Resolution::Bare => {
                         if aliases.could_be_a_file(spec) {
@@ -1737,7 +1803,7 @@ impl CodeProvider {
         index.suffixes = aliases.suffixes.clone();
         index.unresolved_paths.sort();
         index.unresolved_paths.dedup();
-        for (n, (_, spec)) in index.unresolved_paths.iter().enumerate() {
+        for (n, (_, spec, _)) in index.unresolved_paths.iter().enumerate() {
             let words: HashSet<String> = name_words(spec).into_iter().collect();
             for word in &words {
                 index.unresolved_words.entry(word.clone()).or_default().push(n as u32);
@@ -1759,16 +1825,25 @@ impl CodeProvider {
         // edge is gone. Judged per statement, by the line the edge has: kg also links files by guesses of its own,
         // from a relative import, which is no package.
         // A statement that resolves to no one file (several may be meant, or none can be found) is not a statement
-        // about the edge, but it may be the one that made it.
-        let unplaced: HashSet<&String> = index.unresolved_paths.iter().map(|(file, _)| file).collect();
+        // about the edge, but it may be the one that made it: the same statement, and the target among the files it
+        // may mean (the candidates, or the files whose name its words spell).
+        let explained = |target: &String, file: &String, line: u32| {
+            index.ambiguous.get(target).is_some_and(|places| places.contains(&(file.clone(), line)))
+                || index.unresolved_paths.iter().enumerate().any(|(n, (importer, _, at))| {
+                    importer == file
+                        && *at == line
+                        && import_names(target, &index.suffixes)
+                            .iter()
+                            .any(|words| words.iter().all(|w| index.unresolved_spelled[n].contains(w)))
+                })
+        };
         let mut gone: Vec<String> = Vec::new();
         for (target, edges) in &loaded.graph.file_in {
             for edge in edges.iter().filter(|e| {
                 e.file != *target
                     && index.external.contains(&(e.file.clone(), e.line))
                     && !index.by_target.get(target).is_some_and(|uses| uses.iter().any(|(f, _)| *f == e.file))
-                    && !index.ambiguous.get(target).is_some_and(|files| files.contains(&e.file))
-                    && !unplaced.contains(&e.file)
+                    && !explained(target, &e.file, e.line)
             }) {
                 gone.push(format!(
                     "`{target}` is imported by `{}` through a name that nothing here resolves now (a manifest or a config may be gone)",
@@ -1829,7 +1904,9 @@ impl CodeProvider {
             // specifier spells them (a stem that is only punctuation is spelled by every file), by a string of dots
             // and slashes, or by the project's package name. Found in the words of the raw text, which need no pairing
             // of quotes or lines and no length: a spelling that cannot be told from an import is one.
-            for importer in index.ambiguous.get(target).into_iter().flatten().filter(|i| *i != target) {
+            for (importer, _) in
+                index.ambiguous.get(target).into_iter().flatten().filter(|(i, _)| i != target)
+            {
                 found.entry(importer.clone()).or_default().insert("ambiguous_import");
             }
             for failed in index.failed_always.iter().filter(|failed| *failed != target) {
@@ -1845,7 +1922,7 @@ impl CodeProvider {
                     lists.and_then(|l| l.into_iter().min_by_key(|l| l.len())).cloned().unwrap_or_default()
                 };
                 for n in places {
-                    let (importer, _) = &index.unresolved_paths[n as usize];
+                    let (importer, _, _) = &index.unresolved_paths[n as usize];
                     if importer != target
                         && words.iter().all(|w| index.unresolved_spelled[n as usize].contains(w))
                     {

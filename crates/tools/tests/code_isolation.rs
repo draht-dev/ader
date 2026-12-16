@@ -2089,17 +2089,18 @@ fn project_with_import(files: &[(&str, &str)], from: &str, to: &str, line: u32) 
 
 #[test]
 fn r19_an_import_that_may_be_several_files_does_not_make_a_fresh_graph_stale() {
-    for caller in [
-        "import 'node:fs'; import { value } from './protocol.js'; console.log(value)\n",
-        "import 'node:fs'\nimport { value } from './protocol.js'\nconsole.log(value)\n",
+    // The text, and the line of the statement that made the edge.
+    for (caller, line) in [
+        ("import 'node:fs'; import { value } from './protocol.js'; console.log(value)\n", 1),
+        ("import 'node:fs'\nimport { value } from './protocol.js'\nconsole.log(value)\n", 2),
         // The statement that made the edge names no file at all.
-        "import 'node:fs'; import { value } from './nothing/protocol.js'; console.log(value)\n",
+        ("import 'node:fs'; import { value } from './nothing/protocol.js'; console.log(value)\n", 1),
     ] {
         let dir = project_with_import(
             &[("protocol.js", TARGET), ("protocol.d.ts", TARGET), ("caller.ts", caller)],
             "caller.ts",
             "protocol.js",
-            1,
+            line,
         );
         let (host, _) = self::host(dir.path(), WORKER);
         let result = call_in(&host, 60).unwrap_or_else(|e| panic!("{caller:?}: {e:?}"));
@@ -2208,4 +2209,102 @@ fn r19_a_longer_name_is_not_the_shorter_one() {
     let listed = [("fr.ts", TARGET), ("fr-CA.ts", TARGET), ("caller.ts", caller.as_str())];
     assert_eq!(outcome(&listed, &[], "fr-CA.ts"), used_for_sure());
     assert_eq!(outcome(&listed, &[], "fr.ts"), (json!("unreferenced"), json!(null)));
+}
+
+#[test]
+fn r20_a_suffixed_declaration_is_found_by_its_literal_stem() {
+    // tsc loads \`theme.d.css.ios.ts\` for \`./theme.d.css.jsx\`; \`theme-d-css.ts\` has the same words.
+    let ios = suffixes("[\".ios\", \"\"]");
+    let caller = importing("./theme.d.css.jsx");
+    let listed = [("theme.d.css.ios.ts", TARGET), ("theme-d-css.ts", TARGET), ("caller.ts", caller.as_str())];
+    for file in ["theme.d.css.ios.ts", "theme-d-css.ts"] {
+        assert_eq!(outcome(&listed, &[("tsconfig.json", &ios)], file), ambiguous(), "{file}");
+    }
+    // A suffix that holds a \`.d\`.
+    let d_web = suffixes("[\".d.web\", \"\"]");
+    let caller = importing("./foo.jsx");
+    let listed = [("foo.ts", TARGET), ("foo.d.web.ts", TARGET), ("caller.ts", caller.as_str())];
+    for file in ["foo.ts", "foo.d.web.ts"] {
+        assert_eq!(outcome(&listed, &[("tsconfig.json", &d_web)], file), ambiguous(), "{file}");
+    }
+}
+
+#[test]
+fn r20_a_statement_that_is_not_the_edge_s_does_not_excuse_a_name_that_resolves_to_nothing() {
+    // The graph says \`caller.ts\` imports \`a.ts\` at line 1, where the statement names a package that nothing here
+    // answers to; the other statements of the file are other statements.
+    for (caller, files) in [
+        ("import { value } from 'pkg'\nimport './generated.css'\n", vec![]),
+        ("import { value } from 'pkg'\nimport { other } from './a.js'\n", vec![("a.d.ts", TARGET)]),
+    ] {
+        let mut listed = vec![("a.ts", TARGET), ("caller.ts", caller)];
+        listed.extend(files);
+        let dir = project_with_import(&listed, "caller.ts", "a.ts", 1);
+        let (host, _) = self::host(dir.path(), WORKER);
+        let err = call_in(&host, 60).unwrap_err();
+        assert_eq!(err.fields["code"], "graph_stale", "{caller:?}: {err:?}");
+    }
+}
+
+/// A project of \`files\` and \`extra\` whose graph is as old as they are, and not older.
+fn settled(files: &[(&str, &str)], extra: &[(&str, &str)]) -> TempDir {
+    let files: Vec<(String, String)> =
+        files.iter().map(|(f, t)| ((*f).to_owned(), (*t).to_owned())).collect();
+    let dir = project(&files);
+    for (name, text) in extra {
+        fs::create_dir_all(dir.path().join(name).parent().unwrap()).unwrap();
+        fs::write(dir.path().join(name), text).unwrap();
+    }
+    thread::sleep(Duration::from_millis(60));
+    let graph = dir.path().join(DEFAULT_CODE_GRAPH);
+    File::options().write(true).open(graph).unwrap().set_modified(SystemTime::now()).unwrap();
+    thread::sleep(Duration::from_millis(60));
+    dir
+}
+
+#[test]
+fn r20_a_config_that_is_extended_is_an_input_whichever_file_says_the_option() {
+    let ios = suffixes("[\".ios\", \"\"]");
+    // (tsconfig, the extended files, the one that is tampered with)
+    type Shape<'a> = (String, Vec<(&'a str, String)>, &'a str);
+    let shapes: Vec<Shape> = vec![
+        ("{ \"extends\": \"./base.json\" }".into(), vec![("base.json", "{\"a\":1}".into())], "base.json"),
+        (
+            "{ \"extends\": \"./base.json\", \"compilerOptions\": { \"moduleSuffixes\": [\".ios\"] } }"
+                .into(),
+            vec![("base.json", "{\"a\":1}".into())],
+            "base.json",
+        ),
+        (
+            "{ \"extends\": [\"./a.json\", \"./b.json\"] }".into(),
+            vec![("a.json", "{\"a\":1}".into()), ("b.json", ios.clone())],
+            "a.json",
+        ),
+    ];
+    for (config, bases, victim) in shapes {
+        for action in ["delete", "corrupt", "change"] {
+            let mut extra: Vec<(&str, &str)> = vec![("tsconfig.json", config.as_str())];
+            extra.extend(bases.iter().map(|(n, t)| (*n, t.as_str())));
+            let dir = settled(&[("a.ts", TARGET)], &extra);
+            let (host, _) = self::host(dir.path(), WORKER);
+            call_in(&host, 60).unwrap_or_else(|e| panic!("{config} {action}: {e:?}"));
+            drop(host);
+            thread::sleep(Duration::from_millis(60));
+            let path = dir.path().join(victim);
+            let modified = fs::metadata(&path).unwrap().modified().unwrap();
+            match action {
+                "delete" => fs::remove_file(&path).unwrap(),
+                other => {
+                    let text =
+                        if other == "corrupt" { "{ not json".to_owned() } else { "{\"a\":2}".to_owned() };
+                    fs::write(&path, text).unwrap();
+                    File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+                }
+            }
+            // A later process: it has only what the first left in \`.ader\`.
+            let (host, _) = self::host(dir.path(), WORKER);
+            let err = call_in(&host, 60).unwrap_err();
+            assert_eq!(err.fields["code"], "graph_stale", "{config} {victim} {action}: {err:?}");
+        }
+    }
 }
