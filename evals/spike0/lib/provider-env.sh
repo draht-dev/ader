@@ -134,6 +134,23 @@ kit_collect_secrets() {
   return 0
 }
 
+# A model argument ends up in meta.txt, the results directory's name and stdout: if it holds a configured credential (a key
+# pasted where the model belongs), nothing may be written. $1 the runner, $2 the argument. Checks every provider's key variable
+# of the environment and the held KIT_SECRETS; a value shorter than the minimum a credential has (16 bytes) is no credential.
+# The error says nothing of the value.
+kit_refuse_credential_in() {
+  local self="$1" text="$2" e v n
+  [ -n "$text" ] || return 0
+  for n in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN OPENAI_API_KEY OPENROUTER_API_KEY OPENAI_COMPAT_API_KEY; do
+    v="${!n-}"
+    if [ "${#v}" -ge 16 ]; then case $text in *"$v"*) echo "$self: the model argument contains a configured credential value; not starting (the value is not shown)" >&2; exit 1;; esac; fi
+  done
+  for e in ${KIT_SECRETS[@]+"${KIT_SECRETS[@]}"}; do
+    v="${e#*=}"
+    if [ "${#v}" -ge 16 ]; then case $text in *"$v"*) echo "$self: the model argument contains a configured credential value; not starting (the value is not shown)" >&2; exit 1;; esac; fi
+  done
+}
+
 # First command of a runner: kit_enter "$0" "<model or empty>" "$@".
 kit_enter() {
   local self="$1" model="$2" e; shift 2
@@ -145,6 +162,7 @@ kit_enter() {
       handover_read 7 || { echo "$self: the credential handover is refused (${HANDOVER_WHY}), not starting" >&2; exit 125; }
       KIT_SECRETS=(${HANDOVER_ENTRIES[@]+"${HANDOVER_ENTRIES[@]}"})
     fi
+    kit_refuse_credential_in "$self" "$model"
     # Only 0-2 stay: no pipe (this one, or the copy bash makes for the process substitution) goes on to the children.
     for e in /proc/$$/fd/*; do
       e="${e##*/}"
@@ -154,6 +172,7 @@ kit_enter() {
   fi
   [ -z "${ADER_KIT_REEXEC+x}" ] || { echo "$self: cannot start from a clean environment" >&2; exit 1; }
   [ -z "$model" ] || kit_collect_secrets "$model"
+  kit_refuse_credential_in "$self" "$model"
   _OUT=(-i); _pick "${CLEAN_NAMES[@]}" ${!LC_@} "${RUNNER_NAMES[@]}" "${AGENT_PLAIN_NAMES[@]}" "${CHECK_NAMES[@]}"
   # exec -c: the env process itself starts with an empty environment, so the exported credentials of this process are not in
   # its /proc/<pid>/environ for the instant before it execs bash; env then sets the allowlist.

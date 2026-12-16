@@ -52,13 +52,13 @@ MODEL="${1:?model, e.g. anthropic/claude-haiku-5-5:low}"; MODES="${2:-std code}"
 BUDGET_N=$(node "$KIT/lib/dollars.mjs" budget "$BUDGET") || { echo "budget_usd must be a plain decimal number of dollars such as 3.00, not '$BUDGET'" >&2; exit 1; }
 usd() { node "$KIT/lib/dollars.mjs" format "$1"; }
 # $1 ader's exit status, $2 its stderr: whether ader shows that it sent no request, so that a missing session log is a known zero.
-# Three signals, each one ader gives before a request can happen: exit 2 (usage, config or refusal of the project file), the line
-# ader prints when it ends before its task started, and a summary of 0 turns with known zero input and output tokens.
+# Two signals, each one ader gives before a request can happen: exit 2 (usage, config or refusal of the project file) and the line
+# ader prints when it ends before its task started. A summary of 0 turns is no proof (a call that failed with a billed error
+# has no turn), and nothing else is.
 ader_made_no_request() {
   [ "$1" = 2 ] && return 0
   [ -f "$2" ] || return 1
-  grep -qxF 'ader: the task did not start, so no request was sent' "$2" && return 0
-  grep -Eq '(^|[^0-9])0 turns, 0 scripts \(0 failed\), tokens: input 0 cache read [^ ]+ cache write [^ ]+ output 0( |,|$)' "$2"
+  grep -qxF 'ader: the task did not start, so no request was sent' "$2"
 }
 # PRIOR_MAX_NANO: the dearest run of an earlier stage of the same job (gate.sh sets it), so that the rule below holds across stages.
 PRIOR_MAX_NANO="${PRIOR_MAX_NANO:-0}"; case $PRIOR_MAX_NANO in ''|*[!0-9]*) echo "PRIOR_MAX_NANO must be an integer number of nano-dollars" >&2; exit 1;; esac

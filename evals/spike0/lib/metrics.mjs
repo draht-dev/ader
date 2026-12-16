@@ -3,6 +3,7 @@
 // Same definition as lib/metrics-ader.mjs, so input + cacheRead + output compares between draht and ader.
 import { readFileSync } from "node:fs";
 import { chargeNano, formatNano } from "./dollars.mjs";
+import { repeatedKey } from "./repeated-key.mjs";
 // A record that cannot be read, or a charge that is not a cost, is an unknown cost, never 0: say so and exit nonzero (run.sh stops).
 const fail = (message) => { console.log(JSON.stringify({ metricsError: `${process.argv[2]}: ${message}` })); process.exit(1); };
 const r = { turns: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0, costNano: "0", toolCalls: {}, toolErrors: 0, codemodeFailed: 0, stopReason: null, errorMessage: null };
@@ -12,6 +13,9 @@ for (const line of readFileSync(process.argv[2], "utf8").split("\n")) {
   if (line.trim() === "") continue;
   let e; try { e = JSON.parse(line); } catch { fail("an event record is not valid JSON, so the cost of the run is not known"); }
   if (e === null || typeof e !== "object" || Array.isArray(e)) fail("an event record is not a JSON object, so the cost of the run is not known");
+  // A key twice in one record is read as its last value by JSON.parse: which of two costs was meant cannot be said.
+  const again = repeatedKey(line);
+  if (again !== null) fail(`an event record has the field "${again}" twice, so it cannot be read`);
   if (e.type === "turn_end") r.turns++;
   if (e.type === "message_end" && e.message?.role === "assistant") {
     const u = e.message.usage ?? {};

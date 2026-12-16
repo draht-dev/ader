@@ -442,7 +442,7 @@ chmod +x "$T/ader-nolog"
 for mode in billed failed usage marker zero; do
   echo $mode > "$T/nolog-mode"
   NRUN=$(ANTHROPIC_API_KEY=sk-dummy-nolog-0123456789 ADER="$T/ader-nolog" SPIKE_WORK="$T/work" RESULTS_DIR="$T/nolog-$mode" "$KIT/run.sh" anthropic/claude-haiku-5-5:low ader "T1-fix-failing-test" 1.00 1 2>&1); rc=$?
-  case $mode in billed|failed) want="2/1";; *) want="0/0";; esac
+  case $mode in billed|failed|zero) want="2/1";; *) want="0/0";; esac
   check "no session log, ader $mode: run.sh $( [ "$want" = 2/1 ] && echo stops as unknown || echo records a known zero )" "$rc/$(echo "$NRUN" | grep -c '^BUDGET STOP: the cost of T1-fix-failing-test.ader.1 cannot be read')" "$want"
 done
 
@@ -740,6 +740,20 @@ printf '  %s\n' '{"type":"message_end","message":{"role":"assistant","usage":{"i
 check "draht metrics: a record with leading space is still counted" "$(node "$KIT/lib/metrics.mjs" "$T/dm/indent.jsonl" | node -e 'const r=JSON.parse(require("fs").readFileSync(0));console.log(r.costUsd)')" "0.5"
 for bad_log in torn charge indenttorn; do
   check "draht metrics: $bad_log log is an error and exit 1" "$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" | grep -c metricsError)/$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" > /dev/null; echo $?)" "1/1"
+done
+# ader's own log: a session without its summary ended without accounting (unknown, not 0); when the summary and the call records
+# disagree the larger cost counts.
+printf '%s\n' '{"type":"session"}' '{"type":"assistant","usage":{"input":1,"output":2},"billed_tokens":3,"cost_usd":0.01}' > "$M/nosummary.jsonl"
+printf '%s\n' '{"type":"session"}' '{"type":"assistant","usage":{"input":1,"output":2},"billed_tokens":3,"cost_usd":0.01}' '{"type":"summary","exit":"ok","calls":2,"tokens_used":6,"cost_usd":0.31,"cost_known":true}' > "$M/larger.jsonl"
+check "metrics: a session with no summary is an error (unknown cost)" "$(metric nosummary.jsonl | node -e 'const t=require("fs").readFileSync(0,"utf8");const [j,rc]=t.split("\n/");const r=JSON.parse(j);console.log(typeof r.metricsError,rc.trim())')" "string 1"
+check "metrics: summary 2 calls \$0.31 against one \$0.01 record counts \$0.31" "$(metric larger.jsonl | node -e 'const t=require("fs").readFileSync(0,"utf8");const [j,rc]=t.split("\n/");const r=JSON.parse(j);console.log(r.costUsd,r.budgetTokens,rc.trim())')" "0.31 6 0"
+printf '%s\n' '{"type":"message_end","message":{"role":"assistant","usage":{"input":1,"output":2,"cost":{"total":0.31,"total":0}}}}' > "$T/dm/dupkey.jsonl"
+check "draht metrics: a key twice in one record is an error" "$(node "$KIT/lib/metrics.mjs" "$T/dm/dupkey.jsonl" | grep -c metricsError)/$(node "$KIT/lib/metrics.mjs" "$T/dm/dupkey.jsonl" > /dev/null; echo $?)" "1/1"
+# A key pasted where the model belongs (a synthetic 18-byte placeholder): no runner starts, nothing is written, the value is not shown.
+CREDKEY=sk-dummy-model-001
+for runner in run.sh gate.sh; do
+  CRED_OUT=$(ANTHROPIC_API_KEY=$CREDKEY RESULTS_DIR="$T/credmodel" GATE_RESULTS="$T/credmodel" "$KIT/$runner" "anthropic/claude-$CREDKEY:low" 2>&1); rc=$?
+  check "credential in the model argument: $runner refuses (exit 1), says nothing of the value, writes nothing" "$rc/$(echo "$CRED_OUT" | grep -c "$CREDKEY")/$(echo "$CRED_OUT" | grep -c 'model argument contains a configured credential')/$(ls "$T/credmodel" 2>/dev/null | wc -l | tr -d ' ')" "1/0/1/0"
 done
 [ "$bad" = 0 ] && echo "selftest-ader: all ok" || echo "selftest-ader: FAILED"
 exit $bad
