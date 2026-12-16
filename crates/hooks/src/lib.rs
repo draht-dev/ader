@@ -537,6 +537,32 @@ mod tests {
     }
 
     #[test]
+    fn teardown_removes_nothing_when_it_cannot_confirm_the_name_is_the_task_directory() {
+        // The lookup before the final removal fails while an empty directory holds the name: no
+        // answer is not a yes.
+        let dir = tempfile::tempdir().unwrap();
+        let spills = TaskSpills::new(dir.path());
+        let (_file, rel) = spills.create_file().unwrap();
+        let task_dir = dir.path().join(&rel).parent().unwrap().to_owned();
+        let moved = dir.path().join("moved-task");
+        let (from, to) = (task_dir.clone(), moved.clone());
+        crate::teardown::HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |step| {
+                if step == "task" {
+                    fs::rename(&from, &to).unwrap();
+                    fs::create_dir(&from).unwrap();
+                }
+            }));
+        });
+        crate::teardown::FAIL_FINAL_LOOK.with(|fail| fail.set(true));
+        let problems = spills.cleanup();
+        crate::teardown::HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert!(task_dir.is_dir(), "the replacement was removed");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("cannot confirm"), "{problems:?}");
+    }
+
+    #[test]
     fn teardown_removes_a_symlink_inside_the_task_directory_as_a_link() {
         let dir = tempfile::tempdir().unwrap();
         let elsewhere = tempfile::tempdir().unwrap();

@@ -135,7 +135,7 @@ impl AuditLog {
             openat(CWD, project_root, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty());
         let disabled = root_fd.as_ref().err().map(|e| {
             format!(
-                "cannot open the project root {} ({e}); the audit log is off for this run",
+                "cannot open the project root {}, so there is no way to write the log safely ({e})",
                 project_root.display()
             )
         });
@@ -187,10 +187,8 @@ impl AuditLog {
                 // A path that exists and is not a plain file will not become one by itself.
                 // Other failures (a missing directory, permissions) may be fixed: retry next call.
                 if not_a_file {
-                    state.disabled = Some(format!(
-                        "audit log {} is not a regular file; logging is off for this run ({e})",
-                        self.path.display()
-                    ));
+                    state.disabled =
+                        Some(format!("audit log {} is not a regular file ({e})", self.path.display()));
                 }
                 return false;
             }
@@ -475,7 +473,8 @@ mod tests {
         assert!(!root.join(".ader/audit.jsonl").exists(), "a line went into the replacement project");
         assert!(!moved.join(".ader/audit.jsonl").exists());
         let reason = log.disabled().unwrap_or_default();
-        assert!(reason.contains("audit log is off for this run"), "{reason:?}");
+        assert!(reason.contains("cannot open the project root"), "{reason:?}");
+        assert!(!reason.contains("off for this run"), "the caller says that: {reason:?}");
     }
 
     /// Runs `f` on a thread and fails the test, instead of hanging it, when `f` takes too long.

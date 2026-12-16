@@ -1614,8 +1614,10 @@ fn a_refused_call_to_an_unregistered_name_is_recorded_under_its_own_label() {
     let dir = TempDir::new().unwrap();
     let h = host(dir.path());
     // The engine passes a cut name, which may spell a registered tool.
-    h.call_refused_unknown("fs.read", Some(7), "too many calls");
-    h.call_refused("fs.read", Some(8), "too many calls");
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let ctx = CallContext::new(std::time::Instant::now() + Duration::from_secs(60), &cancel);
+    h.call_refused_unknown("fs.read", Some(7), "too many calls", &ctx);
+    h.call_refused("fs.read", Some(8), "too many calls", &ctx);
     let (calls, _) = h.take_calls();
     let seen: Vec<(String, Value)> = calls.iter().map(|c| (c.function.clone(), c.seq.clone())).collect();
     assert_eq!(seen, vec![("(unregistered) fs.read".to_owned(), json!(7)), ("fs.read".to_owned(), json!(8))]);

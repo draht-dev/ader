@@ -356,7 +356,7 @@ impl ToolHost {
         // A refusal is a call that did not run, and is audited like one.
         let refuse = |why| {
             let error = refusal(function, why);
-            self.call_refused(function, ctx.seq, &error.message);
+            self.call_refused(function, ctx.seq, &error.message, ctx);
             error
         };
         let _held = self.hold(access, ctx).map_err(refuse)?;
@@ -411,7 +411,7 @@ impl Host for ToolHost {
         Some(self.pipeline.next_seq())
     }
 
-    fn call_refused(&self, function: &str, seq: Option<u64>, reason: &str) {
+    fn call_refused(&self, function: &str, seq: Option<u64>, reason: &str, _ctx: &CallContext<'_>) {
         // Only a name the host knows is written down: the engine passes what the script called.
         if function != DISCOVERY && self.catalog.get(function).is_none() {
             return;
@@ -426,7 +426,7 @@ impl Host for ToolHost {
         );
     }
 
-    fn call_refused_unknown(&self, display: &str, seq: Option<u64>, reason: &str) {
+    fn call_refused_unknown(&self, display: &str, seq: Option<u64>, reason: &str, _ctx: &CallContext<'_>) {
         // Written down too, so every refused call has its event and line, but under a label no
         // registered identifier can have: a name cut for display may spell another tool's.
         let label = format!("(unregistered) {display}");

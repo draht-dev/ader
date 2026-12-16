@@ -57,12 +57,20 @@ pub trait Host: Send + Sync {
     /// script gets the stop error, and the call is not numbered or reported. Every call that was
     /// queued is reported before `run` returns. A name the host does not know goes to
     /// [`Host::call_refused_unknown`], shortened to 256 bytes.
-    fn call_refused(&self, _function: &str, _seq: Option<u64>, _reason: &str) {}
+    ///
+    /// Like [`Host::call`], the callback is cooperative: `ctx` carries the deadline, the cancel
+    /// flag and the stop flag, and a callback that waits for anything must return promptly once
+    /// `ctx.is_cancelled()` or the deadline says the run is over. `run` returns when every
+    /// callback has returned; a callback that never does keeps `run` from returning, and reports
+    /// are never dropped to avoid that.
+    fn call_refused(&self, _function: &str, _seq: Option<u64>, _reason: &str, _ctx: &CallContext<'_>) {}
 
     /// Like [`Host::call_refused`] for a call to a name the host does not have: `display` is the
     /// start of that name (at most 256 bytes) and may spell a function the host does have, which
     /// this call was not. Default: nothing.
-    fn call_refused_unknown(&self, _display: &str, _seq: Option<u64>, _reason: &str) {}
+    /// The same contract for `ctx` applies.
+    fn call_refused_unknown(&self, _display: &str, _seq: Option<u64>, _reason: &str, _ctx: &CallContext<'_>) {
+    }
 }
 
 /// What a host call may use up: the time left for the script, and the user's cancel flag.

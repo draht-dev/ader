@@ -131,9 +131,9 @@ impl Host for SlowReport {
     fn call_number(&self) -> Option<u64> {
         self.inner.call_number()
     }
-    fn call_refused(&self, function: &str, seq: Option<u64>, reason: &str) {
+    fn call_refused(&self, function: &str, seq: Option<u64>, reason: &str, ctx: &CallContext<'_>) {
         if function != "gate.done" {
-            return self.inner.call_refused(function, seq, reason);
+            return self.inner.call_refused(function, seq, reason, ctx);
         }
         let began = Instant::now();
         *self.report_began.lock().unwrap() = Some(began);

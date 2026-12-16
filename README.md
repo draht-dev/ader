@@ -146,9 +146,10 @@ primary boundary. The guarantee, exactly:
   same-device bind mount cannot be recognized.
 - The task directory is the one that was opened, not whatever has its name now: the held
   descriptor's device and inode must match when it is opened, and the name is looked at once more
-  just before the final `rmdir`; a directory that took the name is left and reported. One window
-  remains, between that look and the `rmdir` itself, and only a directory that is empty at that
-  moment is removed in it. A task directory whose identity cannot be read is not touched.
+  just before the final `rmdir`, and the `rmdir` is made only when that look confirms it: a
+  directory that took the name, or a look that fails, leaves the name alone and is reported. One
+  window remains, between that look and the `rmdir` itself, and only a directory that is empty
+  at that moment is removed in it. A task directory whose identity cannot be read is not touched.
 - The audit log is written through the same held root. A project root that cannot be opened as a
   descriptor (no read permission) gets no audit log for the run, with one warning, rather than
   one written by path into whatever has replaced the project.

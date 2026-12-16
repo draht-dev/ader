@@ -177,6 +177,20 @@ fn ident(fd: &OwnedFd) -> rustix::io::Result<Ident> {
     Ok((stat.st_dev as u64, stat.st_ino as u64))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Makes this thread's next final look at the task directory's name fail with EIO.
+    pub(crate) static FAIL_FINAL_LOOK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn final_look(tmp: &OwnedFd, name: &CStr) -> rustix::io::Result<rustix::fs::Stat> {
+    #[cfg(test)]
+    if FAIL_FINAL_LOOK.with(|fail| fail.replace(false)) {
+        return Err(Errno::IO);
+    }
+    statat(tmp, name, AtFlags::SYMLINK_NOFOLLOW)
+}
+
 #[allow(clippy::unnecessary_cast)]
 fn is_ident(stat: &rustix::fs::Stat, want: Ident) -> bool {
     (stat.st_dev as u64, stat.st_ino as u64) == want
@@ -281,15 +295,22 @@ pub fn remove_task_dir(
     // Only when it is gone, and only if it is empty then: another task may be using `tmp`.
     if complete {
         // The name may have been given to another directory since it was opened. Looking again
-        // just before the removal leaves one window: a swap between this look and the unlink
-        // makes `unlinkat` try the replacement, which it removes only if it is empty.
-        let still_the_task = match statat(tmp, cname, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) => Some(is_ident(&stat, held_ident)),
-            Err(_) => None,
-        };
-        if still_the_task == Some(false) {
-            problems.push(format!("{} is not the directory the task made; left alone", cx.show(&shown)));
-            return problems;
+        // just before the removal, and removing only on a positive answer, leaves one window: a
+        // swap between this look and the unlink makes `unlinkat` try the replacement, which it
+        // removes only if it is empty. A look that fails is no answer: nothing is removed.
+        match final_look(tmp, cname) {
+            Ok(stat) if is_ident(&stat, held_ident) => {}
+            Ok(_) => {
+                problems.push(format!("{} is not the directory the task made; left alone", cx.show(&shown)));
+                return problems;
+            }
+            Err(e) => {
+                problems.push(format!(
+                    "cannot confirm {} is the task's directory ({e}); left alone",
+                    cx.show(&shown)
+                ));
+                return problems;
+            }
         }
         match unlinkat(tmp, cname, AtFlags::REMOVEDIR) {
             Ok(()) => {

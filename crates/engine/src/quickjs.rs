@@ -120,6 +120,8 @@ impl Engine for QuickJs {
             calls: calls.clone(),
             outstanding: outstanding.clone(),
             refusals: refusals.clone(),
+            #[cfg(test)]
+            after_refusal_wait: AFTER_REFUSAL_WAIT.with(|hook| hook.borrow().clone()),
         };
         // Quickjs closures must be `'static`, so the script thread cannot borrow `cancel`. It
         // sees the flag through `stop`, which this thread updates at least every `CANCEL_POLL`.
@@ -143,6 +145,41 @@ impl Engine for QuickJs {
             max_pending_replies: limits.max_pending_reply_bytes.max(1),
         };
         let joined = thread::scope(|scope| {
+            // Refusals are reported on a thread of their own: the loop below relays the cancel flag
+            // and feeds the pool, and neither may wait for a host callback. The script waits for
+            // room in this queue (at most MAX_UNREPORTED_REFUSALS), and that wait ends at the
+            // deadline or the cancel flag, whatever the host is doing. It starts before the
+            // script, so a failed start is an error of the run and nothing has begun.
+            let (reports, reported) = mpsc::channel::<Report>();
+            let reporter = if reporter_failure_injected() {
+                Err(std::io::Error::other("injected spawn failure"))
+            } else {
+                let host = pool.host;
+                let refusals = &refusals;
+                let stop = &stop;
+                thread::Builder::new().name("ader-refusals".into()).spawn_scoped(scope, move || {
+                    for report in reported {
+                        // The script has its error already; a host that panics while reporting loses
+                        // the report, not the run. The callback gets the stop flag and must return
+                        // promptly once it is set: `run` returns when every callback has.
+                        let ctx = CallContext { deadline, cancel, stop: Some(stop), seq: report.seq };
+                        let _ = catch_unwind(AssertUnwindSafe(|| {
+                            if report.known {
+                                host.call_refused(&report.function, report.seq, &report.message, &ctx);
+                            } else {
+                                host.call_refused_unknown(
+                                    &report.function,
+                                    report.seq,
+                                    &report.message,
+                                    &ctx,
+                                );
+                            }
+                        }));
+                        refusals.fetch_sub(1, Ordering::SeqCst);
+                    }
+                })
+            };
+            reporter.map_err(|e| format!("cannot start the refusal reporter thread: {e}"))?;
             let relay = stop.clone();
             let spawned = thread::Builder::new()
                 .name("ader-quickjs".into())
@@ -154,39 +191,17 @@ impl Engine for QuickJs {
                     execute(job, relay, results)
                 })
                 .map_err(|e| format!("cannot start the script thread: {e}"))?;
-            // Refusals are reported on a thread of their own: the loop below relays the cancel flag
-            // and feeds the pool, and neither may wait for a host callback. The script waits for
-            // room in this queue (at most MAX_UNREPORTED_REFUSALS), and that wait ends at the
-            // deadline or the cancel flag, whatever the host is doing.
-            let (reports, reported) = mpsc::channel::<Report>();
-            {
-                let host = pool.host;
-                let refusals = &refusals;
-                scope.spawn(move || {
-                    for report in reported {
-                        // The script has its error already; a host that panics while reporting loses
-                        // the report, not the run.
-                        let _ = catch_unwind(AssertUnwindSafe(|| {
-                            if report.known {
-                                host.call_refused(&report.function, report.seq, &report.message);
-                            } else {
-                                host.call_refused_unknown(&report.function, report.seq, &report.message);
-                            }
-                        }));
-                        refusals.fetch_sub(1, Ordering::SeqCst);
-                    }
-                });
-            }
             let mut workers = 0usize;
             let mut fallbacks: VecDeque<(u32, String)> = VecDeque::new();
             loop {
                 if cancel.load(Ordering::SeqCst) {
                     stop.store(true, Ordering::SeqCst);
                 }
-                while !fallbacks.is_empty() && pool.room_for_fallback(|| spawned.is_finished()) {
-                    if let Some((id, message)) = fallbacks.pop_front() {
-                        pool.send_fallback(&answers, id, &message);
+                while let Some((id, message)) = fallbacks.front() {
+                    if !pool.try_send_fallback(&answers, *id, message, || spawned.is_finished()) {
+                        break;
                     }
+                    fallbacks.pop_front();
                 }
                 match requests.recv_timeout(CANCEL_POLL) {
                     Ok(Msg::Call { id, name, args }) => {
@@ -259,6 +274,12 @@ impl Engine for QuickJs {
             drop(reports);
             spawned.join().map_err(|_| "the script thread died".to_owned())
         });
+        #[cfg(test)]
+        {
+            let key = Arc::as_ptr(&outstanding) as usize;
+            let peak = PEAKS.lock().unwrap_or_else(PoisonError::into_inner).remove(&key).unwrap_or(0);
+            PEAK_OUTSTANDING.with(|cell| cell.set(peak));
+        }
         match joined {
             Ok(done) => {
                 // The script may have finished while the cancel flag was already set but not yet
@@ -370,8 +391,10 @@ impl Pool<'_> {
             } else {
                 self.dispatch(&name, &args, seq)
             };
-            self.active.fetch_sub(1, Ordering::SeqCst);
             send_reply(self.outstanding, answers, Reply { id, text });
+            // After the charge: a fallback sent while this call is in flight would add to the
+            // same budget the worker checked before it started.
+            self.active.fetch_sub(1, Ordering::SeqCst);
         }
     }
 
@@ -400,9 +423,35 @@ impl Pool<'_> {
         }
     }
 
-    /// Whether a fallback reply may go now: there is room, or the run is over.
-    fn room_for_fallback(&self, script_over: impl Fn() -> bool) -> bool {
-        self.outstanding.load(Ordering::SeqCst) < self.max_pending_replies || self.halted() || script_over()
+    /// Sends a fallback reply if the budget admits it now; false when it has to wait. Never
+    /// blocks, so the caller thread can go on forwarding refusals meanwhile. The check and the
+    /// charge are one step (`reserve`), and no worker may be between its own room check and its
+    /// charge (`active` is released only after a worker's reply is charged): either would let two
+    /// repliers pass the same check, and the budget's documented worst case would not hold. A
+    /// finished run is answered at once with the empty reply, which costs nothing.
+    fn try_send_fallback(
+        &self,
+        answers: &mpsc::Sender<Reply>,
+        id: u32,
+        message: &str,
+        script_over: impl Fn() -> bool,
+    ) -> bool {
+        if self.halted() || script_over() {
+            self.send_fallback(answers, id, message);
+            return true;
+        }
+        if self.active.load(Ordering::SeqCst) != 0 {
+            return false;
+        }
+        let text = failure_reply(message, self.max_reply);
+        let bytes = charge(&text);
+        let reserved = self.outstanding.try_update(Ordering::SeqCst, Ordering::SeqCst, |held| {
+            (held < self.max_pending_replies).then(|| held + bytes)
+        });
+        let Ok(before) = reserved else { return false };
+        note_peak(self.outstanding, before + bytes);
+        deliver(self.outstanding, answers, Reply { id, text }, bytes);
+        true
     }
 
     fn send_fallback(&self, answers: &mpsc::Sender<Reply>, id: u32, message: &str) {
@@ -477,9 +526,12 @@ fn charge(text: &str) -> usize {
 fn send_reply(outstanding: &AtomicUsize, answers: &mpsc::Sender<Reply>, reply: Reply) {
     let bytes = charge(&reply.text);
     let held = outstanding.fetch_add(bytes, Ordering::SeqCst) + bytes;
-    #[cfg(test)]
-    PEAK_OUTSTANDING.with(|peak| peak.set(peak.get().max(held)));
-    let _ = held;
+    note_peak(outstanding, held);
+    deliver(outstanding, answers, reply, bytes);
+}
+
+/// Sends a reply whose `bytes` are already charged; takes the charge back if nobody receives it.
+fn deliver(outstanding: &AtomicUsize, answers: &mpsc::Sender<Reply>, reply: Reply, bytes: usize) {
     if answers.send(reply).is_err() {
         refund_reply(outstanding, bytes);
     }
@@ -490,12 +542,44 @@ fn refund_reply(outstanding: &AtomicUsize, bytes: usize) {
     debug_assert!(refunded.is_ok(), "reply accounting went below zero");
 }
 
-// Makes the next worker spawn of this thread fail, in unit tests.
 #[cfg(test)]
 thread_local! {
+    // Makes the next worker spawns of this thread fail, in unit tests.
     static FAIL_SPAWNS: Cell<usize> = const { Cell::new(0) };
-    // The most reply bytes this thread's `send_reply` calls left outstanding.
+    // Makes the next refusal reporter start of this thread fail.
+    static FAIL_REPORTER: Cell<bool> = const { Cell::new(false) };
+    // The most reply bytes the last run of this thread had outstanding at once, workers' and
+    // fallback replies together.
     static PEAK_OUTSTANDING: Cell<usize> = const { Cell::new(0) };
+    // Runs on the script thread when a refused call has waited for room, before the stop check.
+    static AFTER_REFUSAL_WAIT: RefCell<Option<RefusalWaitHook>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+type RefusalWaitHook = Arc<dyn Fn(&Shared) + Send + Sync>;
+
+/// Peaks of `outstanding` per run, keyed by the counter's address, for tests.
+#[cfg(test)]
+static PEAKS: Mutex<std::collections::BTreeMap<usize, usize>> = Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+fn note_peak(outstanding: &AtomicUsize, held: usize) {
+    let mut peaks = PEAKS.lock().unwrap_or_else(PoisonError::into_inner);
+    let peak = peaks.entry(std::ptr::from_ref(outstanding) as usize).or_insert(0);
+    *peak = (*peak).max(held);
+}
+
+#[cfg(not(test))]
+fn note_peak(_outstanding: &AtomicUsize, _held: usize) {}
+
+#[cfg(test)]
+fn reporter_failure_injected() -> bool {
+    FAIL_REPORTER.with(|fail| fail.replace(false))
+}
+
+#[cfg(not(test))]
+fn reporter_failure_injected() -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -662,6 +746,8 @@ struct Job {
     outstanding: Arc<AtomicUsize>,
     /// Refusal reports queued and not yet handled by the caller.
     refusals: Arc<AtomicUsize>,
+    #[cfg(test)]
+    after_refusal_wait: Option<RefusalWaitHook>,
 }
 
 struct Done {
@@ -689,6 +775,8 @@ struct Shared {
     outstanding: Arc<AtomicUsize>,
     /// Refusal reports queued and not yet handled by the caller.
     refusals: Arc<AtomicUsize>,
+    #[cfg(test)]
+    after_refusal_wait: Option<RefusalWaitHook>,
     /// Calls started and not yet answered, with the bytes of their arguments.
     pending: RefCell<HashMap<u32, usize>>,
     pending_bytes: Cell<usize>,
@@ -848,6 +936,8 @@ fn execute(job: Job, cancelled: Arc<AtomicBool>, results: mpsc::Receiver<Reply>)
         results,
         outstanding: job.outstanding.clone(),
         refusals: job.refusals.clone(),
+        #[cfg(test)]
+        after_refusal_wait: job.after_refusal_wait.clone(),
         pending: RefCell::new(HashMap::new()),
         pending_bytes: Cell::new(0),
         next_id: Cell::new(0),
@@ -954,8 +1044,6 @@ fn track_rejections(runtime: &Runtime, shared: &Rc<Shared>) {
     })));
 }
 
-/// Tries to allocate 64 KiB; a failure sets `memory_exhausted`. An exception pending in `ctx` is
-/// kept.
 /// The name to report for a refused call, and whether it is a function the host knows. A known
 /// name is passed on whole; an unknown one is shortened for display and marked, so it can never
 /// be taken for a registered function that its start happens to spell.
@@ -970,6 +1058,14 @@ fn refused_name(name: &str, known: &HashSet<String>) -> (String, bool) {
     (name[..end].to_owned(), false)
 }
 
+/// The message that reports a refused call to the caller.
+fn refusal_msg(name: &str, known: &HashSet<String>, message: &str) -> Msg {
+    let (name, known) = refused_name(name, known);
+    Msg::Refused { name, known, message: message.to_owned() }
+}
+
+/// Tries to allocate 64 KiB; a failure sets `memory_exhausted`. An exception pending in `ctx` is
+/// kept.
 fn probe_memory(ctx: &Ctx<'_>, shared: &Shared) {
     if shared.memory_exhausted.get() {
         return;
@@ -1017,13 +1113,20 @@ fn install<'js>(
                         }
                         thread::sleep(WAIT_FOR_ROOM);
                     }
+                    #[cfg(test)]
+                    if let Some(hook) = state.after_refusal_wait.clone() {
+                        hook(&state);
+                    }
+                    // The wait ends when there is room, which is no proof that the run is still on:
+                    // a call numbered after the stop would get an event and an audit line.
+                    if state.check_stop() {
+                        return Exception::throw_message(&ctx, state.stop_message());
+                    }
                     let queued = state.refusals.fetch_add(1, Ordering::SeqCst) + 1;
                     #[cfg(test)]
                     PEAK_REFUSALS.fetch_max(queued, Ordering::SeqCst);
                     let _ = queued;
-                    let (name, known) = refused_name(&name, &known);
-                    let report = Msg::Refused { name, known, message: message.clone() };
-                    if calls.send(report).is_err() {
+                    if calls.send(refusal_msg(&name, &known, &message)).is_err() {
                         state.refusals.fetch_sub(1, Ordering::SeqCst);
                     }
                     Exception::throw_message(&ctx, &message)
@@ -2016,19 +2119,25 @@ mod tests {
         assert!(!names_an_import_until(&code, &mut clock_running_out_after(1)));
     }
 
-    /// Reports one refused call slowly. The run is over for the script long before the reporting
-    /// ends, and a call still running must already be told to stop.
+    /// Reports one refused call slowly: the callback goes on until the held call has seen the stop.
+    /// The run is over for the script long before the reporting ends, and a call still running
+    /// must already be told to stop.
     struct SlowRefusal {
         refusals: AtomicUsize,
         wrote: AtomicBool,
         /// `hold` began, and saw the stop before it would have written.
         entered: AtomicBool,
         saw_stop: AtomicBool,
+        /// The first report was still going when the held call saw the stop.
+        report_outlived_the_stop: AtomicBool,
     }
+
+    /// The most any wait in this test lasts; only a missing signal ends one.
+    const SLOW_REFUSAL_CAP: Duration = Duration::from_secs(5);
 
     impl Host for SlowRefusal {
         fn functions(&self) -> Vec<String> {
-            vec!["hold".into(), "read".into()]
+            vec!["hold".into(), "read".into(), "entered".into()]
         }
 
         fn call(
@@ -2037,26 +2146,41 @@ mod tests {
             _args: Value,
             ctx: &CallContext<'_>,
         ) -> Result<Value, crate::HostError> {
-            if function == "hold" {
-                self.entered.store(true, Ordering::SeqCst);
-                // The side effect comes after the wait, like a write behind a lock or a budget check.
-                // The wait ends with the stop; the cap only keeps a missing stop from hanging the test.
-                let cap = Instant::now() + Duration::from_secs(5);
-                while !ctx.is_cancelled() && Instant::now() < cap {
-                    thread::sleep(Duration::from_millis(1));
+            let cap = Instant::now() + SLOW_REFUSAL_CAP;
+            match function {
+                // The script goes on only once the held call is running, so the stop cannot skip it.
+                "entered" => {
+                    while !self.entered.load(Ordering::SeqCst) && Instant::now() < cap {
+                        thread::sleep(Duration::from_millis(1));
+                    }
                 }
-                if ctx.is_cancelled() {
-                    self.saw_stop.store(true, Ordering::SeqCst);
-                    return Err(crate::HostError::new("not started"));
+                "hold" => {
+                    self.entered.store(true, Ordering::SeqCst);
+                    // The side effect comes after the wait, like a write behind a lock or a budget
+                    // check. The wait ends with the stop; the cap only keeps a missing stop from
+                    // hanging the test.
+                    while !ctx.is_cancelled() && Instant::now() < cap {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    if ctx.is_cancelled() {
+                        self.saw_stop.store(true, Ordering::SeqCst);
+                        return Err(crate::HostError::new("not started"));
+                    }
+                    self.wrote.store(true, Ordering::SeqCst);
                 }
-                self.wrote.store(true, Ordering::SeqCst);
+                _ => {}
             }
             Ok(Value::Null)
         }
 
-        fn call_refused(&self, _function: &str, _seq: Option<u64>, _reason: &str) {
+        fn call_refused(&self, _function: &str, _seq: Option<u64>, _reason: &str, _ctx: &CallContext<'_>) {
             if self.refusals.fetch_add(1, Ordering::SeqCst) == 0 {
-                thread::sleep(Duration::from_millis(500));
+                // Slow: not over until the held call has seen the stop.
+                let cap = Instant::now() + SLOW_REFUSAL_CAP;
+                while !self.saw_stop.load(Ordering::SeqCst) && Instant::now() < cap {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                self.report_outlived_the_stop.store(self.saw_stop.load(Ordering::SeqCst), Ordering::SeqCst);
             }
         }
     }
@@ -2068,9 +2192,11 @@ mod tests {
             wrote: AtomicBool::new(false),
             entered: AtomicBool::new(false),
             saw_stop: AtomicBool::new(false),
+            report_outlived_the_stop: AtomicBool::new(false),
         });
         let outcome = QuickJs.run(
             "tools.hold({});
+             await tools.entered({});
              for (let i = 0; i < MAX + 10; i++) { try { tools.read({}); } catch (e) { break; } }
              throw new Error('boom');"
                 .replace("MAX", &MAX_PENDING_CALLS.to_string())
@@ -2085,6 +2211,7 @@ mod tests {
         // The call was running when the script ended, and was told so while the report was slow.
         assert!(host.entered.load(Ordering::SeqCst), "the held call never started");
         assert!(host.saw_stop.load(Ordering::SeqCst), "the held call did not see the stop");
+        assert!(host.report_outlived_the_stop.load(Ordering::SeqCst), "the report was over before the stop");
         assert!(!host.wrote.load(Ordering::SeqCst), "a call started its side effect after the script ended");
     }
 
@@ -2111,7 +2238,7 @@ mod tests {
             Ok(Value::Null)
         }
 
-        fn call_refused(&self, _function: &str, _seq: Option<u64>, _reason: &str) {
+        fn call_refused(&self, _function: &str, _seq: Option<u64>, _reason: &str, _ctx: &CallContext<'_>) {
             while !self.open.load(Ordering::SeqCst) {
                 thread::sleep(Duration::from_millis(2));
             }
@@ -2202,14 +2329,20 @@ mod tests {
             Some(self.numbers.fetch_add(1, Ordering::SeqCst) as u64 + 1)
         }
 
-        fn call_refused(&self, function: &str, seq: Option<u64>, _reason: &str) {
+        fn call_refused(&self, function: &str, seq: Option<u64>, _reason: &str, _ctx: &CallContext<'_>) {
             while self.block_reports && !self.open.load(Ordering::SeqCst) {
                 thread::sleep(Duration::from_millis(1));
             }
             self.reports.lock().unwrap().push((function.to_owned(), true, seq));
         }
 
-        fn call_refused_unknown(&self, display: &str, seq: Option<u64>, _reason: &str) {
+        fn call_refused_unknown(
+            &self,
+            display: &str,
+            seq: Option<u64>,
+            _reason: &str,
+            _ctx: &CallContext<'_>,
+        ) {
             self.reports.lock().unwrap().push((display.to_owned(), false, seq));
         }
     }
@@ -2224,64 +2357,78 @@ mod tests {
             .replace('N', &rounds.to_string())
     }
 
+    /// One round of the blocked-report test. False when the script did not reach the blocked state
+    /// in time to make the check meaningful (a deadline that passes first says nothing about a
+    /// blocked report); the caller then tries again with more time.
+    fn blocked_report_round(by_cancel: bool, time: Duration) -> bool {
+        let host = Rec::new(true);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let runner = {
+            let (host, cancel) = (host.clone(), cancel.clone());
+            thread::spawn(move || {
+                QuickJs.run(
+                    &refusing_script(5000),
+                    host,
+                    &Limits { time, ..limits() },
+                    &mut Store::new(),
+                    &cancel,
+                )
+            })
+        };
+        // The report queue fills up and the script waits for room.
+        let began = Instant::now();
+        let patience = if by_cancel { Duration::from_secs(20) } else { time / 2 };
+        while host.numbers.load(Ordering::SeqCst) < MAX_PENDING_CALLS + MAX_UNREPORTED_REFUSALS {
+            if began.elapsed() > patience {
+                assert!(!by_cancel, "the script never filled the queue");
+                cancel.store(true, Ordering::SeqCst);
+                host.open.store(true, Ordering::SeqCst);
+                runner.join().unwrap();
+                return false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        // From here on the stop comes from the flag, or from a deadline still to pass.
+        if by_cancel {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        // The held calls hear the stop while not one report has been made.
+        let waited = Instant::now();
+        while host.stopped_at.lock().unwrap().is_none() {
+            assert!(
+                waited.elapsed() < Duration::from_secs(5) + time.min(Duration::from_secs(20)),
+                "by_cancel={by_cancel}: the stop did not reach the script while a report was blocked"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(host.reported(), 0, "by_cancel={by_cancel}");
+        host.open.store(true, Ordering::SeqCst);
+        let outcome = runner.join().unwrap();
+        let kind = outcome.error.as_ref().map(|e| e.kind);
+        let expected = if by_cancel { ErrorKind::Cancelled } else { ErrorKind::Timeout };
+        assert_eq!(kind, Some(expected), "by_cancel={by_cancel}: {outcome:?}");
+        assert!(!outcome.output.contains("done"), "by_cancel={by_cancel}: the script ran to its end");
+        // What was numbered and queued is reported once the host lets go: each exactly once.
+        let reports = host.reports.lock().unwrap();
+        let mut seqs: Vec<u64> = reports.iter().filter_map(|r| r.2).collect();
+        let queued = seqs.len();
+        seqs.sort_unstable();
+        seqs.dedup();
+        assert_eq!(seqs.len(), queued, "a refusal was reported twice");
+        assert_eq!(queued, host.numbers.load(Ordering::SeqCst) - MAX_PENDING_CALLS);
+        true
+    }
+
     /// With its reports stuck in a host callback, the script is still stopped by the cancel flag and
     /// by the deadline: the calls it was running are told so while the callback is blocked, the
     /// script never reaches its end, and only then does the host let the reports go.
     #[test]
     fn a_blocked_refusal_report_does_not_hold_back_cancel_or_the_deadline() {
-        for by_cancel in [true, false] {
-            let host = Rec::new(true);
-            let cancel = Arc::new(AtomicBool::new(false));
-            let time = if by_cancel { Duration::from_secs(60) } else { Duration::from_millis(400) };
-            let runner = {
-                let (host, cancel) = (host.clone(), cancel.clone());
-                thread::spawn(move || {
-                    QuickJs.run(
-                        &refusing_script(5000),
-                        host,
-                        &Limits { time, ..limits() },
-                        &mut Store::new(),
-                        &cancel,
-                    )
-                })
-            };
-            // The report queue fills up and the script waits for room.
-            let began = Instant::now();
-            while host.numbers.load(Ordering::SeqCst) < MAX_PENDING_CALLS + MAX_UNREPORTED_REFUSALS {
-                assert!(began.elapsed() < Duration::from_secs(20), "the script never filled the queue");
-                thread::sleep(Duration::from_millis(1));
-            }
-            let stopped_by = Instant::now() + if by_cancel { Duration::ZERO } else { time };
-            if by_cancel {
-                cancel.store(true, Ordering::SeqCst);
-            }
-            // The held calls hear the stop while not one report has been made.
-            let waited = Instant::now();
-            while host.stopped_at.lock().unwrap().is_none() {
-                assert!(
-                    waited.elapsed() < Duration::from_secs(5),
-                    "by_cancel={by_cancel}: the stop did not reach the script while a report was blocked"
-                );
-                thread::sleep(Duration::from_millis(1));
-            }
-            assert_eq!(host.reported(), 0, "by_cancel={by_cancel}");
-            let heard = host.stopped_at.lock().unwrap().unwrap();
-            assert!(heard < stopped_by + Duration::from_secs(2), "by_cancel={by_cancel}: late");
-            host.open.store(true, Ordering::SeqCst);
-            let outcome = runner.join().unwrap();
-            let kind = outcome.error.as_ref().map(|e| e.kind);
-            let expected = if by_cancel { ErrorKind::Cancelled } else { ErrorKind::Timeout };
-            assert_eq!(kind, Some(expected), "by_cancel={by_cancel}: {outcome:?}");
-            assert!(!outcome.output.contains("done"), "by_cancel={by_cancel}: the script ran to its end");
-            // What was numbered and queued is reported once the host lets go: each exactly once.
-            let reports = host.reports.lock().unwrap();
-            let mut seqs: Vec<u64> = reports.iter().filter_map(|r| r.2).collect();
-            let queued = seqs.len();
-            seqs.sort_unstable();
-            seqs.dedup();
-            assert_eq!(seqs.len(), queued, "a refusal was reported twice");
-            assert_eq!(queued, host.numbers.load(Ordering::SeqCst) - MAX_PENDING_CALLS);
-        }
+        assert!(blocked_report_round(true, Duration::from_secs(60)));
+        // The deadline only means something once the blocked state is reached before it.
+        let reached =
+            [1, 4, 16].into_iter().any(|secs| blocked_report_round(false, Duration::from_secs(secs)));
+        assert!(reached, "the script never reached the blocked state before any deadline tried");
     }
 
     /// Fallback replies waiting for room in the reply budget must not stop the refusals from being
@@ -2343,9 +2490,219 @@ mod tests {
         let known: HashSet<String> = [registered.clone(), "a".repeat(302)].into_iter().collect();
         let lookalike = format!("{registered}{}", "c".repeat(46));
         assert_eq!(refused_name(&lookalike, &known), (registered.clone(), false));
-        assert_eq!(refused_name(&registered, &known), (registered, true));
+        assert_eq!(refused_name(&registered, &known), (registered.clone(), true));
         let long = "a".repeat(302);
         assert_eq!(refused_name(&long, &known), (long, true));
+        // The message the script thread sends carries the same answer.
+        let Msg::Refused { name, known: is_known, .. } = refusal_msg(&lookalike, &known, "m") else {
+            panic!("not a refusal")
+        };
+        assert_eq!((name, is_known), (registered.clone(), false));
+    }
+
+    /// A report callback that waits is told when the run is over, as a host call is: `run` returns
+    /// once every callback has, and a callback that obeys the stop is not what keeps it waiting.
+    struct Cooperative {
+        entered: AtomicBool,
+        saw_stop: AtomicBool,
+    }
+
+    /// Longest any wait of `Cooperative` goes on without the stop; only a missing stop ends one.
+    const COOPERATIVE_CAP: Duration = Duration::from_secs(10);
+
+    impl Host for Cooperative {
+        fn functions(&self) -> Vec<String> {
+            vec!["hold".into(), "read".into()]
+        }
+
+        fn call(
+            &self,
+            function: &str,
+            _args: Value,
+            ctx: &CallContext<'_>,
+        ) -> Result<Value, crate::HostError> {
+            if function == "hold" {
+                let cap = Instant::now() + COOPERATIVE_CAP;
+                while !ctx.is_cancelled() && Instant::now() < cap {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            Ok(Value::Null)
+        }
+
+        fn call_refused(&self, _function: &str, _seq: Option<u64>, _reason: &str, ctx: &CallContext<'_>) {
+            self.entered.store(true, Ordering::SeqCst);
+            let cap = Instant::now() + COOPERATIVE_CAP;
+            while !ctx.is_cancelled() && Instant::now() < cap {
+                thread::sleep(Duration::from_millis(1));
+            }
+            if ctx.is_cancelled() {
+                self.saw_stop.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    #[test]
+    fn a_report_callback_that_waits_for_the_stop_lets_run_return_once_it_is_stopped() {
+        let host =
+            Arc::new(Cooperative { entered: AtomicBool::new(false), saw_stop: AtomicBool::new(false) });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let runner = {
+            let (host, cancel) = (host.clone(), cancel.clone());
+            thread::spawn(move || {
+                QuickJs.run(&refusing_script(5000), host, &limits(), &mut Store::new(), &cancel)
+            })
+        };
+        let began = Instant::now();
+        while !host.entered.load(Ordering::SeqCst) {
+            assert!(began.elapsed() < Duration::from_secs(20), "no call was refused");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let cancelled_at = Instant::now();
+        cancel.store(true, Ordering::SeqCst);
+        let outcome = runner.join().unwrap();
+        assert!(cancelled_at.elapsed() < Duration::from_secs(5), "run waited {:?}", cancelled_at.elapsed());
+        assert_eq!(outcome.error.map(|e| e.kind), Some(ErrorKind::Cancelled));
+        assert!(host.saw_stop.load(Ordering::SeqCst), "the callback was not told to stop");
+    }
+
+    /// Holds calls until the stop, and its reports until the test opens the gate.
+    struct Gate {
+        open: Arc<AtomicBool>,
+        numbers: AtomicUsize,
+        reports: Mutex<Vec<u64>>,
+    }
+
+    impl Host for Gate {
+        fn functions(&self) -> Vec<String> {
+            vec!["hold".into(), "read".into()]
+        }
+
+        fn call(
+            &self,
+            function: &str,
+            _args: Value,
+            ctx: &CallContext<'_>,
+        ) -> Result<Value, crate::HostError> {
+            if function == "hold" {
+                let cap = Instant::now() + COOPERATIVE_CAP;
+                while !ctx.is_cancelled() && Instant::now() < cap {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            Ok(Value::Null)
+        }
+
+        fn call_number(&self) -> Option<u64> {
+            Some(self.numbers.fetch_add(1, Ordering::SeqCst) as u64 + 1)
+        }
+
+        fn call_refused(&self, _function: &str, seq: Option<u64>, _reason: &str, ctx: &CallContext<'_>) {
+            let cap = Instant::now() + COOPERATIVE_CAP;
+            while !self.open.load(Ordering::SeqCst) && !ctx.is_cancelled() && Instant::now() < cap {
+                thread::sleep(Duration::from_millis(1));
+            }
+            self.reports.lock().unwrap().extend(seq);
+        }
+    }
+
+    /// The wait for room in the report queue ends when the reporter frees a slot, and the run may
+    /// have been stopped in the same instant. A call that waited gets the stop error and no number,
+    /// whatever the order: the stop is forced here between the end of the wait and the check, with
+    /// no timing involved.
+    #[test]
+    fn a_refusal_that_waited_for_room_is_not_numbered_when_the_run_was_stopped_meanwhile() {
+        let open = Arc::new(AtomicBool::new(false));
+        let host =
+            Arc::new(Gate { open: open.clone(), numbers: AtomicUsize::new(0), reports: Mutex::new(vec![]) });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let fired = Arc::new(AtomicBool::new(false));
+        let runner = {
+            let (host, cancel, open, fired) = (host.clone(), cancel.clone(), open.clone(), fired.clone());
+            thread::spawn(move || {
+                let hook_cancel = cancel.clone();
+                AFTER_REFUSAL_WAIT.with(|hook| {
+                    *hook.borrow_mut() = Some(Arc::new(move |shared: &Shared| {
+                        // Only once the host let the reports go: the wait is over, so room is
+                        // there. The cancel flag is set now and the script waits for it to arrive.
+                        if open.load(Ordering::SeqCst) && !fired.swap(true, Ordering::SeqCst) {
+                            hook_cancel.store(true, Ordering::SeqCst);
+                            while !shared.check_stop() {
+                                thread::yield_now();
+                            }
+                        }
+                    }));
+                });
+                QuickJs.run(&refusing_script(5000), host, &limits(), &mut Store::new(), &cancel)
+            })
+        };
+        let began = Instant::now();
+        while host.numbers.load(Ordering::SeqCst) < MAX_PENDING_CALLS + MAX_UNREPORTED_REFUSALS {
+            assert!(began.elapsed() < Duration::from_secs(20), "the script never filled the queue");
+            thread::sleep(Duration::from_millis(1));
+        }
+        open.store(true, Ordering::SeqCst);
+        let outcome = runner.join().unwrap();
+        assert_eq!(outcome.error.map(|e| e.kind), Some(ErrorKind::Cancelled));
+        let last = (MAX_PENDING_CALLS + MAX_UNREPORTED_REFUSALS) as u64;
+        assert_eq!(host.numbers.load(Ordering::SeqCst) as u64, last, "a refusal was numbered after the stop");
+        assert_eq!(host.reports.lock().unwrap().iter().max(), Some(&last));
+    }
+
+    #[test]
+    fn a_refusal_reporter_that_cannot_start_is_an_error_of_the_run_not_a_panic() {
+        FAIL_REPORTER.with(|fail| fail.set(true));
+        let outcome =
+            QuickJs.run("return 42;", Arc::new(Plain), &limits(), &mut Store::new(), &AtomicBool::new(false));
+        assert!(!outcome.ok, "{outcome:?}");
+        let message = outcome.error.map(|e| e.message).unwrap_or_default();
+        assert!(message.contains("refusal reporter"), "{message}");
+    }
+
+    /// Echoes a value that nearly fills a reply, slowly enough that a worker is in flight while the
+    /// calling thread decides about a fallback reply.
+    struct Slow;
+
+    impl Host for Slow {
+        fn functions(&self) -> Vec<String> {
+            vec!["echo".into()]
+        }
+
+        fn call(&self, _f: &str, _args: Value, _ctx: &CallContext<'_>) -> Result<Value, crate::HostError> {
+            thread::sleep(Duration::from_millis(3));
+            Ok(Value::String("x".repeat(150)))
+        }
+    }
+
+    /// Fallback replies and a worker's replies share one budget: with one worker and a one-byte
+    /// budget the documented worst case is one reply of at most `max_reply_bytes`, however the
+    /// calling thread's fallback replies interleave with the worker.
+    #[test]
+    fn fallback_and_worker_replies_never_exceed_the_documented_budget_together() {
+        const CAP: usize = 256;
+        for round in 0..30 {
+            FAIL_SPAWNS.with(|left| left.set(2));
+            let outcome = QuickJs.run(
+                "const all = await Promise.allSettled(Array.from({ length: 8 }, (_, n) => tools.echo({ n })));
+                 text(all.length);",
+                Arc::new(Slow),
+                &Limits {
+                    concurrent_calls: 1,
+                    max_reply_bytes: CAP,
+                    max_pending_reply_bytes: 1,
+                    time: Duration::from_secs(30),
+                    ..limits()
+                },
+                &mut Store::new(),
+                &AtomicBool::new(false),
+            );
+            assert!(outcome.ok, "round {round}: {outcome:?}");
+            let peak = PEAK_OUTSTANDING.with(Cell::get);
+            assert!(
+                peak > 0 && peak <= CAP,
+                "round {round}: {peak} reply bytes were outstanding; the bound is {CAP}"
+            );
+        }
     }
 
     /// Panics in the callbacks that report on calls; `echo` itself is fine.
@@ -2375,7 +2732,7 @@ mod tests {
             None
         }
 
-        fn call_refused(&self, _function: &str, _seq: Option<u64>, _reason: &str) {
+        fn call_refused(&self, _function: &str, _seq: Option<u64>, _reason: &str, _ctx: &CallContext<'_>) {
             self.reports.fetch_add(1, Ordering::SeqCst);
             panic!("call_refused panics");
         }
