@@ -170,9 +170,14 @@ fn a_descriptor_whose_prefix_is_a_secret_is_refused_and_the_tool_does_not_run() 
 
 #[test]
 fn a_truncation_field_named_after_a_secret_is_still_cut_for_the_script() {
-    static DESC: [TruncateField<'static>; 1] = [TruncateField { field: "key-topsecret-value", prefix: "" }];
+    static DESC: [TruncateField<'static>; 1] =
+        [TruncateField { field: "key-topsecret-value-01234567890123456", prefix: "" }];
     let redactor = Redactor::new(["topsecret-value-01234567890123456".to_owned()]);
-    let provider = Arc::new(Big { ran: AtomicUsize::new(0), key: "key-topsecret-value", truncate: &DESC });
+    let provider = Arc::new(Big {
+        ran: AtomicUsize::new(0),
+        key: "key-topsecret-value-01234567890123456",
+        truncate: &DESC,
+    });
     let (_dir, host) = host_for(vec![tool(&["m"], "t")], &redactor, provider, 1);
     let result = call(&host, "m.t", json!({})).unwrap();
     let text = result.to_string();

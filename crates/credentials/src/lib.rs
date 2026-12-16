@@ -100,6 +100,13 @@ pub const PROTOCOL_WORDS: &[&str] = &[
     "xai-responses-v1",
 ];
 
+/// Whether `text` is one of the [`PROTOCOL_WORDS`] or a part of one: masking it would rewrite the
+/// word itself (a masked `reasoning_detail` turns the key `reasoning_details` into `[redacted]s`). A
+/// protocol word inside a longer credential is no such case: that credential is masked as a whole.
+pub fn is_protocol_text(text: &str) -> bool {
+    PROTOCOL_WORDS.iter().any(|word| word.contains(text))
+}
+
 /// Holds the number of the descriptor the credentials arrive on; never a credential itself.
 pub const FD_VAR: &str = "ADER_CREDENTIALS_FD";
 
@@ -206,7 +213,7 @@ pub fn check_key(name: &str, value: &str) -> Result<(), String> {
              and unset the variable of a provider you do not use"
         ));
     }
-    if PROTOCOL_WORDS.contains(&v) {
+    if is_protocol_text(v) {
         return Err(format!(
             "{name} equals a word ader or the providers use as structure, which masking would rewrite; use another key"
         ));
@@ -280,6 +287,20 @@ mod tests {
             let e = check_lengths(&get(pairs)).unwrap_err();
             assert!(e.contains(var) && e.contains("at least 16 bytes") && !e.contains("abcdefghij"), "{e}");
         }
+    }
+
+    #[test]
+    fn a_credential_inside_a_protocol_word_is_refused_and_a_word_inside_a_credential_is_not() {
+        // Masking "reasoning_detail" would turn the key "reasoning_details" into "[redacted]s".
+        for word in PROTOCOL_WORDS {
+            for part in [&word[..MIN_CREDENTIAL_BYTES], &word[word.len() - MIN_CREDENTIAL_BYTES..]] {
+                let e = check_key("OPENAI_API_KEY", part).unwrap_err();
+                assert!(e.contains("OPENAI_API_KEY") && !e.contains(part), "{part}: {e}");
+            }
+        }
+        // The other way round the credential is what gets masked, and the bare word stays alone.
+        assert!(check_key("OPENAI_API_KEY", "sk-reasoning_details-0123").is_ok());
+        assert!(is_protocol_text("reasoning_details") && !is_protocol_text("sk-reasoning_details-0123"));
     }
 
     #[test]

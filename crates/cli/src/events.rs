@@ -12,7 +12,7 @@ use crate::sink;
 
 /// Schema version, in every line as `"v"`. It changes only for incompatible changes; new
 /// event types and new fields do not count, so readers must ignore what they do not know.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// One event as a JSON object.
 pub fn line(kind: &str, fields: Value) -> Value {

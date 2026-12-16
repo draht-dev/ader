@@ -129,8 +129,8 @@ fn the_catalog_has_an_aggregate_text_budget() {
 #[test]
 fn secrets_are_redacted_before_a_text_is_cut() {
     let secret = "SECRET-ABCDEFGH-01";
-    // The secret straddles the cut: cutting first would leave its start in the text.
-    let text = format!("{}{secret}", "x".repeat(MAX_DESCRIPTION_BYTES - 20));
+    // The cut falls 7 bytes into the secret: cutting first would leave "SECRET-" of it in the text.
+    let text = format!("{}{secret}", "x".repeat(MAX_DESCRIPTION_BYTES - 7));
     let catalog =
         build(&Redactor::new([secret.to_owned()]), Vec::new(), vec![tool(&["m"], "t").description(&text)]);
     assert!(!catalog.get("m.t").unwrap().description.contains("SECRET"));

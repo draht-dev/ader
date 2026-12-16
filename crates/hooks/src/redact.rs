@@ -14,9 +14,9 @@ pub const MARKER: &str = "[redacted]";
 ///
 /// One rule for every secret, provider credential or heuristic (a variable named like a key):
 /// a value is masked only if it has at least [`MIN_CREDENTIAL_BYTES`] bytes and is not one of
-/// the [`PROTOCOL_WORDS`]. A shorter value would mask ordinary text and the words of ader's own
+/// the [`ader_credentials::PROTOCOL_WORDS`]. A shorter value would mask ordinary text and the words of ader's own
 /// records; a heuristic secret shorter than that (a `DEMO_TOKEN=abc123`) is not masked at all.
-pub use ader_credentials::{CREDENTIAL_VARS, MIN_CREDENTIAL_BYTES, PROTOCOL_WORDS};
+pub use ader_credentials::{CREDENTIAL_VARS, MIN_CREDENTIAL_BYTES};
 
 /// The longest text a JSON number is written as.
 const MAX_NUMBER_TEXT: usize = 32;
@@ -59,7 +59,7 @@ impl Redactor {
         let mut secrets: Vec<String> = secrets
             .into_iter()
             .chain(credentials)
-            .filter(|s| s.len() >= MIN_CREDENTIAL_BYTES && !PROTOCOL_WORDS.contains(&s.as_str()))
+            .filter(|s| s.len() >= MIN_CREDENTIAL_BYTES && !ader_credentials::is_protocol_text(s))
             .collect();
         secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         secrets.dedup();
@@ -608,6 +608,7 @@ mod number_tests {
 
 #[cfg(test)]
 mod credential_tests {
+    use ader_credentials::PROTOCOL_WORDS;
     use serde_json::json;
 
     use super::*;
@@ -640,6 +641,22 @@ mod credential_tests {
             assert_eq!(r.redact_str(word), word.as_str(), "{word}");
         }
         assert_eq!(r.redact_str(long_enough), MARKER);
+    }
+
+    #[test]
+    fn a_secret_that_is_part_of_a_protocol_word_is_never_masked() {
+        let r =
+            Redactor::with_credentials(["reasoning_detail".to_owned()], ["invalid_request_erro".to_owned()]);
+        let mut v = json!({"reasoning_details": [], "type": "invalid_request_error"});
+        let before = v.clone();
+        r.redact_value(&mut v);
+        assert_eq!(v, before);
+        // A longer credential that merely contains a word is still masked.
+        let r = Redactor::with_credentials([], ["sk-reasoning_details-0123".to_owned()]);
+        assert_eq!(
+            r.redact_str("a sk-reasoning_details-0123 b reasoning_details"),
+            "a [redacted] b reasoning_details"
+        );
     }
 
     #[test]

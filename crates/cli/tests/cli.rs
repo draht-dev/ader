@@ -632,7 +632,7 @@ fn json_mode_streams_one_versioned_event_per_line_and_nothing_else_on_stdout() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
 
     let all = events(&out);
-    assert!(all.iter().all(|e| e["v"] == 1 && e["time"].is_string()), "{all:?}");
+    assert!(all.iter().all(|e| e["v"] == 2 && e["time"].is_string()), "{all:?}");
     let kinds = types(&all);
     assert_eq!(kinds.first(), Some(&"task_start"), "{kinds:?}");
     assert_eq!(kinds.last(), Some(&"task_end"), "{kinds:?}");
@@ -878,7 +878,7 @@ fn rpc_runs_a_prompt_streams_tagged_events_and_answers_get_state() {
     let end = rpc.until("task_end", |v| v["type"] == "task_end");
     assert_eq!((end["id"].as_str(), end["exit_code"].as_i64()), (Some("p1"), Some(0)));
     let events: Vec<&Value> = rpc.seen.iter().filter(|v| v["type"] != "response").collect();
-    assert!(events.iter().all(|e| e["id"] == "p1" && e["v"] == 1), "{events:?}");
+    assert!(events.iter().all(|e| e["id"] == "p1" && e["v"] == 2), "{events:?}");
     assert_eq!(events[0]["type"], "task_start");
     assert!(events.iter().any(|e| e["type"] == "final_answer" && e["text"] == "first"));
 

@@ -5,9 +5,11 @@ terminated by LF. Human-readable logs (progress lines, warnings, the summary) go
 and stdout carries nothing but these records. Read stdout by splitting on LF only; do not use a
 reader that also splits on U+2028 or U+2029, which may occur inside JSON strings.
 
-Schema version: every record has `"v": 1`. The version changes only for incompatible changes.
+Schema version: every record has `"v": 2`. The version changes only for incompatible changes.
 New event types and new fields are not incompatible, so readers must ignore what they do not
-know.
+know. Version 2 made the counts of `turn.usage` and `task_end.usage` nullable (a count the provider
+did not report is `null`, not 0): a reader that only handles numbers must be updated. Version 1 had
+numbers only.
 
 ## Events
 
@@ -93,8 +95,8 @@ the `id`. Responses and events can interleave; correlate by `id`.
 Response:
 
 ```json
-{"v":1,"id":"req-1","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}
-{"v":1,"id":"req-2","type":"response","command":"prompt","success":false,"error":"a task is already running; abort it or wait for its task_end","code":"busy"}
+{"v":2,"id":"req-1","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}
+{"v":2,"id":"req-2","type":"response","command":"prompt","success":false,"error":"a task is already running; abort it or wait for its task_end","code":"busy"}
 ```
 
 A failed response has `success: false`, a human `error` and a stable `code`:
@@ -127,7 +129,7 @@ Framing, `id` correlation, the `response` record (`command`, `success`, `data`, 
 `parse` failure response and the command names `prompt`, `abort` and `get_state` follow draht's
 `--mode rpc` (docs `rpc.md` and `rpc-commands.md` of draht-dev/draht). Deviations:
 
-- Every record carries `"v": 1`; draht has no version field.
+- Every record carries `"v": 2`; draht has no version field.
 - Events are ader's, not draht's (`agent_start`, `message_update`, `tool_execution_end`, ...).
   They carry the `id` of the `prompt`; draht's events have no id.
 - `prompt` while a task runs fails with code `busy`. draht queues it (`streamingBehavior`);
