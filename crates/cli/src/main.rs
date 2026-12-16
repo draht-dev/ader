@@ -41,20 +41,25 @@ fn main() -> ExitCode {
     if let Some(code) = ader_sandbox::dispatch(std::env::args_os()) {
         return code;
     }
+    // Nothing but argument parsing happens before this match, so `--version` and `--help`
+    // never touch config, TLS, the script engine or the credential handover (they print ader's own
+    // static text and would otherwise wait for the launcher to close its end of the pipe). The
+    // startup rule for the handover covers every command that runs a task.
+    let parsed = args::parse(std::env::args_os().skip(1));
+    if matches!(parsed, Ok(Command::Version | Command::Help)) {
+        sink::install(Redactor::with_credentials(env_secrets(), env_credentials()));
+        sink::print_static(&match parsed {
+            Ok(Command::Version) => format!("ader {}", env!("CARGO_PKG_VERSION")),
+            _ => USAGE.to_owned(),
+        });
+        return ExitCode::SUCCESS;
+    }
     let handover = take_credentials();
     sink::install(Redactor::with_credentials(env_secrets(), env_credentials()));
-    // Nothing but argument parsing happens before this match, so `--version` and `--help`
-    // never touch config, TLS or the script engine.
-    let options = match args::parse(std::env::args_os().skip(1)) {
-        Ok(Command::Version) => {
-            sink::print_static(&format!("ader {}", env!("CARGO_PKG_VERSION")));
-            return ExitCode::SUCCESS;
-        }
-        Ok(Command::Help) => {
-            sink::print_static(USAGE);
-            return ExitCode::SUCCESS;
-        }
+    let options = match parsed {
         Ok(Command::Run(options)) => options,
+        // Answered above, before the handover.
+        Ok(Command::Version | Command::Help) => return ExitCode::SUCCESS,
         Err(message) => return usage_error(&message),
     };
     // A partial handover, or a key too short to be masked, ends the run before it starts.

@@ -46,7 +46,13 @@ provider_env_mock() {
 LOOPBACK_GUARD_URL=http://127.0.0.1:1
 kit_loopback_guard() {
   local n
-  for n in "${HANDOVER_NAMES[@]}"; do case $n in *_BASE_URL) export "$n=$LOOPBACK_GUARD_URL";; esac; done
+  for n in "${HANDOVER_NAMES[@]}"; do
+    case $n in
+      *_BASE_URL) export "$n=$LOOPBACK_GUARD_URL";;
+      # An inherited proxy (even a closed one) would carry the loopback requests too: none is left, in either case.
+      *[Pp][Rr][Oo][Xx][Yy]) unset "$n";;
+    esac
+  done
 }
 
 # Project code (the task setup, reference solutions, git in the workdir, git apply, the checks) must not see a provider

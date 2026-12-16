@@ -74,11 +74,11 @@ name (for a keyless local server leave it unset; unset the variable of a provide
 ordinary text or even a word of ader's own records. The public constructors of the providers refuse a short key too.
 A launcher can hand the credentials over without putting them into ader's environment: with `ADER_CREDENTIALS_FD=<n>`
 ader reads NUL-terminated `NAME=value` entries from that inherited descriptor (the evals kit does). The descriptor must
-be a pipe or FIFO and is read to EOF: a regular file (which a child could open again and read) is refused. The handover is
+be an anonymous pipe (`/proc/self/fd/N` reads `pipe:[...]`) and is read to EOF: a regular file or memfd (which a child could open again and read), a socket, a tty and a named FIFO (reopening one waits for a writer) are refused. The handover is
 one validated map: an entry that is cut off, not `NAME=value`, repeated, outside the allowlist (the five credential
 variables, the four `*_BASE_URL` and the proxy variables) or not UTF-8 ends the run with exit 1 before anything is sent
 (the kit's shell parsers exit 125); an empty pipe means no credentials. The same map feeds the masking list and the
-provider lookup. `--help` and `--version` skip the validation: the startup rule covers the commands that run a task. ader makes itself non-dumpable as the
+provider lookup. `--help` and `--version` do not read the handover at all (they never wait for the launcher to close the pipe): the startup rule covers the commands that run a task. ader makes itself non-dumpable as the
 first thing it does, before it reads any argument. Limit: safe Rust cannot close a descriptor by number, so the drained
 pipe stays open in ader and is inherited by what ader starts (it holds nothing once drained; `tools.exec` children get no
 credential in their environment either, and not `ADER_CREDENTIALS_FD`). Documented limits: the output of the panic hook

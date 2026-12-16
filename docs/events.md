@@ -43,8 +43,10 @@ Notes:
   including `text_delta`, `final_answer`, `script_start`/`script_end`, `warning` and errors. `host_call.args` and
   script errors also use the redaction of the audit log. A key split across `text_delta` events is masked:
   ader holds back the last bytes of a streaming text until they cannot start a key, so a delta can arrive
-  later than the model wrote it, and the held-back bytes are flushed at the end of the response. Field names
-  are never redacted, nor are the top-level `v` and `type` of a line (ader's own words). Every line passes one
+  later than the model wrote it, and the held-back bytes are flushed at the end of the response. The same
+  rule applies to object keys (a credential used as a property name is masked). ader's own words are
+  safe because a secret must be at least 16 bytes and may not equal one of the protocol words (a fixed list, see
+  README: a credential equal to one is refused at start, a heuristic secret equal to one is not masked). Every line passes one
   sink before it is written, so ids ader echoes (`task_end.session`, an rpc request `id`) and startup errors that
   quote the model string are masked as well. Credentials that overlap or touch become one `[redacted]`.
 - Usage. Unknown is not 0: a count the provider did not report is `null` in `turn.usage` and

@@ -2024,6 +2024,84 @@ fn a_descriptor_that_can_be_read_again_is_refused() {
     assert!(api.bodies.lock().unwrap().is_empty());
 }
 
+/// A named FIFO opened by path: reopening it through /proc/self/fd/N waits for a writer that never comes,
+/// so it is refused by its kind (only an anonymous pipe is accepted), before anything is read.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_named_fifo_is_refused_and_does_not_hang() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = mock(vec![]);
+    let entries = format!("ANTHROPIC_API_KEY={SINK_KEY}\0ANTHROPIC_BASE_URL={}\0", api.url);
+    fs::write(dir.path().join("entries"), entries).unwrap();
+    let script = r#"mkfifo named; { cat entries > named; } & exec 3<named; ADER_CREDENTIALS_FD=3 exec "$@""#;
+    let mut child = Command::new("bash")
+        .current_dir(dir.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .args(["-c", script, "bash", env!("CARGO_BIN_EXE_ader"), "-p", "go"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            break None;
+        }
+        thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let mut err = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+    let status = status.expect("ader hung on a named FIFO");
+    assert_eq!(status.code(), Some(1), "{err}");
+    assert!(err.contains("ADER_CREDENTIALS_FD: ") && err.contains("anonymous pipe"), "{err}");
+    assert!(!err.contains(SINK_KEY));
+    assert!(api.bodies.lock().unwrap().is_empty());
+}
+
+/// The informational commands never read the handover: with a pipe whose writer stays open (no EOF for
+/// thirty seconds) they still answer at once.
+#[cfg(target_os = "linux")]
+#[test]
+fn help_and_version_do_not_wait_for_the_handover() {
+    for flag in ["--version", "--help"] {
+        let mut child = Command::new("bash")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .args([
+                "-c",
+                r#"exec 3< <(sleep 30); ADER_CREDENTIALS_FD=3 exec "$@""#,
+                "bash",
+                env!("CARGO_BIN_EXE_ader"),
+                flag,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if std::time::Instant::now() > deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                break None;
+            }
+            thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert_eq!(status.expect(flag).code(), Some(0), "{flag}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn an_ambiguous_or_foreign_handover_ends_the_run_and_an_empty_one_is_no_credentials() {

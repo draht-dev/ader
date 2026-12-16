@@ -26,6 +26,56 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// `code` without its unit-test modules: a `#[cfg(test)]` that is followed by `mod` ends where the
+/// module's braces close. A `#[cfg(test)]` on an import or a function hides nothing but that item,
+/// and the code after it is still structure.
+fn without_test_modules(code: &str) -> String {
+    let lines: Vec<&str> = code.lines().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let is_test_mod = lines[i].trim() == "#[cfg(test)]"
+            && lines[i + 1..]
+                .iter()
+                .map(|l| l.trim())
+                .find(|l| !l.is_empty() && !l.starts_with("#["))
+                .is_some_and(|l| l.starts_with("mod ") || l.starts_with("pub mod "));
+        if !is_test_mod {
+            out.push_str(lines[i]);
+            out.push('\n');
+            i += 1;
+            continue;
+        }
+        let mut depth = 0i32;
+        let mut opened = false;
+        while i < lines.len() {
+            for c in lines[i].chars() {
+                match c {
+                    '{' => {
+                        depth += 1;
+                        opened = true;
+                    }
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+            }
+            i += 1;
+            if opened && depth <= 0 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn only_test_modules_are_left_out_of_the_scan() {
+    let code = "#[cfg(test)]\nuse x::y;\nconst A: &str = \"content_block_start\";\n#[cfg(test)]\nmod tests {\n    fn f() { let _ = \"fixture_only_identifier\"; }\n}\nconst B: &str = \"after_the_module_word\";\n";
+    let kept = without_test_modules(code);
+    assert!(kept.contains("content_block_start") && kept.contains("after_the_module_word"));
+    assert!(!kept.contains("fixture_only_identifier"));
+}
+
 /// The string literals of `code` (ordinary ones; escapes are skipped over).
 fn literals(code: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -73,9 +123,9 @@ fn every_structural_word_is_short_or_listed() {
     let mut missing = std::collections::BTreeSet::new();
     for file in files {
         let text = fs::read_to_string(&file).unwrap();
-        // The unit tests at the end of a file hold fixtures, not structure.
-        let code = text.split("#[cfg(test)]").next().unwrap();
-        for lit in literals(code) {
+        // Unit-test modules hold fixtures, not structure.
+        let code = without_test_modules(&text);
+        for lit in literals(&code) {
             if is_identifier_shaped(&lit) && !PROTOCOL_WORDS.contains(&lit.as_str()) {
                 missing.insert(format!("{lit}  ({})", file.file_name().unwrap().to_string_lossy()));
             }

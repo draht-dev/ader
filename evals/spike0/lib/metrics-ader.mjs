@@ -29,13 +29,39 @@ const FIELDS = [["input", "input"], ["output", "output"], ["cacheRead", "cache_r
 const unknown = new Set();
 const fail = (message) => { console.log(JSON.stringify({ metricsError: `${file}: ${message}` })); process.exit(1); };
 // Whether a "session" record was read: r.exit cannot say, a summary overwrites it.
-let records = 0, sawSession = false, summaryCost = 0;
+let records = 0, sawSession = false, summaryCost = 0, summaries = 0, sessions = 0;
+// The first key that an object of `text` (one JSON record) has twice, else null. JSON.parse keeps the last one, so a record with two
+// cost fields would be read as one of them and no one could say which.
+function repeatedKey(text) {
+  const stack = [];
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"') {
+      let j = i + 1;
+      while (text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+      let k = j + 1;
+      while (text[k] === " " || text[k] === "\t") k++;
+      const keys = stack[stack.length - 1];
+      if (text[k] === ":" && keys) {
+        const key = JSON.parse(text.slice(i, j + 1));
+        if (keys.has(key)) return key;
+        keys.add(key);
+      }
+      i = j;
+    } else if (c === "{") stack.push(new Set());
+    else if (c === "[") stack.push(null);
+    else if (c === "}" || c === "]") stack.pop();
+  }
+  return null;
+}
 for (const [i, line] of (existsSync(file) ? readFileSync(file, "utf8").split("\n") : []).entries()) {
   if (line.trim() === "") continue;
   let e; try { e = JSON.parse(line); } catch { fail(`line ${i + 1} is not JSON, so the cost of the run cannot be read`); }
   if (e === null || typeof e !== "object" || Array.isArray(e) || typeof e.type !== "string") fail(`line ${i + 1} is not a record with a "type"`);
   records++;
-  if (e.type === "session") { sawSession = true; r.exit = "no_summary"; }
+  const again = repeatedKey(line);
+  if (again !== null) fail(`line ${i + 1} has the field "${again}" twice, so it cannot be read`);
+  if (e.type === "session") { if (++sessions > 1) fail(`line ${i + 1} is a second "session" record`); sawSession = true; r.exit = "no_summary"; }
   if (e.type === "assistant" || e.type === "failed_call") {
     if (e.type === "assistant") r.turns++;
     r.calls++;
@@ -48,7 +74,7 @@ for (const [i, line] of (existsSync(file) ? readFileSync(file, "utf8").split("\n
   }
   // The script outcome is the tool result; is_error covers failed scripts, refused calls and unknown tools.
   if (e.type === "tool_result" && e.is_error) { r.toolErrors++; r.codemodeFailed++; }
-  if (e.type === "summary") { r.exit = e.exit ?? r.exit; r.errorMessage = e.error ?? null; if (typeof e.tokens_used === "number") summaryTokens = e.tokens_used; if (typeof e.cost_usd === "number") summaryCost = e.cost_usd; }
+  if (e.type === "summary") { if (++summaries > 1) fail(`line ${i + 1} is a second "summary" record: the log says two things`); r.exit = e.exit ?? r.exit; r.errorMessage = e.error ?? null; if (typeof e.tokens_used === "number") summaryTokens = e.tokens_used; if (typeof e.cost_usd === "number") summaryCost = e.cost_usd; }
 }
 if (records > 0 && !sawSession) fail(`${records} record(s) but no "session" record: not an ader session log, so the cost of the run cannot be read`);
 // A summary that bills something while no call was logged: the log lost its call records, so its cost cannot be read.

@@ -180,7 +180,7 @@ cat > "$T/ader-shim" <<SHIM
 echo "[\$ADER_CONFIG_HOME][\$XDG_CONFIG_HOME]" >> "$T/ader-cfg.txt"
 # What the program got in its own environment: the descriptor number and no credential name at all.
 tr '\0' '\n' < /proc/\$\$/environ | grep -E '^(ADER_CREDENTIALS_FD|[A-Za-z_]*(API_KEY|AUTH_TOKEN|BASE_URL|PROXY|proxy))' | cut -d= -f1 | sort | tr '\n' ' ' >> "$T/ader-env-names.txt"; echo >> "$T/ader-env-names.txt"
-# Builtins only: the pipeline of `ls | tr` has descriptors of its own, which a listing taken at the wrong moment shows. The
+# Builtins only (no backticks in this heredoc, it is not quoted): the pipeline of ls and tr has descriptors of its own, which a listing taken at the wrong moment shows. The
 # listing shows the directory it reads as well (the lowest free number, 4 while 3 is the credential pipe).
 for f in /proc/\$\$/fd/*; do printf '%s ' "\${f##*/}"; done >> "$T/ader-fds.txt"; echo >> "$T/ader-fds.txt"
 exec "$REALADER" "\$@"
@@ -244,6 +244,16 @@ check "disk: a valid entry then an unterminated one: exit 125, the program never
 for c in duplicate foreign badutf8; do
   check "disk: $c handover: exit 125, the program never started" "$(disk_run $c)/$(test -e "$T/disk/started" && echo started || echo no)" "125/no"
 done
+# The UTF-8 check needs a UTF-8 locale; one that is missing must refuse, not pass every byte string. The locale is the second
+# argument of handover_read (never an environment variable, which the caller of a runner could set): only this test gives one.
+for loc in nonexistent.UTF-8 C; do
+  # (An unknown locale name leaves the process in the locale it was in, so that one is C here.)
+  out=$(env -u LC_ALL -u LC_CTYPE LANG=C bash -c '. "$1/lib/handover.sh"; printf "OPENAI_API_KEY=sk-dummy-0123456789\0" | { handover_read 0 "$2"; echo "$?/${HANDOVER_WHY}"; }' _ "$KIT" "$loc")
+  check "handover.sh: locale $loc cannot check UTF-8, the handover is refused" "$(echo "$out" | grep -c '^1/.*locale')" 1
+done
+out=$( ( . "$KIT/lib/handover.sh"; printf 'OPENAI_API_KEY=sk-dummy-0123456789\0' | { handover_read 0; echo "$?"; } ) )
+check "handover.sh: the default locale takes a valid handover" "$out" 0
+check "handover.sh: neither parser passes a locale (production cannot choose one)" "$(cat "$KIT/lib/agent-exec.sh" "$KIT/lib/provider-env.sh" | grep -E 'handover_read +[^ ]+ +[^ |;)]' | grep -c .)/$(cat "$KIT/lib/agent-exec.sh" "$KIT/lib/provider-env.sh" | grep -c 'handover_read [0-9]')" "0/2"
 check "disk: an empty handover is no credentials and starts the program" "$(disk_run empty)/$(test -e "$T/disk/started" && echo started || echo no)" "0/started"
 rm -f "$T/disk/started"
 check "disk: a complete handover starts the program" "$(disk_run complete)/$(test -e "$T/disk/started" && echo started || echo no)" "0/started"
@@ -364,7 +374,12 @@ metric() { node "$KIT/lib/metrics-ader.mjs" "$M/$1" 2>/dev/null; echo "/$?"; }
 check "metrics: a good log is read (cost 1.5, no error)" "$(metric good.jsonl | node -e 'const t=require("fs").readFileSync(0,"utf8");const [j,rc]=t.split("\n/");const r=JSON.parse(j);console.log(r.costUsd,r.calls,r.metricsError??"-",rc.trim())')" "1.5 1 - 0"
 # A summary that bills something, a session and no call record: the call records were lost, so the cost is unknown, not zero.
 printf '%s\n' '{"type":"session","provider":"anthropic"}' '{"type":"summary","exit":"ok","tokens_used":5,"cost_usd":1.5}' > "$M/nocalls.jsonl"
-for broken in renamed garbage truncated array nosession summaryonly assistant-summary nocalls; do
+# Records that say two things: a key twice in one record (JSON.parse keeps the last one silently), two summaries, two sessions.
+printf '%s\n' '{"type":"session"}' '{"type":"assistant","usage":{"input":1,"output":2},"billed_tokens":3,"cost_usd":1.5,"cost_usd":0.0}' > "$M/dupcost.jsonl"
+printf '%s\n' '{"type":"session"}' '{"type":"assistant","usage":{"input":1,"output":2},"billed_tokens":3,"cost_usd":1.5}' '{"type":"summary","exit":"ok","tokens_used":3}' '{"type":"summary","exit":"error","tokens_used":3}' > "$M/twosummaries.jsonl"
+printf '%s\n' '{"type":"session"}' '{"type":"session"}' '{"type":"assistant","usage":{"input":1,"output":2},"billed_tokens":3,"cost_usd":1.5}' > "$M/twosessions.jsonl"
+printf '%s\n' '{"type":"session"}' '{"type":"assistant","usage":{"input":1,"input":9,"output":2},"billed_tokens":3,"cost_usd":1.5}' > "$M/dupusage.jsonl"
+for broken in renamed garbage truncated array nosession summaryonly assistant-summary nocalls dupcost twosummaries twosessions dupusage; do
   check "metrics: $broken.jsonl is an error (exit 1, metricsError, no cost)" "$(metric $broken.jsonl | node -e 'const t=require("fs").readFileSync(0,"utf8");const [j,rc]=t.split("\n/");const r=JSON.parse(j);console.log(typeof r.metricsError,r.costUsd??"-",rc.trim())')" "string - 1"
 done
 check "metrics: an empty or missing file is still no session, cost known zero (ader died before it logged)" "$(for n in empty.jsonl missing.jsonl; do metric $n | node -e 'const t=require("fs").readFileSync(0,"utf8");const [j,rc]=t.split("\n/");const r=JSON.parse(j);console.log(r.exit,r.costKnown,r.costUsd,rc.trim())'; done | tr '\n' ';')" "no_session true 0 0;no_session true 0 0;"
@@ -630,5 +645,13 @@ for m in anthropic/x openai/x openrouter/a/b openai-compat/x; do
   out=$( ( . "$KIT/lib/provider-env.sh"; export ANTHROPIC_API_KEY=sk-dummy-guard-0123456789 OPENAI_API_KEY=sk-dummy-guard-0123456789 OPENROUTER_API_KEY=sk-dummy-guard-0123456789 OPENAI_COMPAT_API_KEY=sk-dummy-guard-0123456789; kit_loopback_guard; kit_collect_secrets "$m"; clean_env_args; agent_env_args "$m"; agent_run 20 "$REALADER" -C "$T/guard" --no-session --model "$m" -p hello 2>&1 < /dev/null ) )
   check "loopback guard: $m has no mock here and never reaches a public endpoint" "$(echo "$out" | grep -c 'Connection refused')" 1
 done
+# A closed proxy inherited from the caller: the guard unsets every proxy variable (the providers' HTTP client honours them, and an
+# unreachable proxy would send no request to the mock at all), so the scenario still reaches its mock.
+export HTTP_PROXY=http://127.0.0.1:1 HTTPS_PROXY=http://127.0.0.1:1 ALL_PROXY=http://127.0.0.1:1 NO_PROXY=example.invalid
+export http_proxy=http://127.0.0.1:1 https_proxy=http://127.0.0.1:1 all_proxy=http://127.0.0.1:1 no_proxy=example.invalid
+kit_loopback_guard
+check "loopback guard: no proxy variable is left in the environment" "$(env | grep -ci '_proxy=')" 0
+scenario solve ader
+check "loopback guard: with a closed proxy inherited the mock still receives the requests and T1 passes" "$(col 1,4 | tr '\t' ' ')" "$TASK PASS"
 [ "$bad" = 0 ] && echo "selftest-ader: all ok" || echo "selftest-ader: FAILED"
 exit $bad

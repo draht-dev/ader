@@ -8,7 +8,6 @@
 
 use std::ffi::OsString;
 use std::io::Read;
-use std::os::unix::fs::FileTypeExt;
 use std::sync::OnceLock;
 
 /// The shortest provider credential ader accepts and masks. A shorter value would mask ordinary
@@ -53,15 +52,22 @@ pub const PROTOCOL_WORDS: &[&str] = &[
     "ProviderDisabled",
     "additionalProperties",
     "authentication_error",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
     "cache_write_tokens",
     "completion_tokens",
+    "content_block_delta",
+    "content_block_start",
+    "content_block_stop",
     "cost_unknown_calls",
     "declaration_tokens",
     "discarded_changes",
+    "eager_input_streaming",
     "enforced_spend_limit_reached",
     "exclusiveMaximum",
     "exclusiveMinimum",
     "host_calls_dropped",
+    "input_json_delta",
     "insufficient_quota",
     "invalid_request_error",
     "max_completion_tokens",
@@ -126,19 +132,21 @@ impl Handover {
 
 /// Reads the descriptor `fd` to its end and holds what it carried for [`var`] and [`vars`].
 ///
-/// Only a pipe or FIFO is accepted: a regular file or memfd could be read again from its start
-/// by every program that inherits the descriptor, whereas a pipe that was read to its end holds
-/// nothing for them. Closing a descriptor by number, or marking it close-on-exec, needs `unsafe`
+/// Only an anonymous pipe is accepted (`/proc/self/fd/N` reads `pipe:[inode]`): a regular file or
+/// memfd could be read again from its start by every program that inherits the descriptor, whereas
+/// a pipe that was read to its end holds nothing for them; and reopening a named FIFO through
+/// `/proc` waits for a writer, so one would hang the run. Closing a descriptor by number, or marking it close-on-exec, needs `unsafe`
 /// in every API available here (`rustix::io::close`, `BorrowedFd::borrow_raw`), which the
 /// workspace forbids; so the drained pipe stays open and, being empty with its writer gone,
 /// gives its heirs zero bytes. Reached through `/proc/self/fd`.
 pub fn install_from_fd(fd: i32) -> Result<(), String> {
     let path = format!("/proc/self/fd/{fd}");
-    let kind = std::fs::metadata(&path)
+    let target = std::fs::read_link(&path)
         .map_err(|e| format!("cannot look at the credential descriptor {fd}: {e}"))?;
-    if !kind.file_type().is_fifo() {
+    if !target.to_string_lossy().starts_with("pipe:") {
         return Err(format!(
-            "the credential descriptor {fd} must be a pipe or FIFO, not a file that can be read again"
+            "the credential descriptor {fd} must be an anonymous pipe, not a file that can be read again \
+             or a named FIFO (reopening one waits for a writer)"
         ));
     }
     let mut bytes = Vec::new();
