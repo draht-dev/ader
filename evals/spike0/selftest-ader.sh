@@ -844,7 +844,16 @@ two_ends() { # id and cost of the first, of the second
 { two_ends A 0.1 B 0.2; ev agent_end ",\"messages\":[$(amsgid A 0.1),$(amsgid C 0.2)]"; } > "$T/dm/idunknown.jsonl"
 { two_ends A 0.1 B 0.2; ev agent_end ",\"messages\":[$(amsg 0.1),$(amsg 0.2)]"; } > "$T/dm/idmixed.jsonl"
 check "draht metrics: agent_end messages in another order are matched by response id (cost 0.3)" "$(node "$KIT/lib/metrics.mjs" "$T/dm/idswapped.jsonl" | node -e 'const r=JSON.parse(require("fs").readFileSync(0));console.log(r.costUsd)')" "0.3"
-for bad_log in zerotokens iddup idunknown idmixed; do
+# One message's records (its start, updates, end, turn_end entry and agent_end entry) carry one response id, and a log either
+# has ids on all its assistant records or on none of them.
+swap_start() { printf '%s\n' "$(ev agent_start)" "$(ev message_start ",\"message\":$(amsgid A 0.6)")" "$(ev message_end ",\"message\":$(amsgid B 0.1)")" "$(ev turn_end)" "$(ev message_start ",\"message\":$(amsgid B 0.1)")" "$(ev message_end ",\"message\":$(amsgid A 0.6)")" "$(ev turn_end)"; }
+{ swap_start; ev agent_end ",\"messages\":[$(amsgid B 0.1),$(amsgid A 0.6)]"; } > "$T/dm/idswap2.jsonl"
+dlog idstartend "$(ev agent_start)" "$(ev message_start ",\"message\":$(amsgid A 0.4)")" "$(ev message_end ",\"message\":$(amsgid B 0.1)")" "$(ev turn_end)" "$(ev agent_end ",\"messages\":[$(amsgid B 0.1)]")"
+dlog idupdate "$(ev agent_start)" "$(ev message_start ",\"message\":$(amsgid A 0)")" "$(ev message_update ",\"message\":$(amsgid B 0.3)")" "$(ev message_end ",\"message\":$(amsgid A 0.1)")" "$(ev turn_end)" "$(ev agent_end ",\"messages\":[$(amsgid A 0.1)]")"
+dlog idturnend "$(ev agent_start)" "$(ev message_start ",\"message\":$(amsgid A 0)")" "$(ev message_end ",\"message\":$(amsgid A 0.1)")" "$(ev turn_end ",\"message\":$(amsgid B 0.5),\"toolResults\":[]")" "$(ev agent_end ",\"messages\":[$(amsgid A 0.1)]")"
+dlog idlessstart "$(ev agent_start)" "$(ev message_start ",\"message\":$(amsg 0)")" "$(ev message_end ",\"message\":$(amsgid A 0.1)")" "$(ev turn_end)" "$(ev agent_end ",\"messages\":[$(amsgid A 0.1)]")"
+{ two_ends A 0.1 B 0.2; ev message_start ",\"message\":$(amsg 0)"; ev message_end ",\"message\":$(amsg 0.3)"; ev turn_end; ev agent_end ",\"messages\":[$(amsgid A 0.1),$(amsgid B 0.2),$(amsg 0.3)]"; } > "$T/dm/idlaterless.jsonl"
+for bad_log in zerotokens iddup idunknown idmixed idswap2 idstartend idupdate idturnend idlessstart idlaterless; do
   check "draht metrics: $bad_log log is an unknown cost (error, exit 1)" "$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" | grep -c metricsError)/$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" > /dev/null; echo $?)" "1/1"
 done
 check "draht metrics: a key twice in one record is an error" "$(node "$KIT/lib/metrics.mjs" "$T/dm/dupkey.jsonl" | grep -c metricsError)/$(node "$KIT/lib/metrics.mjs" "$T/dm/dupkey.jsonl" > /dev/null; echo $?)" "1/1"

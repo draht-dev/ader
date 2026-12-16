@@ -32,6 +32,16 @@ const readUsage = (u, where) => {
 };
 // The id of a response, where draht's provider gave one (AssistantMessage.responseId).
 const rid = (m) => (typeof m?.responseId === "string" && m.responseId !== "" ? m.responseId : null);
+// One message's records carry one id, and a log has ids on all its assistant records or on none of them: a record that has
+// none beside records that do cannot be matched to its message.
+let idful = 0, idless = 0, pendingId = null;
+const noted = (m) => { if (rid(m) === null) idless++; else idful++; };
+const takeId = (m) => {
+  noted(m);
+  const id = rid(m);
+  if (id !== null && pendingId !== null && pendingId !== id) fail("the records of one assistant message carry different response ids, so they cannot be matched to the turns and the cost of the run is not known");
+  if (id !== null) pendingId = id;
+};
 const maxInto = (a, b) => { for (const k of ["input", "output", "cacheRead", "cacheWrite"]) a[k] = Math.max(a[k], b[k]); if (b.nano > a.nano) a.nano = b.nano; };
 let records = 0, charged = 0, assistantEnds = 0, assistantStarts = 0, agentStarts = 0, agentEnds = 0, turnStarts = 0;
 for (const line of readFileSync(process.argv[2], "utf8").split("\n")) {
@@ -51,8 +61,10 @@ for (const line of readFileSync(process.argv[2], "utf8").split("\n")) {
     // A charge reported for a message that no message_end of its own closed is never dropped: the log is interrupted.
     if (update !== null) fail("a message_update is followed by another assistant message_start before its message_end: the log is interrupted, so the cost of the run is not known");
     assistantStarts++;
+    takeId(e.message);
     if (e.message.usage !== null && typeof e.message.usage === "object" && !Array.isArray(e.message.usage)) takeUpdate(e.message.usage);
   }
+  if (e.type === "message_update" && e.message !== null && typeof e.message === "object") takeId(e.message);
   if (e.type === "message_update" && e.usage !== null && typeof e.usage === "object" && !Array.isArray(e.usage)) takeUpdate(e.usage);
   if (e.type === "message_end" && e.message?.role === "assistant") {
     const u = e.message.usage ?? {};
@@ -60,6 +72,9 @@ for (const line of readFileSync(process.argv[2], "utf8").split("\n")) {
     const snap = { input: Math.max(u.input ?? 0, up.input), output: Math.max(u.output ?? 0, up.output), cacheRead: Math.max(u.cacheRead ?? 0, up.cacheRead), cacheWrite: Math.max(u.cacheWrite ?? 0, up.cacheWrite), nano: up.nano, turn: false, rid: rid(e.message) };
     // No cost field at all counts as 0, as before; a field that is there but not a cost is unknown.
     assistantEnds++;
+    takeId(e.message);
+    snap.rid = pendingId;
+    pendingId = null;
     // draht answers a failed request with a message of zero usage (agent.ts EMPTY_USAGE): the request may have been billed.
     if (e.message.stopReason === "error" || e.message.stopReason === "aborted" || e.message.errorMessage) fail("an assistant turn ended in a failure whose usage draht fills with zeros, so what it cost is not known");
     if (u.cost?.total === undefined) fail("an assistant turn has no charge in its message_end, so what it cost is not known");
@@ -73,10 +88,12 @@ for (const line of readFileSync(process.argv[2], "utf8").split("\n")) {
     const last = snaps[snaps.length - 1];
     if (last === undefined || last.turn) fail("a turn_end carries an assistant message that no message_end of its own came before: the records cannot be matched to the turns, so the cost of the run is not known");
     if (last.rid !== null && rid(e.message) !== null && last.rid !== rid(e.message)) fail("a turn_end carries another response than the message_end before it: the records cannot be matched to the turns, so the cost of the run is not known");
+    noted(e.message);
     maxInto(last, readUsage(e.message.usage, "a turn_end")); last.turn = true;
   }
   if (e.type === "agent_end" && Array.isArray(e.messages)) {
     const run = snaps.slice(runStart), listed = e.messages.filter((m) => m?.role === "assistant");
+    listed.forEach(noted);
     if (listed.length !== run.length) fail(`agent_end lists ${listed.length} assistant messages for ${run.length} message_end records: they cannot be matched, so the cost of the run is not known`);
     // By response id where there is one, and by position only where there is none; an id twice, or one that no record
     // of the run has, cannot be matched.
@@ -100,6 +117,7 @@ for (const line of readFileSync(process.argv[2], "utf8").split("\n")) {
     if (e.toolName === "codemode" && (e.isError || text.startsWith("Script failed"))) r.codemodeFailed++;
   }
 }
+if (idful > 0 && idless > 0) fail("some assistant records carry a response id and others do not, so they cannot be matched to the turns and the cost of the run is not known");
 if (update !== null) fail("a message_update has no message_end after it: the log is interrupted, so the cost of the run is not known");
 if (records === 0) fail("the log holds no event, so draht ended before it reported anything and the cost of the run is not known");
 // A message_end is what a turn is made of: updates alone hold no known cost.
