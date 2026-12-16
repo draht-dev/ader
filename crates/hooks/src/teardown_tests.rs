@@ -576,6 +576,32 @@ fn ordinary_audit_lines_go_to_the_project_the_task_began_in() {
 }
 
 #[test]
+fn an_audit_file_mounted_from_elsewhere_gets_no_ordinary_line() {
+    in_namespace("teardown_tests::an_audit_file_mounted_from_elsewhere_gets_no_ordinary_line", || {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let foreign = outside.path().join("foreign.jsonl");
+        fs::write(&foreign, "").unwrap();
+        let ader = dir.path().join(".ader");
+        fs::create_dir(&ader).unwrap();
+        fs::write(ader.join("audit.jsonl"), "").unwrap();
+        mount(&["-t", "tmpfs", "tmpfs", outside.path().to_str().unwrap()]);
+        fs::write(&foreign, "").unwrap();
+        mount(&["--bind", foreign.to_str().unwrap(), ader.join("audit.jsonl").to_str().unwrap()]);
+        let pipeline = Pipeline::new(
+            dir.path(),
+            Redactor::new(Vec::<String>::new()),
+            Some(AuditLog::new(dir.path())),
+            1,
+        );
+        let call = crate::Call { function: "t.f", log_args: serde_json::json!({}), truncate: &[] };
+        pipeline.run(&call, || Ok(()), |()| Ok(()), |()| Ok(serde_json::json!(1))).unwrap();
+        drop(pipeline);
+        assert_eq!(fs::read_to_string(&foreign).unwrap(), "", "a line went to the file on the mount");
+    });
+}
+
+#[test]
 fn a_spill_parent_on_another_mount_gets_no_task_directory() {
     in_namespace("teardown_tests::a_spill_parent_on_another_mount_gets_no_task_directory", || {
         let dir = tempfile::tempdir().unwrap();

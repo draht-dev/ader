@@ -233,8 +233,16 @@ impl AuditLog {
             | OFlags::NONBLOCK
             | OFlags::CLOEXEC;
         let opened = openat(&ader, "audit.jsonl", flags, Mode::from_raw_mode(0o600))
-            .map(File::from)
             .map_err(std::io::Error::from)
+            .and_then(|fd| {
+                // On the project's own device and mount, like `.ader` and like the cleanup lines
+                // `record_at` writes: a log mounted over `audit.jsonl` gets no line.
+                if crate::teardown::same_place(root, &fd) {
+                    Ok(File::from(fd))
+                } else {
+                    Err(std::io::Error::other("audit.jsonl is on another file system or a mount point"))
+                }
+            })
             .and_then(|file| {
                 if file.metadata()?.is_file() {
                     Ok(file)
