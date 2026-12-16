@@ -532,7 +532,7 @@ fn refusal_max_tokens_provider_error_and_cut_off_script() {
     assert!(r.report.error.unwrap().contains("model.max_tokens"));
 
     let r = h.run(vec![Err(LlmError::Overloaded { status: 529 })]);
-    assert_eq!((r.report.exit, r.report.error.as_deref()), (Exit::Error, Some("API overloaded")));
+    assert_eq!((r.report.exit, r.report.error.as_deref()), (Exit::Error, Some("API overloaded (HTTP 529)")));
 
     let r = h.run(vec![Err(LlmError::ToolInput("cut".into()))]);
     assert_eq!(r.report.exit, Exit::Error);
