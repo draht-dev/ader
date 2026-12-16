@@ -808,6 +808,12 @@ printf '%s\n' '{"type":"message_update","usage":{"input":1,"output":2,"cost":{"t
 for bad_log in empty noend started noagentend nocharge sessiononly updateonly updatecut failed; do
   check "draht metrics: $bad_log log is an unknown cost (error, exit 1)" "$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" | grep -c metricsError)/$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" > /dev/null; echo $?)" "1/1"
 done
+# A pending charge that no message_end of its own follows is not cleared by the next turn: the log is interrupted.
+printf '%s\n' '{"type":"message_update","usage":{"input":1,"output":2,"cost":{"total":0.5}}}' '{"type":"message_start","message":{"role":"assistant"}}' '{"type":"message_end","message":{"role":"assistant","usage":{"input":0,"output":0,"cost":{"total":0}}}}' '{"type":"turn_end"}' > "$T/dm/updatethenstart.jsonl"
+printf '%s\n' '{"type":"message_start","message":{"role":"assistant"}}' '{"type":"message_update","usage":{"input":1,"output":2,"cost":{"total":0.5}}}' '{"type":"message_start","message":{"role":"assistant"}}' '{"type":"message_end","message":{"role":"assistant","usage":{"input":0,"output":0,"cost":{"total":0.1}}}}' '{"type":"message_start","message":{"role":"assistant"}}' '{"type":"message_end","message":{"role":"assistant","usage":{"input":0,"output":0,"cost":{"total":0.1}}}}' '{"type":"turn_end"}' '{"type":"turn_end"}' > "$T/dm/twostarts.jsonl"
+for bad_log in updatethenstart twostarts; do
+  check "draht metrics: $bad_log log (a pending charge, then another assistant message_start) is an unknown cost (error, exit 1)" "$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" | grep -c metricsError)/$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" > /dev/null; echo $?)" "1/1"
+done
 check "draht metrics: a key twice in one record is an error" "$(node "$KIT/lib/metrics.mjs" "$T/dm/dupkey.jsonl" | grep -c metricsError)/$(node "$KIT/lib/metrics.mjs" "$T/dm/dupkey.jsonl" > /dev/null; echo $?)" "1/1"
 # A key pasted where the model belongs (a synthetic 18-byte placeholder): no runner starts, nothing is written, the value is not shown.
 CREDKEY=sk-dummy-model-001

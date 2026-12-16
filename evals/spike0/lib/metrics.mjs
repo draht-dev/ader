@@ -34,7 +34,11 @@ for (const line of readFileSync(process.argv[2], "utf8").split("\n")) {
   if (e.type === "turn_start") turnStarts++;
   if (e.type === "agent_start") agentStarts++;
   if (e.type === "agent_end") agentEnds++;
-  if (e.type === "message_start" && e.message?.role === "assistant") { assistantStarts++; update = null; }
+  if (e.type === "message_start" && e.message?.role === "assistant") {
+    // A charge reported for a message that no message_end of its own closed is never dropped: the log is interrupted.
+    if (update !== null) fail("a message_update is followed by another assistant message_start before its message_end: the log is interrupted, so the cost of the run is not known");
+    assistantStarts++;
+  }
   if (e.type === "message_update" && e.usage !== null && typeof e.usage === "object" && !Array.isArray(e.usage)) takeUpdate(e.usage);
   if (e.type === "message_end" && e.message?.role === "assistant") {
     const u = e.message.usage ?? {};
