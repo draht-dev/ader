@@ -18,8 +18,8 @@ use serde_json::{json, Map, Value};
 
 use crate::error::LlmError;
 use crate::http::{
-    error_secrets, known_reason, new_agent, redact_secrets, safe_url, secret_forms, with_retries, Call,
-    Chunks, Failure, Sink,
+    error_secrets, error_text, known_reason, new_agent, redact_secrets, safe_url, secret_forms, with_retries,
+    Call, Chunks, Failure, Sink,
 };
 use crate::sse::SseParser;
 use crate::{
@@ -223,7 +223,7 @@ fn http_error(status: u16, raw: &[u8], retry_after: Option<Duration>, secrets: &
     } else if raw.is_empty() {
         format!("HTTP {status}")
     } else {
-        redact_secrets(&String::from_utf8_lossy(raw), secrets).chars().take(500).collect()
+        error_text(raw, secrets)
     };
     let (kind, code) = error_kind_and_code(err);
     let error = classify(status, &kind, code.as_deref(), message, retry_after);
@@ -333,6 +333,9 @@ struct Accumulator {
     /// The server used the deprecated `function_call`. The turn fails, but only once the stream is
     /// read to its end, so that the usage chunk after it is still booked.
     legacy_call: bool,
+    /// Two calls that cannot be told apart, or one call with two identities. Like `legacy_call`, it
+    /// fails the turn only at the end of the stream, after the usage that follows has been read.
+    identity_error: Option<&'static str>,
 }
 
 impl Accumulator {
@@ -348,7 +351,8 @@ impl Accumulator {
             && self.refusal.is_empty()
             && self.calls.is_empty()
             && self.reasoning_details.is_empty()
-            && !self.legacy_call)
+            && !self.legacy_call
+            && self.finish.is_none())
     }
 
     /// A call that broke off after output but before its usage was billed, in an amount nobody
@@ -475,22 +479,30 @@ impl Accumulator {
     }
 
     /// Which call a `tool_calls` entry belongs to. `index` is authoritative; a call that has the
-    /// `id` but no index yet (the index arrived after the id) takes it, and so does the only call
-    /// without an index when the fragment names neither id nor call (a late index that does not
-    /// repeat the id). Without an index the
+    /// `id` but no index yet (the index arrived after the id) takes it, and so does the only unfinished
+    /// call without an index when the fragment names no id and no other function (a late index that does
+    /// not repeat the id). Without an index the
     /// `id` finds the call wherever it is (ids may repeat in every fragment and interleave).
     /// With neither, the fragment continues the last call, unless it opens a new one: a
     /// complete object-valued call, or a named call after one whose arguments are complete.
     fn slot(&self, index: Option<u64>, id: Option<&str>, name: Option<&str>, whole: bool) -> Option<usize> {
         if let Some(i) = index {
-            return self.calls.iter().position(|c| c.index == Some(i)).or_else(|| {
-                let mut unindexed = self.calls.iter().enumerate().filter(|(_, c)| c.index.is_none());
-                match (id, name, unindexed.next(), unindexed.next()) {
-                    (Some(id), _, _, _) => self.calls.iter().position(|c| c.index.is_none() && c.id == id),
-                    (None, None, Some((at, _)), None) => Some(at),
-                    _ => None,
-                }
+            if let Some(at) = self.calls.iter().position(|c| c.index == Some(i)) {
+                return Some(at);
+            }
+            if let Some(id) = id {
+                return self.calls.iter().position(|c| c.index.is_none() && c.id == id);
+            }
+            // No id either: the index is a late one for the single unfinished call that has none and
+            // that this fragment can continue (it does not name another function). A complete call
+            // takes nothing more, and anything else is a call of its own.
+            let mut open = self.calls.iter().enumerate().filter(|(_, c)| {
+                c.index.is_none() && !c.complete() && name.is_none_or(|n| c.name.is_empty() || c.name == n)
             });
+            return match (open.next(), open.next()) {
+                (Some((at, _)), None) => Some(at),
+                _ => None,
+            };
         }
         if let Some(id) = id {
             return self.calls.iter().position(|c| c.id == id);
@@ -503,6 +515,10 @@ impl Accumulator {
     /// One `tool_calls` entry of a delta. The first fragment of a call has its `id` and
     /// `function.name`; later ones only carry `function.arguments`.
     fn fragment(&mut self, f: &Value, sink: &mut Sink<'_>) -> Result<(), LlmError> {
+        // Once the turn is known to be broken nothing more is collected; the stream is still read on, for its usage.
+        if self.identity_error.is_some() {
+            return Ok(());
+        }
         let index = f.get("index").and_then(Value::as_u64);
         let id = f.get("id").and_then(Value::as_str).filter(|s| !s.is_empty());
         let function = f.get("function");
@@ -523,22 +539,20 @@ impl Accumulator {
             Some(Value::String(s)) => Some(s.clone()),
             Some(other) => Some(other.to_string()),
         };
-        // An id that repeats after its call is whole, with arguments of its own, is a second call with
-        // the same id: it cannot be told apart from the first, and joining them would only run garbage.
-        if index.is_none()
-            && id.is_some()
-            && args.as_ref().is_some_and(|a| !a.trim().is_empty())
-            && call.complete()
-        {
-            return Err(LlmError::Stream("two tool calls of one turn have the same id".into()));
+        // A call that is complete takes no further payload, whatever id or index the fragment carries: it
+        // is a second call with the identity of the first, which cannot be told apart from it, and joining
+        // them would only run garbage.
+        if args.as_ref().is_some_and(|a| !a.trim().is_empty()) && call.complete() {
+            self.identity_error = Some("two tool calls of one turn have the same id or index");
+            return Ok(());
         }
         // One call has one identity: an id or an index that contradicts it is not joined to it.
         if id.is_some_and(|id| !call.id.is_empty() && call.id != id)
             || index.is_some_and(|i| call.index.is_some_and(|known| known != i))
         {
-            return Err(LlmError::Stream(
-                "conflicting tool call identity: one call was given two ids or indexes".into(),
-            ));
+            self.identity_error =
+                Some("conflicting tool call identity: one call was given two ids or indexes");
+            return Ok(());
         }
         call.index = call.index.or(index);
         if let Some(id) = id.filter(|_| call.id.is_empty()) {
@@ -567,7 +581,8 @@ impl Accumulator {
             e => e.get("message").and_then(Value::as_str).unwrap_or("no message").to_owned(),
         };
         let (kind, code) = error_kind_and_code(Some(err));
-        if sink.count == 0 {
+        // A finish reason was output already: the call was billed and a retry would run it twice.
+        if sink.count == 0 && !self.has_output() {
             classify(0, &kind, code.as_deref(), message, None)
         } else {
             LlmError::Stream(format!("{kind}: {message}"))
@@ -579,6 +594,9 @@ impl Accumulator {
     }
 
     fn build(&mut self, ids: &IdBook) -> Result<Response, LlmError> {
+        if let Some(message) = self.identity_error {
+            return Err(LlmError::Stream(message.into()));
+        }
         if self.legacy_call {
             return Err(LlmError::Stream(
                 "the server sent the deprecated `function_call` instead of `tool_calls`; it is not supported"
@@ -594,7 +612,9 @@ impl Accumulator {
             if !call.id.is_empty() {
                 // A result is paired with its call by id: two calls with one id cannot be told apart.
                 if !supplied.insert(call.id.as_str()) {
-                    return Err(LlmError::Stream("two tool calls of one turn have the same id".into()));
+                    return Err(LlmError::Stream(
+                        "two tool calls of one turn have the same id or index".into(),
+                    ));
                 }
                 ids.note(&call.id);
             }

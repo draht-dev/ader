@@ -1471,3 +1471,40 @@ fn a_cache_count_the_server_omits_is_priced_as_no_cache_tokens_and_stays_unknown
         assert!(client.price("claude-haiku-5-5", &r.usage).is_some(), "{what}");
     }
 }
+
+const HEURISTIC: &str = "ABC-review-secret-qwertyuiop";
+const SUPERSEDED: &str = "ABC-superseded-env-asdfghjkl";
+const STANDALONE: &str = "standalone-heuristic-value-01";
+
+#[test]
+fn heuristic_and_superseded_secrets_are_masked_in_provider_errors_even_at_the_cut() {
+    install_other_credential();
+    std::env::set_var("OPENROUTER_API_KEY", SUPERSEDED);
+    std::env::set_var("REVIEW_TOKEN_R8", HEURISTIC);
+    std::env::set_var("REVIEW_SECRET_R8", STANDALONE);
+    let leaked = |e: &LlmError| {
+        let text = format!("{e} | {e:?}");
+        ["review-secret", "qwertyuiop", "superseded", "asdfghjkl", "standalone-heur", "second-key"]
+            .into_iter()
+            .find(|w| text.contains(w))
+            .map(|w| format!("{w}: {text}"))
+    };
+    for other in [HEURISTIC, SUPERSEDED] {
+        let echoed = format!("bad credential {}{}", ACTIVE, &other[3..]);
+        let mock = Mock::start(vec![Reply::error(400, "invalid_request_error", &echoed)]);
+        let e = run(&mock.client(Auth::ApiKey(ACTIVE.into())), &request()).0.unwrap_err();
+        assert_eq!(leaked(&e), None);
+        let events = vec![
+            message_start(json!({"input_tokens": 1, "output_tokens": 1})),
+            json!({"type": "error", "error": {"type": "invalid_request_error", "message": echoed}}),
+        ];
+        let mock = Mock::start(vec![Reply::sse(vec![sse(&events)])]);
+        let e = run(&mock.client(Auth::ApiKey(ACTIVE.into())), &request()).0.unwrap_err();
+        assert_eq!(leaked(&e), None);
+    }
+    let mut reply = Reply::error(400, "invalid_request_error", "");
+    reply.chunks = vec![format!("{}{STANDALONE} tail", "x".repeat(500 - 15)).into_bytes()];
+    let mock = Mock::start(vec![reply]);
+    let e = run(&mock.client(Auth::ApiKey(ACTIVE.into())), &request()).0.unwrap_err();
+    assert_eq!(leaked(&e), None);
+}

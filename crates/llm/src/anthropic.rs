@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 
 use crate::error::LlmError;
 use crate::http::{
-    checked_base, error_secrets, known_reason, new_agent, redact_secrets, safe_url, secret_forms,
+    checked_base, error_secrets, error_text, known_reason, new_agent, redact_secrets, safe_url, secret_forms,
     with_retries, Call, Chunks, Failure, Sink,
 };
 #[cfg(test)]
@@ -186,7 +186,7 @@ fn http_error(status: u16, raw: &[u8], retry_after: Option<Duration>, secrets: &
     let message = match field("message") {
         Some(m) => redact_secrets(m, secrets),
         None if raw.is_empty() => format!("HTTP {status}"),
-        None => redact_secrets(&String::from_utf8_lossy(raw), secrets).chars().take(500).collect(),
+        None => error_text(raw, secrets),
     };
     let error = LlmError::from_api(status, kind, code, message, retry_after);
     // A failed attempt can have been billed; the budget needs to know before the retry decision.

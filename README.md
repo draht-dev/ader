@@ -57,7 +57,7 @@ active provider's; as set and whitespace-trimmed) is replaced by `[redacted]` in
 request bodies to the provider (the task text and the replayed script), tool results, the session log, the audit log,
 the json and rpc events (`text_delta`, `final_answer`, `script_start`/`script_end`, errors), stdout and stderr. A key
 that streams in pieces is masked too: ader holds back the last bytes of the streamed text until it is clear they do
-not start a key, and flushes them at the end. Provider error texts have every configured credential (the active one and the others) removed in one pass, overlaps merged,
+not start a key, and flushes them at the end. Provider error texts have every held and environment value of a credential or secret-looking variable (the active key, the others, values a handover supersedes) removed in one pass before they are cut, overlaps merged,
 and a base URL with userinfo, a query or a fragment is refused (and never quoted). Masking applies to every string of a record,
 object keys included (a credential used as a tool-input property name is masked), and to numbers that spell a secret.
 One rule covers provider credentials and secret-looking environment variables (`*KEY*`, `*TOKEN*`, ...): a value is
@@ -90,7 +90,7 @@ Accounting is per call: every provider call (each response, and each failed or c
 its own record in the session log (`assistant` or `failed_call`, with usage, `cost_usd` and `billed_tokens`). The task
 cost is the sum of the calls' own costs (price tiers apply per call), and is null only if a billed call's cost is
 unknown (`cost_unknown_calls` in the summary says how many). A price from the table needs the input and output counts, else the cost is null
-unless the provider reported one itself. An absent cache field means, by Anthropic's convention, that no cache tokens were billed for that call, so it is priced as 0 cache tokens; the count itself stays null in the session log and `-` in the summaries. For an OpenAI-compatible server that omits `cached_tokens`, the whole prompt is priced as uncached input, an upper bound that is safe for budgets. A provider whose price cannot be bounded without a count (`Provider::price_inputs`) keeps the cost null without it. Token budget: a provider that sends only `total_tokens`
+unless the provider reported one itself. An absent cache field means, by Anthropic's convention, that no cache tokens were billed for that call, so it is priced as 0 cache tokens; the count itself stays null in the session log and shows as `?` in ader's own summary (the eval kit's tables show `-`). For an OpenAI-compatible server that omits `cached_tokens`, the whole prompt is priced as uncached input, an upper bound that is safe for budgets. A provider whose price cannot be bounded without a count (`Provider::price_inputs`) keeps the cost null without it. Token budget: a provider that sends only `total_tokens`
 is counted by it; a call with no usable count at all **fails closed**, and so does a call that an earlier, retried attempt without one preceded: ader stops before running anything more
 (exit 3, `budget_exceeded`, "token usage is unknown"), because `budget.tokens` could not be enforced. The measurements
 stay null. A final answer without usage is still delivered.

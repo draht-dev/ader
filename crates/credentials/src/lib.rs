@@ -199,6 +199,34 @@ pub fn vars() -> Vec<(OsString, OsString)> {
     std::env::vars_os().chain(held).collect()
 }
 
+/// Whether an environment variable name looks like it holds a secret
+/// (contains `KEY`, `TOKEN`, `SECRET` or `PASSWORD`, case-insensitive).
+pub fn is_secret_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|word| upper.contains(word))
+}
+
+/// Every value text that comes from the provider has to be cleaned of, each also trimmed: the
+/// values of the credential variables and of the secret-looking ones, from the held handover and
+/// from the environment alike (a variable the handover supersedes is still in the environment, and
+/// still a secret). Values that masking would not touch (shorter than [`MIN_CREDENTIAL_BYTES`], or
+/// part of a protocol word) are left out.
+pub fn masking_values() -> Vec<String> {
+    let mut out = Vec::new();
+    for (name, value) in vars() {
+        let (Some(name), Ok(value)) = (name.to_str(), value.into_string()) else { continue };
+        if !(CREDENTIAL_VARS.contains(&name) || is_secret_name(name)) {
+            continue;
+        }
+        for v in [value.trim().to_owned(), value] {
+            if v.len() >= MIN_CREDENTIAL_BYTES && !is_protocol_text(&v) && !out.contains(&v) {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
 /// Refuses the credential `value` of `name` when it (trimmed) is shorter than
 /// [`MIN_CREDENTIAL_BYTES`] or is one of the [`PROTOCOL_WORDS`]. A blank value counts as unset.
 pub fn check_key(name: &str, value: &str) -> Result<(), String> {

@@ -242,7 +242,14 @@ pub(crate) fn with_retries(
                 r.earlier_attempts = earlier;
                 return Ok(r);
             }
-            Err(f) if sink.count == 0 && f.error.is_retryable() && tries < MAX_RETRIES => {
+            // An attempt that was billed in an unknown amount ends the retrying: the call produced output (a
+            // finish reason, say) that no event told the caller about, and the allowance cannot be enforced.
+            Err(f)
+                if sink.count == 0
+                    && f.error.is_retryable()
+                    && tries < MAX_RETRIES
+                    && f.error.billing().is_none_or(|b| b.budget_tokens().is_some()) =>
+            {
                 let own = f.error.billing();
                 let spent = earlier
                     .iter()
@@ -352,15 +359,14 @@ pub(crate) fn secret_forms(raw: &str) -> Vec<String> {
 /// the active key alone first, a second credential that overlaps it would lose only the shared bytes
 /// and keep its own suffix, which no later pass could recognise as a credential.
 pub(crate) fn error_secrets(active: &[String]) -> Vec<String> {
-    let configured = ader_credentials::CREDENTIAL_VARS
-        .iter()
-        .filter_map(|name| ader_credentials::var(name))
-        .flat_map(|v| secret_forms(&v))
-        // The redactor of ader's output skips these too: a short value or a protocol word would mask text.
-        .filter(|v| {
-            v.len() >= ader_credentials::MIN_CREDENTIAL_BYTES && !ader_credentials::is_protocol_text(v)
-        });
-    active.iter().cloned().chain(configured).collect()
+    active.iter().cloned().chain(ader_credentials::masking_values()).collect()
+}
+
+/// The text of an error body that is not JSON: every secret removed first, then cut to 500
+/// characters, so that a secret that straddles the cut is already one marker and no prefix of it
+/// is left at the end.
+pub(crate) fn error_text(raw: &[u8], secrets: &[String]) -> String {
+    redact_secrets(&String::from_utf8_lossy(raw), secrets).chars().take(500).collect()
 }
 
 /// A base URL is `http(s)://host[:port][/path]`. Userinfo, a query or a fragment could carry a

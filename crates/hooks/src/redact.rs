@@ -376,12 +376,7 @@ pub fn is_private_env_name(name: &str) -> bool {
         || ["ALL_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"].contains(&upper.as_str())
 }
 
-/// Whether an environment variable name looks like it holds a secret
-/// (contains `KEY`, `TOKEN`, `SECRET` or `PASSWORD`, case-insensitive).
-pub fn is_secret_name(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|word| upper.contains(word))
-}
+pub use ader_credentials::is_secret_name;
 
 /// The values of the secret-looking variables among `vars`, each also in its whitespace-trimmed
 /// form: a key set with a trailing newline is sent trimmed, so the untrimmed value never matches.

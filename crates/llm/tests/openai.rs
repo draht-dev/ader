@@ -1474,3 +1474,173 @@ fn overlapping_configured_credentials_are_masked_whole_in_http_and_sse_errors() 
     let mock = one_stream(vec![json!({"error": {"message": echoed, "code": 400}})]);
     check(run(&client(&mock), &request()).0.unwrap_err());
 }
+
+#[test]
+fn a_duplicate_call_error_still_reads_and_books_the_usage_that_follows() {
+    let dup = |i: &str| fragment_of(Some("a"), Some("codemode"), &format!("{{\"code\":\"{i}\"}}"));
+    let events = vec![
+        usage_chunk(
+            json!({"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60, "cost": 0.0001}),
+        ),
+        dup("1"),
+        dup("2"),
+        chunk(json!({}), Some("length")),
+        usage_chunk(
+            json!({"prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130, "cost": 0.00055}),
+        ),
+    ];
+    let e = run(&one_stream(events).client(), &request()).0.unwrap_err();
+    assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("same id")), "{e:?}");
+    let b = e.billing().expect("billed");
+    assert_eq!((b.budget_tokens(), b.reported_cost_usd), (Some(130), Some(0.00055)), "{e:?}");
+}
+
+#[test]
+fn a_call_that_is_complete_never_takes_a_second_payload_whatever_its_index() {
+    let whole = |code: &str| format!("{{\"code\":\"{code}\"}}");
+    let tail = [call_fragment(1, Some("c"), Some("codemode"), &whole("3")), json!({})];
+    let cases = [
+        // The same id and the same index, twice.
+        vec![
+            call_fragment(0, Some("a"), Some("codemode"), &whole("1")),
+            call_fragment(0, Some("a"), Some("codemode"), &whole("2")),
+        ],
+        // The index arrives only with the second payload.
+        vec![
+            fragment_delta(Some("a"), Some("codemode"), &whole("1")),
+            call_fragment(0, Some("a"), Some("codemode"), &whole("2")),
+        ],
+        // The index alone, after an indexed complete call.
+        vec![
+            call_fragment(0, Some("a"), Some("codemode"), &whole("1")),
+            call_fragment(0, None, None, &whole("2")),
+        ],
+    ];
+    for deltas in cases {
+        let mut events: Vec<Value> = deltas.into_iter().map(|d| chunk(d, None)).collect();
+        events.push(chunk(tail[0].clone(), None));
+        events.push(chunk(json!({}), Some("tool_calls")));
+        let e = run(&one_stream(events).client(), &request()).0.unwrap_err();
+        assert!(matches!(e.kind(), LlmError::Stream(m) if m.contains("same id or index")), "{e:?}");
+    }
+}
+
+fn fragment_delta(id: Option<&str>, name: Option<&str>, args: &str) -> Value {
+    let mut call = json!({"function": {"arguments": args}});
+    if let Some(id) = id {
+        call["id"] = json!(id);
+    }
+    if let Some(name) = name {
+        call["function"]["name"] = json!(name);
+    }
+    json!({"tool_calls": [call]})
+}
+
+#[test]
+fn a_late_index_with_the_function_name_repeated_continues_the_open_call() {
+    let events = vec![
+        fragment_of(Some("a"), Some("codemode"), ""),
+        chunk(call_fragment(0, None, Some("codemode"), "{\"code\":\"1\"}"), None),
+        chunk(json!({}), Some("tool_calls")),
+    ];
+    let r = run(&one_stream(events).client(), &request()).0.unwrap();
+    assert_eq!(r.tool_uses.len(), 1, "{:?}", r.tool_uses);
+    assert_eq!((r.tool_uses[0].id.as_str(), &r.tool_uses[0].input["code"]), ("a", &json!("1")));
+    assert!(r.tool_uses[0].invalid.is_none());
+    // A different name is another call.
+    let events = vec![
+        fragment_of(Some("a"), Some("codemode"), ""),
+        chunk(call_fragment(0, None, Some("other"), "{}"), None),
+        chunk(json!({}), Some("tool_calls")),
+    ];
+    assert_eq!(run(&one_stream(events).client(), &request()).0.unwrap().tool_uses.len(), 2);
+}
+
+#[test]
+fn the_argument_prefix_of_an_indexed_call_does_not_attach_to_a_complete_one() {
+    let events = vec![
+        fragment_of(Some("a"), Some("codemode"), "{\"code\":\"1\"}"),
+        chunk(call_fragment(1, None, None, "{\"code\":"), None),
+        chunk(call_fragment(1, Some("b"), Some("codemode"), "\"2\"}"), None),
+        chunk(json!({}), Some("tool_calls")),
+    ];
+    let r = run(&one_stream(events).client(), &request()).0.unwrap();
+    let got: Vec<_> = r.tool_uses.iter().map(|t| (t.id.as_str(), t.input["code"].as_str())).collect();
+    assert_eq!(got, [("a", Some("1")), ("b", Some("2"))]);
+}
+
+#[test]
+fn a_finish_reason_alone_is_output_that_was_billed_in_an_unknown_amount() {
+    // Only a finish reason, then the stream breaks before the usage.
+    let mut bytes = data(&[chunk(json!({"role": "assistant"}), Some("length"))]);
+    bytes.extend_from_slice(b"data: {not json\n\n");
+    let reply = Reply::sse(vec![bytes]);
+    let mock = Mock::start(vec![reply, Reply::sse(vec![data(&text_stream(&["again"])), done()])]);
+    let e = run(&mock.client(), &request()).0.unwrap_err();
+    let b = e.billing().expect("an unknown bill");
+    assert_eq!((b.known, b.budget_tokens()), (UsageKnown::NONE, None), "{e:?}");
+    // It was not tried again: the second reply is never asked for.
+    assert_eq!(mock.requests(), 1, "{e:?}");
+    // The finish reason `function_call` with no delta and no usage books the same.
+    let e =
+        run(&one_stream(vec![chunk(json!({}), Some("function_call"))]).client(), &request()).0.unwrap_err();
+    assert_eq!(e.billings().len(), 1, "{e:?}");
+    // A retryable overload after the finish reason is a failed call, not a call to repeat.
+    let events =
+        vec![chunk(json!({}), Some("tool_calls")), json!({"error": {"message": "overloaded", "code": 503}})];
+    let mock = Mock::start(vec![
+        Reply::sse(vec![data(&events)]),
+        Reply::sse(vec![
+            data(&[
+                fragment_of(Some("a"), Some("codemode"), "{\"code\":\"1\"}"),
+                chunk(json!({}), Some("tool_calls")),
+            ]),
+            done(),
+        ]),
+    ]);
+    let e = run(&mock.client(), &request()).0.unwrap_err();
+    assert_eq!(mock.requests(), 1, "{e:?}");
+    assert_eq!(e.billings().len(), 1, "{e:?}");
+}
+
+const HEURISTIC: &str = "ABC-review-secret-qwertyuiop";
+const SUPERSEDED: &str = "ABC-superseded-env-asdfghjkl";
+const STANDALONE: &str = "standalone-heuristic-value-01";
+
+/// The configured set: a handover value (installed once), an environment credential that the
+/// handover supersedes (same name), and secret-looking variables nobody configured as credentials.
+fn configure_everything() {
+    let bytes = format!("OPENROUTER_API_KEY={OTHER}\0");
+    let _ = ader_credentials::install(ader_credentials::Handover::parse(bytes.as_bytes()).unwrap());
+    std::env::set_var("OPENROUTER_API_KEY", SUPERSEDED);
+    std::env::set_var("REVIEW_TOKEN_R8", HEURISTIC);
+    std::env::set_var("REVIEW_SECRET_R8", STANDALONE);
+}
+
+#[test]
+fn heuristic_and_superseded_secrets_are_masked_in_provider_errors_even_at_the_cut() {
+    configure_everything();
+    let client = |mock: &Mock| OpenAi::new(OpenAiFlavor::OpenAi, mock.url.clone(), Some(ACTIVE.into()));
+    let leaked = |e: &LlmError| {
+        let text = format!("{e} | {e:?}");
+        ["review-secret", "qwertyuiop", "superseded", "asdfghjkl", "standalone-heur", "second-key"]
+            .into_iter()
+            .find(|w| text.contains(w))
+            .map(|w| format!("{w}: {text}"))
+    };
+    for other in [HEURISTIC, SUPERSEDED] {
+        let echoed = format!("bad credential {}{}", ACTIVE, &other[3..]);
+        let mock = Mock::start(vec![Reply::error(400, json!({"error": {"message": echoed}}))]);
+        let e = run(&client(&mock), &request()).0.unwrap_err();
+        assert_eq!(leaked(&e), None);
+        let mock = one_stream(vec![json!({"error": {"message": echoed, "code": 400}})]);
+        let e = run(&client(&mock), &request()).0.unwrap_err();
+        assert_eq!(leaked(&e), None);
+    }
+    // A plain body cut at 500 characters in the middle of a secret keeps no prefix of it.
+    let mut reply = Reply::error(400, json!(null));
+    reply.chunks = vec![format!("{}{STANDALONE} tail", "x".repeat(500 - 15)).into_bytes()];
+    let mock = Mock::start(vec![reply]);
+    let e = run(&client(&mock), &request()).0.unwrap_err();
+    assert_eq!(leaked(&e), None);
+}
