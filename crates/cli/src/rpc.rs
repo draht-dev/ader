@@ -284,16 +284,16 @@ fn run_task(
 }
 
 /// The `task_end` for a task thread that panicked. Whatever the task billed before that is not
-/// known, so its usage is null, not a measured zero.
+/// known: its counters and usage are null, not a measured zero (a script may have ended before).
 fn lost_task_end() -> Value {
     events::line(
         "task_end",
         json!({
             "exit": "error",
             "exit_code": 1,
-            "turns": 0,
-            "scripts": 0,
-            "scripts_failed": 0,
+            "turns": null,
+            "scripts": null,
+            "scripts_failed": null,
             "usage": events::usage_json(&Usage::default(), UsageKnown::NONE),
             "cost_usd": null,
             "cache_hit_rate": null,
@@ -582,6 +582,10 @@ mod tests {
     fn a_task_that_panicked_ends_with_unknown_usage_not_zero() {
         let end = lost_task_end();
         assert_eq!((end["type"].clone(), end["exit"].clone()), (json!("task_end"), json!("error")));
+        assert_eq!(
+            (&end["turns"], &end["scripts"], &end["scripts_failed"]),
+            (&Value::Null, &Value::Null, &Value::Null)
+        );
         assert_eq!(
             end["usage"],
             json!({"input": null, "output": null, "cache_read": null, "cache_write": null})

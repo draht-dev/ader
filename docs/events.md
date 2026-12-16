@@ -34,7 +34,7 @@ answer streams), per script a `script_start`, its `host_call`s, a `script_end`, 
 | `warning` | `message` | A problem that does not stop the task (session log or audit log cannot be written). |
 | `final_answer` | `text` | The model's final answer (also for tasks that end in an error, if there is partial text). Not sent when empty or only whitespace. |
 | `error` | `message`, `exit_code` | The task failed (`exit_code` is the task's), or, in json mode, ader could not start (config error, missing credential, unknown provider, empty task) and `exit_code` is the process exit code. |
-| `task_end` | `exit` (`ok`, `error`, `budget_exceeded`, `cancelled`), `exit_code`, `turns`, `scripts`, `scripts_failed`, `usage` (totals; a field is `null` when any response left it unknown), `cost_usd`, `cache_hit_rate`, `session` (path or null), `error` | Last event of a task. |
+| `task_end` | `exit` (`ok`, `error`, `budget_exceeded`, `cancelled`), `exit_code`, `turns`, `scripts`, `scripts_failed` (these three are `null` only when the task thread panicked), `usage` (totals; a field is `null` when any response left it unknown), `cost_usd`, `cache_hit_rate`, `session` (path or null), `error` | Last event of a task. |
 
 Notes:
 
@@ -143,4 +143,4 @@ Framing, `id` correlation, the `response` record (`command`, `success`, `data`, 
 - `abort` answers `{"aborted": ...}` data; draht answers without data.
 - A prompt is an independent task; draht continues the session.
 
-If a task thread fails unexpectedly, the client gets an `error` event and a `task_end` with exit `error`, `turns`, `scripts` and `scripts_failed` zero, and `usage` null in every field (what the task billed before it failed is not known).
+If a task thread fails unexpectedly, the client gets an `error` event and a `task_end` with exit `error`, `turns`, `scripts`, `scripts_failed` and every `usage` field null (what the task did and billed before it failed is not known).
