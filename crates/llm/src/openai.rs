@@ -338,6 +338,12 @@ struct Accumulator {
     /// The server used the deprecated `function_call`. The turn fails, but only once the stream is
     /// read to its end, so that the usage chunk after it is still booked.
     legacy_call: bool,
+    /// A `tool_calls` value that is not an array arrived: output of some kind, in a shape that
+    /// cannot be read. It counts as output for billing and retry, and fails the turn.
+    unreadable: bool,
+    /// The server contradicted itself in a way that makes the turn unusable (two entries for the
+    /// one choice in one chunk). The turn fails at the end of the stream, after the usage.
+    contradiction: Option<String>,
 }
 
 impl Accumulator {
@@ -355,6 +361,7 @@ impl Accumulator {
             && self.reasoning_details.is_empty()
             && !self.reasoned
             && !self.legacy_call
+            && !self.unreadable
             && self.finish.is_none())
     }
 
@@ -405,11 +412,29 @@ impl Accumulator {
                 return Err(LlmError::Stream("malformed stream chunk: `choices` is not an array".into()))
             }
         };
-        // One completion is requested; a server that returns more gets only the first read.
-        let Some(choice) = choices.iter().find(|c| c.get("index").and_then(Value::as_u64).unwrap_or(0) == 0)
-        else {
-            return Ok(());
-        };
+        // One completion is requested, so only choice 0 is read (the others are another completion that
+        // nothing asked for). Two entries for it in one chunk contradict each other: each is read, in
+        // order, so what they carry is booked, and the turn fails at its end.
+        let mut mine = choices.iter().filter(|c| c.get("index").and_then(Value::as_u64).unwrap_or(0) == 0);
+        let mut first_error = None;
+        let mut entries = 0;
+        for choice in mine.by_ref() {
+            entries += 1;
+            if let Err(e) = self.take_entry(choice, sink) {
+                first_error.get_or_insert(e);
+            }
+        }
+        if entries > 1 {
+            self.contradiction
+                .get_or_insert_with(|| "the server sent two entries for one choice in one chunk".into());
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    fn take_entry(&mut self, choice: &Value, sink: &mut Sink<'_>) -> Result<(), LlmError> {
+        // A malformed `tool_calls` is reported only after the rest of the entry (its finish_reason) is
+        // booked: the error must not look like one that came before any output.
+        let mut shape = Ok(());
         if let Some(delta) = choice.get("delta").filter(|d| d.is_object()) {
             if let Some(t) = delta.get("content").and_then(Value::as_str).filter(|t| !t.is_empty()) {
                 self.text.push_str(t);
@@ -440,9 +465,9 @@ impl Accumulator {
                     }
                 }
                 Some(_) => {
-                    return Err(LlmError::Stream(
-                        "malformed stream chunk: `tool_calls` is not an array".into(),
-                    ))
+                    self.unreadable = true;
+                    shape =
+                        Err(LlmError::Stream("malformed stream chunk: `tool_calls` is not an array".into()));
                 }
             }
         }
@@ -462,7 +487,7 @@ impl Accumulator {
                 _ => self.finish = Some(reason.to_owned()),
             }
         }
-        Ok(())
+        shape
     }
 
     /// A reasoning block arrives in fragments that share an `index` and `type`; their text
@@ -560,6 +585,9 @@ impl Accumulator {
         if let Some(conflict) = self.finish_conflict.take() {
             return Err(LlmError::Stream(conflict));
         }
+        if let Some(contradiction) = self.contradiction.take() {
+            return Err(LlmError::Stream(contradiction));
+        }
         let Some(finish) = self.finish.clone() else {
             return Err(LlmError::Stream("stream ended without finish_reason".into()));
         };
@@ -647,19 +675,31 @@ impl Accumulator {
 /// sends as null) is kept, and of two numbers the larger is kept: the usage of a stream can arrive
 /// in pieces, an interim count and then a final one, and what was billed is never less than any
 /// count the server reported.
+///
+/// Every value is merged on its own: a count that is not a valid one (a fraction, a string, a
+/// negative number) never replaces a valid count, so a bad `total_tokens` beside a good breakdown
+/// loses neither. `money` fields (`cost`, `cost_details`) are valid as any finite number.
 fn merge_usage(into: &mut Value, more: &Value) {
-    match (into, more) {
+    merge_usage_at(into, more, false);
+}
+
+fn merge_usage_at(into: &mut Value, more: &Value, money: bool) {
+    let valid = |v: &Value| match v {
+        Value::Number(n) => n.as_u64().is_some() || (money && n.as_f64().is_some_and(f64::is_finite)),
+        _ => false,
+    };
+    match (&mut *into, more) {
         (Value::Object(into), Value::Object(more)) => {
             for (k, v) in more.iter().filter(|(_, v)| !v.is_null()) {
                 match into.get_mut(k) {
-                    Some(old) => merge_usage(old, v),
+                    Some(old) => merge_usage_at(old, v, money || k.starts_with("cost")),
                     None => {
                         into.insert(k.clone(), v.clone());
                     }
                 }
             }
         }
-        (Value::Number(old), Value::Number(new)) => {
+        (Value::Number(old), Value::Number(new)) if valid(&Value::Number(old.clone())) && valid(more) => {
             let larger = match (old.as_u64(), new.as_u64()) {
                 (Some(a), Some(b)) => b > a,
                 _ => new.as_f64() > old.as_f64(),
@@ -668,7 +708,12 @@ fn merge_usage(into: &mut Value, more: &Value) {
                 *old = new.clone();
             }
         }
-        (into, more) => *into = more.clone(),
+        // A valid value (or an object of them) stays against an invalid one; anything else gives way.
+        (old, new) => {
+            if new.is_object() || valid(new) || !(valid(old) || old.is_object()) {
+                *old = new.clone();
+            }
+        }
     }
 }
 

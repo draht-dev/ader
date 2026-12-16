@@ -1785,3 +1785,93 @@ fn an_error_body_cut_at_the_capture_limit_is_an_unknown_bill_and_is_not_retried(
     let e = run(&mock.client(), &request()).0.unwrap_err();
     assert_eq!(mock.requests(), 3, "{e:?}");
 }
+
+/// A turn that ends in a tool call with the given usage chunks, and the same stream cut by an overload
+/// error: what each one books, against an allowance of 150 tokens.
+fn usage_in_both_variants(usages: &[Value]) -> (Option<u64>, usize) {
+    let mut ev =
+        vec![chunk(call_fragment(0, Some("a"), Some("codemode"), "{\"code\":\"42\"}"), Some("tool_calls"))];
+    ev.extend(usages.iter().cloned().map(usage_chunk));
+    let r = run(&one_stream(ev).client(), &request()).0.unwrap();
+    let booked = r.billing().budget_tokens();
+    let mut ev = vec![chunk(json!({}), None)];
+    ev.extend(usages.iter().cloned().map(usage_chunk));
+    ev.push(json!({"error": {"message": "overloaded", "code": 503}}));
+    let mock = Mock::start(vec![Reply::sse(vec![data(&ev)]), Reply::sse(vec![data(&text_stream(&["ok"]))])]);
+    let mut req = request();
+    req.token_allowance = Some(150);
+    let _ = run(&mock.client(), &req);
+    (booked, mock.requests())
+}
+
+#[test]
+fn an_invalid_count_never_replaces_a_valid_one() {
+    let parts = json!({"prompt_tokens": 70, "completion_tokens": 50});
+    let with_total = |total: Value| {
+        let mut p = parts.clone();
+        p["total_tokens"] = total;
+        p
+    };
+    for bad in [json!(220.5), json!("220"), json!(-1), json!(true)] {
+        for usages in [
+            vec![json!({"total_tokens": 220}), with_total(bad.clone())],
+            vec![with_total(bad.clone()), json!({"total_tokens": 220})],
+        ] {
+            // 220 was billed: more than the 150 left, so no retry.
+            assert_eq!(usage_in_both_variants(&usages), (Some(220), 1), "{usages:?}");
+        }
+    }
+}
+
+#[test]
+fn two_entries_for_one_choice_in_a_chunk_fail_the_turn_and_run_nothing() {
+    let call = |id: &str, code: &str| json!({"index": 0, "id": id, "function": {"name": "codemode", "arguments": code}});
+    let entry =
+        |delta: Value, finish: Option<&str>| json!({"index": 0, "delta": delta, "finish_reason": finish});
+    let usage = usage_chunk(json!({"prompt_tokens": 200, "completion_tokens": 20}));
+    for choices in [
+        // Contradictory complete calls.
+        vec![
+            entry(json!({"tool_calls": [call("a", "{\"code\":\"42\"}")]}), None),
+            entry(json!({"tool_calls": [call("c", "{\"code\":\"44\"}")]}), Some("tool_calls")),
+        ],
+        // The finish_reason, then a call in the second entry.
+        vec![
+            entry(json!({}), Some("stop")),
+            entry(json!({"tool_calls": [call("c", "{\"code\":\"44\"}")]}), None),
+        ],
+    ] {
+        let first = json!({"id": "x", "choices": choices});
+        let r = run(&one_stream(vec![first, usage.clone()]).client(), &request()).0;
+        let e = r.expect_err("the turn must fail, not run a call");
+        assert_eq!(e.billing().expect("billed").budget_tokens(), Some(220), "{e:?}");
+    }
+}
+
+#[test]
+fn two_complete_objects_in_one_call_are_refused_whatever_serde_can_hold() {
+    let deep = format!("{}{}", "[".repeat(400), "]".repeat(400));
+    for first in ["{\"x\":1e999999}".to_owned(), deep, "{\"x\":123456789012345678901234567890e5}".to_owned()]
+    {
+        let ev = vec![
+            chunk(call_fragment(0, Some("a"), Some("codemode"), &first), None),
+            chunk(call_fragment(0, None, None, "{\"code\":\"43\"}"), None),
+            chunk(call_fragment(1, Some("c"), Some("codemode"), "{\"code\":\"44\"}"), Some("tool_calls")),
+        ];
+        let r = run(&one_stream(ev).client(), &request()).0;
+        assert!(r.is_err(), "no call may run: {:?}", r.map(|r| r.tool_uses.len()));
+    }
+}
+
+#[test]
+fn a_malformed_tool_calls_beside_a_finish_and_an_overload_error_is_not_retried() {
+    for finish in [Some("stop"), None] {
+        let mut bad = chunk(json!({"tool_calls": {"index": 0}}), finish);
+        bad["error"] = json!({"message": "overloaded", "code": 503});
+        let mock =
+            Mock::start(vec![Reply::sse(vec![data(&[bad])]), Reply::sse(vec![data(&text_stream(&["ok"]))])]);
+        let r = run(&mock.client(), &request()).0;
+        assert!(r.is_err());
+        assert_eq!(mock.requests(), 1, "a retry could run the call twice (finish {finish:?})");
+    }
+}

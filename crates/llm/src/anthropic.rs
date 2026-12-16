@@ -492,12 +492,13 @@ fn append(block: &mut Value, key: &str, extra: &str) {
     }
 }
 
-/// Later values win; fields absent from an event keep their earlier value. `seen` records the
-/// counts that arrived.
+/// Per field, the largest count any event reported (what was billed is never less than a count the
+/// server reported, and a later event may carry a smaller interim one); fields absent from an event
+/// keep their earlier value. `seen` records the counts that arrived.
 fn merge_usage(usage: &mut Usage, seen: &mut UsageKnown, u: &Value) {
     let set = |key: &str, slot: &mut u64, seen: &mut bool| {
         if let Some(n) = u.get(key).and_then(Value::as_u64) {
-            *slot = n;
+            *slot = if *seen { (*slot).max(n) } else { n };
             *seen = true;
         }
     };
@@ -517,12 +518,17 @@ fn billing_of(usage: Usage, seen: UsageKnown) -> Billing {
 fn event_usage(v: &Value) -> Option<&Value> {
     // Each place is checked for an object before one is preferred: `"usage": null` beside a real
     // `error.usage` is no reason to lose the bill.
-    // And `"usage": {}` has no count to bill: the first object with a count is the one.
+    // And an object with no count ader knows (`{}`, or only a field it does not read) has nothing to
+    // bill: the first one with a usable count is the one.
     [v.get("usage"), v.pointer("/error/usage")]
         .into_iter()
         .flatten()
-        .find(|u| u.as_object().is_some_and(|o| o.values().any(Value::is_number)))
+        .find(|u| COUNT_FIELDS.iter().any(|k| u.get(*k).and_then(Value::as_u64).is_some()))
 }
+
+/// The usage fields that [`merge_usage`] reads.
+const COUNT_FIELDS: [&str; 4] =
+    ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"];
 
 fn cache_control() -> Value {
     json!({"type": "ephemeral"})
