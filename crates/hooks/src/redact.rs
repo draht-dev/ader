@@ -92,10 +92,8 @@ impl Redactor {
         let mut hits: Vec<Range<usize>> = Vec::new();
         for secret in &self.secrets {
             let needle = secret.as_bytes();
-            for (at, candidate) in window.windows(needle.len()).enumerate() {
-                if candidate == needle {
-                    hits.push(at..at + needle.len());
-                }
+            for at in occurrences(window, needle) {
+                hits.push(at..at + needle.len());
             }
         }
         hits.sort_by_key(|r| r.start);
@@ -145,9 +143,9 @@ impl Redactor {
         let mut hits: Vec<Range<usize>> = Vec::new();
         for secret in &self.secrets {
             let needle = secret.as_bytes();
-            for (at, candidate) in window.windows(needle.len()).enumerate() {
+            for at in occurrences(window, needle) {
                 let (start, end) = (at.max(part.start), (at + needle.len()).min(part.end));
-                if start < end && candidate == needle {
+                if start < end {
                     hits.push(start..end);
                 }
             }
@@ -313,6 +311,27 @@ impl ByteMasker {
         let head = std::mem::replace(&mut self.pending, rest);
         self.redactor.redact_part(&head, 0..head.len()).unwrap_or(head)
     }
+}
+
+/// Every start of `needle` in `window`, overlapping ones included. Skips to the next byte equal to the
+/// needle's first one before comparing, so the long output of a program (the spill path masks up to
+/// 64 MiB per call) is not compared at every offset for every secret.
+fn occurrences<'a>(window: &'a [u8], needle: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
+    let (first, last_start) = match needle.first() {
+        Some(&b) if window.len() >= needle.len() => (b, window.len() - needle.len()),
+        _ => (0, usize::MAX),
+    };
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        while last_start != usize::MAX && from <= last_start {
+            let at = from + window[from..=last_start].iter().position(|&b| b == first)?;
+            from = at + 1;
+            if &window[at..at + needle.len()] == needle {
+                return Some(at);
+            }
+        }
+        None
+    })
 }
 
 /// `Number.prototype.toString()` of a finite double: the shortest digits that round-trip, plain

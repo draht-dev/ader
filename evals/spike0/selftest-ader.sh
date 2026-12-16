@@ -4,6 +4,9 @@
 # and the results row fit together. Says nothing about how a model behaves.
 #   ADER=<binary> ./selftest-ader.sh      (default binary: <repo>/target/release/ader)
 set -uo pipefail
+# Nothing here reads stdin. A socket on it (a launcher's) makes every `bash -c` read the user's bashrc, which rebuilds PATH and LANG
+# under the checks that start bash from an empty environment.
+exec < /dev/null
 KIT="$(cd "$(dirname "$0")" && pwd)"; export KIT
 export ADER="${ADER:-$KIT/../../target/release/ader}"
 . "$KIT/lib/provider-env.sh"
