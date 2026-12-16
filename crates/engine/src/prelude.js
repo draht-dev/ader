@@ -75,7 +75,14 @@
 	// Object.prototype would otherwise make the assignments throw. Whatever still fails rejects
 	// this one promise with a plain error, so one call cannot break the settlement of others.
 	function own(target, key, value, enumerable) {
-		defineProperty(target, key, { value, writable: true, configurable: true, enumerable });
+		// A descriptor without a prototype: an inherited `get` or `set` (from a script that added
+		// one to Object.prototype) would otherwise turn it into an invalid accessor descriptor.
+		const descriptor = create(null);
+		descriptor.value = value;
+		descriptor.writable = true;
+		descriptor.configurable = true;
+		descriptor.enumerable = enumerable;
+		defineProperty(target, key, descriptor);
 	}
 
 	function settle(id, replyJson) {

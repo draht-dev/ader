@@ -69,8 +69,10 @@ pub enum Event {
         index: u32,
         call: HostCall,
     },
-    /// The reporting of a script's host calls stopped at the cap: the calls after `last_seq` (the
-    /// `seq` of the last one reported) are not reported, though they are enforced and audited.
+    /// The reporting of a script's host calls stopped at the cap: calls that finished after the
+    /// last one reported (its `seq` is `last_seq`) are not reported, though they are enforced and
+    /// audited. Events are in completion order, so `last_seq` is a place in the stream, not a
+    /// bound on the invocation numbers that were reported.
     EventsTruncated {
         index: u32,
         last_seq: serde_json::Value,

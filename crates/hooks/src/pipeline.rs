@@ -437,7 +437,8 @@ impl Drop for Pipeline {
                 )
             });
             if !written {
-                eprintln!("ader: cleaning up the task's output files: {problem}");
+                // Not `eprintln!`: that panics when stderr fails, and this runs in `Drop`.
+                let _ = writeln!(std::io::stderr(), "ader: cleaning up the task's output files: {problem}");
             }
         }
     }

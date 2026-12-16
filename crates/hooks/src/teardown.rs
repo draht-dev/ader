@@ -164,21 +164,46 @@ enum Refused {
     Os(Errno),
     /// On another device or behind a mount point.
     Elsewhere,
+    /// Not the directory the task made.
+    Replaced,
+}
+
+/// Device and inode of what `fd` refers to.
+type Ident = (u64, u64);
+
+#[allow(clippy::unnecessary_cast)]
+fn ident(fd: &OwnedFd) -> rustix::io::Result<Ident> {
+    let stat = fstat(fd)?;
+    Ok((stat.st_dev as u64, stat.st_ino as u64))
+}
+
+/// `Ok` when `expect` is none or names what `fd` is.
+fn is_expected(fd: &OwnedFd, expect: Option<Ident>) -> Result<(), Refused> {
+    match expect {
+        None => Ok(()),
+        Some(want) => match ident(fd) {
+            Ok(have) if have == want => Ok(()),
+            Ok(_) => Err(Refused::Replaced),
+            Err(e) => Err(Refused::Os(e)),
+        },
+    }
 }
 
 /// Opens the directory `name` in `parent` and checks, on the opened descriptor, that it lies
 /// where the project root does. A directory the owner cannot open is pinned with `O_PATH`,
 /// checked the same way, and only then given owner access.
-fn open_dir(parent: &OwnedFd, name: &CStr, home: Place) -> Result<OwnedFd, Refused> {
+/// With `expect`, it must also be that very directory (device and inode), checked before anything
+/// is changed.
+fn open_dir(parent: &OwnedFd, name: &CStr, home: Place, expect: Option<Ident>) -> Result<OwnedFd, Refused> {
     let checked = |fd: OwnedFd| match look(&fd, c"") {
-        Ok(seen) if seen.place == home => Ok(fd),
+        Ok(seen) if seen.place == home => is_expected(&fd, expect).map(|()| fd),
         Ok(_) => Err(Refused::Elsewhere),
         Err(e) => Err(Refused::Os(e)),
     };
     match openat(parent, name, dir_flags(), Mode::empty()) {
         Ok(fd) => checked(fd),
         Err(Errno::ACCESS) => {
-            open_up(parent, name, home)?;
+            open_up(parent, name, home, expect)?;
             checked(openat(parent, name, dir_flags(), Mode::empty()).map_err(Refused::Os)?)
         }
         Err(e) => Err(Refused::Os(e)),
@@ -190,7 +215,12 @@ fn open_dir(parent: &OwnedFd, name: &CStr, home: Place) -> Result<OwnedFd, Refus
 /// one line each. The task directory exists whenever this runs, so a link, a missing directory
 /// or another file system anywhere on the way is reported too: whatever the task wrote is still
 /// there.
-pub fn remove_task_dir(root: &OwnedFd, task_name: &OsStr, redact: &dyn Fn(&str) -> String) -> Vec<String> {
+pub fn remove_task_dir(
+    root: &OwnedFd,
+    task_name: &OsStr,
+    held: &OwnedFd,
+    redact: &dyn Fn(&str) -> String,
+) -> Vec<String> {
     let mut problems = Vec::new();
     step("root");
     let Ok(home) = look(root, c"").map(|seen| seen.place) else {
@@ -208,13 +238,19 @@ pub fn remove_task_dir(root: &OwnedFd, task_name: &OsStr, redact: &dyn Fn(&str) 
     for (i, name) in names.iter().enumerate() {
         shown.push(OsStr::from_bytes(name.to_bytes()));
         let parent = chain.last().unwrap_or(root);
-        match open_dir(parent, name, home) {
+        // The last one must be the directory the task made, not another that took its name.
+        let expect = if i == 2 { ident(held).ok() } else { None };
+        match open_dir(parent, name, home, expect) {
             Ok(fd) => chain.push(fd),
             Err(Refused::Elsewhere) => {
                 problems.push(format!(
                     "{} is on another file system or a mount point; left alone",
                     cx.show(&shown)
                 ));
+                return problems;
+            }
+            Err(Refused::Replaced) => {
+                problems.push(format!("{} is not the directory the task made; left alone", cx.show(&shown)));
                 return problems;
             }
             Err(Refused::Os(e)) if not_a_directory(e) => {
@@ -306,7 +342,7 @@ fn remove_entry(
         problems.push(format!("{} is nested more than {MAX_DEPTH} levels deep; left alone", cx.show(shown)));
         return false;
     }
-    match open_dir(dir, name, cx.home) {
+    match open_dir(dir, name, cx.home, None) {
         Ok(child) => {
             let complete = empty_dir(&child, cx, shown, depth + 1, problems);
             drop(child);
@@ -317,6 +353,7 @@ fn remove_entry(
                 .push(format!("{} is on another file system or a mount point; left alone", cx.show(shown)));
             false
         }
+        Err(Refused::Replaced) => false,
         // Swapped for a link or a file since it was looked at: removed as what it is now.
         Err(Refused::Os(Errno::LOOP | Errno::NOTDIR)) => {
             remove_unless_gone(dir, cx, name, AtFlags::empty(), shown, problems)
@@ -335,7 +372,7 @@ fn remove_entry(
 /// exactly that inode: `chmod` by name could be redirected by a swap, and `fchmod` does not work
 /// on an `O_PATH` descriptor.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn open_up(parent: &OwnedFd, name: &CStr, home: Place) -> Result<(), Refused> {
+fn open_up(parent: &OwnedFd, name: &CStr, home: Place, expect: Option<Ident>) -> Result<(), Refused> {
     use std::os::fd::AsRawFd;
 
     use rustix::fs::{chmodat, CWD};
@@ -355,6 +392,7 @@ fn open_up(parent: &OwnedFd, name: &CStr, home: Place) -> Result<(), Refused> {
         Ok(_) => return Err(Refused::Elsewhere),
         Err(e) => return Err(Refused::Os(e)),
     }
+    is_expected(&pinned, expect)?;
     let mode = fstat(&pinned).map_err(Refused::Os)?.st_mode & 0o7777;
     chmodat(
         CWD,
@@ -368,7 +406,7 @@ fn open_up(parent: &OwnedFd, name: &CStr, home: Place) -> Result<(), Refused> {
 /// Without `O_PATH` there is no way to change a directory's mode that cannot be redirected, so a
 /// directory the owner cannot open stays as it is and is reported as not openable.
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn open_up(_parent: &OwnedFd, _name: &CStr, _home: Place) -> Result<(), Refused> {
+fn open_up(_parent: &OwnedFd, _name: &CStr, _home: Place, _expect: Option<Ident>) -> Result<(), Refused> {
     Err(Refused::Os(Errno::ACCESS))
 }
 

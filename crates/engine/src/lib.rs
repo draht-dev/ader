@@ -49,6 +49,10 @@ pub trait Host: Send + Sync {
     /// A call the script made was refused by the engine before it reached the host (too many calls
     /// waiting). Report it as a refused call with the number taken for it; the script has already
     /// got the error. Called in the order of the calls, with their numbers. Default: nothing.
+    ///
+    /// Reports wait in a queue of 256; a script that goes on calling while the host is slow here
+    /// waits (until its deadline or the cancel flag) instead of growing the queue, and no report
+    /// is dropped. A function name over 256 bytes is cut in the report.
     fn call_refused(&self, _function: &str, _seq: Option<u64>, _reason: &str) {}
 }
 

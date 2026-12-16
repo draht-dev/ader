@@ -201,7 +201,8 @@ impl ToolHost {
             catalog,
             disabled: Mutex::new(BTreeSet::new()),
             providers: BTreeMap::new(),
-            lock: ProjectLock::for_root(&project_root),
+            // The root the sandbox resolved, so two hosts for one project cannot end up with two locks.
+            lock: ProjectLock::for_root(&root),
             confinement: SandboxRuntime::new(
                 config.sandbox.backend,
                 root,
@@ -352,10 +353,16 @@ impl ToolHost {
             "fs.write" | "fs.remove" | "fs.rename" | "exec" => ProjectAccess::Write,
             _ => ProjectAccess::None,
         };
-        let _held = self.hold(access, ctx).map_err(|why| refusal(function, why))?;
+        // A refusal is a call that did not run, and is audited like one.
+        let refuse = |why| {
+            let error = refusal(function, why);
+            self.call_refused(function, ctx.seq, &error.message);
+            error
+        };
+        let _held = self.hold(access, ctx).map_err(refuse)?;
         // The wait may have used up the time: a body must not start after the deadline or a cancel.
         if let Some(why) = lock_refusal(ctx) {
-            return Err(refusal(function, why));
+            return Err(refuse(why));
         }
         run()
     }
@@ -664,32 +671,23 @@ mod tests {
         let ctx = CallContext::new(Instant::now() + Duration::from_secs(30), &cancel);
         let (paused, at_pause) = mpsc::channel::<()>();
         let (resume, resumed) = mpsc::channel::<()>();
-        let resumed = std::sync::Mutex::new(resumed);
         let (go, going) = mpsc::channel::<()>();
         let going = std::sync::Mutex::new(going);
         let (renamed, rename_done) = mpsc::channel::<()>();
         let write_args = json!({"path": "live/data/note", "content": "note"});
+        // The write itself goes through the public `call`, which must take the lock; the hook
+        // pauses it once, between its budget and its body, and lets every later call through.
+        let first = std::sync::atomic::AtomicBool::new(true);
+        let (paused, resumed) = (std::sync::Mutex::new(paused), std::sync::Mutex::new(resumed));
+        *host.after_budget.lock().unwrap() = Some(Box::new(move || {
+            if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                paused.lock().unwrap().send(()).unwrap();
+                resumed.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+        }));
 
         std::thread::scope(|scope| {
-            let writer = scope.spawn(|| {
-                host.locked("fs.write", &ctx, || {
-                    host.pipeline.run(
-                        &Call { function: "fs.write", log_args: json!({}), truncate: &[] },
-                        || fs::write_policy(&host.sandbox, &write_args),
-                        |r| {
-                            fs::write_budget(host.limit, r)?;
-                            paused.send(()).unwrap();
-                            resumed.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
-                            Ok(())
-                        },
-                        |r| {
-                            // The policy must still hold when the body runs.
-                            fs::write_policy(&host.sandbox, &write_args)?;
-                            fs::write_body(r)
-                        },
-                    )
-                })
-            });
+            let writer = scope.spawn(|| host.call("fs.write", write_args.clone(), &ctx));
             let renamer = scope.spawn(|| {
                 going.lock().unwrap().recv().unwrap();
                 let result = host.call("fs.rename", json!({"from": "staging", "to": "live"}), &ctx);
@@ -730,6 +728,41 @@ mod tests {
         assert!(error.message.contains("cancelled while it waited"), "{error:?}");
     }
 
+    /// A call the project lock refused did not run, and the audit log says so: one line each, with
+    /// the numbers the calls were given.
+    #[test]
+    fn a_call_the_project_lock_refused_is_in_the_audit_log() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = ToolHost::new(dir.path().to_path_buf(), &Config::default(), Redactor::default()).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut ctx = CallContext::new(Instant::now() + Duration::from_millis(100), &cancel);
+        let _held = host.project_lock().exclusive();
+        ctx.seq = Some(7);
+        host.call("fs.list", json!({"path": "."}), &ctx).unwrap_err();
+        ctx.seq = Some(8);
+        host.call("fs.write", json!({"path": "a", "content": "b"}), &ctx).unwrap_err();
+        let log = std::fs::read_to_string(dir.path().join(".ader/audit.jsonl")).unwrap();
+        let lines: Vec<Value> = log.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let seen: Vec<(String, u64, String)> = lines
+            .iter()
+            .map(|l| {
+                (
+                    l["function"].as_str().unwrap().to_owned(),
+                    l["seq"].as_u64().unwrap(),
+                    l["outcome"].to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [("fs.list".into(), 7, "\"error\"".into()), ("fs.write".into(), 8, "\"error\"".into())],
+            "{log}"
+        );
+    }
+
     #[test]
     fn a_cancelled_or_expired_call_writes_nothing_even_with_a_free_lock() {
         use std::sync::atomic::AtomicBool;
@@ -761,10 +794,14 @@ mod tests {
             let host =
                 ToolHost::new(dir.path().to_path_buf(), &Config::default(), Redactor::default()).unwrap();
             let cancel = Arc::new(AtomicBool::new(false));
-            let near = Instant::now() + Duration::from_millis(200);
+            // Far enough that the call reaches the hook first, whatever the machine is doing.
+            let near = Instant::now() + Duration::from_secs(2);
             let deadline = if cancel_comes { Instant::now() + Duration::from_secs(60) } else { near };
             let flag = cancel.clone();
+            let ran = Arc::new(AtomicBool::new(false));
+            let hook_ran = ran.clone();
             *host.after_budget.lock().unwrap() = Some(Box::new(move || {
+                hook_ran.store(true, Ordering::SeqCst);
                 if cancel_comes {
                     flag.store(true, Ordering::SeqCst);
                 } else {
@@ -775,7 +812,12 @@ mod tests {
             }));
             let error =
                 host.call("fs.write", args.clone(), &CallContext::new(deadline, &cancel)).unwrap_err();
-            assert!(error.message.contains("was not started"), "{error:?}");
+            // The refusal of the check after the budget, not one of the wait for the lock.
+            assert!(
+                ran.load(Ordering::SeqCst),
+                "cancel_comes={cancel_comes}: the call never reached the hook"
+            );
+            assert!(error.message.contains("before it could act"), "cancel_comes={cancel_comes}: {error:?}");
             assert!(!dir.path().join("out.txt").exists(), "cancel_comes={cancel_comes}");
         }
     }
@@ -829,11 +871,14 @@ mod tests {
         let first = ToolHost::new(dir.path().to_path_buf(), &Config::default(), Redactor::default()).unwrap();
         let second =
             ToolHost::new(dir.path().to_path_buf(), &Config::default(), Redactor::default()).unwrap();
+        // One lock for the one project, not one per host.
+        assert!(Arc::ptr_eq(&first.lock, &second.lock));
         let cancel = AtomicBool::new(false);
-        let ctx = CallContext::new(Instant::now() + Duration::from_millis(50), &cancel);
         let _held = first.project_lock().exclusive();
+        // A live context that waits for the lock: the refusal is the lock's own, at the deadline.
+        let ctx = CallContext::new(Instant::now() + Duration::from_millis(300), &cancel);
         let error = second.call("fs.list", json!({"path": "."}), &ctx).unwrap_err();
-        assert!(error.message.contains("was not started"), "{error:?}");
+        assert!(error.message.contains("time limit passed while it waited"), "{error:?}");
     }
 
     #[test]

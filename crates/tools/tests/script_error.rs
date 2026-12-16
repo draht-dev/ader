@@ -64,11 +64,17 @@ struct SlowReport {
     release: Mutex<Option<Sender<()>>>,
     report_began: Mutex<Option<Instant>>,
     held_returned: AtomicBool,
+    /// The held call has got as far as the test needs (set by the test, or on entry to the call
+    /// when `marks_entry`); the script waits for it through `gate.entered` before it goes on.
+    entered: AtomicBool,
+    marks_entry: bool,
 }
 
 impl SlowReport {
-    fn new(inner: Arc<ToolHost>, held: &'static str, release: Sender<()>) -> Self {
+    fn new(inner: Arc<ToolHost>, held: &'static str, release: Sender<()>, marks_entry: bool) -> Self {
         Self {
+            entered: AtomicBool::new(false),
+            marks_entry,
             inner,
             held,
             release: Mutex::new(Some(release)),
@@ -97,11 +103,23 @@ impl Host for SlowReport {
     fn functions(&self) -> Vec<String> {
         let mut names = self.inner.functions();
         names.push("gate.done".into());
+        names.push("gate.entered".into());
         names
     }
     fn call(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError> {
+        if function == "gate.entered" {
+            let limit = Instant::now() + Duration::from_secs(30);
+            while !self.entered.load(Ordering::SeqCst) {
+                assert!(Instant::now() < limit, "the held call never got in");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            return Ok(Value::Null);
+        }
         if function != self.held {
             return self.inner.call(function, args, ctx);
+        }
+        if self.marks_entry {
+            self.entered.store(true, Ordering::SeqCst);
         }
         std::thread::scope(|scope| {
             scope.spawn(|| self.watch(ctx));
@@ -144,6 +162,7 @@ fn limits(spill_dir: PathBuf) -> Limits {
 fn script(first: &str) -> String {
     format!(
         "{first}
+         await tools.gate.entered({{}});
          for (let i = 0; i < 18000; i++) {{ try {{ tools.fs.read({{ path: 'absent' }}); }} catch (e) {{}} }}
          try {{ tools.gate.done({{}}); }} catch (e) {{}}
          throw new Error('boom');"
@@ -181,9 +200,13 @@ fn a_provider_held_in_its_budget_does_not_write_after_the_script_threw() {
         .with_catalog(Arc::new(catalog.sanitized(&Redactor::default()).unwrap()))
         .unwrap()
         .with_provider(Source::Code, Arc::new(provider));
-    let host = Arc::new(SlowReport::new(Arc::new(inner), "code.touch", release));
-    // The held call must be in `budget` before the script goes on.
-    let waiter = std::thread::spawn(move || entered.recv_timeout(Duration::from_secs(30)).unwrap());
+    let host = Arc::new(SlowReport::new(Arc::new(inner), "code.touch", release, false));
+    // The held call must be in `budget` before the script goes on: the script waits for this.
+    let seen = host.clone();
+    let waiter = std::thread::spawn(move || {
+        entered.recv_timeout(Duration::from_secs(30)).unwrap();
+        seen.entered.store(true, Ordering::SeqCst);
+    });
     run(host, &script("tools.code.touch({});"));
     waiter.join().unwrap();
     assert!(!dir.path().join("marker").exists(), "the provider wrote after the script had ended");
@@ -196,7 +219,7 @@ fn an_fs_write_waiting_for_the_project_does_not_land_after_the_script_threw() {
         Arc::new(ToolHost::new(dir.path().to_path_buf(), &Config::default(), Redactor::default()).unwrap());
     let (release, release_rx) = channel::<()>();
     let (held, held_rx) = channel::<()>();
-    let host = Arc::new(SlowReport::new(inner.clone(), "fs.write", release));
+    let host = Arc::new(SlowReport::new(inner.clone(), "fs.write", release, true));
     std::thread::scope(|scope| {
         let project = &*inner;
         scope.spawn(move || {

@@ -144,17 +144,22 @@ impl TaskSpills {
     }
 
     fn make_task_dir(&self, root: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
-        let ader = ensure_dir_at(root, STATE_DIR)?;
-        // A fresh state directory gets its `.gitignore`, as `state_dir` does by path.
-        let ignore = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        match openat(&ader, ".gitignore", ignore, Mode::from_raw_mode(0o666)) {
-            Ok(fd) => File::from(fd).write_all(b"*\n")?,
-            Err(rustix::io::Errno::EXIST) => {}
-            Err(e) => return Err(e.into()),
-        }
+        let ader = ensure_state_dir_at(root)?;
         let tmp = ensure_dir_at(&ader, "tmp")?;
+        // Where teardown will not go, nothing is made: it would be left behind.
+        let local = |fd: &OwnedFd| {
+            crate::teardown::same_place(root, fd).then_some(()).ok_or_else(|| {
+                io::Error::other(format!("{STATE_DIR}/tmp is on another file system or a mount point"))
+            })
+        };
+        local(&tmp)?;
         mkdirat(&tmp, name, Mode::from_raw_mode(0o700))?;
-        Ok(openat(&tmp, name, dir_flags(), Mode::empty())?)
+        let task = openat(&tmp, name, dir_flags(), Mode::empty())?;
+        if let Err(e) = local(&task) {
+            let _ = unlinkat(&tmp, name, AtFlags::REMOVEDIR);
+            return Err(e);
+        }
+        Ok(task)
     }
 
     pub fn path(&self) -> io::Result<&Path> {
@@ -182,12 +187,24 @@ impl TaskSpills {
     /// that must not pass unseen.
     pub fn target(&self) -> io::Result<(PathBuf, Arc<OwnedFd>)> {
         let found = self.path().map(|path| path.to_owned()).and_then(|path| match self.dir.get() {
-            Some(Ok(dir)) => Ok((path, dir.fd.clone())),
+            Some(Ok(dir)) => {
+                // The name must still lead to the directory the descriptor is of: a path that names
+                // another one would be shown for files that went elsewhere.
+                let named = fs::symlink_metadata(&path)?;
+                let held = rustix::fs::fstat(&*dir.fd)?;
+                #[allow(clippy::unnecessary_cast)]
+                let same = named.dev() == held.st_dev as u64 && named.ino() == held.st_ino as u64;
+                if same {
+                    Ok((path, dir.fd.clone()))
+                } else {
+                    Err(io::Error::other("the spill directory was replaced"))
+                }
+            }
             _ => Err(io::Error::other("no spill directory")),
         });
         if let Err(e) = &found {
             let mut refused = self.refused.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            refused.get_or_insert_with(|| format!("the task's output could not be kept: {e}"));
+            refused.get_or_insert_with(|| format!("no spill directory was available to this task: {e}"));
         }
         found
     }
@@ -284,7 +301,7 @@ impl TaskSpills {
         }
         let Some(name) = dir.path.file_name() else { return Vec::new() };
         match &self.root_fd {
-            Ok(root) => crate::teardown::remove_task_dir(root, name, redact),
+            Ok(root) => crate::teardown::remove_task_dir(root, name, &dir.fd, redact),
             Err(e) => vec![redact(&e.to_string())],
         }
     }
@@ -295,9 +312,27 @@ impl Drop for TaskSpills {
         // The owner of the task reports what is left through `cleanup` before this; whoever does
         // not has stderr.
         for problem in self.cleanup() {
-            eprintln!("ader: cleaning up the task's output files: {problem}");
+            // A failing stderr must not turn a warning into a panic out of `Drop`.
+            let _ = writeln!(io::stderr(), "ader: cleaning up the task's output files: {problem}");
         }
     }
+}
+
+/// Opens (making it if need be) `.ader` relative to the project root descriptor, on the project's
+/// own file system, with the `.gitignore` a fresh one gets so ader's files never show up as changes
+/// in the user's repository. Nothing is resolved by path.
+pub(crate) fn ensure_state_dir_at(root: &OwnedFd) -> io::Result<OwnedFd> {
+    let ader = ensure_dir_at(root, STATE_DIR)?;
+    if !crate::teardown::same_place(root, &ader) {
+        return Err(io::Error::other(format!("{STATE_DIR} is on another file system or a mount point")));
+    }
+    let ignore = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match openat(&ader, ".gitignore", ignore, Mode::from_raw_mode(0o666)) {
+        Ok(fd) => File::from(fd).write_all(b"*\n")?,
+        Err(rustix::io::Errno::EXIST) => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(ader)
 }
 
 fn dir_flags() -> OFlags {

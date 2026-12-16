@@ -654,12 +654,14 @@ fn cancel_flag_stops_an_endless_loop() {
     let host = Arc::new(Fake::default());
     let outcome = std::thread::scope(|scope| {
         scope.spawn(|| {
-            // The script has output 'begin' and is about to loop once its call is seen.
-            wait_for_calls(&host, 1);
+            // The loop starts a host call per round without awaiting it: calls seen after the
+            // first one were made by the loop, so JavaScript is inside it when the flag is set.
+            wait_for_calls(&host, 4);
             cancel.store(true, Ordering::SeqCst);
         });
         QuickJs.run(
-            "text('begin'); await tools.fs.read({ path: 'a' }); while (true) {}",
+            "text('begin'); await tools.fs.read({ path: 'a' });
+             while (true) { try { tools.sleep({ ms: 0 }); } catch (e) {} }",
             host.clone(),
             &limits,
             &mut Store::new(),
@@ -1220,6 +1222,8 @@ struct Gauge {
     started: AtomicUsize,
     finished: AtomicUsize,
     saw_stop: AtomicUsize,
+    /// The call named `fast` has finished.
+    fast_done: AtomicBool,
     /// Calls that reached `meet`, and the condition variable that wakes them.
     met: Mutex<usize>,
     meeting: Condvar,
@@ -1243,7 +1247,19 @@ impl Host for Gauge {
         self.peak.fetch_max(now, Ordering::SeqCst);
         let result = match function {
             "sleep" => {
+                // A call marked `after_fast` finishes only after the call named `fast` has: the
+                // completion order is the reverse of the order the script awaits in.
+                let watchdog = Instant::now() + Duration::from_secs(10);
+                while args["after_fast"] == true
+                    && !self.fast_done.load(Ordering::SeqCst)
+                    && Instant::now() < watchdog
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 std::thread::sleep(Duration::from_millis(args["ms"].as_u64().unwrap_or(0)));
+                if args["n"] == "fast" {
+                    self.fast_done.store(true, Ordering::SeqCst);
+                }
                 Ok(json!({ "n": args["n"] }))
             }
             // Returns once `n` calls of its group are inside at the same time; a watchdog turns a
@@ -1309,7 +1325,7 @@ fn promise_all_overlaps_host_calls_and_keeps_each_result() {
 #[test]
 fn results_follow_the_promises_not_the_finishing_order() {
     let (outcome, _, _) = run_gauge(
-        "const slow = tools.sleep({ms: 150, n: 'slow'});
+        "const slow = tools.sleep({ms: 0, n: 'slow', after_fast: true});
          const fast = tools.sleep({ms: 0, n: 'fast'});
          text((await fast).n); text((await slow).n);",
         &limits(),
@@ -1386,7 +1402,7 @@ fn cancel_with_several_calls_in_flight_stops_them_and_joins_the_threads() {
 
 #[test]
 fn the_time_limit_fires_while_calls_are_in_flight() {
-    let limits = Limits { time: Duration::from_millis(200), ..limits() };
+    let limits = Limits { time: Duration::from_millis(400), ..limits() };
     let (outcome, host, _took) = run_gauge(
         "await Promise.all([tools.hang({}), tools.hang({}), tools.sleep({ms: 5000})]);",
         &limits,
@@ -1396,16 +1412,19 @@ fn the_time_limit_fires_while_calls_are_in_flight() {
     assert_eq!(error.kind, ErrorKind::Timeout, "{outcome:?}");
     // The sleeping call ignores the stop flag, so `run` returns when it does; it is joined, not leaked.
     // A call that had not started when the deadline passed is skipped, so at most two.
-    assert!(host.saw_stop.load(Ordering::SeqCst) <= 2);
+    let stopped = host.saw_stop.load(Ordering::SeqCst);
+    assert!((1..=2).contains(&stopped), "{stopped} hanging calls saw the stop: none entered, or too many");
     host.assert_idle();
 }
 
 #[test]
 fn the_time_limit_fires_for_calls_hanging_past_the_deadline() {
-    let limits = Limits { time: Duration::from_millis(200), ..limits() };
+    let limits = Limits { time: Duration::from_millis(400), ..limits() };
     let (outcome, host, _took) =
         run_gauge("await Promise.all([tools.hang({}), tools.hang({})]);", &limits, &AtomicBool::new(false));
     assert_eq!(outcome.error.as_ref().map(|e| e.kind), Some(ErrorKind::Timeout), "{outcome:?}");
+    // Both entered, and both were told to stop.
+    assert_eq!(host.saw_stop.load(Ordering::SeqCst), 2);
     host.assert_idle();
 }
 
@@ -1986,4 +2005,19 @@ fn a_held_spill_directory_is_used_instead_of_its_name() {
     assert!(outcome.ok, "{outcome:?}");
     assert_eq!(std::fs::read_dir(held.path()).unwrap().count(), 1);
     assert_eq!(std::fs::read_dir(other.path()).unwrap().count(), 0);
+}
+
+/// A script that gave `Object.prototype` a `get` or `set` must not turn the descriptor of a host
+/// error's properties into an accessor descriptor: the script still gets the real error.
+#[test]
+fn inherited_accessor_names_do_not_change_how_a_host_error_arrives() {
+    let (outcome, _) = run_with(
+        "Object.prototype.get = () => 1;
+         Object.prototype.set = () => 1;
+         try { await tools.fail({path: 'x'}); } catch (e) { text(e.name + ' ' + e.message + ' ' + e.rule); }",
+        &limits(),
+        &mut Store::new(),
+    );
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.output, "Violation blocked by policy no-secrets");
 }

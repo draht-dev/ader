@@ -13,6 +13,16 @@ fn task_dir_of(root: &Path, rel: &str) -> PathBuf {
     root.join(rel).parent().unwrap().to_owned()
 }
 
+/// For a test that needs permissions to bind: false, with a marker in the log, when this user
+/// bypasses them, so a skipped run is visible and not a silent pass.
+pub(crate) fn skip_without_permissions(dir: &Path) -> bool {
+    let applies = permissions_apply(dir);
+    if !applies {
+        eprintln!("SKIPPED: permissions do not apply to this user (it bypasses them)");
+    }
+    !applies
+}
+
 /// Whether permissions mean something to this user (they do not for root).
 fn permissions_apply(dir: &Path) -> bool {
     let probe = dir.join("permission-probe");
@@ -50,7 +60,7 @@ fn a_project_root_replaced_by_a_link_after_the_task_began_is_not_followed() {
 #[test]
 fn the_task_directory_without_any_access_is_removed() {
     let dir = tempfile::tempdir().unwrap();
-    if !permissions_apply(dir.path()) {
+    if skip_without_permissions(dir.path()) {
         return;
     }
     let spills = TaskSpills::new(dir.path());
@@ -72,7 +82,7 @@ fn the_task_directory_without_any_access_is_removed() {
 #[test]
 fn a_project_root_that_cannot_be_opened_gets_no_spill_files_at_all() {
     let scratch = tempfile::tempdir().unwrap();
-    if !permissions_apply(scratch.path()) {
+    if skip_without_permissions(scratch.path()) {
         return;
     }
     let root = scratch.path().join("project");
@@ -90,13 +100,18 @@ fn a_project_root_that_cannot_be_opened_gets_no_spill_files_at_all() {
     // The refusal is not silent: it is reported once, with the root named.
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(problems[0].contains("cannot open the project root"), "{problems:?}");
+    // Spilling being unavailable is said so; no output is claimed lost.
+    assert!(
+        problems[0].contains("no spill directory was available") && !problems[0].contains("kept"),
+        "{problems:?}"
+    );
     assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
 }
 
 #[test]
 fn a_diagnostic_never_shows_a_registered_secret() {
     let dir = tempfile::tempdir().unwrap();
-    if !permissions_apply(dir.path()) {
+    if skip_without_permissions(dir.path()) {
         return;
     }
     // The secret is a phrase of the system's own error message.
@@ -115,7 +130,7 @@ fn a_diagnostic_never_shows_a_registered_secret() {
 #[test]
 fn a_state_directory_without_any_access_is_opened_up_and_the_task_removed() {
     let dir = tempfile::tempdir().unwrap();
-    if !permissions_apply(dir.path()) {
+    if skip_without_permissions(dir.path()) {
         return;
     }
     let spills = TaskSpills::new(dir.path());
@@ -199,6 +214,10 @@ fn in_namespace(test: &str, body: impl FnOnce()) {
         .unwrap();
     let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success() && stdout.contains("NS-TEST-RAN"), "{stdout}{stderr}");
+    // Whatever the run skipped inside is said in this log too.
+    for line in stderr.lines().filter(|line| line.starts_with("SKIPPED")) {
+        eprintln!("{line}");
+    }
 }
 
 fn mount(args: &[&str]) {
@@ -352,7 +371,7 @@ fn the_depth_limit_is_exactly_256_levels_below_the_task_directory() {
 #[test]
 fn a_directory_below_the_depth_limit_is_reported_once_and_not_changed() {
     let dir = tempfile::tempdir().unwrap();
-    if !permissions_apply(dir.path()) {
+    if skip_without_permissions(dir.path()) {
         return;
     }
     let spills = TaskSpills::new(dir.path());
@@ -392,7 +411,7 @@ fn long_diagnostics_are_shortened_to_fit_the_audit_log() {
 #[test]
 fn cleanup_diagnostics_are_written_through_the_held_root_not_the_path() {
     let scratch = tempfile::tempdir().unwrap();
-    if !permissions_apply(scratch.path()) {
+    if skip_without_permissions(scratch.path()) {
         return;
     }
     let root = scratch.path().join("project");
@@ -485,7 +504,7 @@ fn a_spill_directory_that_was_renamed_is_refused_reported_and_never_made_by_name
     assert!(spills.target().is_err());
     assert!(!tmp.exists(), "a directory was made by name");
     let problems = spills.cleanup();
-    assert!(problems[0].contains("could not be kept"), "{problems:?}");
+    assert!(problems[0].contains("no spill directory was available"), "{problems:?}");
 }
 
 #[test]
@@ -523,4 +542,72 @@ fn without_the_linux_recovery_a_task_directory_and_a_state_directory_without_acc
     the_task_directory_without_any_access_is_removed();
     a_state_directory_without_any_access_is_opened_up_and_the_task_removed();
     crate::teardown::PORTABLE.with(|flag| flag.set(false));
+}
+
+#[test]
+fn a_spill_path_that_names_another_directory_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let spills = TaskSpills::new(dir.path());
+    let (_file, rel) = spills.create_file().unwrap();
+    let task_dir = task_dir_of(dir.path(), &rel);
+    assert!(spills.target().is_ok());
+    // The task directory moves away and a directory of the same name takes its place.
+    fs::rename(&task_dir, dir.path().join("moved-task")).unwrap();
+    fs::create_dir(&task_dir).unwrap();
+    assert!(spills.target().is_err(), "the held directory is no longer at the path it would be shown at");
+}
+
+#[test]
+fn ordinary_audit_lines_go_to_the_project_the_task_began_in() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().join("project");
+    fs::create_dir(&root).unwrap();
+    let pipeline = Pipeline::new(&root, Redactor::new(Vec::<String>::new()), Some(AuditLog::new(&root)), 1);
+    let replacement = scratch.path().join("replacement");
+    fs::create_dir(&replacement).unwrap();
+    let moved = scratch.path().join("moved");
+    fs::rename(&root, &moved).unwrap();
+    symlink(&replacement, &root).unwrap();
+    let call = crate::Call { function: "t.f", log_args: serde_json::json!({}), truncate: &[] };
+    pipeline.run(&call, || Ok(()), |()| Ok(()), |()| Ok(serde_json::json!(1))).unwrap();
+    drop(pipeline);
+    assert_eq!(fs::read_dir(&replacement).unwrap().count(), 0, "a line went to the replacement");
+    assert!(fs::read_to_string(moved.join(".ader/audit.jsonl")).unwrap().contains("t.f"));
+}
+
+#[test]
+fn a_spill_parent_on_another_mount_gets_no_task_directory() {
+    in_namespace("teardown_tests::a_spill_parent_on_another_mount_gets_no_task_directory", || {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join(".ader/tmp");
+        fs::create_dir_all(&tmp).unwrap();
+        mount(&["-t", "tmpfs", "tmpfs", tmp.to_str().unwrap()]);
+        let spills = TaskSpills::new(dir.path());
+        assert!(spills.create_file().is_err());
+        // Nothing was made where teardown would not go.
+        assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
+        // The caller got the error from create_file; nothing is left to report.
+        assert_eq!(spills.cleanup(), Vec::<String>::new());
+    });
+}
+
+#[test]
+fn a_directory_that_took_the_task_directory_name_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let spills = TaskSpills::new(dir.path());
+    let (_file, rel) = spills.create_file().unwrap();
+    let task_dir = task_dir_of(dir.path(), &rel);
+    // Another process of the same user moves the task directory and makes its own.
+    fs::rename(&task_dir, dir.path().join("moved-task")).unwrap();
+    fs::create_dir(&task_dir).unwrap();
+    fs::write(task_dir.join("marker"), "keep").unwrap();
+    let expected = if permissions_apply(dir.path()) { 0o500 } else { 0o700 };
+    fs::set_permissions(&task_dir, fs::Permissions::from_mode(expected)).unwrap();
+    let problems = spills.cleanup();
+    let mode = fs::metadata(&task_dir).unwrap().permissions().mode() & 0o777;
+    fs::set_permissions(&task_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(fs::read_to_string(task_dir.join("marker")).unwrap(), "keep");
+    assert_eq!(mode, expected, "its mode was changed");
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("not the directory the task made"), "{problems:?}");
 }

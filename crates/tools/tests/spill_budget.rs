@@ -80,7 +80,9 @@ fn sh_host(dir: &std::path::Path) -> ToolHost {
 /// makes the stream delete it.
 fn tampered_script(tamper: &str) -> String {
     format!(
-        "head -c 2048 /dev/zero | tr '\\000' x; sleep 0.5; f=$(ls .ader/tmp/*/out-*); {tamper}; \
+        "head -c 2048 /dev/zero | tr '\\000' x; \
+         i=0; until f=$(ls .ader/tmp/*/out-* 2>/dev/null); [ -n \"$f\" ]; do sleep 0.05; i=$((i+1)); [ $i -lt 200 ] || exit 3; done; \
+         {tamper} || exit 4; \
          head -c 8192 /dev/zero | tr '\\000' x"
     )
 }
@@ -109,7 +111,17 @@ fn bytes_on_disk(host: &ToolHost) -> u64 {
 fn a_hard_linked_spill_is_not_refunded_when_the_stream_deletes_it() {
     let dir = tempfile::tempdir().unwrap();
     let host = sh_host(dir.path());
-    exec_sh(&host, &tampered_script("ln \"$f\" \"$f.link\""));
+    let first = exec_sh(&host, &tampered_script("ln \"$f\" \"$f.link\""));
+    // The tampering happened: the script did not give up waiting for the spill or fail to link.
+    assert!(first["code"] != 3 && first["code"] != 4, "the tampering did not happen: {first}");
+    assert!(
+        fs::read_dir(host.spills().path().unwrap()).unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".link")),
+        "no hard link was made"
+    );
     // The link keeps 2048 bytes: a second 4096-byte spill must not fit.
     let second = exec_sh(&host, "head -c 4096 /dev/zero | tr '\\000' x");
     assert_eq!(second["truncated"], true, "{second}");
@@ -120,7 +132,8 @@ fn a_hard_linked_spill_is_not_refunded_when_the_stream_deletes_it() {
 fn a_renamed_and_replaced_spill_keeps_its_bytes_charged_and_the_replacement_alive() {
     let dir = tempfile::tempdir().unwrap();
     let host = sh_host(dir.path());
-    exec_sh(&host, &tampered_script("mv \"$f\" \"$f.kept\"; echo foreign > \"$f\""));
+    let first = exec_sh(&host, &tampered_script("mv \"$f\" \"$f.kept\" && echo foreign > \"$f\""));
+    assert!(first["code"] != 3 && first["code"] != 4, "the tampering did not happen: {first}");
     let spill_dir = host.spills().path().unwrap().to_owned();
     let names: Vec<_> = fs::read_dir(&spill_dir).unwrap().map(|e| e.unwrap().path()).collect();
     let replacement = names.iter().find(|p| p.extension().is_none_or(|e| e != "kept")).unwrap();

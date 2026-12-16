@@ -1217,10 +1217,14 @@ fn a_renamed_exec_spill_file_keeps_its_share_of_the_spill_budget() {
     let run = |script: &str| {
         h.invoke("exec", json!({"cmd": "sh", "args": ["-c", script], "timeout_s": 30})).unwrap()
     };
-    let first = run("head -c 2048 /dev/zero | tr '\\0' 'a'; sleep 0.5; \
-         for f in .ader/tmp/run-*/out-*.txt; do mv \"$f\" \"${f%/*}/kept\"; done; \
+    let first = run("head -c 2048 /dev/zero | tr '\\0' 'a'; \
+         i=0; until ls .ader/tmp/run-*/out-*.txt >/dev/null 2>&1; do sleep 0.05; i=$((i+1)); [ $i -lt 200 ] || exit 3; done; \
+         for f in .ader/tmp/run-*/out-*.txt; do mv \"$f\" \"${f%/*}/kept\" || exit 4; done; \
          head -c 4096 /dev/zero | tr '\\0' 'b'");
     assert_eq!(first["output_cap_hit"], true, "{first}");
+    assert!(first["code"] != 3 && first["code"] != 4, "the tampering did not happen: {first}");
+    let task_dir = h.spills().path().unwrap().to_owned();
+    assert!(task_dir.join("kept").exists(), "the spill file was not renamed");
     let second = run("head -c 4096 /dev/zero | tr '\\0' 'c'");
     assert!(second.get("full_output").is_none(), "{second}");
     let on_disk: u64 =

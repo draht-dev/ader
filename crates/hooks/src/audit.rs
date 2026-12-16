@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rustix::fs::{openat, Mode, OFlags};
+use rustix::fs::{openat, statat, AtFlags, FileType, Mode, OFlags, CWD};
 use serde::Serialize;
 use serde_json::{json, Map, Number, Value};
 
@@ -70,7 +70,8 @@ impl<'a> Line<'a> {
         };
         Self {
             time: redactor.redact_str(&entry.time),
-            seq: number(entry.seq),
+            // A counter, not data: it stays a number so events and audit lines can be matched by it.
+            seq: Value::Number(Number::from(entry.seq)),
             function: redactor.redact_str(&entry.function),
             args: &entry.args,
             outcome: entry.outcome,
@@ -97,6 +98,10 @@ pub(crate) fn recorded(entry: &AuditEntry, redactor: &Redactor) -> Option<Value>
 #[derive(Debug)]
 pub struct AuditLog {
     root: PathBuf,
+    /// The project root, opened when the log was made: lines go to the project the task began in,
+    /// whatever has taken the path's place since. Without it (the root cannot be opened) the log
+    /// falls back to the path.
+    root_fd: Option<OwnedFd>,
     path: PathBuf,
     limit: u64,
     state: Mutex<LogState>,
@@ -131,6 +136,13 @@ impl AuditLog {
     pub fn with_limit(project_root: &std::path::Path, limit_bytes: u64) -> Self {
         Self {
             root: project_root.to_path_buf(),
+            root_fd: openat(
+                CWD,
+                project_root,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .ok(),
             path: project_root.join(".ader").join("audit.jsonl"),
             limit: limit_bytes,
             state: Mutex::new(LogState::default()),
@@ -171,16 +183,12 @@ impl AuditLog {
         if state.full || state.disabled.is_some() {
             return false;
         }
-        if state_dir(&self.root).is_err() {
-            return false;
-        }
-        let file = open_regular(OpenOptions::new().create(true).append(true).mode(0o600), &self.path);
-        let mut file = match file {
+        let mut file = match self.open_log() {
             Ok(file) => file,
-            Err(e) => {
+            Err((e, not_a_file)) => {
                 // A path that exists and is not a plain file will not become one by itself.
                 // Other failures (a missing directory, permissions) may be fixed: retry next call.
-                if fs::symlink_metadata(&self.path).is_ok_and(|m| !m.is_file()) {
+                if not_a_file {
                     state.disabled = Some(format!(
                         "audit log {} is not a regular file; logging is off for this run ({e})",
                         self.path.display()
@@ -208,6 +216,39 @@ impl AuditLog {
 }
 
 impl AuditLog {
+    /// Opens the log for appending, making `.ader` and the file if need be. The error says whether
+    /// the log's name is taken by something that is not a plain file.
+    fn open_log(&self) -> Result<File, (std::io::Error, bool)> {
+        let plain = |e| (e, false);
+        let Some(root) = &self.root_fd else {
+            state_dir(&self.root).map_err(plain)?;
+            return open_regular(OpenOptions::new().create(true).append(true).mode(0o600), &self.path)
+                .map_err(|e| (e, fs::symlink_metadata(&self.path).is_ok_and(|m| !m.is_file())));
+        };
+        let ader = crate::state::ensure_state_dir_at(root).map_err(plain)?;
+        let flags = OFlags::WRONLY
+            | OFlags::APPEND
+            | OFlags::CREATE
+            | OFlags::NOFOLLOW
+            | OFlags::NONBLOCK
+            | OFlags::CLOEXEC;
+        let opened = openat(&ader, "audit.jsonl", flags, Mode::from_raw_mode(0o600))
+            .map(File::from)
+            .map_err(std::io::Error::from)
+            .and_then(|file| {
+                if file.metadata()?.is_file() {
+                    Ok(file)
+                } else {
+                    Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"))
+                }
+            });
+        opened.map_err(|e| {
+            let taken = statat(&ader, "audit.jsonl", AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile);
+            (e, taken)
+        })
+    }
+
     /// Appends `entry` for the task's cleanup, which runs after the project may have been renamed
     /// and something else put in its place: the log is opened relative to `root`, the project
     /// root descriptor the task held, and nothing is created by path (no `.ader`, no

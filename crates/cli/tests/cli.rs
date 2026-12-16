@@ -1274,11 +1274,15 @@ fn events_come_in_completion_order_and_seq_is_the_invocation_order() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let all = events(&out);
     let calls: Vec<&Value> = all.iter().filter(|e| e["type"] == "host_call").collect();
-    let order: Vec<_> = calls.iter().map(|c| c["function"].as_str().unwrap()).collect();
-    assert_eq!(order, ["@api", "exec"], "the quick call finishes first");
-    assert_eq!((calls[1]["seq"].as_u64(), calls[0]["seq"].as_u64()), (Some(1), Some(2)), "{calls:?}");
+    // Which of the two finishes first is up to the scheduler; what is fixed is the number each got
+    // (the order the script made them in) and that events and audit lines agree on it.
+    let seq_of = |function: &str| {
+        calls.iter().find(|c| c["function"] == function).and_then(|c| c["seq"].as_u64()).unwrap()
+    };
+    assert_eq!((seq_of("exec"), seq_of("@api")), (1, 2), "{calls:?}");
     let audit = audit_records(dir.path());
-    assert_eq!(audit.iter().map(|l| l["seq"].clone()).collect::<Vec<_>>(), [json!(2), json!(1)]);
+    let events_seq: Vec<_> = calls.iter().map(|c| c["seq"].clone()).collect();
+    assert_eq!(audit.iter().map(|l| l["seq"].clone()).collect::<Vec<_>>(), events_seq);
 }
 
 /// `seq` is the script's call order, not the order calls reach the host: 200 times, the call made first

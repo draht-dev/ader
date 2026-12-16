@@ -546,6 +546,11 @@ mod tests {
             fs::set_permissions(&sub, fs::Permissions::from_mode(mode)).unwrap();
         }
         let problems = spills.cleanup();
+        if !crate::teardown::recovery_available()
+            && crate::teardown_tests::skip_without_permissions(dir.path())
+        {
+            return;
+        }
         if crate::teardown::recovery_available() {
             assert_eq!(problems, Vec::<String>::new());
             assert!(!task_dir.exists(), "left behind: {:?}", fs::read_dir(&task_dir).map(|d| d.count()));
@@ -753,8 +758,11 @@ mod tests {
         let (started, first_started) = channel::<()>();
         let (finish, first_may_finish) = channel::<()>();
         let first_may_finish = std::sync::Mutex::new(first_may_finish);
-        std::thread::scope(|scope| {
-            let slow = scope.spawn(|| {
+        // The senders live where they are used: if either call fails, the receiver it feeds is
+        // disconnected and the other side panics instead of waiting for ever.
+        let p = &p;
+        std::thread::scope(move |scope| {
+            let slow = scope.spawn(move || {
                 p.run(
                     &call(&[]),
                     || Ok(()),
@@ -808,6 +816,19 @@ mod tests {
         for (call, line) in calls.iter().zip(written) {
             assert_eq!(call.seq, line["seq"]);
         }
+    }
+
+    /// `seq` is the number events and audit lines are matched by: a registered secret that spells
+    /// it does not turn it into the marker.
+    #[test]
+    fn a_secret_that_spells_the_call_number_does_not_hide_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let p =
+            Pipeline::new(dir.path(), Redactor::new(["1".to_string()]), Some(AuditLog::new(dir.path())), 1);
+        p.run(&call(&[]), || Ok(()), |()| Ok(()), |()| Ok(json!(0))).unwrap();
+        let (calls, _) = p.take_calls();
+        assert_eq!(calls[0].seq, json!(1));
+        assert_eq!(log_lines(dir.path())[0]["seq"], json!(1));
     }
 
     #[test]
