@@ -1983,12 +1983,14 @@ fn a_global_path_with_a_plainly_absent_component_before_dot_dot_runs() {
 
 /// What a program started by `tools.exec` can see of the handover, with and without the sandbox:
 /// no credential, no `ADER_CREDENTIALS_FD`, and nothing readable on the inherited descriptors (a
-/// pipe the handover already drained).
+/// pipe the handover already drained). Each descriptor is read without blocking: the test process can
+/// inherit unrelated pipes whose writer stays open (a CI runner's), and a blocking `cat` on one of them
+/// would wait until the script's time limit.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_program_started_by_exec_sees_nothing_of_the_descriptor_handover() {
     let code = "const r = await tools.exec({ cmd: 'sh', args: ['-c', \
-        'env; for f in /proc/self/fd/*; do case $f in */0|*/1|*/2) ;; *) cat $f 2>/dev/null;; esac; done; echo END'] }); \
+        'env; for f in /proc/self/fd/*; do case $f in */0|*/1|*/2) ;; *) dd if=$f iflag=nonblock bs=65536 count=16 2>/dev/null;; esac; done; echo END'] }); \
         return r.stdout + r.stderr";
     for (backend, global) in [("off", true), ("auto", false)] {
         let dir = tempfile::tempdir().unwrap();
