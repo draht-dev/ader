@@ -1372,7 +1372,9 @@ fn r14_a_failed_file_may_name_a_directory_the_project_or_a_stem_of_punctuation()
 fn r14_the_reasons_a_result_can_give_are_in_its_schema() {
     // A reason that the code gives and the schema leaves out is a result the model's types call impossible.
     let source = include_str!("../src/code/mod.rs");
-    for reason in ["dynamic_import", "namespace_import", "unresolved_import", "importer_unparsed"] {
+    for reason in
+        ["dynamic_import", "namespace_import", "unresolved_import", "ambiguous_import", "importer_unparsed"]
+    {
         assert!(source.contains(&format!("\"{reason}\",")), "{reason}");
     }
     assert!(!source.contains("importer_unscanned"));
@@ -1573,6 +1575,7 @@ fn verdict_with(
     let files: Vec<(String, String)> = files.iter().map(|(f, t)| ((*f).to_owned(), t.clone())).collect();
     let dir = project(&files);
     for (name, text) in extra {
+        fs::create_dir_all(dir.path().join(name).parent().unwrap()).unwrap();
         fs::write(dir.path().join(name), text).unwrap();
     }
     let (host, _) = self::host(dir.path(), WORKER);
@@ -1772,10 +1775,6 @@ fn r17_a_suffixed_file_is_the_one_an_import_resolves_to() {
         used(&[("Button.ios.ts", target), ("caller.ts", caller)], &config, "Button.ios.ts:value"),
         json!("used")
     );
-    // The suffix that comes first wins over the plain file.
-    let both = [("Button.ios.ts", target), ("Button.ts", target), ("caller.ts", caller)];
-    assert_eq!(used(&both, &config, "Button.ios.ts:value"), json!("used"));
-    assert_eq!(used(&both, &config, "Button.ts:value"), json!("unreferenced"));
     let native = "{\"compilerOptions\":{\"moduleSuffixes\":[\".native\",\"\"]}}";
     let ui = "import { value } from './ui'\nexport const other = value\n";
     assert_eq!(
@@ -1843,4 +1842,153 @@ fn r17_a_specifier_that_names_no_file_is_not_dropped() {
         "panel.ts",
     );
     assert_eq!((status, reasons), (json!("unreferenced"), json!(null)));
+}
+
+/// The status of `file:value` and the reasons of `file`, in a project of `files` (which the graph knows) and `extra`.
+fn outcome(files: &[(&str, &str)], extra: &[(&str, &str)], file: &str) -> (Value, Value) {
+    let files: Vec<(&str, String)> = files.iter().map(|(f, t)| (*f, (*t).to_owned())).collect();
+    verdict_with(extra, &files, &format!("{file}:value"), file)
+}
+
+fn ambiguous() -> (Value, Value) {
+    (json!("uncertain"), json!(["ambiguous_import"]))
+}
+
+fn used_for_sure() -> (Value, Value) {
+    (json!("used"), json!(null))
+}
+
+const TARGET: &str = "export const value = 1\n";
+const IMPORT_VALUE: &str = "import { value } from '%'\nexport const other = value\n";
+
+fn importing(spec: &str) -> String {
+    IMPORT_VALUE.replace('%', spec)
+}
+
+fn suffixes(list: &str) -> String {
+    format!("{{\"compilerOptions\":{{\"moduleSuffixes\":{list}}}}}")
+}
+
+#[test]
+fn r18_two_files_that_a_specifier_may_mean_are_both_uncertain() {
+    let ios = suffixes("[\".ios\", \"\"]");
+    let native = suffixes("[\".native\", \"\"]");
+    // (files, configuration, specifier, the files that are the candidates)
+    let cases: Vec<(Vec<&str>, &str, &str, &str)> = vec![
+        (vec!["Button.ts", "Button.ios.tsx"], &ios, "./Button", "suffix and plain, other extension"),
+        (vec!["ui/index.ts", "ui/index.native.tsx"], &native, "./ui", "directory index and its suffix"),
+        (vec!["styles.d.css.ios.ts", "styles.d.css.ts"], &ios, "./styles.css", "arbitrary extension"),
+        (vec!["protocol.js", "protocol.d.ts"], "{}", "./protocol.js", "declaration beside its source"),
+        (vec!["lib/index.js", "lib.d.mts"], "{}", "./lib", "directory and declaration"),
+        (vec!["target.mjs", "target.ios.mjs"], &ios, "./target.mjs?cache=1", "query and suffix"),
+        (vec!["data#x.js", "data.js"], "{}", "./data#x.js", "a hash in the file name"),
+        (vec!["lib.ts", "lib/index.ts"], "{}", "./lib", "file and directory"),
+    ];
+    for (files, config, spec, what) in cases {
+        let mut listed: Vec<(&str, &str)> = files.iter().map(|f| (*f, TARGET)).collect();
+        let caller = importing(spec);
+        listed.push(("caller.ts", &caller));
+        for file in &files {
+            assert_eq!(outcome(&listed, &[("tsconfig.json", config)], file), ambiguous(), "{what}: {file}");
+        }
+    }
+}
+
+#[test]
+fn r18_a_stylesheet_beside_its_declaration_leaves_the_declaration_uncertain() {
+    let caller = importing("./styles.css");
+    assert_eq!(
+        outcome(
+            &[("styles.d.css.ts", TARGET), ("caller.ts", &caller)],
+            &[("styles.css", "body {}\n")],
+            "styles.d.css.ts"
+        ),
+        ambiguous()
+    );
+}
+
+#[test]
+fn r18_one_file_that_a_specifier_can_only_mean_is_used() {
+    let ios = suffixes("[\".iOS\", \"\"]");
+    let cases: Vec<(&str, &str, &str)> = vec![
+        ("Button.iOS.ts", "./Button", &ios),
+        ("hello world.mjs", "./hello%20world.mjs", "{}"),
+        ("target.mjs", "./target.mjs#blue", "{}"),
+        ("proto.d.ts", "./proto", "{}"),
+        ("proto.d.mts", "./proto", "{}"),
+        ("proto.d.cts", "./proto", "{}"),
+        ("proto.d.ts", "./proto.js", "{}"),
+        ("proto.d.mts", "./proto.mjs", "{}"),
+        ("proto.d.cts", "./proto.cjs", "{}"),
+        ("styles.d.css.ts", "./styles.css", "{}"),
+    ];
+    for (file, spec, config) in cases {
+        let caller = importing(spec);
+        assert_eq!(
+            outcome(&[(file, TARGET), ("caller.ts", &caller)], &[("tsconfig.json", config)], file),
+            used_for_sure(),
+            "{spec} for {file}"
+        );
+    }
+}
+
+#[test]
+fn r18_an_absolute_path_and_a_file_url_name_a_file_of_the_project() {
+    let dir =
+        project(&[("target.ts".to_owned(), TARGET.to_owned()), ("caller.ts".to_owned(), String::new())]);
+    let root = dir.path().to_str().unwrap().to_owned();
+    for spec in [
+        format!("{root}/target.ts"),
+        format!("file://{root}/target.ts"),
+        format!("file://{root}/target%2Ets"),
+    ] {
+        let caller = importing(&spec);
+        fs::write(dir.path().join("caller.ts"), caller).unwrap();
+        let (host, _) = self::host(dir.path(), WORKER);
+        let result = call_in(&host, 60).unwrap();
+        let status = status_of(&result, "target.ts:value");
+        assert_eq!(status, json!("used"), "{spec}");
+    }
+}
+
+#[test]
+fn r18_a_directory_with_a_package_manifest_is_not_taken_for_its_index() {
+    let caller = importing("./ui");
+    let listed = [("ui/index.js", TARGET), ("caller.ts", caller.as_str())];
+    let manifest = [("ui/package.json", "{\"type\":\"module\"}")];
+    assert_eq!(outcome(&listed, &manifest, "ui/index.js"), ambiguous());
+    // With no index to be it, the specifier still spells the files whose name it holds.
+    let caller = importing("./panel/");
+    let listed = [("src/panel.ts", TARGET), ("caller.ts", caller.as_str())];
+    let manifest = [("panel/package.json", "{\"main\":\"../src/panel.ts\"}")];
+    assert_eq!(
+        outcome(&listed, &manifest, "src/panel.ts"),
+        (json!("uncertain"), json!(["unresolved_import"]))
+    );
+}
+
+#[test]
+fn r18_an_import_type_is_a_use_of_the_module() {
+    let caller = "export type Other = import('./target').T\n";
+    assert_eq!(
+        outcome(&[("target.ts", TARGET), ("caller.ts", caller)], &[], "target.ts"),
+        (json!("uncertain"), json!(["namespace_import"]))
+    );
+}
+
+#[test]
+fn r18_a_name_that_is_parted_and_joined_keeps_the_words_of_both() {
+    // Joined, `cafe` and an accent are `café`, which `cafe.mjs` does not spell; the joined text as it stands does.
+    for (file, spelled) in [
+        ("cafe.mjs", "./ca\\\nfe\\\n\u{301}.mjs"),
+        // Parted by a break, the words are `cafe` and `x`: only the text as it stands spells `cafe.mjs`.
+        ("cafe.mjs", "./cafe\\\nx.mjs"),
+    ] {
+        let (status, reasons) = verdict(
+            &[(file, TARGET.into()), ("caller.mjs", unreadable(&format!("import('{spelled}')")))],
+            &format!("{file}:value"),
+            file,
+        );
+        assert_eq!((status, reasons), uncertain_by_failed_importer(), "{spelled:?}");
+    }
 }

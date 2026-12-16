@@ -184,6 +184,7 @@ pub fn register(builder: &mut CatalogBuilder) {
                             "dynamic_import",
                             "namespace_import",
                             "unresolved_import",
+                            "ambiguous_import",
                             "importer_unparsed",
                             "name_mentioned",
                             "coverage_incomplete",
@@ -378,6 +379,9 @@ struct Aliases {
     unreadable: bool,
     /// The `moduleSuffixes` of a tsconfig or jsconfig, folded: `Button.ios.ts` may be imported as `./Button`.
     suffixes: Vec<String>,
+    /// The same as written: a file system tells `Button.iOS.ts` from `Button.ios.ts`, so a probe is made with the case
+    /// the project gave, and only the words of a name are folded.
+    spelled_suffixes: Vec<String>,
 }
 
 /// The words of a name as a module specifier spells them, folded (see `script::fold`).
@@ -510,7 +514,10 @@ struct Index {
     /// The files among `unparsed` that may name any file: they spell a package name of the project, or a path
     /// that ends in dots.
     failed_always: Vec<String>,
-    /// Relative specifiers that name no file the scan can find: `(importer, specifier)`. Each may name a file by its
+    /// The files that an import of a file may be meant for, by importer: a specifier that can resolve to several files
+    /// (or to one in a directory with a `package.json`) is the use of none of them, and a possible use of each.
+    ambiguous: BTreeMap<String, BTreeSet<String>>,
+    /// Specifiers that name no file the scan can find: `(importer, specifier)`. Each may name a file by its
     /// words (see `unresolved_words`).
     unresolved_paths: Vec<(String, String)>,
     /// For each folded word of those specifiers, the places in `unresolved_paths` of those that spell it, and the
@@ -1451,9 +1458,10 @@ impl CodeProvider {
                     Ok(config) => {
                         let suffixes =
                             config.pointer("/compilerOptions/moduleSuffixes").and_then(Value::as_array);
-                        aliases
-                            .suffixes
-                            .extend(suffixes.into_iter().flatten().filter_map(Value::as_str).map(fold));
+                        let listed: Vec<&str> =
+                            suffixes.into_iter().flatten().filter_map(Value::as_str).collect();
+                        aliases.suffixes.extend(listed.iter().copied().map(fold));
+                        aliases.spelled_suffixes.extend(listed.into_iter().map(str::to_owned));
                     }
                     Err(_) => {
                         aliases.any = true;
@@ -1514,6 +1522,7 @@ impl CodeProvider {
             return Ok(Arc::clone(index));
         }
         let root = self.sandbox.root();
+        let root_path = root.to_string_lossy().into_owned();
         let mut probe = |path: &str| match fs::metadata(root.join(path)) {
             Ok(m) if m.is_file() => Probe::File,
             Ok(m) if m.is_dir() => Probe::Dir,
@@ -1542,7 +1551,9 @@ impl CodeProvider {
             let mut add = |spec: &str, line: u32, usage: Use, opaque: bool| {
                 let found = resolved
                     .entry((dir.clone(), spec.to_owned()))
-                    .or_insert_with(|| resolve_with(file, spec, &aliases.suffixes, &mut probe))
+                    .or_insert_with(|| {
+                        resolve_with(file, spec, &root_path, &aliases.spelled_suffixes, &mut probe)
+                    })
                     .clone();
                 match found {
                     Resolution::File(target) => {
@@ -1551,22 +1562,16 @@ impl CodeProvider {
                     Resolution::Ambiguous(targets) => {
                         index.linkable.insert(file.clone());
                         for target in targets {
-                            index
-                                .by_target
-                                .entry(target)
-                                .or_default()
-                                .push((file.clone(), Use::Whole(line, false)));
+                            index.ambiguous.entry(target).or_default().insert(file.clone());
                         }
                     }
-                    Resolution::Unknown | Resolution::Missing => {
+                    Resolution::Missing => {
                         index.linkable.insert(file.clone());
                         if opaque {
                             index.unresolved.insert(file.clone());
                         }
-                        // A relative path that names nothing may still name a file by its words.
-                        if found == Resolution::Missing {
-                            index.unresolved_paths.push((file.clone(), spec.to_owned()));
-                        }
+                        // A path that names nothing may still name a file by its words.
+                        index.unresolved_paths.push((file.clone(), spec.to_owned()));
                     }
                     Resolution::Bare => {
                         if aliases.could_be_a_file(spec) {
@@ -1688,6 +1693,9 @@ impl CodeProvider {
             // specifier spells them (a stem that is only punctuation is spelled by every file), by a string of dots
             // and slashes, or by the project's package name. Found in the words of the raw text, which need no pairing
             // of quotes or lines and no length: a spelling that cannot be told from an import is one.
+            for importer in index.ambiguous.get(target).into_iter().flatten().filter(|i| *i != target) {
+                found.entry(importer.clone()).or_default().insert("ambiguous_import");
+            }
             for failed in index.failed_always.iter().filter(|failed| *failed != target) {
                 found.entry(failed.clone()).or_default().insert("importer_unparsed");
             }
