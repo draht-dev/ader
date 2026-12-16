@@ -6,9 +6,13 @@
 use std::collections::BTreeMap;
 
 use seccompiler::{
-    apply_filter, sock_filter, BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition,
-    SeccompFilter, SeccompRule, TargetArch,
+    apply_filter, BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
+    SeccompRule, TargetArch,
 };
+
+// Only the x86-64 x32 guard builds filter instructions by hand.
+#[cfg(target_arch = "x86_64")]
+use seccompiler::sock_filter;
 
 use crate::spec::Net;
 

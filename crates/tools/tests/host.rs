@@ -497,15 +497,14 @@ fn host_redacting(dir: &Path, secret: &str) -> ToolHost {
     ToolHost::new(dir.to_path_buf(), &off(), Redactor::new([secret.to_owned()])).unwrap()
 }
 
+/// rustix has no `mknodat` on macOS; the `mkfifo` program exists on every Unix we support.
+fn make_fifo(path: impl AsRef<Path>) -> std::io::Result<()> {
+    let status = std::process::Command::new("mkfifo").arg("-m").arg("600").arg(path.as_ref()).status()?;
+    status.success().then_some(()).ok_or_else(|| std::io::Error::other("mkfifo failed"))
+}
+
 fn mkfifo(path: &Path) {
-    rustix::fs::mknodat(
-        rustix::fs::CWD,
-        path,
-        rustix::fs::FileType::Fifo,
-        rustix::fs::Mode::from_raw_mode(0o600),
-        0,
-    )
-    .unwrap();
+    make_fifo(path).unwrap();
 }
 
 fn executable(path: &Path, script: &str) {
@@ -1493,14 +1492,7 @@ fn a_submodule_protects_the_hooks_named_in_its_modules_config() {
 /// Creates a FIFO; `false` when the file system cannot.
 fn try_fifo(path: &Path) -> bool {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    rustix::fs::mknodat(
-        rustix::fs::CWD,
-        path,
-        rustix::fs::FileType::Fifo,
-        rustix::fs::Mode::from_raw_mode(0o600),
-        0,
-    )
-    .is_ok()
+    make_fifo(path).is_ok()
 }
 
 #[test]
