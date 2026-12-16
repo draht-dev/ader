@@ -259,7 +259,11 @@ impl Agent {
     /// every object key: the model id, the system text, the tool (its schema keys too), the effort,
     /// the whole conversation. The ids that pair a call with its result are masked the same way, so
     /// they stay equal. Anything not masked here would be sent as it is.
-    fn mask_request(&self, request: &Request) -> Request {
+    ///
+    /// `Err` when a signed thinking block holds a configured secret: its text and signature must reach the
+    /// provider unchanged (a masked block fails the signature check, on this turn and on every later one),
+    /// so the request cannot be sent at all.
+    fn mask_request(&self, request: &Request) -> Result<Request, String> {
         let mask = |text: &str| self.redactor.redact_str(text).into_owned();
         let value = |v: &Value| {
             let mut v = v.clone();
@@ -287,6 +291,7 @@ impl Agent {
             aliases.insert(id.to_owned(), out.clone());
             out
         };
+        let mut signed_secret = false;
         let messages = request
             .messages
             .iter()
@@ -296,6 +301,12 @@ impl Agent {
                     blocks: blocks
                         .iter()
                         .map(|block| {
+                            let kind = block.get("type").and_then(Value::as_str);
+                            // The fields of a signed block are what the signature covers.
+                            if matches!(kind, Some("thinking" | "redacted_thinking")) {
+                                signed_secret |= value(block) != *block;
+                                return block.clone();
+                            }
                             let mut masked = value(block);
                             if block.get("type").and_then(Value::as_str) == Some("tool_use") {
                                 if let Some(id) = block.get("id").and_then(Value::as_str) {
@@ -314,7 +325,13 @@ impl Agent {
                 },
             })
             .collect();
-        Request {
+        if signed_secret {
+            return Err("a signed thinking block of the conversation holds a configured credential: it can be \
+                        sent neither unchanged (it would expose it) nor masked (its signature would fail), so \
+                        the task stops before the request"
+                .to_owned());
+        }
+        Ok(Request {
             model: mask(&request.model),
             system: request
                 .system
@@ -329,7 +346,7 @@ impl Agent {
             messages,
             effort: request.effort.as_deref().map(mask),
             ..request.clone()
-        }
+        })
     }
 
     /// `event` with every configured credential replaced. Text deltas are masked on their way in
@@ -611,7 +628,10 @@ impl Agent {
 
             // A key can arrive split over several deltas: the masker holds back the end of the text.
             let mut masker = StreamMasker::new(&self.redactor);
-            let outbound = self.mask_request(&request);
+            let outbound = match self.mask_request(&request) {
+                Ok(outbound) => outbound,
+                Err(message) => return Finish::error(String::new(), message),
+            };
             let sent = self.provider.send(&outbound, cancel, &mut |event| {
                 if let StreamEvent::TextDelta(text) = event {
                     let safe = masker.push(text);

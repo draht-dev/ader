@@ -2152,3 +2152,25 @@ fn the_spill_file_of_a_long_script_output_never_holds_a_credential() {
     }
     assert!(spilled.iter().any(|(_, b)| String::from_utf8_lossy(b).contains("[redacted]")));
 }
+
+#[test]
+fn signed_thinking_blocks_go_back_byte_for_byte_or_the_task_stops_before_the_request() {
+    let h = two_keys();
+    let signed = |text: &str| json!({"type": "thinking", "thinking": text, "signature": "EuYBCkQYAiJA-opaque-signature=="});
+    let redacted = json!({"type": "redacted_thinking", "data": "opaque-data-0123456789"});
+    // Nothing configured in them: both come back exactly as they were.
+    let mut first = script("t1", "return 1");
+    first.blocks.splice(0..0, [signed("plain reasoning"), redacted.clone()]);
+    let run = h.run(vec![ok(first), ok(done("done"))]);
+    assert_eq!(run.report.exit, Exit::Ok);
+    let Message::Assistant { blocks } = &run.requests[1].messages[1] else { panic!("no assistant message") };
+    assert_eq!(&blocks[..2], [signed("plain reasoning"), redacted]);
+    // A configured credential in the signed text cannot be masked without breaking the signature and
+    // cannot be sent: the task stops before the next request, and the credential is nowhere.
+    let mut first = script("t1", "return 1");
+    first.blocks.insert(0, signed(&format!("my key is {KEY_ACTIVE}")));
+    let run = h.run(vec![ok(first), ok(done("done"))]);
+    assert_eq!((run.report.exit, run.requests.len()), (Exit::Error, 1));
+    assert!(run.report.error.clone().unwrap().contains("signed"), "{:?}", run.report.error);
+    assert!(!format!("{:?}", run.requests).contains(KEY_ACTIVE));
+}
