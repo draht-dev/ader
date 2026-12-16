@@ -1055,65 +1055,122 @@ pub(crate) fn money_malformed(o: &Map<String, Value>) -> bool {
     false
 }
 
-/// Whether a usage cannot be taken as it is: not an object, a count or the cost that is not a valid number
-/// (a fraction, a string, a negative number), a details object that is not an object, or two spellings of one
-/// count that disagree. What such a usage billed is unknown, and no number is booked for it.
+/// The counts a usage is read by, wherever they stand in it (Chat Completions, OpenRouter, DeepSeek, LiteLLM, Azure,
+/// Qwen and the Anthropic names). Each is a whole number or null; whatever else a server adds to its usage is not read,
+/// and is ignored whatever its type.
+const COUNT_NAMES: [&str; 22] = [
+    "accepted_prediction_tokens",
+    "audio_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+    "cache_write",
+    "cache_write_tokens",
+    "cached_tokens",
+    "completion_tokens",
+    "ephemeral_1h_input_tokens",
+    "ephemeral_5m_input_tokens",
+    "image_tokens",
+    "input_tokens",
+    "output_tokens",
+    "prompt_cache_hit_tokens",
+    "prompt_cache_miss_tokens",
+    "prompt_tokens",
+    "reasoning_tokens",
+    "rejected_prediction_tokens",
+    "text_tokens",
+    "thinking_tokens",
+    "total_tokens",
+    "video_tokens",
+];
+
+/// Whether a recognised count anywhere in `v` is not a whole number. An object in a count field is no count: it is
+/// malformed, never skipped, so that it cannot hide behind a valid number of another chunk.
+pub(crate) fn counts_malformed(v: &Value) -> bool {
+    match v {
+        Value::Object(o) => o.iter().any(|(k, v)| {
+            if COUNT_NAMES.contains(&k.as_str()) {
+                !v.is_null() && v.as_u64().is_none()
+            } else {
+                counts_malformed(v)
+            }
+        }),
+        Value::Array(a) => a.iter().any(counts_malformed),
+        _ => false,
+    }
+}
+
+/// The details of the prompt side that are counts of tokens of it, and those of the completion side.
+const PROMPT_DETAILS: [&str; 7] = [
+    "audio_tokens",
+    "cache_write",
+    "cache_write_tokens",
+    "cached_tokens",
+    "image_tokens",
+    "text_tokens",
+    "video_tokens",
+];
+const COMPLETION_DETAILS: [&str; 7] = [
+    "accepted_prediction_tokens",
+    "audio_tokens",
+    "image_tokens",
+    "reasoning_tokens",
+    "rejected_prediction_tokens",
+    "text_tokens",
+    "video_tokens",
+];
+
+/// Whether a usage cannot be taken as it is: not an object, a recognised count or the cost that is not a valid
+/// number (a fraction, a string, a negative number, an object), a details object that is not an object, or counts
+/// that contradict each other. What such a usage billed is unknown, and no number is booked for it.
+///
+/// Only the groups that are documented as disjoint are summed. The prompt cache group is what was read, what was
+/// written and what missed the cache (DeepSeek's hit and miss, OpenRouter's read and write): together at most the
+/// prompt. Accepted and rejected predictions together are at most the completion. Modalities (text, audio, image)
+/// overlap each other and the cache, and are never summed with anything: each detail is at most the total of its
+/// own side. Across the sides, prompt and completion are disjoint, so the larger of the prompt's largest detail and
+/// its cache group, and the same for the completion, stay within `total_tokens`.
 pub(crate) fn usage_malformed(u: &Value) -> bool {
     let Some(o) = u.as_object() else { return true };
-    let bad_count = |v: Option<&Value>| v.is_some_and(|v| !v.is_null() && v.as_u64().is_none());
-    if [
-        "prompt_tokens",
-        "completion_tokens",
-        "total_tokens",
-        "prompt_cache_hit_tokens",
-        "prompt_cache_miss_tokens",
-    ]
-    .iter()
-    .any(|k| bad_count(o.get(*k)))
-    {
-        return true;
-    }
-    if money_malformed(o) {
+    if counts_malformed(u) || money_malformed(o) {
         return true;
     }
     let mut details = Vec::new();
     for key in ["prompt_tokens_details", "completion_tokens_details"] {
         match o.get(key) {
             None | Some(Value::Null) => details.push(None),
-            Some(Value::Object(d)) => {
-                // Every count of a details object (audio, text, cached, reasoning, predictions...) is a whole number.
-                if d.values().any(|v| !v.is_null() && !v.is_object() && v.as_u64().is_none()) {
-                    return true;
-                }
-                details.push(Some(d));
-            }
+            Some(Value::Object(d)) => details.push(Some(d)),
             Some(_) => return true,
         }
     }
     let num = |v: Option<&Value>| v.and_then(Value::as_u64);
-    // A part cannot be larger than the whole it is a part of: the counts contradict each other. The wholes are
-    // the ones the bill uses, so a count the server left out and a total lets one be derived first; with neither
-    // whole known, the total bounds both sides. Details are not summed (text, audio and cached tokens of a prompt
-    // overlap): each is bounded by its own side, prompt and completion are disjoint, so the largest detail of each
-    // side together stay within `total_tokens`, and DeepSeek's hit and miss counts, which are disjoint, within the
-    // prompt.
+    // The wholes are the ones the bill uses, so a count the server left out and a total lets one be derived first;
+    // with neither whole known, the total bounds both sides.
     let (prompt, completion) = derived_parts(u);
     let total = num(o.get("total_tokens"));
     let (prompt_total, completion_total) = (prompt.or(total), completion.or(total));
-    let prompt_details = details[0];
+    let (prompt_details, completion_details) = (details[0], details[1]);
     let detail = |d: Option<&Map<String, Value>>, key: &str| num(d.and_then(|d| d.get(key)));
-    let largest = |d: Option<&Map<String, Value>>| d.and_then(|d| d.values().filter_map(Value::as_u64).max());
-    let (hit, miss) = (
-        detail(prompt_details, "cached_tokens").or(num(o.get("prompt_cache_hit_tokens"))),
-        num(o.get("prompt_cache_miss_tokens")),
-    );
-    let prompt_largest = [largest(prompt_details), hit, miss].into_iter().flatten().max().unwrap_or(0);
-    let completion_largest = largest(details[1]).unwrap_or(0);
-    if prompt_total.is_some_and(|t| prompt_largest > t)
-        || completion_total.is_some_and(|t| completion_largest > t)
-        || total.is_some_and(|t| prompt_largest.saturating_add(completion_largest) > t)
-        || (hit.is_some()
-            && miss.is_some_and(|m| prompt_total.is_some_and(|t| hit.unwrap_or(0).saturating_add(m) > t)))
+    let largest =
+        |d: Option<&Map<String, Value>>, names: &[&str]| names.iter().filter_map(|k| detail(d, k)).max();
+    let larger = |a: Option<u64>, b: Option<u64>| [a, b].into_iter().flatten().max();
+    let read = larger(detail(prompt_details, "cached_tokens"), num(o.get("prompt_cache_hit_tokens")));
+    let write = larger(detail(prompt_details, "cache_write_tokens"), detail(prompt_details, "cache_write"));
+    let miss = num(o.get("prompt_cache_miss_tokens"));
+    let sum = |parts: &[Option<u64>]| parts.iter().flatten().fold(0u64, |a, n| a.saturating_add(*n));
+    let prompt_figure = [largest(prompt_details, &PROMPT_DETAILS), read, write, miss]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(0)
+        .max(sum(&[read, write, miss]));
+    let predictions = sum(&[
+        detail(completion_details, "accepted_prediction_tokens"),
+        detail(completion_details, "rejected_prediction_tokens"),
+    ]);
+    let completion_figure = largest(completion_details, &COMPLETION_DETAILS).unwrap_or(0).max(predictions);
+    if prompt_total.is_some_and(|t| prompt_figure > t)
+        || completion_total.is_some_and(|t| completion_figure > t)
+        || total.is_some_and(|t| prompt_figure.saturating_add(completion_figure) > t)
     {
         return true;
     }
@@ -1130,10 +1187,16 @@ pub(crate) struct Normalized {
     pub(crate) cost: Option<f64>,
     /// `total_tokens`, for when the parts are missing.
     pub(crate) total: Option<u64>,
+    /// A call on the caller's own key whose upstream charge is only partly known: what it cost is unknown, and no
+    /// table price stands in for it.
+    pub(crate) charge_unknown: bool,
 }
 
 impl Normalized {
     fn billing(&self) -> Billing {
+        if self.charge_unknown {
+            return Billing::unknown();
+        }
         Billing {
             usage: self.usage,
             known: self.known,
@@ -1156,30 +1219,41 @@ fn derived_parts(u: &Value) -> (Option<u64>, Option<u64>) {
     }
 }
 
+/// What a usage says was charged.
+pub(crate) enum Charge {
+    /// No `cost`: the price table decides.
+    Unreported,
+    Known(f64),
+    /// A call on the caller's own key whose accounting is incomplete: the fee alone would undercount.
+    Unknown,
+}
+
 /// What the server charged, as draht reads it (packages/ai/src/utils/openrouter-cost.ts): the `cost`, and for a call on
-/// the caller's own upstream key (`is_byok`) that fee plus the upstream inference cost, which is the total of
-/// the prompt and completion costs when the total itself is not given. Accounting that cannot be completed is no cost
-/// (the fee alone would undercount), not a guess. A server that says nothing of `is_byok` charged its `cost`.
-pub(crate) fn reported_cost(u: &Value) -> Option<f64> {
+/// the caller's own upstream key (`is_byok`) that fee plus the upstream inference cost. The upstream cost is known
+/// when `upstream_inference_cost` is a positive number, or when both its prompt and completions parts are given; a
+/// total and the sum of the parts that disagree count as the larger (pieces of the accounting can come in chunks of
+/// their own, and a total of 0 beside parts of 0.6 and 0.3 is a part that was not yet known). Accounting that cannot
+/// be completed is no cost (the fee alone would undercount), not a guess. A server that says nothing of `is_byok`
+/// charged its `cost`.
+pub(crate) fn reported_charge(u: &Value) -> Charge {
     let money = |v: Option<&Value>| v.and_then(Value::as_f64).filter(|c| c.is_finite() && *c >= 0.0);
-    let fee = money(u.get("cost"))?;
+    let Some(fee) = money(u.get("cost")) else { return Charge::Unreported };
     if u.get("is_byok").and_then(Value::as_bool) != Some(true) {
-        return Some(fee);
+        return Charge::Known(fee);
     }
-    let details = u.get("cost_details")?;
-    // The charge upstream is the larger of the total and the sum of its parts: pieces of the accounting can come in
-    // chunks of their own, and a total of 0 beside parts of 0.6 and 0.3 is a part that was not yet known.
+    let Some(details) = u.get("cost_details").filter(|d| d.is_object()) else { return Charge::Unknown };
     let parts = || {
         Some(
             money(details.get("upstream_inference_prompt_cost"))?
                 + money(details.get("upstream_inference_completions_cost"))?,
         )
     };
-    let upstream = match (money(details.get("upstream_inference_cost")), parts()) {
-        (Some(total), Some(parts)) => total.max(parts),
-        (total, parts) => total.or(parts)?,
-    };
-    Some(fee + upstream)
+    match (money(details.get("upstream_inference_cost")), parts()) {
+        (Some(total), Some(parts)) => Charge::Known(fee + total.max(parts)),
+        (None, Some(parts)) => Charge::Known(fee + parts),
+        (Some(total), None) if total > 0.0 => Charge::Known(fee + total),
+        _ => Charge::Unknown,
+    }
 }
 
 /// Splits the API's usage object into the four counts ader tracks, without counting a token
@@ -1195,7 +1269,12 @@ pub(crate) fn reported_cost(u: &Value) -> Option<f64> {
 pub(crate) fn normalize_usage(u: &Value) -> Normalized {
     let num = |v: Option<&Value>| v.and_then(Value::as_u64);
     let details = u.get("prompt_tokens_details");
-    let total = num(u.get("total_tokens"));
+    // OpenRouter's `deferred_tools_details.total_tokens` counts tokens of the call that the other counts leave out: a
+    // floor for the total.
+    let total = [num(u.get("total_tokens")), num(u.pointer("/deferred_tools_details/total_tokens"))]
+        .into_iter()
+        .flatten()
+        .max();
     let (prompt, completion) = derived_parts(u);
     let read =
         num(details.and_then(|d| d.get("cached_tokens"))).or_else(|| num(u.get("prompt_cache_hit_tokens")));
@@ -1213,8 +1292,12 @@ pub(crate) fn normalize_usage(u: &Value) -> Normalized {
         cache_read: read.unwrap_or(0),
         cache_write: write.unwrap_or(0),
     };
-    let cost = reported_cost(u);
-    Normalized { usage, known, cost, total }
+    let (cost, charge_unknown) = match reported_charge(u) {
+        Charge::Known(c) => (Some(c), false),
+        Charge::Unreported => (None, false),
+        Charge::Unknown => (None, true),
+    };
+    Normalized { usage, known, cost, total, charge_unknown }
 }
 
 /// The assistant history entry back to a Chat Completions message.

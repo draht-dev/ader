@@ -215,6 +215,11 @@ impl Finish {
     }
 }
 
+/// Why a task stops when opaque content holds a credential.
+const OPAQUE_SECRET: &str = "a signed or provider-opaque block of the conversation (thinking, reasoning, extra content) holds a configured credential: it can be \
+    sent neither unchanged (it would expose it) nor masked (its signature would fail), so \
+    the task stops";
+
 impl Agent {
     /// Redacts the values of secret-looking environment variables, in tool output and in the
     /// session log.
@@ -253,6 +258,30 @@ impl Agent {
     pub fn with_spill_allowance(mut self, bytes: u64) -> Self {
         self.spill_allowance = bytes;
         self
+    }
+
+    /// Whether a block that the provider sent opaque (thinking, reasoning, extra content, also on a call) holds a
+    /// configured credential.
+    fn opaque_secret(&self, blocks: &[Value]) -> bool {
+        let holds = |v: &Value| {
+            let mut masked = v.clone();
+            self.redactor.redact_value(&mut masked);
+            masked != *v
+        };
+        blocks.iter().any(|block| {
+            let kind = block.get("type").and_then(Value::as_str);
+            matches!(
+                kind,
+                Some(
+                    "thinking"
+                        | "redacted_thinking"
+                        | "reasoning_content"
+                        | "reasoning_details"
+                        | "extra_content"
+                )
+            ) && holds(block)
+                || (kind == Some("tool_use") && block.get("extra_content").is_some_and(holds))
+        })
     }
 
     /// The request sink: `request` with every credential masked in every string it carries and in
@@ -340,10 +369,7 @@ impl Agent {
             })
             .collect();
         if signed_secret {
-            return Err("a signed or provider-opaque block of the conversation (thinking, reasoning, extra content) holds a configured credential: it can be \
-                        sent neither unchanged (it would expose it) nor masked (its signature would fail), so \
-                        the task stops before the request"
-                .to_owned());
+            return Err(OPAQUE_SECRET.to_owned());
         }
         Ok(Request {
             model: mask(&request.model),
@@ -390,8 +416,9 @@ impl Agent {
         }
     }
 
-    /// One call's cost: the provider's price table first, then the cost the provider reported;
-    /// `None` when there is neither. A count the provider did not report (a cache read, say) is not
+    /// One call's cost: the provider's price table and the cost the provider reported, the larger when
+    /// there are both (a field of a response never lowers the bill below the table price); `None` when
+    /// there is neither. A count the provider did not report (a cache read, say) is not
     /// a free zero: a table price needs every count the table is computed from.
     fn call_cost(&self, model: &str, b: &Billing) -> Option<f64> {
         let priced = b
@@ -399,7 +426,10 @@ impl Agent {
             .covers(self.provider.price_inputs())
             .then(|| self.provider.price_billing(model, b))
             .flatten();
-        priced.or(b.reported_cost_usd)
+        match (priced, b.reported_cost_usd) {
+            (Some(table), Some(reported)) => Some(table.max(reported)),
+            (table, reported) => table.or(reported),
+        }
     }
 
     /// Books one billed call and returns its cost. The task's cost is the sum of the calls' own
@@ -756,6 +786,13 @@ impl Agent {
                     "cache_hit_rate": hit_rate,
                 }),
             );
+
+            // Opaque content goes back verbatim on the next request, so a configured credential in it could be neither
+            // sent nor masked. It is found when the response arrives: nothing of the turn runs, and a final answer
+            // is no success.
+            if self.opaque_secret(&response.blocks) {
+                return Finish::error(String::new(), OPAQUE_SECRET.to_owned());
+            }
 
             // A final answer needs no further call, so crossing the budget with it is no failure.
             let final_answer = response.stop_reason == StopReason::EndTurn && response.tool_uses.is_empty();

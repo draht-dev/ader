@@ -155,11 +155,15 @@ impl Provider for Anthropic {
     /// One-hour cache writes cost twice the input price, 5-minute ones 1.25 times. A write count with no split by
     /// lifetime (only the flat count was reported) is priced at the 1-hour rate: an upper bound, never an undercount.
     ///
-    /// A cost the server reports (an Anthropic-compatible router such as OpenRouter) is what it charged: it wins.
+    /// A cost the server reports (an Anthropic-compatible router such as OpenRouter) is the price of a model the table
+    /// does not know; where the table has one, the larger of the two is booked.
     fn price_billing(&self, model: &str, billing: &Billing) -> Option<f64> {
-        billing
-            .reported_cost_usd
-            .or_else(|| crate::cost_usd_by_lifetime(model, &billing.usage, billing.cache_write_5m))
+        let table = crate::cost_usd_by_lifetime(model, &billing.usage, billing.cache_write_5m);
+        match (billing.reported_cost_usd, table) {
+            // A field of the response never lowers the bill below the table price.
+            (Some(reported), Some(table)) => Some(reported.max(table)),
+            (reported, table) => reported.or(table),
+        }
     }
 }
 
@@ -417,6 +421,13 @@ impl Accumulator {
                 // A message that has stopped is not one that is starting.
                 if ev.pointer("/message/stop_reason").is_some_and(|r| !r.is_null()) {
                     return Err(self.bad("a message_start with a stop_reason"));
+                }
+                // A message starts empty: content that came with it is output that cannot be told from the blocks.
+                if ev
+                    .pointer("/message/content")
+                    .is_some_and(|c| !c.is_null() && !c.as_array().is_some_and(Vec::is_empty))
+                {
+                    return Err(self.bad("a message_start that already has content"));
                 }
                 self.started = true;
                 let msg = ev.get("message");
@@ -735,7 +746,35 @@ struct Counts {
 }
 
 impl Counts {
+    /// A usage with `iterations` (compaction): the top level counts only the last iteration, the call billed all of
+    /// them. Each count is the sum over the iterations, and of that and the top level the larger counts.
     fn merge(&mut self, u: &Value) {
+        if let Some(iterations) = u.get("iterations").and_then(Value::as_array) {
+            let total = |path: &str| {
+                let counts: Vec<u64> = iterations.iter().filter_map(|i| i.pointer(path)?.as_u64()).collect();
+                (!counts.is_empty()).then(|| counts.iter().fold(0u64, |a, n| a.saturating_add(*n)))
+            };
+            let mut sum = Map::new();
+            for key in COUNT_FIELDS {
+                if let Some(n) = total(&format!("/{key}")) {
+                    sum.insert(key.to_owned(), json!(n));
+                }
+            }
+            let mut created = Map::new();
+            for key in ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"] {
+                if let Some(n) = total(&format!("/cache_creation/{key}")) {
+                    created.insert(key.to_owned(), json!(n));
+                }
+            }
+            if !created.is_empty() {
+                sum.insert("cache_creation".to_owned(), Value::Object(created));
+            }
+            self.merge_counts(&Value::Object(sum));
+        }
+        self.merge_counts(u);
+    }
+
+    fn merge_counts(&mut self, u: &Value) {
         let set = |count: Option<u64>, slot: &mut u64, seen: &mut bool| {
             if let Some(n) = count {
                 *slot = if *seen { (*slot).max(n) } else { n };
@@ -793,10 +832,16 @@ impl Counts {
             cache_write: self.seen.cache_write || self.write_5m.is_some() || self.write_1h.is_some(),
             ..self.seen
         };
+        let reported_cost_usd = match self.money.as_ref().map(crate::openai::reported_charge) {
+            Some(crate::openai::Charge::Known(cost)) => Some(cost),
+            // A charge that is only partly known is no cost and no count: the table price is no stand-in for it.
+            Some(crate::openai::Charge::Unknown) => return Billing::unknown(),
+            Some(crate::openai::Charge::Unreported) | None => None,
+        };
         Billing {
             usage: Usage { cache_write: self.writes(), ..self.usage },
             known,
-            reported_cost_usd: self.money.as_ref().and_then(crate::openai::reported_cost),
+            reported_cost_usd,
             total_tokens: None,
             cache_write_5m: self.write_5m.unwrap_or(0).min(self.writes()),
         }
@@ -812,27 +857,33 @@ fn event_usages(v: &Value) -> impl Iterator<Item = &Value> {
         |u| {
             COUNT_FIELDS.iter().any(|k| u.get(*k).and_then(Value::as_u64).is_some())
                 || NESTED_COUNTS.iter().any(|p| u.pointer(p).and_then(Value::as_u64).is_some())
+                || u.get("iterations").is_some_and(|v| !v.is_null())
                 || ["cost", "is_byok", "cost_details"].iter().any(|k| u.get(*k).is_some_and(|v| !v.is_null()))
         },
     )
 }
 
-/// A usage that cannot be taken as it is: not an object, or a count it reads that is not a whole number.
+/// A usage that cannot be taken as it is: not an object, a recognised count (anywhere in it) that is not a whole number,
+/// a cost that is not one, or details and iterations that are not objects and a list of them.
 fn usage_malformed(u: &Value) -> bool {
     if u.is_null() {
         return false;
     }
     let Some(o) = u.as_object() else { return true };
-    let bad_count = |v: Option<&Value>| v.is_some_and(|v| !v.is_null() && v.as_u64().is_none());
-    if COUNT_FIELDS.iter().any(|k| bad_count(o.get(*k))) || crate::openai::money_malformed(o) {
+    if crate::openai::counts_malformed(u) || crate::openai::money_malformed(o) {
         return true;
     }
-    // The details are objects of counts (or nothing).
-    ["cache_creation", "output_tokens_details"].iter().any(|k| match o.get(*k) {
+    let iterations_bad = match o.get("iterations") {
         None | Some(Value::Null) => false,
-        Some(Value::Object(_)) => false,
+        Some(Value::Array(a)) => a.iter().any(|i| !i.is_object()),
         Some(_) => true,
-    }) || NESTED_COUNTS.iter().any(|p| bad_count(u.pointer(p)))
+    };
+    // The details are objects of counts (or nothing).
+    iterations_bad
+        || ["cache_creation", "output_tokens_details"].iter().any(|k| match o.get(*k) {
+            None | Some(Value::Null) | Some(Value::Object(_)) => false,
+            Some(_) => true,
+        })
 }
 
 /// The counts inside the details objects that [`merge_usage`] reads.

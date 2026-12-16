@@ -2546,6 +2546,7 @@ fn counts_that_contradict_their_totals_are_an_unknown_bill() {
         json!({"prompt_tokens": 100, "completion_tokens": 5, "prompt_cache_hit_tokens": 80, "prompt_cache_miss_tokens": 40}),
         json!({"prompt_tokens": 100, "completion_tokens": 5, "completion_tokens_details": {"reasoning_tokens": 9}}),
         json!({"prompt_tokens": 100, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 101}}),
+        json!({"prompt_tokens": 100, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 60, "cache_write_tokens": 50}}),
         json!({"prompt_tokens": 100, "completion_tokens": 5, "prompt_tokens_details": {"audio_tokens": 500}}),
     ] {
         let e = refused(vec![chunk(json!({"content": "x"}), Some("stop")), usage_chunk(usage.clone())]);
@@ -3219,7 +3220,7 @@ fn details_that_overlap_are_each_bounded_by_their_own_side_and_never_summed() {
     assert_eq!(books(audio), Some(1300));
     // Cached tokens beside cache writes, as OpenRouter reports them.
     let written = json!({"prompt_tokens": 100, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 60, "cache_write_tokens": 50}});
-    assert!(books(written).is_some());
+    assert!(books(written).is_none());
     // A detail above its own side, and prompt and completion details that cannot both be true, are unknown.
     for usage in [
         json!({"total_tokens": 100, "prompt_tokens_details": {"cached_tokens": 80}, "completion_tokens_details": {"reasoning_tokens": 80}}),
@@ -3306,5 +3307,193 @@ fn byok_accounting_is_completed_across_chunks_and_places_in_either_order() {
         let r = run(&mock.client(), &request()).0.unwrap();
         let c = r.earlier_attempts[0].reported_cost_usd.unwrap();
         assert!((c - 0.9).abs() < 1e-9, "{c}");
+    }
+}
+
+// Round 18.
+
+/// Whether a call with these events (an answer, then the usage objects) ends with a bill nobody knows: a failed
+/// call that carries no figure, or an answer whose figures are not known.
+fn bill_is_unknown(usages: Vec<Value>) -> bool {
+    let mut ev = vec![chunk(json!({"content": "x"}), Some("stop"))];
+    ev.extend(usages.into_iter().map(usage_chunk));
+    match run(&one_stream(ev).client(), &request()).0 {
+        Ok(r) => r.billing().budget_tokens().is_none() && r.reported_cost_usd.is_none(),
+        Err(e) => e.billing().is_some_and(|b| b.budget_tokens().is_none()),
+    }
+}
+
+#[test]
+fn only_recognised_counts_are_validated_and_what_else_a_server_sends_is_ignored() {
+    // Qwen's cache report (https://www.alibabacloud.com/help/en/model-studio/partial-mode): a string beside the counts.
+    let qwen = json!({"prompt_tokens": 60, "completion_tokens": 7, "total_tokens": 67,
+        "prompt_tokens_details": {"cached_tokens": 30, "cache_type": "implicit"}});
+    assert_eq!(books(qwen), Some(67));
+    // Whatever type an unrecognised field has, and wherever it is.
+    let other = json!({"prompt_tokens": 60, "completion_tokens": 7, "total_tokens": 67,
+        "service_tier": "flex", "weird_tokens": -5, "nested": {"fraction": 1.5, "list": [1, "a"]},
+        "prompt_tokens_details": {"cached_tokens": 30, "unknown_count": 1e9, "unknown_object": {"a": 1}},
+        "completion_tokens_details": {"mystery": "x", "reasoning_tokens": 2}});
+    assert_eq!(books(other), Some(67));
+    // A recognised count that is no whole number is malformed at any level of nesting.
+    for usage in [
+        json!({"prompt_tokens": 60, "completion_tokens": 7, "extras": {"audio_tokens": "9"}}),
+        json!({"prompt_tokens": 60, "completion_tokens": 7, "extras": [{"image_tokens": 1.5}]}),
+        json!({"prompt_tokens": 60, "completion_tokens": 7, "prompt_tokens_details": {"deep": {"text_tokens": -1}}}),
+        json!({"prompt_tokens": 60, "completion_tokens": 7, "completion_tokens_details": {"rejected_prediction_tokens": null, "accepted_prediction_tokens": "1"}}),
+    ] {
+        assert!(bill_is_unknown(vec![usage.clone()]), "{usage}");
+    }
+}
+
+#[test]
+fn an_object_in_a_count_field_is_malformed_and_never_hides_behind_a_valid_number() {
+    let base = json!({"prompt_tokens": 60, "completion_tokens": 7});
+    let hidden = |key: &str, details: &str, value: Value| {
+        let mut u = base.clone();
+        u[details] = json!({ key: value });
+        u
+    };
+    for (details, key) in [
+        ("prompt_tokens_details", "cached_tokens"),
+        ("prompt_tokens_details", "audio_tokens"),
+        ("completion_tokens_details", "reasoning_tokens"),
+    ] {
+        let object = hidden(key, details, json!({"a": 1}));
+        let number = hidden(key, details, json!(3));
+        // Alone, before a valid number, after it, and in the one chunk with another place that holds a number.
+        assert!(bill_is_unknown(vec![object.clone()]), "{object}");
+        assert!(bill_is_unknown(vec![object.clone(), number.clone()]), "{object} then {number}");
+        assert!(bill_is_unknown(vec![number.clone(), object.clone()]), "{number} then {object}");
+        let e = Mock::start(vec![Reply::error(
+            400,
+            json!({"error": {"message": "x", "usage": object}, "usage": number}),
+        )]);
+        let e = run(&e.client(), &request()).0.unwrap_err();
+        assert!(e.billing().is_some_and(|b| b.budget_tokens().is_none()), "http {e:?}");
+    }
+    for object in [
+        json!({"prompt_tokens": {"a": 1}, "completion_tokens": 7}),
+        json!({"prompt_tokens": 60, "completion_tokens": {}}),
+        json!({"prompt_tokens": 60, "completion_tokens": 7, "prompt_cache_hit_tokens": {"a": 1}}),
+    ] {
+        assert!(bill_is_unknown(vec![base.clone(), object.clone()]), "{object}");
+    }
+}
+
+#[test]
+fn only_the_documented_disjoint_groups_are_summed() {
+    for usage in [
+        // Cache hit, miss and reasoning: the first two fill the prompt, reasoning is a part of the completion.
+        json!({"total_tokens": 100, "prompt_cache_hit_tokens": 55, "prompt_cache_miss_tokens": 45, "completion_tokens_details": {"reasoning_tokens": 45}}),
+        // Predictions accepted and rejected are disjoint parts of the completion.
+        json!({"prompt_tokens": 10, "completion_tokens": 5, "completion_tokens_details": {"accepted_prediction_tokens": 5, "rejected_prediction_tokens": 3}}),
+        // Read, write and miss of one prompt.
+        json!({"prompt_tokens": 100, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 60, "cache_write_tokens": 50}}),
+        json!({"prompt_tokens": 100, "completion_tokens": 5, "prompt_cache_hit_tokens": 60, "prompt_cache_miss_tokens": 30, "prompt_tokens_details": {"cache_write_tokens": 20}}),
+        // The prompt group beside the largest completion detail, and the other way round.
+        json!({"total_tokens": 100, "prompt_tokens_details": {"cached_tokens": 50, "cache_write_tokens": 30}, "completion_tokens_details": {"reasoning_tokens": 30}}),
+        json!({"total_tokens": 100, "prompt_tokens_details": {"cached_tokens": 30}, "completion_tokens_details": {"accepted_prediction_tokens": 40, "rejected_prediction_tokens": 40}}),
+    ] {
+        assert!(bill_is_unknown(vec![usage.clone()]), "{usage}");
+        // The same split over two chunks, and over the outer usage and the one inside an error body.
+        let (mut first, mut second) = (usage.clone(), usage.clone());
+        let keys: Vec<String> = usage.as_object().unwrap().keys().cloned().collect();
+        let half = keys.len() / 2;
+        first.as_object_mut().unwrap().retain(|k, _| keys[..half].contains(k));
+        second.as_object_mut().unwrap().retain(|k, _| keys[half..].contains(k));
+        assert!(bill_is_unknown(vec![first, second]), "split {usage}");
+    }
+    // What is not summed stays a bill: modalities overlap each other and the cache.
+    for (usage, tokens) in [
+        (
+            json!({"prompt_tokens": 1280, "completion_tokens": 20, "total_tokens": 1300, "prompt_tokens_details": {"cached_tokens": 1024, "audio_tokens": 800}}),
+            1300,
+        ),
+        (
+            json!({"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110, "prompt_tokens_details": {"text_tokens": 100, "image_tokens": 60, "audio_tokens": 60, "cached_tokens": 40}, "completion_tokens_details": {"text_tokens": 10, "audio_tokens": 10, "reasoning_tokens": 10}}),
+            110,
+        ),
+        (
+            json!({"prompt_tokens": 100, "completion_tokens": 5, "prompt_cache_hit_tokens": 60, "prompt_cache_miss_tokens": 40}),
+            105,
+        ),
+        (
+            json!({"prompt_tokens": 100, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 60, "cache_write_tokens": 40}}),
+            105,
+        ),
+        (
+            json!({"prompt_tokens": 10, "completion_tokens": 5, "completion_tokens_details": {"accepted_prediction_tokens": 3, "rejected_prediction_tokens": 2}}),
+            15,
+        ),
+        (
+            json!({"prompt_tokens": 262960, "completion_tokens": 1744, "total_tokens": 264704, "prompt_tokens_details": {"text_tokens": 262960, "cached_tokens": 257955}}),
+            264_704,
+        ),
+    ] {
+        assert_eq!(books(usage.clone()), Some(tokens), "{usage}");
+    }
+}
+
+#[test]
+fn a_byok_charge_that_is_only_partly_known_is_an_unknown_bill() {
+    let call = json!({"prompt_tokens": 5, "completion_tokens": 1, "cost": 0.1, "is_byok": true});
+    let with = |details: Value| {
+        let mut u = call.clone();
+        u["cost_details"] = details;
+        u
+    };
+    let prompt = json!({"upstream_inference_prompt_cost": 0.6});
+    let parts = json!({"upstream_inference_prompt_cost": 0.6, "upstream_inference_completions_cost": 0.3});
+    let unknown = [
+        with(json!({"upstream_inference_cost": 0})),
+        with(json!({"upstream_inference_cost": null})),
+        with(json!({"upstream_inference_cost": 0, "upstream_inference_prompt_cost": 0.6})),
+        with(json!({"upstream_inference_cost": null, "upstream_inference_completions_cost": 0.3})),
+        with(prompt.clone()),
+    ];
+    for usage in unknown {
+        assert!(bill_is_unknown(vec![usage.clone()]), "{usage}");
+        // A 503 whose body shows it billed an unknown amount: it is not retried for free.
+        let body = json!({"error": {"message": "x", "code": 503}, "usage": usage});
+        let mock =
+            Mock::start(vec![Reply::error(503, body), Reply::sse(vec![data(&text_stream(&["x"])), done()])]);
+        let e = run(&mock.client(), &request()).0.unwrap_err();
+        let billed = e.billing().expect("billed");
+        assert!(billed.reported_cost_usd.is_none() && billed.budget_tokens().is_none(), "{usage} {e:?}");
+        assert_eq!(mock.requests(), 1, "{usage}");
+    }
+    // A positive total stands alone; both parts stand alone; a total and the sum of the parts disagree: the larger.
+    let cost = |details: Value| reported_cost(with(details)).map(|c| (c * 1e6).round() / 1e6);
+    assert_eq!(cost(json!({"upstream_inference_cost": 0.9})), Some(1.0));
+    assert_eq!(cost(parts.clone()), Some(1.0));
+    assert_eq!(
+        cost(
+            json!({"upstream_inference_cost": 0, "upstream_inference_prompt_cost": 0.6, "upstream_inference_completions_cost": 0.3})
+        ),
+        Some(1.0)
+    );
+    assert_eq!(
+        cost(
+            json!({"upstream_inference_cost": 2.0, "upstream_inference_prompt_cost": 0.6, "upstream_inference_completions_cost": 0.3})
+        ),
+        Some(2.1)
+    );
+    // The pieces in chunks of their own, in either order, once the accounting is complete.
+    let (a, b) = (with(json!({"upstream_inference_cost": 0})), json!({"cost_details": parts}));
+    for pair in [vec![a.clone(), b.clone()], vec![b.clone(), a.clone()]] {
+        assert!(!bill_is_unknown(pair), "complete");
+    }
+    // ... and a body in which the accounting is never completed.
+    assert!(bill_is_unknown(vec![a, json!({"cost_details": prompt})]));
+}
+
+#[test]
+fn deferred_tools_tokens_are_a_floor_for_the_total_and_validated_like_any_count() {
+    let usage = |deferred: Value| json!({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "deferred_tools_details": {"total_tokens": deferred}});
+    assert_eq!(books(usage(json!(400))), Some(400));
+    assert_eq!(books(usage(json!(3))), Some(15));
+    for bad in [json!(1.5), json!("9"), json!(-1), json!({"a": 1})] {
+        assert!(bill_is_unknown(vec![usage(bad.clone())]), "{bad}");
     }
 }

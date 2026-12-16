@@ -50,6 +50,7 @@ pub const HANDOVER_OTHER: [&str; 12] = [
 /// not masked. A test reads the sources and fails for a word of this shape that is missing here.
 pub const PROTOCOL_WORDS: &[&str] = &[
     "ProviderDisabled",
+    "accepted_prediction_tokens",
     "additionalProperties",
     "anthropic-claude-v1",
     "authentication_error",
@@ -101,6 +102,7 @@ pub const PROTOCOL_WORDS: &[&str] = &[
     "reasoning_effort",
     "reasoning_tokens",
     "redacted_thinking",
+    "rejected_prediction_tokens",
     "sandbox.bwrap_path",
     "truncated_fields",
     "upstream_inference_completions_cost",

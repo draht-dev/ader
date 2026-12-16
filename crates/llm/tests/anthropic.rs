@@ -2782,3 +2782,154 @@ fn a_cost_that_an_anthropic_compatible_router_reports_is_booked_like_draht_books
     assert_eq!((b.reported_cost_usd, b.budget_tokens()), (Some(0.9), None), "{e:?}");
     assert_eq!(mock.requests(), 1, "an attempt that billed $0.90 is not retried");
 }
+
+// Round 18.
+
+#[test]
+fn a_message_that_starts_with_content_is_malformed() {
+    for content in [json!([{"type": "text", "text": "hi"}]), json!("hi"), json!({"a": 1})] {
+        let mut ev = text_stream(&["x"]);
+        ev[0]["message"]["content"] = content.clone();
+        let e = run_events(ev).unwrap_err();
+        assert!(bill_is_unknown(&e), "{content}: {e:?}");
+    }
+    for content in [json!([]), json!(null)] {
+        let mut ev = text_stream(&["x"]);
+        ev[0]["message"]["content"] = content;
+        assert!(run_events(ev).is_ok());
+    }
+}
+
+#[test]
+fn the_iterations_of_a_compaction_are_summed_and_the_larger_of_that_and_the_top_level_is_billed() {
+    // The documented example (compaction): the top level is the last iteration only.
+    let ev = usage_stream(
+        json!({"input_tokens": 45000, "output_tokens": 1}),
+        json!({"input_tokens": 45000, "output_tokens": 1234, "iterations": [
+            {"type": "compaction", "input_tokens": 180000, "output_tokens": 3500},
+            {"type": "message", "input_tokens": 23000, "output_tokens": 1000}]}),
+    );
+    let r = run_events(ev).unwrap();
+    assert_eq!((r.usage.input, r.usage.output, r.billing().budget_tokens()), (203_000, 4_500, Some(207_500)));
+    // The cache counts of the iterations are summed too; a top level above the sum stays.
+    let ev = usage_stream(
+        json!({"input_tokens": 9, "output_tokens": 1}),
+        json!({"input_tokens": 10, "output_tokens": 900, "cache_read_input_tokens": 70, "iterations": [
+            {"input_tokens": 4, "output_tokens": 100, "cache_read_input_tokens": 30},
+            {"input_tokens": 5, "output_tokens": 200, "cache_read_input_tokens": 60}]}),
+    );
+    let r = run_events(ev).unwrap();
+    assert_eq!((r.usage.input, r.usage.output, r.usage.cache_read), (10, 900, 90));
+    // Validated like any count; and `iterations` is a list of objects.
+    for bad in [
+        json!([{"input_tokens": 1.5}]),
+        json!([{"output_tokens": "9"}]),
+        json!([{"cache_creation": {"ephemeral_5m_input_tokens": -1}}]),
+        json!([5]),
+        json!({"input_tokens": 1}),
+        json!("x"),
+    ] {
+        let ev = usage_stream(
+            json!({"input_tokens": 12, "output_tokens": 1}),
+            json!({"output_tokens": 5, "iterations": bad.clone()}),
+        );
+        let e = run_events(ev).unwrap_err();
+        assert!(bill_is_unknown(&e), "{bad}: {e:?}");
+    }
+}
+
+#[test]
+fn only_recognised_counts_are_validated_on_anthropic_too() {
+    // Fields the provider does not read are ignored, whatever their type.
+    let ev = usage_stream(
+        json!({"input_tokens": 12, "output_tokens": 1, "service_tier": "standard", "future": {"x": "y"}}),
+        json!({"output_tokens": 5, "server_tool_use": {"web_search_requests": "many"}, "inference_geo": 7}),
+    );
+    assert_eq!(run_events(ev).unwrap().usage.output, 5);
+    // A recognised count that is no number is malformed wherever it is.
+    for bad in [
+        json!({"deep": {"input_tokens": "3"}}),
+        json!({"cache_creation": {"ephemeral_1h_input_tokens": {"a": 1}}}),
+    ] {
+        let ev = usage_stream(json!({"input_tokens": 12, "output_tokens": 1}), {
+            let mut u = json!({"output_tokens": 5});
+            u.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+            u
+        });
+        let e = run_events(ev).unwrap_err();
+        assert!(bill_is_unknown(&e), "{bad}: {e:?}");
+    }
+}
+
+#[test]
+fn a_byok_charge_that_is_partly_known_is_unknown_on_anthropic_and_never_priced_from_the_table() {
+    let mock = Mock::start(vec![]);
+    let client = mock.client(api_key());
+    for details in [
+        json!({"upstream_inference_cost": 0}),
+        json!({"upstream_inference_cost": null, "upstream_inference_prompt_cost": 0.6}),
+        json!({"upstream_inference_completions_cost": 0.3}),
+    ] {
+        let ev = usage_stream(
+            json!({"input_tokens": 12, "output_tokens": 1}),
+            json!({"output_tokens": 5, "cost": 0.1, "is_byok": true, "cost_details": details.clone()}),
+        );
+        let r = run_events(ev).unwrap();
+        assert!(r.billing().budget_tokens().is_none() && r.reported_cost_usd.is_none(), "{details}: {r:?}");
+        assert_eq!(r.known, ader_llm::UsageKnown::NONE, "{details}");
+        // The table price of a Claude model is not a fallback: no count is known for it to price.
+        assert!(!r.billing().known.input, "{details}");
+        let _ = &client;
+        // The same in an HTTP error body.
+        let body = json!({"type": "error", "error": {"type": "overloaded_error", "message": "x"},
+            "usage": {"cost": 0.1, "is_byok": true, "cost_details": details.clone()}});
+        let mut reply = Reply::error(503, "overloaded_error", "x");
+        reply.chunks = vec![body.to_string().into_bytes()];
+        let mock = Mock::start(vec![reply, Reply::sse(vec![sse(&text_stream(&["x"]))])]);
+        let e = run(&mock.client(api_key()), &request()).0.unwrap_err();
+        assert!(bill_is_unknown(&e) && e.billing().unwrap().reported_cost_usd.is_none(), "{details}: {e:?}");
+        assert_eq!(mock.requests(), 1);
+    }
+    // The pieces in two events complete it, either way round.
+    let (a, b) = (
+        json!({"cost": 0.1, "is_byok": true, "cost_details": {"upstream_inference_cost": 0}}),
+        json!({"cost_details": {"upstream_inference_prompt_cost": 0.6, "upstream_inference_completions_cost": 0.3}}),
+    );
+    for (first, second) in [(a.clone(), b.clone()), (b, a)] {
+        let mut ev =
+            usage_stream(json!({"input_tokens": 12, "output_tokens": 1}), json!({"output_tokens": 5}));
+        ev[0]["message"]["usage"].as_object_mut().unwrap().extend(first.as_object().unwrap().clone());
+        let at = ev.len() - 2;
+        ev[at]["usage"].as_object_mut().unwrap().extend(second.as_object().unwrap().clone());
+        let c = run_events(ev).unwrap().reported_cost_usd.unwrap();
+        assert!((c - 1.0).abs() < 1e-9, "{c}");
+    }
+}
+
+#[test]
+fn a_reported_cost_never_lowers_the_bill_below_the_table_price_on_anthropic() {
+    let mock = Mock::start(vec![]);
+    let client = mock.client(api_key());
+    // 1,000,000 input tokens of Haiku 5.5 cost 0.10 USD.
+    let call = |cost: f64| {
+        run_events(usage_stream(
+            json!({"input_tokens": 1_000_000, "output_tokens": 1}),
+            json!({"output_tokens": 0, "cost": cost}),
+        ))
+        .unwrap()
+    };
+    let low = call(0.01);
+    let table = client.price_billing("claude-haiku-5-5", &low.billing()).unwrap();
+    assert!(table >= 0.10 - 1e-9, "{table}");
+    assert_eq!(client.price_billing("claude-haiku-5-5", &call(5.0).billing()), Some(5.0));
+}
+
+#[test]
+fn a_bare_data_line_after_message_stop_is_an_event() {
+    let whole = || sse(&text_stream(&["x"]));
+    for late in [&b"data\n\n"[..], b"data\r\n\r\n", b"data\n"] {
+        let body = [whole(), late.to_vec()].concat();
+        let e = run(&Mock::start(vec![Reply::sse(vec![body])]).client(api_key()), &request()).0.unwrap_err();
+        assert!(bill_is_unknown(&e), "{late:?}: {e:?}");
+    }
+}

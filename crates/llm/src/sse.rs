@@ -124,7 +124,8 @@ impl SseParser {
                     self.last_name = name;
                     return Ok(Some(std::mem::take(&mut self.data).join("\n")));
                 }
-            } else if let Some(rest) = line.strip_prefix("data:") {
+            } else if let Some(rest) = line.strip_prefix("data:").or_else(|| (line == "data").then_some("")) {
+                // A line with the field name alone is a data field with an empty value (the SSE spec).
                 let rest = rest.strip_prefix(' ').unwrap_or(rest);
                 self.data_len = self.data_len.saturating_add(rest.len());
                 if self.data_len > self.limit {

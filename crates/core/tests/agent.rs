@@ -1293,11 +1293,14 @@ fn a_price_needs_the_counts_it_cannot_be_bounded_without() {
 
 #[test]
 fn cost_comes_from_the_price_table_then_from_the_provider() {
-    // Table price wins over a reported cost.
+    // A reported cost never lowers the bill below the table price: the larger of the two is booked.
     let (report, lines) =
-        run_priced("priced-model", vec![unknown(done("x"), ader_llm::UsageKnown::ALL, Some(9.0))]);
+        run_priced("priced-model", vec![unknown(done("x"), ader_llm::UsageKnown::ALL, Some(0.01))]);
     assert_eq!(report.cost_usd, Some(0.1));
     assert_eq!(lines.iter().find(|l| l["type"] == "assistant").unwrap()["cost_usd"], 0.1);
+    let (report, _) =
+        run_priced("priced-model", vec![unknown(done("x"), ader_llm::UsageKnown::ALL, Some(9.0))]);
+    assert_eq!(report.cost_usd, Some(9.0));
     // No table price: the reported cost, summed over the turns.
     let replies = vec![
         unknown(script("t1", "return 1"), ader_llm::UsageKnown::ALL, Some(0.25)),
@@ -2297,4 +2300,52 @@ fn a_credential_in_openrouter_reasoning_details_stops_the_task_before_the_reques
     let run = h.run(vec![ok(first), ok(done("done"))]);
     let Message::Assistant { blocks } = &run.requests[1].messages[1] else { panic!("no assistant message") };
     assert_eq!(blocks[0], details);
+}
+
+// Round 18.
+
+#[test]
+fn a_credential_in_opaque_content_stops_the_task_when_the_response_arrives() {
+    let h = two_keys();
+    let secret = format!("key {KEY_ACTIVE}");
+    let places = [
+        json!({"type": "thinking", "thinking": secret.clone(), "signature": "sig"}),
+        json!({"type": "redacted_thinking", "data": secret.clone()}),
+        json!({"type": "reasoning_content", "text": secret.clone()}),
+        json!({"type": "reasoning_details", "details": [{"data": secret.clone()}]}),
+        json!({"type": "extra_content", "value": {"k": secret.clone()}}),
+    ];
+    for (place, block) in places.iter().enumerate() {
+        // A turn with a tool: nothing of it runs, and no further request is made.
+        let mut first = script("t1", "text('ran')");
+        first.blocks.insert(0, block.clone());
+        let run = h.run(vec![ok(first), ok(done("done"))]);
+        assert_eq!((run.report.exit, run.requests.len()), (Exit::Error, 1), "tool turn, place {place}");
+        assert!(
+            !run.events
+                .iter()
+                .any(|e| matches!(e, Event::ScriptFinished { .. } | Event::ScriptStarted { .. })),
+            "tool turn, place {place}: a script ran"
+        );
+        // A final answer is not success either.
+        let mut last = done("all done");
+        last.blocks.insert(0, block.clone());
+        let run = h.run(vec![ok(last)]);
+        assert_eq!(run.report.exit, Exit::Error, "final turn, place {place}");
+        assert!(!run.report.final_text.contains("all done"), "final turn, place {place}");
+    }
+    // The extra content of a call is opaque too.
+    let mut first = script("t1", "text('ran')");
+    first.blocks.iter_mut().find(|b| b["type"] == "tool_use").unwrap()["extra_content"] =
+        json!({"k": secret});
+    let run = h.run(vec![ok(first), ok(done("done"))]);
+    assert_eq!((run.report.exit, run.requests.len()), (Exit::Error, 1));
+    assert!(!run
+        .events
+        .iter()
+        .any(|e| matches!(e, Event::ScriptFinished { .. } | Event::ScriptStarted { .. })));
+    // Nothing configured in them: the turn runs as before.
+    let mut first = script("t1", "return 1");
+    first.blocks.insert(0, json!({"type": "reasoning_content", "text": "plain"}));
+    assert_eq!(h.run(vec![ok(first), ok(done("done"))]).report.exit, Exit::Ok);
 }
