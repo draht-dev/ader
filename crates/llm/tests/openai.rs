@@ -526,9 +526,7 @@ fn http_errors_are_typed() {
 fn a_non_json_error_body_is_quoted() {
     let replies = (0..3)
         .map(|_| {
-            let mut r = Reply::error(502, json!(null)).with_header("retry-after", "0");
-            r.chunks = vec![b"<html>bad gateway</html>".to_vec()];
-            r
+            body_reply(502, "text/html", b"<html>bad gateway</html>".to_vec()).with_header("retry-after", "0")
         })
         .collect();
     let mock = Mock::start(replies);
@@ -537,8 +535,50 @@ fn a_non_json_error_body_is_quoted() {
         matches!(e.kind(), LlmError::Api { status: 502, message, .. } if message.contains("bad gateway")),
         "{e:?}"
     );
-    // Text is not a JSON object: it may hide a usage, so the bill is unknown and nothing is repeated.
-    assert_eq!((mock.requests(), e.billing().expect("billed").budget_tokens()), (1, None));
+    // A gateway's page carries no usage report: a known zero, quoted, and retried as before.
+    assert_eq!((mock.requests(), e.billing()), (3, None));
+}
+
+fn body_reply(status: u16, content_type: &str, body: Vec<u8>) -> Reply {
+    Reply {
+        status,
+        headers: vec![("content-type", content_type.into())],
+        chunks: vec![body],
+        stall: Duration::ZERO,
+    }
+}
+
+#[test]
+fn json_is_read_strictly_by_its_type_or_its_first_byte_and_text_is_text() {
+    let json = b"{\"error\":{\"message\":\"busy\"},\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":1}}"
+        .to_vec();
+    let mut bom = vec![0xEF, 0xBB, 0xBF];
+    bom.extend_from_slice(&json);
+    let cases: Vec<(&str, &str, Vec<u8>, bool)> = vec![
+        ("BOM and JSON, a JSON type", "application/json", bom.clone(), true),
+        ("BOM and JSON, a +json type", "application/problem+json; charset=utf-8", bom.clone(), true),
+        ("BOM and JSON, no type", "text/plain", bom.clone(), true),
+        ("text with a JSON type", "application/json", b"upstream connect error".to_vec(), true),
+        ("an array with no type", "text/plain", b"[1]".to_vec(), true),
+        ("a member twice", "application/json", b"{\"a\":1,\"a\":2}".to_vec(), true),
+        ("the same JSON without a BOM keeps its usage", "application/json", json.clone(), false),
+        ("HTML", "text/html", b"<html>503</html>".to_vec(), false),
+        ("text", "text/plain", b"upstream connect error".to_vec(), false),
+    ];
+    for (what, ty, body, unknown) in cases {
+        let mock = Mock::start(
+            (0..3).map(|_| body_reply(503, ty, body.clone()).with_header("retry-after", "0")).collect(),
+        );
+        let e = run(&mock.client(), &request()).0.unwrap_err();
+        if unknown {
+            assert!(e.billing().is_some_and(|b| b.budget_tokens().is_none()), "{what}: {e:?}");
+            assert_eq!(mock.requests(), 1, "{what}");
+        } else if what.contains("keeps its usage") {
+            assert_eq!(e.billing().expect("billed").budget_tokens(), Some(10), "{what}: {e:?}");
+        } else {
+            assert_eq!((mock.requests(), e.billing()), (3, None), "{what}: {e:?}");
+        }
+    }
 }
 
 #[test]
@@ -1901,15 +1941,11 @@ fn a_malformed_tool_calls_beside_a_finish_and_an_overload_error_is_not_retried()
 
 #[test]
 fn a_plain_text_error_body_of_exactly_the_capture_limit_is_whole() {
-    let body = |n: usize| {
-        let mut r = Reply::error(503, json!(null));
-        r.chunks = vec![vec![b'x'; n]];
-        r.with_header("retry-after", "0")
-    };
-    // 65,536 bytes then the end: a complete body, text and no JSON object, so an unknown bill and no retry.
+    let body = |n: usize| body_reply(503, "text/plain", vec![b'x'; n]).with_header("retry-after", "0");
+    // 65,536 bytes then the end: a complete body of text, an ordinary 503 that is retried.
     let mock = Mock::start(vec![body(65_536), body(65_536), body(65_536)]);
     let e = run(&mock.client(), &request()).0.unwrap_err();
-    assert_eq!((mock.requests(), e.billing().expect("billed").budget_tokens()), (1, None), "{e:?}");
+    assert_eq!((mock.requests(), e.billing()), (3, None), "{e:?}");
     // One byte more is not captured whole: an unknown bill, not retried, and the status is shown.
     let mock = Mock::start(vec![body(65_537), body(65_537), body(65_537)]);
     let e = run(&mock.client(), &request()).0.unwrap_err();
@@ -2283,7 +2319,16 @@ fn nothing_may_follow_done_or_an_error_event_and_a_cut_body_is_unknown() {
     unknown_bill(&raw_stream(vec![good.clone(), done(), done()]));
     // After an error event, [DONE] included.
     let err = json!({"error": {"message": "x", "code": 400}, "usage": {"prompt_tokens": 5, "completion_tokens": 1}});
-    unknown_bill(&raw_stream(vec![data(std::slice::from_ref(&err)), done()]));
+    unknown_bill(&raw_stream(vec![
+        data(std::slice::from_ref(&err)),
+        data(&[chunk(json!({}), None)]),
+        done(),
+    ]));
+    unknown_bill(&raw_stream(vec![data(std::slice::from_ref(&err)), done(), done()]));
+    // OpenRouter ends a mid-stream error with [DONE]: that is a clean end, and the usage of the error is the bill.
+    let e =
+        run(&raw_stream(vec![data(std::slice::from_ref(&err)), done()]).client(), &request()).0.unwrap_err();
+    assert_eq!(e.billing().expect("billed").budget_tokens(), Some(6), "{e:?}");
     // An error event that is the last event is the end of the stream, and what it reported is the bill.
     let e = run(&raw_stream(vec![data(&[err])]).client(), &request()).0.unwrap_err();
     assert_eq!(e.billing().expect("billed").budget_tokens(), Some(6), "{e:?}");
@@ -2409,4 +2454,43 @@ fn extra_content_from_several_fragments_keeps_the_value_and_an_extra_only_fragme
     ];
     let e = refused(ev);
     assert_eq!(e.billing().expect("billed").budget_tokens(), Some(15), "{e:?}");
+}
+
+#[test]
+fn the_turn_ends_within_the_bound_when_the_server_holds_the_connection_after_done_or_an_error() {
+    let mut reply = Reply::sse(vec![data(&finished_with_usage()), done()]);
+    reply.stall = Duration::from_secs(20);
+    let mock = Mock::start(vec![reply]);
+    let started = std::time::Instant::now();
+    let r = run(&mock.client(), &request()).0.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5), "waited {:?}", started.elapsed());
+    assert_eq!(r.text, "x");
+    // The same after an error event that is the last event, and after one followed by [DONE].
+    let err = json!({"error": {"message": "x", "code": 400}, "usage": {"prompt_tokens": 5, "completion_tokens": 1}});
+    for tail in [vec![], vec![done()]] {
+        let mut chunks = vec![data(std::slice::from_ref(&err))];
+        chunks.extend(tail);
+        let mut reply = Reply::sse(chunks);
+        reply.stall = Duration::from_secs(20);
+        let mock = Mock::start(vec![reply]);
+        let started = std::time::Instant::now();
+        let e = run(&mock.client(), &request()).0.unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5), "waited {:?}", started.elapsed());
+        assert_eq!(e.billing().expect("billed").budget_tokens(), Some(6), "{e:?}");
+    }
+}
+
+#[test]
+fn a_byte_after_done_that_arrives_within_the_bound_is_an_unknown_bill() {
+    let mut late = Reply::sse(vec![
+        data(&finished_with_usage()),
+        done(),
+        data(&[chunk(json!({"content": "late"}), None)]),
+    ]);
+    late.stall = Duration::from_millis(100);
+    unknown_bill(&Mock::start(vec![late]));
+    // Whitespace is nothing.
+    let mut quiet = Reply::sse(vec![data(&finished_with_usage()), done(), b"\n\n  \n".to_vec()]);
+    quiet.stall = Duration::from_millis(100);
+    assert!(run(&Mock::start(vec![quiet]).client(), &request()).0.is_ok());
 }

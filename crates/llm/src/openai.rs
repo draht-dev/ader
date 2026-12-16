@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
@@ -20,8 +20,8 @@ use crate::assemble::merge_extra;
 use crate::assemble::{assemble, Fragment, Scan};
 use crate::error::LlmError;
 use crate::http::{
-    cut_off_text, error_secrets, error_text, known_reason, new_agent, redact_secrets, safe_url, secret_forms,
-    with_retries, Call, Chunks, Failure, Sink,
+    cut_off_text, error_secrets, error_text, known_reason, new_agent, read_error_body, redact_secrets,
+    safe_url, secret_forms, with_retries, Call, Chunks, ErrorBody, Failure, Sink, Wait,
 };
 use crate::sse::SseParser;
 use crate::strict;
@@ -129,8 +129,8 @@ impl OpenAi {
         }
         let call = Call { agent: self.agent.clone(), url: self.url.clone(), headers, body: body.to_vec() };
         let secrets = error_secrets(&self.secrets);
-        let chunks = Chunks::open(call, cancel, &|status, raw, retry_after, complete| {
-            http_error(status, raw, retry_after, complete, &secrets)
+        let chunks = Chunks::open(call, cancel, &|status, raw, retry_after, complete, json_type| {
+            http_error(status, raw, retry_after, complete, json_type, &secrets)
         })?;
         read_stream(&chunks, cancel, sink, &self.ids).map_err(Failure::from)
     }
@@ -218,6 +218,7 @@ fn http_error(
     raw: &[u8],
     retry_after: Option<Duration>,
     complete: bool,
+    json_type: bool,
     secrets: &[String],
 ) -> LlmError {
     // The usage may be in the part that was not read: see the Anthropic provider.
@@ -225,11 +226,14 @@ fn http_error(
         return classify(status, "unknown", None, cut_off_text(status), retry_after)
             .with_billing(Billing::unknown());
     }
-    // A body is one JSON object, read strictly, or it is nothing. Text that is not (a member twice, a number out of
-    // range, bad UTF-8, an array, a page of HTML) may hide a usage: the text is quoted, the bill is unknown.
-    let blank = raw.iter().all(u8::is_ascii_whitespace);
-    let parsed: Option<Value> = strict::parse(raw).ok().filter(Value::is_object);
-    let unreadable = !blank && parsed.is_none();
+    // JSON is read strictly (a BOM, a member twice, a number out of range, bad UTF-8, an array: unreadable, and what it
+    // holds may be a usage, so its bill is unknown). Text from a gateway or proxy carries no usage report: a known zero
+    // that is quoted and can be retried.
+    let (parsed, unreadable) = match read_error_body(raw, json_type) {
+        ErrorBody::Json(v) => (Some(v), false),
+        ErrorBody::Unreadable => (None, true),
+        ErrorBody::Empty | ErrorBody::Text => (None, false),
+    };
     let err = parsed.as_ref().and_then(|v| v.get("error"));
     let message = match err {
         Some(Value::String(s)) => s.clone(),
@@ -356,8 +360,17 @@ fn read_stream(
                 return Err(acc.fail(e, false));
             }
         }
+        // `[DONE]` or a last error event came: only the end of the body may follow, within a bound.
+        if acc.ended() {
+            return acc.after_the_end(chunks, cancel, sink, &mut parser, ids);
+        }
     }
 }
+
+/// How long, and how much, is read after `[DONE]` or an error event for the end of the body. A server that holds the
+/// connection open does not hold the turn longer than this.
+const AFTER_END: Duration = Duration::from_secs(2);
+const AFTER_END_BYTES: usize = 64 * 1024;
 
 /// Builds the response from stream chunks.
 #[derive(Default)]
@@ -443,6 +456,69 @@ impl Accumulator {
         }
     }
 
+    /// `[DONE]` came, or an `error` event: the stream is over unless more arrives.
+    fn ended(&self) -> bool {
+        self.done || self.error_event.is_some()
+    }
+
+    /// Reads on until the end of the body or the bound. Whitespace is nothing; the one thing that may follow an error
+    /// event is `[DONE]`; any other byte is an event after the end of the stream, and the bill is unknown. No byte
+    /// within the bound is a clean end.
+    fn after_the_end(
+        mut self,
+        chunks: &Chunks,
+        cancel: &AtomicBool,
+        sink: &mut Sink<'_>,
+        parser: &mut SseParser,
+        ids: &IdBook,
+    ) -> Result<Response, LlmError> {
+        let deadline = Instant::now() + AFTER_END;
+        let mut seen = 0usize;
+        let after = |acc: &mut Self| {
+            acc.bad("an event after the end of the stream");
+            LlmError::Stream("an event came after the end of the stream".into())
+        };
+        let mut open = parser.unfinished();
+        while !open && seen < AFTER_END_BYTES {
+            let bytes = match chunks.next_before(cancel, deadline) {
+                Ok(Wait::Bytes(c)) => c,
+                Ok(Wait::End | Wait::Timeout) => break,
+                Err(e) => return Err(self.fail(e, false)),
+            };
+            seen += bytes.len();
+            if bytes.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            if let Err(m) = parser.push(&bytes) {
+                self.bad(&m);
+                return Err(self.fail(LlmError::Stream(m), false));
+            }
+            let mut events = 0;
+            loop {
+                match parser.next_event() {
+                    Ok(Some(data)) => {
+                        events += 1;
+                        if let Err(e) = self.handle(&data, sink) {
+                            return Err(self.fail(e, false));
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(m) => {
+                        self.bad(&m);
+                        return Err(self.fail(LlmError::Stream(m), false));
+                    }
+                }
+            }
+            // A line that is no event (a comment) is a byte after the end all the same.
+            if events == 0 && !parser.unfinished() {
+                let e = after(&mut self);
+                return Err(self.fail(e, false));
+            }
+            open = false;
+        }
+        self.end_of_stream(parser.unfinished(), ids)
+    }
+
     /// The body ended. Clean means a terminal event came (`[DONE]`, or a finish chunk, or an `error` event that
     /// is the last event) and nothing is cut off; anything else is an unknown bill.
     fn end_of_stream(mut self, cut_off: bool, ids: &IdBook) -> Result<Response, LlmError> {
@@ -460,11 +536,13 @@ impl Accumulator {
     }
 
     fn handle(&mut self, data: &str, sink: &mut Sink<'_>) -> Result<(), LlmError> {
-        if self.done || self.error_event.is_some() {
+        // `[DONE]` may follow an error event (OpenRouter sends it so) and nothing else may.
+        let end_marker = data.trim() == "[DONE]";
+        if self.done || (self.error_event.is_some() && !end_marker) {
             self.bad("an event after the end of the stream");
             return Err(LlmError::Stream("an event came after the end of the stream".into()));
         }
-        if data.trim() == "[DONE]" {
+        if end_marker {
             self.done = true;
             return Ok(());
         }

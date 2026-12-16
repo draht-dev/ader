@@ -1931,3 +1931,31 @@ fn a_conflict_is_reported_with_the_bill_read_to_message_stop_and_unknown_if_the_
     ev.truncate(ev.len() - 1);
     assert!(unknown_bill_of(&refused_stream(ev)));
 }
+
+#[test]
+fn an_error_body_is_json_by_its_type_or_first_byte_and_otherwise_text() {
+    let json = br#"{"type":"error","error":{"type":"overloaded_error","message":"busy"}}"#.to_vec();
+    let mut bom = vec![0xEF, 0xBB, 0xBF];
+    bom.extend_from_slice(&json);
+    for (ty, body, unknown) in [
+        ("text/html", b"<html>502</html>".to_vec(), false),
+        ("application/json", bom.clone(), true),
+        ("text/plain", bom, true),
+        ("application/json", b"upstream connect error".to_vec(), true),
+    ] {
+        let reply = || Reply {
+            status: 502,
+            headers: vec![("content-type", ty.into()), ("retry-after", "0".into())],
+            chunks: vec![body.clone()],
+            stall: Duration::ZERO,
+        };
+        let mock = Mock::start(vec![reply(), reply(), reply()]);
+        let e = run(&mock.client(api_key()), &request()).0.unwrap_err();
+        if unknown {
+            assert!(e.billing().is_some_and(|b| b.budget_tokens().is_none()), "{ty}: {e:?}");
+            assert_eq!(mock.requests(), 1, "{ty}");
+        } else {
+            assert_eq!((mock.requests(), e.billing()), (3, None), "{ty}: {e:?}");
+        }
+    }
+}

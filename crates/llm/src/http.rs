@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ureq::tls::TlsConfig;
 use ureq::Proxy;
@@ -93,6 +93,8 @@ pub(crate) struct Call {
 pub(crate) struct Head {
     pub(crate) status: u16,
     pub(crate) retry_after: Option<Duration>,
+    /// The Content-Type is `application/json` or `+json`.
+    pub(crate) json_type: bool,
 }
 
 enum Item {
@@ -112,7 +114,44 @@ enum Item {
 /// Turns an HTTP error status, its raw body and a Retry-After into an error.
 /// The last argument says whether the whole body was captured: a body cut at [`ERROR_BODY_LIMIT`], or
 /// by a failed read, can hold a `usage` that was not seen.
-pub(crate) type Classify<'a> = dyn Fn(u16, &[u8], Option<Duration>, bool) -> LlmError + 'a;
+/// The fourth argument is the JSON Content-Type of the response.
+pub(crate) type Classify<'a> = dyn Fn(u16, &[u8], Option<Duration>, bool, bool) -> LlmError + 'a;
+
+/// What [`Chunks::next_before`] found.
+pub(crate) enum Wait {
+    Bytes(Vec<u8>),
+    End,
+    Timeout,
+}
+
+/// How an HTTP error body is read: as JSON (strictly), as text, or as nothing.
+pub(crate) enum ErrorBody {
+    Empty,
+    Json(serde_json::Value),
+    /// Declared or looking like JSON and not one strict JSON object: it may hold a usage that cannot be read.
+    Unreadable,
+    /// A page of a gateway or proxy: no usage report in it.
+    Text,
+}
+
+/// A body is JSON if its Content-Type says so, or, with no JSON type, if its first non-blank content after an
+/// optional UTF-8 BOM is `{` or `[`. JSON is read strictly (a BOM, bad UTF-8, an envelope that is no object or a
+/// member given twice are unreadable); the rest is text.
+pub(crate) fn read_error_body(raw: &[u8], json_type: bool) -> ErrorBody {
+    if raw.iter().all(u8::is_ascii_whitespace) {
+        return ErrorBody::Empty;
+    }
+    let sniffed = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw);
+    let looks_json =
+        sniffed.iter().find(|b| !b.is_ascii_whitespace()).is_some_and(|b| matches!(b, b'{' | b'['));
+    if !json_type && !looks_json {
+        return ErrorBody::Text;
+    }
+    match crate::strict::parse(raw) {
+        Ok(v) if v.is_object() => ErrorBody::Json(v),
+        _ => ErrorBody::Unreadable,
+    }
+}
 
 pub(crate) struct Chunks {
     rx: Receiver<Item>,
@@ -147,7 +186,7 @@ impl Chunks {
             complete = matches!(chunks.next(cancel), Ok(None));
         }
         raw.truncate(ERROR_BODY_LIMIT);
-        let error = classify(head.status, &raw, head.retry_after, complete);
+        let error = classify(head.status, &raw, head.retry_after, complete, head.json_type);
         Err(Failure { error, retry_after: head.retry_after })
     }
 
@@ -173,7 +212,13 @@ impl Chunks {
                     .get("retry-after")
                     .and_then(|v| v.to_str().ok())
                     .and_then(parse_retry_after);
-                let head = Head { status: resp.status().as_u16(), retry_after };
+                let json_type = resp
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| v.split(';').next().unwrap_or_default().trim().to_ascii_lowercase())
+                    .is_some_and(|t| t == "application/json" || t.ends_with("+json"));
+                let head = Head { status: resp.status().as_u16(), retry_after, json_type };
                 if tx.send(Item::Head(Ok(head))).is_err() {
                     return;
                 }
@@ -204,6 +249,29 @@ impl Chunks {
             }
             match self.rx.recv_timeout(CANCEL_POLL) {
                 Ok(item) => return Ok(item),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(LlmError::Stream("request thread stopped".into()));
+                }
+            }
+        }
+    }
+
+    /// Like [`Chunks::next`], but gives up at `deadline`.
+    pub(crate) fn next_before(&self, cancel: &AtomicBool, deadline: Instant) -> Result<Wait, LlmError> {
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(LlmError::Cancelled);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(Wait::Timeout);
+            }
+            match self.rx.recv_timeout(left.min(CANCEL_POLL)) {
+                Ok(Item::Chunk(Ok(c))) if c.is_empty() => return Ok(Wait::End),
+                Ok(Item::Chunk(Ok(c))) => return Ok(Wait::Bytes(c)),
+                Ok(Item::Chunk(Err(e))) => return Err(LlmError::Stream(format!("read failed: {e}"))),
+                Ok(Item::Head(_)) => return Err(LlmError::Stream("a second response head".into())),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
                     return Err(LlmError::Stream("request thread stopped".into()));

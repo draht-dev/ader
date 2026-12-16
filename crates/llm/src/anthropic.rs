@@ -8,8 +8,8 @@ use serde_json::{json, Map, Value};
 
 use crate::error::LlmError;
 use crate::http::{
-    checked_base, cut_off_text, error_secrets, error_text, known_reason, new_agent, redact_secrets, safe_url,
-    secret_forms, with_retries, Call, Chunks, Failure, Sink,
+    checked_base, cut_off_text, error_secrets, error_text, known_reason, new_agent, read_error_body,
+    redact_secrets, safe_url, secret_forms, with_retries, Call, Chunks, ErrorBody, Failure, Sink,
 };
 #[cfg(test)]
 use crate::http::{parse_retry_after, MAX_RETRY_AFTER_SECS};
@@ -124,8 +124,8 @@ impl Anthropic {
             body: body.to_vec(),
         };
         let secrets = self.secrets();
-        let chunks = Chunks::open(call, cancel, &|status, raw, retry_after, complete| {
-            http_error(status, raw, retry_after, complete, &secrets)
+        let chunks = Chunks::open(call, cancel, &|status, raw, retry_after, complete, json_type| {
+            http_error(status, raw, retry_after, complete, json_type, &secrets)
         })?;
         read_stream(&chunks, cancel, sink).map_err(Failure::from)
     }
@@ -183,6 +183,7 @@ fn http_error(
     raw: &[u8],
     retry_after: Option<Duration>,
     complete: bool,
+    json_type: bool,
     secrets: &[String],
 ) -> LlmError {
     // The usage may be in the part that was not read: the call may have been billed, in an unknown
@@ -191,11 +192,14 @@ fn http_error(
         return LlmError::from_api(status, "unknown", None, cut_off_text(status), retry_after)
             .with_billing(Billing::unknown());
     }
-    // A body is one JSON object, read strictly, or it is nothing. Text that is not (a member twice, a number out of
-    // range, bad UTF-8, an array, a page of HTML) may hide a usage: the text is quoted, the bill is unknown.
-    let blank = raw.iter().all(u8::is_ascii_whitespace);
-    let parsed: Option<Value> = strict::parse(raw).ok().filter(Value::is_object);
-    let unreadable = !blank && parsed.is_none();
+    // JSON is read strictly (a BOM, a member twice, a number out of range, bad UTF-8, an array: unreadable, and what it
+    // holds may be a usage, so its bill is unknown). Text from a gateway or proxy carries no usage report: a known zero
+    // that is quoted and can be retried.
+    let (parsed, unreadable) = match read_error_body(raw, json_type) {
+        ErrorBody::Json(v) => (Some(v), false),
+        ErrorBody::Unreadable => (None, true),
+        ErrorBody::Empty | ErrorBody::Text => (None, false),
+    };
     let err = parsed.as_ref().and_then(|v| v.get("error"));
     let field = |name: &str| err.and_then(|e| e.get(name)).and_then(Value::as_str);
     let kind = field("type").unwrap_or("unknown");
