@@ -39,7 +39,11 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const [cmd, arg] = process.argv.slice(2);
   try {
     if (cmd === "budget") console.log(String(nanoOf(arg, false)));
-    else if (cmd === "charge") console.log(String(chargeNano(Number(arg))));
+    else if (cmd === "charge") {
+      // Number("") is 0 and Number("0x10") is 16: the text must be a plain decimal before it is a number.
+      if (!/^(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(String(arg ?? "").trim())) throw new Error(`not a cost: ${JSON.stringify(arg)}`);
+      console.log(String(chargeNano(Number(arg))));
+    }
     else if (cmd === "format") console.log(formatNano(BigInt(arg)));
     else if (cmd === "spent") {
       const [head, ...rows] = readFileSync(arg, "utf8").replace(/\n+$/, "").split("\n"), at = head.split("\t").indexOf("cost_usd");

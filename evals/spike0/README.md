@@ -72,6 +72,8 @@ It proves nothing about model behaviour, real token counts or prices of other mo
 
 A trailing `:low` to `:max` (or draht's `:off`, `:minimal`) is the level; any other colon belongs to the model id (`vendor/model:free`).
 
+The runners need readable Linux procfs (`/proc/<pid>/environ` and `/proc/<pid>/fd`): they check that their own environment is clean before they start, and refuse to run on a host without it. That is a requirement of the kit, apart from ader itself (which only needs the binary below).
+
 Live acceptance, each one command from `evals/spike0` (needs the ader binary: `cargo build --release -p ader` in the repo root; costs real money):
 
 ```sh
@@ -113,8 +115,8 @@ reported, `<sum>+` if some turn reported none, empty if none did. The summarizer
 **C1 for providers without explicit cache writes** (`lib/check-cache.mjs`, rule 2 in its header). ader sends no breakpoints to these
 providers and pads nothing; the server caches the byte-stable prefix by itself (OpenAI: prompts from 1024 tokens). The rule: the prefix hash is constant on
 every turn (FAIL otherwise), and the cache-read share per turn from turn 2 on is reported. PASS when the hash is constant and at least one turn
-from 2 on reported cache reads, including 0 (a measurement, noted); NA when none did or there is one turn. A missing `cache_write` is never a FAIL;
-Anthropic keeps its strict rule (every turn reads at least what the previous one left in the cache). The number to note for #11 is the
+from 2 on has both a known prompt total (input and cache read reported) and reported cache reads, including 0 (a measurement, noted); NA when no such turn exists or there is one turn. A missing `cache_write` is never a FAIL;
+Anthropic keeps its own, stricter rule (Anthropic only) (every turn reads at least what the previous one left in the cache). The number to note for #11 is the
 `cache-read share (median)` column of the gate table, or `cache.tsv` per run.
 
 `selftest-ader.sh` runs T1 through the new provider against the mock (`lib/mock-anthropic.mjs` also speaks Chat Completions): OpenRouter's usage
@@ -145,7 +147,7 @@ It runs T1, T3, T6, T7, T9, T10, T11 in `ader` and `ader0`, then B1, B3, B4 in `
 Output is one Markdown table per task and mode: `answer ok` (PASS or SCRATCH) and `strict pass` as n/N, medians of turns, tokens, cost and cache-read share (turn 2 on), and the C1 verdicts.
 Use **Spike 0 tokens** (input + cache read + output) to compare with `summarize.mjs`. In all 375 assistant turns of the
 54 archived T9–T11 runs on `spike0-harder-tasks`, draht's `usage.totalTokens` equals that sum **plus** `usage.cacheWrite`.
-**Budget tokens** include those writes, as ader's token budget does. The table shows `-` if any run lacks its cache-write count.
+**Budget tokens** include those writes, as ader's token budget does. The gate takes the session's reported `budget_tokens` column first (also when the provider reports no cache writes, as OpenAI does); only where that column is missing is the sum computed from the parts, and then the table shows `-` if a run lacks its cache-write count.
 Raw rows go to `results/gate-<time>/` (`GATE_RESULTS` to move them).
 
 ## Run

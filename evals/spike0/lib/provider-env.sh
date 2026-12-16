@@ -34,7 +34,8 @@ provider_env_mock() {
   case "$(provider_of "$1")" in
     anthropic) export ANTHROPIC_BASE_URL="$2" ANTHROPIC_API_KEY=${MOCK_KEY:-sk-dummy-mock};;
     openai) export OPENAI_BASE_URL="$2/v1" OPENAI_API_KEY=${MOCK_KEY:-sk-dummy-mock};;
-    openrouter) export OPENROUTER_BASE_URL="$2/v1" OPENROUTER_API_KEY=${MOCK_KEY:-sk-dummy-mock};;
+    # The path says which provider the mock speaks for: OpenRouter's usage shape (cost, cache writes) is its alone.
+    openrouter) export OPENROUTER_BASE_URL="$2/openrouter/v1" OPENROUTER_API_KEY=${MOCK_KEY:-sk-dummy-mock};;
     # A key from the real environment is replaced, not inherited: the mock must never see it.
     openai-compat) export OPENAI_COMPAT_BASE_URL="$2/v1" OPENAI_COMPAT_API_KEY=${MOCK_KEY:-sk-dummy-mock};;
   esac

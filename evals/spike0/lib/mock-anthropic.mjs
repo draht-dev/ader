@@ -110,13 +110,14 @@ const turn1Cost = (name) => {
   if (!v.includes("=")) return Number(v);
   const hit = v.split(",").map((p) => p.split("=")).find(([k]) => k === name); return hit ? Number(hit[1]) : undefined;
 };
-const chatUsage = (t, model) => {
+// `openrouter`: the request came in under /openrouter/ (provider_env_mock), the only provider whose usage carries a cost and cache writes.
+const chatUsage = (t, openrouter) => {
   const [input, write, read, out] = [t.usage.input_tokens, t.usage.cache_creation_input_tokens, t.usage.cache_read_input_tokens, t.out];
-  if (!String(model).includes("/")) return { prompt_tokens: input + write + read, completion_tokens: out, total_tokens: input + write + read + out, prompt_tokens_details: { cached_tokens: read } };
+  if (!openrouter) return { prompt_tokens: input + write + read, completion_tokens: out, total_tokens: input + write + read + out, prompt_tokens_details: { cached_tokens: read } };
   const cost = t.first && turn1Cost(t.scenario) !== undefined ? turn1Cost(t.scenario) : Math.round((input * 0.10 + write * 0.125 + read * 0.01 + out * 0.50) * 1e3) / 1e9;
   return { prompt_tokens: input + write + read, completion_tokens: out, total_tokens: input + write + read + out, cost, prompt_tokens_details: { cached_tokens: read, cache_write_tokens: write } };
 };
-const chatReply = (t, model) => {
+const chatReply = (t, openrouter) => {
   const args = JSON.stringify({ code: t.script }), cut = Math.floor(args.length / 2);
   const call = (extra, fn) => cchunk({ tool_calls: [{ index: 0, ...extra, function: fn }] });
   const body = t.script !== undefined
@@ -124,7 +125,7 @@ const chatReply = (t, model) => {
       call({ id: "call_mock1", type: "function" }, { name: "codemode", arguments: args.slice(0, cut) }),
       call({}, { arguments: args.slice(cut) }), cchunk({}, "tool_calls")]
     : [cchunk({ role: "assistant", content: "" }), cchunk({ content: t.text }), cchunk({}, t.badFinish ? process.env.MOCK_ECHO : "stop")];
-  if (!t.noUsage) body.push({ id: "chatcmpl-mock", object: "chat.completion.chunk", model: "mock-model", choices: [], usage: chatUsage(t, model) });
+  if (!t.noUsage) body.push({ id: "chatcmpl-mock", object: "chat.completion.chunk", model: "mock-model", choices: [], usage: chatUsage(t, openrouter) });
   return data(body);
 };
 const server = createServer((req, res) => {
@@ -144,12 +145,12 @@ const server = createServer((req, res) => {
     const json = (status, o) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(o)); };
     const key = req.headers["x-api-key"] ?? String(req.headers.authorization ?? "").replace(/^Bearer /, "");
     if (turn.status === 401) return json(401, chat ? { error: { message: `bad token_${key}_suffix`, type: "invalid_request_error" } } : { type: "error", error: { type: "authentication_error", message: `bad token_${key}_suffix` } });
-    if (turn.status === 503) return json(503, { type: "error", error: { type: "api_error", message: "busy" }, usage: { input_tokens: 200, output_tokens: 20 } });
+    if (turn.status === 503) return json(503, { type: "error", error: { type: "api_error", message: "busy" }, usage: { input_tokens: 200, output_tokens: 20, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } });
     res.writeHead(200, { "content-type": "text/event-stream" });
-    if (turn.overloadedWithUsage) return res.end(sse([{ type: "error", error: { type: "overloaded_error", message: "Overloaded" }, usage: { input_tokens: 200, output_tokens: 20 } }]));
+    if (turn.overloadedWithUsage) return res.end(sse([{ type: "error", error: { type: "overloaded_error", message: "Overloaded" }, usage: { input_tokens: 200, output_tokens: 20, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } }]));
     if (turn.cut) { res.write(data([cchunk({ role: "assistant", content: "" }), cchunk({ content: turn.text })]).replace("data: [DONE]\n\n", "")); return setTimeout(() => res.destroy(), 100); }
     // The first turn of a conversation is the one MOCK_TURN1_COST prices.
-    res.end(chat ? chatReply({ ...turn, first: messages.every((m) => m.role !== "assistant"), scenario: name }, body?.model) : reply(turn));
+    res.end(chat ? chatReply({ ...turn, first: messages.every((m) => m.role !== "assistant"), scenario: name }, (req.url ?? "").startsWith("/openrouter/")) : reply(turn));
   });
 });
 server.listen(0, "127.0.0.1", () => writeFileSync(`${dir}/port`, String(server.address().port)));

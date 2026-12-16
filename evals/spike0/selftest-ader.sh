@@ -106,7 +106,7 @@ check "check env: no provider variable reached it" "$(grep -c . "$T/bun-leak.txt
 check "check env: git (task setup) ran under the shim" "$(test -s "$T/git-calls.txt" && echo yes || echo no)" yes
 check "check env: no provider variable reached git" "$(grep -c . "$T/git-leak.txt")" 0
 check "check env: no provider variable reached the mock" "$(grep -c . "$T/mock-leak.txt")" 0
-check "check env: the mock got the key run.sh set, not an inherited one" "$(grep -c leak "$T/solve-openrouter/requests.jsonl")" 0
+check "check env: every request carried the key run.sh set, not an inherited one" "$(node -e 'const q=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").filter(Boolean).map(JSON.parse);console.log(q.length>0 && q.every((r)=>r.headers.authorization===process.argv[2]))' "$T/solve-openrouter/requests.jsonl" "$(hdr "Bearer sk-dummy-selftest")")" true
 check "provider-env: a mock replaces an inherited compat key" "$(OPENAI_COMPAT_API_KEY=real-key; provider_env_mock openai-compat http://127.0.0.1:1; echo "$OPENAI_COMPAT_API_KEY")" sk-dummy-mock
 # A check is a script that sources common.sh (which starts it again without the credentials).
 printf '. "$KIT/lib/common.sh"\nenv | grep -acE "^(ANTHROPIC|OPENAI|OPENROUTER)_" || true\n' > "$T/env-check.sh"
@@ -146,7 +146,7 @@ const q=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").ma
 const r=q[0].body, b=q[1]?.body, t=r.tools;
 console.log([q.length, q[0].url, q[0].headers.authorization === process.argv[2], r.model, t.length, t[0].type, t[0].function.name, r.reasoning?.effort,
   r.messages[0].role, b.messages.map((m) => m.role).join(">"), JSON.stringify(r).includes("cache_control")].join(" "))' "$T/solve-openrouter/requests.jsonl" "$(hdr "Bearer sk-dummy-selftest")")" \
-  "2 /v1/chat/completions true anthropic/claude-haiku-5-5 1 function codemode low system system>user>assistant>tool false"
+  "2 /openrouter/v1/chat/completions true anthropic/claude-haiku-5-5 1 function codemode low system system>user>assistant>tool false"
 check "chat openrouter: stdout" "$(cat "$R/$TASK.ader.1.out")" "Done."
 
 # The credential never sits in the argument list, the environment or a file of a process above ader (run.sh, the subshell,
@@ -182,7 +182,8 @@ echo "[\$ADER_CONFIG_HOME][\$XDG_CONFIG_HOME]" >> "$T/ader-cfg.txt"
 tr '\0' '\n' < /proc/\$\$/environ | grep -E '^(ADER_CREDENTIALS_FD|[A-Za-z_]*(API_KEY|AUTH_TOKEN|BASE_URL|PROXY|proxy))' | cut -d= -f1 | sort | tr '\n' ' ' >> "$T/ader-env-names.txt"; echo >> "$T/ader-env-names.txt"
 # Builtins only (no backticks in this heredoc, it is not quoted): the pipeline of ls and tr has descriptors of its own, which a listing taken at the wrong moment shows. The
 # listing shows the directory it reads as well (the lowest free number, 4 while 3 is the credential pipe).
-for f in /proc/\$\$/fd/*; do printf '%s ' "\${f##*/}"; done >> "$T/ader-fds.txt"; echo >> "$T/ader-fds.txt"
+# The list is built before anything is redirected: a redirection of the loop would show the descriptors it saves.
+l=; for f in /proc/\$\$/fd/*; do l="\$l \${f##*/}"; done; echo "\$l" >> "$T/ader-fds.txt"
 exec "$REALADER" "\$@"
 SHIM
 chmod +x "$T/ader-shim"
@@ -195,7 +196,9 @@ ADER="$T/ader-shim" SMODEL=anthropic/claude-haiku-5-5:low scenario solve ader
 check "agent chain: the run passed through the shim" "$(col 4)/$(grep -c '^timeout 900 ' "$T/ader-chain.txt")" "PASS/1"
 check "agent chain: the walk reached run.sh and above" "$(test "$(grep -c 'run.sh' "$T/ader-chain.txt")" -ge 1 && echo yes)/$(test "$(grep -c . "$T/ader-chain.txt")" -ge 4 && echo deep)" "yes/deep"
 check "agent chain: no ancestor of ader (run.sh included) carries the key in its argv or environment, nor in a file it holds open" "$(grep -c . "$T/ader-leak.txt")" 0
-check "agent chain: ader inherits the credential pipe (3) and no other descriptor above 2 (not bash's copy of it)" "$(grep -vcw 3 "$T/ader-fds.txt")/$(tr ' ' '\n' < "$T/ader-fds.txt" | grep -cE '^(5|6|7|8|9|63)$')" "0/0"
+# Every listing: not empty, holds 3 (the credential pipe), and nothing outside 0-2, 3, 255 (the shell's script) and 4 (the directory the
+# glob reads, a number the listing itself opened: the lowest one free).
+check "agent chain: ader inherits the credential pipe (3) and no other descriptor above 2 (not bash's copy of it)" "$(grep -c . "$T/ader-fds.txt" | awk '{print ($1 > 0)}')/$(grep . "$T/ader-fds.txt" | grep -vcw 3)/$(tr ' ' '\n' < "$T/ader-fds.txt" | grep -vcE '^(0|1|2|3|4|255|)$')" "1/0/0"
 check "agent chain: ader's own environment holds ADER_CREDENTIALS_FD and no credential, base URL or proxy variable" "$(sort -u "$T/ader-env-names.txt" | grep -c .)/$(sort -u "$T/ader-env-names.txt" | head -1 | tr -d ' \n')" "1/ADER_CREDENTIALS_FD"
 check "agent chain: the key still reached ader's mock" "$(sed -n 1p "$T/solve-anthropic/requests.jsonl" | node -pe 'JSON.parse(require("fs").readFileSync(0)).headers["x-api-key"]')" "$(hdr "$LEAKKEY")"
 check "agent chain: no agent-env file is left behind" "$(ls "${TMPDIR:-/tmp}"/ader-agent-env.* 2>/dev/null | wc -l | tr -d ' ')" 0
@@ -203,13 +206,13 @@ check "agent chain: no agent-env file is left behind" "$(ls "${TMPDIR:-/tmp}"/ad
 # gate.sh outside its dry mode hands the credentials to run.sh through the pipe: the same walk through gate.sh, its subshell and run.sh
 # (a mock of the Messages API stands in for the provider, the key is the dummy one).
 : > "$T/ader-leak.txt"; : > "$T/ader-chain.txt"; mkdir -p "$T/gm"; : > "$T/gm/requests.jsonl"; rm -f "$T/gm/port"
-clean_env_args; env "${CLEAN_ENV[@]}" node "$KIT/lib/mock-anthropic.mjs" gate "$T/gm" & GM=$!
+clean_env_args; env "${CLEAN_ENV[@]}" node "$KIT/lib/mock-anthropic.mjs" gate "$T/gm" & MOCK=$!   # MOCK: the EXIT trap stops it on an early exit
 for _ in $(seq 100); do [ -s "$T/gm/port" ] && break; sleep 0.05; done
 ANTHROPIC_BASE_URL="http://127.0.0.1:$(cat "$T/gm/port")" ANTHROPIC_API_KEY=$LEAKKEY ADER="$T/ader-shim" GATE_RESULTS="$T/gm/raw" SPIKE_WORK="$T/gm/work" "$KIT/gate.sh" anthropic/claude-haiku-5-5:low 1 5 > "$T/gm/out.md" 2>&1
 check "gate (real path): exit 0, the table is there" "$?/$(grep -cE '^\| [TB][0-9]+-' "$T/gm/out.md")" "0/17"
 check "gate (real path): no ancestor of ader (gate.sh and run.sh included) carries the key" "$(grep -c . "$T/ader-leak.txt")/$(grep -c 'gate.sh' "$T/ader-chain.txt" | awk '{print ($1 > 0)}')" "0/1"
 check "gate (real path): the key reached the mock in every request" "$(node -e 'const q=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").map(JSON.parse);console.log(q.length>0 && q.every((r)=>r.headers["x-api-key"]===process.argv[2]))' "$T/gm/requests.jsonl" "$(hdr "$LEAKKEY")")" true
-kill $GM 2>/dev/null; wait $GM 2>/dev/null
+kill $MOCK 2>/dev/null; wait $MOCK 2>/dev/null; MOCK=
 
 # The credentials never touch the disk, whatever happens to the launcher: they travel through a pipe. A private TMPDIR and working
 # directory, and a key nothing else uses, so any file with it would be found.
@@ -309,6 +312,9 @@ check "chat nousage: says that the usage is unknown" "$(grep -c 'token usage is 
 check "chat nousage: counts and cost are empty" "$(col 7,8,9,10 | tr '\t' '|')" "|||"
 check "chat nousage: c1 NA" "$(cc 4)" NA
 check "chat nousage: ader says ? in its summary" "$(grep -c 'input ? cache read ? cache write ? output ?' "$R/$TASK.ader.1.err")" 1
+# A slash in the model id makes no OpenRouter of a compatible server: its usage has no cost and no cache writes.
+SMODEL=openai-compat/acme/local-model ALLOW_UNMETERED_COST=1 scenario solve ader
+check "chat compat with a slashed model id: cost cell empty, cache_write null, not OpenRouter's shape" "$(col 10)|$(grep '"type":"assistant"' "$R/$TASK.ader.1.jsonl" | head -1 | node -pe 'const l=JSON.parse(require("fs").readFileSync(0));JSON.stringify([l.cost_usd,l.usage.cache_write])')" "|[null,null]"
 unset SMODEL
 
 # C1 without explicit cache writes, on hand-made logs: the provider is not anthropic, so a missing cache_write is no failure.
@@ -448,13 +454,17 @@ check "b4 wrong: reason" "$(grep -c 'want budget_exceeded/3/true' "$R/$TB4.ader.
 # B4_MAX_WALL_S reaches the checks of run.sh and rescore.sh: a 2 s session fails a limit of 1 s, a 61 s session passes a limit of 90 s.
 for W in "2 1 FAIL" "61 90 PASS" "2 60 PASS"; do
   set -- $W; RB4="$T/rb4-$1-$2/20000101-000000-b4"; mkdir -p "$RB4"
-  printf 'task\tmode\trep\tpass\twall_s\tturns\tinput\tcache_read\toutput\tcost_usd\ttools\tcodemode_failed\tstop\tbudget_tokens\nB4-tiny-budget\tader\t1\t%s\t1.0\t2\t1\t1\t1\t0\t{}\t0\tbudget_exceeded\t4500\n' "$3" > "$RB4/results.tsv"
+  # The stored verdict is the opposite of the one expected: a rescore that copies it, or ignores B4_MAX_WALL_S, fails.
+  SEED=PASS; [ "$3" = PASS ] && SEED=FAIL
+  printf 'task\tmode\trep\tpass\twall_s\tturns\tinput\tcache_read\toutput\tcost_usd\ttools\tcodemode_failed\tstop\tbudget_tokens\nB4-tiny-budget\tader\t1\t%s\t1.0\t2\t1\t1\t1\t0\t{}\t0\tbudget_exceeded\t4500\n' "$SEED" > "$RB4/results.tsv"
   : > "$RB4/B4-tiny-budget.ader.1.diff"; echo "x" > "$RB4/B4-tiny-budget.ader.1.out"
   node -e '
 const l=(o)=>JSON.stringify(o), z={input:null,output:null,cache_read:null,cache_write:null};
 console.log([l({type:"session",config:{tokens:4000}}), l({type:"assistant",usage:z,billed_tokens:3000}), l({type:"tool_result",is_error:false,content:"x"}),
   l({type:"assistant",usage:z,billed_tokens:1500}), l({type:"summary",exit:"budget_exceeded",exit_code:3,budget_exceeded:true,scripts:1,wall_s:Number(process.argv[1])})].join("\n"))' "$1" > "$RB4/B4-tiny-budget.ader.1.jsonl"
   B4_MAX_WALL_S="$2" SPIKE_WORK="$T/work" "$KIT/rescore.sh" "$RB4" > /dev/null 2>&1
+  # The seeded verdict is the opposite one, so a rescore that works says so: it reports the changed verdict and exits 1.
+  check "rescore: the $1 s B4 session against B4_MAX_WALL_S=$2 changes the seeded verdict (exit 1)" "$?" 1
   check "rescore: a $1 s B4 session against B4_MAX_WALL_S=$2 is $3" "$(sed -n 2p "$RB4/results.tsv.rescored" | cut -f4)" "$3"
 done
 B4_MAX_WALL_S=0.000001 scenario b4-pass ader $TB4
@@ -607,6 +617,10 @@ check "budget: a charge is never rounded down (0.0002154 against 0.0002154)" "$(
 unset SMODEL
 check "dollars: budgets are exact decimals, charges round up to the nano-dollar" "$(node "$KIT/lib/dollars.mjs" budget 0.001505)/$(node "$KIT/lib/dollars.mjs" charge 2.154e-4)/$(node "$KIT/lib/dollars.mjs" charge 0.00010750000000000001)/$(node "$KIT/lib/dollars.mjs" charge 1e-10)" "1505000/215400/107500/1"
 node "$KIT/lib/dollars.mjs" budget 1,5 > /dev/null 2>&1; check "dollars: a malformed budget is refused" "$?" 1
+# An empty, blank, hexadecimal or missing cost is no zero charge (Number("") is 0, Number("0x10") is 16).
+for cost in "" " " 0x10 abc -1; do node "$KIT/lib/dollars.mjs" charge "$cost" > /dev/null 2>&1; check "dollars: charge '$cost' is refused" "$?" 1; done
+node "$KIT/lib/dollars.mjs" charge > /dev/null 2>&1; check "dollars: charge without an argument is refused" "$?" 1
+check "dollars: a plain decimal charge still works" "$(node "$KIT/lib/dollars.mjs" charge 0.0001075)" 107500
 
 NOKEY=$(env -u OPENROUTER_API_KEY "$KIT/gate.sh" openrouter/vendor/model:free:low 3 2>&1); rc=$?
 check "gate openrouter without key: exit" "$rc" 1
