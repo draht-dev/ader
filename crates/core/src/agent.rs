@@ -276,6 +276,8 @@ impl Agent {
                     "thinking"
                         | "redacted_thinking"
                         | "reasoning_content"
+                        | "reasoning"
+                        | "compaction"
                         | "reasoning_details"
                         | "extra_content"
                 )
@@ -338,6 +340,8 @@ impl Agent {
                                     "thinking"
                                         | "redacted_thinking"
                                         | "reasoning_content"
+                                        | "reasoning"
+                                        | "compaction"
                                         | "reasoning_details"
                                         | "extra_content"
                                 )

@@ -3497,3 +3497,81 @@ fn deferred_tools_tokens_are_a_floor_for_the_total_and_validated_like_any_count(
         assert!(bill_is_unknown(vec![usage(bad.clone())]), "{bad}");
     }
 }
+
+// Round 19.
+
+#[test]
+fn review_vllm_reasoning_is_assembled_and_replayed_under_its_own_name() {
+    // vLLM renamed `reasoning_content` to `reasoning` and documents sending it back with the tool calls.
+    let ev = vec![
+        chunk(json!({"reasoning": "think "}), None),
+        chunk(json!({"reasoning": "hard"}), None),
+        chunk(
+            json!({"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "codemode", "arguments": "{\"code\":\"return 1\"}"}}]}),
+            None,
+        ),
+        chunk(json!({}), Some("tool_calls")),
+        usage_chunk(json!({"prompt_tokens": 10, "completion_tokens": 5})),
+    ];
+    let r = run(&one_stream(ev).client(), &request()).0.unwrap();
+    assert!(r.blocks.contains(&json!({"type": "reasoning", "text": "think hard"})), "{:?}", r.blocks);
+    let replay = |blocks: Vec<Value>| {
+        let mut req = request();
+        req.messages.push(Message::Assistant { blocks });
+        req.messages.push(Message::ToolResult {
+            tool_use_id: "c1".into(),
+            content: "1".into(),
+            is_error: false,
+            cache: false,
+        });
+        let mock = Mock::start(vec![Reply::sse(vec![data(&text_stream(&["x"])), done()])]);
+        run(&mock.client(), &req).0.unwrap();
+        mock.nth(0).1["messages"][1].clone()
+    };
+    let assistant = replay(r.blocks.clone());
+    assert_eq!(assistant["reasoning"], "think hard");
+    assert!(assistant.get("reasoning_content").is_none(), "{assistant}");
+    // One stream with both fields: each goes back under its own name, never merged.
+    let ev = vec![
+        chunk(json!({"reasoning": "a", "reasoning_content": "b"}), None),
+        chunk(json!({"reasoning": "c", "reasoning_content": "d", "content": "x"}), Some("stop")),
+        usage_chunk(json!({"prompt_tokens": 10, "completion_tokens": 5})),
+    ];
+    let both = run(&one_stream(ev).client(), &request()).0.unwrap();
+    let assistant = replay(both.blocks);
+    assert_eq!(
+        (assistant["reasoning"].as_str(), assistant["reasoning_content"].as_str()),
+        (Some("ac"), Some("bd"))
+    );
+    // OpenRouter's reasoning text is a summary of its `reasoning_details`, which are what it wants back.
+    let ev = vec![
+        chunk(
+            json!({"reasoning": "summary", "reasoning_details": [{"type": "reasoning.text", "text": "t", "index": 0}]}),
+            None,
+        ),
+        chunk(json!({"content": "x"}), Some("stop")),
+        usage_chunk(json!({"prompt_tokens": 10, "completion_tokens": 5})),
+    ];
+    let routed = run(&one_stream(ev).client(), &request()).0.unwrap();
+    let assistant = replay(routed.blocks);
+    assert!(
+        assistant.get("reasoning").is_none() && assistant.get("reasoning_details").is_some(),
+        "{assistant}"
+    );
+}
+
+#[test]
+fn a_credential_split_across_reasoning_chunks_is_whole_in_the_assembled_block() {
+    let ev = vec![
+        chunk(json!({"reasoning": "my key is sk-dummy-split"}), None),
+        chunk(json!({"reasoning": "-key-0123456789"}), None),
+        chunk(json!({"content": "x"}), Some("stop")),
+        usage_chunk(json!({"prompt_tokens": 10, "completion_tokens": 5})),
+    ];
+    let r = run(&one_stream(ev).client(), &request()).0.unwrap();
+    assert!(
+        r.blocks.contains(&json!({"type": "reasoning", "text": "my key is sk-dummy-split-key-0123456789"})),
+        "{:?}",
+        r.blocks
+    );
+}

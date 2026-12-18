@@ -2312,6 +2312,9 @@ fn a_credential_in_opaque_content_stops_the_task_when_the_response_arrives() {
         json!({"type": "thinking", "thinking": secret.clone(), "signature": "sig"}),
         json!({"type": "redacted_thinking", "data": secret.clone()}),
         json!({"type": "reasoning_content", "text": secret.clone()}),
+        json!({"type": "reasoning", "text": secret.clone()}),
+        json!({"type": "compaction", "content": secret.clone(), "encrypted_content": null}),
+        json!({"type": "compaction", "content": "s", "encrypted_content": secret.clone()}),
         json!({"type": "reasoning_details", "details": [{"data": secret.clone()}]}),
         json!({"type": "extra_content", "value": {"k": secret.clone()}}),
     ];

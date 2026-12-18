@@ -432,6 +432,9 @@ struct Accumulator {
     malformed: Option<String>,
     /// DeepSeek's `reasoning_content`, kept to be sent back with the assistant message (an empty one too).
     reasoning_content: Option<String>,
+    /// vLLM's `reasoning` (the renamed `reasoning_content`), and OpenRouter's reasoning summary: kept apart from
+    /// `reasoning_content` and sent back under its own name.
+    reasoning: String,
     /// `extra_content` of the message (Gemini's thought signatures), kept verbatim.
     extra_content: Option<Value>,
 }
@@ -616,8 +619,9 @@ impl Accumulator {
                 if delta.get("function_call").is_some_and(|f| !f.is_null()) {
                     self.legacy_call = true;
                 }
-                if self.text_of(delta, "reasoning").is_some_and(|t| !t.is_empty()) {
+                if let Some(t) = self.text_of(delta, "reasoning").filter(|t| !t.is_empty()) {
                     self.reasoned = true;
+                    self.reasoning.push_str(t);
                 }
                 if let Some(t) = self.text_of(delta, "reasoning_content") {
                     self.reasoned |= !t.is_empty();
@@ -908,6 +912,11 @@ impl Accumulator {
         }
         if let Some(text) = self.reasoning_content.take() {
             blocks.push(json!({"type": "reasoning_content", "text": text}));
+        }
+        // OpenRouter sends the same reasoning as `reasoning_details`, which are what it wants back: its summary is
+        // not replayed beside them.
+        if !self.reasoning.is_empty() && self.reasoning_details.is_empty() {
+            blocks.push(json!({"type": "reasoning", "text": std::mem::take(&mut self.reasoning)}));
         }
         if let Some(extra) = self.extra_content.take() {
             blocks.push(json!({"type": "extra_content", "value": extra}));
@@ -1306,6 +1315,7 @@ fn assistant_message(blocks: &[Value]) -> Value {
     let mut calls = Vec::new();
     let mut details = None;
     let mut reasoning_content = None;
+    let mut reasoning = None;
     let mut extra_content = None;
     for b in blocks {
         match b.get("type").and_then(Value::as_str) {
@@ -1327,6 +1337,7 @@ fn assistant_message(blocks: &[Value]) -> Value {
             }
             Some("reasoning_details") => details = b.get("details").cloned(),
             Some("reasoning_content") => reasoning_content = b.get("text").cloned(),
+            Some("reasoning") => reasoning = b.get("text").cloned(),
             Some("extra_content") => extra_content = b.get("value").cloned(),
             // Anthropic thinking and unknown block types have no Chat Completions counterpart.
             _ => {}
@@ -1342,6 +1353,9 @@ fn assistant_message(blocks: &[Value]) -> Value {
     }
     if let Some(text) = reasoning_content {
         message["reasoning_content"] = text;
+    }
+    if let Some(text) = reasoning {
+        message["reasoning"] = text;
     }
     if let Some(extra) = extra_content {
         message["extra_content"] = extra;

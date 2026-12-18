@@ -515,8 +515,17 @@ impl Accumulator {
         // A tool block takes input deltas and nothing else, and only while it is open. While one is open, a delta
         // that cannot be read (no type, one that is no string, one this client does not know) could be its input.
         let tool_block = block.get("type").and_then(Value::as_str) == Some("tool_use");
-        let known =
-            matches!(kind, Some("text_delta" | "input_json_delta" | "thinking_delta" | "signature_delta"));
+        let known = matches!(
+            kind,
+            Some(
+                "text_delta"
+                    | "input_json_delta"
+                    | "thinking_delta"
+                    | "signature_delta"
+                    | "compaction_delta"
+                    | "citations_delta"
+            )
+        );
         if kind.is_none()
             || (tool_block && kind != Some("input_json_delta"))
             || (!known && self.open_tool.is_some())
@@ -561,7 +570,43 @@ impl Accumulator {
                     obj.insert("signature".into(), Value::String(sig.to_owned()));
                 }
             }
-            _ => {}
+            // A compaction block's summary comes in a delta, and goes back with the next request as it came: without its
+            // content the compaction would not take effect. The content is a string (or null), appended; the encrypted
+            // form is a string (or null), set.
+            Some("compaction_delta") => {
+                let Some(obj) = block.as_object_mut() else { return Ok(()) };
+                for key in ["content", "encrypted_content"] {
+                    match delta.and_then(|d| d.get(key)) {
+                        None | Some(Value::Null) => {}
+                        Some(Value::String(s)) => match obj.get_mut(key) {
+                            Some(Value::String(old)) => old.push_str(s),
+                            _ => {
+                                obj.insert(key.to_owned(), Value::String(s.clone()));
+                            }
+                        },
+                        Some(_) => return Err(self.bad("a compaction delta whose content is not a string")),
+                    }
+                }
+            }
+            // Citations of a text block are kept with it, as they are sent back.
+            Some("citations_delta") => {
+                let Some(citation) = delta.and_then(|d| d.get("citation")).filter(|c| c.is_object()) else {
+                    return Err(self.bad("a citations delta without a citation"));
+                };
+                if let Some(obj) = block.as_object_mut() {
+                    match obj.entry("citations").or_insert(Value::Null) {
+                        Value::Array(list) => list.push(citation.clone()),
+                        other => *other = Value::Array(vec![citation.clone()]),
+                    }
+                }
+            }
+            // A delta this client does not know is ignored when it carries nothing, and fails the turn when it
+            // does: a field of a block that is sent back would be lost without a trace.
+            _ => {
+                if delta.and_then(Value::as_object).is_some_and(|d| d.keys().any(|k| k != "type")) {
+                    return Err(self.bad("a delta of a type this client does not know, with content"));
+                }
+            }
         }
         Ok(())
     }
@@ -713,7 +758,7 @@ impl Accumulator {
             usage: billing.usage,
             known: billing.known,
             reported_cost_usd: billing.reported_cost_usd,
-            total_tokens: None,
+            total_tokens: billing.total_tokens,
             cache_write_5m: billing.cache_write_5m,
             earlier_attempts: Vec::new(),
         })
@@ -743,6 +788,9 @@ struct Counts {
     /// What an Anthropic-compatible router adds to the usage: `cost`, `is_byok` and `cost_details`, merged as
     /// OpenRouter's own usage is (the larger of each amount, any `is_byok` true).
     money: Option<Value>,
+    /// OpenRouter's `deferred_tools_details.total_tokens`: tokens of the call that the other counts leave out, a floor
+    /// for the total.
+    deferred: Option<u64>,
 }
 
 impl Counts {
@@ -796,6 +844,7 @@ impl Counts {
             &mut self.thinking,
             u.pointer("/output_tokens_details/thinking_tokens").and_then(Value::as_u64),
         );
+        larger(&mut self.deferred, u.pointer("/deferred_tools_details/total_tokens").and_then(Value::as_u64));
         let money: Map<String, Value> = ["cost", "is_byok", "cost_details"]
             .iter()
             .filter_map(|k| u.get(*k).filter(|v| !v.is_null()).map(|v| ((*k).to_owned(), v.clone())))
@@ -818,6 +867,7 @@ impl Counts {
             && self.write_5m.is_none()
             && self.write_1h.is_none()
             && self.money.is_none()
+            && self.deferred.is_none()
     }
 
     /// The counts disagree with each other, or cannot be checked: thinking tokens are a part of the output, so more
@@ -842,7 +892,7 @@ impl Counts {
             usage: Usage { cache_write: self.writes(), ..self.usage },
             known,
             reported_cost_usd,
-            total_tokens: None,
+            total_tokens: self.deferred,
             cache_write_5m: self.write_5m.unwrap_or(0).min(self.writes()),
         }
     }
@@ -858,6 +908,7 @@ fn event_usages(v: &Value) -> impl Iterator<Item = &Value> {
             COUNT_FIELDS.iter().any(|k| u.get(*k).and_then(Value::as_u64).is_some())
                 || NESTED_COUNTS.iter().any(|p| u.pointer(p).and_then(Value::as_u64).is_some())
                 || u.get("iterations").is_some_and(|v| !v.is_null())
+                || u.pointer("/deferred_tools_details/total_tokens").is_some_and(|v| !v.is_null())
                 || ["cost", "is_byok", "cost_details"].iter().any(|k| u.get(*k).is_some_and(|v| !v.is_null()))
         },
     )

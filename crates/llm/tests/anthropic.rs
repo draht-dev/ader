@@ -2933,3 +2933,87 @@ fn a_bare_data_line_after_message_stop_is_an_event() {
         assert!(bill_is_unknown(&e), "{late:?}: {e:?}");
     }
 }
+
+// Round 19.
+
+#[test]
+fn review_deferred_messages_total_is_a_floor_for_the_budget() {
+    let ev = usage_stream(
+        json!({"input_tokens": 1300, "output_tokens": 1}),
+        json!({"input_tokens": 1300, "output_tokens": 60, "cost": 0.012,
+            "deferred_tools_details": {"turns": 2, "prompt_tokens": 2300, "completion_tokens": 100, "total_tokens": 2400}}),
+    );
+    let r = run_events(ev).unwrap();
+    assert_eq!((r.billing().budget_tokens(), r.total_tokens), (Some(2400), Some(2400)));
+    // In an HTTP error body, too.
+    let body = json!({"type": "error", "error": {"type": "overloaded_error", "message": "x"},
+        "usage": {"input_tokens": 1300, "output_tokens": 60, "deferred_tools_details": {"total_tokens": 2400}}});
+    let mut reply = Reply::error(503, "overloaded_error", "x");
+    reply.chunks = vec![body.to_string().into_bytes()];
+    let mock = Mock::start(vec![reply, Reply::sse(vec![sse(&text_stream(&["x"]))])]);
+    let r = run(&mock.client(api_key()), &request()).0.unwrap();
+    assert_eq!(r.earlier_attempts[0].budget_tokens(), Some(2400), "{:?}", r.earlier_attempts);
+    // Validated like any count.
+    for bad in [json!(1.5), json!("9"), json!(-1), json!({"a": 1})] {
+        let ev = usage_stream(
+            json!({"input_tokens": 1300, "output_tokens": 1}),
+            json!({"output_tokens": 60, "deferred_tools_details": {"total_tokens": bad.clone()}}),
+        );
+        let e = run_events(ev).unwrap_err();
+        assert!(bill_is_unknown(&e), "{bad}: {e:?}");
+    }
+}
+
+fn compaction_stream(delta: Value) -> Vec<Value> {
+    let mut ev = usage_stream(
+        json!({"input_tokens": 45000, "output_tokens": 1}),
+        json!({"input_tokens": 45000, "output_tokens": 1234, "iterations": [
+            {"type": "compaction", "input_tokens": 180000, "output_tokens": 3500},
+            {"type": "message", "input_tokens": 23000, "output_tokens": 1000}]}),
+    );
+    // The text block of `text_stream` is shifted behind the compaction block.
+    for e in ev.iter_mut() {
+        if let Some(i) = e.get_mut("index") {
+            *i = json!(i.as_u64().unwrap() + 1);
+        }
+    }
+    ev.splice(
+        1..1,
+        [
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "compaction", "content": null}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": delta}),
+            json!({"type": "content_block_stop", "index": 0}),
+        ],
+    );
+    ev
+}
+
+#[test]
+fn review_compaction_summary_is_assembled_and_replayed() {
+    let r = run_events(compaction_stream(
+        json!({"type": "compaction_delta", "content": "Summary", "encrypted_content": null}),
+    ))
+    .unwrap();
+    assert_eq!(r.blocks[0]["type"], "compaction");
+    assert_eq!(r.blocks[0]["content"], "Summary");
+    assert_eq!(r.billing().budget_tokens(), Some(207_500));
+    // It goes back with the next request as it was received, with the encrypted form when there is one.
+    let r = run_events(compaction_stream(
+        json!({"type": "compaction_delta", "content": "Summary", "encrypted_content": "AbC=="}),
+    ))
+    .unwrap();
+    assert_eq!(
+        r.blocks[0],
+        json!({"type": "compaction", "content": "Summary", "encrypted_content": "AbC=="})
+    );
+    let mut req = request();
+    req.messages.push(Message::Assistant { blocks: r.blocks.clone() });
+    let mock = Mock::start(vec![Reply::sse(vec![sse(&text_stream(&["x"]))])]);
+    run(&mock.client(api_key()), &req).0.unwrap();
+    assert_eq!(mock.first().1["messages"][1]["content"][0]["content"], "Summary");
+    // A delta that carries something this client cannot place is a visible failure, not a silent loss.
+    let e = run_events(compaction_stream(json!({"type": "future_delta", "payload": "x"}))).unwrap_err();
+    assert!(matches!(e.kind(), LlmError::Stream(_)) && bill_is_unknown(&e), "{e:?}");
+    let e = run_events(compaction_stream(json!({"type": "compaction_delta", "content": 5}))).unwrap_err();
+    assert!(bill_is_unknown(&e), "{e:?}");
+}
