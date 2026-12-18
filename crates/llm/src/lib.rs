@@ -1,12 +1,18 @@
-//! Model providers. Currently Anthropic Messages over blocking HTTP with SSE streaming.
+//! Model providers: Anthropic Messages and OpenAI-compatible Chat Completions, both over
+//! blocking HTTP with SSE streaming.
 //!
 //! The model sees exactly one tool, so [`Request`] holds a single [`Tool`] by construction.
 //! Assistant content blocks are kept as raw JSON so they can be replayed unchanged
 //! (thinking blocks are signed and must not be edited).
 
 mod anthropic;
+mod assemble;
 mod error;
+mod http;
+mod openai;
+mod provider;
 mod sse;
+mod strict;
 
 use std::sync::atomic::AtomicBool;
 
@@ -14,6 +20,8 @@ use serde_json::Value;
 
 pub use anthropic::{Anthropic, Auth};
 pub use error::LlmError;
+pub use openai::{openai_cost_usd, OpenAi, OpenAiFlavor};
+pub use provider::from_env as provider_from_env;
 
 /// A system prompt block; `cache` puts a 5-minute ephemeral cache breakpoint on it.
 #[derive(Debug, Clone, PartialEq)]
@@ -60,6 +68,9 @@ pub struct Request {
     pub max_tokens: u32,
     /// Sent as `output_config.effort` when set; otherwise the model default applies.
     pub effort: Option<String>,
+    /// Tokens the caller can still afford. Retried attempts that were billed count against it; once they
+    /// reach it the provider stops retrying and returns the error. `None`: no limit.
+    pub token_allowance: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -98,6 +109,94 @@ pub struct Usage {
     pub cache_write: u64,
 }
 
+/// What one provider call billed: the counts, which of them were reported, and the cost.
+/// Failed calls carry it too ([`LlmError::billing`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Billing {
+    pub usage: Usage,
+    pub known: UsageKnown,
+    /// Cost in USD as the provider reports it (OpenRouter `usage.cost`), if it does.
+    pub reported_cost_usd: Option<f64>,
+    /// The provider's own total, for when the parts are missing.
+    pub total_tokens: Option<u64>,
+    /// How many of the cache writes are known to be 5-minute writes (Anthropic reports the split by lifetime).
+    /// The rest of `usage.cache_write` may be 1-hour writes, which cost more.
+    pub cache_write_5m: u64,
+}
+
+impl Billing {
+    /// A call that was billed in an amount nobody knows.
+    pub(crate) fn unknown() -> Self {
+        Self {
+            usage: Usage::default(),
+            known: UsageKnown::NONE,
+            reported_cost_usd: None,
+            total_tokens: None,
+            cache_write_5m: 0,
+        }
+    }
+
+    /// Anthropic reports every count and no cost.
+    pub fn anthropic(usage: Usage) -> Self {
+        Self { usage, known: UsageKnown::ALL, reported_cost_usd: None, total_tokens: None, cache_write_5m: 0 }
+    }
+
+    /// Tokens this call counts against a token budget: input, cache and output when the
+    /// provider reported input and output, else its own total, else unknown. Never less than either:
+    /// a total below the parts the provider did report contradicts them, and parts below a later
+    /// total are stale, so the larger of the two counts.
+    pub fn budget_tokens(&self) -> Option<u64> {
+        let u = &self.usage;
+        let parts = [
+            (self.known.input, u.input),
+            (self.known.output, u.output),
+            (self.known.cache_read, u.cache_read),
+            (self.known.cache_write, u.cache_write),
+        ];
+        let known_sum = parts.iter().filter(|(known, _)| *known).fold(0u64, |a, (_, n)| a.saturating_add(*n));
+        if self.known.input && self.known.output {
+            let sum =
+                u.input.saturating_add(u.cache_read).saturating_add(u.cache_write).saturating_add(u.output);
+            Some(self.total_tokens.map_or(sum, |total| total.max(sum)))
+        } else {
+            self.total_tokens.map(|total| total.max(known_sum))
+        }
+    }
+}
+
+/// Which parts of a [`Usage`] the provider actually reported. A field it did not report is
+/// unknown, which is not the same as 0: logs and tables show it as null.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UsageKnown {
+    pub input: bool,
+    pub output: bool,
+    pub cache_read: bool,
+    pub cache_write: bool,
+}
+
+impl UsageKnown {
+    pub const ALL: Self = Self { input: true, output: true, cache_read: true, cache_write: true };
+    pub const NONE: Self = Self { input: false, output: false, cache_read: false, cache_write: false };
+
+    /// Whether every count that `needed` marks is reported here.
+    pub fn covers(self, needed: Self) -> bool {
+        (!needed.input || self.input)
+            && (!needed.output || self.output)
+            && (!needed.cache_read || self.cache_read)
+            && (!needed.cache_write || self.cache_write)
+    }
+
+    /// Known only where both are.
+    pub fn and(self, other: Self) -> Self {
+        Self {
+            input: self.input && other.input,
+            output: self.output && other.output,
+            cache_read: self.cache_read && other.cache_read,
+            cache_write: self.cache_write && other.cache_write,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Response {
     pub id: String,
@@ -115,6 +214,28 @@ pub struct Response {
     pub tool_uses: Vec<ToolUse>,
     pub stop_reason: StopReason,
     pub usage: Usage,
+    /// Which fields of `usage` were reported; the others are 0 in `usage` but unknown.
+    pub known: UsageKnown,
+    /// Cost in USD as the provider reports it (OpenRouter `usage.cost`), if it does.
+    pub reported_cost_usd: Option<f64>,
+    /// The provider's own total, for when the parts are missing.
+    pub total_tokens: Option<u64>,
+    /// How many of the cache writes are known to be 5-minute writes (see [`Billing::cache_write_5m`]).
+    pub cache_write_5m: u64,
+    /// Earlier attempts of this call that failed and were retried, but were billed.
+    pub earlier_attempts: Vec<Billing>,
+}
+
+impl Response {
+    pub fn billing(&self) -> Billing {
+        Billing {
+            usage: self.usage,
+            known: self.known,
+            reported_cost_usd: self.reported_cost_usd,
+            total_tokens: self.total_tokens,
+            cache_write_5m: self.cache_write_5m,
+        }
+    }
 }
 
 /// Incremental output, delivered while the response streams in.
@@ -140,6 +261,29 @@ pub trait Provider: Send + Sync {
         cancel: &AtomicBool,
         on_event: &mut dyn FnMut(StreamEvent<'_>),
     ) -> Result<Response, LlmError>;
+
+    /// The counts [`Provider::price`] cannot do without: a call that did not report one of them has
+    /// no price from the table. The default is input and output. An absent cache count does not
+    /// count: Anthropic's convention is that an absent cache field means no cache tokens were billed,
+    /// and an OpenAI-compatible server that omits `cached_tokens` gets the whole prompt priced as
+    /// uncached input, an upper bound. The count itself stays unknown in the logs. A provider whose
+    /// price cannot be bounded without a count (cache writes it reports and charges for) names it here.
+    fn price_inputs(&self) -> UsageKnown {
+        UsageKnown { cache_read: false, cache_write: false, ..UsageKnown::ALL }
+    }
+
+    /// Cost in USD from this provider's price table, `None` when the model has no known
+    /// price. The default is the Anthropic table; other providers say where their prices
+    /// apply. A cost the provider reports itself is [`Response::reported_cost_usd`].
+    fn price(&self, model: &str, usage: &Usage) -> Option<f64> {
+        cost_usd(model, usage)
+    }
+
+    /// Like [`Provider::price`], for a whole billing: what a provider prices by more than the counts (the
+    /// lifetime of a cache write) it reads from the billing.
+    fn price_billing(&self, model: &str, billing: &Billing) -> Option<f64> {
+        self.price(model, &billing.usage)
+    }
 }
 
 /// (input, output, cache read) in USD per million tokens. `prompt` is the call's prompt size
@@ -159,12 +303,21 @@ fn prices(model: &str, prompt: u64) -> Option<(f64, f64, Option<f64>)> {
 /// Claude Haiku 5.5 costs $0.10 / $0.50 per million up to a 100K-token prompt and
 /// $0.50 / $2.50 above it, applied to the whole call.
 pub fn cost_usd(model: &str, usage: &Usage) -> Option<f64> {
+    cost_usd_by_lifetime(model, usage, usage.cache_write)
+}
+
+/// Like [`cost_usd`], with `cache_write_5m` of the cache writes known to be 5-minute writes (1.25x input). The
+/// rest may be 1-hour writes, which Anthropic charges 2x input for: priced at that rate, an upper bound.
+pub fn cost_usd_by_lifetime(model: &str, usage: &Usage, cache_write_5m: u64) -> Option<f64> {
     let prompt = usage.input.saturating_add(usage.cache_read).saturating_add(usage.cache_write);
     let (input, output, read) = prices(model, prompt)?;
     let read = read.unwrap_or(input * 0.1);
+    let short = cache_write_5m.min(usage.cache_write);
+    let long = usage.cache_write - short;
     let total = usage.input as f64 * input
         + usage.output as f64 * output
         + usage.cache_read as f64 * read
-        + usage.cache_write as f64 * input * 1.25;
+        + short as f64 * input * 1.25
+        + long as f64 * input * 2.0;
     Some(total / 1_000_000.0)
 }

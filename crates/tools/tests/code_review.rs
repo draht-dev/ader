@@ -565,28 +565,54 @@ fn f10_a_bare_name_declared_twice_is_ambiguous_with_both_addresses() {
 
 // Findings 11 and 12
 
+const SECRET: &str = "DUMMYKEYDUMMYKEYDUMMYKEYDUMMYKEYDUMMYKEY";
+
 fn secret() -> Redactor {
-    Redactor::new(["DUMMYKEY".to_owned()])
+    Redactor::new([SECRET.to_owned()])
+}
+
+/// A project whose `names.ts` has ten functions named after the secret, with a graph that defines them.
+fn names_project() -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = String::new();
+    let mut nodes =
+        vec![json!({ "id": "f", "label": "names.ts", "source_file": "names.ts", "source_location": "L1" })];
+    let mut edges = Vec::new();
+    for n in 1..=10 {
+        let name = format!("{SECRET}{n}");
+        source.push_str(&format!("export function {name}() {{ return 1 }}\n"));
+        nodes.push(json!({ "id": format!("s{n}"), "label": name, "source_file": "names.ts", "source_location": format!("L{n}") }));
+        edges.push(json!({
+            "source": "f", "target": format!("s{n}"), "relation": "defines",
+            "source_file": "names.ts", "source_location": format!("L{n}")
+        }));
+    }
+    fs::write(dir.path().join("names.ts"), source).unwrap();
+    let graph = dir.path().join(DEFAULT_CODE_GRAPH);
+    fs::create_dir_all(graph.parent().unwrap()).unwrap();
+    fs::write(&graph, serde_json::to_vec(&json!({ "nodes": nodes, "edges": edges })).unwrap()).unwrap();
+    set_mtime(&graph, later(60));
+    dir
 }
 
 #[test]
 fn f11_the_limit_applies_to_the_redacted_result() {
-    let dir = project("review");
-    let args = json!({ "file": "f11/names.ts" });
-    // Without a secret the result is just under 1 KB ...
+    // A secret is at least 16 bytes and its marker 10, so a redactor only shortens a result: the limit is
+    // the redacted result's when a result that is over it as it stands is under it with the secret masked.
+    let dir = names_project();
+    let args = json!({ "file": "names.ts" });
     let plain = host(dir.path(), |c| c.hooks.truncate_kb = 1);
-    let ok = call(&plain, "code.exports", args.clone()).unwrap();
-    let raw = serde_json::to_vec(&ok).unwrap().len();
-    assert!((900..=1024).contains(&raw), "{raw}");
-    // ... and the redaction of the names makes it longer than the limit.
-    let h = host_with(dir.path(), secret(), |c| c.hooks.truncate_kb = 1);
-    let err = call(&h, "code.exports", args).unwrap_err();
+    let err = call(&plain, "code.exports", args.clone()).unwrap_err();
     assert_eq!(err.name, "Violation", "{err:?}");
     assert_eq!(err.fields["rule"], "hooks.truncate_kb");
+    let h = host_with(dir.path(), secret(), |c| c.hooks.truncate_kb = 1);
+    let ok = call(&h, "code.exports", args).unwrap();
+    let text = serde_json::to_string(&ok).unwrap();
+    assert!(text.len() <= 1024 && !text.contains(SECRET), "{text}");
+    assert!(text.contains("[redacted]1"), "{text}");
     let audit = fs::read_to_string(dir.path().join(".ader/audit.jsonl")).unwrap();
-    let last: Value = serde_json::from_str(audit.lines().last().unwrap()).unwrap();
-    assert_eq!(last["outcome"], "violation", "{last}");
-    assert!(!audit.contains("DUMMYKEY"));
+    assert!(audit.contains("\"outcome\":\"violation\""), "{audit}");
+    assert!(!audit.contains(SECRET));
 }
 
 #[test]

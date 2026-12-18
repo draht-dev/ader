@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 use rustix::fs::{openat, unlinkat, AtFlags, Mode, OFlags};
 
+use crate::{SpillMask, SpillMaskFactory};
+
 /// Upper bound for the spill file of one run, output and error text together, so a printing
 /// loop cannot fill the disk. Output past it fails the script; error text past it is cut.
 const MAX_FULL_OUTPUT: u64 = 64 * 1024 * 1024;
@@ -18,6 +20,7 @@ const NAME_RANDOM_BYTES: usize = 24;
 pub(crate) struct Sink {
     cap: usize,
     spill_dir: PathBuf,
+    mask: Option<SpillMaskFactory>,
     spill_dir_fd: Option<Arc<OwnedFd>>,
     /// Most the spill file may hold: the per-file limit or what the caller allows, whichever is less.
     file_limit: u64,
@@ -45,11 +48,28 @@ struct SpillFile {
     limit: u64,
     written: u64,
     complete: bool,
+    mask: Option<Box<dyn SpillMask>>,
 }
 
 impl SpillFile {
-    /// Writes as much of `text` as fits, up to a character boundary.
+    /// Masks `text` and writes as much of it as fits, up to a character boundary.
     fn write(&mut self, text: &str) -> std::io::Result<()> {
+        match &mut self.mask {
+            Some(mask) => {
+                let masked = mask.push(text);
+                self.write_masked(&masked)
+            }
+            None => self.write_masked(text),
+        }
+    }
+
+    /// Writes what the mask still holds back; the output is over.
+    fn close(&mut self) -> std::io::Result<()> {
+        let tail = self.mask.as_mut().map(|m| m.finish()).unwrap_or_default();
+        self.write_masked(&tail)
+    }
+
+    fn write_masked(&mut self, text: &str) -> std::io::Result<()> {
         if !self.complete || text.is_empty() {
             return Ok(());
         }
@@ -134,11 +154,18 @@ fn create_spill_file(dir: &Path, held: Option<&OwnedFd>) -> std::io::Result<(Fil
 }
 
 impl Sink {
-    pub fn new(cap: usize, spill_dir: PathBuf, spill_dir_fd: Option<Arc<OwnedFd>>, spill_bytes: u64) -> Self {
+    pub fn new(
+        cap: usize,
+        spill_dir: PathBuf,
+        spill_dir_fd: Option<Arc<OwnedFd>>,
+        spill_bytes: u64,
+        mask: Option<SpillMaskFactory>,
+    ) -> Self {
         Self {
             cap,
             spill_dir,
             spill_dir_fd,
+            mask,
             file_limit: spill_bytes.min(MAX_FULL_OUTPUT),
             kept: String::new(),
             spill: Spill::Idle,
@@ -161,6 +188,7 @@ impl Sink {
             limit: self.file_limit,
             written: 0,
             complete: true,
+            mask: self.mask.as_ref().map(SpillMaskFactory::make),
         };
         match spill.write(&self.kept) {
             Ok(()) => Spill::Writing(spill),
@@ -252,7 +280,7 @@ impl Sink {
         let text = std::mem::take(&mut self.kept);
         let omitted_bytes = self.total - text.len() as u64 + self.extra_omitted;
         let (full_output, written_bytes, complete) = match std::mem::replace(&mut self.spill, Spill::Lost) {
-            Spill::Writing(mut file) => match file.writer.flush() {
+            Spill::Writing(mut file) => match file.close().and_then(|()| file.writer.flush()) {
                 Ok(()) => (Some(file.path), file.written, file.complete),
                 Err(_) => {
                     drop(file.writer);
@@ -273,7 +301,7 @@ mod tests {
     #[test]
     fn keeps_everything_below_the_cap() {
         let dir = tempfile::tempdir().unwrap();
-        let mut sink = Sink::new(100, dir.path().to_path_buf(), None, u64::MAX);
+        let mut sink = Sink::new(100, dir.path().to_path_buf(), None, u64::MAX, None);
         sink.push("a").unwrap();
         sink.push("b").unwrap();
         let out = sink.finish();
@@ -283,7 +311,7 @@ mod tests {
     #[test]
     fn cuts_at_a_char_boundary_and_keeps_the_full_text() {
         let dir = tempfile::tempdir().unwrap();
-        let mut sink = Sink::new(5, dir.path().to_path_buf(), None, u64::MAX);
+        let mut sink = Sink::new(5, dir.path().to_path_buf(), None, u64::MAX, None);
         sink.push("aaé").unwrap(); // 4 bytes
         sink.push("éé").unwrap(); // separator + 4 bytes
         sink.push("tail").unwrap();

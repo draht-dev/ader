@@ -101,6 +101,7 @@ fn r5_sixty_thousand_braces_are_uncertain_not_an_abort_even_through_a_script() {
         concurrent_calls: 4,
         max_reply_bytes: 32 << 20,
         max_pending_reply_bytes: 64 << 20,
+        spill_mask: None,
     };
     let outcome = QuickJs.run(
         "const r = await tools.code.exports({ file: \"lib.ts\" });

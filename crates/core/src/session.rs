@@ -41,7 +41,7 @@ impl Session {
         self.path.as_deref()
     }
 
-    /// Appends one line with every string redacted. After the first failure the log is
+    /// Appends one line with every string, object key and number that holds a credential redacted (ader's own words are shorter than a credential or listed as protocol words, so they stay). After the first failure the log is
     /// dropped and later calls succeed silently, so the caller reports the problem once.
     pub fn write(&mut self, mut line: Value) -> io::Result<()> {
         let Some(file) = self.file.as_mut() else { return Ok(()) };
@@ -75,4 +75,30 @@ fn random_hex() -> String {
         nanos ^ std::process::id().rotate_left(16)
     };
     format!("{n:08x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_credential_is_masked_as_a_key_and_as_a_value_and_ader_s_own_words_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "sk-session-key-0123456789";
+        let redactor = Redactor::with_credentials([], [key.to_owned()]);
+        let mut session = Session::create(dir.path(), redactor).unwrap();
+        session
+            .write(json!({"type": "tool_result", "tool_use_id": "t1", "content": format!("see {key}"),
+                          "input": {key: 1, "reasoning_details": []}, "n": 1}))
+            .unwrap();
+        let text = std::fs::read_to_string(session.path().unwrap()).unwrap();
+        let line: Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(
+            line,
+            json!({"type": "tool_result", "tool_use_id": "t1", "content": "see [redacted]",
+                   "input": {"[redacted]": 1, "reasoning_details": []}, "n": 1})
+        );
+    }
 }

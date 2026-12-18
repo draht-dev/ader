@@ -79,6 +79,7 @@ fn limits() -> Limits {
         spill_dir: spill_dir(),
         spill_dir_fd: None,
         spill_bytes: u64::MAX,
+        spill_mask: None,
         concurrent_calls: 4,
         max_reply_bytes: 32 << 20,
         max_pending_reply_bytes: 64 << 20,

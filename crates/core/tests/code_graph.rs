@@ -48,6 +48,11 @@ fn reply(text: &str, tool_uses: Vec<ToolUse>, stop: StopReason) -> Response {
         tool_uses,
         stop_reason: stop,
         usage: Usage { input: 10, output: 5, cache_read: 0, cache_write: 0 },
+        known: ader_llm::UsageKnown::ALL,
+        reported_cost_usd: None,
+        total_tokens: None,
+        cache_write_5m: 0,
+        earlier_attempts: Vec::new(),
     }
 }
 

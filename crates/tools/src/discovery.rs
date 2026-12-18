@@ -581,18 +581,15 @@ mod tests {
 
     #[test]
     fn the_final_step_redacts_then_cuts_and_adds_the_marker_unredacted() {
-        // A secret that spells part of the marker must not mangle it, and one that lengthens the
-        // text must not push the answer over the limit.
-        let redactor = Redactor::new(["abcdefgh".to_owned(), "its size".to_owned()]);
-        let body = "abcdefgh".repeat(MAX_ANSWER_UNITS / 8);
+        // A secret that spells part of the marker must not mangle it (redaction can only shorten
+        // the text now: a secret has at least 16 bytes and its marker 10).
+        let redactor = Redactor::new(["reached its size limit".to_owned()]);
+        let body = "reached its size limit ".repeat(MAX_ANSWER_UNITS / 20);
         let redacted = redactor.redact_str(&body).into_owned();
-        assert!(units(&redacted) > MAX_ANSWER_UNITS, "the test needs the redaction to lengthen the text");
+        assert!(!redacted.contains("reached its size limit"));
         let answer = fit_answer(&redacted, true);
         assert!(units(&answer) <= MAX_ANSWER_UNITS, "{} units", units(&answer));
         assert!(answer.ends_with(TRUNCATED), "the marker is intact");
-        // An answer that only grew past the limit is marked too.
-        let grown = fit_answer(&redactor.redact_str(&"abcdefgh".repeat(MAX_ANSWER_UNITS / 8 - 1)), false);
-        assert!(units(&grown) <= MAX_ANSWER_UNITS && grown.ends_with(TRUNCATED));
     }
 
     #[test]

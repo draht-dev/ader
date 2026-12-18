@@ -79,6 +79,7 @@ fn script(host: &Arc<ToolHost>, dir: &Path, source: &str) -> String {
         concurrent_calls: 4,
         max_reply_bytes: 32 << 20,
         max_pending_reply_bytes: 64 << 20,
+        spill_mask: None,
     };
     let outcome = QuickJs.run(source, host.clone(), &limits, &mut Store::new(), &AtomicBool::new(false));
     assert!(outcome.ok, "{outcome:?}");
