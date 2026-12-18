@@ -318,9 +318,14 @@ impl<'a> Visit<'a> for Scan<'_> {
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        if let (Expression::Identifier(callee), Some(first)) = (&it.callee, it.arguments.first()) {
+        // `(require)('./x')` and `require(('./x'))` are the call, as Node runs them.
+        if let (Expression::Identifier(callee), Some(first)) =
+            (it.callee.without_parentheses(), it.arguments.first())
+        {
             if callee.name == "require" {
-                if let Some(Expression::StringLiteral(spec)) = first.as_expression() {
+                if let Some(Expression::StringLiteral(spec)) =
+                    first.as_expression().map(Expression::without_parentheses)
+                {
                     self.required.push((spec.value.display().to_string(), self.lines.of(callee.span.start)));
                 }
             }
@@ -329,7 +334,7 @@ impl<'a> Visit<'a> for Scan<'_> {
     }
 
     fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
-        if let Expression::StringLiteral(spec) = &it.source {
+        if let Expression::StringLiteral(spec) = it.source.without_parentheses() {
             self.dynamic.push((spec.value.display().to_string(), self.lines.of(it.span.start)));
         }
         walk::walk_import_expression(self, it);

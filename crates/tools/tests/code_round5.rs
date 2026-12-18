@@ -337,7 +337,8 @@ fn visited() -> TempDir {
 }
 
 fn visit(dir: &Path) {
-    assert!(call(&host(dir, |_| {}), "code.exports", json!({ "file": "b.ts" })).is_ok());
+    let r = call(&host(dir, |_| {}), "code.exports", json!({ "file": "b.ts" }));
+    assert!(r.is_ok(), "{r:?}");
 }
 
 #[test]

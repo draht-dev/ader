@@ -218,11 +218,11 @@ pub fn register(builder: &mut CatalogBuilder) {
     });
     builder.add_namespace(NamespaceInfo::new(&["code"]).description("Code-graph questions.").instructions(
         "Answers come from the project's code graph (`draht-tools kg build`), one call per whole list. \
-         Symbols are addressed `file:name`, never by a bare name. TypeScript and JavaScript only for \
+         `unreferenced` is evidence, not proof: no reference was found in the graph ader built (see \
+         `code.exports` for what it misses), so check with `exec` (grep or rg, if allowed) or `fs.read` before \
+         you delete. Symbols are addressed `file:name`, never by a bare name. TypeScript and JavaScript only for \
          `exported`. Answers cover the readable files only; `coverage.complete: false` says script files \
-         are unread or not in the graph, and `unreferenced` is then withheld. `unreferenced` is evidence, \
-         not proof: it means no reference was found in the graph ader built (see `code.exports` for what it misses). \
-         Check with `exec` (grep or rg, if allowed) or `fs.read` before you delete. A failed call throws \
+         are unread or not in the graph, and `unreferenced` is then withheld. A failed call throws \
          CodeError with `code` (`graph_missing`, `graph_stale`, `graph_invalid`, `unknown_file`, \
          `unknown_symbol`, `bad_symbol`, `ambiguous_symbol`, `unsupported`, `source_unreadable`, `parser_failed`, `parser_unavailable`) and `hint`. \
          A result over hooks.truncate_kb, or a file over budget.max_file_kb, throws a Violation; its hint says \
@@ -358,6 +358,19 @@ fn listed(items: &[String]) -> String {
     let shown: Vec<_> = items.iter().take(MAX_LISTED).map(String::as_str).collect();
     let more = if items.len() > MAX_LISTED { ", ..." } else { "" };
     format!("{}{more}", shown.join(", "))
+}
+
+/// What was found of the configs that a tsconfig or jsconfig extends.
+struct Chain<'a> {
+    ctx: &'a CallContext<'a>,
+    /// The files read, once each: path, content, mtime.
+    read: Vec<(String, Vec<u8>, SystemTime)>,
+    /// What a file that was read gave, by its path.
+    memo: HashMap<String, Result<Option<Vec<String>>, ()>>,
+    /// The paths looked for where there is no file.
+    lost: Vec<String>,
+    /// Set when the call was stopped while the chain was followed.
+    stopped: Option<HostError>,
 }
 
 /// How a file imports another that the graph does not record, found in the sources.
@@ -557,6 +570,8 @@ struct Index {
     /// The files that an import of a file may be meant for, by importer: a specifier that can resolve to several files
     /// (or to one in a directory with a `package.json`) is the use of none of them, and a possible use of each.
     ambiguous: BTreeMap<String, BTreeSet<(String, u32)>>,
+    /// The statements that resolve to one file: `(target, importer, line)`.
+    placed: BTreeSet<(String, String, u32)>,
     /// Specifiers that name no file the scan can find: `(importer, specifier)`. Each may name a file by its
     /// words (see `unresolved_words`).
     unresolved_paths: Vec<(String, String, u32)>,
@@ -829,6 +844,8 @@ struct Seen {
     /// The configs that a tsconfig or jsconfig extends: inputs of the graph's basis that no name says are inputs, so
     /// that one that is gone is known to have been.
     bases: BTreeSet<String>,
+    /// The configs that a visit looked for, in a place that had not changed since the graph, and did not find.
+    absent: BTreeSet<String>,
     dirty: bool,
 }
 
@@ -839,10 +856,22 @@ impl Seen {
         }
     }
 
-    fn record(&mut self, rel: &str, len: u64, modified: SystemTime, hash: u64) {
+    /// Seals `rel`; `false` when an earlier visit sealed it as something else, which stays as it was: a file that
+    /// nothing touched since the graph was made is the one that was seen, or it was put in the place of that one.
+    fn record(&mut self, rel: &str, len: u64, modified: SystemTime, hash: u64) -> bool {
         let seal = Seal::new(len, modified, hash);
-        if self.files.get(rel) != Some(&seal) {
-            self.files.insert(rel.to_owned(), seal);
+        match self.files.get(rel) {
+            Some(known) => *known == seal,
+            None => {
+                self.files.insert(rel.to_owned(), seal);
+                self.dirty = true;
+                true
+            }
+        }
+    }
+
+    fn record_absent(&mut self, path: &str) {
+        if self.absent.insert(path.to_owned()) {
             self.dirty = true;
         }
     }
@@ -1185,6 +1214,13 @@ impl CodeProvider {
                 seen.files.insert(rel.clone(), Seal { len, secs, nanos, hash });
             }
         }
+        seen.absent = value["absent"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
         seen.bases = value["bases"]
             .as_array()
             .into_iter()
@@ -1212,6 +1248,7 @@ impl CodeProvider {
             "graph": [loaded.stamp.0, since.as_secs(), since.subsec_nanos()],
             "files": files,
             "bases": seen.bases,
+            "absent": seen.absent,
         });
         // `state_dir` refuses a link in place of the directory. The temporary file is made exclusively, and
         // `open_regular` does not follow a link either, so a name a script planted there is not written through;
@@ -1250,6 +1287,8 @@ impl CodeProvider {
         // Files whose inode changed after the graph was written although their mtime did not: a copy that kept
         // its time, or a change of mode. Their content is compared with what an earlier visit saw.
         let mut suspects: Vec<Suspect> = Vec::new();
+        // Configs that were looked for and are not there.
+        let mut lost: Vec<String> = Vec::new();
         let mut clean: BTreeSet<String> = BTreeSet::new();
         for (n, file) in loaded.graph.files.iter().enumerate() {
             alive(ctx, n)?;
@@ -1342,11 +1381,18 @@ impl CodeProvider {
                         hash = hash_of(&bytes);
                         Self::learn(&mut aliases, name, &bytes);
                         if matches!(name, "tsconfig.json" | "jsconfig.json") {
-                            let mut chained = Vec::new();
-                            self.learn_suffixes(&rel, &bytes, &mut aliases, &mut chained);
+                            let mut chain = Chain {
+                                ctx,
+                                read: Vec::new(),
+                                memo: HashMap::new(),
+                                lost: Vec::new(),
+                                stopped: None,
+                            };
+                            self.learn_suffixes(&rel, &bytes, &mut aliases, &mut chain)?;
+                            lost.extend(chain.lost);
                             // A config that is extended is an input of the graph's basis as much as the one that
                             // extends it.
-                            for (path, bytes, modified) in chained {
+                            for (path, bytes, modified) in chain.read {
                                 let (len, hash) = (bytes.len() as u64, hash_of(&bytes));
                                 let inode = fs::metadata(root.join(&path)).ok().and_then(|m| changed(&m));
                                 let mut seen = loaded.seen.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1360,8 +1406,10 @@ impl CodeProvider {
                                         modified,
                                         hash: Some(hash),
                                     });
-                                } else {
-                                    seen.record(&path, len, modified, hash);
+                                } else if !seen.record(&path, len, modified, hash) {
+                                    // Not what an earlier visit saw, though nothing touched it since the graph: it
+                                    // was put in the place of another.
+                                    stale.push(format!("`{path}` changed"));
                                 }
                                 drop(seen);
                                 inputs.insert(path, Stamp { len, modified, hash });
@@ -1389,12 +1437,10 @@ impl CodeProvider {
                             hash: known,
                         });
                     } else if let Some(hash) = known {
-                        loaded.seen.lock().unwrap_or_else(PoisonError::into_inner).record(
-                            &rel,
-                            metadata.len(),
-                            modified,
-                            hash,
-                        );
+                        let mut seen = loaded.seen.lock().unwrap_or_else(PoisonError::into_inner);
+                        if !seen.record(&rel, metadata.len(), modified, hash) {
+                            stale.push(format!("`{rel}` changed"));
+                        }
                     }
                     inputs.insert(rel.clone(), Stamp { len: metadata.len(), modified, hash });
                 }
@@ -1408,6 +1454,44 @@ impl CodeProvider {
         }
         unreadable.extend(walked_unreadable.iter().map(String::as_str));
         coverage.unreadable = unreadable.len();
+        // A config that is not there is told from one that never was by its place: a directory that changed after
+        // the graph was made may have held it. A visit that found the place as the graph left it says so, for the
+        // later visits, whose own changes to the project (the state in `.ader`) are not the user's.
+        for name in ["tsconfig.json", "jsconfig.json"] {
+            if !inputs.contains_key(name) {
+                lost.push(name.to_owned());
+            }
+        }
+        lost.sort();
+        lost.dedup();
+        {
+            let mut seen = loaded.seen.lock().unwrap_or_else(PoisonError::into_inner);
+            // The project's directory also changes when ader makes its own state directory, which is no change of
+            // the project.
+            let state_made = fs::symlink_metadata(root.join(STATE)).ok().and_then(|m| m.created().ok());
+            for path in &lost {
+                if seen.absent.contains(path) {
+                    continue;
+                }
+                let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+                let place = fs::metadata(root.join(if dir.is_empty() { "." } else { dir })).ok();
+                match place.as_ref().and_then(changed) {
+                    Some(at)
+                        if at <= written
+                            || (dir.is_empty()
+                                && state_made.is_some_and(|made| {
+                                    made > written && at <= made + Duration::from_secs(1)
+                                })) =>
+                    {
+                        seen.record_absent(path)
+                    }
+                    _ => stale.push(format!(
+                        "`{}` changed after the graph was made, and `{path}` may have been in it",
+                        if dir.is_empty() { "." } else { dir }
+                    )),
+                }
+            }
+        }
         let mut unsealed = false;
         {
             let seen = loaded.seen.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1521,16 +1605,21 @@ impl CodeProvider {
 
     /// The `moduleSuffixes` of the config `rel`, its own or else the ones it inherits: a config that cannot be read, or
     /// that extends a package or something that cannot be followed, makes any name possible, as a broken one does.
+    /// Errors only when the call is stopped.
     fn learn_suffixes(
         &self,
         rel: &str,
         bytes: &[u8],
         aliases: &mut Aliases,
-        chained: &mut Vec<(String, Vec<u8>, SystemTime)>,
-    ) {
+        chain: &mut Chain<'_>,
+    ) -> Result<(), HostError> {
         let config = serde_json::from_str::<Value>(&jsonc(&String::from_utf8_lossy(bytes)));
-        let Ok(config) = config else { return };
-        match self.suffixes_of(&mut vec![rel.to_owned()], &config, chained) {
+        let Ok(config) = config else { return Ok(()) };
+        let found = self.suffixes_of(&mut vec![rel.to_owned()], &config, chain);
+        if let Some(stopped) = chain.stopped.take() {
+            return Err(stopped);
+        }
+        match found {
             Ok(listed) => {
                 let listed = listed.unwrap_or_default();
                 aliases.suffixes.extend(listed.iter().map(|s| fold(s)));
@@ -1541,18 +1630,19 @@ impl CodeProvider {
                 aliases.unreadable = true;
             }
         }
+        Ok(())
     }
 
     /// The `moduleSuffixes` of a config: its own, which replaces the ones it extends (as every compiler option does),
     /// or those of the last of its `extends` that has any; `None` when no config of the chain sets them. Only a
-    /// relative `extends` is followed, to a depth of 16, and every file of the chain is read and put in `chained`
+    /// relative `extends` is followed, to a depth of 16, and every file of the chain is read, once, and put in `chain`
     /// whichever of them says the option, because each is an input of the graph's basis. `Err` when the answer
     /// could be in a file that is not followed or read.
     fn suffixes_of(
         &self,
         stack: &mut Vec<String>,
         config: &Value,
-        chained: &mut Vec<(String, Vec<u8>, SystemTime)>,
+        chain: &mut Chain<'_>,
     ) -> Result<Option<Vec<String>>, ()> {
         let own = config
             .pointer("/compilerOptions/moduleSuffixes")
@@ -1573,7 +1663,7 @@ impl CodeProvider {
         let mut inherited: Option<Vec<String>> = None;
         let mut blocked = false;
         for entry in extends.iter().rev() {
-            let found = self.extended(stack, entry, chained);
+            let found = self.extended(stack, entry, chain);
             match found {
                 Ok(Some(listed)) if inherited.is_none() && !blocked => inherited = Some(listed),
                 Ok(_) => {}
@@ -1587,13 +1677,18 @@ impl CodeProvider {
         }
     }
 
-    /// The `moduleSuffixes` of the config that `entry` (an `extends` of the top of `stack`) names.
+    /// The `moduleSuffixes` of the config that `entry` (an `extends` of the top of `stack`) names. A config that
+    /// was read is not read again, whatever number of ways lead to it.
     fn extended(
         &self,
         stack: &mut Vec<String>,
         entry: &str,
-        chained: &mut Vec<(String, Vec<u8>, SystemTime)>,
+        chain: &mut Chain<'_>,
     ) -> Result<Option<Vec<String>>, ()> {
+        if let Err(stopped) = alive(chain.ctx, 0) {
+            chain.stopped = Some(stopped);
+            return Err(());
+        }
         if !(entry.starts_with("./") || entry.starts_with("../")) {
             return Err(());
         }
@@ -1611,20 +1706,39 @@ impl CodeProvider {
         }
         let path = parts.join("/");
         let with_json = if path.ends_with(".json") { path.clone() } else { format!("{path}.json") };
-        let (path, (bytes, modified)) = [with_json, path]
-            .into_iter()
-            .find_map(|p| self.read_bounded(&p, &|why| HostError::new(why)).ok().map(|read| (p, read)))
-            .ok_or(())?;
-        let parsed = serde_json::from_str::<Value>(&jsonc(&String::from_utf8_lossy(&bytes)));
-        chained.push((path.clone(), bytes, modified));
-        let parsed = parsed.map_err(|_| ())?;
-        if stack.contains(&path) {
+        let candidates = [with_json, path];
+        if candidates.iter().any(|c| stack.contains(c)) {
             return Err(());
         }
-        stack.push(path);
-        let inherited = self.suffixes_of(stack, &parsed, chained);
-        stack.pop();
-        inherited
+        if let Some(done) = candidates.iter().find_map(|c| chain.memo.get(c)) {
+            return done.clone();
+        }
+        let root = self.sandbox.root();
+        let read = candidates.iter().find_map(|p| {
+            self.read_bounded(p, &|why| HostError::new(why)).ok().map(|read| (p.clone(), read))
+        });
+        let Some((path, (bytes, modified))) = read else {
+            // Not there, or not for this caller to read: where it was looked for is known to the freshness check.
+            for candidate in &candidates {
+                if fs::symlink_metadata(root.join(candidate)).is_err() {
+                    chain.lost.push(candidate.clone());
+                }
+            }
+            return Err(());
+        };
+        let parsed = serde_json::from_str::<Value>(&jsonc(&String::from_utf8_lossy(&bytes)));
+        chain.read.push((path.clone(), bytes, modified));
+        let result = match parsed {
+            Ok(parsed) => {
+                stack.push(path.clone());
+                let inherited = self.suffixes_of(stack, &parsed, chain);
+                stack.pop();
+                inherited
+            }
+            Err(_) => Err(()),
+        };
+        chain.memo.insert(path, result.clone());
+        result
     }
 
     /// What the manifests and tsconfigs say about names that are not paths.
@@ -1679,7 +1793,17 @@ impl CodeProvider {
         let (bytes, modified) = self.read_bounded(file, &unreadable)?;
         if loaded.clean.lock().unwrap_or_else(PoisonError::into_inner).contains(file) {
             let mut seen = loaded.seen.lock().unwrap_or_else(PoisonError::into_inner);
-            seen.record(file, bytes.len() as u64, modified, hash_of(&bytes));
+            if !seen.record(file, bytes.len() as u64, modified, hash_of(&bytes)) {
+                return Err(error(
+                    "graph_stale",
+                    format!(
+                        "the code graph `{}` is out of date: `{file}` is not the file an earlier visit read",
+                        self.graph_path
+                    ),
+                    "Run `draht-tools kg build` in the project root (exec, if it is allowed), then call again; \
+                     or read the files directly.",
+                ));
+            }
         }
         let lookup = || loaded.sources.lock().unwrap_or_else(PoisonError::into_inner).get(file).cloned();
         let publish = |parsed: &Arc<Script>| {
@@ -1754,6 +1878,7 @@ impl CodeProvider {
                     .clone();
                 match found {
                     Resolution::File(target) => {
+                        index.placed.insert((target.clone(), file.clone(), line));
                         index.by_target.entry(target).or_default().push((file.clone(), usage))
                     }
                     Resolution::Ambiguous(targets) => {
@@ -1842,7 +1967,7 @@ impl CodeProvider {
             for edge in edges.iter().filter(|e| {
                 e.file != *target
                     && index.external.contains(&(e.file.clone(), e.line))
-                    && !index.by_target.get(target).is_some_and(|uses| uses.iter().any(|(f, _)| *f == e.file))
+                    && !index.placed.contains(&(target.clone(), e.file.clone(), e.line))
                     && !explained(target, &e.file, e.line)
             }) {
                 gone.push(format!(

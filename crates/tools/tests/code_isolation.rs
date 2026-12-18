@@ -1944,6 +1944,8 @@ fn r18_an_absolute_path_and_a_file_url_name_a_file_of_the_project() {
     ] {
         let caller = importing(&spec);
         fs::write(dir.path().join("caller.ts"), caller).unwrap();
+        // Another file in the place of the one an earlier visit sealed is stale: each spelling is a visit of its own.
+        let _ = fs::remove_dir_all(dir.path().join(".ader"));
         let (host, _) = self::host(dir.path(), WORKER);
         let result = call_in(&host, 60).unwrap();
         let status = status_of(&result, "target.ts:value");
@@ -2248,12 +2250,21 @@ fn r20_a_statement_that_is_not_the_edge_s_does_not_excuse_a_name_that_resolves_t
 
 /// A project of \`files\` and \`extra\` whose graph is as old as they are, and not older.
 fn settled(files: &[(&str, &str)], extra: &[(&str, &str)]) -> TempDir {
+    settled_pinned(files, extra, &[])
+}
+
+/// [`settled`], with the time of the files of `pin` set to one old moment before the graph is stamped.
+fn settled_pinned(files: &[(&str, &str)], extra: &[(&str, &str)], pin: &[&str]) -> TempDir {
     let files: Vec<(String, String)> =
         files.iter().map(|(f, t)| ((*f).to_owned(), (*t).to_owned())).collect();
     let dir = project(&files);
     for (name, text) in extra {
         fs::create_dir_all(dir.path().join(name).parent().unwrap()).unwrap();
         fs::write(dir.path().join(name), text).unwrap();
+    }
+    let time = SystemTime::now() - Duration::from_secs(3600);
+    for name in pin {
+        File::options().write(true).open(dir.path().join(name)).unwrap().set_modified(time).unwrap();
     }
     thread::sleep(Duration::from_millis(60));
     let graph = dir.path().join(DEFAULT_CODE_GRAPH);
@@ -2307,4 +2318,144 @@ fn r20_a_config_that_is_extended_is_an_input_whichever_file_says_the_option() {
             assert_eq!(err.fields["code"], "graph_stale", "{config} {victim} {action}: {err:?}");
         }
     }
+}
+
+#[test]
+fn r21_a_literal_call_in_parentheses_is_the_call() {
+    for (caller, reason) in [
+        ("const m = (require)('./lib.mjs')\n", "namespace_import"),
+        ("const m = require(('./lib.mjs'))\n", "namespace_import"),
+        ("const m = ((require))((('./lib.mjs')))\n", "namespace_import"),
+        ("const m = import(('./lib.mjs'))\n", "dynamic_import"),
+        ("const m = import((('./lib.mjs')))\n", "dynamic_import"),
+    ] {
+        assert_eq!(
+            outcome(&[("lib.mjs", TARGET), ("caller.mjs", caller)], &[], "lib.mjs"),
+            (json!("uncertain"), json!([reason])),
+            "{caller:?}"
+        );
+    }
+}
+
+#[test]
+fn r21_a_resolved_statement_on_another_line_does_not_excuse_an_obsolete_edge() {
+    // The graph says `caller.ts` imports `a.ts` at line 1, where `localpkg` named it; the package manifest is gone, and
+    // the import of `./a` at line 2 is a different statement.
+    let caller = "import { value } from 'localpkg'\nimport './a'\n";
+    let dir = project_with_import(&[("a.ts", TARGET), ("caller.ts", caller)], "caller.ts", "a.ts", 1);
+    let (host, _) = self::host(dir.path(), WORKER);
+    let err = call_in(&host, 60).unwrap_err();
+    assert_eq!(err.fields["code"], "graph_stale", "{err:?}");
+    // The statement that made the edge is the one that resolves.
+    let caller = "import 'node:fs'\nimport { value } from './a'\n";
+    let dir = project_with_import(&[("a.ts", TARGET), ("caller.ts", caller)], "caller.ts", "a.ts", 2);
+    let (host, _) = self::host(dir.path(), WORKER);
+    assert_eq!(status_of(&call_in(&host, 60).unwrap(), "a.ts:value"), json!("used"));
+}
+
+#[test]
+fn r21_a_config_that_is_gone_before_the_first_visit_is_gone() {
+    let ios = suffixes("[\".ios\", \"\"]");
+    let caller = importing("./button");
+    let files = [("button.ios.ts", TARGET), ("button.ts", TARGET), ("caller.ts", caller.as_str())];
+    // (the config files, the one that goes)
+    let shapes: [(Vec<(&str, &str)>, &str); 3] = [
+        (vec![("tsconfig.json", ios.as_str())], "tsconfig.json"),
+        (
+            vec![("tsconfig.json", "{ \"extends\": \"./base.json\" }"), ("base.json", ios.as_str())],
+            "base.json",
+        ),
+        (
+            vec![
+                ("tsconfig.json", "{ \"extends\": \"./conf/base.json\" }"),
+                ("conf/base.json", ios.as_str()),
+            ],
+            "conf/base.json",
+        ),
+    ];
+    for (extra, gone) in shapes {
+        let dir = settled(&files, &extra);
+        fs::remove_file(dir.path().join(gone)).unwrap();
+        let (host, _) = self::host(dir.path(), WORKER);
+        let err = call_in(&host, 60).unwrap_err();
+        assert_eq!(err.fields["code"], "graph_stale", "{gone}: {err:?}");
+    }
+    // A project that never had one is fresh, also to a later process after the first left its state in `.ader`.
+    let dir = settled(&files, &[]);
+    for _ in 0..2 {
+        let (host, _) = self::host(dir.path(), WORKER);
+        call_in(&host, 60).unwrap();
+    }
+}
+
+#[test]
+fn r21_a_replaced_directory_is_not_taken_for_the_one_that_was_seen() {
+    let caller = importing("./button");
+    let files = [("button.ios.ts", TARGET), ("button.web.ts", TARGET), ("caller.ts", caller.as_str())];
+    let ios = suffixes("[\".ios\", \"\"]");
+    let web = suffixes("[\".web\", \"\"]");
+    // Same size and time, so only the content tells them apart.
+    let dir = settled_pinned(
+        &files,
+        &[
+            ("tsconfig.json", "{ \"extends\": \"./conf/base.json\" }"),
+            ("conf/base.json", &ios),
+            ("next/base.json", &web),
+        ],
+        &["conf/base.json", "next/base.json"],
+    );
+    let (host, _) = self::host(dir.path(), WORKER);
+    call_in(&host, 60).unwrap();
+    drop(host);
+    fs::rename(dir.path().join("conf"), dir.path().join("old")).unwrap();
+    fs::rename(dir.path().join("next"), dir.path().join("conf")).unwrap();
+    let (host, _) = self::host(dir.path(), WORKER);
+    let err = call_in(&host, 60).unwrap_err();
+    assert_eq!(err.fields["code"], "graph_stale", "{err:?}");
+
+    // The same for a source directory, whose replacement waits where kg does not look.
+    let dir = settled_pinned(
+        &[("src/a.ts", "export const value = 1\n")],
+        &[("tmp/next/a.ts", "export const value = 2\n")],
+        &["src/a.ts", "tmp/next/a.ts"],
+    );
+    let (host, _) = self::host(dir.path(), WORKER);
+    call_in(&host, 60).unwrap();
+    drop(host);
+    fs::remove_dir_all(dir.path().join("src")).unwrap();
+    fs::rename(dir.path().join("tmp/next"), dir.path().join("src")).unwrap();
+    let (host, _) = self::host(dir.path(), WORKER);
+    let err = call_in(&host, 60).unwrap_err();
+    assert_eq!(err.fields["code"], "graph_stale", "{err:?}");
+}
+
+#[test]
+fn r21_a_diamond_of_extends_is_read_once_per_file() {
+    // Each of three configs at a level extends the three of the next: 3^11 paths, 33 files.
+    let levels = 11;
+    let mut extra: Vec<(String, String)> =
+        vec![("tsconfig.json".into(), "{ \"extends\": [\"./a1\", \"./b1\", \"./c1\"] }".into())];
+    for level in 1..=levels {
+        for name in ["a", "b", "c"] {
+            let text = if level == levels {
+                "{}".to_owned()
+            } else {
+                let next = level + 1;
+                format!("{{ \"extends\": [\"./a{next}\", \"./b{next}\", \"./c{next}\"] }}")
+            };
+            extra.push((format!("{name}{level}.json"), text));
+        }
+    }
+    let extra: Vec<(&str, &str)> = extra.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
+    let dir = settled(&[("a.ts", TARGET)], &extra);
+    let (host, _) = self::host(dir.path(), WORKER);
+    call_in(&host, 60).unwrap();
+    let started = Instant::now();
+    call_in(&host, 60).unwrap();
+    let took = started.elapsed();
+    println!("diamond: second call {took:?}");
+    assert!(took < Duration::from_millis(100), "{took:?}");
+    let seen: Value =
+        serde_json::from_slice(&fs::read(dir.path().join(".ader/code-seen.json")).unwrap()).unwrap();
+    assert_eq!(seen["bases"].as_array().unwrap().len(), 33, "{seen}");
 }
