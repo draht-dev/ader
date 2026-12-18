@@ -43,6 +43,15 @@ fn set_mtime(path: &Path, when: SystemTime) {
     File::options().write(true).open(path).unwrap().set_modified(when).unwrap();
 }
 
+/// The project as it is when a graph has just been built in a project of ader: `.ader` is there, and nothing is
+/// newer than the graph.
+fn settle(dir: &TempDir) {
+    fs::create_dir_all(dir.path().join(".ader")).unwrap();
+    std::thread::sleep(Duration::from_millis(60));
+    set_mtime(&dir.path().join(DEFAULT_CODE_GRAPH), SystemTime::now());
+    std::thread::sleep(Duration::from_millis(60));
+}
+
 /// The fixture `r2/<name>`: its sources, and its graph written after every source.
 fn project(name: &str) -> TempDir {
     project_in("r2", name)
@@ -362,6 +371,7 @@ fn r07_a_changed_manifest_makes_the_graph_stale() {
     assert_eq!(code_of(&err), "graph_stale", "{err:?}");
     // Changed after the graph was read, with its old mtime put back.
     let dir = project("f7c");
+    settle(&dir);
     let h = host(dir.path(), |_| {});
     assert!(call(&h, "code.exports", json!({ "file": "b.ts" })).is_ok());
     let path = dir.path().join("package.json");
@@ -372,6 +382,7 @@ fn r07_a_changed_manifest_makes_the_graph_stale() {
     assert_eq!(code_of(&err), "graph_stale", "{err:?}");
     // A manifest of the same size and time but other bytes counts too.
     let dir = project("f7c");
+    settle(&dir);
     let h = host(dir.path(), |_| {});
     assert!(call(&h, "code.exports", json!({ "file": "b.ts" })).is_ok());
     let path = dir.path().join("package.json");
@@ -804,31 +815,36 @@ fn r4_a_manifest_deleted_before_the_first_call_is_stale() {
 #[test]
 fn r4_a_metadata_only_change_is_not_stale_and_one_rebuild_restores_service() {
     use std::os::unix::fs::PermissionsExt;
+    let chmod = |path: &Path| {
+        let mut mode = fs::metadata(path).unwrap().permissions();
+        mode.set_mode(mode.mode() | 0o100);
+        fs::set_permissions(path, mode).unwrap();
+    };
     let dir = project("f7c");
-    set_mtime(&dir.path().join(DEFAULT_CODE_GRAPH), SystemTime::now());
-    std::thread::sleep(Duration::from_millis(60));
+    settle(&dir);
     // A visit while the project is as the graph saw it.
     assert!(call(&host(dir.path(), |_| {}), "code.exports", json!({ "file": "b.ts" })).is_ok());
-    let manifest = dir.path().join("package.json");
-    let mut mode = fs::metadata(&manifest).unwrap().permissions();
-    mode.set_mode(mode.mode() | 0o100);
-    fs::set_permissions(&manifest, mode).unwrap();
-    // kg leaves a graph whose content is unchanged alone, so nothing else happens: the content is what it was.
+    // A source whose mode changed is the file the visit read: kg leaves a graph whose content is unchanged alone.
+    chmod(&dir.path().join("use.ts"));
     assert!(call(&host(dir.path(), |_| {}), "code.exports", json!({ "file": "b.ts" })).is_ok());
-    // A change of the content with the old mtime put back is still caught.
+    // A change of a manifest's content with the old mtime put back is caught by its change time.
+    let manifest = dir.path().join("package.json");
     let before = fs::metadata(&manifest).unwrap().modified().unwrap();
     fs::write(&manifest, "{ \"name\": \"localpkg\", \"exports\": \"./b.ts\" }\n").unwrap();
     set_mtime(&manifest, before);
     let err = call(&host(dir.path(), |_| {}), "code.exports", json!({ "file": "b.ts" })).unwrap_err();
     assert_eq!(code_of(&err), "graph_stale", "{err:?}");
-    // No visit before: the content cannot be compared, so it is stale, and the hint names the way out.
+    // Any change of a manifest after the graph, a mode too, is a change of what names stand for.
     let other = project("f7c");
-    set_mtime(&other.path().join(DEFAULT_CODE_GRAPH), SystemTime::now());
-    std::thread::sleep(Duration::from_millis(60));
-    let manifest = other.path().join("package.json");
-    let mut mode = fs::metadata(&manifest).unwrap().permissions();
-    mode.set_mode(mode.mode() | 0o100);
-    fs::set_permissions(&manifest, mode).unwrap();
+    settle(&other);
+    chmod(&other.path().join("package.json"));
+    let err = call(&host(other.path(), |_| {}), "code.exports", json!({ "file": "b.ts" })).unwrap_err();
+    assert_eq!(code_of(&err), "graph_stale", "{err:?}");
+    assert!(err.fields["hint"].as_str().unwrap().contains("rebuild the graph"), "{err:?}");
+    // No visit before: the content of a source cannot be compared, so it is stale, and the hint names the way out.
+    let other = project("f7c");
+    settle(&other);
+    chmod(&other.path().join("use.ts"));
     let err = call(&host(other.path(), |_| {}), "code.exports", json!({ "file": "b.ts" })).unwrap_err();
     assert_eq!(code_of(&err), "graph_stale", "{err:?}");
     assert!(err.fields["hint"].as_str().unwrap().contains("touch"), "{err:?}");

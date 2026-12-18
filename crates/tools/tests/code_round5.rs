@@ -328,9 +328,17 @@ fn r5_the_real_kinds_of_declarations_are_reported() {
 
 // The cache of the freshness check.
 
-/// A project whose first visit leaves a cache: a visit that finds the project as the graph saw it.
+/// A project whose first visit leaves a cache: a visit that finds the project as the graph saw it, which has its
+/// `.ader` by the time the graph is made (a state directory made later is a change of the project's directory).
 fn visited() -> TempDir {
+    visited_with(|dir| fs::create_dir(dir.join(".ader")).unwrap())
+}
+
+/// [`visited`], with `prepare` run on the project before the graph is stamped.
+fn visited_with(prepare: impl FnOnce(&Path)) -> TempDir {
     let dir = fixture("f7c");
+    prepare(dir.path());
+    std::thread::sleep(Duration::from_millis(60));
     set_mtime(&dir.path().join(DEFAULT_CODE_GRAPH), SystemTime::now());
     std::thread::sleep(Duration::from_millis(60));
     dir
@@ -343,9 +351,8 @@ fn visit(dir: &Path) {
 
 #[test]
 fn r5_a_linked_state_directory_is_neither_read_nor_written() {
-    let dir = visited();
     let outside = tempfile::tempdir().unwrap();
-    symlink(outside.path(), dir.path().join(".ader")).unwrap();
+    let dir = visited_with(|dir| symlink(outside.path(), dir.join(".ader")).unwrap());
     visit(dir.path());
     assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0, "nothing was written through the link");
     assert!(fs::symlink_metadata(dir.path().join(".ader")).unwrap().file_type().is_symlink());
@@ -358,12 +365,13 @@ fn r5_a_linked_state_directory_is_neither_read_nor_written() {
 
 #[test]
 fn r5_a_linked_temporary_name_is_not_followed() {
-    let dir = visited();
     let outside = tempfile::tempdir().unwrap();
     let victim = outside.path().join("victim");
     fs::write(&victim, "precious").unwrap();
-    fs::create_dir(dir.path().join(".ader")).unwrap();
-    symlink(&victim, dir.path().join(format!(".ader/code-seen.{}.tmp", std::process::id()))).unwrap();
+    let dir = visited_with(|dir| {
+        fs::create_dir(dir.join(".ader")).unwrap();
+        symlink(&victim, dir.join(format!(".ader/code-seen.{}.tmp", std::process::id()))).unwrap();
+    });
     visit(dir.path());
     assert_eq!(fs::read_to_string(&victim).unwrap(), "precious");
     assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1);
@@ -371,12 +379,13 @@ fn r5_a_linked_temporary_name_is_not_followed() {
 
 #[test]
 fn r5_a_linked_final_name_is_not_followed() {
-    let dir = visited();
     let outside = tempfile::tempdir().unwrap();
     let victim = outside.path().join("victim");
     fs::write(&victim, "precious").unwrap();
-    fs::create_dir(dir.path().join(".ader")).unwrap();
-    symlink(&victim, dir.path().join(".ader/code-seen.json")).unwrap();
+    let dir = visited_with(|dir| {
+        fs::create_dir(dir.join(".ader")).unwrap();
+        symlink(&victim, dir.join(".ader/code-seen.json")).unwrap();
+    });
     visit(dir.path());
     assert_eq!(fs::read_to_string(&victim).unwrap(), "precious");
     assert!(fs::symlink_metadata(dir.path().join(".ader/code-seen.json")).unwrap().file_type().is_symlink());

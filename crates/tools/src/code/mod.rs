@@ -42,7 +42,7 @@ mod script;
 mod tests;
 pub mod worker;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{Read, Write};
@@ -109,7 +109,17 @@ const MAX_LISTED: usize = 20;
 /// Where ader keeps what its visits saw (see `Seen`), relative to the project root.
 const SEEN: &str = ".ader/code-seen.json";
 const STATE: &str = ".ader";
+/// What a stale answer tells the model to do.
+const REBUILD: &str =
+    "The project is not what the graph was made from: rebuild the graph with `draht-tools kg build` in the \
+     project root (exec, if it is allowed), then call again; or read the files directly.";
 const SEEN_MAX: u64 = 64 << 20;
+/// The most configs that the chains of `extends` of a project may reach: more fail the call.
+const MAX_CHAIN: usize = 4096;
+/// The most configs the value of `moduleSuffixes` is worked out of for one call, and how deep a chain is followed
+/// for it: more is a value that is not known.
+const MAX_STEPS: usize = 100_000;
+const MAX_DEPTH: usize = 256;
 /// `draht-tools kg build` leaves out, silently, a file of more characters than this.
 const KG_MAX_CHARS: u64 = 2_000_000;
 /// `draht-tools kg build` indexes at most this many files, the first in path order.
@@ -360,17 +370,24 @@ fn listed(items: &[String]) -> String {
     format!("{}{more}", shown.join(", "))
 }
 
-/// What was found of the configs that a tsconfig or jsconfig extends.
+/// The configs that tsconfig and jsconfig files extend, found once for a whole call.
 struct Chain<'a> {
     ctx: &'a CallContext<'a>,
-    /// The files read, once each: path, content, mtime.
-    read: Vec<(String, Vec<u8>, SystemTime)>,
-    /// What a file that was read gave, by its path.
-    memo: HashMap<String, Result<Option<Vec<String>>, ()>>,
-    /// The paths looked for where there is no file.
-    lost: Vec<String>,
-    /// Set when the call was stopped while the chain was followed.
-    stopped: Option<HostError>,
+    /// Each file that was read, once, by its path: what it parsed to, or `None` when it is not JSON.
+    files: HashMap<String, Option<Value>>,
+    /// Each path that was looked for, found or not: an input of the graph's basis (see `ctime_rule`).
+    looked: BTreeSet<String>,
+    /// The `moduleSuffixes` a config gave, by its path. Only answers are kept: a failure may be that of the path
+    /// that led to the file (a cycle through it, a chain too deep to follow), and not of the file.
+    memo: HashMap<String, Option<Vec<String>>>,
+    /// The configs the value was worked out of, which is bounded.
+    steps: usize,
+}
+
+impl<'a> Chain<'a> {
+    fn new(ctx: &'a CallContext<'a>) -> Self {
+        Self { ctx, files: HashMap::new(), looked: BTreeSet::new(), memo: HashMap::new(), steps: 0 }
+    }
 }
 
 /// How a file imports another that the graph does not record, found in the sources.
@@ -572,6 +589,9 @@ struct Index {
     ambiguous: BTreeMap<String, BTreeSet<(String, u32)>>,
     /// The statements that resolve to one file: `(target, importer, line)`.
     placed: BTreeSet<(String, String, u32)>,
+    /// The lines of an importer where a statement of a package that nothing here answers to has another statement
+    /// beside it: the graph says a line made an edge, not which of the statements on it.
+    crowded: BTreeSet<(String, u32)>,
     /// Specifiers that name no file the scan can find: `(importer, specifier)`. Each may name a file by its
     /// words (see `unresolved_words`).
     unresolved_paths: Vec<(String, String, u32)>,
@@ -802,7 +822,6 @@ struct Stamp {
 /// graph, but a later call that sees something else knows the project moved under it.
 struct Baseline {
     walked: BTreeSet<String>,
-    inputs: BTreeMap<String, Stamp>,
     files: BTreeMap<String, Stamp>,
 }
 
@@ -811,8 +830,6 @@ struct Suspect {
     rel: String,
     len: u64,
     modified: SystemTime,
-    /// The hash of its content, when it was read already.
-    hash: Option<u64>,
 }
 
 /// What a file was when a visit saw it as the graph had seen it: its size, mtime and a hash of its content.
@@ -841,21 +858,10 @@ impl Seal {
 #[derive(Default)]
 struct Seen {
     files: BTreeMap<String, Seal>,
-    /// The configs that a tsconfig or jsconfig extends: inputs of the graph's basis that no name says are inputs, so
-    /// that one that is gone is known to have been.
-    bases: BTreeSet<String>,
-    /// The configs that a visit looked for, in a place that had not changed since the graph, and did not find.
-    absent: BTreeSet<String>,
     dirty: bool,
 }
 
 impl Seen {
-    fn record_base(&mut self, rel: &str) {
-        if self.bases.insert(rel.to_owned()) {
-            self.dirty = true;
-        }
-    }
-
     /// Seals `rel`; `false` when an earlier visit sealed it as something else, which stays as it was: a file that
     /// nothing touched since the graph was made is the one that was seen, or it was put in the place of that one.
     fn record(&mut self, rel: &str, len: u64, modified: SystemTime, hash: u64) -> bool {
@@ -867,12 +873,6 @@ impl Seen {
                 self.dirty = true;
                 true
             }
-        }
-    }
-
-    fn record_absent(&mut self, path: &str) {
-        if self.absent.insert(path.to_owned()) {
-            self.dirty = true;
         }
     }
 }
@@ -994,6 +994,57 @@ fn changed(metadata: &fs::Metadata) -> Option<SystemTime> {
     let seconds = u64::try_from(metadata.ctime()).ok()?;
     let nanos = u32::try_from(metadata.ctime_nsec()).ok()?;
     Some(SystemTime::UNIX_EPOCH + Duration::new(seconds, nanos))
+}
+
+/// `dir` and every directory above it, up to the root (`""`), added to `all`.
+fn add_ancestors(all: &mut BTreeSet<String>, dir: &str) {
+    let mut dir = dir;
+    loop {
+        if !all.insert(dir.to_owned()) {
+            return;
+        }
+        match dir.rsplit_once('/') {
+            Some((up, _)) => dir = up,
+            None if dir.is_empty() => return,
+            None => dir = "",
+        }
+    }
+}
+
+/// Whether the inode of `metadata` changed after `written`.
+fn after(metadata: &fs::Metadata, written: SystemTime) -> bool {
+    changed(metadata).is_none_or(|at| at > written)
+}
+
+/// The relative `extends` of a config.
+fn extends_of(config: &Value) -> Vec<String> {
+    match config.get("extends") {
+        Some(Value::String(one)) => vec![one.clone()],
+        Some(Value::Array(list)) => list.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The files that the `extends` `entry` of the config `from` may name, in the order they are looked for; `None` for
+/// a package, or a path above the root.
+fn candidates_of(from: &str, entry: &str) -> Option<[String; 2]> {
+    if !(entry.starts_with("./") || entry.starts_with("../")) {
+        return None;
+    }
+    let mut parts: Vec<&str> = from.split('/').collect();
+    parts.pop();
+    for part in entry.split('/') {
+        match part {
+            "." | "" => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    let path = parts.join("/");
+    let with_json = if path.ends_with(".json") { path.clone() } else { format!("{path}.json") };
+    Some([with_json, path])
 }
 
 fn hash_of(bytes: &[u8]) -> u64 {
@@ -1214,20 +1265,6 @@ impl CodeProvider {
                 seen.files.insert(rel.clone(), Seal { len, secs, nanos, hash });
             }
         }
-        seen.absent = value["absent"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect();
-        seen.bases = value["bases"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect();
         seen
     }
 
@@ -1247,12 +1284,14 @@ impl CodeProvider {
         let document = json!({
             "graph": [loaded.stamp.0, since.as_secs(), since.subsec_nanos()],
             "files": files,
-            "bases": seen.bases,
-            "absent": seen.absent,
         });
         // `state_dir` refuses a link in place of the directory. The temporary file is made exclusively, and
         // `open_regular` does not follow a link either, so a name a script planted there is not written through;
         // a link at the final name is not replaced.
+        // Nothing is made in the project's directory for this: a directory made after the graph is a change of it.
+        if !fs::symlink_metadata(self.sandbox.root().join(STATE)).is_ok_and(|m| m.is_dir()) {
+            return;
+        }
         let Ok(dir) = state_dir(self.sandbox.root()) else { return };
         let temporary = dir.join(format!("code-seen.{}.tmp", std::process::id()));
         let finished = dir.join("code-seen.json");
@@ -1277,8 +1316,8 @@ impl CodeProvider {
     /// modules resolve or which files count (manifests, tsconfig, ignore files) changed. A file kg would
     /// index that the graph lacks, though it is older than the graph, is a left-out file when kg's own
     /// rules explain it (see [`Coverage`]) and a stale graph when they do not: a copy or a move keeps its
-    /// mtime. Only files the call may read count, and none is named otherwise. Later calls also compare
-    /// with what the first call saw, which catches a change that keeps its mtime.
+    /// mtime. Only files the call may read count, and none is named otherwise. The configs are judged by
+    /// `ctime_rule`, which keeps no state between calls.
     fn check_fresh(&self, loaded: &Loaded, ctx: &CallContext<'_>) -> Result<Observed, HostError> {
         let written = loaded.stamp.1;
         let root = self.sandbox.root();
@@ -1287,17 +1326,19 @@ impl CodeProvider {
         // Files whose inode changed after the graph was written although their mtime did not: a copy that kept
         // its time, or a change of mode. Their content is compared with what an earlier visit saw.
         let mut suspects: Vec<Suspect> = Vec::new();
-        // Configs that were looked for and are not there.
-        let mut lost: Vec<String> = Vec::new();
         let mut clean: BTreeSet<String> = BTreeSet::new();
+        // The directories of the files kg indexed, and those the walk goes through: a change of one is a file
+        // added, removed or put in the place of another.
+        let mut dirs: BTreeSet<String> = BTreeSet::new();
         for (n, file) in loaded.graph.files.iter().enumerate() {
             alive(ctx, n)?;
+            dirs.insert(file.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned());
             match fs::metadata(root.join(file)).and_then(|m| Ok((m.len(), m.modified()?, changed(&m)))) {
                 Ok((len, modified, inode)) => {
                     if modified > written {
                         stale.push(format!("`{file}` changed"));
                     } else if inode.is_some_and(|c| c > written) {
-                        suspects.push(Suspect { rel: file.clone(), len, modified, hash: None });
+                        suspects.push(Suspect { rel: file.clone(), len, modified });
                     } else {
                         clean.insert(file.clone());
                     }
@@ -1315,7 +1356,7 @@ impl CodeProvider {
             }
             let name = e.file_name().to_string_lossy();
             let is_dir = e.file_type().is_some_and(|t| t.is_dir());
-            if name == "node_modules" || name == ".git" {
+            if name == "node_modules" || name == ".git" || (e.depth() == 1 && is_dir && name == STATE) {
                 return false;
             }
             if !git && (KG_IGNORES.contains(&&*name) || (is_dir && name.starts_with('.'))) {
@@ -1340,13 +1381,21 @@ impl CodeProvider {
         let mut unreadable: BTreeSet<&str> =
             loaded.graph.hidden.iter().map(String::as_str).filter(|f| is_script(f)).collect();
         let mut walked_unreadable: Vec<String> = Vec::new();
+        let mut walked_inputs = 0usize;
         let mut aliases = Aliases::default();
         let mut walked: BTreeSet<String> = BTreeSet::new();
-        let mut inputs: BTreeMap<String, Stamp> = BTreeMap::new();
+        let mut inputs: BTreeSet<String> = BTreeSet::new();
+        let mut chain = Chain::new(ctx);
         let mut missing: Vec<(String, u64, SystemTime)> = Vec::new();
         for (n, entry) in builder.build().flatten().enumerate() {
             alive(ctx, n)?;
             let path = entry.path();
+            if entry.file_type().is_some_and(|t| t.is_dir()) {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    dirs.insert(rel.to_string_lossy().into_owned());
+                }
+                continue;
+            }
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
             let is_input = INPUTS.contains(&name);
             let indexed = path
@@ -1361,6 +1410,9 @@ impl CodeProvider {
             let Some(metadata) = metadata.filter(|m| m.is_file()) else { continue };
             let Ok(rel) = path.strip_prefix(root) else { continue };
             let rel = rel.to_string_lossy().into_owned();
+            if is_input {
+                inputs.insert(rel.clone());
+            }
             let readable = self.sandbox.check_read(&rel).is_ok();
             if !readable {
                 if indexed && is_script(&rel) {
@@ -1369,51 +1421,19 @@ impl CodeProvider {
                 if is_input && NAMING_INPUTS.contains(&name) {
                     aliases.any = true;
                     aliases.unreadable = true;
+                    // What it says about names is not covered by the answers, whichever way its path is told.
+                    walked_inputs += 1;
                 }
                 continue;
             }
             let modified = metadata.modified().ok();
             if is_input {
-                let mut hash = 0;
                 let mut learned = false;
                 if metadata.len() <= self.limit.bytes() {
                     if let Ok((bytes, _)) = self.read_bounded(&rel, &|why| HostError::new(why)) {
-                        hash = hash_of(&bytes);
                         Self::learn(&mut aliases, name, &bytes);
                         if matches!(name, "tsconfig.json" | "jsconfig.json") {
-                            let mut chain = Chain {
-                                ctx,
-                                read: Vec::new(),
-                                memo: HashMap::new(),
-                                lost: Vec::new(),
-                                stopped: None,
-                            };
                             self.learn_suffixes(&rel, &bytes, &mut aliases, &mut chain)?;
-                            lost.extend(chain.lost);
-                            // A config that is extended is an input of the graph's basis as much as the one that
-                            // extends it.
-                            for (path, bytes, modified) in chain.read {
-                                let (len, hash) = (bytes.len() as u64, hash_of(&bytes));
-                                let inode = fs::metadata(root.join(&path)).ok().and_then(|m| changed(&m));
-                                let mut seen = loaded.seen.lock().unwrap_or_else(PoisonError::into_inner);
-                                seen.record_base(&path);
-                                if modified > written {
-                                    stale.push(format!("`{path}` changed"));
-                                } else if inode.is_some_and(|c| c > written) {
-                                    suspects.push(Suspect {
-                                        rel: path.clone(),
-                                        len,
-                                        modified,
-                                        hash: Some(hash),
-                                    });
-                                } else if !seen.record(&path, len, modified, hash) {
-                                    // Not what an earlier visit saw, though nothing touched it since the graph: it
-                                    // was put in the place of another.
-                                    stale.push(format!("`{path}` changed"));
-                                }
-                                drop(seen);
-                                inputs.insert(path, Stamp { len, modified, hash });
-                            }
                         }
                         learned = true;
                     }
@@ -1423,26 +1443,8 @@ impl CodeProvider {
                     aliases.any = true;
                     aliases.unreadable = true;
                 }
-                // The change time moves with the content whatever mtime was put back to, so an input that
-                // changed after the graph was written is seen even by the first call.
-                if let Some(modified) = modified {
-                    let known = (hash != 0).then_some(hash);
-                    if modified > written {
-                        stale.push(format!("`{rel}` changed"));
-                    } else if changed(&metadata).is_some_and(|c| c > written) {
-                        suspects.push(Suspect {
-                            rel: rel.clone(),
-                            len: metadata.len(),
-                            modified,
-                            hash: known,
-                        });
-                    } else if let Some(hash) = known {
-                        let mut seen = loaded.seen.lock().unwrap_or_else(PoisonError::into_inner);
-                        if !seen.record(&rel, metadata.len(), modified, hash) {
-                            stale.push(format!("`{rel}` changed"));
-                        }
-                    }
-                    inputs.insert(rel.clone(), Stamp { len: metadata.len(), modified, hash });
+                if modified.is_some_and(|m| m > written) {
+                    stale.push(format!("`{rel}` changed"));
                 }
             }
             if indexed {
@@ -1453,45 +1455,9 @@ impl CodeProvider {
             }
         }
         unreadable.extend(walked_unreadable.iter().map(String::as_str));
-        coverage.unreadable = unreadable.len();
-        // A config that is not there is told from one that never was by its place: a directory that changed after
-        // the graph was made may have held it. A visit that found the place as the graph left it says so, for the
-        // later visits, whose own changes to the project (the state in `.ader`) are not the user's.
-        for name in ["tsconfig.json", "jsconfig.json"] {
-            if !inputs.contains_key(name) {
-                lost.push(name.to_owned());
-            }
-        }
-        lost.sort();
-        lost.dedup();
-        {
-            let mut seen = loaded.seen.lock().unwrap_or_else(PoisonError::into_inner);
-            // The project's directory also changes when ader makes its own state directory, which is no change of
-            // the project.
-            let state_made = fs::symlink_metadata(root.join(STATE)).ok().and_then(|m| m.created().ok());
-            for path in &lost {
-                if seen.absent.contains(path) {
-                    continue;
-                }
-                let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
-                let place = fs::metadata(root.join(if dir.is_empty() { "." } else { dir })).ok();
-                match place.as_ref().and_then(changed) {
-                    Some(at)
-                        if at <= written
-                            || (dir.is_empty()
-                                && state_made.is_some_and(|made| {
-                                    made > written && at <= made + Duration::from_secs(1)
-                                })) =>
-                    {
-                        seen.record_absent(path)
-                    }
-                    _ => stale.push(format!(
-                        "`{}` changed after the graph was made, and `{path}` may have been in it",
-                        if dir.is_empty() { "." } else { dir }
-                    )),
-                }
-            }
-        }
+        coverage.unreadable = unreadable.len() + walked_inputs;
+        inputs.extend(chain.looked.iter().cloned());
+        self.ctime_rule(written, &inputs, &dirs, ctx, &mut stale)?;
         let mut unsealed = false;
         {
             let seen = loaded.seen.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1499,13 +1465,10 @@ impl CodeProvider {
                 alive(ctx, 0)?;
                 match seen.files.get(&suspect.rel) {
                     Some(seal) if seal.is_of(suspect.len, suspect.modified) => {
-                        let hash = match suspect.hash {
-                            Some(hash) => Some(hash),
-                            None => self
-                                .read_bounded(&suspect.rel, &|why| HostError::new(why))
-                                .ok()
-                                .map(|(bytes, _)| hash_of(&bytes)),
-                        };
+                        let hash = self
+                            .read_bounded(&suspect.rel, &|why| HostError::new(why))
+                            .ok()
+                            .map(|(bytes, _)| hash_of(&bytes));
                         if hash != Some(seal.hash) {
                             stale.push(format!("`{}` changed", suspect.rel));
                         }
@@ -1517,20 +1480,6 @@ impl CodeProvider {
                             "`{}` changed (only its metadata is newer than the graph, and its content cannot be compared with an earlier visit)",
                             suspect.rel
                         ));
-                    }
-                }
-            }
-            // An input that an earlier visit saw is gone. The seals may be of a visit under another read policy: a
-            // path the caller may not read now is never named, and is a file this answer does not cover, whose
-            // content may have told what a name stands for.
-            for rel in seen.files.keys() {
-                let name = rel.rsplit('/').next().unwrap_or(rel);
-                if (INPUTS.contains(&name) || seen.bases.contains(rel)) && !inputs.contains_key(rel) {
-                    if self.sandbox.check_read(rel).is_ok() {
-                        stale.push(format!("`{rel}` is gone"));
-                    } else {
-                        coverage.unreadable += 1;
-                        aliases.any = true;
                     }
                 }
             }
@@ -1555,23 +1504,13 @@ impl CodeProvider {
         }
         match baseline.as_ref() {
             Some(before) => {
-                for (rel, now) in &inputs {
-                    match before.inputs.get(rel) {
-                        Some(then) if then == now => {}
-                        Some(_) => stale.push(format!("`{rel}` changed")),
-                        None => stale.push(format!("`{rel}` was added")),
-                    }
-                }
-                for rel in before.inputs.keys().filter(|r| !inputs.contains_key(*r)) {
-                    stale.push(format!("`{rel}` is gone"));
-                }
                 for (rel, now) in &files {
                     if before.files.get(rel).is_some_and(|then| then != now) {
                         stale.push(format!("`{rel}` changed"));
                     }
                 }
             }
-            None => *baseline = Some(Baseline { walked, inputs, files }),
+            None => *baseline = Some(Baseline { walked, files }),
         }
         drop(baseline);
         let skipped = unsafe_dirs.lock().map(|d| d.clone()).unwrap_or_default();
@@ -1590,11 +1529,11 @@ impl CodeProvider {
             return Ok(Observed { coverage, aliases });
         }
         let hint = if unsealed {
-            "Run `draht-tools kg build` in the project root (exec, if it is allowed), then call again. If \
-             the build leaves the graph file as it was (nothing but a mode or an owner changed), `touch` it."
+            "The project is not what the graph was made from: rebuild the graph with `draht-tools kg build` in \
+             the project root (exec, if it is allowed), then call again. If the build leaves the graph file as \
+             it was (nothing but a mode or an owner changed), `touch` it."
         } else {
-            "Run `draht-tools kg build` in the project root (exec, if it is allowed), then call again; \
-             or read the files directly."
+            REBUILD
         };
         Err(error(
             "graph_stale",
@@ -1603,9 +1542,81 @@ impl CodeProvider {
         ))
     }
 
+    /// The rule for what decides how modules resolve, which no state kept between calls is trusted for. The
+    /// graph was built by the time `written` (the time of its file, which kg sets when it is done: a change
+    /// during the build is not told from one after it). Every config that resolution looks up (`inputs`: the
+    /// manifests, tsconfigs and ignore files found, and each config an `extends` leads to, found or not) must
+    /// be as old as that, and so must every directory from the project's root down to it; for one that is not
+    /// there, the nearest directory that is, and those above it. So are the directories that hold the graph's
+    /// files and those the walk went through. The change time of an inode cannot be set from a program, and
+    /// moves with a deletion, a rename, a replaced directory, a file put back with its old time. It also moves
+    /// with a change that is none of these (a file added to a directory, the directory ader's own state is made
+    /// in): then the graph is stale as well, and a rebuild settles it.
+    fn ctime_rule(
+        &self,
+        written: SystemTime,
+        inputs: &BTreeSet<String>,
+        dirs: &BTreeSet<String>,
+        ctx: &CallContext<'_>,
+        stale: &mut Vec<String>,
+    ) -> Result<(), HostError> {
+        let root = self.sandbox.root();
+        let mut all: BTreeSet<String> = BTreeSet::new();
+        for dir in dirs {
+            add_ancestors(&mut all, dir);
+        }
+        for (n, input) in inputs.iter().enumerate() {
+            alive(ctx, n)?;
+            let parent = input.rsplit_once('/').map_or("", |(dir, _)| dir);
+            match fs::symlink_metadata(root.join(input)) {
+                Ok(own) => {
+                    // A link is as old as the file it leads to, too.
+                    let target = own.is_symlink().then(|| fs::metadata(root.join(input)).ok()).flatten();
+                    if [Some(&own), target.as_ref()].into_iter().flatten().any(|m| after(m, written)) {
+                        stale.push(format!("`{}` changed after the graph was made", self.shown(input)));
+                    }
+                    add_ancestors(&mut all, parent);
+                }
+                Err(_) => {
+                    let mut place = parent;
+                    while !place.is_empty() && fs::symlink_metadata(root.join(place)).is_err() {
+                        place = place.rsplit_once('/').map_or("", |(dir, _)| dir);
+                    }
+                    add_ancestors(&mut all, place);
+                }
+            }
+        }
+        // What kg writes beside the graph, after it, is no change.
+        let own_dir = self.graph_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        for (n, dir) in all.iter().enumerate() {
+            alive(ctx, n)?;
+            if dir == own_dir {
+                continue;
+            }
+            match fs::metadata(root.join(dir)) {
+                Ok(m) if !after(&m, written) => {}
+                Ok(_) => stale.push(format!("`{}` changed after the graph was made", self.shown(dir))),
+                Err(_) => stale.push(format!("`{}` is gone", self.shown(dir))),
+            }
+        }
+        Ok(())
+    }
+
+    /// `rel` as an answer may show it: the root as `.`, and a path the caller may not read not at all.
+    fn shown(&self, rel: &str) -> String {
+        if rel.is_empty() {
+            ".".to_owned()
+        } else if self.sandbox.check_read(rel).is_ok() {
+            rel.to_owned()
+        } else {
+            "a path this call may not read".to_owned()
+        }
+    }
+
     /// The `moduleSuffixes` of the config `rel`, its own or else the ones it inherits: a config that cannot be read, or
     /// that extends a package or something that cannot be followed, makes any name possible, as a broken one does.
-    /// Errors only when the call is stopped.
+    /// Every config its `extends` lead to is looked for first (see `collect`). Errors when the call is stopped or
+    /// the chains are beyond the cap.
     fn learn_suffixes(
         &self,
         rel: &str,
@@ -1615,10 +1626,9 @@ impl CodeProvider {
     ) -> Result<(), HostError> {
         let config = serde_json::from_str::<Value>(&jsonc(&String::from_utf8_lossy(bytes)));
         let Ok(config) = config else { return Ok(()) };
+        self.collect(rel, &config, chain)?;
         let found = self.suffixes_of(&mut vec![rel.to_owned()], &config, chain);
-        if let Some(stopped) = chain.stopped.take() {
-            return Err(stopped);
-        }
+        due(chain.ctx)?;
         match found {
             Ok(listed) => {
                 let listed = listed.unwrap_or_default();
@@ -1633,11 +1643,52 @@ impl CodeProvider {
         Ok(())
     }
 
+    /// Looks for every config that the `extends` of `rel`, and of those, lead to, breadth first, each once whatever
+    /// the number of ways to it and to no depth: each is an input of the graph's basis, whichever of them says the
+    /// option. Only a relative `extends` is followed. `chain.looked` has the paths looked for, those that are not
+    /// there too.
+    fn collect(&self, rel: &str, config: &Value, chain: &mut Chain<'_>) -> Result<(), HostError> {
+        let mut queue: VecDeque<(String, Vec<String>)> = VecDeque::new();
+        queue.push_back((rel.to_owned(), extends_of(config)));
+        while let Some((from, entries)) = queue.pop_front() {
+            for entry in entries {
+                due(chain.ctx)?;
+                let Some(candidates) = candidates_of(&from, &entry) else { continue };
+                if candidates.iter().any(|c| chain.files.contains_key(c)) {
+                    continue;
+                }
+                for candidate in candidates {
+                    if !chain.looked.insert(candidate.clone()) {
+                        continue;
+                    }
+                    let Ok((bytes, _)) = self.read_bounded(&candidate, &|why| HostError::new(why)) else {
+                        continue;
+                    };
+                    let parsed = serde_json::from_str::<Value>(&jsonc(&String::from_utf8_lossy(&bytes))).ok();
+                    if let Some(parsed) = &parsed {
+                        queue.push_back((candidate.clone(), extends_of(parsed)));
+                    }
+                    chain.files.insert(candidate, parsed);
+                    if chain.files.len() > MAX_CHAIN {
+                        return Err(error(
+                            "config_chain_too_large",
+                            format!(
+                                "the configs that `{}` extends are more than {MAX_CHAIN}",
+                                self.shown(rel)
+                            ),
+                            "Shorten the chains of `extends`, or read the files directly.",
+                        ));
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The `moduleSuffixes` of a config: its own, which replaces the ones it extends (as every compiler option does),
     /// or those of the last of its `extends` that has any; `None` when no config of the chain sets them. Only a
-    /// relative `extends` is followed, to a depth of 16, and every file of the chain is read, once, and put in `chain`
-    /// whichever of them says the option, because each is an input of the graph's basis. `Err` when the answer
-    /// could be in a file that is not followed or read.
+    /// relative `extends` is followed. `Err` when the answer could be in a file that is not followed or read.
     fn suffixes_of(
         &self,
         stack: &mut Vec<String>,
@@ -1656,9 +1707,6 @@ impl CodeProvider {
             }
             Some(_) => return Err(()),
         };
-        if stack.len() >= 16 {
-            return Err(());
-        }
         // The last of the `extends` that sets the option wins; one that cannot be read before it is found may have.
         let mut inherited: Option<Vec<String>> = None;
         let mut blocked = false;
@@ -1677,67 +1725,33 @@ impl CodeProvider {
         }
     }
 
-    /// The `moduleSuffixes` of the config that `entry` (an `extends` of the top of `stack`) names. A config that
-    /// was read is not read again, whatever number of ways lead to it.
+    /// The `moduleSuffixes` of the config that `entry` (an `extends` of the top of `stack`) names, out of what
+    /// `collect` found.
     fn extended(
         &self,
         stack: &mut Vec<String>,
         entry: &str,
         chain: &mut Chain<'_>,
     ) -> Result<Option<Vec<String>>, ()> {
-        if let Err(stopped) = alive(chain.ctx, 0) {
-            chain.stopped = Some(stopped);
+        chain.steps += 1;
+        if chain.steps > MAX_STEPS || stack.len() >= MAX_DEPTH {
             return Err(());
         }
-        if !(entry.starts_with("./") || entry.starts_with("../")) {
-            return Err(());
-        }
-        let rel = stack.last().map_or("", String::as_str);
-        let mut parts: Vec<&str> = rel.split('/').collect();
-        parts.pop();
-        for part in entry.split('/') {
-            match part {
-                "." | "" => {}
-                ".." => {
-                    parts.pop().ok_or(())?;
-                }
-                other => parts.push(other),
-            }
-        }
-        let path = parts.join("/");
-        let with_json = if path.ends_with(".json") { path.clone() } else { format!("{path}.json") };
-        let candidates = [with_json, path];
+        let candidates = candidates_of(stack.last().map_or("", String::as_str), entry).ok_or(())?;
         if candidates.iter().any(|c| stack.contains(c)) {
             return Err(());
         }
         if let Some(done) = candidates.iter().find_map(|c| chain.memo.get(c)) {
-            return done.clone();
+            return Ok(done.clone());
         }
-        let root = self.sandbox.root();
-        let read = candidates.iter().find_map(|p| {
-            self.read_bounded(p, &|why| HostError::new(why)).ok().map(|read| (p.clone(), read))
-        });
-        let Some((path, (bytes, modified))) = read else {
-            // Not there, or not for this caller to read: where it was looked for is known to the freshness check.
-            for candidate in &candidates {
-                if fs::symlink_metadata(root.join(candidate)).is_err() {
-                    chain.lost.push(candidate.clone());
-                }
-            }
-            return Err(());
-        };
-        let parsed = serde_json::from_str::<Value>(&jsonc(&String::from_utf8_lossy(&bytes)));
-        chain.read.push((path.clone(), bytes, modified));
-        let result = match parsed {
-            Ok(parsed) => {
-                stack.push(path.clone());
-                let inherited = self.suffixes_of(stack, &parsed, chain);
-                stack.pop();
-                inherited
-            }
-            Err(_) => Err(()),
-        };
-        chain.memo.insert(path, result.clone());
+        let (path, parsed) =
+            candidates.iter().find_map(|c| chain.files.get(c).map(|p| (c.clone(), p.clone()))).ok_or(())?;
+        stack.push(path.clone());
+        let result = parsed.map_or(Err(()), |parsed| self.suffixes_of(stack, &parsed, chain));
+        stack.pop();
+        if let Ok(done) = &result {
+            chain.memo.insert(path, done.clone());
+        }
         result
     }
 
@@ -1800,8 +1814,7 @@ impl CodeProvider {
                         "the code graph `{}` is out of date: `{file}` is not the file an earlier visit read",
                         self.graph_path
                     ),
-                    "Run `draht-tools kg build` in the project root (exec, if it is allowed), then call again; \
-                     or read the files directly.",
+                    REBUILD,
                 ));
             }
         }
@@ -1868,8 +1881,11 @@ impl CodeProvider {
                     index.unparsed_anywhere.insert(file.clone());
                 }
             }
+            // The specifiers of each line.
+            let mut on_line: HashMap<u32, BTreeSet<String>> = HashMap::new();
             // `opaque`: a statement that can take the default export or any export of a module.
             let mut add = |spec: &str, line: u32, usage: Use, opaque: bool| {
+                on_line.entry(line).or_default().insert(spec.to_owned());
                 let found = resolved
                     .entry((dir.clone(), spec.to_owned()))
                     .or_insert_with(|| {
@@ -1920,6 +1936,11 @@ impl CodeProvider {
             for (spec, line) in &source.dynamic {
                 add(spec, *line, Use::Dynamic(*line), true);
             }
+            for (line, specs) in on_line {
+                if specs.len() > 1 && index.external.contains(&(file.clone(), line)) {
+                    index.crowded.insert((file.clone(), line));
+                }
+            }
             index.explicit.insert(file.clone(), source.explicit_exports());
             index.scripts.push((file.clone(), source));
         }
@@ -1967,8 +1988,9 @@ impl CodeProvider {
             for edge in edges.iter().filter(|e| {
                 e.file != *target
                     && index.external.contains(&(e.file.clone(), e.line))
-                    && !index.placed.contains(&(target.clone(), e.file.clone(), e.line))
-                    && !explained(target, &e.file, e.line)
+                    && (index.crowded.contains(&(e.file.clone(), e.line))
+                        || (!index.placed.contains(&(target.clone(), e.file.clone(), e.line))
+                            && !explained(target, &e.file, e.line)))
             }) {
                 gone.push(format!(
                     "`{target}` is imported by `{}` through a name that nothing here resolves now (a manifest or a config may be gone)",
@@ -1982,8 +2004,7 @@ impl CodeProvider {
             return Err(error(
                 "graph_stale",
                 format!("the code graph `{}` is out of date: {}", self.graph_path, listed(&gone)),
-                "Run `draht-tools kg build` in the project root (exec, if it is allowed), then call again; \
-                 or read the files directly.",
+                REBUILD,
             ));
         }
         let index = Arc::new(index);

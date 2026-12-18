@@ -2093,10 +2093,10 @@ fn project_with_import(files: &[(&str, &str)], from: &str, to: &str, line: u32) 
 fn r19_an_import_that_may_be_several_files_does_not_make_a_fresh_graph_stale() {
     // The text, and the line of the statement that made the edge.
     for (caller, line) in [
-        ("import 'node:fs'; import { value } from './protocol.js'; console.log(value)\n", 1),
+        ("import { value } from './protocol.js'; console.log(value)\n", 1),
         ("import 'node:fs'\nimport { value } from './protocol.js'\nconsole.log(value)\n", 2),
         // The statement that made the edge names no file at all.
-        ("import 'node:fs'; import { value } from './nothing/protocol.js'; console.log(value)\n", 1),
+        ("import 'node:fs'\nimport { value } from './nothing/protocol.js'; console.log(value)\n", 2),
     ] {
         let dir = project_with_import(
             &[("protocol.js", TARGET), ("protocol.d.ts", TARGET), ("caller.ts", caller)],
@@ -2164,9 +2164,10 @@ fn r19_a_config_that_extends_what_cannot_be_followed_may_name_anything() {
 
 #[test]
 fn r19_a_config_that_an_extended_one_changes_makes_the_graph_stale() {
-    let dir = project(&[("a.ts".to_owned(), TARGET.to_owned())]);
-    fs::write(dir.path().join("tsconfig.json"), "{ \"extends\": \"./base.json\" }").unwrap();
-    fs::write(dir.path().join("base.json"), "{}").unwrap();
+    let dir = settled(
+        &[("a.ts", TARGET)],
+        &[("tsconfig.json", "{ \"extends\": \"./base.json\" }"), ("base.json", "{}")],
+    );
     let (host, _) = self::host(dir.path(), WORKER);
     call_in(&host, 60).unwrap();
     fs::write(dir.path().join("base.json"), suffixes("[\".ios\", \"\"]")).unwrap();
@@ -2253,11 +2254,24 @@ fn settled(files: &[(&str, &str)], extra: &[(&str, &str)]) -> TempDir {
     settled_pinned(files, extra, &[])
 }
 
+/// [`settled`] without the `.ader` that a project of ader has by the time its graph is made: a directory made
+/// after the graph is a change of the project's directory.
+fn settled_bare(files: &[(&str, &str)], extra: &[(&str, &str)]) -> TempDir {
+    settled_in(files, extra, &[], false)
+}
+
 /// [`settled`], with the time of the files of `pin` set to one old moment before the graph is stamped.
 fn settled_pinned(files: &[(&str, &str)], extra: &[(&str, &str)], pin: &[&str]) -> TempDir {
+    settled_in(files, extra, pin, true)
+}
+
+fn settled_in(files: &[(&str, &str)], extra: &[(&str, &str)], pin: &[&str], ader: bool) -> TempDir {
     let files: Vec<(String, String)> =
         files.iter().map(|(f, t)| ((*f).to_owned(), (*t).to_owned())).collect();
     let dir = project(&files);
+    if ader {
+        fs::create_dir(dir.path().join(".ader")).unwrap();
+    }
     for (name, text) in extra {
         fs::create_dir_all(dir.path().join(name).parent().unwrap()).unwrap();
         fs::write(dir.path().join(name), text).unwrap();
@@ -2455,7 +2469,216 @@ fn r21_a_diamond_of_extends_is_read_once_per_file() {
     let took = started.elapsed();
     println!("diamond: second call {took:?}");
     assert!(took < Duration::from_millis(100), "{took:?}");
-    let seen: Value =
-        serde_json::from_slice(&fs::read(dir.path().join(".ader/code-seen.json")).unwrap()).unwrap();
-    assert_eq!(seen["bases"].as_array().unwrap().len(), 33, "{seen}");
+}
+
+/// [`host`] for a caller that may read `read` only.
+fn host_reading(dir: &Path, read: &[&str]) -> (Arc<ToolHost>, Arc<CodeProvider>) {
+    let mut config = Config::default();
+    config.hooks.truncate_kb = 64 * 1024;
+    config.allow.read = read.iter().map(|r| (*r).to_owned()).collect();
+    let catalog = catalog_with_code(dir, &config).unwrap();
+    let provider = Arc::new(CodeProvider::new(dir, &config).unwrap().with_parse_helper(WORKER.into()));
+    let host = ToolHost::new(dir.to_path_buf(), &config, Redactor::default()).unwrap();
+    let catalog = Arc::new(catalog.sanitized(&Redactor::default()).unwrap());
+    let host = host.with_catalog(catalog).unwrap().with_provider(Source::Code, provider.clone());
+    (Arc::new(host), provider)
+}
+
+fn stale(result: Result<Value, HostError>, what: &str) -> HostError {
+    let err = result.unwrap_err();
+    assert_eq!(err.fields["code"], "graph_stale", "{what}: {err:?}");
+    err
+}
+
+const IOS_FILES: [(&str, &str); 2] = [("button.ios.ts", TARGET), ("button.ts", TARGET)];
+
+fn ios_project(extra: &[(&str, &str)]) -> TempDir {
+    let caller = importing("./button");
+    let mut files = IOS_FILES.to_vec();
+    files.push(("caller.ts", caller.as_str()));
+    settled(&files, extra)
+}
+
+fn bare_ios_project(extra: &[(&str, &str)]) -> TempDir {
+    let caller = importing("./button");
+    let mut files = IOS_FILES.to_vec();
+    files.push(("caller.ts", caller.as_str()));
+    settled_bare(&files, extra)
+}
+
+#[test]
+fn r22_a_config_deleted_after_the_build_is_stale_whether_or_not_ader_was_made_before() {
+    let ios = suffixes("[\".ios\", \"\"]");
+    // No `.ader` before the build, and the call is made well after the deletion.
+    let dir = bare_ios_project(&[("tsconfig.json", &ios)]);
+    fs::remove_file(dir.path().join("tsconfig.json")).unwrap();
+    thread::sleep(Duration::from_millis(1200));
+    let (host, _) = self::host(dir.path(), WORKER);
+    let err = stale(call_in(&host, 60), "no .ader, a late call");
+    assert!(err.fields["hint"].as_str().unwrap().contains("rebuild the graph"), "{err:?}");
+
+    // `.ader` made after the build, and the config deleted a moment after it.
+    let dir = bare_ios_project(&[("tsconfig.json", &ios)]);
+    fs::create_dir(dir.path().join(".ader")).unwrap();
+    thread::sleep(Duration::from_millis(140));
+    fs::remove_file(dir.path().join("tsconfig.json")).unwrap();
+    let (host, _) = self::host(dir.path(), WORKER);
+    stale(call_in(&host, 60), ".ader made after the build, the config deleted at once");
+
+    // `.ader` alone, made after the build, is a change of the project's directory: one rebuild settles it.
+    let dir = bare_ios_project(&[("tsconfig.json", &ios)]);
+    fs::create_dir(dir.path().join(".ader")).unwrap();
+    let (host, _) = self::host(dir.path(), WORKER);
+    let err = stale(call_in(&host, 60), ".ader made after the build");
+    assert!(err.fields["hint"].as_str().unwrap().contains("rebuild the graph"), "{err:?}");
+}
+
+#[test]
+fn r22_a_config_that_goes_is_missed_by_no_call_whichever_process_makes_it() {
+    let ios = suffixes("[\".ios\", \"\"]");
+    let dir = ios_project(&[("tsconfig.json", &ios)]);
+    let (host, _) = self::host(dir.path(), WORKER);
+    call_in(&host, 60).unwrap();
+    // The same process, which holds the index.
+    fs::remove_file(dir.path().join("tsconfig.json")).unwrap();
+    stale(call_in(&host, 60), "the same process");
+    // A new one.
+    let (later_host, _) = self::host(dir.path(), WORKER);
+    stale(call_in(&later_host, 60), "a later process");
+}
+
+#[test]
+fn r22_a_config_the_caller_cannot_read_is_never_taken_for_one_that_is_absent() {
+    let ios = suffixes("[\".ios\", \"\"]");
+    let caller = importing("./button");
+    let dir = settled(
+        &[("src/button.ios.ts", TARGET), ("src/button.ts", TARGET), ("src/caller.ts", caller.as_str())],
+        &[("tsconfig.json", &ios)],
+    );
+    let (narrow, _) = host_reading(dir.path(), &["src", ".planning/codebase"]);
+    call_in(&narrow, 60).unwrap();
+    fs::remove_file(dir.path().join("tsconfig.json")).unwrap();
+    let (full, _) = self::host(dir.path(), WORKER);
+    stale(call_in(&full, 60), "a full reader after the deletion");
+    stale(call_in(&narrow, 60), "the narrow reader after the deletion");
+}
+
+#[test]
+fn r22_a_nested_config_is_an_input_as_much_as_the_root_one() {
+    let ios = suffixes("[\".ios\", \"\"]");
+    let caller = importing("./button");
+    for name in ["src/tsconfig.json", "src/jsconfig.json"] {
+        let dir = settled(
+            &[("src/button.ios.ts", TARGET), ("src/button.ts", TARGET), ("src/caller.ts", caller.as_str())],
+            &[(name, &ios)],
+        );
+        let (host, _) = self::host(dir.path(), WORKER);
+        call_in(&host, 60).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        fs::remove_file(dir.path().join(name)).unwrap();
+        stale(call_in(&host, 60), name);
+        let (later_host, _) = self::host(dir.path(), WORKER);
+        stale(call_in(&later_host, 60), name);
+        // Gone before any call has seen the project.
+        let dir = settled(
+            &[("src/button.ios.ts", TARGET), ("src/button.ts", TARGET), ("src/caller.ts", caller.as_str())],
+            &[(name, &ios)],
+        );
+        fs::remove_file(dir.path().join(name)).unwrap();
+        let (host, _) = self::host(dir.path(), WORKER);
+        stale(call_in(&host, 60), &format!("{name} before the first call"));
+    }
+}
+
+#[test]
+fn r22_an_extended_config_whose_directory_never_existed_is_not_a_change() {
+    let dir =
+        settled(&[("a.ts", TARGET)], &[("tsconfig.json", "{ \"extends\": \"./generated/base.json\" }")]);
+    for _ in 0..2 {
+        let (host, _) = self::host(dir.path(), WORKER);
+        call_in(&host, 60).unwrap();
+        call_in(&host, 60).unwrap();
+    }
+    // The directory made now is a change of the place the config was looked for.
+    fs::create_dir(dir.path().join("generated")).unwrap();
+    let (host, _) = self::host(dir.path(), WORKER);
+    stale(call_in(&host, 60), "generated/ made after the build");
+}
+
+#[test]
+fn r22_a_directory_swapped_under_an_index_the_process_holds_is_stale() {
+    // Same size and time, so nothing but the directory tells the two apart.
+    let old = format!("// {}\n", "x".repeat(46));
+    let new = format!("import '../a.mjs' // {}\n", "y".repeat(28));
+    assert_eq!((old.len(), new.len()), (50, 50));
+    let dir = settled_pinned(
+        &[("a.mjs", TARGET), ("src/caller.mjs", &old)],
+        &[("tmp/next/caller.mjs", &new)],
+        &["src/caller.mjs", "tmp/next/caller.mjs"],
+    );
+    let (host, _) = self::host(dir.path(), WORKER);
+    call_in(&host, 60).unwrap();
+    fs::rename(dir.path().join("src"), dir.path().join("tmp/old")).unwrap();
+    fs::rename(dir.path().join("tmp/next"), dir.path().join("src")).unwrap();
+    stale(call_in(&host, 60), "the same process after the swap");
+}
+
+#[test]
+fn r22_a_line_with_several_statements_does_not_excuse_an_edge_the_graph_cannot_place() {
+    // The graph says `caller.ts` imports `a.ts` at line 1: `localpkg` made it, and its manifest is gone, or `./a` did.
+    let caller = "import { value } from 'localpkg'; import './a'\n";
+    let dir = project_with_import(&[("a.ts", TARGET), ("caller.ts", caller)], "caller.ts", "a.ts", 1);
+    let (host, _) = self::host(dir.path(), WORKER);
+    stale(call_in(&host, 60), "two statements on the line");
+    // One statement on the line, and it is the one that resolves.
+    let caller = "import 'node:fs'\nimport { value } from './a'\n";
+    let dir = project_with_import(&[("a.ts", TARGET), ("caller.ts", caller)], "caller.ts", "a.ts", 2);
+    let (host, _) = self::host(dir.path(), WORKER);
+    assert_eq!(status_of(&call_in(&host, 60).unwrap(), "a.ts:value"), json!("used"));
+}
+
+/// A project whose root config extends `first` and `second`, in that order, where the first reaches
+/// `shared.json` as the end of a chain of 14 and the second is `shared.json`, which extends `leaf.json`.
+fn deep_diamond(reversed: bool) -> TempDir {
+    let ios = suffixes("[\".ios\", \"\"]");
+    let mut extra: Vec<(String, String)> = Vec::new();
+    let list =
+        if reversed { "[\"./d1.json\", \"./shared.json\"]" } else { "[\"./shared.json\", \"./d1.json\"]" };
+    extra.push(("tsconfig.json".into(), format!("{{ \"extends\": {list} }}")));
+    for n in 1..=14 {
+        let next = if n == 14 { "./shared.json".to_owned() } else { format!("./d{}.json", n + 1) };
+        extra.push((format!("d{n}.json"), format!("{{ \"extends\": \"{next}\" }}")));
+    }
+    extra.push(("shared.json".into(), "{ \"extends\": \"./leaf.json\" }".into()));
+    extra.push(("leaf.json".into(), ios));
+    let extra: Vec<(&str, &str)> = extra.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
+    settled_pinned(&[("a.ts", TARGET)], &extra, &["leaf.json"])
+}
+
+#[test]
+fn r22_a_config_at_the_end_of_a_deep_chain_is_an_input_whichever_way_the_chain_is_reached() {
+    for reversed in [false, true] {
+        let dir = deep_diamond(reversed);
+        let (host, _) = self::host(dir.path(), WORKER);
+        call_in(&host, 60).unwrap_or_else(|e| panic!("reversed {reversed}: {e:?}"));
+        let leaf = dir.path().join("leaf.json");
+        let modified = fs::metadata(&leaf).unwrap().modified().unwrap();
+        fs::write(&leaf, "{\"compilerOptions\":{\"moduleSuffixes\":[\".web\",\"\"]}}").unwrap();
+        File::options().write(true).open(&leaf).unwrap().set_modified(modified).unwrap();
+        stale(call_in(&host, 60), &format!("reversed {reversed}, the same process"));
+        let (later_host, _) = self::host(dir.path(), WORKER);
+        stale(call_in(&later_host, 60), &format!("reversed {reversed}, a later process"));
+    }
+}
+
+#[test]
+fn r22_a_chain_of_configs_beyond_the_cap_fails_the_call_visibly() {
+    let list: Vec<String> = (0..5000).map(|n| format!("\"./c{n}.json\"")).collect();
+    let root = format!("{{ \"extends\": [{}] }}", list.join(","));
+    let mut extra: Vec<(String, String)> = vec![("tsconfig.json".into(), root)];
+    extra.extend((0..5000).map(|n| (format!("c{n}.json"), "{}".to_owned())));
+    let extra: Vec<(&str, &str)> = extra.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
+    let dir = settled(&[("a.ts", TARGET)], &extra);
+    let (host, _) = self::host(dir.path(), WORKER);
+    let err = call_in(&host, 60).unwrap_err();
+    assert_eq!(err.fields["code"], "config_chain_too_large", "{err:?}");
 }

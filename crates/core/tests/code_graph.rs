@@ -149,3 +149,86 @@ fn a_script_answers_t9_through_the_agent_loop() {
     assert_eq!(line["function"], "code.exports");
     assert_eq!(line["outcome"], "ok");
 }
+
+/// What a script that asks `code.exports` for one file gets back through the agent loop, as the model reads it.
+fn answer_through_the_agent(dir: &Path) -> String {
+    let config = Config::default();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let code = "try { const r = await tools.code.exports({ file: 'src/gen' }); text('answered ' + r.exports.length); } \
+                catch (e) { text('failed ' + e.message + ' / ' + (e.hint ?? '')); }";
+    let provider = Fake {
+        replies: Mutex::new(
+            vec![
+                reply(
+                    "",
+                    vec![ToolUse {
+                        id: "t1".into(),
+                        name: "codemode".into(),
+                        input: json!({ "code": code }),
+                        invalid: None,
+                    }],
+                    StopReason::ToolUse,
+                ),
+                reply("done", vec![], StopReason::EndTurn),
+            ]
+            .into(),
+        ),
+        seen: seen.clone(),
+    };
+    let agent = Agent::new(Box::new(provider), Box::new(QuickJs))
+        .with_code_graph_parsing_in_process(dir, &config)
+        .unwrap();
+    let task =
+        Task { prompt: "which exports are unused", project_root: dir, config: &config, session: false };
+    let report = agent.run(&task, &AtomicBool::new(false), &mut |_| {});
+    assert_eq!(report.error, None);
+    let requests = seen.lock().unwrap();
+    let results: Vec<&str> = requests[1]
+        .messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::ToolResult { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    results.join("\n")
+}
+
+/// The T9 project whose graph was made just now, after its `tsconfig.json`; `ader` says whether `.ader` was there.
+fn built_just_now(ader: bool) -> tempfile::TempDir {
+    let dir = project(true);
+    if ader {
+        fs::create_dir(dir.path().join(".ader")).unwrap();
+    }
+    fs::write(dir.path().join("tsconfig.json"), "{}").unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let graph = dir.path().join(DEFAULT_CODE_GRAPH);
+    File::options().write(true).open(&graph).unwrap().set_modified(SystemTime::now()).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    dir
+}
+
+#[test]
+fn a_config_deleted_after_the_build_is_stale_through_the_agent_whether_or_not_ader_was_there() {
+    // Nothing changed, and `.ader` was made by the project's first run before the graph: fresh.
+    let dir = built_just_now(true);
+    let result = answer_through_the_agent(dir.path());
+    assert!(result.contains("answered"), "{result}");
+    // The config goes, a moment after the agent made its state directory, and long before that.
+    for wait in [140, 1200] {
+        let dir = built_just_now(true);
+        fs::remove_file(dir.path().join("tsconfig.json")).unwrap();
+        std::thread::sleep(Duration::from_millis(wait));
+        let result = answer_through_the_agent(dir.path());
+        assert!(result.contains("out of date") && result.contains("rebuild the graph"), "{wait}: {result}");
+    }
+    // No `.ader` before the build: the agent makes it after, which is a change of the project's directory.
+    let dir = built_just_now(false);
+    fs::remove_file(dir.path().join("tsconfig.json")).unwrap();
+    std::thread::sleep(Duration::from_millis(1200));
+    let result = answer_through_the_agent(dir.path());
+    assert!(result.contains("out of date") && result.contains("rebuild the graph"), "{result}");
+    let dir = built_just_now(false);
+    let result = answer_through_the_agent(dir.path());
+    assert!(result.contains("out of date") && result.contains("rebuild the graph"), "{result}");
+}
