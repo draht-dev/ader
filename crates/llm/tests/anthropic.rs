@@ -3017,3 +3017,33 @@ fn review_compaction_summary_is_assembled_and_replayed() {
     let e = run_events(compaction_stream(json!({"type": "compaction_delta", "content": 5}))).unwrap_err();
     assert!(bill_is_unknown(&e), "{e:?}");
 }
+
+// Round 20.
+
+#[test]
+fn a_gateways_reasoning_delta_is_thinking_text() {
+    // cc-max-proxy 0.1.1 sends the text of a thinking block as `reasoning_delta`.
+    let ev = vec![
+        message_start(json!({"input_tokens": 12, "output_tokens": 1})),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "reasoning_delta", "text": "think "}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "reasoning_delta", "text": "hard"}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Done."}}),
+        json!({"type": "content_block_stop", "index": 1}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5}}),
+        json!({"type": "message_stop"}),
+    ];
+    let r = run_events(ev).unwrap();
+    assert_eq!((r.text.as_str(), r.billing().budget_tokens()), ("Done.", Some(17)));
+    assert_eq!(r.blocks[0]["thinking"], "think hard");
+    // Anywhere else it carries something this client cannot place.
+    let mut ev = text_stream(&["x"]);
+    ev.insert(
+        3,
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "reasoning_delta", "text": "t"}}),
+    );
+    let e = run_events(ev).unwrap_err();
+    assert!(bill_is_unknown(&e), "{e:?}");
+}

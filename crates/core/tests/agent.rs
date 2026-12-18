@@ -2352,3 +2352,22 @@ fn a_credential_in_opaque_content_stops_the_task_when_the_response_arrives() {
     first.blocks.insert(0, json!({"type": "reasoning_content", "text": "plain"}));
     assert_eq!(h.run(vec![ok(first), ok(done("done"))]).report.exit, Exit::Ok);
 }
+
+// Round 20.
+
+#[test]
+fn a_credential_only_in_reasoning_beside_reasoning_details_stops_the_task() {
+    let h = two_keys();
+    let mut first = script("t1", "text('ran')");
+    first.blocks.insert(0, json!({"type": "reasoning", "text": format!("key {KEY_ACTIVE}")}));
+    first.blocks.insert(
+        0,
+        json!({"type": "reasoning_details", "details": [{"type": "reasoning.text", "text": "unrelated"}]}),
+    );
+    let run = h.run(vec![ok(first), ok(done("done"))]);
+    assert_eq!((run.report.exit, run.requests.len()), (Exit::Error, 1));
+    assert!(!run
+        .events
+        .iter()
+        .any(|e| matches!(e, Event::ScriptFinished { .. } | Event::ScriptStarted { .. })));
+}

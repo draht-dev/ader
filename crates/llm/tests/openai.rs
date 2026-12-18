@@ -3575,3 +3575,33 @@ fn a_credential_split_across_reasoning_chunks_is_whole_in_the_assembled_block() 
         r.blocks
     );
 }
+
+// Round 20.
+
+#[test]
+fn reasoning_beside_reasoning_details_is_assembled_for_the_credential_scan_but_not_replayed() {
+    let ev = vec![
+        chunk(
+            json!({"reasoning": "my key is sk-dummy-split", "reasoning_details": [{"type": "reasoning.text", "text": "t", "index": 0}]}),
+            None,
+        ),
+        chunk(json!({"reasoning": "-key-0123456789"}), None),
+        chunk(json!({"content": "x"}), Some("stop")),
+        usage_chunk(json!({"prompt_tokens": 10, "completion_tokens": 5})),
+    ];
+    let r = run(&one_stream(ev).client(), &request()).0.unwrap();
+    assert!(
+        r.blocks.contains(&json!({"type": "reasoning", "text": "my key is sk-dummy-split-key-0123456789"})),
+        "{:?}",
+        r.blocks
+    );
+    let mut req = request();
+    req.messages.push(Message::Assistant { blocks: r.blocks });
+    let mock = Mock::start(vec![Reply::sse(vec![data(&text_stream(&["x"])), done()])]);
+    run(&mock.client(), &req).0.unwrap();
+    let assistant = &mock.nth(0).1["messages"][1];
+    assert!(
+        assistant.get("reasoning").is_none() && assistant.get("reasoning_details").is_some(),
+        "{assistant}"
+    );
+}

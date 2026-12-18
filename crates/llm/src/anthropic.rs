@@ -524,6 +524,7 @@ impl Accumulator {
                     | "signature_delta"
                     | "compaction_delta"
                     | "citations_delta"
+                    | "reasoning_delta"
             )
         );
         if kind.is_none()
@@ -569,6 +570,16 @@ impl Accumulator {
                 if let (Some(sig), Some(obj)) = (str_field("signature"), block.as_object_mut()) {
                     obj.insert("signature".into(), Value::String(sig.to_owned()));
                 }
+            }
+            // A gateway (cc-max-proxy) sends the text of a thinking block as `reasoning_delta`.
+            Some("reasoning_delta") => {
+                let Some(t) = str_field("text") else {
+                    return Err(self.bad("a reasoning delta whose text is not a string"));
+                };
+                if block.get("type").and_then(Value::as_str) != Some("thinking") {
+                    return Err(self.bad("a reasoning delta for a block that is not a thinking block"));
+                }
+                append(block, "thinking", t);
             }
             // A compaction block's summary comes in a delta, and goes back with the next request as it came: without its
             // content the compaction would not take effect. The content is a string (or null), appended; the encrypted

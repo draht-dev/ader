@@ -913,9 +913,8 @@ impl Accumulator {
         if let Some(text) = self.reasoning_content.take() {
             blocks.push(json!({"type": "reasoning_content", "text": text}));
         }
-        // OpenRouter sends the same reasoning as `reasoning_details`, which are what it wants back: its summary is
-        // not replayed beside them.
-        if !self.reasoning.is_empty() && self.reasoning_details.is_empty() {
+        // Kept whether or not it is replayed (see [`assistant_message`]): the credential scan on arrival reads it.
+        if !self.reasoning.is_empty() {
             blocks.push(json!({"type": "reasoning", "text": std::mem::take(&mut self.reasoning)}));
         }
         if let Some(extra) = self.extra_content.take() {
@@ -1354,7 +1353,9 @@ fn assistant_message(blocks: &[Value]) -> Value {
     if let Some(text) = reasoning_content {
         message["reasoning_content"] = text;
     }
-    if let Some(text) = reasoning {
+    // OpenRouter sends the same reasoning as `reasoning_details`, which are what it wants back: its summary is not
+    // replayed beside them.
+    if let (Some(text), false) = (reasoning, message.get("reasoning_details").is_some()) {
         message["reasoning"] = text;
     }
     if let Some(extra) = extra_content {
