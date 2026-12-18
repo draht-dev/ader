@@ -6,13 +6,16 @@
 # its own (the audit log's `function` entries; the prompt does not mention code.* beyond the declarations).
 # Needs ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN), the ader binary (see run.sh) and draht-tools.
 set -uo pipefail
-KIT="$(cd "$(dirname "$0")" && pwd)"; export KIT
+# Builtins only: nothing external may run before kit_enter has taken the credentials out of the environment.
+case $0 in */*) KIT="${0%/*}";; *) KIT=.;; esac; KIT="$(cd "$KIT" && pwd)"; export KIT
+. "$KIT/lib/provider-env.sh"; kit_enter "$0" "${1-}" "$@"   # the caller's credentials leave this process's environment first
 MODEL="${1:?model, e.g. anthropic/claude-haiku-5-5:low}"; REPEATS="${2:-3}"; BUDGET="${3:-6.00}"
 case $REPEATS in ''|*[!0-9]*|0) echo "repeats must be a positive integer" >&2; exit 2;; esac
+MODEL_ENV=$(kit_provider_env_check "$MODEL") || { echo "ab-code: $MODEL_ENV; refusing to start without it" >&2; exit 1; }
 RES="$(mktemp -d "${TMPDIR:-/tmp}/ader-code-ab.XXXXXX")"
 echo "ab-code: $MODEL, $REPEATS repeat(s) x 2 modes on T9, budget \$$BUDGET, results in $RES"
 RC=0
-RESULTS_DIR="$RES" "$KIT/run.sh" "$MODEL" "ader aderc" T9-dead-exports "$BUDGET" "$REPEATS" || { RC=$?; echo "ab-code: run.sh ended early with exit $RC (see above); the table shows what ran" >&2; }
+RESULTS_DIR="$RES" "$KIT/run.sh" "$MODEL" "ader aderc" T9-dead-exports "$BUDGET" "$REPEATS" 7< <(printf '%s\0' ${KIT_SECRETS[@]+"${KIT_SECRETS[@]}"}) || { RC=$?; echo "ab-code: run.sh ended early with exit $RC (see above); the table shows what ran" >&2; }
 TSV=$(ls "$RES"/*/results.tsv 2>/dev/null | head -1)
 [ -n "$TSV" ] || { echo "ab-code: no results" >&2; exit 1; }
 node "$KIT/lib/summarize.mjs" "$TSV"

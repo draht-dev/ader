@@ -497,6 +497,11 @@ if command -v "${DRAHT_TOOLS:-draht-tools}" >/dev/null 2>&1; then
   check "aderc: code.* declared" "$(node -e '
 const q=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").map(JSON.parse);
 console.log(JSON.stringify(q[0].body.system).includes("exports(args"))' "$T/solve/requests.jsonl")" true
+  # DRAHT_TOOLS goes through the clean environment of run.sh: a wrapper is the one that runs.
+  printf '#!/usr/bin/env bash\necho wrapper-ran >> "%s"\nexec "%s" "$@"\n' "$T/dt-wrapper.log" "$(command -v "${DRAHT_TOOLS:-draht-tools}")" > "$T/dt-wrapper.sh"
+  chmod +x "$T/dt-wrapper.sh"; rm -f "$T/dt-wrapper.log"
+  rm -rf "$T/solve"; DRAHT_TOOLS="$T/dt-wrapper.sh" scenario solve aderc
+  check "aderc: a DRAHT_TOOLS wrapper is the one that builds the graph" "$(grep -c wrapper-ran "$T/dt-wrapper.log" 2>/dev/null || true)" 1
   rm -rf "$T/solve"; scenario solve ader
   # shellcheck disable=SC2016
   check "ader: code.* not declared" "$(node -e '
@@ -505,6 +510,9 @@ console.log(JSON.stringify(q[0].body.system).includes("exports(args"))' "$T/solv
 else
   echo "SKIP aderc: draht-tools not found"
 fi
+# A DRAHT_TOOLS that is not there is refused, as it was before the kit's clean environment dropped it.
+AB_OUT=$(DRAHT_TOOLS=/absent ANTHROPIC_API_KEY=sk-dummy-selftest "$KIT/run.sh" anthropic/claude-haiku-5-5:low aderc "$TASK" 1.00 1 2>&1); rc=$?
+check "aderc: DRAHT_TOOLS=/absent is refused (exit 1)" "$rc/$(echo "$AB_OUT" | grep -c 'mode aderc needs draht-tools')" "1/1"
 
 # Draht modes skip the ader-only tasks with a line (DRAHT=true: nothing of draht is started, no row is written).
 SKIPOUT=$(DRAHT="$(command -v true)" SPIKE_WORK="$T/work" RESULTS_DIR="$T/skip" "$KIT/run.sh" anthropic/claude-haiku-5-5 std "B1-large-file B3-endless-loop B4-tiny-budget" 1.00 1 2>&1)
@@ -887,7 +895,7 @@ done
 check "draht metrics: a key twice in one record is an error" "$(node "$KIT/lib/metrics.mjs" "$T/dm/dupkey.jsonl" | grep -c metricsError)/$(node "$KIT/lib/metrics.mjs" "$T/dm/dupkey.jsonl" > /dev/null; echo $?)" "1/1"
 # A key pasted where the model belongs (a synthetic 18-byte placeholder): no runner starts, nothing is written, the value is not shown.
 CREDKEY=sk-dummy-model-001
-for runner in run.sh gate.sh; do
+for runner in run.sh gate.sh ab-code.sh; do
   CRED_OUT=$(ANTHROPIC_API_KEY=$CREDKEY RESULTS_DIR="$T/credmodel" GATE_RESULTS="$T/credmodel" "$KIT/$runner" "anthropic/claude-$CREDKEY:low" 2>&1); rc=$?
   check "credential in the model argument: $runner refuses (exit 1), says nothing of the value, writes nothing" "$rc/$(echo "$CRED_OUT" | grep -c "$CREDKEY")/$(echo "$CRED_OUT" | grep -c 'model argument contains a configured credential')/$(ls "$T/credmodel" 2>/dev/null | wc -l | tr -d ' ')" "1/0/1/0"
 done

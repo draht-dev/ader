@@ -807,6 +807,7 @@ fn r4_a_source_changed_with_its_old_mtime_is_stale_on_the_first_call() {
 #[test]
 fn r4_a_manifest_deleted_before_the_first_call_is_stale() {
     let dir = project("f7c");
+    settle(&dir);
     fs::remove_file(dir.path().join("package.json")).unwrap();
     let err = call(&host(dir.path(), |_| {}), "code.exports", json!({ "file": "a.ts" })).unwrap_err();
     assert_eq!(code_of(&err), "graph_stale", "{err:?}");
@@ -840,7 +841,7 @@ fn r4_a_metadata_only_change_is_not_stale_and_one_rebuild_restores_service() {
     chmod(&other.path().join("package.json"));
     let err = call(&host(other.path(), |_| {}), "code.exports", json!({ "file": "b.ts" })).unwrap_err();
     assert_eq!(code_of(&err), "graph_stale", "{err:?}");
-    assert!(err.fields["hint"].as_str().unwrap().contains("rebuild the graph"), "{err:?}");
+    assert!(err.fields["hint"].as_str().unwrap().contains("rebuild with `draht-tools kg build`"), "{err:?}");
     // No visit before: the content of a source cannot be compared, so it is stale, and the hint names the way out.
     let other = project("f7c");
     settle(&other);

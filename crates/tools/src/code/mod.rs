@@ -47,7 +47,7 @@ use std::fs::{self, OpenOptions};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
@@ -109,10 +109,8 @@ const MAX_LISTED: usize = 20;
 /// Where ader keeps what its visits saw (see `Seen`), relative to the project root.
 const SEEN: &str = ".ader/code-seen.json";
 const STATE: &str = ".ader";
-/// What a stale answer tells the model to do.
-const REBUILD: &str =
-    "The project is not what the graph was made from: rebuild the graph with `draht-tools kg build` in the \
-     project root (exec, if it is allowed), then call again; or read the files directly.";
+/// What kg writes beside the graph, after it.
+const REPORT: &str = "KG_REPORT.md";
 const SEEN_MAX: u64 = 64 << 20;
 /// The most configs that the chains of `extends` of a project may reach: more fail the call.
 const MAX_CHAIN: usize = 4096;
@@ -198,6 +196,7 @@ pub fn register(builder: &mut CatalogBuilder) {
                             "unresolved_import",
                             "ambiguous_import",
                             "importer_unparsed",
+                            "graph_edge",
                             "name_mentioned",
                             "coverage_incomplete",
                             "unparsed_exports",
@@ -234,9 +233,8 @@ pub fn register(builder: &mut CatalogBuilder) {
          `exported`. Answers cover the readable files only; `coverage.complete: false` says script files \
          are unread or not in the graph, and `unreferenced` is then withheld. A failed call throws \
          CodeError with `code` (`graph_missing`, `graph_stale`, `graph_invalid`, `unknown_file`, \
-         `unknown_symbol`, `bad_symbol`, `ambiguous_symbol`, `unsupported`, `source_unreadable`, `parser_failed`, `parser_unavailable`) and `hint`. \
-         A result over hooks.truncate_kb, or a file over budget.max_file_kb, throws a Violation; its hint says \
-         how to ask for less.",
+         `unknown_symbol`, `bad_symbol`, `ambiguous_symbol`, `unsupported`, `source_unreadable`, `parser_failed`, `parser_unavailable`, `config_chain_too_large`) and `hint`. \
+         A result over hooks.truncate_kb or a file over budget.max_file_kb throws a Violation (see its hint).",
     ));
     builder.add_tool(
         ToolEntry::new(&["code"], "exports", Source::Code)
@@ -245,8 +243,7 @@ pub fn register(builder: &mut CatalogBuilder) {
                  evidence, not proof: no reference was found in the graph ader built. Not covered: path aliases, \
                  symlinked/workspace packages, package entry points (main/exports), non-literal specifiers, \
                  Vue/Svelte, package or unreadable `extends`, `.d` specifiers with suffixed declarations, JSDoc \
-                 imports (multi-line `import(`, `@import`), code outside allow.read. Confirm with `exec` \
-                 (grep/rg, if allowed) or `fs.read` before deleting. unreferenced: true \
+                 imports (multi-line `import(`, `@import`), code outside allow.read. unreferenced: true \
                  lists only those; false only the used ones. `uncertain` (`reason`, `at`) when the file is \
                  imported as a whole or through an import the scan cannot resolve, its exports are not all known \
                  (`unparsed_exports`, `parse_error`), or `coverage.complete` is false. `skipped`: files whose exports cannot be derived (other languages, CommonJS).",
@@ -589,9 +586,12 @@ struct Index {
     ambiguous: BTreeMap<String, BTreeSet<(String, u32)>>,
     /// The statements that resolve to one file: `(target, importer, line)`.
     placed: BTreeSet<(String, String, u32)>,
-    /// The lines of an importer where a statement of a package that nothing here answers to has another statement
-    /// beside it: the graph says a line made an edge, not which of the statements on it.
-    crowded: BTreeSet<(String, u32)>,
+    /// The importers of each file by an edge of the graph that no statement here explains: it says a statement at a
+    /// line imports the file, and the only statement at that line names a package that nothing here answers to.
+    graph_edges: BTreeMap<String, BTreeSet<String>>,
+    /// The paths the resolver looked at (see `Probes`), which the freshness rule holds to the graph's time on every
+    /// call that the index serves.
+    probed: BTreeSet<String>,
     /// Specifiers that name no file the scan can find: `(importer, specifier)`. Each may name a file by its
     /// words (see `unresolved_words`).
     unresolved_paths: Vec<(String, String, u32)>,
@@ -881,6 +881,9 @@ impl Seen {
 /// freshness check fails the call before they would be used otherwise.
 struct Loaded {
     stamp: (u64, SystemTime),
+    /// What the file was when it was parsed, by the inode: size, mtime, change time, inode number. An edit that keeps
+    /// the size and puts the mtime back changes the other two.
+    key: (u64, SystemTime, Option<SystemTime>, u64),
     graph: Graph,
     sources: Mutex<HashMap<String, Arc<Script>>>,
     index: Mutex<Option<Arc<Index>>>,
@@ -926,6 +929,108 @@ impl Coverage {
 struct Observed {
     coverage: Coverage,
     aliases: Aliases,
+}
+
+/// The most links followed on the way to one path.
+const MAX_HOPS: usize = 40;
+
+/// The freshness rule over paths (see `CodeProvider::ctime_rule`): what was looked at, once each.
+struct Times<'a> {
+    root: &'a Path,
+    written: SystemTime,
+    /// Paths of the project that are not judged.
+    exempt: Vec<String>,
+    /// Each entry that was looked at, by its path: whether it is a link, and whether it changed after `written`.
+    seen: HashMap<String, Option<(bool, bool)>>,
+    /// The entries that changed after `written`.
+    after: BTreeSet<String>,
+}
+
+impl Times<'_> {
+    /// The entry at `path` (by `lstat`: a link is looked at, not what it leads to); `None` when there is none, `Some(true)`
+    /// for a link.
+    fn entry(&mut self, path: &str) -> Option<bool> {
+        if let Some(known) = self.seen.get(path) {
+            return known.map(|k| k.0);
+        }
+        let at = if path.is_empty() { self.root.to_path_buf() } else { self.root.join(path) };
+        let found = fs::symlink_metadata(at).ok().map(|m| (m.is_symlink(), after(&m, self.written)));
+        self.seen.insert(path.to_owned(), found);
+        // `.git` itself moves with every command of git; what is judged in it is named by path.
+        if found.is_some_and(|f| f.1) && path != ".git" && !self.exempt.iter().any(|e| e == path) {
+            self.after.insert(path.to_owned());
+        }
+        found.map(|f| f.0)
+    }
+
+    /// Every entry on the way to `path`, one name at a time from the root, and on the way to what a link leads to.
+    fn path(&mut self, path: &str, hops: usize) {
+        let joined = if path.starts_with('/') { PathBuf::from(path) } else { self.root.join(path) };
+        let mut normal = PathBuf::new();
+        for part in joined.components() {
+            match part {
+                Component::ParentDir => {
+                    normal.pop();
+                }
+                Component::CurDir => {}
+                other => normal.push(other),
+            }
+        }
+        match normal.strip_prefix(self.root) {
+            Ok(rel) => {
+                let rel = rel.to_string_lossy().into_owned();
+                self.inside(&rel, hops);
+            }
+            Err(_) => self.outside(&normal.to_string_lossy(), hops),
+        }
+    }
+
+    fn inside(&mut self, rel: &str, hops: usize) {
+        self.entry("");
+        let names: Vec<&str> = rel.split('/').filter(|n| !n.is_empty()).collect();
+        let mut here = String::new();
+        for (n, name) in names.iter().enumerate() {
+            let next = if here.is_empty() { (*name).to_owned() } else { format!("{here}/{name}") };
+            match self.entry(&next) {
+                None => return,
+                Some(false) => here = next,
+                Some(true) => {
+                    let leads = self.root.join(&here);
+                    self.follow(&next, &leads, &names[n + 1..], hops);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The link `link`, which lies in `base`, and then `rest`.
+    fn follow(&mut self, link: &str, base: &Path, rest: &[&str], hops: usize) {
+        let at = if link.starts_with('/') { PathBuf::from(link) } else { self.root.join(link) };
+        let Ok(target) = fs::read_link(&at) else { return };
+        if hops >= MAX_HOPS {
+            self.after.insert(link.to_owned());
+            return;
+        }
+        let mut leads = if target.is_absolute() { target } else { base.join(target) };
+        leads.extend(rest);
+        self.path(&leads.to_string_lossy(), hops + 1);
+    }
+
+    /// A path outside the project: itself, and the directory it would be in when it is not there.
+    fn outside(&mut self, abs: &str, hops: usize) {
+        match self.entry(abs) {
+            Some(true) => {
+                let base = Path::new(abs).parent().map(Path::to_path_buf).unwrap_or_default();
+                self.follow(abs, &base, &[], hops);
+            }
+            Some(false) => {}
+            None => {
+                if let Some(parent) = Path::new(abs).parent() {
+                    self.entry(&parent.to_string_lossy());
+                }
+            }
+        }
+    }
 }
 
 pub struct CodeProvider {
@@ -994,21 +1099,6 @@ fn changed(metadata: &fs::Metadata) -> Option<SystemTime> {
     let seconds = u64::try_from(metadata.ctime()).ok()?;
     let nanos = u32::try_from(metadata.ctime_nsec()).ok()?;
     Some(SystemTime::UNIX_EPOCH + Duration::new(seconds, nanos))
-}
-
-/// `dir` and every directory above it, up to the root (`""`), added to `all`.
-fn add_ancestors(all: &mut BTreeSet<String>, dir: &str) {
-    let mut dir = dir;
-    loop {
-        if !all.insert(dir.to_owned()) {
-            return;
-        }
-        match dir.rsplit_once('/') {
-            Some((up, _)) => dir = up,
-            None if dir.is_empty() => return,
-            None => dir = "",
-        }
-    }
 }
 
 /// Whether the inode of `metadata` changed after `written`.
@@ -1190,9 +1280,10 @@ impl CodeProvider {
         }
         let path = self.sandbox.check_read(&self.graph_path)?;
         let meta = fs::metadata(&path).map_err(|_| self.graph_missing())?;
-        let stamp = (meta.len(), meta.modified().map_err(|_| self.graph_missing())?);
+        let key =
+            (meta.len(), meta.modified().map_err(|_| self.graph_missing())?, changed(&meta), meta.ino());
         let mut slot = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(loaded) = slot.as_ref().filter(|l| l.stamp == stamp) {
+        if let Some(loaded) = slot.as_ref().filter(|l| l.key == key) {
             return Ok(Arc::clone(loaded));
         }
         let invalid = |why: String| {
@@ -1208,6 +1299,7 @@ impl CodeProvider {
         let loaded = Arc::new(Loaded {
             // The stamp of the bytes that were parsed, not of the earlier stat: the file may have changed between.
             stamp: (bytes.len() as u64, modified),
+            key,
             graph,
             sources: Mutex::default(),
             index: Mutex::new(None),
@@ -1319,7 +1411,7 @@ impl CodeProvider {
     /// mtime. Only files the call may read count, and none is named otherwise. The configs are judged by
     /// `ctime_rule`, which keeps no state between calls.
     fn check_fresh(&self, loaded: &Loaded, ctx: &CallContext<'_>) -> Result<Observed, HostError> {
-        let written = loaded.stamp.1;
+        let written = self.built(loaded);
         let root = self.sandbox.root();
         let mut stale: Vec<String> = Vec::new();
         let mut files: BTreeMap<String, Stamp> = BTreeMap::new();
@@ -1330,9 +1422,16 @@ impl CodeProvider {
         // The directories of the files kg indexed, and those the walk goes through: a change of one is a file
         // added, removed or put in the place of another.
         let mut dirs: BTreeSet<String> = BTreeSet::new();
+        let mut inputs: BTreeSet<String> = BTreeSet::new();
+        // The directory the graph is in is looked at too: kg's own outputs are not judged, the rest of it is.
+        dirs.insert(self.graph_path.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned());
         for (n, file) in loaded.graph.files.iter().enumerate() {
             alive(ctx, n)?;
             dirs.insert(file.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned());
+            // A file that is a link is held to the rule as its path is: the link may be set to another file.
+            if fs::symlink_metadata(root.join(file)).is_ok_and(|m| m.is_symlink()) {
+                inputs.insert(file.clone());
+            }
             match fs::metadata(root.join(file)).and_then(|m| Ok((m.len(), m.modified()?, changed(&m)))) {
                 Ok((len, modified, inode)) => {
                     if modified > written {
@@ -1384,7 +1483,6 @@ impl CodeProvider {
         let mut walked_inputs = 0usize;
         let mut aliases = Aliases::default();
         let mut walked: BTreeSet<String> = BTreeSet::new();
-        let mut inputs: BTreeSet<String> = BTreeSet::new();
         let mut chain = Chain::new(ctx);
         let mut missing: Vec<(String, u64, SystemTime)> = Vec::new();
         for (n, entry) in builder.build().flatten().enumerate() {
@@ -1396,13 +1494,11 @@ impl CodeProvider {
                 }
                 continue;
             }
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-            let is_input = INPUTS.contains(&name);
             let indexed = path
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| INDEXED.contains(&e.to_ascii_lowercase().as_str()));
-            if !indexed && !is_input {
+            if !indexed {
                 continue;
             }
             // Git lists a link to a file as a file; the plain walk does not.
@@ -1410,24 +1506,44 @@ impl CodeProvider {
             let Some(metadata) = metadata.filter(|m| m.is_file()) else { continue };
             let Ok(rel) = path.strip_prefix(root) else { continue };
             let rel = rel.to_string_lossy().into_owned();
-            if is_input {
-                inputs.insert(rel.clone());
-            }
-            let readable = self.sandbox.check_read(&rel).is_ok();
-            if !readable {
-                if indexed && is_script(&rel) {
+            if self.sandbox.check_read(&rel).is_err() {
+                if is_script(&rel) {
                     walked_unreadable.push(rel);
-                }
-                if is_input && NAMING_INPUTS.contains(&name) {
-                    aliases.any = true;
-                    aliases.unreadable = true;
-                    // What it says about names is not covered by the answers, whichever way its path is told.
-                    walked_inputs += 1;
                 }
                 continue;
             }
             let modified = metadata.modified().ok();
-            if is_input {
+            if indexed {
+                walked.insert(rel.clone());
+                if !loaded.graph.files.contains(&rel) {
+                    missing.push((rel, metadata.len(), modified.unwrap_or(SystemTime::UNIX_EPOCH)));
+                }
+            }
+        }
+        // The manifests, configs and ignore files of each directory are looked for by name where they may be, not
+        // in what the walk lists: a link, or a file that git ignores and kg has indexed, is one too. A name that
+        // is not there is the directory's (the rule judges it).
+        for (n, dir) in dirs.iter().enumerate() {
+            alive(ctx, n)?;
+            for name in INPUTS {
+                let rel = if dir.is_empty() { name.to_owned() } else { format!("{dir}/{name}") };
+                if fs::symlink_metadata(root.join(&rel)).is_err() {
+                    continue;
+                }
+                inputs.insert(rel.clone());
+                if !NAMING_INPUTS.contains(&name) {
+                    continue;
+                }
+                let Some(metadata) = fs::metadata(root.join(&rel)).ok().filter(|m| m.is_file()) else {
+                    continue;
+                };
+                if self.sandbox.check_read(&rel).is_err() {
+                    aliases.any = true;
+                    aliases.unreadable = true;
+                    // What it says about names is not covered by the answers, whichever way its path is told.
+                    walked_inputs += 1;
+                    continue;
+                }
                 let mut learned = false;
                 if metadata.len() <= self.limit.bytes() {
                     if let Ok((bytes, _)) = self.read_bounded(&rel, &|why| HostError::new(why)) {
@@ -1439,26 +1555,21 @@ impl CodeProvider {
                     }
                 }
                 // An input that was not read says nothing, which is not the same as saying nothing is there.
-                if !learned && NAMING_INPUTS.contains(&name) {
+                if !learned {
                     aliases.any = true;
                     aliases.unreadable = true;
                 }
-                if modified.is_some_and(|m| m > written) {
+                if metadata.modified().is_ok_and(|m| m > written) {
                     stale.push(format!("`{rel}` changed"));
-                }
-            }
-            if indexed {
-                walked.insert(rel.clone());
-                if !loaded.graph.files.contains(&rel) {
-                    missing.push((rel, metadata.len(), modified.unwrap_or(SystemTime::UNIX_EPOCH)));
                 }
             }
         }
         unreadable.extend(walked_unreadable.iter().map(String::as_str));
         coverage.unreadable = unreadable.len() + walked_inputs;
         inputs.extend(chain.looked.iter().cloned());
-        self.ctime_rule(written, &inputs, &dirs, ctx, &mut stale)?;
-        let mut unsealed = false;
+        inputs.extend(self.git_excludes());
+        inputs.extend(dirs.iter().cloned());
+        self.ctime_rule(written, &inputs, ctx, &mut stale)?;
         {
             let seen = loaded.seen.lock().unwrap_or_else(PoisonError::into_inner);
             for suspect in suspects {
@@ -1475,7 +1586,6 @@ impl CodeProvider {
                     }
                     Some(_) => stale.push(format!("`{}` changed", suspect.rel)),
                     None => {
-                        unsealed = true;
                         stale.push(format!(
                             "`{}` changed (only its metadata is newer than the graph, and its content cannot be compared with an earlier visit)",
                             suspect.rel
@@ -1528,78 +1638,128 @@ impl CodeProvider {
         if stale.is_empty() {
             return Ok(Observed { coverage, aliases });
         }
-        let hint = if unsealed {
-            "The project is not what the graph was made from: rebuild the graph with `draht-tools kg build` in \
-             the project root (exec, if it is allowed), then call again. If the build leaves the graph file as \
-             it was (nothing but a mode or an owner changed), `touch` it."
-        } else {
-            REBUILD
-        };
-        Err(error(
-            "graph_stale",
-            format!("the code graph `{}` is out of date: {}", self.graph_path, listed(&stale)),
-            hint,
-        ))
+        Err(self.stale(&stale))
     }
 
     /// The rule for what decides how modules resolve, which no state kept between calls is trusted for. The
-    /// graph was built by the time `written` (the time of its file, which kg sets when it is done: a change
-    /// during the build is not told from one after it). Every config that resolution looks up (`inputs`: the
-    /// manifests, tsconfigs and ignore files found, and each config an `extends` leads to, found or not) must
-    /// be as old as that, and so must every directory from the project's root down to it; for one that is not
-    /// there, the nearest directory that is, and those above it. So are the directories that hold the graph's
-    /// files and those the walk went through. The change time of an inode cannot be set from a program, and
-    /// moves with a deletion, a rename, a replaced directory, a file put back with its old time. It also moves
-    /// with a change that is none of these (a file added to a directory, the directory ader's own state is made
-    /// in): then the graph is stale as well, and a rebuild settles it.
-    fn ctime_rule(
+    /// graph was built by the time `written` (the time of its file, or of the report kg writes beside it if that is
+    /// later: kg sets neither earlier, so a change during the build is not told from one after it). Every path in
+    /// `paths` (the configs and ignore files that exist, the directories the walk went through and those that hold
+    /// the graph's files, each config an `extends` leads to, found or not, what git excludes by, and, after the
+    /// index is built, what the resolver looked at) is followed from the project's root one name at a time, and
+    /// each entry on the way (a directory, a link by itself, what a link leads to, up to the end) must have a
+    /// change time not after `written`. Where a name is not there the entry before it is the nearest, and it
+    /// counts: a link that dangles is that entry. The change time of an inode cannot be set from a program, and
+    /// moves with a deletion, a rename, a replaced directory or link, a file put back with its old time. It also
+    /// moves with a change that is none of these (a file added to a directory): then the graph is stale as well, and
+    /// a rebuild settles it. The graph's own file and the report beside it are not judged. A mount is no entry that
+    /// a change time can show.
+    fn ctime_rule<'a>(
         &self,
         written: SystemTime,
-        inputs: &BTreeSet<String>,
-        dirs: &BTreeSet<String>,
+        paths: impl IntoIterator<Item = &'a String>,
         ctx: &CallContext<'_>,
         stale: &mut Vec<String>,
     ) -> Result<(), HostError> {
-        let root = self.sandbox.root();
-        let mut all: BTreeSet<String> = BTreeSet::new();
-        for dir in dirs {
-            add_ancestors(&mut all, dir);
-        }
-        for (n, input) in inputs.iter().enumerate() {
+        let mut times = Times {
+            root: self.sandbox.root(),
+            written,
+            exempt: self.kg_outputs(),
+            seen: HashMap::new(),
+            after: BTreeSet::new(),
+        };
+        for (n, path) in paths.into_iter().enumerate() {
             alive(ctx, n)?;
-            let parent = input.rsplit_once('/').map_or("", |(dir, _)| dir);
-            match fs::symlink_metadata(root.join(input)) {
-                Ok(own) => {
-                    // A link is as old as the file it leads to, too.
-                    let target = own.is_symlink().then(|| fs::metadata(root.join(input)).ok()).flatten();
-                    if [Some(&own), target.as_ref()].into_iter().flatten().any(|m| after(m, written)) {
-                        stale.push(format!("`{}` changed after the graph was made", self.shown(input)));
-                    }
-                    add_ancestors(&mut all, parent);
-                }
-                Err(_) => {
-                    let mut place = parent;
-                    while !place.is_empty() && fs::symlink_metadata(root.join(place)).is_err() {
-                        place = place.rsplit_once('/').map_or("", |(dir, _)| dir);
-                    }
-                    add_ancestors(&mut all, place);
-                }
-            }
+            times.path(path, 0);
         }
-        // What kg writes beside the graph, after it, is no change.
-        let own_dir = self.graph_path.rsplit_once('/').map_or("", |(dir, _)| dir);
-        for (n, dir) in all.iter().enumerate() {
-            alive(ctx, n)?;
-            if dir == own_dir {
-                continue;
-            }
-            match fs::metadata(root.join(dir)) {
-                Ok(m) if !after(&m, written) => {}
-                Ok(_) => stale.push(format!("`{}` changed after the graph was made", self.shown(dir))),
-                Err(_) => stale.push(format!("`{}` is gone", self.shown(dir))),
-            }
+        for path in times.after {
+            stale.push(format!("`{}` changed after the graph was made", self.shown(&path)));
         }
         Ok(())
+    }
+
+    /// The graph file and the report that kg writes with it, which a change time is not held against.
+    fn kg_outputs(&self) -> Vec<String> {
+        let dir = self.graph_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let report = if dir.is_empty() { REPORT.to_owned() } else { format!("{dir}/{REPORT}") };
+        vec![self.graph_path.clone(), report]
+    }
+
+    /// When the graph was built: the time of its file, or of the report beside it when that is later (kg writes it
+    /// after the graph, and leaves both alone when a build changes nothing).
+    fn built(&self, loaded: &Loaded) -> SystemTime {
+        let report = self.kg_outputs().remove(1);
+        let report = fs::metadata(self.sandbox.root().join(report)).and_then(|m| m.modified()).ok();
+        report.map_or(loaded.stamp.1, |at| at.max(loaded.stamp.1))
+    }
+
+    /// What the call tells the model when the project is not what the graph was made from.
+    fn stale(&self, why: &[String]) -> HostError {
+        error(
+            "graph_stale",
+            format!("the code graph `{}` is out of date: {}", self.graph_path, listed(why)),
+            &self.rebuild_hint(),
+        )
+    }
+
+    fn rebuild_hint(&self) -> String {
+        format!(
+            "The project is not what the graph was made from: rebuild with `draht-tools kg build`; if the graph did not change, `touch {}`; then call again, or read the files directly.",
+            self.graph_path
+        )
+    }
+
+    /// The paths that git's own rules for what it ignores come from, besides the `.gitignore` files of the
+    /// directories: the exclude file of the repository, and the file `core.excludesFile` names (the repository's
+    /// setting, else the user's, else git's default place).
+    fn git_excludes(&self) -> Vec<String> {
+        let root = self.sandbox.root();
+        if !root.join(".git").exists() {
+            return Vec::new();
+        }
+        let mut found = vec![".git/info/exclude".to_owned()];
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let configs = [
+            root.join(".git/config"),
+            home.as_ref().map(|h| h.join(".gitconfig")).unwrap_or_default(),
+            home.as_ref().map(|h| h.join(".config/git/config")).unwrap_or_default(),
+        ];
+        let mut named: Option<String> = None;
+        for config in configs.iter().filter(|c| !c.as_os_str().is_empty()) {
+            let Ok(file) = open_regular(OpenOptions::new().read(true), config) else { continue };
+            let mut text = String::new();
+            if file.take(1 << 20).read_to_string(&mut text).is_err() {
+                continue;
+            }
+            for line in text.lines() {
+                let line = line.trim();
+                let Some((key, value)) = line.split_once('=') else { continue };
+                if key.trim().eq_ignore_ascii_case("excludesfile") {
+                    named = Some(value.trim().trim_matches('"').to_owned());
+                }
+            }
+        }
+        let place = match named {
+            Some(path) => match path.strip_prefix("~/") {
+                Some(rest) => home.as_ref().map(|h| h.join(rest)),
+                None => Some(PathBuf::from(path)).filter(|p| p.is_absolute()),
+            },
+            None => std::env::var_os("XDG_CONFIG_HOME")
+                .map(|x| PathBuf::from(x).join("git/ignore"))
+                .or_else(|| home.as_ref().map(|h| h.join(".config/git/ignore"))),
+        };
+        found.extend(place.map(|p| p.to_string_lossy().into_owned()));
+        found
+    }
+
+    /// What the resolver looked at to build `index`, held to the graph's time on every call that the index serves.
+    fn check_probed(&self, loaded: &Loaded, index: &Index, ctx: &CallContext<'_>) -> Result<(), HostError> {
+        let mut stale = Vec::new();
+        self.ctime_rule(self.built(loaded), &index.probed, ctx, &mut stale)?;
+        if stale.is_empty() {
+            return Ok(());
+        }
+        Err(self.stale(&stale))
     }
 
     /// `rel` as an answer may show it: the root as `.`, and a path the caller may not read not at all.
@@ -1814,7 +1974,7 @@ impl CodeProvider {
                         "the code graph `{}` is out of date: `{file}` is not the file an earlier visit read",
                         self.graph_path
                     ),
-                    REBUILD,
+                    &self.rebuild_hint(),
                 ));
             }
         }
@@ -1846,10 +2006,25 @@ impl CodeProvider {
         }
         let root = self.sandbox.root();
         let root_path = root.to_string_lossy().into_owned();
-        let mut probe = |path: &str| match fs::metadata(root.join(path)) {
-            Ok(m) if m.is_file() => Probe::File,
-            Ok(m) if m.is_dir() => Probe::Dir,
-            _ => Probe::Missing,
+        // What the resolver looked at, as the paths the freshness rule needs: the directory of each path (where a
+        // path that is not there would be), each directory found, each manifest or config found, and each link,
+        // dangling or not.
+        let mut probes: BTreeSet<String> = BTreeSet::new();
+        let mut probe = |path: &str| {
+            probes.insert(path.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned());
+            let name = path.rsplit('/').next().unwrap_or(path);
+            let found = match fs::metadata(root.join(path)) {
+                Ok(m) if m.is_file() => Probe::File,
+                Ok(m) if m.is_dir() => Probe::Dir,
+                _ => Probe::Missing,
+            };
+            if found == Probe::Dir
+                || (found == Probe::File && INPUTS.contains(&name))
+                || fs::symlink_metadata(root.join(path)).is_ok_and(|m| m.is_symlink())
+            {
+                probes.insert(path.to_owned());
+            }
+            found
         };
         let mut dirs: HashMap<String, DirNames> = HashMap::new();
         for file in loaded.graph.files.iter().filter(|f| is_script(f)) {
@@ -1881,11 +2056,8 @@ impl CodeProvider {
                     index.unparsed_anywhere.insert(file.clone());
                 }
             }
-            // The specifiers of each line.
-            let mut on_line: HashMap<u32, BTreeSet<String>> = HashMap::new();
             // `opaque`: a statement that can take the default export or any export of a module.
             let mut add = |spec: &str, line: u32, usage: Use, opaque: bool| {
-                on_line.entry(line).or_default().insert(spec.to_owned());
                 let found = resolved
                     .entry((dir.clone(), spec.to_owned()))
                     .or_insert_with(|| {
@@ -1936,11 +2108,6 @@ impl CodeProvider {
             for (spec, line) in &source.dynamic {
                 add(spec, *line, Use::Dynamic(*line), true);
             }
-            for (line, specs) in on_line {
-                if specs.len() > 1 && index.external.contains(&(file.clone(), line)) {
-                    index.crowded.insert((file.clone(), line));
-                }
-            }
             index.explicit.insert(file.clone(), source.explicit_exports());
             index.scripts.push((file.clone(), source));
         }
@@ -1967,12 +2134,12 @@ impl CodeProvider {
             }
         }
         // The graph says that a file imports another at a line, and the statement there names a package that no
-        // manifest or config here answers to now, and no statement of the importer names that file: what made the
-        // edge is gone. Judged per statement, by the line the edge has: kg also links files by guesses of its own,
-        // from a relative import, which is no package.
-        // A statement that resolves to no one file (several may be meant, or none can be found) is not a statement
-        // about the edge, but it may be the one that made it: the same statement, and the target among the files it
-        // may mean (the candidates, or the files whose name its words spell).
+        // manifest or config here answers to, and no statement of the importer places that file at the line. Whether
+        // the project changed is the freshness rule's to say, so this is no staleness: it is a reference that this
+        // resolver cannot explain, and the file's exports are then uncertain (`graph_edge`). A statement that resolves
+        // to no one file (several may be meant, or none can be found) may be the one that made it: the same
+        // statement, and the target among the files it may mean (the candidates, or the files whose name its words
+        // spell).
         let explained = |target: &String, file: &String, line: u32| {
             index.ambiguous.get(target).is_some_and(|places| places.contains(&(file.clone(), line)))
                 || index.unresolved_paths.iter().enumerate().any(|(n, (importer, _, at))| {
@@ -1983,30 +2150,21 @@ impl CodeProvider {
                             .any(|words| words.iter().all(|w| index.unresolved_spelled[n].contains(w)))
                 })
         };
-        let mut gone: Vec<String> = Vec::new();
-        for (target, edges) in &loaded.graph.file_in {
-            for edge in edges.iter().filter(|e| {
+        let mut edges: Vec<(String, String)> = Vec::new();
+        for (target, from) in &loaded.graph.file_in {
+            for edge in from.iter().filter(|e| {
                 e.file != *target
                     && index.external.contains(&(e.file.clone(), e.line))
-                    && (index.crowded.contains(&(e.file.clone(), e.line))
-                        || (!index.placed.contains(&(target.clone(), e.file.clone(), e.line))
-                            && !explained(target, &e.file, e.line)))
+                    && !index.placed.contains(&(target.clone(), e.file.clone(), e.line))
+                    && !explained(target, &e.file, e.line)
             }) {
-                gone.push(format!(
-                    "`{target}` is imported by `{}` through a name that nothing here resolves now (a manifest or a config may be gone)",
-                    edge.file
-                ));
+                edges.push((target.clone(), edge.file.clone()));
             }
         }
-        if !gone.is_empty() {
-            gone.sort();
-            gone.dedup();
-            return Err(error(
-                "graph_stale",
-                format!("the code graph `{}` is out of date: {}", self.graph_path, listed(&gone)),
-                REBUILD,
-            ));
+        for (target, importer) in edges {
+            index.graph_edges.entry(target).or_default().insert(importer);
         }
+        index.probed = probes;
         let index = Arc::new(index);
         // An index that holds what a worker that answered wrongly made of a file is this call's alone: another
         // call would take it for the file.
@@ -2096,6 +2254,9 @@ impl CodeProvider {
                         found.entry(failed.clone()).or_default().insert("importer_unparsed");
                     }
                 }
+            }
+            for importer in index.graph_edges.get(target).into_iter().flatten() {
+                found.entry(importer.clone()).or_default().insert("graph_edge");
             }
             for (importer, usage) in index.uses_of(target) {
                 match usage {
@@ -2787,6 +2948,7 @@ impl CodeProvider {
         match spec.function {
             "code.exports" => {
                 let index = self.index(loaded, ctx, &seen.aliases)?;
+                self.check_probed(loaded, &index, ctx)?;
                 self.exports(
                     loaded,
                     &index,
@@ -2798,10 +2960,12 @@ impl CodeProvider {
             }
             "code.references" => {
                 let index = self.index(loaded, ctx, &seen.aliases)?;
+                self.check_probed(loaded, &index, ctx)?;
                 self.references(loaded, &index, ctx, &seen.coverage, &a.string("symbol")?)
             }
             _ => {
                 let index = self.index(loaded, ctx, &seen.aliases)?;
+                self.check_probed(loaded, &index, ctx)?;
                 self.importers(loaded, &index, &seen.coverage, &a.string("file")?)
             }
         }

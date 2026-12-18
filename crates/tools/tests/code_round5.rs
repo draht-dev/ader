@@ -408,17 +408,25 @@ fn r5_a_manifest_the_policy_now_denies_is_coverage_and_is_never_named() {
 }
 
 #[test]
-fn r5_a_package_name_that_resolved_to_a_file_and_does_not_now_is_stale_per_statement() {
-    let dir = fixture("f7c");
+fn r5_a_package_name_that_resolved_to_a_file_and_does_not_now_is_a_deleted_manifest() {
+    // The manifest is gone after the graph was made: that is the freshness rule's, whatever the statements say.
+    let dir = visited();
     let path = dir.path().join("use.ts");
     let text = fs::read_to_string(&path).unwrap();
-    // An unrelated relative import beside the package one: the importer as a whole still has a statement of
-    // the project, but the statement the graph made its edge from, at its line, names a package nothing answers to.
     fs::write(&path, format!("{text}import {{ foo as other }} from \"./b\"\n")).unwrap();
     set_mtime(&path, SystemTime::now() - Duration::from_secs(3600));
+    std::thread::sleep(Duration::from_millis(60));
+    set_mtime(&dir.path().join(DEFAULT_CODE_GRAPH), SystemTime::now());
+    std::thread::sleep(Duration::from_millis(60));
     fs::remove_file(dir.path().join("package.json")).unwrap();
     let err = call(&host(dir.path(), |_| {}), "code.exports", json!({ "file": "a.ts" })).unwrap_err();
     assert_eq!(code_of(&err), "graph_stale", "{err:?}");
+    // Without the manifest in a project whose graph is as old as it is, the graph's edge that no statement explains
+    // is no staleness either: it is what the answer cannot explain.
+    let dir = fixture("f7c");
+    fs::remove_file(dir.path().join("package.json")).unwrap();
+    let result = call(&host(dir.path(), |_| {}), "code.exports", json!({ "file": "a.ts" })).unwrap();
+    assert_ne!(result["exports"][0]["status"], "unreferenced", "{result}");
 }
 
 #[test]

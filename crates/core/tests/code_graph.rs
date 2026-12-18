@@ -225,15 +225,24 @@ fn a_config_deleted_after_the_build_is_stale_through_the_agent_whether_or_not_ad
         fs::remove_file(dir.path().join("tsconfig.json")).unwrap();
         std::thread::sleep(Duration::from_millis(wait));
         let result = answer_through_the_agent(dir.path());
-        assert!(result.contains("out of date") && result.contains("rebuild the graph"), "{wait}: {result}");
+        assert!(
+            result.contains("out of date") && result.contains("rebuild with `draht-tools kg build`"),
+            "{wait}: {result}"
+        );
     }
     // No `.ader` before the build: the agent makes it after, which is a change of the project's directory.
     let dir = built_just_now(false);
     fs::remove_file(dir.path().join("tsconfig.json")).unwrap();
     std::thread::sleep(Duration::from_millis(1200));
     let result = answer_through_the_agent(dir.path());
-    assert!(result.contains("out of date") && result.contains("rebuild the graph"), "{result}");
+    assert!(
+        result.contains("out of date") && result.contains("rebuild with `draht-tools kg build`"),
+        "{result}"
+    );
     let dir = built_just_now(false);
     let result = answer_through_the_agent(dir.path());
-    assert!(result.contains("out of date") && result.contains("rebuild the graph"), "{result}");
+    assert!(
+        result.contains("out of date") && result.contains("rebuild with `draht-tools kg build`"),
+        "{result}"
+    );
 }
