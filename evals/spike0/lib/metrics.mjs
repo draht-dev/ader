@@ -36,7 +36,11 @@ const rid = (m) => (typeof m?.responseId === "string" && m.responseId !== "" ? m
 // none beside records that do cannot be matched to its message.
 let idful = 0, idless = 0, pendingId = null;
 const noted = (m) => { if (rid(m) === null) idless++; else idful++; };
+// draht starts a message with a provisional snapshot (stopReason "pending", no responseId) before the provider's id is known:
+// it takes the id of the completed message that follows and is not a record without one.
+const provisional = (m) => rid(m) === null && m?.stopReason === "pending";
 const takeId = (m) => {
+  if (provisional(m)) return;
   noted(m);
   const id = rid(m);
   if (id !== null && pendingId !== null && pendingId !== id) fail("the records of one assistant message carry different response ids, so they cannot be matched to the turns and the cost of the run is not known");

@@ -853,7 +853,15 @@ dlog idupdate "$(ev agent_start)" "$(ev message_start ",\"message\":$(amsgid A 0
 dlog idturnend "$(ev agent_start)" "$(ev message_start ",\"message\":$(amsgid A 0)")" "$(ev message_end ",\"message\":$(amsgid A 0.1)")" "$(ev turn_end ",\"message\":$(amsgid B 0.5),\"toolResults\":[]")" "$(ev agent_end ",\"messages\":[$(amsgid A 0.1)]")"
 dlog idlessstart "$(ev agent_start)" "$(ev message_start ",\"message\":$(amsg 0)")" "$(ev message_end ",\"message\":$(amsgid A 0.1)")" "$(ev turn_end)" "$(ev agent_end ",\"messages\":[$(amsgid A 0.1)]")"
 { two_ends A 0.1 B 0.2; ev message_start ",\"message\":$(amsg 0)"; ev message_end ",\"message\":$(amsg 0.3)"; ev turn_end; ev agent_end ",\"messages\":[$(amsgid A 0.1),$(amsgid B 0.2),$(amsg 0.3)]"; } > "$T/dm/idlaterless.jsonl"
-for bad_log in zerotokens iddup idunknown idmixed idswap2 idstartend idupdate idturnend idlessstart idlaterless; do
+# draht 2026.12.8-1 starts a message with a provisional snapshot (stopReason "pending", no responseId, zero usage) before the
+# provider's id is known: it takes the id of the completed message, and is not a record without an id.
+pending='{"role":"assistant","stopReason":"pending","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"cost":{"total":0}}}'
+done_msg() { printf '{"role":"assistant","stopReason":"stop","responseId":"%s","usage":{"input":12,"output":5,"cacheRead":0,"cacheWrite":0,"cost":{"total":%s}}}' "$1" "$2"; }
+dlog pendingstart "$(ev agent_start)" "$(ev turn_start)" "$(ev message_start ",\"message\":$pending")" "$(ev message_update ",\"message\":$pending,\"usage\":{\"input\":0,\"output\":0,\"cost\":{\"total\":0}}")" "$(ev message_end ",\"message\":$(done_msg resp-1 0.000101)")" "$(ev turn_end ",\"message\":$(done_msg resp-1 0.000101),\"toolResults\":[]")" "$(ev agent_end ",\"messages\":[{\"role\":\"user\"},$(done_msg resp-1 0.000101)]")"
+check "draht metrics: a provisional pending snapshot takes the id of its completed message (exit 0, cost 0.000101)" "$(node "$KIT/lib/metrics.mjs" "$T/dm/pendingstart.jsonl" | node -e 'const r=JSON.parse(require("fs").readFileSync(0));console.log(r.costUsd)')/$(node "$KIT/lib/metrics.mjs" "$T/dm/pendingstart.jsonl" > /dev/null; echo $?)" "0.000101/0"
+# A pending snapshot does not excuse a completed record that has no id beside ones that do.
+dlog pendingthenmix "$(ev agent_start)" "$(ev message_start ",\"message\":$pending")" "$(ev message_end ",\"message\":$(done_msg resp-1 0.1)")" "$(ev turn_end)" "$(ev message_start ",\"message\":$pending")" "$(ev message_end ",\"message\":$(amsg 0.2)")" "$(ev turn_end)" "$(ev agent_end ",\"messages\":[$(done_msg resp-1 0.1),$(amsg 0.2)]")"
+for bad_log in pendingthenmix zerotokens iddup idunknown idmixed idswap2 idstartend idupdate idturnend idlessstart idlaterless; do
   check "draht metrics: $bad_log log is an unknown cost (error, exit 1)" "$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" | grep -c metricsError)/$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" > /dev/null; echo $?)" "1/1"
 done
 check "draht metrics: a key twice in one record is an error" "$(node "$KIT/lib/metrics.mjs" "$T/dm/dupkey.jsonl" | grep -c metricsError)/$(node "$KIT/lib/metrics.mjs" "$T/dm/dupkey.jsonl" > /dev/null; echo $?)" "1/1"
