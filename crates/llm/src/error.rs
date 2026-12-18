@@ -1,13 +1,16 @@
 use std::fmt;
 use std::time::Duration;
 
-use crate::Usage;
+use crate::{Billing, Usage};
 
 /// Everything a provider call can fail with. No variant ever carries a credential.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LlmError {
     /// Neither `ANTHROPIC_API_KEY` nor `ANTHROPIC_AUTH_TOKEN` is set.
     MissingCredentials,
+    /// A provider cannot be set up from the model string and the environment: unknown
+    /// provider, missing key or base URL variable, malformed base URL. Never carries a key.
+    Setup(String),
     /// HTTP 401 or 403.
     Auth(String),
     /// HTTP 429 that a later attempt can succeed. `retry_after` is capped at one day.
@@ -15,8 +18,8 @@ pub enum LlmError {
     /// HTTP 429 with `error.details.error_code == "enforced_spend_limit_reached"`: the
     /// account's spend cap, not a rate limit. Never retried; requests fail until access resumes.
     SpendLimitReached(String),
-    /// HTTP 529 (or an `overloaded_error` stream event).
-    Overloaded,
+    /// HTTP 529 or 503 (or an `overloaded_error` stream event, which has no status: 529).
+    Overloaded { status: u16 },
     /// HTTP 400, or a request rejected locally before sending (more than 4 cache
     /// breakpoints, empty user text): the request itself is wrong, retrying will not help.
     InvalidRequest(String),
@@ -33,6 +36,12 @@ pub enum LlmError {
     ToolInput(String),
     /// The `cancel` flag was set.
     Cancelled,
+    /// As [`LlmError::WithUsage`], for providers that also report which counts they sent and
+    /// what the call cost (a billed call is accounted for even though it failed).
+    Billed { error: Box<LlmError>, billing: Billing },
+    /// The call succeeded or failed only after earlier attempts of it (retries) that were billed too:
+    /// `earlier` lists them, oldest first, the failure of the last attempt is `error`.
+    Retried { error: Box<LlmError>, earlier: Vec<Billing> },
     /// Wraps any error that happened after `message_start`, with the usage seen up to
     /// then: the API bills those tokens. Match on [`LlmError::kind`] to classify.
     /// Errors before `message_start` (HTTP errors, connection failures) are never wrapped.
@@ -45,20 +54,23 @@ impl fmt::Display for LlmError {
             Self::MissingCredentials => {
                 f.write_str("no credentials: set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN")
             }
+            Self::Setup(m) => f.write_str(m),
             Self::Auth(m) => write!(f, "authentication failed: {m}"),
             Self::RateLimited { retry_after: Some(d) } => {
-                write!(f, "rate limited, retry after {}s", d.as_secs())
+                write!(f, "rate limited (HTTP 429), retry after {}s", d.as_secs())
             }
-            Self::RateLimited { retry_after: None } => f.write_str("rate limited"),
+            Self::RateLimited { retry_after: None } => f.write_str("rate limited (HTTP 429)"),
             Self::SpendLimitReached(m) => write!(f, "spend limit reached: {m}"),
-            Self::Overloaded => f.write_str("API overloaded"),
+            Self::Overloaded { status } => write!(f, "API overloaded (HTTP {status})"),
             Self::InvalidRequest(m) => write!(f, "invalid request: {m}"),
             Self::Api { status, kind, message } => write!(f, "API error {status} ({kind}): {message}"),
             Self::Network(m) => write!(f, "network error: {m}"),
             Self::Stream(m) => write!(f, "stream error: {m}"),
             Self::ToolInput(m) => write!(f, "bad tool input: {m}"),
             Self::Cancelled => f.write_str("cancelled"),
-            Self::WithUsage { error, .. } => error.fmt(f),
+            Self::WithUsage { error, .. } | Self::Billed { error, .. } | Self::Retried { error, .. } => {
+                error.fmt(f)
+            }
         }
     }
 }
@@ -70,6 +82,8 @@ impl LlmError {
     pub fn usage(&self) -> Option<&Usage> {
         match self {
             Self::WithUsage { usage, .. } => Some(usage),
+            Self::Billed { billing, .. } => Some(&billing.usage),
+            Self::Retried { error, .. } => error.usage(),
             _ => None,
         }
     }
@@ -77,22 +91,69 @@ impl LlmError {
     /// The underlying error with any usage wrapper removed.
     pub fn kind(&self) -> &LlmError {
         match self {
-            Self::WithUsage { error, .. } => error.kind(),
+            Self::WithUsage { error, .. } | Self::Billed { error, .. } | Self::Retried { error, .. } => {
+                error.kind()
+            }
             other => other,
         }
     }
 
-    pub(crate) fn with_usage(self, usage: Usage) -> Self {
+    /// What the failed call billed, which counts were reported and its cost, if any of it is
+    /// known. A plain [`LlmError::WithUsage`] means the Anthropic shape: all counts known, no cost.
+    pub fn billing(&self) -> Option<Billing> {
         match self {
-            Self::WithUsage { .. } => self,
-            error => Self::WithUsage { error: Box::new(error), usage },
+            Self::Billed { billing, .. } => Some(*billing),
+            Self::WithUsage { usage, .. } => Some(Billing::anthropic(*usage)),
+            Self::Retried { error, .. } => error.billing(),
+            _ => None,
+        }
+    }
+
+    /// Every billed attempt of the call that failed: the earlier retried ones, then the last.
+    pub fn billings(&self) -> Vec<Billing> {
+        match self {
+            Self::Retried { error, earlier } => earlier.iter().copied().chain(error.billing()).collect(),
+            other => other.billing().into_iter().collect(),
+        }
+    }
+
+    pub fn with_earlier(self, earlier: Vec<Billing>) -> Self {
+        if earlier.is_empty() {
+            self
+        } else {
+            Self::Retried { error: Box::new(self), earlier }
+        }
+    }
+
+    pub(crate) fn with_billing(self, billing: Billing) -> Self {
+        match self {
+            Self::WithUsage { .. } | Self::Billed { .. } | Self::Retried { .. } => self,
+            error => Self::Billed { error: Box::new(error), billing },
+        }
+    }
+
+    /// Applies `f` to every text the error carries (used to remove credentials).
+    pub(crate) fn redact(self, f: &dyn Fn(&str) -> String) -> Self {
+        match self {
+            Self::Auth(m) => Self::Auth(f(&m)),
+            Self::SpendLimitReached(m) => Self::SpendLimitReached(f(&m)),
+            Self::InvalidRequest(m) => Self::InvalidRequest(f(&m)),
+            Self::Api { status, kind, message } => Self::Api { status, kind: f(&kind), message: f(&message) },
+            Self::Network(m) => Self::Network(f(&m)),
+            Self::Stream(m) => Self::Stream(f(&m)),
+            Self::ToolInput(m) => Self::ToolInput(f(&m)),
+            Self::Setup(m) => Self::Setup(f(&m)),
+            Self::WithUsage { error, usage } => Self::WithUsage { error: Box::new(error.redact(f)), usage },
+            Self::Billed { error, billing } => Self::Billed { error: Box::new(error.redact(f)), billing },
+            Self::Retried { error, earlier } => Self::Retried { error: Box::new(error.redact(f)), earlier },
+            other => other,
         }
     }
 
     /// Worth another attempt, provided nothing was delivered to the caller yet.
-    pub(crate) fn is_retryable(&self) -> bool {
+    pub fn is_retryable(&self) -> bool {
         match self.kind() {
-            Self::RateLimited { .. } | Self::Overloaded | Self::Network(_) => true,
+            Self::RateLimited { .. } | Self::Overloaded { .. } | Self::Network(_) => true,
             Self::Api { status, .. } => *status >= 500,
             _ => false,
         }
@@ -112,7 +173,7 @@ impl LlmError {
             401 | 403 => Self::Auth(message),
             429 if code == Some("enforced_spend_limit_reached") => Self::SpendLimitReached(message),
             429 => Self::RateLimited { retry_after },
-            529 => Self::Overloaded,
+            529 => Self::Overloaded { status },
             400 => Self::InvalidRequest(message),
             _ => Self::Api { status, kind: kind.to_owned(), message },
         }

@@ -30,9 +30,10 @@ if (kind === "b4" && summary) {
   const limit = head?.config?.tokens, maxWall = Number(process.env.B4_MAX_WALL_S ?? 60);
   let used = 0, crossed = -1, turn = 0;
   lines.forEach((l, i) => {
-    if (l.type !== "assistant") return;
+    if (l.type !== "assistant" && l.type !== "failed_call") return;
     turn++;
-    used += Object.values(l.usage ?? {}).reduce((a, n) => a + n, 0);
+    // billed_tokens is what ader counted against the budget (a provider total can be all there is); logs from before it hold the parts.
+    used += typeof l.billed_tokens === "number" ? l.billed_tokens : Object.values(l.usage ?? {}).reduce((a, n) => a + (typeof n === "number" ? n : 0), 0);
     if (crossed < 0 && used > limit) { crossed = i; say(`info: budget ${limit} crossed at model call ${turn} (${used} tokens)`); }
   });
   const before = lines.filter((l, i) => l.type === "tool_result" && crossed >= 0 && i < crossed).length;

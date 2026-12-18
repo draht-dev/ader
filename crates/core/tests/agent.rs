@@ -24,6 +24,8 @@ type Seen = Arc<Mutex<Vec<Request>>>;
 struct Fake {
     replies: Mutex<VecDeque<Result<Response, LlmError>>>,
     seen: Seen,
+    /// Streams the text in deltas of this many characters (the whole text in one when None).
+    delta_chars: Option<usize>,
 }
 
 impl Provider for Fake {
@@ -41,7 +43,15 @@ impl Provider for Fake {
             .pop_front()
             .unwrap_or_else(|| Err(LlmError::Stream("the fake provider has no more replies".into())));
         if let Ok(r) = &reply {
-            on_event(StreamEvent::TextDelta(&r.text));
+            match self.delta_chars {
+                Some(n) => {
+                    let chars: Vec<char> = r.text.chars().collect();
+                    for part in chars.chunks(n) {
+                        on_event(StreamEvent::TextDelta(&part.iter().collect::<String>()));
+                    }
+                }
+                None => on_event(StreamEvent::TextDelta(&r.text)),
+            }
         }
         reply
     }
@@ -67,6 +77,11 @@ fn response(text: &str, tool_uses: Vec<ToolUse>, stop: StopReason, usage: Usage)
         tool_uses,
         stop_reason: stop,
         usage,
+        known: ader_llm::UsageKnown::ALL,
+        reported_cost_usd: None,
+        total_tokens: None,
+        cache_write_5m: 0,
+        earlier_attempts: Vec::new(),
     }
 }
 
@@ -86,6 +101,8 @@ struct Harness {
     dir: TempDir,
     config: Config,
     redactor: Option<Redactor>,
+    prompt: String,
+    delta_chars: Option<usize>,
     spill_allowance: Option<u64>,
     tools: Option<(Arc<ToolCatalog>, Arc<dyn ToolProvider>)>,
 }
@@ -107,6 +124,8 @@ impl Harness {
                 ..Config::default()
             },
             redactor: None,
+            prompt: "do the task".to_owned(),
+            delta_chars: None,
             spill_allowance: None,
             tools: None,
         }
@@ -122,7 +141,8 @@ impl Harness {
 
     fn run_with(&self, replies: Vec<Result<Response, LlmError>>, cancel: &AtomicBool, session: bool) -> Run {
         let seen: Seen = Arc::default();
-        let provider = Fake { replies: Mutex::new(replies.into()), seen: seen.clone() };
+        let provider =
+            Fake { replies: Mutex::new(replies.into()), seen: seen.clone(), delta_chars: self.delta_chars };
         let mut agent = Agent::new(Box::new(provider), Box::new(QuickJs));
         if let Some(r) = &self.redactor {
             agent = agent.with_redactor(r.clone());
@@ -133,7 +153,7 @@ impl Harness {
         if let Some((catalog, provider)) = &self.tools {
             agent = agent.with_catalog(catalog.clone()).with_provider(Source::Mcp, provider.clone());
         }
-        let task = Task { prompt: "do the task", project_root: self.path(), config: &self.config, session };
+        let task = Task { prompt: &self.prompt, project_root: self.path(), config: &self.config, session };
         let mut events = Vec::new();
         let report = agent.run(&task, cancel, &mut |e| {
             events.push(e);
@@ -458,13 +478,64 @@ fn unknown_tools_and_bad_inputs_get_error_results_and_results_return_together() 
     assert_eq!(results.iter().map(|r| r.0).collect::<Vec<_>>(), ["a", "b", "c"]);
     assert!(results[0].2 && results[0].1.contains("only tool is `codemode`"));
     assert!(results[1].2 && results[1].1.contains("string field `code`"));
-    assert!(!results[2].2 && results[2].1.ends_with("ran"));
+    // A turn runs all its calls or none: the valid call is not run beside the two the tool refused.
+    assert!(results[2].2 && results[2].1.contains("Not run"), "{}", results[2].1);
     // A refused tool use counts as a failed script.
-    assert_eq!((run.report.scripts, run.report.scripts_failed), (3, 2));
+    assert_eq!((run.report.scripts, run.report.scripts_failed), (3, 3));
     assert_eq!(
         events_of_scripts(&run),
-        [(1, None), (1, Some(false)), (2, None), (2, Some(false)), (3, None), (3, Some(true))]
+        [(1, None), (1, Some(false)), (2, None), (2, Some(false)), (3, None), (3, Some(false))]
     );
+}
+
+#[test]
+fn a_call_that_fails_the_tool_schema_stops_every_sibling_in_either_order() {
+    for bad in [json!({}), json!({"code": 5}), json!({"code": null}), json!({"cod": "1"})] {
+        for bad_first in [true, false] {
+            let h = Harness::new();
+            let good = tool_use("g", "codemode", json!({"code": "return 'ran'"}));
+            let bad = tool_use("b", "codemode", bad.clone());
+            let calls = if bad_first { vec![bad, good] } else { vec![good, bad] };
+            let run = h.run(vec![ok(response("", calls, StopReason::ToolUse, usage(10, 1))), ok(done("ok"))]);
+            let results = last_tool_results(&run.requests[1]);
+            assert_eq!(results.len(), 2);
+            for (id, content, is_error) in &results {
+                assert!(*is_error, "{id}: {content}");
+                assert!(!content.ends_with("ran"), "{id}: {content}");
+            }
+            let good_result = results.iter().find(|r| r.0 == "g").unwrap();
+            assert!(good_result.1.contains("Not run"), "{}", good_result.1);
+            assert_eq!((run.report.scripts, run.report.scripts_failed), (2, 2));
+        }
+    }
+}
+
+#[test]
+fn input_is_checked_against_the_advertised_schema_and_one_that_fails_stops_its_siblings() {
+    // The schema allows exactly one property, `code`, a string: another one, or none, or another type, fails it.
+    for bad in [
+        json!({"code": "return 43", "extra": true}),
+        json!({"extra": 1}),
+        json!({"code": "return 1", "additionalProperties": {}}),
+        json!({"code": ["return 1"]}),
+        json!({"code": {"a": 1}}),
+    ] {
+        for single in [true, false] {
+            let h = Harness::new();
+            let good = tool_use("g", "codemode", json!({"code": "return 'ran'"}));
+            let call = tool_use("b", "codemode", bad.clone());
+            let calls = if single { vec![call] } else { vec![call, good] };
+            let n = calls.len() as u32;
+            let run = h.run(vec![ok(response("", calls, StopReason::ToolUse, usage(10, 1))), ok(done("ok"))]);
+            let results = last_tool_results(&run.requests[1]);
+            assert_eq!(results.len(), n as usize);
+            for (id, content, is_error) in &results {
+                assert!(*is_error, "{id}: {content}");
+                assert!(!content.ends_with("ran") && !content.contains("43"), "{id}: {content}");
+            }
+            assert_eq!((run.report.scripts, run.report.scripts_failed), (n, n), "{bad:?}");
+        }
+    }
 }
 
 #[test]
@@ -512,8 +583,8 @@ fn refusal_max_tokens_provider_error_and_cut_off_script() {
     assert_eq!(r.report.final_text, "partial");
     assert!(r.report.error.unwrap().contains("model.max_tokens"));
 
-    let r = h.run(vec![Err(LlmError::Overloaded)]);
-    assert_eq!((r.report.exit, r.report.error.as_deref()), (Exit::Error, Some("API overloaded")));
+    let r = h.run(vec![Err(LlmError::Overloaded { status: 529 })]);
+    assert_eq!((r.report.exit, r.report.error.as_deref()), (Exit::Error, Some("API overloaded (HTTP 529)")));
 
     let r = h.run(vec![Err(LlmError::ToolInput("cut".into()))]);
     assert_eq!(r.report.exit, Exit::Error);
@@ -704,6 +775,7 @@ fn overlapping_tasks_clean_up_only_their_own_script_and_exec_output() {
     let provider = Fake {
         replies: Mutex::new([ok(script("a", code)), ok(script("b", read_back)), ok(done("ok"))].into()),
         seen: seen.clone(),
+        delta_chars: None,
     };
     let agent = Agent::new(Box::new(provider), Box::new(QuickJs));
     let task = Task { prompt: "outer", project_root: h.path(), config: &h.config, session: false };
@@ -711,7 +783,7 @@ fn overlapping_tasks_clean_up_only_their_own_script_and_exec_output() {
         if let Event::ScriptFinished { index: 1, ok: success, .. } = event {
             assert!(success);
             // Deterministically finish a second task between the first task's two scripts.
-            let inner = h.run(vec![ok(script("inner", code)), Err(LlmError::Overloaded)]);
+            let inner = h.run(vec![ok(script("inner", code)), Err(LlmError::Overloaded { status: 529 })]);
             assert_eq!(inner.report.exit, Exit::Error);
             assert_eq!(inner.report.scripts_failed, 0);
             assert_eq!(fs::read_to_string(&unrelated).unwrap(), "keep");
@@ -738,7 +810,7 @@ fn the_spill_directory_is_deleted_on_every_exit_path() {
     assert!(!spill_dirs(&h), "after done");
 
     let h = Harness::new();
-    let run = h.run(vec![ok(script("t1", BIG_OUTPUT)), Err(LlmError::Overloaded)]);
+    let run = h.run(vec![ok(script("t1", BIG_OUTPUT)), Err(LlmError::Overloaded { status: 529 })]);
     assert_eq!(run.report.exit, Exit::Error);
     assert!(!spill_dirs(&h), "after an error");
 
@@ -953,6 +1025,7 @@ fn a_cancelled_outcome_ends_the_task_with_exit_cancelled() {
     let provider = Fake {
         replies: Mutex::new(vec![ok(script("t1", "return 1")), ok(done("never"))].into()),
         seen: seen.clone(),
+        delta_chars: None,
     };
     let agent = Agent::new(Box::new(provider), Box::new(CancelledEngine));
     let task = Task { prompt: "p", project_root: h.path(), config: &h.config, session: false };
@@ -1083,6 +1156,218 @@ fn scripts_of_one_task_share_a_spill_allowance_that_resets_per_task() {
     assert!(note(&run, 1).contains("Full output: .ader/tmp/"), "{}", note(&run, 1));
 }
 
+/// A provider with its own price table: only `priced-model` has a price.
+struct Priced(Fake);
+
+impl Provider for Priced {
+    fn send(
+        &self,
+        req: &Request,
+        cancel: &AtomicBool,
+        on_event: &mut dyn FnMut(StreamEvent<'_>),
+    ) -> Result<Response, LlmError> {
+        self.0.send(req, cancel, on_event)
+    }
+
+    fn price(&self, model: &str, usage: &Usage) -> Option<f64> {
+        (model == "priced-model").then_some(usage.input as f64 * 0.001)
+    }
+}
+
+fn run_priced(model: &str, replies: Vec<Result<Response, LlmError>>) -> (Report, Vec<Value>) {
+    let h = Harness::new();
+    let mut config = h.config.clone();
+    config.model.use_ = format!("openai/{model}");
+    let fake = Fake { replies: Mutex::new(replies.into()), seen: Arc::default(), delta_chars: None };
+    let agent = Agent::new(Box::new(Priced(fake)), Box::new(QuickJs));
+    let task = Task { prompt: "do the task", project_root: h.path(), config: &config, session: true };
+    let report = agent.run(&task, &AtomicBool::new(false), &mut |_| {});
+    let lines = session_lines(&report);
+    (report, lines)
+}
+
+fn unknown(mut r: Response, known: ader_llm::UsageKnown, cost: Option<f64>) -> Result<Response, LlmError> {
+    r.known = known;
+    r.reported_cost_usd = cost;
+    Ok(r)
+}
+
+#[test]
+fn unreported_usage_is_null_in_the_log_and_unknown_in_the_report() {
+    let none = ader_llm::UsageKnown::NONE;
+    let (report, lines) = run_priced("local-model", vec![unknown(done("x"), none, None)]);
+    let assistant = lines.iter().find(|l| l["type"] == "assistant").unwrap();
+    assert_eq!(
+        assistant["usage"],
+        json!({"input": null, "output": null, "cache_read": null, "cache_write": null})
+    );
+    assert_eq!(assistant["cost_usd"], Value::Null);
+    assert_eq!(assistant["cache_hit_rate"], Value::Null);
+    let summary = lines.iter().find(|l| l["type"] == "summary").unwrap();
+    assert_eq!(summary["usage"]["input"], Value::Null);
+    assert_eq!(summary["cost_usd"], Value::Null);
+    assert_eq!(summary["cost_known"], false);
+    assert_eq!(report.usage_known, none);
+    assert_eq!((report.cost_usd, report.cache_hit_rate), (None, None));
+    assert_eq!(lines[0]["provider"], "openai");
+}
+
+#[test]
+fn cache_fields_the_provider_does_not_report_stay_null_while_the_rest_is_counted() {
+    // OpenAI style: tokens and cache reads, no cache writes.
+    let known = ader_llm::UsageKnown { input: true, output: true, cache_read: true, cache_write: false };
+    let u = Usage { input: 100, output: 10, cache_read: 900, cache_write: 0 };
+    let (report, lines) =
+        run_priced("local-model", vec![unknown(response("x", vec![], StopReason::EndTurn, u), known, None)]);
+    let assistant = lines.iter().find(|l| l["type"] == "assistant").unwrap();
+    assert_eq!(
+        assistant["usage"],
+        json!({"input": 100, "output": 10, "cache_read": 900, "cache_write": null})
+    );
+    assert!((assistant["cache_hit_rate"].as_f64().unwrap() - 0.9).abs() < 1e-9);
+    assert!((report.cache_hit_rate.unwrap() - 0.9).abs() < 1e-9);
+}
+
+/// As `Priced`, but its price cannot be bounded without the cache writes (a provider that reports
+/// and charges for them).
+struct PricedNeedingWrites(Priced);
+
+impl Provider for PricedNeedingWrites {
+    fn send(
+        &self,
+        req: &Request,
+        cancel: &AtomicBool,
+        on_event: &mut dyn FnMut(StreamEvent<'_>),
+    ) -> Result<Response, LlmError> {
+        self.0.send(req, cancel, on_event)
+    }
+
+    fn price(&self, model: &str, usage: &Usage) -> Option<f64> {
+        self.0.price(model, usage)
+    }
+
+    fn price_inputs(&self) -> ader_llm::UsageKnown {
+        ader_llm::UsageKnown { cache_read: false, ..ader_llm::UsageKnown::ALL }
+    }
+}
+
+#[test]
+fn a_price_needs_the_counts_it_cannot_be_bounded_without() {
+    let known = |input, output, cache_read, cache_write| ader_llm::UsageKnown {
+        input,
+        output,
+        cache_read,
+        cache_write,
+    };
+    // Absent cache counts are priced as no cache tokens (Anthropic's convention; for an
+    // OpenAI-compatible server the whole prompt is priced as uncached input): the call has a cost.
+    for k in [known(true, true, false, false), known(true, true, true, false), known(true, true, false, true)]
+    {
+        assert_eq!(
+            run_priced("priced-model", vec![unknown(done("x"), k, None)]).0.cost_usd,
+            Some(0.1),
+            "{k:?}"
+        );
+    }
+    // Input or output missing: the table price is unknown.
+    for k in [known(false, true, true, true), known(true, false, true, true)] {
+        assert_eq!(run_priced("priced-model", vec![unknown(done("x"), k, None)]).0.cost_usd, None, "{k:?}");
+    }
+    // A provider that cannot bound its price without the cache writes stays unknown without them.
+    let run = |k| {
+        let h = Harness::new();
+        let mut config = h.config.clone();
+        config.model.use_ = "openai/priced-model".into();
+        let fake = Fake {
+            replies: Mutex::new(vec![unknown(done("x"), k, None)].into()),
+            seen: Arc::default(),
+            delta_chars: None,
+        };
+        let agent = Agent::new(Box::new(PricedNeedingWrites(Priced(fake))), Box::new(QuickJs));
+        let task = Task { prompt: "go", project_root: h.path(), config: &config, session: true };
+        agent.run(&task, &AtomicBool::new(false), &mut |_| {}).cost_usd
+    };
+    assert_eq!(run(known(true, true, true, false)), None);
+    assert!(run(known(true, true, false, true)).is_some());
+}
+
+#[test]
+fn cost_comes_from_the_price_table_then_from_the_provider() {
+    // A reported cost never lowers the bill below the table price: the larger of the two is booked.
+    let (report, lines) =
+        run_priced("priced-model", vec![unknown(done("x"), ader_llm::UsageKnown::ALL, Some(0.01))]);
+    assert_eq!(report.cost_usd, Some(0.1));
+    assert_eq!(lines.iter().find(|l| l["type"] == "assistant").unwrap()["cost_usd"], 0.1);
+    let (report, _) =
+        run_priced("priced-model", vec![unknown(done("x"), ader_llm::UsageKnown::ALL, Some(9.0))]);
+    assert_eq!(report.cost_usd, Some(9.0));
+    // No table price: the reported cost, summed over the turns.
+    let replies = vec![
+        unknown(script("t1", "return 1"), ader_llm::UsageKnown::ALL, Some(0.25)),
+        unknown(done("x"), ader_llm::UsageKnown::ALL, Some(0.5)),
+    ];
+    let (report, lines) = run_priced("other-model", replies);
+    assert_eq!(report.cost_usd, Some(0.75));
+    assert_eq!(lines.iter().find(|l| l["type"] == "summary").unwrap()["cost_known"], true);
+    // One turn without a reported cost makes the total unknown rather than understated.
+    let replies = vec![
+        unknown(script("t1", "return 1"), ader_llm::UsageKnown::ALL, Some(0.25)),
+        unknown(done("x"), ader_llm::UsageKnown::ALL, None),
+    ];
+    assert_eq!(run_priced("other-model", replies).0.cost_usd, None);
+}
+
+fn haiku_call(tool: Option<&str>) -> Response {
+    let u = Usage { input: 60_000, output: 50, cache_read: 0, cache_write: 0 };
+    match tool {
+        Some(id) => {
+            response("", vec![tool_use(id, "codemode", json!({"code": "return 1"}))], StopReason::ToolUse, u)
+        }
+        None => response("end", vec![], StopReason::EndTurn, u),
+    }
+}
+
+#[test]
+fn the_task_cost_is_the_sum_of_the_calls_priced_one_by_one() {
+    // Haiku 5.5 prices a call up to a 100K-token prompt at $0.10 / $0.50 per million. Two calls of
+    // 60,000 input and 50 output tokens cost $0.006025 each; priced as one call of 120,000 prompt
+    // tokens they would fall into the $0.50 / $2.50 tier and cost $0.06025.
+    let h = Harness::new();
+    let run = h.run(vec![ok(haiku_call(Some("t1"))), ok(haiku_call(None))]);
+    let turn_costs: Vec<f64> = run
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Turn { cost_usd, .. } => *cost_usd,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(turn_costs.len(), 2);
+    assert!((turn_costs[0] - 0.006025).abs() < 1e-12, "{turn_costs:?}");
+    let total = run.report.cost_usd.unwrap();
+    assert!((total - 0.01205).abs() < 1e-12, "{total}");
+    let lines = session_lines(&run.report);
+    let summary = lines.iter().find(|l| l["type"] == "summary").unwrap();
+    assert!((summary["cost_usd"].as_f64().unwrap() - 0.01205).abs() < 1e-12);
+    assert_eq!((summary["calls"].clone(), summary["cost_unknown_calls"].clone()), (json!(2), json!(0)));
+    let per_call: Vec<f64> =
+        lines.iter().filter(|l| l["type"] == "assistant").map(|l| l["cost_usd"].as_f64().unwrap()).collect();
+    assert_eq!(per_call.len(), 2);
+}
+
+fn billed_error(usage: Usage, cost: Option<f64>) -> LlmError {
+    LlmError::Billed {
+        error: Box::new(LlmError::Stream("cut".into())),
+        billing: ader_llm::Billing {
+            usage,
+            known: ader_llm::UsageKnown::ALL,
+            reported_cost_usd: cost,
+            total_tokens: None,
+            cache_write_5m: 0,
+        },
+    }
+}
+
 /// `value` as JSON text with every object's keys in reverse order. Parsing it back gives the
 /// schema as a server that writes its keys in another order would send it. serde_json keeps
 /// parsed keys sorted unless its `preserve_order` feature is on somewhere in the build; the
@@ -1191,6 +1476,184 @@ impl ToolProvider for Echo {
     fn call(&self, tool: &ToolEntry, args: &Value, _ctx: &CallContext<'_>) -> Result<Value, HostError> {
         Ok(json!({"tool": tool.id(), "args": args}))
     }
+}
+
+#[test]
+fn a_billed_failed_call_has_its_own_record_and_cost() {
+    let h = Harness::new();
+    let failed = Usage { input: 1_000, output: 10, cache_read: 0, cache_write: 0 };
+    let run = h.run(vec![ok(haiku_call(Some("t1"))), Err(billed_error(failed, None))]);
+    assert_eq!(run.report.exit, Exit::Error);
+    let lines = session_lines(&run.report);
+    let record = lines.iter().find(|l| l["type"] == "failed_call").unwrap();
+    assert_eq!(record["usage"], json!({"input": 1000, "output": 10, "cache_read": 0, "cache_write": 0}));
+    // 1000 * 0.10 + 10 * 0.50 per million.
+    assert!((record["cost_usd"].as_f64().unwrap() - 0.000105).abs() < 1e-12, "{record}");
+    let summary = lines.iter().find(|l| l["type"] == "summary").unwrap();
+    assert_eq!(summary["calls"], 2);
+    assert!((summary["cost_usd"].as_f64().unwrap() - (0.006025 + 0.000105)).abs() < 1e-12);
+    assert_eq!(run.report.usage.input, 61_000);
+}
+
+#[test]
+fn a_billed_call_of_unknown_cost_makes_the_total_unknown_and_is_counted() {
+    let (report, lines) = run_priced(
+        "other-model",
+        vec![
+            unknown(script("t1", "return 1"), ader_llm::UsageKnown::ALL, Some(0.25)),
+            Err(billed_error(Usage { input: 5, output: 1, cache_read: 0, cache_write: 0 }, None)),
+        ],
+    );
+    assert_eq!(report.cost_usd, None);
+    let summary = lines.iter().find(|l| l["type"] == "summary").unwrap();
+    assert_eq!(
+        (summary["cost_known"].clone(), summary["cost_unknown_calls"].clone()),
+        (json!(false), json!(1))
+    );
+    assert_eq!(lines.iter().find(|l| l["type"] == "failed_call").unwrap()["cost_usd"], Value::Null);
+}
+
+#[test]
+fn unknown_usage_stops_before_the_next_script_and_keeps_the_measurements_null() {
+    let mut h = Harness::new();
+    h.config.budget.tokens = 1;
+    let none = ader_llm::UsageKnown::NONE;
+    // Four scripts are on offer; only the first call may happen, and no script may run.
+    let replies = (0..4).map(|i| unknown(script(&format!("t{i}"), "return 1"), none, None)).collect();
+    let run = h.run(replies);
+    assert_eq!(run.report.exit, Exit::BudgetExceeded);
+    assert_eq!((run.report.turns, run.report.scripts), (1, 0));
+    assert_eq!(run.requests.len(), 1);
+    let error = run.report.error.clone().unwrap();
+    assert!(error.contains("token usage is unknown") && error.contains("cannot be enforced"), "{error}");
+    let summary = session_lines(&run.report).into_iter().find(|l| l["type"] == "summary").unwrap();
+    assert_eq!(summary["usage"]["input"], Value::Null);
+    assert_eq!(
+        (summary["exit"].clone(), summary["unmetered_calls"].clone()),
+        (json!("budget_exceeded"), json!(1))
+    );
+    // A final answer needs no further call and is delivered.
+    let run = h.run(vec![unknown(done("fine"), none, None)]);
+    assert_eq!((run.report.exit, run.report.final_text.as_str()), (Exit::Ok, "fine"));
+}
+
+fn unmetered_attempt() -> ader_llm::Billing {
+    ader_llm::Billing {
+        usage: Usage::default(),
+        known: ader_llm::UsageKnown::NONE,
+        reported_cost_usd: None,
+        total_tokens: None,
+        cache_write_5m: 0,
+    }
+}
+
+#[test]
+fn an_unmetered_earlier_attempt_stops_the_task_before_its_tools_run() {
+    let mut h = Harness::new();
+    h.config.budget.tokens = 1_000_000;
+    let mut first = script("t1", "return 1");
+    first.earlier_attempts = vec![ader_llm::Billing::anthropic(usage(10, 1)), unmetered_attempt()];
+    let run = h.run(vec![ok(first), ok(done("x"))]);
+    assert_eq!(run.report.exit, Exit::BudgetExceeded);
+    assert_eq!((run.report.turns, run.report.scripts, run.requests.len()), (1, 0, 1));
+    let error = run.report.error.clone().unwrap();
+    assert!(error.contains("token usage is unknown"), "{error}");
+    // Everything billed stays booked: both attempts and the answered call.
+    let lines = session_lines(&run.report);
+    assert_eq!(lines.iter().filter(|l| l["type"] == "failed_call").count(), 2);
+    let summary = lines.iter().find(|l| l["type"] == "summary").unwrap();
+    assert_eq!(summary["unmetered_calls"], 1);
+    // A final answer is still delivered, and metered earlier attempts leave the run alone.
+    let mut answer = done("fine");
+    answer.earlier_attempts = vec![unmetered_attempt()];
+    let run = h.run(vec![ok(answer)]);
+    assert_eq!((run.report.exit, run.report.final_text.as_str()), (Exit::Ok, "fine"));
+    let mut metered = script("t1", "return 1");
+    metered.earlier_attempts = vec![ader_llm::Billing::anthropic(usage(10, 1))];
+    let run = h.run(vec![ok(metered), ok(done("x"))]);
+    assert_eq!((run.report.exit, run.report.scripts), (Exit::Ok, 1));
+}
+
+#[test]
+fn a_total_below_the_reported_parts_does_not_get_a_tool_turn_under_the_budget() {
+    let mut h = Harness::new();
+    h.config.budget.tokens = 75;
+    let known = ader_llm::UsageKnown { input: true, ..ader_llm::UsageKnown::NONE };
+    for total in [50, 0] {
+        let mut first = script("t1", "return 1");
+        first.usage = Usage { input: 100, ..Usage::default() };
+        first.total_tokens = Some(total);
+        let run = h.run(vec![unknown(first, known, None), ok(done("x"))]);
+        assert_eq!((run.report.exit, run.report.scripts), (Exit::BudgetExceeded, 0), "total {total}");
+    }
+}
+
+#[test]
+fn a_provider_total_counts_against_the_budget_when_the_parts_are_missing() {
+    let mut h = Harness::new();
+    h.config.budget.tokens = 100;
+    let mut first = script("t1", "return 1");
+    first.total_tokens = Some(150);
+    let run = h.run(vec![unknown(first, ader_llm::UsageKnown::NONE, None), ok(done("x"))]);
+    assert_eq!(run.report.exit, Exit::BudgetExceeded);
+    assert_eq!(run.report.scripts, 0);
+    let summary = session_lines(&run.report).into_iter().find(|l| l["type"] == "summary").unwrap();
+    assert_eq!(
+        (summary["tokens_used"].clone(), summary["budget_exceeded"].clone()),
+        (json!(150), json!(true))
+    );
+    // Under the limit the task goes on, and the usage fields stay null.
+    h.config.budget.tokens = 1000;
+    let mut first = script("t1", "return 1");
+    first.total_tokens = Some(150);
+    let run = h.run(vec![unknown(first, ader_llm::UsageKnown::NONE, None), ok(done("x"))]);
+    assert_eq!((run.report.exit, run.report.scripts), (Exit::Ok, 1));
+}
+
+#[test]
+fn billed_attempts_that_were_retried_are_booked_with_the_call() {
+    let h = Harness::new();
+    let mut answered = done("fine");
+    answered.earlier_attempts = vec![ader_llm::Billing::anthropic(usage(1000, 110)); 2];
+    let run = h.run(vec![ok(answered)]);
+    let lines = session_lines(&run.report);
+    assert_eq!(lines.iter().filter(|l| l["type"] == "failed_call").count(), 2);
+    let summary = lines.iter().find(|l| l["type"] == "summary").unwrap();
+    assert_eq!(summary["calls"], 3);
+    assert_eq!(summary["tokens_used"], 2220 + usage_total(&answered_usage()));
+    assert_eq!(run.report.usage.input, 2000 + answered_usage().input);
+}
+
+fn answered_usage() -> Usage {
+    done("x").usage
+}
+
+fn usage_total(u: &Usage) -> u64 {
+    u.input + u.output + u.cache_read + u.cache_write
+}
+
+#[test]
+fn billed_attempts_of_a_retryable_failure_that_use_up_the_budget_end_the_task_as_budget_exceeded() {
+    let mut h = Harness::new();
+    h.config.budget.tokens = 1500;
+    let attempt = ader_llm::Billing::anthropic(usage(1000, 110));
+    let failed = LlmError::Overloaded { status: 529 }.with_earlier(vec![attempt, attempt]);
+    let run = h.run(vec![Err(failed)]);
+    assert_eq!(run.report.exit, Exit::BudgetExceeded);
+    let lines = session_lines(&run.report);
+    assert_eq!(lines.iter().filter(|l| l["type"] == "failed_call").count(), 2);
+    let summary = lines.iter().find(|l| l["type"] == "summary").unwrap();
+    assert_eq!(summary["tokens_used"], 2220);
+}
+
+#[test]
+fn the_request_tells_the_provider_what_budget_is_left() {
+    let mut h = Harness::new();
+    h.config.budget.tokens = 5000;
+    let run = h.run(vec![ok(script("t1", "return 1")), ok(done("x"))]);
+    assert_eq!(run.requests[0].token_allowance, Some(5000));
+    let used = usage_total(&script("t1", "return 1").usage);
+    assert_eq!(run.requests[1].token_allowance, Some(5000 - used));
 }
 
 #[test]
@@ -1420,4 +1883,491 @@ fn a_secret_at_the_cut_of_a_plain_catalogs_text_never_reaches_the_prompt() {
     let prompt: String = run.requests[0].system.iter().map(|b| b.text.as_str()).collect();
     assert!(prompt.contains("xxxx[redacted]"), "the description is in the prompt");
     assert!(!prompt.contains("SECRET-TOK"), "a fragment of the secret reached the prompt");
+}
+
+const KEY_ACTIVE: &str = "sk-active-0123456789";
+const KEY_OTHER: &str = "or-other-9876543210";
+
+/// A harness whose redactor knows two provider credentials, as ader does when both are set.
+fn two_keys() -> Harness {
+    let mut h = Harness::new();
+    h.redactor = Some(Redactor::with_credentials([], [KEY_ACTIVE.to_owned(), KEY_OTHER.to_owned()]));
+    h
+}
+
+fn everything(run: &Run, h: &Harness) -> String {
+    let mut all = format!("{:?}{:?}", run.requests, run.events);
+    all += &format!("{:?}", run.report);
+    all += &fs::read_to_string(run.report.session_path.as_ref().unwrap()).unwrap();
+    if let Ok(audit) = fs::read_to_string(h.path().join(".ader/audit.jsonl")) {
+        all += &audit;
+    }
+    all
+}
+
+#[test]
+fn a_credential_in_the_user_prompt_never_reaches_the_provider_or_the_logs() {
+    let mut h = two_keys();
+    h.prompt = format!("use {KEY_ACTIVE} and also {KEY_OTHER} please");
+    let run = h.run(vec![ok(done("fine"))]);
+    let Message::User { text, .. } = &run.requests[0].messages[0] else { panic!("first message") };
+    assert_eq!(text, "use [redacted] and also [redacted] please");
+    let all = everything(&run, &h);
+    assert!(!all.contains(KEY_ACTIVE) && !all.contains(KEY_OTHER), "{all}");
+}
+
+#[test]
+fn a_tool_call_id_holding_a_credential_is_masked_the_same_way_in_the_call_and_its_result() {
+    let h = two_keys();
+    let id = format!("call_{KEY_OTHER}");
+    let run = h.run(vec![ok(script(&id, "return 1")), ok(done("done"))]);
+    assert_eq!(run.report.exit, Exit::Ok, "{:?}", run.report);
+    let sent = run.requests[1].messages.clone();
+    let call_id = sent
+        .iter()
+        .find_map(|m| match m {
+            Message::Assistant { blocks } => blocks.iter().find_map(|b| b["id"].as_str().map(str::to_owned)),
+            _ => None,
+        })
+        .expect("the replayed call");
+    let result_id = last_tool_results(&run.requests[1])[0].0.to_owned();
+    assert!(!call_id.contains(KEY_OTHER) && !result_id.contains(KEY_OTHER), "{call_id} {result_id}");
+    assert_eq!(call_id, result_id, "the provider must be able to pair the result with its call");
+    let all = everything(&run, &h);
+    assert!(!all.contains(KEY_OTHER), "{all}");
+}
+
+#[test]
+fn every_word_ader_writes_into_a_session_record_is_shorter_than_a_credential_can_be() {
+    // A credential is at least 16 bytes. The record types, field values that name a state and the
+    // exits are ader's own words; one that a credential could equal would be rewritten by masking.
+    let h = Harness::new();
+    let run = h.run(vec![
+        ok(script("t1", "return 1")),
+        ok(script("t2", "throw new Error('boom')")),
+        ok(done("done")),
+    ]);
+    let mut words = Vec::new();
+    for line in session_lines(&run.report) {
+        for key in ["type", "stop_reason", "exit", "engine"] {
+            words.extend(line[key].as_str().map(str::to_owned));
+        }
+        for block in line["blocks"].as_array().into_iter().flatten() {
+            words.extend(block["type"].as_str().map(str::to_owned));
+        }
+    }
+    words.extend([Exit::Ok, Exit::Error, Exit::BudgetExceeded, Exit::Cancelled].map(|e| e.name().to_owned()));
+    assert!(words.len() > 10, "{words:?}");
+    for word in words {
+        assert!(word.len() < ader_hooks::MIN_CREDENTIAL_BYTES, "{word}");
+    }
+}
+
+#[test]
+fn a_script_replayed_in_a_later_request_is_masked() {
+    let h = two_keys();
+    let code = format!("const k = '{KEY_OTHER}'; return 1");
+    let run = h.run(vec![ok(script("t1", &code)), ok(done("done"))]);
+    assert_eq!(run.report.exit, Exit::Ok, "{:?}", run.report);
+    for req in &run.requests {
+        let sent = format!("{:?}", req.messages);
+        assert!(!sent.contains(KEY_OTHER), "{sent}");
+    }
+    assert!(format!("{:?}", run.requests[1].messages).contains("[redacted]"));
+    let all = everything(&run, &h);
+    assert!(!all.contains(KEY_OTHER), "{all}");
+}
+
+#[test]
+fn streamed_text_and_the_final_answer_mask_a_key_split_across_deltas() {
+    let mut h = two_keys();
+    h.delta_chars = Some(3);
+    let text = format!("The key is {KEY_ACTIVE}, and {KEY_OTHER} too.");
+    let run = h.run(vec![ok(done(&text))]);
+    let deltas: Vec<&str> = run
+        .events
+        .iter()
+        .filter_map(|e| if let Event::TextDelta(t) = e { Some(t.as_str()) } else { None })
+        .collect();
+    assert_eq!(deltas.concat(), "The key is [redacted], and [redacted] too.");
+    for d in &deltas {
+        assert!(!d.contains("sk-active") && !d.contains("or-other"), "{d}");
+    }
+    assert_eq!(run.report.final_text, "The key is [redacted], and [redacted] too.");
+    let all = everything(&run, &h);
+    assert!(!all.contains(KEY_ACTIVE) && !all.contains(KEY_OTHER), "{all}");
+}
+
+#[test]
+fn a_provider_error_echoing_another_providers_key_is_masked_in_the_report_and_the_log() {
+    let h = two_keys();
+    let run = h.run(vec![Err(LlmError::Stream(format!("upstream said: bad token {KEY_OTHER}")))]);
+    assert_eq!(run.report.exit, Exit::Error);
+    let error = run.report.error.as_deref().unwrap();
+    assert!(error.contains("[redacted]") && !error.contains(KEY_OTHER), "{error}");
+    let all = everything(&run, &h);
+    assert!(!all.contains(KEY_OTHER), "{all}");
+}
+
+#[test]
+fn script_events_and_the_budget_text_are_masked() {
+    let mut h = two_keys();
+    h.config.budget.tokens = 50;
+    let code = format!("throw new Error('{KEY_OTHER}')");
+    let run = h.run(vec![ok(response(
+        &format!("last words {KEY_ACTIVE}"),
+        vec![tool_use("t1", "codemode", json!({ "code": code }))],
+        StopReason::ToolUse,
+        usage(100, 10),
+    ))]);
+    assert_eq!(run.report.exit, Exit::BudgetExceeded);
+    assert!(!run.report.final_text.contains(KEY_ACTIVE), "{}", run.report.final_text);
+    let all = everything(&run, &h);
+    assert!(!all.contains(KEY_ACTIVE) && !all.contains(KEY_OTHER), "{all}");
+    // A script that ran: its start, host calls and end events.
+    let h = two_keys();
+    let code = format!("await tools.fs.read({{ path: '{KEY_OTHER}.txt' }})");
+    let run = h.run(vec![ok(script("t1", &code)), ok(done("done"))]);
+    assert!(run.events.iter().any(|e| matches!(e, Event::ScriptFinished { .. })));
+    let all = everything(&run, &h);
+    assert!(!all.contains(KEY_OTHER), "{all}");
+}
+
+// ---- round 3: one rule at the sinks ----
+
+#[test]
+fn a_credential_in_the_model_id_or_an_allowed_path_reaches_no_request() {
+    let mut h = two_keys();
+    h.config.model.use_ = format!("anthropic/claude-{KEY_OTHER}");
+    h.config.allow.read = vec![format!("docs-{KEY_ACTIVE}")];
+    let run = h.run(vec![ok(done("fine"))]);
+    let sent = format!("{:?}", run.requests);
+    assert!(!sent.contains(KEY_ACTIVE) && !sent.contains(KEY_OTHER), "{sent}");
+    assert!(sent.contains("docs-[redacted]"), "the allowed path is still described: {sent}");
+    let all = everything(&run, &h);
+    assert!(!all.contains(KEY_ACTIVE) && !all.contains(KEY_OTHER), "{all}");
+}
+
+#[test]
+fn a_credential_used_as_a_tool_input_property_name_is_masked_in_the_replay_and_the_log() {
+    let h = two_keys();
+    let first = response(
+        "",
+        vec![tool_use("t1", "codemode", json!({"code": "return 1", KEY_OTHER: "payload"}))],
+        StopReason::ToolUse,
+        usage(100, 10),
+    );
+    let run = h.run(vec![ok(first), ok(done("done"))]);
+    let sent = format!("{:?}", run.requests);
+    assert!(!sent.contains(KEY_OTHER), "{sent}");
+    let all = everything(&run, &h);
+    assert!(!all.contains(KEY_OTHER), "{all}");
+}
+
+#[test]
+fn tool_call_ids_that_mask_to_the_same_text_stay_distinct_and_paired() {
+    let h = two_keys();
+    let first = response(
+        "",
+        vec![
+            tool_use(KEY_ACTIVE, "codemode", json!({"code": "return 1"})),
+            tool_use(KEY_OTHER, "codemode", json!({"code": "return 2"})),
+        ],
+        StopReason::ToolUse,
+        usage(100, 10),
+    );
+    let run = h.run(vec![ok(first), ok(done("done"))]);
+    for request in &run.requests[1..] {
+        let call_ids: Vec<String> = request
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::Assistant { blocks } => Some(blocks),
+                _ => None,
+            })
+            .flatten()
+            .filter(|b| b["type"] == "tool_use")
+            .map(|b| b["id"].as_str().unwrap().to_owned())
+            .collect();
+        let result_ids: Vec<String> =
+            last_tool_results(request).iter().map(|(id, ..)| (*id).to_owned()).collect();
+        assert_eq!(call_ids.len(), 2, "{call_ids:?}");
+        assert_ne!(call_ids[0], call_ids[1], "two calls, one id: {call_ids:?}");
+        assert_eq!(call_ids, result_ids);
+        assert!(
+            call_ids.iter().all(|id| !id.contains(KEY_ACTIVE) && !id.contains(KEY_OTHER)),
+            "{call_ids:?}"
+        );
+    }
+}
+
+#[test]
+fn protocol_words_are_never_masked_even_when_a_heuristic_secret_equals_one() {
+    let words = ["reasoning_details", "invalid_request_error", "authentication_error"];
+    let mut h = Harness::new();
+    h.redactor = Some(Redactor::with_credentials(words.map(str::to_owned), []));
+    let mut first = script("t1", "return 1");
+    first.blocks.push(json!({"type": "reasoning", "reasoning_details": [{"type": "reasoning.text", "text": "invalid_request_error"}]}));
+    let run = h.run(vec![ok(first), ok(done("done"))]);
+    let sent = format!("{:?}", run.requests[1].messages);
+    assert!(sent.contains("reasoning_details") && sent.contains("invalid_request_error"), "{sent}");
+    assert!(!sent.contains("[redacted]"), "{sent}");
+    // The call and its result still pair.
+    let result_id = last_tool_results(&run.requests[1])[0].0.to_owned();
+    assert_eq!(result_id, "t1");
+}
+
+/// The replayed types of both providers' hidden reasoning: Anthropic `redacted_thinking` and the OpenRouter
+/// detail `reasoning.encrypted` (and `.summary`) go back to the model as they came, whatever a secret is.
+#[test]
+fn replayed_reasoning_types_survive_a_secret_that_spells_them() {
+    let words = ["redacted_thinking", "reasoning.encrypted", "reasoning.summary", "anthropic-claude-v1"];
+    let mut h = Harness::new();
+    h.redactor = Some(Redactor::with_credentials(words.map(str::to_owned), []));
+    let mut first = script("t1", "return 1");
+    first.blocks.push(json!({"type": "redacted_thinking", "data": "AAAA-opaque"}));
+    first.blocks.push(json!({"type": "reasoning_details", "details": [
+        {"type": "reasoning.encrypted", "data": "BBBB", "format": "anthropic-claude-v1", "index": 0},
+        {"type": "reasoning.summary", "summary": "s", "index": 1}]}));
+    let run = h.run(vec![ok(first), ok(done("done"))]);
+    let sent = format!("{:?}", run.requests[1].messages);
+    for word in ["redacted_thinking", "reasoning.encrypted", "reasoning.summary", "anthropic-claude-v1"] {
+        assert!(sent.contains(word), "{word}: {sent}");
+    }
+    assert!(!sent.contains("[redacted]"), "{sent}");
+}
+
+/// Every file below `dir`, with its bytes.
+fn files_below(dir: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&d) else { continue };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if let Ok(bytes) = fs::read(&p) {
+                out.push((p, bytes));
+            }
+        }
+    }
+    out
+}
+
+type SpillCopy = (std::path::PathBuf, Vec<u8>);
+
+/// Copies the task's spill files whenever a request is sent: the task deletes them when it ends, so
+/// they can only be read while it runs.
+struct CapturesSpills {
+    inner: Fake,
+    spill_dir: std::path::PathBuf,
+    files: Arc<Mutex<Vec<SpillCopy>>>,
+}
+
+impl Provider for CapturesSpills {
+    fn send(
+        &self,
+        req: &Request,
+        cancel: &AtomicBool,
+        on_event: &mut dyn FnMut(StreamEvent<'_>),
+    ) -> Result<Response, LlmError> {
+        let mut files = self.files.lock().unwrap();
+        files.clear();
+        files.extend(files_below(&self.spill_dir));
+        drop(files);
+        self.inner.send(req, cancel, on_event)
+    }
+}
+
+#[test]
+fn the_spill_file_of_a_long_script_output_never_holds_a_credential() {
+    let h = two_keys();
+    // Longer than the output cap, with the key in the cut part and straddling a piece boundary.
+    let (head, tail) = KEY_OTHER.split_at(7);
+    let code = format!(
+        "text('a'.repeat(200000)); text('{KEY_ACTIVE}'); text('b'.repeat(1000) + '{head}' + '{tail}' + 'c'.repeat(100)); text('{KEY_OTHER}')"
+    );
+    let files = Arc::new(Mutex::new(Vec::new()));
+    let fake = Fake {
+        replies: Mutex::new(vec![ok(script("t1", &code)), ok(done("done"))].into()),
+        seen: Arc::default(),
+        delta_chars: None,
+    };
+    let provider =
+        CapturesSpills { inner: fake, spill_dir: h.path().join(".ader/tmp"), files: files.clone() };
+    let agent = Agent::new(Box::new(provider), Box::new(QuickJs)).with_redactor(h.redactor.clone().unwrap());
+    let task = Task { prompt: "go", project_root: h.path(), config: &h.config, session: true };
+    let report = agent.run(&task, &AtomicBool::new(false), &mut |_| {});
+    assert_eq!(report.exit, Exit::Ok, "{report:?}");
+    // The second request is sent after the script ran and before the task ended: the spill exists then.
+    let spilled = files.lock().unwrap().clone();
+    assert!(!spilled.is_empty(), "the output was expected to spill");
+    for (path, bytes) in &spilled {
+        let text = String::from_utf8_lossy(bytes);
+        assert!(!text.contains(KEY_ACTIVE) && !text.contains(KEY_OTHER), "{}", path.display());
+    }
+    assert!(spilled.iter().any(|(_, b)| String::from_utf8_lossy(b).contains("[redacted]")));
+}
+
+#[test]
+fn signed_thinking_blocks_go_back_with_identical_field_values_or_the_task_stops_before_the_request() {
+    let h = two_keys();
+    let signed = |text: &str| json!({"type": "thinking", "thinking": text, "signature": "EuYBCkQYAiJA-opaque-signature=="});
+    let redacted = json!({"type": "redacted_thinking", "data": "opaque-data-0123456789"});
+    // Nothing configured in them: both come back exactly as they were.
+    let mut first = script("t1", "return 1");
+    first.blocks.splice(0..0, [signed("plain reasoning"), redacted.clone()]);
+    let run = h.run(vec![ok(first), ok(done("done"))]);
+    assert_eq!(run.report.exit, Exit::Ok);
+    let Message::Assistant { blocks } = &run.requests[1].messages[1] else { panic!("no assistant message") };
+    assert_eq!(&blocks[..2], [signed("plain reasoning"), redacted]);
+    // A configured credential in the signed text cannot be masked without breaking the signature and
+    // cannot be sent: the task stops before the next request, and the credential is nowhere.
+    let mut first = script("t1", "return 1");
+    first.blocks.insert(0, signed(&format!("my key is {KEY_ACTIVE}")));
+    let run = h.run(vec![ok(first), ok(done("done"))]);
+    assert_eq!((run.report.exit, run.requests.len()), (Exit::Error, 1));
+    assert!(run.report.error.clone().unwrap().contains("signed"), "{:?}", run.report.error);
+    assert!(!format!("{:?}", run.requests).contains(KEY_ACTIVE));
+}
+
+#[test]
+fn provider_opaque_blocks_go_back_verbatim_or_the_task_stops_before_the_request() {
+    let h = two_keys();
+    let reasoning = json!({"type": "reasoning_content", "text": "plain reasoning"});
+    let extra =
+        json!({"type": "extra_content", "value": {"google": {"thought_signature": "sig-0123456789"}}});
+    let mut first = script("t1", "return 1");
+    first.blocks.splice(0..0, [reasoning.clone(), extra.clone()]);
+    first.blocks.iter_mut().find(|b| b["type"] == "tool_use").unwrap()["extra_content"] =
+        json!({"google": {"thought_signature": "call-sig-0123456789"}});
+    let run = h.run(vec![ok(first), ok(done("done"))]);
+    assert_eq!(run.report.exit, Exit::Ok);
+    let Message::Assistant { blocks } = &run.requests[1].messages[1] else { panic!("no assistant message") };
+    assert_eq!(&blocks[..2], [reasoning, extra]);
+    let call = blocks.iter().find(|b| b["type"] == "tool_use").unwrap();
+    assert_eq!(call["extra_content"], json!({"google": {"thought_signature": "call-sig-0123456789"}}));
+    // A credential inside any of them stops the task: it can be neither sent nor changed.
+    for place in 0..3 {
+        let mut first = script("t1", "return 1");
+        let secret = format!("key {KEY_ACTIVE}");
+        match place {
+            0 => first.blocks.insert(0, json!({"type": "reasoning_content", "text": secret})),
+            1 => first.blocks.insert(0, json!({"type": "extra_content", "value": {"k": secret}})),
+            _ => {
+                first.blocks.iter_mut().find(|b| b["type"] == "tool_use").unwrap()["extra_content"] =
+                    json!({"k": secret})
+            }
+        }
+        let run = h.run(vec![ok(first), ok(done("done"))]);
+        assert_eq!((run.report.exit, run.requests.len()), (Exit::Error, 1), "place {place}");
+        assert!(!format!("{:?}", run.requests).contains(KEY_ACTIVE), "place {place}");
+    }
+}
+
+#[test]
+fn a_turn_that_did_not_end_in_tool_use_runs_no_tool() {
+    let h = two_keys();
+    for stop in
+        [StopReason::Other("error".into()), StopReason::Other("<unrecognized>".into()), StopReason::PauseTurn]
+    {
+        let mut first = script("t1", "text('ran')");
+        first.stop_reason = stop.clone();
+        let run = h.run(vec![ok(first), ok(done("done"))]);
+        assert!(
+            !run.events.iter().any(|e| matches!(e, Event::ScriptFinished { .. })),
+            "{stop:?}: a script ran"
+        );
+    }
+}
+
+#[test]
+fn a_credential_in_openrouter_reasoning_details_stops_the_task_before_the_request() {
+    let h = two_keys();
+    let mut first = script("t1", "return 1");
+    first.blocks.insert(
+        0,
+        json!({"type": "reasoning_details", "details": [{"type": "reasoning.encrypted", "data": format!("blob {KEY_ACTIVE}")}]}),
+    );
+    let run = h.run(vec![ok(first), ok(done("done"))]);
+    assert_eq!((run.report.exit, run.requests.len()), (Exit::Error, 1));
+    assert!(!format!("{:?}", run.requests).contains(KEY_ACTIVE));
+    // Without a credential they go back as they were.
+    let mut first = script("t1", "return 1");
+    let details = json!({"type": "reasoning_details", "details": [{"type": "reasoning.encrypted", "data": "opaque-blob"}]});
+    first.blocks.insert(0, details.clone());
+    let run = h.run(vec![ok(first), ok(done("done"))]);
+    let Message::Assistant { blocks } = &run.requests[1].messages[1] else { panic!("no assistant message") };
+    assert_eq!(blocks[0], details);
+}
+
+// Round 18.
+
+#[test]
+fn a_credential_in_opaque_content_stops_the_task_when_the_response_arrives() {
+    let h = two_keys();
+    let secret = format!("key {KEY_ACTIVE}");
+    let places = [
+        json!({"type": "thinking", "thinking": secret.clone(), "signature": "sig"}),
+        json!({"type": "redacted_thinking", "data": secret.clone()}),
+        json!({"type": "reasoning_content", "text": secret.clone()}),
+        json!({"type": "reasoning", "text": secret.clone()}),
+        json!({"type": "compaction", "content": secret.clone(), "encrypted_content": null}),
+        json!({"type": "compaction", "content": "s", "encrypted_content": secret.clone()}),
+        json!({"type": "reasoning_details", "details": [{"data": secret.clone()}]}),
+        json!({"type": "extra_content", "value": {"k": secret.clone()}}),
+    ];
+    for (place, block) in places.iter().enumerate() {
+        // A turn with a tool: nothing of it runs, and no further request is made.
+        let mut first = script("t1", "text('ran')");
+        first.blocks.insert(0, block.clone());
+        let run = h.run(vec![ok(first), ok(done("done"))]);
+        assert_eq!((run.report.exit, run.requests.len()), (Exit::Error, 1), "tool turn, place {place}");
+        assert!(
+            !run.events
+                .iter()
+                .any(|e| matches!(e, Event::ScriptFinished { .. } | Event::ScriptStarted { .. })),
+            "tool turn, place {place}: a script ran"
+        );
+        // A final answer is not success either.
+        let mut last = done("all done");
+        last.blocks.insert(0, block.clone());
+        let run = h.run(vec![ok(last)]);
+        assert_eq!(run.report.exit, Exit::Error, "final turn, place {place}");
+        assert!(!run.report.final_text.contains("all done"), "final turn, place {place}");
+    }
+    // The extra content of a call is opaque too.
+    let mut first = script("t1", "text('ran')");
+    first.blocks.iter_mut().find(|b| b["type"] == "tool_use").unwrap()["extra_content"] =
+        json!({"k": secret});
+    let run = h.run(vec![ok(first), ok(done("done"))]);
+    assert_eq!((run.report.exit, run.requests.len()), (Exit::Error, 1));
+    assert!(!run
+        .events
+        .iter()
+        .any(|e| matches!(e, Event::ScriptFinished { .. } | Event::ScriptStarted { .. })));
+    // Nothing configured in them: the turn runs as before.
+    let mut first = script("t1", "return 1");
+    first.blocks.insert(0, json!({"type": "reasoning_content", "text": "plain"}));
+    assert_eq!(h.run(vec![ok(first), ok(done("done"))]).report.exit, Exit::Ok);
+}
+
+// Round 20.
+
+#[test]
+fn a_credential_only_in_reasoning_beside_reasoning_details_stops_the_task() {
+    let h = two_keys();
+    let mut first = script("t1", "text('ran')");
+    first.blocks.insert(0, json!({"type": "reasoning", "text": format!("key {KEY_ACTIVE}")}));
+    first.blocks.insert(
+        0,
+        json!({"type": "reasoning_details", "details": [{"type": "reasoning.text", "text": "unrelated"}]}),
+    );
+    let run = h.run(vec![ok(first), ok(done("done"))]);
+    assert_eq!((run.report.exit, run.requests.len()), (Exit::Error, 1));
+    assert!(!run
+        .events
+        .iter()
+        .any(|e| matches!(e, Event::ScriptFinished { .. } | Event::ScriptStarted { .. })));
 }

@@ -90,24 +90,24 @@ fn a_name_that_normalizes_to_a_secret_is_refused_in_every_entry_point() {
     builder.add_namespace(NamespaceInfo::new(&["dummy-marker-999"]));
     assert_eq!(builder.build_with(&redactor).unwrap_err(), CatalogError::Secret);
     // A clash number can complete a secret too.
-    let numbered = Redactor::new(["same_name_2".to_owned()]);
-    let entries = vec![tool(&["m"], "same-name"), tool(&["m"], "same_name")];
+    let numbered = Redactor::new(["a_long_tool_name_2".to_owned()]);
+    let entries = vec![tool(&["m"], "a-long-tool-name"), tool(&["m"], "a_long_tool_name")];
     assert_eq!(build(&numbered, entries).unwrap_err(), CatalogError::Secret);
 }
 
 #[test]
 fn numeric_literals_and_pieces_that_form_a_secret_are_not_rendered() {
-    let redactor = Redactor::new(["123456789".to_owned(), "[12345,6789]".to_owned()]);
+    let redactor = Redactor::new(["1234567890123456".to_owned(), "[12345678,9012345]".to_owned()]);
     let schema = json!({"type": "object", "properties": {
-        "a": {"type": "integer", "default": 123456789, "minimum": 123456789},
-        "b": {"enum": [123456789, 5, true, null]},
-        "c": {"const": [12345, 6789]},
+        "a": {"type": "integer", "default": 1234567890123456_i64, "minimum": 1234567890123456_i64},
+        "b": {"enum": [1234567890123456_i64, 5, true, null]},
+        "c": {"const": [12345678, 9012345]},
     }});
     let catalog = build(&redactor, vec![tool(&["m"], "t").input_schema(schema)]).unwrap();
     let shown = catalog.declarations(100_000) + &catalog.api(&[json!("m.t")]).unwrap();
-    assert!(!shown.contains("123456789") && !shown.contains("[12345,6789]"), "{shown}");
+    assert!(!shown.contains("1234567890123456") && !shown.contains("[12345678,9012345]"), "{shown}");
     assert!(shown.contains("[redacted]"), "{shown}");
-    assert!(!format!("{:?}", catalog.entries()).contains("123456789"));
+    assert!(!format!("{:?}", catalog.entries()).contains("1234567890123456"));
 }
 
 #[test]
@@ -155,26 +155,34 @@ impl ToolProvider for Big {
 
 #[test]
 fn a_descriptor_whose_prefix_is_a_secret_is_refused_and_the_tool_does_not_run() {
-    static DESC: [TruncateField<'static>; 1] = [TruncateField { field: "text", prefix: "secretpx" }];
-    let redactor = Redactor::new(["secretpx".to_owned()]);
+    static DESC: [TruncateField<'static>; 1] =
+        [TruncateField { field: "text", prefix: "secretpx-01234567890123456" }];
+    let redactor = Redactor::new(["secretpx-01234567890123456".to_owned()]);
     let provider = Arc::new(Big { ran: AtomicUsize::new(0), key: "text", truncate: &DESC });
     let (dir, host) = host_for(vec![tool(&["m"], "t")], &redactor, provider.clone(), 1);
     let err = call(&host, "m.t", json!({})).unwrap_err();
     assert!(err.message.contains("invalid truncation field"), "{}", err.message);
     assert_eq!(provider.ran.load(Ordering::SeqCst), 0);
-    assert!(!fs::read_to_string(dir.path().join(".ader/audit.jsonl")).unwrap().contains("secretpx"));
+    assert!(!fs::read_to_string(dir.path().join(".ader/audit.jsonl"))
+        .unwrap()
+        .contains("secretpx-01234567890123456"));
     assert_eq!(audit(dir.path()).len(), 1);
 }
 
 #[test]
 fn a_truncation_field_named_after_a_secret_is_still_cut_for_the_script() {
-    static DESC: [TruncateField<'static>; 1] = [TruncateField { field: "key-topsecret-value", prefix: "" }];
-    let redactor = Redactor::new(["topsecret-value".to_owned()]);
-    let provider = Arc::new(Big { ran: AtomicUsize::new(0), key: "key-topsecret-value", truncate: &DESC });
+    static DESC: [TruncateField<'static>; 1] =
+        [TruncateField { field: "key-topsecret-value-01234567890123456", prefix: "" }];
+    let redactor = Redactor::new(["topsecret-value-01234567890123456".to_owned()]);
+    let provider = Arc::new(Big {
+        ran: AtomicUsize::new(0),
+        key: "key-topsecret-value-01234567890123456",
+        truncate: &DESC,
+    });
     let (_dir, host) = host_for(vec![tool(&["m"], "t")], &redactor, provider, 1);
     let result = call(&host, "m.t", json!({})).unwrap();
     let text = result.to_string();
-    assert!(text.len() < 4096 && !text.contains("topsecret-value"), "{} bytes", text.len());
+    assert!(text.len() < 4096 && !text.contains("topsecret-value-01234567890123456"), "{} bytes", text.len());
     assert_eq!(result["truncated"], true);
 }
 
@@ -347,10 +355,10 @@ fn a_provider_panic_in_any_step_is_audited_generic_and_disables_the_provider() {
 
 #[test]
 fn schema_keys_that_collide_once_redacted_are_refused_without_naming_them() {
-    let redactor = Redactor::new(["supersecret-1".to_owned()]);
+    let redactor = Redactor::new(["supersecret-1-01234567890123456".to_owned()]);
     for props in [
-        json!({"supersecret-1": {"type": "string"}, "[redacted]": {"type": "number"}}),
-        json!({"a-supersecret-1": {"type": "string"}, "a-[redacted]": {"type": "number"}}),
+        json!({"supersecret-1-01234567890123456": {"type": "string"}, "[redacted]": {"type": "number"}}),
+        json!({"a-supersecret-1-01234567890123456": {"type": "string"}, "a-[redacted]": {"type": "number"}}),
     ] {
         let schema = json!({"type": "object", "properties": props});
         let err = build(&redactor, vec![tool(&["m"], "t").input_schema(schema)]).unwrap_err();
@@ -358,7 +366,8 @@ fn schema_keys_that_collide_once_redacted_are_refused_without_naming_them() {
         assert!(!err.to_string().contains("supersecret") && !err.to_string().contains("redacted]"));
     }
     // One secret-named key alone is renamed, not refused.
-    let schema = json!({"type": "object", "properties": {"supersecret-1": {"type": "string"}}});
+    let schema =
+        json!({"type": "object", "properties": {"supersecret-1-01234567890123456": {"type": "string"}}});
     assert!(build(&redactor, vec![tool(&["m"], "t").input_schema(schema)]).is_ok());
 }
 

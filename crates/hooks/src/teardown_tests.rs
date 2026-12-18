@@ -474,7 +474,8 @@ fn a_task_directory_that_cannot_be_reached_by_name_is_reported() {
 
 #[test]
 fn a_secret_spanning_two_path_components_is_hidden_at_every_split() {
-    let secret = "qjzxqjzxqjzx";
+    let secret = "qjzx".repeat(5);
+    let secret = secret.as_str();
     for split in 2..=secret.len() - 2 {
         let dir = tempfile::tempdir().unwrap();
         let log = AuditLog::new(dir.path());

@@ -48,6 +48,7 @@ fn an_oversized_reply_is_not_copied_whole_on_its_way_to_the_cap() {
         spill_dir: dir.path().to_path_buf(),
         spill_dir_fd: None,
         spill_bytes: 0,
+        spill_mask: None,
         concurrent_calls: 1,
         max_reply_bytes: 1024,
         max_pending_reply_bytes: 64 << 20,

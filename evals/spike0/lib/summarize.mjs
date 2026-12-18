@@ -6,7 +6,7 @@ const rows = [];
 for (const f of process.argv.slice(2)) {
   const model = (readFileSync(f.replace(/results\.tsv$/, "meta.txt"), "utf8").match(/model=(\S+)/) ?? [])[1] ?? "?";
   const src = existsSync(f + ".rescored") ? f + ".rescored" : f;
-  const [head, ...lines] = readFileSync(src, "utf8").trim().split("\n");
+  const [head, ...lines] = readFileSync(src, "utf8").replace(/\n+$/, "").split("\n");
   const cols = head.split("\t");
   for (const l of lines) {
     const v = l.split("\t"); if (v.length < cols.length) continue;
@@ -18,9 +18,12 @@ const med = (xs) => { const s = [...xs].sort((a, b) => a - b); return s.length ?
 const group = (keyf) => { const m = new Map(); for (const r of rows) { const k = keyf(r); if (!m.has(k)) m.set(k, []); m.get(k).push(r); } return m; };
 const line = (k, rs) => {
   const pass = rs.filter((r) => r.pass === "PASS").length;
+  // An empty cell is a count or cost the provider did not report: unknown ("-"), never 0.
+  const all = (cols) => rs.every((r) => cols.every((c) => /^\d+$/.test(r[c])));
   const tok = rs.map((r) => num(r.input) + num(r.cache_read) + num(r.output));
+  const costs = rs.every((r) => /^[\d.e-]+$/.test(r.cost_usd)) ? rs.reduce((a, r) => a + num(r.cost_usd), 0).toFixed(4) : "-";
   const ans = rs.filter((r) => r.pass === "PASS" || r.pass === "SCRATCH").length;
-  return `| ${k} | ${pass}/${rs.length} | ${ans}/${rs.length} | ${med(rs.map((r) => num(r.wall_s))).toFixed(1)} | ${med(rs.map((r) => num(r.turns)))} | ${Math.round(med(tok))} | ${Math.round(med(rs.map((r) => num(r.output))))} | ${rs.reduce((a, r) => a + num(r.cost_usd), 0).toFixed(4)} | ${rs.reduce((a, r) => a + num(r.codemode_failed), 0)} |`;
+  return `| ${k} | ${pass}/${rs.length} | ${ans}/${rs.length} | ${med(rs.map((r) => num(r.wall_s))).toFixed(1)} | ${med(rs.map((r) => num(r.turns)))} | ${all(["input", "cache_read", "output"]) ? Math.round(med(tok)) : "-"} | ${all(["output"]) ? Math.round(med(rs.map((r) => num(r.output)))) : "-"} | ${costs} | ${rs.reduce((a, r) => a + num(r.codemode_failed), 0)} |`;
 };
 const H = "| | pass | answer ok | wall s (median) | turns (median) | tokens in+cache+out (median) | output tokens (median) | cost USD (sum) | failed scripts |\n|---|---|---|---|---|---|---|---|---|";
 console.log("### Per model and mode\n\n" + H);
@@ -33,7 +36,7 @@ const cache = [];
 for (const f of process.argv.slice(2)) {
   const c = f.replace(/results\.tsv$/, "cache.tsv"); if (!existsSync(c)) continue;
   const model = rows.find((r) => r.src === f)?.model ?? "?";
-  const [head, ...lines] = readFileSync(c, "utf8").trim().split("\n"); const cols = head.split("\t");
+  const [head, ...lines] = readFileSync(c, "utf8").replace(/\n+$/, "").split("\n"); const cols = head.split("\t");
   for (const l of lines) { const v = l.split("\t"); if (v.length >= 4) cache.push({ ...Object.fromEntries(cols.map((k, i) => [k, v[i]])), model }); }
 }
 if (cache.length) {

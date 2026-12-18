@@ -80,9 +80,9 @@ fn a_missing_credential_names_the_variables() {
 #[test]
 fn another_provider_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
-    let out = ader(dir.path()).args(["-p", "task", "--model", "openai/gpt"]).output().unwrap();
+    let out = ader(dir.path()).args(["-p", "task", "--model", "bogus/gpt"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr(&out).contains("unknown provider `openai`"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("unknown provider `bogus`"), "{}", stderr(&out));
 }
 
 type Reply = (u16, String, Vec<u8>);
@@ -139,7 +139,8 @@ fn sse(events: &[Value]) -> Reply {
 
 fn start(input: u64) -> Value {
     json!({"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant",
-        "model": "claude-haiku-5-5", "content": [], "usage": {"input_tokens": input, "output_tokens": 1}}})
+        "model": "claude-haiku-5-5", "content": [], "usage": {"input_tokens": input, "output_tokens": 1,
+            "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}})
 }
 
 fn end(stop: &str, output: u64) -> [Value; 2] {
@@ -429,6 +430,196 @@ fn sigterm_keeps_exiting_130() {
     assert_clean_shutdown(&out, &session, dir.path());
 }
 
+fn chat(events: &[Value]) -> Reply {
+    let mut text: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+    text.push_str("data: [DONE]\n\n");
+    (200, "text/event-stream".into(), text.into_bytes())
+}
+
+fn chat_chunk(delta: Value, finish: Option<&str>) -> Value {
+    json!({"id": "chatcmpl-1", "model": "x", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+}
+
+/// A turn in which the model calls `codemode` with `arguments` (raw text, split in two
+/// fragments), reported with OpenRouter-style usage.
+fn chat_script(arguments: &str, prompt: u64) -> Reply {
+    let (a, b) = arguments.split_at(arguments.len() / 2);
+    let fragment = |id: Option<&str>, args: &str| {
+        let mut call = json!({"index": 0, "function": {"arguments": args}});
+        if let Some(id) = id {
+            call["id"] = json!(id);
+            call["function"]["name"] = json!("codemode");
+        }
+        json!({"tool_calls": [call]})
+    };
+    chat(&[
+        chat_chunk(fragment(Some("call_1"), a), None),
+        chat_chunk(fragment(None, b), None),
+        chat_chunk(json!({}), Some("tool_calls")),
+        json!({"id": "chatcmpl-1", "choices": [], "usage": {"prompt_tokens": prompt, "completion_tokens": 20,
+            "cost": 0.001, "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 50}}}),
+    ])
+}
+
+fn chat_text(text: &str, prompt: u64, cached: u64) -> Reply {
+    chat(&[
+        chat_chunk(json!({"content": text}), None),
+        chat_chunk(json!({}), Some("stop")),
+        json!({"id": "chatcmpl-1", "choices": [], "usage": {"prompt_tokens": prompt, "completion_tokens": 7,
+            "cost": 0.002, "prompt_tokens_details": {"cached_tokens": cached, "cache_write_tokens": 0}}}),
+    ])
+}
+
+fn with_openrouter(dir: &Path, mock: &Mock) -> Command {
+    let mut cmd = ader(dir);
+    cmd.env("OPENROUTER_BASE_URL", &mock.url).env("OPENROUTER_API_KEY", KEY);
+    cmd
+}
+
+fn session_lines(dir: &Path) -> Vec<Value> {
+    let sessions = dir.join(".ader/sessions");
+    let file = fs::read_dir(sessions).unwrap().next().unwrap().unwrap().path();
+    fs::read_to_string(file).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+
+#[test]
+fn end_to_end_with_an_openai_compatible_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let code = "await tools.fs.write({ path: 'out.txt', content: 'written' }); return 'ok'";
+    let api =
+        mock(vec![chat_script(&json!({"code": code}).to_string(), 150), chat_text("All done.", 220, 150)]);
+    let out = with_openrouter(dir.path(), &api)
+        .args(["-p", "write out.txt", "--model", "openrouter/vendor/some-model", "--effort", "high"])
+        .output()
+        .unwrap();
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "All done.\n");
+    assert_eq!(fs::read_to_string(dir.path().join("out.txt")).unwrap(), "written");
+    // input = prompt - cached - written: 100 + 70, cache read 150, write 50, output 27.
+    let summary = stderr(&out).lines().last().unwrap().to_owned();
+    for needle in ["2 turns", "input 170", "cache read 150", "cache write 50", "output 27", "cost $0.0030"] {
+        assert!(summary.contains(needle), "missing `{needle}` in: {summary}");
+    }
+
+    let bodies = api.bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 2);
+    // The model name is the part after `openrouter/`; one tool; effort in OpenRouter's form.
+    assert_eq!(bodies[0]["model"], "vendor/some-model");
+    assert_eq!(bodies[0]["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(bodies[0]["tools"][0]["function"]["name"], "codemode");
+    assert_eq!(bodies[0]["reasoning"], json!({"effort": "high"}));
+    assert_eq!(bodies[0]["stream_options"], json!({"include_usage": true}));
+    // The second request replays the call and answers it under the same id.
+    let msgs = bodies[1]["messages"].as_array().unwrap();
+    let roles: Vec<&str> = msgs.iter().map(|m| m["role"].as_str().unwrap()).collect();
+    assert_eq!(roles, ["system", "user", "assistant", "tool"]);
+    assert_eq!(msgs[2]["tool_calls"][0]["id"], "call_1");
+    assert_eq!(msgs[3]["tool_call_id"], "call_1");
+    assert_eq!(&bodies[0]["messages"].as_array().unwrap()[..2], &msgs[..2]);
+
+    let lines = session_lines(dir.path());
+    assert_eq!(lines[0]["provider"], "openrouter");
+    assert_eq!(lines[0]["model"], "vendor/some-model");
+    let turns: Vec<&Value> = lines.iter().filter(|l| l["type"] == "assistant").collect();
+    assert_eq!(turns[0]["usage"], json!({"input": 100, "output": 20, "cache_read": 0, "cache_write": 50}));
+    assert_eq!(turns[1]["usage"], json!({"input": 70, "output": 7, "cache_read": 150, "cache_write": 0}));
+    assert_eq!(turns[0]["cost_usd"], 0.001);
+    assert_eq!(turns[0]["prefix_hash"], turns[1]["prefix_hash"]);
+}
+
+#[test]
+fn malformed_arguments_reach_the_model_as_a_failed_script() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = mock(vec![chat_script("{\"code\": \"return 1", 100), chat_text("Sorry.", 120, 0)]);
+    let out =
+        with_openrouter(dir.path(), &api).args(["-p", "go", "--model", "openrouter/a/b"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stderr(&out).contains("script 1 failed"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("1 scripts (1 failed)"), "{}", stderr(&out));
+    let bodies = api.bodies.lock().unwrap();
+    let tool = &bodies[1]["messages"].as_array().unwrap()[3];
+    assert_eq!(tool["role"], "tool");
+    assert_eq!(tool["tool_call_id"], "call_1");
+    let content = tool["content"].as_str().unwrap();
+    assert!(content.contains("not valid JSON") && content.contains("return 1"), "{content}");
+}
+
+#[test]
+fn missing_usage_is_shown_as_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let api =
+        mock(vec![chat(&[chat_chunk(json!({"content": "hi"}), None), chat_chunk(json!({}), Some("stop"))])]);
+    let out = ader(dir.path())
+        .env("OPENAI_COMPAT_BASE_URL", &api.url)
+        .args(["-p", "go", "--model", "openai-compat/local"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let summary = stderr(&out).lines().last().unwrap().to_owned();
+    assert!(summary.contains("input ? cache read ? cache write ? output ?"), "{summary}");
+    assert!(!summary.contains("cost $"), "{summary}");
+    let turn = session_lines(dir.path()).into_iter().find(|l| l["type"] == "assistant").unwrap();
+    assert_eq!(
+        turn["usage"],
+        json!({"input": null, "output": null, "cache_read": null, "cache_write": null})
+    );
+}
+
+#[test]
+fn credentials_come_from_the_environment_of_the_chosen_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    for (model, var) in [
+        ("openai/gpt-4o", "OPENAI_API_KEY"),
+        ("openrouter/a/b", "OPENROUTER_API_KEY"),
+        ("openai-compat/m", "OPENAI_COMPAT_BASE_URL"),
+    ] {
+        // Another provider's key must not be picked up.
+        let out = ader(dir.path())
+            .env("ANTHROPIC_API_KEY", KEY)
+            .args(["-p", "task", "--model", model])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{model}");
+        assert!(stderr(&out).contains(var), "{model}: {}", stderr(&out));
+    }
+}
+
+#[test]
+fn a_base_url_in_ader_toml_is_not_a_setting() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("ader.toml"), "[model]\nbase_url = \"http://127.0.0.1:1\"\n").unwrap();
+    let out = ader(dir.path()).args(["-p", "task"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("base_url"), "{}", stderr(&out));
+}
+
+#[test]
+fn a_provider_error_echoing_the_key_does_not_reach_stderr_or_the_session_log() {
+    let spaced = format!(" {KEY}\n");
+    let body = |what: &str| format!("{{\"error\":{{\"message\":\"{what} Authorization: Bearer {KEY}\"}}}}");
+    for (status, model, key_var, base_var) in [
+        (401, "openai/gpt-4o-mini", "OPENAI_API_KEY", "OPENAI_BASE_URL"),
+        (400, "openrouter/a/b", "OPENROUTER_API_KEY", "OPENROUTER_BASE_URL"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let api = mock(vec![(status, "application/json".into(), body("bad").into_bytes())]);
+        let out = ader(dir.path())
+            .env(base_var, &api.url)
+            .env(key_var, &spaced)
+            .args(["-p", "task", "--model", model])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{model}");
+        let mut everything = stderr(&out) + &stdout(&out);
+        for entry in fs::read_dir(dir.path().join(".ader/sessions")).unwrap() {
+            everything += &fs::read_to_string(entry.unwrap().path()).unwrap();
+        }
+        assert!(!everything.contains(KEY), "{model}: {everything}");
+        assert!(everything.contains("[redacted]"), "{model}: {everything}");
+    }
+}
+
 fn events(out: &Output) -> Vec<Value> {
     stdout(out)
         .lines()
@@ -456,7 +647,7 @@ fn json_mode_streams_one_versioned_event_per_line_and_nothing_else_on_stdout() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
 
     let all = events(&out);
-    assert!(all.iter().all(|e| e["v"] == 1 && e["time"].is_string()), "{all:?}");
+    assert!(all.iter().all(|e| e["v"] == 2 && e["time"].is_string()), "{all:?}");
     let kinds = types(&all);
     assert_eq!(kinds.first(), Some(&"task_start"), "{kinds:?}");
     assert_eq!(kinds.last(), Some(&"task_end"), "{kinds:?}");
@@ -702,7 +893,7 @@ fn rpc_runs_a_prompt_streams_tagged_events_and_answers_get_state() {
     let end = rpc.until("task_end", |v| v["type"] == "task_end");
     assert_eq!((end["id"].as_str(), end["exit_code"].as_i64()), (Some("p1"), Some(0)));
     let events: Vec<&Value> = rpc.seen.iter().filter(|v| v["type"] != "response").collect();
-    assert!(events.iter().all(|e| e["id"] == "p1" && e["v"] == 1), "{events:?}");
+    assert!(events.iter().all(|e| e["id"] == "p1" && e["v"] == 2), "{events:?}");
     assert_eq!(events[0]["type"], "task_start");
     assert!(events.iter().any(|e| e["type"] == "final_answer" && e["text"] == "first"));
 
@@ -1259,6 +1450,483 @@ fn a_last_command_without_a_line_end_is_answered_when_stdin_is_already_closed() 
     }
 }
 
+/// Runs one text turn against an openai-compat mock whose final chunk carries `usage` (none when
+/// null) and returns the `turn` and `task_end` usage of `--mode json` plus the session's usage.
+fn usage_of_a_compat_run(usage: Value) -> (Value, Value, Value) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut chunks = vec![chat_chunk(json!({"content": "hi"}), None), chat_chunk(json!({}), Some("stop"))];
+    if !usage.is_null() {
+        chunks.push(json!({"id": "chatcmpl-1", "choices": [], "usage": usage}));
+    }
+    let api = mock(vec![chat(&chunks)]);
+    let out = ader(dir.path())
+        .env("OPENAI_COMPAT_BASE_URL", &api.url)
+        .args(["--mode", "json", "-p", "go", "--model", "openai-compat/local"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let all = events(&out);
+    let turn = all.iter().find(|e| e["type"] == "turn").unwrap()["usage"].clone();
+    let end = all.iter().find(|e| e["type"] == "task_end").unwrap()["usage"].clone();
+    let logged =
+        session_lines(dir.path()).into_iter().find(|l| l["type"] == "assistant").unwrap()["usage"].clone();
+    (turn, end, logged)
+}
+
+#[test]
+fn json_events_keep_unknown_usage_null_and_measured_zero_zero() {
+    // OpenAI shape: no cache writes are reported, the cached count is measured (0).
+    let (turn, end, logged) = usage_of_a_compat_run(
+        json!({"prompt_tokens": 100, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 0}}),
+    );
+    let want = json!({"input": 100, "output": 5, "cache_read": 0, "cache_write": null});
+    assert_eq!((&turn, &end, &logged), (&want, &want, &want));
+
+    // No usage at all, and a total without the split: nothing is known.
+    let none = json!({"input": null, "output": null, "cache_read": null, "cache_write": null});
+    for usage in [Value::Null, json!({"total_tokens": 120})] {
+        let (turn, end, logged) = usage_of_a_compat_run(usage.clone());
+        assert_eq!((&turn, &end, &logged), (&none, &none, &none), "{usage}");
+    }
+}
+
+/// Everything ader wrote or sent in a run: stdout, stderr, the requests and the session logs.
+fn everything_of(out: &Output, dir: &Path, api: &Mock) -> String {
+    let mut all = stdout(out) + &stderr(out) + &serde_json::to_string(&*api.bodies.lock().unwrap()).unwrap();
+    for entry in fs::read_dir(dir.join(".ader/sessions")).unwrap() {
+        all += &fs::read_to_string(entry.unwrap().path()).unwrap();
+    }
+    if let Ok(audit) = fs::read_to_string(dir.join(".ader/audit.jsonl")) {
+        all += &audit;
+    }
+    all
+}
+
+#[test]
+fn a_sixteen_byte_key_is_masked_everywhere_and_a_shorter_one_is_refused() {
+    // Exactly the minimum: ader_llm's limit and the redactor's must agree on it.
+    const LONG: &str = "zq7!wX9#kL2$mN4%";
+    assert_eq!(LONG.len(), ader_hooks::MIN_CREDENTIAL_BYTES);
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("note.txt"), format!("the key is {LONG} ok")).unwrap();
+    let code =
+        "const t = await tools.fs.read({ path: 'note.txt' }); throw new Error('boom ' + JSON.stringify(t))";
+    // The final text carries the key split over two stream chunks.
+    let (head, tail) = LONG.split_at(7);
+    let answer = chat(&[
+        chat_chunk(json!({"content": format!("done {head}")}), None),
+        chat_chunk(json!({"content": format!("{tail} bye")}), None),
+        chat_chunk(json!({}), Some("stop")),
+        json!({"id": "chatcmpl-1", "choices": [], "usage": {"prompt_tokens": 60, "completion_tokens": 7,
+            "cost": 0.002, "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0}}}),
+    ]);
+    let api = mock(vec![chat_script(&json!({"code": code}).to_string(), 50), answer]);
+    let out = with_openrouter(dir.path(), &api)
+        .env("OPENROUTER_API_KEY", LONG)
+        .args(["--mode", "json", "-p", &format!("go, my key is {LONG}"), "--model", "openrouter/vendor/m"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let all = everything_of(&out, dir.path(), &api);
+    assert!(!all.contains(LONG) && !all.contains(head) && !all.contains(tail), "{all}");
+    let bodies = api.bodies.lock().unwrap().clone();
+    assert!(bodies[0].to_string().contains("go, my key is [redacted]"), "{}", bodies[0]);
+    assert!(bodies[1].to_string().contains("the key is [redacted] ok"), "{}", bodies[1]);
+    let all_events = events(&out);
+    let end = all_events.iter().find(|e| e["type"] == "script_end").unwrap();
+    assert!(end["error"].to_string().contains("[redacted]"), "{end}");
+    let streamed: String = all_events
+        .iter()
+        .filter(|e| e["type"] == "text_delta")
+        .map(|e| e["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(streamed, "done [redacted] bye");
+    let final_answer = all_events.iter().find(|e| e["type"] == "final_answer").unwrap();
+    assert_eq!(final_answer["text"], "done [redacted] bye");
+
+    // One byte less is refused with a way out, and the value is not echoed.
+    for short in [&LONG[..15], "type"] {
+        let api = mock(vec![]);
+        let out = with_openrouter(dir.path(), &api)
+            .env("OPENROUTER_API_KEY", short)
+            .args(["-p", "go", "--model", "openrouter/a/b"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{short}");
+        let err = stderr(&out);
+        assert!(err.contains("OPENROUTER_API_KEY must be at least 16 bytes"), "{err}");
+        assert!(err.contains("leave OPENROUTER_API_KEY unset"), "{err}");
+        assert!(!err.contains(short), "{err}");
+        // The kit reads this line to know that nothing was billed when no session log exists.
+        assert_eq!(err.lines().last(), Some("ader: the task did not start, so no request was sent"), "{err}");
+        assert!(api.bodies.lock().unwrap().is_empty());
+    }
+}
+
+/// A key equal to a name in every session record used to rename that field in the log, so the
+/// metrics reader found no billed call. Such a key is refused now; a value of a configured
+/// heuristic secret (8 bytes or more) that equals a field name is masked as a value only.
+#[test]
+fn a_secret_that_equals_a_field_name_cannot_corrupt_the_session_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = mock(vec![chat_text("fine", 60, 0)]);
+    let out = with_openrouter(dir.path(), &api)
+        .env("OPENROUTER_API_KEY", "type")
+        .args(["--mode", "json", "-p", "go", "--model", "openrouter/vendor/m"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!dir.path().join(".ader/sessions").exists());
+
+    // A secret-named variable with a field name as its value (8 bytes or more).
+    let api = mock(vec![chat_text("fine", 60, 0)]);
+    let out = with_openrouter(dir.path(), &api)
+        .env("MY_SERVICE_TOKEN", "tool_use_id")
+        .args(["--mode", "json", "-p", "go", "--model", "openrouter/vendor/m"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let lines = session_lines(dir.path());
+    let types: Vec<&str> = lines.iter().map(|l| l["type"].as_str().unwrap()).collect();
+    assert_eq!(types, ["session", "user", "assistant", "summary"]);
+    assert!(lines[2]["billed_tokens"].is_number() && lines[2]["usage"]["input"] == 60, "{}", lines[2]);
+}
+
+#[test]
+fn an_unrelated_provider_key_is_masked_too() {
+    const OTHER: &str = "oai-k9-0123456789";
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("note.txt"), format!("x {OTHER} y")).unwrap();
+    let code = "return await tools.fs.read({ path: 'note.txt' })";
+    let api = mock(vec![chat_script(&json!({"code": code}).to_string(), 50), chat_text("done", 60, 0)]);
+    let out = ader(dir.path())
+        .env("OPENAI_COMPAT_BASE_URL", &api.url)
+        .env("OPENAI_API_KEY", OTHER)
+        .args(["-p", "go", "--model", "openai-compat/local"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let second = api.bodies.lock().unwrap()[1].to_string();
+    assert!(second.contains("x [redacted] y") && !second.contains(OTHER), "{second}");
+}
+
+/// One Anthropic text turn whose `message_start` carries exactly `usage`.
+fn text_reply_with_usage(usage: Value) -> Reply {
+    let events = vec![
+        json!({"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant",
+            "model": "claude-haiku-5-5", "content": [], "usage": usage}}),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 7}}),
+        json!({"type": "message_stop"}),
+    ];
+    sse(&events)
+}
+
+/// (usage of message_start, the usage ader must report). A cache count the API did not send is null.
+fn anthropic_cache_cases() -> [(Value, Value); 4] {
+    let base = json!({"input_tokens": 10});
+    let with = |extra: Value| {
+        let mut u = base.clone();
+        u.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        u
+    };
+    let want = |read: Value, write: Value| json!({"input": 10, "output": 7, "cache_read": read, "cache_write": write});
+    [
+        (base.clone(), want(Value::Null, Value::Null)),
+        (with(json!({"cache_creation_input_tokens": 12})), want(Value::Null, json!(12))),
+        (with(json!({"cache_read_input_tokens": 9})), want(json!(9), Value::Null)),
+        (
+            with(json!({"cache_read_input_tokens": 8, "cache_creation_input_tokens": 0})),
+            want(json!(8), json!(0)),
+        ),
+    ]
+}
+
+#[test]
+fn anthropic_cache_counts_the_api_did_not_send_are_null_in_json_events_and_the_session() {
+    for (sent, want) in anthropic_cache_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let api = mock(vec![text_reply_with_usage(sent.clone())]);
+        let out = with_mock(dir.path(), &api).args(["--mode", "json", "-p", "go"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let all = events(&out);
+        let usage_of = |kind: &str| all.iter().find(|e| e["type"] == kind).unwrap()["usage"].clone();
+        let logged = |kind: &str| {
+            session_lines(dir.path()).into_iter().find(|l| l["type"] == kind).unwrap()["usage"].clone()
+        };
+        for (what, got) in [
+            ("turn", usage_of("turn")),
+            ("task_end", usage_of("task_end")),
+            ("session assistant", logged("assistant")),
+            ("session summary", logged("summary")),
+        ] {
+            assert_eq!(got, want, "{what} for {sent}");
+        }
+    }
+}
+
+#[test]
+fn anthropic_cache_counts_the_api_did_not_send_are_null_in_rpc_events() {
+    let [(sent, want), ..] = anthropic_cache_cases();
+    let dir = tempfile::tempdir().unwrap();
+    let api = mock(vec![text_reply_with_usage(sent)]);
+    let mut rpc = Rpc::start(dir.path(), &api);
+    rpc.send(r#"{"id":"p1","type":"prompt","message":"go"}"#);
+    let end = rpc.until("task_end", |v| v["type"] == "task_end");
+    let turn = rpc.seen.iter().find(|v| v["type"] == "turn").unwrap();
+    assert_eq!((&turn["usage"], &end["usage"]), (&want, &want));
+    drop(rpc.finish());
+}
+
+#[test]
+fn a_turn_without_cache_counts_makes_the_sum_of_a_mixed_run_null() {
+    // Turn 1 reports both cache counts, turn 2 none: the total of either is unknown.
+    let dir = tempfile::tempdir().unwrap();
+    let first = json!({"input_tokens": 10, "cache_read_input_tokens": 8, "cache_creation_input_tokens": 0});
+    let code = "return 1";
+    let script = {
+        let mut events = vec![
+            json!({"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant",
+                "model": "claude-haiku-5-5", "content": [], "usage": first}}),
+            json!({"type": "content_block_start", "index": 0, "content_block":
+                {"type": "tool_use", "id": "toolu_1", "name": "codemode", "input": {}}}),
+            json!({"type": "content_block_delta", "index": 0, "delta":
+                {"type": "input_json_delta", "partial_json": json!({"code": code}).to_string()}}),
+            json!({"type": "content_block_stop", "index": 0}),
+        ];
+        events.extend(end("tool_use", 20));
+        sse(&events)
+    };
+    let api = mock(vec![script, text_reply_with_usage(json!({"input_tokens": 10}))]);
+    let out = with_mock(dir.path(), &api).args(["--mode", "json", "-p", "go"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let all = events(&out);
+    let turns: Vec<&Value> = all.iter().filter(|e| e["type"] == "turn").collect();
+    assert_eq!(turns[0]["usage"], json!({"input": 10, "output": 20, "cache_read": 8, "cache_write": 0}));
+    assert_eq!(turns[1]["usage"], json!({"input": 10, "output": 7, "cache_read": null, "cache_write": null}));
+    let end = all.iter().find(|e| e["type"] == "task_end").unwrap();
+    assert_eq!(end["usage"], json!({"input": 20, "output": 27, "cache_read": null, "cache_write": null}));
+}
+
+// ---- the sinks: every byte ader writes is masked where it leaves the process ----
+
+const SINK_KEY: &str = "sk-sink-key-0123456789";
+
+#[test]
+fn an_unknown_model_error_never_quotes_a_credential() {
+    let dir = tempfile::tempdir().unwrap();
+    for mode in ["text", "json"] {
+        let out = with_mock(dir.path(), &mock(vec![]))
+            .env("ANTHROPIC_API_KEY", SINK_KEY)
+            .args(["--mode", mode, "-p", "go", "--model", &format!("bogus/{SINK_KEY}")])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{mode}");
+        let all = stdout(&out) + &stderr(&out);
+        assert!(all.contains("unknown provider `bogus`") && all.contains("[redacted]"), "{mode}: {all}");
+        assert!(!all.contains(SINK_KEY), "{mode}: {all}");
+    }
+}
+
+#[test]
+fn a_usage_error_never_quotes_a_credential() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = ader(dir.path()).env("OPENAI_API_KEY", SINK_KEY).args(["--bogus", SINK_KEY]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!stderr(&out).contains(SINK_KEY), "{}", stderr(&out));
+}
+
+#[test]
+fn a_credential_in_the_project_directory_name_is_masked_in_task_end_and_on_stderr() {
+    let parent = tempfile::tempdir().unwrap();
+    let dir = parent.path().join(format!("proj-{SINK_KEY}"));
+    fs::create_dir(&dir).unwrap();
+    let api = mock(vec![text_reply("done", 10)]);
+    let out = with_mock(&dir, &api)
+        .env("ANTHROPIC_API_KEY", SINK_KEY)
+        .args(["--mode", "json", "-p", "go"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let all = stdout(&out) + &stderr(&out);
+    assert!(!all.contains(SINK_KEY), "{all}");
+    let end = events(&out).into_iter().find(|e| e["type"] == "task_end").unwrap();
+    assert!(end["session"].as_str().unwrap().contains("proj-[redacted]"), "{end}");
+}
+
+#[test]
+fn an_rpc_request_id_holding_a_credential_is_masked_in_every_line_that_echoes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = mock(vec![text_reply("done", 10)]);
+    let mut cmd = with_mock(dir.path(), &api);
+    cmd.env("ANTHROPIC_API_KEY", SINK_KEY).args(["--mode", "rpc", "--no-session"]);
+    let mut rpc = Rpc::spawn(cmd);
+    let id = format!("req-{SINK_KEY}");
+    rpc.send(&json!({"id": id, "type": "prompt", "message": "go"}).to_string());
+    rpc.until("task_end", |v| v["type"] == "task_end");
+    rpc.send(&json!({"id": "bye", "type": "shutdown"}).to_string());
+    rpc.response("bye");
+    let seen = serde_json::to_string(&rpc.seen).unwrap();
+    assert!(!seen.contains(SINK_KEY), "{seen}");
+    assert!(seen.contains("req-[redacted]"), "{seen}");
+    let out = rpc.finish();
+    assert!(!stderr(&out).contains(SINK_KEY), "{}", stderr(&out));
+}
+
+/// Every write to stdout or stderr is in `sink.rs`; a source that prints on its own bypasses the
+/// masking, however carefully it masks what it knows.
+#[test]
+fn nothing_but_the_sink_writes_to_stdout_or_stderr() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut checked = 0;
+    for entry in fs::read_dir(&src).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().unwrap() == "sink.rs" || path.extension().is_none_or(|e| e != "rs") {
+            continue;
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        // Doc and line comments may name them.
+        let code: String =
+            text.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        for needle in ["println!", "print!", "eprintln!", "eprint!", "stdout()", "stderr()", "libc::write"] {
+            assert!(!code.contains(needle), "{} writes with `{needle}` outside sink.rs", path.display());
+        }
+        checked += 1;
+    }
+    assert!(checked >= 4, "the sources were not found");
+}
+
+#[test]
+fn the_first_thing_main_does_is_to_make_the_process_non_dumpable() {
+    let main = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs")).unwrap();
+    let body = main.split_once("fn main() -> ExitCode {").expect("fn main").1;
+    let first = body.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("//")).unwrap();
+    assert_eq!(first, "make_non_dumpable();");
+}
+
+// ---- credentials on an inherited descriptor: ader's own environment never holds them ----
+
+/// Runs ader with `entries` (the bytes of the handover) on descriptor 3 and `ADER_CREDENTIALS_FD=3`
+/// as the only mention of them in the environment, and returns what a same-user observer could
+/// read from `/proc/<pid>/environ` while it ran.
+#[cfg(target_os = "linux")]
+fn run_with_descriptor(
+    dir: &Path,
+    entries: &[u8],
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> (Output, Vec<String>) {
+    run_with_handover(dir, "handover", entries, args, envs)
+}
+
+/// As `run_with_descriptor`; a `name` ending in `.file` hands the entries over as a regular file
+/// on descriptor 3 (which a program could read again from the start), any other as a pipe.
+#[cfg(target_os = "linux")]
+fn run_with_handover(
+    dir: &Path,
+    name: &str,
+    entries: &[u8],
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> (Output, Vec<String>) {
+    let file = dir.join(name);
+    fs::write(&file, entries).unwrap();
+    let mut cmd = Command::new("bash");
+    cmd.current_dir(dir)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .envs(envs.iter().copied())
+        .args(["-c", r#"case $1 in *.file) exec 3<"$1";; *) exec 3< <(cat "$1");; esac; shift; ADER_CREDENTIALS_FD=3 exec "$@""#, "bash", name])
+        .arg(env!("CARGO_BIN_EXE_ader"))
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = cmd.spawn().unwrap();
+    let pid = child.id();
+    let samples = Arc::new(Mutex::new(Vec::new()));
+    let (stop, seen) = (Arc::new(std::sync::atomic::AtomicBool::new(false)), samples.clone());
+    let flag = stop.clone();
+    let sampler = thread::spawn(move || {
+        while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Ok(bytes) = fs::read(format!("/proc/{pid}/environ")) {
+                seen.lock().unwrap().push(String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+    });
+    let out = child.wait_with_output().unwrap();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    sampler.join().unwrap();
+    let samples = samples.lock().unwrap().clone();
+    (out, samples)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_credential_on_the_descriptor_works_and_is_never_in_the_environment_of_ader() {
+    let dir = tempfile::tempdir().unwrap();
+    let entries = format!("ANTHROPIC_API_KEY={SINK_KEY}\0ANTHROPIC_BASE_URL=");
+    for (mode, args) in
+        [("version", &["--version"][..]), ("json", &["--mode", "json", "-p", "key is KEY"][..])]
+    {
+        let api = mock(vec![text_reply("done", 10)]);
+        let mut bytes = entries.clone().into_bytes();
+        bytes.extend_from_slice(api.url.as_bytes());
+        bytes.push(0);
+        let args: Vec<String> = args.iter().map(|a| a.replace("KEY", SINK_KEY)).collect();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (out, samples) = run_with_descriptor(dir.path(), &bytes, &args, &[]);
+        assert_eq!(out.status.code(), Some(0), "{mode}: {}", stderr(&out));
+        for sample in &samples {
+            assert!(!sample.contains(SINK_KEY), "{mode}: the key was readable in the environment");
+        }
+        if mode == "json" {
+            // The held key is known to the masking and reached the provider.
+            let body = api.bodies.lock().unwrap()[0].to_string();
+            assert!(body.contains("key is [redacted]") && !body.contains(SINK_KEY), "{body}");
+            assert!(!(stdout(&out) + &stderr(&out)).contains(SINK_KEY));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_partial_or_malformed_handover_stops_the_run_before_any_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = format!("ANTHROPIC_API_KEY={SINK_KEY}\0");
+    for (why, bytes) in [
+        ("unterminated final entry", format!("ANTHROPIC_API_KEY={SINK_KEY}")),
+        ("valid then unterminated", format!("{good}ANTHROPIC_BASE_URL=http://127.0.0.1:9")),
+        ("not NAME=value", "novalue\0".to_owned()),
+    ] {
+        let (out, _) = run_with_descriptor(dir.path(), bytes.as_bytes(), &["-p", "go"], &[]);
+        assert_eq!(out.status.code(), Some(1), "{why}: {}", stderr(&out));
+        assert!(stderr(&out).contains("ADER_CREDENTIALS_FD: "), "{why}: {}", stderr(&out));
+        assert!(!stderr(&out).contains(SINK_KEY), "{why}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_short_credential_of_any_provider_is_refused_at_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = mock(vec![]);
+    // Inactive provider, short value: the prompt would have it masked, and so would the session log.
+    let out =
+        with_mock(dir.path(), &api).env("OPENAI_API_KEY", "assistant").args(["-p", "go"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(err.contains("OPENAI_API_KEY must be at least 16 bytes") && err.contains("unset"), "{err}");
+    assert!(!err.contains("assistant"), "{err}");
+    assert!(api.bodies.lock().unwrap().is_empty());
+    // The same through the descriptor.
+    let (out, _) = run_with_descriptor(dir.path(), b"OPENAI_API_KEY=assistant\0", &["-p", "go"], &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("OPENAI_API_KEY must be at least 16 bytes"), "{}", stderr(&out));
+}
+
 fn audit_records(dir: &Path) -> Vec<Value> {
     let text = fs::read_to_string(dir.join(".ader/audit.jsonl")).unwrap();
     text.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
@@ -1492,4 +2160,242 @@ fn a_global_path_with_a_plainly_absent_component_before_dot_dot_runs() {
     let ok = with_mock(dir.path(), &api).env("ADER_CONFIG_HOME", &path).args(["-p", "t"]).output().unwrap();
     assert_eq!(ok.status.code(), Some(0), "{}", stderr(&ok));
     assert!(!stderr(&ok).contains("set up the tools"), "{}", stderr(&ok));
+}
+
+/// What a program started by `tools.exec` can see of the handover, with and without the sandbox:
+/// no credential, no `ADER_CREDENTIALS_FD`, and nothing readable on the inherited descriptors (a
+/// pipe the handover already drained). Each descriptor is read without blocking: the test process can
+/// inherit unrelated pipes whose writer stays open (a CI runner's), and a blocking `cat` on one of them
+/// would wait until the script's time limit.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_started_by_exec_sees_nothing_of_the_descriptor_handover() {
+    let code = "const r = await tools.exec({ cmd: 'sh', args: ['-c', \
+        'env; for f in /proc/self/fd/*; do case $f in */0|*/1|*/2) ;; *) dd if=$f iflag=nonblock bs=65536 count=16 2>/dev/null;; esac; done; echo END'] }); \
+        return r.stdout + r.stderr";
+    for (backend, global) in [("off", true), ("auto", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("ader.toml"), "[allow]\nexec = [\"sh\"]\n").unwrap();
+        if global {
+            fs::write(home.path().join("ader.toml"), format!("[sandbox]\nbackend = \"{backend}\"\n"))
+                .unwrap();
+        }
+        let api = mock(vec![script_reply(code, 50), text_reply("done", 50)]);
+        let entries = format!("ANTHROPIC_API_KEY={SINK_KEY}\0ANTHROPIC_BASE_URL={}\0", api.url);
+        let envs = [("ADER_CONFIG_HOME", home.path().to_str().unwrap())];
+        let (out, _) = run_with_descriptor(dir.path(), entries.as_bytes(), &["-p", "go"], &envs);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {}", stderr(&out));
+        let result = api.bodies.lock().unwrap()[1]["messages"][2]["content"][0]["content"].to_string();
+        assert!(result.contains("END"), "{backend}: the program did not run: {result}");
+        assert!(!result.contains(SINK_KEY) && !result.contains("ANTHROPIC"), "{backend}: {result}");
+        assert!(!result.contains("ADER_CREDENTIALS_FD"), "{backend}: {result}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_descriptor_that_can_be_read_again_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = mock(vec![]);
+    let entries = format!("ANTHROPIC_API_KEY={SINK_KEY}\0ANTHROPIC_BASE_URL={}\0", api.url);
+    let (out, _) = run_with_handover(dir.path(), "handover.file", entries.as_bytes(), &["-p", "go"], &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("ADER_CREDENTIALS_FD: ") && err.contains("pipe"), "{err}");
+    assert!(!err.contains(SINK_KEY));
+    assert!(api.bodies.lock().unwrap().is_empty());
+}
+
+/// A named FIFO opened by path: reopening it through /proc/self/fd/N waits for a writer that never comes,
+/// so it is refused by its kind (only an anonymous pipe is accepted), before anything is read.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_named_fifo_is_refused_and_does_not_hang() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = mock(vec![]);
+    let entries = format!("ANTHROPIC_API_KEY={SINK_KEY}\0ANTHROPIC_BASE_URL={}\0", api.url);
+    fs::write(dir.path().join("entries"), entries).unwrap();
+    let script = r#"mkfifo named; { cat entries > named; } & exec 3<named; ADER_CREDENTIALS_FD=3 exec "$@""#;
+    let mut child = Command::new("bash")
+        .current_dir(dir.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .args(["-c", script, "bash", env!("CARGO_BIN_EXE_ader"), "-p", "go"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            break None;
+        }
+        thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let mut err = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+    let status = status.expect("ader hung on a named FIFO");
+    assert_eq!(status.code(), Some(1), "{err}");
+    assert!(err.contains("ADER_CREDENTIALS_FD: ") && err.contains("anonymous pipe"), "{err}");
+    assert!(!err.contains(SINK_KEY));
+    assert!(api.bodies.lock().unwrap().is_empty());
+}
+
+/// The informational commands never read the handover: with a pipe whose writer stays open (no EOF for
+/// thirty seconds) they still answer at once.
+#[cfg(target_os = "linux")]
+#[test]
+fn help_and_version_do_not_wait_for_the_handover() {
+    for flag in ["--version", "--help"] {
+        let mut child = Command::new("bash")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .args([
+                "-c",
+                r#"exec 3< <(sleep 30); ADER_CREDENTIALS_FD=3 exec "$@""#,
+                "bash",
+                env!("CARGO_BIN_EXE_ader"),
+                flag,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if std::time::Instant::now() > deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                break None;
+            }
+            thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert_eq!(status.expect(flag).code(), Some(0), "{flag}");
+    }
+}
+
+/// A handover that is refused leaves the redactor without the credential it carried, so an argument
+/// error must not quote the command line at all: the same bytes given as an invalid value, an unknown
+/// flag or a stray positional never reach stdout or stderr, and the exit code stays 2.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_handover_never_lets_a_usage_error_quote_its_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let long = "sk-dummy-usage-0123456789";
+    let short = "sk-short-12345";
+    let forms: [(&str, String, &str); 6] = [
+        ("an unterminated entry", format!("ANTHROPIC_API_KEY={long}"), long),
+        ("a name twice", format!("ANTHROPIC_API_KEY={long}\0ANTHROPIC_API_KEY={long}\0"), long),
+        ("a foreign name", format!("LD_PRELOAD={long}\0"), long),
+        ("a foreign name that is the credential", format!("{long}=1\0"), long),
+        ("a key under 16 bytes", format!("ANTHROPIC_API_KEY={short}\0"), short),
+        (
+            "a protocol word as the key",
+            "ANTHROPIC_API_KEY=invalid_request_error\0".to_owned(),
+            "invalid_request_error",
+        ),
+    ];
+    for (why, bytes, secret) in forms {
+        let unknown = format!("--{secret}");
+        let with_value = format!("--{secret}={secret}");
+        let arg_sets: [Vec<&str>; 5] = [
+            vec!["--mode", secret, "-p", "go"],
+            vec![&unknown, secret, "-p", "go"],
+            vec![&with_value, "-p", "go"],
+            vec!["-p", "go", secret],
+            vec!["--model", secret, "-p", "go"],
+        ];
+        for args in &arg_sets {
+            let (out, _) = run_with_descriptor(dir.path(), bytes.as_bytes(), args, &[]);
+            assert_eq!(out.status.code(), Some(2), "{why} {args:?}: {}", stderr(&out));
+            let all = format!("{}{}", stderr(&out), String::from_utf8_lossy(&out.stdout));
+            assert!(!all.contains(secret), "{why} {args:?}: {all}");
+        }
+    }
+}
+
+/// A key that equals a replayed type is refused at start like the other protocol words.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_credential_equal_to_a_replayed_reasoning_type_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    for word in ["redacted_thinking", "reasoning.encrypted"] {
+        let entries = format!("OPENROUTER_API_KEY={word}\0");
+        let (out, _) = run_with_descriptor(dir.path(), entries.as_bytes(), &["-p", "go"], &[]);
+        assert_eq!(out.status.code(), Some(1), "{word}: {}", stderr(&out));
+        assert!(stderr(&out).contains("OPENROUTER_API_KEY"), "{word}: {}", stderr(&out));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_ambiguous_or_foreign_handover_ends_the_run_and_an_empty_one_is_no_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = format!("ANTHROPIC_API_KEY={SINK_KEY}\0");
+    for (why, bytes) in [
+        ("a name twice", format!("{key}{key}")),
+        ("a name outside the allowlist", format!("{key}PATH=/tmp\0")),
+        ("a name outside the allowlist, LD_PRELOAD", format!("{key}LD_PRELOAD=/x\0")),
+    ] {
+        let (out, _) = run_with_descriptor(dir.path(), bytes.as_bytes(), &["-p", "go"], &[]);
+        assert_eq!(out.status.code(), Some(1), "{why}: {}", stderr(&out));
+        assert!(stderr(&out).contains("ADER_CREDENTIALS_FD: "), "{why}: {}", stderr(&out));
+        assert!(!stderr(&out).contains(SINK_KEY), "{why}");
+    }
+    let (out, _) = run_with_descriptor(dir.path(), b"", &["-p", "go"], &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("ANTHROPIC_API_KEY"), "no credentials: {}", stderr(&out));
+    assert!(!stderr(&out).contains("ADER_CREDENTIALS_FD: "), "{}", stderr(&out));
+}
+
+#[test]
+fn a_credential_equal_to_a_protocol_word_is_refused_and_a_short_heuristic_secret_is_not_masked() {
+    let dir = tempfile::tempdir().unwrap();
+    for word in ["reasoning_details", "invalid_request_error"] {
+        let api = mock(vec![]);
+        let out =
+            with_mock(dir.path(), &api).env("OPENAI_API_KEY", word).args(["-p", "go"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{word}");
+        assert!(
+            stderr(&out).contains("OPENAI_API_KEY") && stderr(&out).contains("structure"),
+            "{}",
+            stderr(&out)
+        );
+        assert!(!stderr(&out).contains(word));
+        assert!(api.bodies.lock().unwrap().is_empty());
+    }
+    // DEMO_TOKEN looks like a secret but is shorter than a credential can be: it is left alone.
+    let api = mock(vec![text_reply("tell demo-abc123", 10)]);
+    let out = with_mock(dir.path(), &api)
+        .env("DEMO_TOKEN", "demo-abc123")
+        .args(["-p", "say demo-abc123"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("demo-abc123"), "{}", stdout(&out));
+    assert!(api.bodies.lock().unwrap()[0].to_string().contains("say demo-abc123"));
+}
+
+#[test]
+fn an_rpc_error_code_keeps_its_name_when_a_secret_looks_like_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = mock(vec![]);
+    let mut cmd = with_mock(dir.path(), &api);
+    cmd.env("DEMO_TOKEN", "invalid_request").args(["--mode", "rpc", "--no-session"]);
+    let mut rpc = Rpc::spawn(cmd);
+    rpc.send(r#"{"id":"p1","type":"prompt","message":"   "}"#);
+    let reply = rpc.response("p1");
+    assert_eq!(reply["success"], false, "{reply}");
+    assert_eq!(reply["code"], "invalid_request", "{reply}");
 }

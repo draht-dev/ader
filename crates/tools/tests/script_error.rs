@@ -151,6 +151,7 @@ fn limits(spill_dir: PathBuf) -> Limits {
         spill_dir,
         spill_dir_fd: None,
         spill_bytes: 0,
+        spill_mask: None,
         concurrent_calls: 4,
         max_reply_bytes: 1 << 20,
         max_pending_reply_bytes: 1 << 20,

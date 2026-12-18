@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use ader_config::Config;
 use ader_core::{Agent, Task};
+use ader_llm::{Usage, UsageKnown};
 use rustix::event::{poll, PollFd, PollFlags};
 use rustix::io::{ioctl_fionread, read, Errno};
 use serde_json::{json, Value};
@@ -275,26 +276,31 @@ fn run_task(
         tag(&mut error);
         write_line(&error);
         if !ended {
-            // What the task did is unknown: the counters are zero.
-            let mut end = events::line(
-                "task_end",
-                json!({
-                    "exit": "error",
-                    "exit_code": 1,
-                    "turns": 0,
-                    "scripts": 0,
-                    "scripts_failed": 0,
-                    "usage": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0},
-                    "cost_usd": null,
-                    "cache_hit_rate": null,
-                    "session": null,
-                    "error": "internal error",
-                }),
-            );
+            let mut end = lost_task_end();
             tag(&mut end);
             end_task(state, &end);
         }
     }
+}
+
+/// The `task_end` for a task thread that panicked. Whatever the task billed before that is not
+/// known: its counters and usage are null, not a measured zero (a script may have ended before).
+fn lost_task_end() -> Value {
+    events::line(
+        "task_end",
+        json!({
+            "exit": "error",
+            "exit_code": 1,
+            "turns": null,
+            "scripts": null,
+            "scripts_failed": null,
+            "usage": events::usage_json(&Usage::default(), UsageKnown::NONE),
+            "cost_usd": null,
+            "cache_hit_rate": null,
+            "session": null,
+            "error": "internal error",
+        }),
+    )
 }
 
 /// Marks the process idle, then publishes `task_end`, then answers the `abort` requests that
@@ -570,6 +576,20 @@ mod tests {
         assert_eq!(cutter.join().unwrap(), 3);
         // After the cut-off no round may start.
         assert!(!gate.begin());
+    }
+
+    #[test]
+    fn a_task_that_panicked_ends_with_unknown_usage_not_zero() {
+        let end = lost_task_end();
+        assert_eq!((end["type"].clone(), end["exit"].clone()), (json!("task_end"), json!("error")));
+        // A missing key also indexes to null: the fields must be present and null.
+        for field in ["turns", "scripts", "scripts_failed"] {
+            assert_eq!(end.get(field), Some(&Value::Null), "{field}");
+        }
+        assert_eq!(
+            end["usage"],
+            json!({"input": null, "output": null, "cache_read": null, "cache_write": null})
+        );
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! The history is append-only. Dynamic information (violations, budget notes) only ever
 //! enters at its end, inside tool results, so the cached prefix stays valid.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -10,12 +11,16 @@ use std::time::{Duration, Instant};
 
 use ader_config::Config;
 use ader_engine::{
-    render, Engine, ErrorKind, Limits, Outcome, Store, DEFAULT_CONCURRENT_CALLS,
+    render, Engine, ErrorKind, Limits, Outcome, SpillMask, SpillMaskFactory, Store, DEFAULT_CONCURRENT_CALLS,
     DEFAULT_MAX_PENDING_REPLY_BYTES, DEFAULT_MAX_REPLY_BYTES,
 };
-use ader_hooks::{env_secrets, now_rfc3339, state_dir, BudgetState, HostCall, Redactor, TokenBudget};
+use ader_hooks::{
+    env_credentials, env_secrets, now_rfc3339, state_dir, BudgetState, HostCall, Redactor, StreamMasker,
+    TokenBudget,
+};
 use ader_llm::{
-    cost_usd, LlmError, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage,
+    Billing, LlmError, Message, Provider, Request, Response, StopReason, StreamEvent, SystemBlock, Tool,
+    ToolUse, Usage, UsageKnown,
 };
 use ader_tools::{SanitizedCatalog, Source, ToolCatalog, ToolHost, ToolProvider};
 use serde_json::{json, Value};
@@ -86,6 +91,8 @@ pub enum Event {
     Turn {
         turn: u32,
         usage: Usage,
+        /// Which fields of `usage` the provider reported; the others are 0 there but unknown.
+        usage_known: UsageKnown,
         cache_hit_rate: Option<f64>,
         cost_usd: Option<f64>,
     },
@@ -129,7 +136,9 @@ pub struct Report {
     pub turns: u32,
     /// Sum over all responses.
     pub usage: Usage,
-    /// `None` when the model has no known price.
+    /// Which fields of `usage` every response reported; the others are 0 there but unknown.
+    pub usage_known: UsageKnown,
+    /// `None` when neither the provider's price table nor the provider itself gave a price.
     pub cost_usd: Option<f64>,
     pub scripts: u32,
     pub scripts_failed: u32,
@@ -148,13 +157,42 @@ pub struct Agent {
     providers: Vec<(Source, Arc<dyn ToolProvider>)>,
 }
 
-#[derive(Default)]
 struct Stats {
     turns: u32,
     usage: Usage,
+    /// What every response so far reported.
+    known: UsageKnown,
+    /// Provider calls that were billed: every response, and every failed call that reported usage.
+    calls: u32,
+    /// Sum of the costs of the calls whose cost is known; each call is priced on its own.
+    cost: f64,
+    /// Billed calls with no known cost: the total is unknown while there is one.
+    cost_unknown_calls: u32,
+    /// Tokens counted against `budget.tokens`.
+    billed_tokens: u64,
+    /// Billed calls whose token count the provider did not give at all.
+    unmetered_calls: u32,
     scripts: u32,
     scripts_failed: u32,
     audit_warned: bool,
+}
+
+impl Stats {
+    fn new() -> Self {
+        Self {
+            turns: 0,
+            usage: Usage::default(),
+            known: UsageKnown::ALL,
+            calls: 0,
+            cost: 0.0,
+            cost_unknown_calls: 0,
+            billed_tokens: 0,
+            unmetered_calls: 0,
+            scripts: 0,
+            scripts_failed: 0,
+            audit_warned: false,
+        }
+    }
 }
 
 struct Finish {
@@ -177,6 +215,11 @@ impl Finish {
     }
 }
 
+/// Why a task stops when opaque content holds a credential.
+const OPAQUE_SECRET: &str = "a signed or provider-opaque block of the conversation (thinking, reasoning, extra content) holds a configured credential: it can be \
+    sent neither unchanged (it would expose it) nor masked (its signature would fail), so \
+    the task stops";
+
 impl Agent {
     /// Redacts the values of secret-looking environment variables, in tool output and in the
     /// session log.
@@ -184,7 +227,7 @@ impl Agent {
         Self {
             provider,
             engine,
-            redactor: Redactor::new(env_secrets()),
+            redactor: Redactor::with_credentials(env_secrets(), env_credentials()),
             spill_allowance: SPILL_ALLOWANCE,
             catalog: ToolCatalog::builtin(),
             providers: Vec::new(),
@@ -217,10 +260,232 @@ impl Agent {
         self
     }
 
+    /// Whether a block that the provider sent opaque (thinking, reasoning, extra content, also on a call) holds a
+    /// configured credential.
+    fn opaque_secret(&self, blocks: &[Value]) -> bool {
+        let holds = |v: &Value| {
+            let mut masked = v.clone();
+            self.redactor.redact_value(&mut masked);
+            masked != *v
+        };
+        blocks.iter().any(|block| {
+            let kind = block.get("type").and_then(Value::as_str);
+            matches!(
+                kind,
+                Some(
+                    "thinking"
+                        | "redacted_thinking"
+                        | "reasoning_content"
+                        | "reasoning"
+                        | "compaction"
+                        | "reasoning_details"
+                        | "extra_content"
+                )
+            ) && holds(block)
+                || (kind == Some("tool_use") && block.get("extra_content").is_some_and(holds))
+        })
+    }
+
+    /// The request sink: `request` with every credential masked in every string it carries and in
+    /// every object key: the model id, the system text, the tool (its schema keys too), the effort,
+    /// the whole conversation. The ids that pair a call with its result are masked the same way, so
+    /// they stay equal. Anything not masked here would be sent as it is.
+    ///
+    /// `Err` when a signed thinking block holds a configured secret: its text and signature must reach the
+    /// provider unchanged (a masked block fails the signature check, on this turn and on every later one),
+    /// so the request cannot be sent at all.
+    fn mask_request(&self, request: &Request) -> Result<Request, String> {
+        let mask = |text: &str| self.redactor.redact_str(text).into_owned();
+        let value = |v: &Value| {
+            let mut v = v.clone();
+            self.redactor.redact_value(&mut v);
+            v
+        };
+        // Two ids that differ only inside a secret would mask to one text, and the provider could no
+        // longer pair a result with its call: each distinct id keeps its own outbound id, the same one
+        // wherever it appears (the map is rebuilt from the whole history, so a request is a byte
+        // prefix of the next).
+        let mut aliases: HashMap<String, String> = HashMap::new();
+        let mut taken: HashSet<String> = HashSet::new();
+        let mut alias = |id: &str| -> String {
+            if let Some(known) = aliases.get(id) {
+                return known.clone();
+            }
+            let base = mask(id);
+            let mut out = base.clone();
+            let mut n = 2;
+            while taken.contains(&out) {
+                out = format!("{base}-{n}");
+                n += 1;
+            }
+            taken.insert(out.clone());
+            aliases.insert(id.to_owned(), out.clone());
+            out
+        };
+        let mut signed_secret = false;
+        let messages = request
+            .messages
+            .iter()
+            .map(|message| match message {
+                Message::User { text, cache } => Message::User { text: mask(text), cache: *cache },
+                Message::Assistant { blocks } => Message::Assistant {
+                    blocks: blocks
+                        .iter()
+                        .map(|block| {
+                            let kind = block.get("type").and_then(Value::as_str);
+                            // The fields of a signed block are what the signature covers.
+                            if matches!(
+                                kind,
+                                Some(
+                                    "thinking"
+                                        | "redacted_thinking"
+                                        | "reasoning_content"
+                                        | "reasoning"
+                                        | "compaction"
+                                        | "reasoning_details"
+                                        | "extra_content"
+                                )
+                            ) {
+                                signed_secret |= value(block) != *block;
+                                return block.clone();
+                            }
+                            let mut masked = value(block);
+                            if kind == Some("tool_use") {
+                                // A provider's opaque companion of a call (a signature) goes back verbatim.
+                                if let Some(extra) = block.get("extra_content") {
+                                    signed_secret |= value(extra) != *extra;
+                                    masked["extra_content"] = extra.clone();
+                                }
+                                if let Some(id) = block.get("id").and_then(Value::as_str) {
+                                    masked["id"] = Value::String(alias(id));
+                                }
+                            }
+                            masked
+                        })
+                        .collect(),
+                },
+                Message::ToolResult { tool_use_id, content, is_error, cache } => Message::ToolResult {
+                    tool_use_id: alias(tool_use_id),
+                    content: mask(content),
+                    is_error: *is_error,
+                    cache: *cache,
+                },
+            })
+            .collect();
+        if signed_secret {
+            return Err(OPAQUE_SECRET.to_owned());
+        }
+        Ok(Request {
+            model: mask(&request.model),
+            system: request
+                .system
+                .iter()
+                .map(|b| SystemBlock { text: mask(&b.text), cache: b.cache })
+                .collect(),
+            tool: Tool {
+                name: mask(&request.tool.name),
+                description: mask(&request.tool.description),
+                input_schema: value(&request.tool.input_schema),
+            },
+            messages,
+            effort: request.effort.as_deref().map(mask),
+            ..request.clone()
+        })
+    }
+
+    /// `event` with every configured credential replaced. Text deltas are masked on their way in
+    /// (a key can span deltas), so they pass unchanged.
+    fn mask_event(&self, event: Event) -> Event {
+        let mask = |text: String| self.redactor.redact_str(&text).into_owned();
+        match event {
+            Event::TaskStarted { model, effort, max_tokens, token_budget, script_s } => Event::TaskStarted {
+                model: mask(model),
+                effort: effort.map(mask),
+                max_tokens,
+                token_budget,
+                script_s,
+            },
+            Event::ScriptFinished { index, ok, duration, error } => {
+                Event::ScriptFinished { index, ok, duration, error: error.map(mask) }
+            }
+            Event::HostCall { index, mut call } => {
+                call.function = mask(call.function);
+                call.violation = call.violation.map(mask);
+                call.rule = call.rule.map(mask);
+                self.redactor.redact_value(&mut call.args);
+                Event::HostCall { index, call }
+            }
+            Event::SessionError(message) => Event::SessionError(mask(message)),
+            other => other,
+        }
+    }
+
+    /// One call's cost: the provider's price table and the cost the provider reported, the larger when
+    /// there are both (a field of a response never lowers the bill below the table price); `None` when
+    /// there is neither. A count the provider did not report (a cache read, say) is not
+    /// a free zero: a table price needs every count the table is computed from.
+    fn call_cost(&self, model: &str, b: &Billing) -> Option<f64> {
+        let priced = b
+            .known
+            .covers(self.provider.price_inputs())
+            .then(|| self.provider.price_billing(model, b))
+            .flatten();
+        match (priced, b.reported_cost_usd) {
+            (Some(table), Some(reported)) => Some(table.max(reported)),
+            (table, reported) => table.or(reported),
+        }
+    }
+
+    /// Books one billed call and returns its cost. The task's cost is the sum of the calls' own
+    /// costs, because price tiers (Haiku's 100K-token prompt tier) apply to a call, not to a total.
+    fn account(&self, stats: &mut Stats, model: &str, b: &Billing) -> Option<f64> {
+        let cost = self.call_cost(model, b);
+        stats.calls += 1;
+        add(&mut stats.usage, &b.usage);
+        stats.known = stats.known.and(b.known);
+        match cost {
+            Some(c) => stats.cost += c,
+            None => stats.cost_unknown_calls += 1,
+        }
+        match b.budget_tokens() {
+            Some(n) => stats.billed_tokens = stats.billed_tokens.saturating_add(n),
+            None => stats.unmetered_calls += 1,
+        }
+        cost
+    }
+
+    /// Books one billed call that failed. Returns its `failed_call` log line and whether it used
+    /// up the token budget.
+    fn book_failed(
+        &self,
+        stats: &mut Stats,
+        model: &str,
+        budget: &TokenBudget,
+        billed: &Billing,
+        error: &str,
+    ) -> (Value, bool) {
+        let cost = self.account(stats, model, billed);
+        let counted = billed.budget_tokens();
+        let over = counted.is_some_and(|n| budget.add(n) == BudgetState::Exceeded);
+        let line = json!({
+            "type": "failed_call",
+            "time": now_rfc3339(),
+            "error": error,
+            "usage": usage_json(&billed.usage, billed.known),
+            "total_tokens": billed.total_tokens,
+            "billed_tokens": counted,
+            "cost_usd": cost,
+        });
+        (line, over)
+    }
+
     /// Runs the task to its end. Every failure ends up in the [`Report`]; nothing panics on
     /// provider or script behaviour.
-    pub fn run(&self, task: &Task, cancel: &AtomicBool, on_event: &mut dyn FnMut(Event)) -> Report {
+    pub fn run(&self, task: &Task, cancel: &AtomicBool, emit: &mut dyn FnMut(Event)) -> Report {
         let started = Instant::now();
+        // One rule for everything that leaves the agent: no configured credential, in any event.
+        let mut masked = |event: Event| emit(self.mask_event(event));
+        let on_event: &mut dyn FnMut(Event) = &mut masked;
         // What the model and the audit log see of the tools is cleaned of secrets before the prefix is
         // rendered and hashed; a tool name that contains one is refused, not shown.
         // A task that was cancelled before it started skips that work and the catalog's checks:
@@ -265,6 +530,7 @@ impl Agent {
                 "type": "session",
                 "time": now_rfc3339(),
                 "ader_version": env!("CARGO_PKG_VERSION"),
+                "provider": task.config.model.use_.split_once('/').map_or("", |(p, _)| p),
                 "model": model,
                 "effort": task.config.model.effort,
                 "engine": self.engine.name(),
@@ -280,15 +546,20 @@ impl Agent {
             }),
         );
 
-        let mut stats = Stats::default();
+        let mut stats = Stats::new();
         let finish = match catalog_error {
             Some(e) => Finish::error(String::new(), format!("cannot use the tool catalog: {e}")),
             None => self.drive(task, &prefix, &catalog, &model, cancel, on_event, &mut session, &mut stats),
         };
 
-        let cost = cost_usd(&model, &stats.usage);
-        let hit_rate = cache_hit_rate(&stats.usage);
-        let used = tokens(&stats.usage);
+        let finish = Finish {
+            exit: finish.exit,
+            final_text: self.redactor.redact_str(&finish.final_text).into_owned(),
+            error: finish.error.map(|e| self.redactor.redact_str(&e).into_owned()),
+        };
+        let cost = (stats.cost_unknown_calls == 0).then_some(stats.cost);
+        let hit_rate = cache_hit_rate(&stats.usage, stats.known);
+        let used = stats.billed_tokens;
         log(
             &mut session,
             on_event,
@@ -298,9 +569,12 @@ impl Agent {
                 "exit_code": finish.exit.code(),
                 "error": finish.error,
                 "turns": stats.turns,
-                "usage": usage_json(&stats.usage),
+                "usage": usage_json(&stats.usage, stats.known),
                 "cost_usd": cost,
                 "cost_known": cost.is_some(),
+                "calls": stats.calls,
+                "cost_unknown_calls": stats.cost_unknown_calls,
+                "unmetered_calls": stats.unmetered_calls,
                 "tokens_used": used,
                 "budget_exceeded": used > task.config.budget.tokens,
                 "scripts": stats.scripts,
@@ -314,6 +588,7 @@ impl Agent {
             final_text: finish.final_text,
             turns: stats.turns,
             usage: stats.usage,
+            usage_known: stats.known,
             cost_usd: cost,
             scripts: stats.scripts,
             scripts_failed: stats.scripts_failed,
@@ -365,6 +640,10 @@ impl Agent {
             spill_dir_fd: None,
             // What is left of the task's allowance; every run subtracts what it wrote.
             spill_bytes: self.spill_allowance,
+            spill_mask: {
+                let redactor = self.redactor.clone();
+                Some(SpillMaskFactory::new(move || Box::new(SpillMasker(StreamMasker::new(&redactor)))))
+            },
             concurrent_calls: DEFAULT_CONCURRENT_CALLS,
             max_reply_bytes: DEFAULT_MAX_REPLY_BYTES,
             max_pending_reply_bytes: DEFAULT_MAX_PENDING_REPLY_BYTES,
@@ -373,6 +652,8 @@ impl Agent {
         let mut store = Store::new();
         let mut pauses = 0u32;
 
+        // The history keeps what happened; what leaves is masked at the sinks (the request below, the
+        // session log, the events), so that one value is masked the same way wherever it is written.
         let mut history = vec![Message::User { text: task.prompt.to_owned(), cache: false }];
         log(session, on_event, json!({"type": "user", "time": now_rfc3339(), "text": task.prompt}));
         let mut previous_last: Option<usize> = None;
@@ -388,24 +669,56 @@ impl Agent {
                 messages: with_cache_flags(&history, previous_last),
                 max_tokens: config.model.max_tokens,
                 effort: config.model.effort.clone(),
+                // What the budget still allows, so the provider stops retrying billed attempts at it.
+                token_allowance: Some(budget.limit().saturating_sub(budget.used())),
             };
             previous_last = Some(history.len() - 1);
 
-            let sent = self.provider.send(&request, cancel, &mut |event| {
+            // A key can arrive split over several deltas: the masker holds back the end of the text.
+            let mut masker = StreamMasker::new(&self.redactor);
+            let outbound = match self.mask_request(&request) {
+                Ok(outbound) => outbound,
+                Err(message) => return Finish::error(String::new(), message),
+            };
+            let sent = self.provider.send(&outbound, cancel, &mut |event| {
                 if let StreamEvent::TextDelta(text) = event {
-                    on_event(Event::TextDelta(text.to_owned()));
+                    let safe = masker.push(text);
+                    if !safe.is_empty() {
+                        on_event(Event::TextDelta(safe));
+                    }
                 }
             });
+            let tail = masker.finish();
+            if !tail.is_empty() {
+                on_event(Event::TextDelta(tail));
+            }
             let response = match sent {
                 Ok(response) => response,
                 Err(e) => {
                     // The API bills what it streamed before failing.
                     // The failure is the reason the task stopped (exit 1), so crossing the budget
                     // here raises no `BudgetExceeded` event; the error text carries it as a note.
-                    let over_budget = e.usage().is_some_and(|billed| {
-                        add(&mut stats.usage, billed);
-                        budget.add(tokens(billed)) == BudgetState::Exceeded
-                    });
+                    let mut over_budget = false;
+                    let failure = e.to_string();
+                    for billed in e.billings() {
+                        let (line, over) = self.book_failed(stats, model, &budget, &billed, &failure);
+                        log(session, on_event, line);
+                        over_budget |= over;
+                    }
+                    // A retryable failure that used up the budget was one attempt of several: the
+                    // budget, not the error, is why the task stops.
+                    if over_budget && e.is_retryable() {
+                        on_event(Event::BudgetExceeded { used: budget.used(), limit: budget.limit() });
+                        return Finish {
+                            exit: Exit::BudgetExceeded,
+                            final_text: format!(
+                                "The token budget of {} tokens was used up by failed attempts ({} tokens used), so the task was stopped.",
+                                budget.limit(),
+                                budget.used()
+                            ),
+                            error: Some(format!("token budget of {} tokens used up ({failure})", budget.limit())),
+                        };
+                    }
                     let mut finish = match e.kind() {
                         LlmError::Cancelled => return Finish::cancelled(),
                         LlmError::ToolInput(detail) => Finish::error(
@@ -436,13 +749,27 @@ impl Agent {
                 }
             };
 
+            // A retried attempt whose tokens were not reported is a call the budget cannot count either.
+            let mut earlier_unmetered = false;
+            for earlier in &response.earlier_attempts {
+                earlier_unmetered |= earlier.budget_tokens().is_none();
+                let (line, _) = self.book_failed(
+                    stats,
+                    model,
+                    &budget,
+                    earlier,
+                    "an earlier attempt of this call failed and was retried",
+                );
+                log(session, on_event, line);
+            }
             stats.turns += 1;
-            add(&mut stats.usage, &response.usage);
-            let hit_rate = cache_hit_rate(&response.usage);
-            let cost = cost_usd(model, &response.usage);
+            let billing = response.billing();
+            let cost = self.account(stats, model, &billing);
+            let hit_rate = cache_hit_rate(&response.usage, response.known);
             on_event(Event::Turn {
                 turn: stats.turns,
                 usage: response.usage,
+                usage_known: response.known,
                 cache_hit_rate: hit_rate,
                 cost_usd: cost,
             });
@@ -455,32 +782,75 @@ impl Agent {
                     "time": now_rfc3339(),
                     "blocks": response.blocks,
                     "stop_reason": stop_reason_name(&response.stop_reason),
-                    "usage": usage_json(&response.usage),
+                    "usage": usage_json(&response.usage, response.known),
+                    "total_tokens": response.total_tokens,
+                    "billed_tokens": billing.budget_tokens(),
                     "cost_usd": cost,
                     "prefix_hash": prefix.hash,
                     "cache_hit_rate": hit_rate,
                 }),
             );
 
+            // Opaque content goes back verbatim on the next request, so a configured credential in it could be neither
+            // sent nor masked. It is found when the response arrives: nothing of the turn runs, and a final answer
+            // is no success.
+            if self.opaque_secret(&response.blocks) {
+                return Finish::error(String::new(), OPAQUE_SECRET.to_owned());
+            }
+
             // A final answer needs no further call, so crossing the budget with it is no failure.
             let final_answer = response.stop_reason == StopReason::EndTurn && response.tool_uses.is_empty();
-            if budget.add(tokens(&response.usage)) == BudgetState::Exceeded && !final_answer {
+            // A call whose tokens the provider did not report cannot be counted, so `budget.tokens` could
+            // not stop the task. It fails closed: nothing more runs. The measurements stay null.
+            let unknown_usage = |budget: &TokenBudget| Finish {
+                exit: Exit::BudgetExceeded,
+                final_text: budget_text(budget, stats, &response, false),
+                error: Some(format!(
+                    "token usage is unknown: the provider reported no token counts for a call, so the \
+                     token budget of {} tokens cannot be enforced; stopped before running anything more",
+                    budget.limit()
+                )),
+            };
+            let Some(counted) = billing.budget_tokens() else {
+                if final_answer {
+                    return Finish::ok(response.text);
+                }
+                return unknown_usage(&budget);
+            };
+            let exceeded = budget.add(counted) == BudgetState::Exceeded;
+            if earlier_unmetered {
+                if final_answer {
+                    return Finish::ok(response.text);
+                }
+                return unknown_usage(&budget);
+            }
+            if exceeded && !final_answer {
                 on_event(Event::BudgetExceeded { used: budget.used(), limit: budget.limit() });
                 return Finish {
                     exit: Exit::BudgetExceeded,
-                    final_text: budget_text(&budget, stats, &response),
+                    final_text: budget_text(&budget, stats, &response, true),
                     error: Some(format!("token budget of {} tokens used up", budget.limit())),
                 };
             }
 
-            if response.stop_reason != StopReason::Refusal && !response.tool_uses.is_empty() {
+            // Only a turn that ended in tool_use (or in a plain stop, which Chat Completions servers end tool turns
+            // with) runs its calls: a turn that ended in an error, a pause or an unknown reason runs nothing.
+            if matches!(response.stop_reason, StopReason::ToolUse | StopReason::EndTurn)
+                && !response.tool_uses.is_empty()
+            {
                 pauses = 0;
+                // A turn runs all its calls or none: one that the tool cannot take (arguments that fail its schema,
+                // another tool's name) may be what the others depend on, so they do not run either.
+                let schema = &prefix.tool.input_schema;
+                let sibling_refused = response.tool_uses.iter().any(|t| refusal_of(t, schema).is_some());
                 for tool_use in &response.tool_uses {
                     if cancel.load(Ordering::Relaxed) {
                         return Finish::cancelled();
                     }
                     let result = self.run_tool_use(
                         tool_use,
+                        schema,
+                        sibling_refused,
                         task,
                         &host,
                         &mut limits,
@@ -572,6 +942,8 @@ impl Agent {
     fn run_tool_use(
         &self,
         tool_use: &ToolUse,
+        schema: &Value,
+        sibling_refused: bool,
         task: &Task,
         host: &Arc<ToolHost>,
         limits: &mut Limits,
@@ -585,18 +957,11 @@ impl Agent {
         on_event(Event::ScriptStarted { index });
 
         let code = tool_use.input.get("code").and_then(Value::as_str);
-        let rejection = if let Some(reason) = &tool_use.invalid {
-            Some(format!("{reason}\n{EXPECTED_INPUT}"))
-        } else if tool_use.name != TOOL_NAME {
-            Some(format!(
-                "Unknown tool `{}`. The only tool is `{TOOL_NAME}`; {EXPECTED_INPUT}",
-                tool_use.name
-            ))
-        } else if code.is_none() {
-            Some(format!("Invalid input for `{TOOL_NAME}`: expected a string field `code`. {EXPECTED_INPUT}"))
-        } else {
-            None
-        };
+        let rejection = refusal_of(tool_use, schema).or_else(|| {
+            sibling_refused.then(|| {
+                format!("Not run: another call in this turn was refused, and a turn runs all its calls or none. {EXPECTED_INPUT}")
+            })
+        });
         let (Some(code), None) = (code, &rejection) else {
             let content = self.redactor.redact_str(&rejection.unwrap_or_default()).into_owned();
             stats.scripts_failed += 1;
@@ -653,12 +1018,81 @@ impl Agent {
             error: (!outcome.ok).then_some(error_line),
         });
         ToolRun {
-            content: self.redactor.redact_str(&render(&outcome)).into_owned(),
+            content: render(&outcome),
             is_error: !outcome.ok,
             duration: Some(outcome.duration),
             cancelled: outcome.error.as_ref().is_some_and(|e| e.kind == ErrorKind::Cancelled),
         }
     }
+}
+
+/// Why the tool cannot take this call: arguments that are not one valid object, another tool's name, or an input that
+/// fails the schema the tool was advertised with (an object with exactly the allowed properties, the required ones
+/// present, each of its type).
+fn refusal_of(tool_use: &ToolUse, schema: &Value) -> Option<String> {
+    if let Some(reason) = &tool_use.invalid {
+        Some(format!("{reason}\n{EXPECTED_INPUT}"))
+    } else if tool_use.name != TOOL_NAME {
+        Some(format!("Unknown tool `{}`. The only tool is `{TOOL_NAME}`; {EXPECTED_INPUT}", tool_use.name))
+    } else {
+        schema_violation(schema, &tool_use.input)
+            .map(|why| format!("Invalid input for `{TOOL_NAME}`: {why}. {EXPECTED_INPUT}"))
+    }
+}
+
+/// What of `value` the schema does not allow, for the keywords the tool's schema uses: `type`, `properties`,
+/// `required` and `additionalProperties` (`false`).
+fn schema_violation(schema: &Value, value: &Value) -> Option<String> {
+    let declared = |ty: &str| match ty {
+        "object" => value.is_object(),
+        "string" => value.is_string(),
+        "number" => value.is_number(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "boolean" => value.is_boolean(),
+        "array" => value.is_array(),
+        "null" => value.is_null(),
+        _ => true,
+    };
+    match schema.get("type") {
+        Some(Value::String(ty)) if !declared(ty) => return Some(format!("expected a {ty}")),
+        Some(Value::Array(types)) if !types.iter().filter_map(Value::as_str).any(declared) => {
+            return Some("the value is of another type than the schema allows".to_owned())
+        }
+        _ => {}
+    }
+    let (Some(object), Some(properties)) =
+        (value.as_object(), schema.get("properties").and_then(Value::as_object))
+    else {
+        return None;
+    };
+    let type_of = |name: &str| properties.get(name).and_then(|p| p.get("type")).and_then(Value::as_str);
+    for name in
+        schema.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
+    {
+        if !object.contains_key(name) {
+            return Some(match type_of(name) {
+                Some(ty) => format!("expected a {ty} field `{name}`"),
+                None => format!("the field `{name}` is missing"),
+            });
+        }
+    }
+    for (name, field) in object {
+        match properties.get(name) {
+            Some(sub) => {
+                if let Some(why) = schema_violation(sub, field) {
+                    return Some(match type_of(name) {
+                        Some(ty) if sub.get("type").is_some() => format!("expected a {ty} field `{name}`"),
+                        _ => format!("the field `{name}`: {why}"),
+                    });
+                }
+            }
+            None if schema.get("additionalProperties") == Some(&Value::Bool(false)) => {
+                return Some(format!("the field `{name}` is not allowed"));
+            }
+            None => {}
+        }
+    }
+    None
 }
 
 struct ToolRun {
@@ -667,14 +1101,6 @@ struct ToolRun {
     duration: Option<Duration>,
     /// The script was stopped by the cancel flag.
     cancelled: bool,
-}
-
-fn tokens(usage: &Usage) -> u64 {
-    usage
-        .input
-        .saturating_add(usage.cache_read)
-        .saturating_add(usage.cache_write)
-        .saturating_add(usage.output)
 }
 
 /// The engine reports a timeout as a plain error; the model should see it as the violation
@@ -727,13 +1153,21 @@ fn with_cache_flags(history: &[Message], previous_last: Option<usize>) -> Vec<Me
     messages
 }
 
-fn budget_text(budget: &TokenBudget, stats: &Stats, last: &Response) -> String {
-    let mut text = format!(
-        "The token budget of {} tokens was used up after {} turns ({} tokens used), so the task was stopped.",
-        budget.limit(),
-        stats.turns,
-        budget.used()
-    );
+fn budget_text(budget: &TokenBudget, stats: &Stats, last: &Response, metered: bool) -> String {
+    let mut text = if metered {
+        format!(
+            "The token budget of {} tokens was used up after {} turns ({} tokens used), so the task was stopped.",
+            budget.limit(),
+            stats.turns,
+            budget.used()
+        )
+    } else {
+        format!(
+            "The provider reported no token counts for the last call, so the token budget of {} tokens could not be enforced and the task was stopped after {} turns.",
+            budget.limit(),
+            stats.turns
+        )
+    };
     if stats.scripts == 0 {
         text.push_str(" No script had run yet, so the project is unchanged.");
     } else {
@@ -760,17 +1194,22 @@ fn add(total: &mut Usage, more: &Usage) {
     total.cache_write = total.cache_write.saturating_add(more.cache_write);
 }
 
-fn cache_hit_rate(usage: &Usage) -> Option<f64> {
+fn cache_hit_rate(usage: &Usage, known: UsageKnown) -> Option<f64> {
+    if !known.input || !known.cache_read {
+        return None;
+    }
     let total = usage.cache_read.saturating_add(usage.cache_write).saturating_add(usage.input);
     (total > 0).then(|| usage.cache_read as f64 / total as f64)
 }
 
-fn usage_json(usage: &Usage) -> Value {
+/// A field the provider did not report is null, not 0.
+fn usage_json(usage: &Usage, known: UsageKnown) -> Value {
+    let field = |known: bool, n: u64| if known { json!(n) } else { Value::Null };
     json!({
-        "input": usage.input,
-        "output": usage.output,
-        "cache_read": usage.cache_read,
-        "cache_write": usage.cache_write,
+        "input": field(known.input, usage.input),
+        "output": field(known.output, usage.output),
+        "cache_read": field(known.cache_read, usage.cache_read),
+        "cache_write": field(known.cache_write, usage.cache_write),
     })
 }
 
@@ -782,6 +1221,19 @@ fn stop_reason_name(reason: &StopReason) -> String {
         StopReason::Refusal => "refusal".into(),
         StopReason::PauseTurn => "pause_turn".into(),
         StopReason::Other(other) => other.clone(),
+    }
+}
+
+/// The engine's spill file, masked as it is written (a key can straddle two pieces).
+struct SpillMasker(StreamMasker);
+
+impl SpillMask for SpillMasker {
+    fn push(&mut self, text: &str) -> String {
+        self.0.push(text)
+    }
+
+    fn finish(&mut self) -> String {
+        self.0.finish()
     }
 }
 

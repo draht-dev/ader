@@ -4,8 +4,9 @@ mod args;
 mod events;
 mod rpc;
 mod sanitize;
+mod sink;
 
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,7 +15,8 @@ use std::sync::Arc;
 use ader_config::Config;
 use ader_core::{Agent, Event, Report, Task};
 use ader_engine::QuickJs;
-use ader_llm::Anthropic;
+use ader_hooks::{env_credentials, env_secrets, Redactor};
+use ader_llm::provider_from_env;
 use ader_tools::ToolHost;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::flag;
@@ -24,6 +26,9 @@ use sanitize::{one_line, sanitize};
 
 /// Exit code of a run that ended on a usage error or a project file that loosens the global one.
 const USAGE_ERROR: u8 = 2;
+/// Last stderr line of every run that ended before its task started (see `die`): no provider call was
+/// made, so nothing was billed.
+const NO_REQUEST_LINE: &str = "ader: the task did not start, so no request was sent";
 /// Exit codes of a run stopped by a signal: 128 + SIGINT's number is kept for SIGTERM as well.
 const EXIT_CANCELLED: i32 = 130;
 const EXIT_HANGUP: i32 = 129;
@@ -31,27 +36,59 @@ const EXIT_HANGUP: i32 = 129;
 const MAX_ERROR_LINE_CHARS: usize = 300;
 
 fn main() -> ExitCode {
+    // First, before any argument is read: from here on the process cannot be read through /proc.
+    make_non_dumpable();
     // The sandbox helper roles are this binary started again; they must not see the normal
-    // argument parsing, config or signal handling.
+    // argument parsing, config or signal handling (nor any credential: they start with an empty
+    // environment, and the descriptor is not named in it).
     if let Some(code) = ader_sandbox::dispatch(std::env::args_os()) {
         return code;
     }
     // Nothing but argument parsing happens before this match, so `--version` and `--help`
-    // never touch config, TLS or the script engine.
-    let options = match args::parse(std::env::args_os().skip(1)) {
-        Ok(Command::Version) => {
-            println!("ader {}", env!("CARGO_PKG_VERSION"));
-            return ExitCode::SUCCESS;
-        }
-        Ok(Command::Help) => {
-            println!("{USAGE}");
-            return ExitCode::SUCCESS;
-        }
+    // never touch config, TLS, the script engine or the credential handover (they print ader's own
+    // static text and would otherwise wait for the launcher to close its end of the pipe). The
+    // startup rule for the handover covers every command that runs a task.
+    let parsed = args::parse(std::env::args_os().skip(1));
+    if matches!(parsed, Ok(Command::Version | Command::Help)) {
+        sink::install(Redactor::with_credentials(env_secrets(), env_credentials()));
+        sink::print_static(&match parsed {
+            Ok(Command::Version) => format!("ader {}", env!("CARGO_PKG_VERSION")),
+            _ => USAGE.to_owned(),
+        });
+        return ExitCode::SUCCESS;
+    }
+    let handover = take_credentials();
+    sink::install(Redactor::with_credentials(env_secrets(), env_credentials()));
+    let options = match parsed {
         Ok(Command::Run(options)) => options,
-        Err(message) => return usage_error(&message),
+        // Answered above, before the handover.
+        Ok(Command::Version | Command::Help) => return ExitCode::SUCCESS,
+        Err(message) => {
+            // A refused handover leaves the credentials it carried out of the redactor, and the message
+            // quotes what was typed (a value, a flag): with a refused handover nothing typed is shown.
+            return match handover.and_then(|()| ader_credentials::check_lengths(&ader_credentials::var)) {
+                Ok(()) => usage_error(&message),
+                Err(why) => usage_error(&format!(
+                    "the command line is invalid (not shown: the credential handover is refused, {why})"
+                )),
+            };
+        }
     };
-    make_non_dumpable();
+    // A partial handover, or a key too short to be masked, ends the run before it starts.
+    if let Err(message) = handover.and_then(|()| ader_credentials::check_lengths(&ader_credentials::var)) {
+        return fail(options.mode, message);
+    }
     run(options)
+}
+
+/// Takes the credentials a launcher handed over on the descriptor `ADER_CREDENTIALS_FD` names.
+/// They are held in memory and never enter the environment of this process or of its children.
+fn take_credentials() -> Result<(), String> {
+    let Some(fd) = std::env::var_os(ader_credentials::FD_VAR) else { return Ok(()) };
+    let name = ader_credentials::FD_VAR;
+    let fd = fd.to_str().and_then(|v| v.parse::<i32>().ok()).filter(|fd| *fd > 2);
+    let fd = fd.ok_or_else(|| format!("{name} must be the number of a descriptor above 2"))?;
+    ader_credentials::install_from_fd(fd).map_err(|e| format!("{name}: {e}"))
 }
 
 /// A process that is not dumpable cannot be read through `/proc/<pid>/` by its own children
@@ -66,7 +103,7 @@ fn make_non_dumpable() {
 }
 
 fn usage_error(message: &str) -> ExitCode {
-    eprintln!("ader: {message}\n{USAGE}");
+    sink::say_usage(message, USAGE);
     ExitCode::from(USAGE_ERROR)
 }
 
@@ -74,6 +111,9 @@ fn usage_error(message: &str) -> ExitCode {
 /// `error` event on stdout.
 fn die(mode: Mode, code: u8, line: impl std::fmt::Display, message: impl std::fmt::Display) -> ExitCode {
     say(line);
+    // The eval kit reads this line: a run without a session log is a known zero cost only if it can
+    // show that no request was sent.
+    say(NO_REQUEST_LINE);
     if mode != Mode::Text {
         events::write_line(&events::error(&sanitize(&message.to_string()), i32::from(code)));
     }
@@ -127,17 +167,7 @@ fn run(options: Options) -> ExitCode {
     if options.effort.is_some() {
         config.model.effort = options.effort;
     }
-    let provider = config.model.use_.split_once('/').map_or("", |(p, _)| p);
-    if provider != "anthropic" {
-        return fail(
-            mode,
-            format!(
-                "unknown provider `{provider}` in `{}`; only `anthropic` is available",
-                config.model.use_
-            ),
-        );
-    }
-    let client = match Anthropic::from_env() {
+    let client = match provider_from_env(&config.model.use_) {
         Ok(client) => client,
         Err(e) => return fail(mode, e),
     };
@@ -158,7 +188,7 @@ fn run(options: Options) -> ExitCode {
         return fail(mode, "cannot install the signal handler");
     }
 
-    let agent = Agent::new(Box::new(client), Box::new(QuickJs));
+    let agent = Agent::new(client, Box::new(QuickJs));
     if mode == Mode::Rpc {
         let settings = rpc::Settings {
             agent: &agent,
@@ -181,10 +211,9 @@ fn run(options: Options) -> ExitCode {
     finish(&report, hangup.load(Ordering::Relaxed), mode == Mode::Text)
 }
 
-/// One line on stderr. Whatever it quotes (script errors, provider messages, paths) may carry
-/// terminal control sequences, so every line passes the filter, terminal or not.
+/// One line on stderr, through the sink.
 fn say(line: impl std::fmt::Display) {
-    eprintln!("{}", sanitize(&line.to_string()));
+    sink::say(line);
 }
 
 fn progress(event: &Event) {
@@ -215,18 +244,9 @@ fn progress(event: &Event) {
 
 /// `print_answer`: text mode prints the final answer; in json mode it is a `final_answer` event.
 fn finish(report: &Report, hangup: bool, print_answer: bool) -> ExitCode {
-    // A closed stdout (broken pipe) must not turn into a panic or change the exit code.
-    let mut stdout = io::stdout().lock();
     if print_answer && !report.final_text.is_empty() {
-        // A terminal gets text without control sequences; a pipe consumer gets the exact bytes.
-        let text = report.final_text.trim_end();
-        let _ = if stdout.is_terminal() {
-            writeln!(stdout, "{}", sanitize(text))
-        } else {
-            writeln!(stdout, "{text}")
-        };
+        sink::answer(report.final_text.trim_end());
     }
-    let _ = stdout.flush();
     if let Some(error) = &report.error {
         say(format_args!("ader: {error}"));
     }
@@ -239,10 +259,18 @@ fn finish(report: &Report, hangup: bool, print_answer: bool) -> ExitCode {
 }
 
 fn summary(report: &Report) -> String {
-    let u = &report.usage;
+    let (u, k) = (&report.usage, &report.usage_known);
+    // A count the provider did not report is shown as ?, not as 0.
+    let n = |known: bool, v: u64| if known { v.to_string() } else { "?".to_owned() };
     let mut line = format!(
         "{} turns, {} scripts ({} failed), tokens: input {} cache read {} cache write {} output {}",
-        report.turns, report.scripts, report.scripts_failed, u.input, u.cache_read, u.cache_write, u.output
+        report.turns,
+        report.scripts,
+        report.scripts_failed,
+        n(k.input, u.input),
+        n(k.cache_read, u.cache_read),
+        n(k.cache_write, u.cache_write),
+        n(k.output, u.output)
     );
     if let Some(rate) = report.cache_hit_rate {
         line.push_str(&format!(", cache hit {:.0}%", rate * 100.0));

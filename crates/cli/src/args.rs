@@ -17,7 +17,9 @@ Options:
                          on stdout; rpc: JSONL commands on stdin, events and responses on stdout
                          (see docs/events.md). rpc takes no -p.
   -C <dir>               Project root (default: current directory)
-      --model <p/id>     Model as provider/id, overrides model.use (e.g. anthropic/claude-haiku-5-5)
+      --model <p/id>     Model as provider/id, overrides model.use (anthropic/claude-haiku-5-5, openai/<model>,
+                         openrouter/<vendor>/<model>, openai-compat/<model>); keys and base URLs
+                         come from the environment (README: Providers)
       --effort <level>   Effort: low, medium, high, xhigh or max
       --no-session       Do not write a session log to .ader/sessions/
   -V, --version          Print the version

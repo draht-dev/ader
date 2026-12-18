@@ -568,9 +568,9 @@ mod tests {
 
     #[test]
     fn sanitize_redacts_keys_caps_arrays_and_depth() {
-        let r = Redactor::new(["topsecret-value".to_string()]);
+        let r = Redactor::new(["topsecret-value-0123456789".to_string()]);
         let v = json!({
-            "topsecret-value": "topsecret-value in text",
+            "topsecret-value-0123456789": "topsecret-value-0123456789 in text",
             "list": (0..20).collect::<Vec<_>>(),
             "deep": {"a": {"b": {"c": {"d": {"e": 1}}}}},
         });
@@ -588,10 +588,10 @@ mod number_tests {
 
     #[test]
     fn numbers_that_spell_a_secret_are_not_logged() {
-        let redactor = Redactor::new(["77331144".to_owned()]);
-        let args = json!({"path": "not-a-file", "offset": 77_331_144, "list": (0..20).collect::<Vec<_>>()});
+        let redactor = Redactor::new(["7733114477331144".to_owned()]);
+        let args = json!({"path": "not-a-file", "offset": 7_733_114_477_331_144_u64, "list": (0..20).collect::<Vec<_>>()});
         let line = sanitize_args(&args, &redactor).to_string();
-        assert!(!line.contains("77331144"), "{line}");
+        assert!(!line.contains("7733114477331144"), "{line}");
         assert!(line.contains(r#""offset":"[redacted]""#), "{line}");
     }
 }

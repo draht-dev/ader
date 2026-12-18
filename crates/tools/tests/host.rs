@@ -1610,6 +1610,44 @@ fn a_secret_that_crosses_the_argument_cutoff_is_not_logged_in_part() {
 }
 
 #[test]
+fn a_child_gets_no_provider_endpoint_credential_or_proxy_variable() {
+    let dir = TempDir::new().unwrap();
+    let names = [
+        "OPENROUTER_BASE_URL",
+        "OPENAI_COMPAT_BASE_URL",
+        "OPENAI_BASE_URL",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_ADER_TEST_PREFIX",
+        "ANTHROPIC_ADER_TEST_PREFIX",
+        "OPENROUTER_ADER_TEST_PREFIX",
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ];
+    for name in names {
+        std::env::set_var(name, "http://127.0.0.1:9/leak");
+    }
+    std::env::set_var("ADER_TEST_KEEP", "kept");
+    let h = host_with(dir.path(), |c| c.allow.exec = strings(&["env"]));
+    let r = h.invoke("exec", json!({"cmd": "env", "args": []})).unwrap();
+    let seen = r["stdout"].as_str().unwrap().to_owned();
+    for name in names {
+        std::env::remove_var(name);
+    }
+    std::env::remove_var("ADER_TEST_KEEP");
+    for name in names {
+        assert!(!seen.lines().any(|l| l.split('=').next() == Some(name)), "{name} reached the child: {seen}");
+    }
+    assert!(seen.contains("ADER_TEST_KEEP=kept"), "{seen}");
+}
+
+#[test]
 fn a_refused_call_to_an_unregistered_name_is_recorded_under_its_own_label() {
     let dir = TempDir::new().unwrap();
     let h = host(dir.path());

@@ -11,7 +11,9 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use ader_engine::{CallContext, HostError};
-use ader_hooks::{is_secret_name, Redactor, SpillBudget, TaskSpills, Violation, ViolationKind};
+use ader_hooks::{
+    is_private_env_name, ByteMasker, Redactor, SpillBudget, TaskSpills, Violation, ViolationKind,
+};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
 use rustix::process::{kill_process, kill_process_group, waitid, Pid, Signal, WaitId, WaitIdOptions};
@@ -188,8 +190,9 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
         None => {
             let mut command = Command::new(&req.program);
             command.arg0(&req.cmd).args(&req.args).current_dir(&req.cwd);
+            // Lossy: a name that is not UTF-8 (`OPENAI_\xff`) keeps its prefix and is still removed.
             for (name, _) in std::env::vars_os() {
-                if name.to_str().is_some_and(is_secret_name) {
+                if is_private_env_name(&name.to_string_lossy()) {
                     command.env_remove(name);
                 }
             }
@@ -297,6 +300,9 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
         timed_out |= outcome.timed_out;
     }
 
+    out.seal()
+        .and_then(|()| err.seal())
+        .map_err(|e| HostError::new(format!("exec: cannot save the program's output: {e}")))?;
     let mut result = Map::new();
     result.insert("code".into(), json!(status.code()));
     let (stdout, out_cut) = out.finish(env, "", &mut result);
@@ -434,6 +440,9 @@ struct Stream<'a> {
     cut_at: usize,
     total: u64,
     spill: Option<(File, String)>,
+    /// Masks what goes to the spill file: the file never holds a secret, not even one that
+    /// straddles two reads. The head stays raw in memory and is redacted when it is returned.
+    mask: ByteMasker,
     /// Bytes of the task's spill budget this stream holds.
     reserved: u64,
     files: &'a TaskSpills,
@@ -449,6 +458,7 @@ impl<'a> Stream<'a> {
             cut_at: env.truncate_bytes,
             total: 0,
             spill: None,
+            mask: ByteMasker::new(env.redactor),
             reserved: 0,
             files: env.files,
             cap_hit: false,
@@ -479,6 +489,14 @@ impl<'a> Stream<'a> {
         Ok(())
     }
 
+    /// The output is over: writes what the mask still held back to the spill file.
+    fn seal(&mut self) -> io::Result<()> {
+        match &mut self.spill {
+            Some((file, _)) => file.write_all(&self.mask.finish()),
+            None => Ok(()),
+        }
+    }
+
     /// Keeps the chunk in the head and, past the cut, in the spill file. False when the spill
     /// budget has no room for it: the file is then deleted and the stream keeps only its head.
     fn accept(&mut self, chunk: &[u8], budget: &SpillBudget) -> io::Result<bool> {
@@ -490,8 +508,9 @@ impl<'a> Stream<'a> {
             if budget.reserve(need) {
                 self.reserved += need;
                 let (mut file, path) = self.files.create_file()?;
-                file.write_all(&self.head)?;
-                file.write_all(chunk)?;
+                let mut masked = self.mask.push(&self.head);
+                masked.extend(self.mask.push(chunk));
+                file.write_all(&masked)?;
                 self.spill = Some((file, path));
             } else {
                 fits = false;
@@ -499,7 +518,7 @@ impl<'a> Stream<'a> {
         } else if let Some((file, _)) = &mut self.spill {
             if budget.reserve(chunk.len() as u64) {
                 self.reserved += chunk.len() as u64;
-                file.write_all(chunk)?;
+                file.write_all(&self.mask.push(chunk))?;
             } else {
                 fits = false;
             }

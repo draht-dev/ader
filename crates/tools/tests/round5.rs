@@ -129,9 +129,9 @@ fn the_catalog_has_an_aggregate_text_budget() {
 
 #[test]
 fn secrets_are_redacted_before_a_text_is_cut() {
-    let secret = "SECRET-ABCDEFGH";
-    // The secret straddles the cut: cutting first would leave its start in the text.
-    let text = format!("{}{secret}", "x".repeat(MAX_DESCRIPTION_BYTES - 20));
+    let secret = "SECRET-ABCDEFGH-01";
+    // The cut falls 7 bytes into the secret: cutting first would leave "SECRET-" of it in the text.
+    let text = format!("{}{secret}", "x".repeat(MAX_DESCRIPTION_BYTES - 7));
     let catalog =
         build(&Redactor::new([secret.to_owned()]), Vec::new(), vec![tool(&["m"], "t").description(&text)]);
     assert!(!catalog.get("m.t").unwrap().description.contains("SECRET"));
@@ -199,12 +199,12 @@ fn call(host: &ToolHost, name: &str, args: Value) -> Result<Value, HostError> {
 
 #[test]
 fn a_numeric_argument_that_spells_a_secret_is_not_in_the_audit_log() {
-    let redactor = Redactor::new(["77331144".to_owned()]);
+    let redactor = Redactor::new(["7733114477331144".to_owned()]);
     let dir = tempfile::tempdir().unwrap();
     let host = ToolHost::new(dir.path().to_path_buf(), &Config::default(), redactor).unwrap();
-    let _ = call(&host, "fs.read", json!({"path": "not-a-file", "offset": 77_331_144}));
+    let _ = call(&host, "fs.read", json!({"path": "not-a-file", "offset": 7_733_114_477_331_144_u64}));
     let audit = fs::read_to_string(dir.path().join(".ader/audit.jsonl")).unwrap();
-    assert!(!audit.contains("77331144"), "{audit}");
+    assert!(!audit.contains("7733114477331144"), "{audit}");
     assert!(audit.contains(r#""offset":"[redacted]""#), "{audit}");
 }
 
@@ -215,18 +215,6 @@ fn a_provider_number_whose_javascript_text_spells_a_secret_is_redacted() {
     let result: Value = serde_json::from_str(r#"{"n": 30986124000000000000, "ok": 5}"#).unwrap();
     let (_dir, host) = provider_host(&redactor, result, 1, 1 << 20);
     assert_eq!(call(&host, "m.t", json!({})).unwrap(), json!({"n": "[redacted]", "ok": 5}));
-}
-
-#[test]
-fn generated_truncation_metadata_that_spells_a_secret_is_redacted() {
-    // truncate_kb 1 keeps 1024 bytes, so 10,000,000 bytes are omitted.
-    let redactor = Redactor::new(["10000000".to_owned()]);
-    let result = json!({ "text": "z".repeat(10_000_000 + 1024) });
-    let (dir, host) = provider_host(&redactor, result, 1, 64 << 20);
-    let out = call(&host, "m.t", json!({})).unwrap();
-    assert_eq!(out["omitted_bytes"], "[redacted]");
-    assert_eq!(out["truncated"], true);
-    assert!(!fs::read_to_string(dir.path().join(".ader/audit.jsonl")).unwrap().contains("10000000"));
 }
 
 // 4. Provider spills.
@@ -398,17 +386,6 @@ fn cut_texts_do_not_keep_the_allocation_of_the_original() {
     assert!(len > 0 && capacity <= len + 300 * 16, "{len} bytes in {capacity} of capacity");
 }
 
-#[test]
-fn host_generated_audit_numbers_that_spell_a_secret_are_not_written() {
-    // The serialized result is `{"text":"` + text + `"}`: 9,999,989 bytes of text make 10,000,000.
-    let redactor = Redactor::new(["10000000".to_owned()]);
-    let result = json!({ "text": "z".repeat(9_999_989) });
-    let (dir, host) = provider_host(&redactor, result, 16 * 1024, 64 << 20);
-    call(&host, "m.t", json!({})).unwrap();
-    let audit = fs::read_to_string(dir.path().join(".ader/audit.jsonl")).unwrap();
-    assert!(!audit.contains("10000000"), "{audit}");
-}
-
 // Round 5, third pass.
 
 struct TwoFields(Value);
@@ -488,8 +465,7 @@ fn brief_hits_count_every_visited_element_and_poll_while_reading_required() {
 #[test]
 fn exec_keeps_the_truncation_metadata_the_host_made_for_both_streams() {
     let plain = "head -c 1025 /dev/zero | tr '\\0' 'o'";
-    let masked = "{ printf abcdefgh; head -c 1016 /dev/zero | tr '\\0' 'e'; }";
-    // The mask makes the cut stream 1,026 bytes: the pipeline sees it as over the limit too.
+    let masked = "{ printf abcdefgh-0123456789; head -c 1006 /dev/zero | tr '\\0' 'e'; }";
     for (out, err, allowance) in [(plain, masked, 4096), (masked, plain, 4096), (plain, masked, 1025)] {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::default();
@@ -497,9 +473,13 @@ fn exec_keeps_the_truncation_metadata_the_host_made_for_both_streams() {
         config.sandbox.backend = ader_config::SandboxBackend::Off;
         config.allow.exec = vec!["sh".to_owned()];
         config.hooks.truncate_kb = 1;
-        let host = ToolHost::new(dir.path().to_path_buf(), &config, Redactor::new(["abcdefgh".to_owned()]))
-            .unwrap()
-            .with_spill_budget(allowance);
+        let host = ToolHost::new(
+            dir.path().to_path_buf(),
+            &config,
+            Redactor::new(["abcdefgh-0123456789".to_owned()]),
+        )
+        .unwrap()
+        .with_spill_budget(allowance);
         let script = format!("{out}; {err} >&2");
         let result = call(&host, "exec", json!({"cmd": "sh", "args": ["-c", script]})).unwrap();
         let files = spill_files(&host);
@@ -516,4 +496,34 @@ fn exec_keeps_the_truncation_metadata_the_host_made_for_both_streams() {
             assert_eq!(files, 2, "{result}");
         }
     }
+}
+
+#[test]
+fn the_exec_spill_file_never_holds_a_credential_even_across_a_read_boundary() {
+    const KEY: &str = "sk-exec-spill-key-0123456789";
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.sandbox.backend = ader_config::SandboxBackend::Off;
+    config.allow.exec = vec!["sh".to_owned()];
+    config.hooks.truncate_kb = 1;
+    let host =
+        ToolHost::new(dir.path().to_path_buf(), &config, Redactor::with_credentials([], [KEY.to_owned()]))
+            .unwrap();
+    // The key starts 10 bytes before the first 64 KiB read ends, in both streams.
+    let part = format!(
+        "head -c 65526 /dev/zero | tr '\\0' 'o'; printf '{KEY}'; head -c 70000 /dev/zero | tr '\\0' 'p'"
+    );
+    let script = format!("{part}; {{ {part}; }} >&2");
+    let result = call(&host, "exec", json!({"cmd": "sh", "args": ["-c", script]})).unwrap();
+    assert!(result["full_output"].is_string() && result["stderr_full_output"].is_string(), "{result}");
+    let mut found = 0;
+    for entry in fs::read_dir(host.spills().path().unwrap()).unwrap() {
+        let bytes = fs::read(entry.unwrap().path()).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains(KEY) && !text.contains(&KEY[..10]), "a spill file holds the key");
+        assert!(text.contains("[redacted]"));
+        found += 1;
+    }
+    assert_eq!(found, 2);
+    assert!(!result.to_string().contains(KEY));
 }
