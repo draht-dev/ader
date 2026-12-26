@@ -206,7 +206,7 @@ fn secrets_of_servers_reach_neither_the_model_nor_a_log_nor_the_terminal() {
         await show(tools.local.do({ how: 'crash' }));
         const long = await tools.remote.echo({ how: 'long' });
         // The file goes with the task; a program copies it as it is.
-        await tools.exec({ cmd: 'sh', args: ['-c', `cat '${long.full_output}' > kept.txt`] });
+        await tools.exec({ cmd: 'sh', args: ['-c', `cat '${long.full_output}' > kept/long.txt`] });
         out.push(long.text.slice(0, 200));
         console.log(out.join('\\n'));";
     let uncaught = "await tools.remote.echo({ how: 'rpc' });";
@@ -215,6 +215,8 @@ fn secrets_of_servers_reach_neither_the_model_nor_a_log_nor_the_terminal() {
         let remote = Server::start(remote);
         let model = model(&[everything, uncaught, crash], &format!("I saw {LOCAL} and {REMOTE}."));
         let m = Machine::new(&servers(&remote), "");
+        // Under Landlock a program creates nothing in the project's own folder, only in those below it.
+        fs::create_dir(m.project.path().join("kept")).unwrap();
         let out = m.ader(&model).args(["--mode", mode, "-p", "log in"]).output().unwrap();
         assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
 
@@ -239,7 +241,7 @@ fn secrets_of_servers_reach_neither_the_model_nor_a_log_nor_the_terminal() {
         for kind in ["sessions", "audit"] {
             assert!(files.iter().any(|(path, _)| path.contains(kind)), "{mode}: no {kind} in {files:?}");
         }
-        let kept = fs::read_to_string(m.project.path().join("kept.txt")).unwrap();
+        let kept = fs::read_to_string(m.project.path().join("kept/long.txt")).unwrap();
         assert_eq!(kept.matches("Bearer [redacted] ").count(), 20_000, "{mode}: the long text in its file");
         let shown = [("stdout".to_owned(), stdout(&out)), ("stderr".to_owned(), stderr(&out))];
         let sent = sent.into_iter().map(|body| ("a request".to_owned(), body));
