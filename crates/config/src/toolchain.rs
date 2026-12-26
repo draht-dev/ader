@@ -33,12 +33,15 @@ pub struct ReadGrant {
     pub target: PathBuf,
 }
 
-/// The places the entries are checked against, links followed.
+/// A place that no entry may be or contain, and whether one may lie inside.
+type Closed = (&'static str, PathBuf, bool);
+
+/// What the entries of the global file are checked against.
 pub(crate) struct Places {
     /// `$HOME` as it is set.
     home: Option<PathBuf>,
-    /// What no entry may be or contain, and whether one may lie inside.
-    closed: Vec<(&'static str, PathBuf, bool)>,
+    /// By name: links are followed only when there is an entry to check.
+    closed: Vec<Closed>,
 }
 
 impl Places {
@@ -59,14 +62,14 @@ impl Places {
             ("ader's cache directory", cache.map(|c| c.join("ader")), false),
             ("ader's directory for staged changes", Some(stage), false),
         ];
-        let closed = closed
-            .into_iter()
-            .filter_map(|(what, path, inside)| {
-                let path = path?;
-                Some((what, lead(&path).map_or(path, |(real, _)| real), inside))
-            })
-            .collect();
-        Self { home, closed }
+        let closed = closed.into_iter().filter_map(|(what, path, inside)| Some((what, path?, inside)));
+        Self { home, closed: closed.collect() }
+    }
+
+    /// The closed places, links followed.
+    fn closed(&self) -> Vec<Closed> {
+        let real = |path: &PathBuf| lead(path).map_or_else(|_| path.clone(), |(real, _)| real);
+        self.closed.iter().map(|(what, path, inside)| (*what, real(path), *inside)).collect()
     }
 
     /// `~/x` below the home directory; every other text as it is.
@@ -79,13 +82,13 @@ impl Places {
     }
 
     /// `None` when there is no such file or directory on this machine.
-    fn grant(&self, text: &str) -> Result<Option<ReadGrant>, String> {
+    fn grant(&self, text: &str, closed: &[Closed]) -> Result<Option<ReadGrant>, String> {
         let written = if text == "~" { self.expand("~/")? } else { self.expand(text)? };
         if !written.is_absolute() || text.contains('\0') {
             return Err("must be an absolute path or start with `~/`".to_owned());
         }
         let (target, exists) = lead(&written).map_err(|e| format!("cannot be looked up: {e}"))?;
-        for (what, path, inside) in &self.closed {
+        for (what, path, inside) in closed {
             if path.starts_with(&target) {
                 return Err(format!(
                     "is or contains {what}; list the directory programs need, such as `~/.cargo/registry`"
@@ -125,12 +128,13 @@ impl Source<'_> {
         let array = item
             .as_array()
             .ok_or_else(|| self.error(item.span(), Some(FIELD), "expected an array of paths"))?;
+        let closed = if array.is_empty() { Vec::new() } else { places.closed() };
         let mut grants = Vec::new();
         for (i, entry) in array.iter().enumerate() {
             let grant = entry
                 .as_str()
                 .ok_or_else(|| "must be a string".to_owned())
-                .and_then(|text| places.grant(text))
+                .and_then(|text| places.grant(text, &closed))
                 .map_err(|why| self.error(entry.span(), Some(FIELD), format!("entry {} {why}", i + 1)))?;
             grants.extend(grant);
         }
