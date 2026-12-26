@@ -541,14 +541,15 @@ Links themselves are checked at apply. Mounting a link read-only would also cove
    **Commit and rollback.** ader moves each original aside into the private directory and
    records each step in a journal. Any error rolls everything back. If somebody else changed or
    removed the program's version after it was in place, it stays that way. The error then names
-   the directory that keeps the original. A directory comes back with its old permissions, also
-   if somebody gave the program's version others in that moment. Only after the whole batch
-   succeeded are the moved-aside originals deleted (failing to do that is reported, see the
-   known limits, and never undoes the commit).
+   the directory that keeps the original. Only after the whole batch succeeded are the
+   moved-aside originals deleted (failing to do that is reported, see the known limits, and
+   never undoes the commit).
    Directory mode changes, including that of a write root itself, are journaled with the complete
    original mode (set-id and sticky bits too) and come around the content: a directory that
    ends up read-only is made so after what is inside it is in place (deepest first), one that
-   becomes fully accessible before it. New directories get their mode last. If rolling back itself fails, the
+   becomes fully accessible before it. A new directory has its mode from the start. Only one
+   that its owner cannot read, write or enter gets it after the commit, because ader could not
+   move it otherwise. If rolling back itself fails, the
    error says so and names the directory that still holds the originals, which is then kept.
 5. Cancel or a deadline before the commit starts: nothing was changed, the result says so. The
    clock is looked at while reading the upper directory, while checking and comparing, and while preparing
@@ -682,6 +683,11 @@ body, so a host-side edit cannot interleave with staging and its apply step. The
   was there before. A file the program changed can then come back after somebody deleted it,
   and old files somebody moved to the same place can be replaced. Landlock writes directly and
   has no staged check.
+* **Open files stay the old ones.** Under bubblewrap ader replaces what a program changed, it
+  does not write into the old files. A process that already has such a file open, for example
+  a server with its database, keeps using the old one. The same goes for a process that works
+  in a directory the program replaced. ader does not see what they write there after its last
+  look, and it is lost. Start them again after a program changed their files.
 * The staged check can also be too strict. A file somebody only touched, linked or gave
   another mode counts as changed. A program that rewrites every file conflicts with an edit
   of any of them, even if it did not change their content.
