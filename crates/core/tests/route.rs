@@ -515,8 +515,11 @@ fn what_a_failed_model_billed_counts_for_the_budget_and_the_totals() {
             chain(vec![("anthropic/a", vec![costly()]), ("openai/b", vec![done("no")])]);
         setup.config.budget.tokens = tokens_budget;
         let run = setup.run();
-        assert_ne!(run.report.exit, Exit::Ok, "{tokens_budget}");
-        assert!(run.error().contains("budget"), "{}", run.error());
+        assert_eq!(run.report.exit, Exit::BudgetExceeded, "{tokens_budget}: {}", run.error());
+        let used_up = Event::BudgetExceeded { rule: "budget.tokens", used: 750, limit: tokens_budget };
+        assert!(run.events.contains(&used_up), "{tokens_budget}: {:?}", run.events);
+        let summary = run.session().pop().unwrap();
+        assert_eq!(summary["budget_rule"], "budget.tokens", "{summary}");
         assert_eq!(scripts[1].requests().len(), 0, "{tokens_budget}");
     }
 }
