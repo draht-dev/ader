@@ -743,6 +743,10 @@ impl Accumulator {
     /// Records one `tool_calls` entry as it came; which call it belongs to is decided at the end. No field is
     /// dropped on the way: one of the wrong type makes the turn malformed.
     fn fragment(&mut self, f: &Value, sink: &mut Sink<'_>) {
+        // An empty placeholder after finish carries no call. A key, even alone, still counts.
+        if self.finish.is_some() && f.as_object().is_some_and(Map::is_empty) {
+            return;
+        }
         if !f.is_object() {
             self.bad("a tool call that is not an object");
             return;
