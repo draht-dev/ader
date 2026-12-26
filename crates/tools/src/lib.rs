@@ -11,6 +11,7 @@ mod discovery;
 mod exec;
 mod fs;
 mod gitconfig;
+mod gitindex;
 mod lock;
 mod names;
 mod paths;
@@ -243,10 +244,11 @@ impl ToolHost {
         self
     }
 
-    /// Limits how many directory entries the native sandbox may look at per call.
+    /// Limits entries in the task's repository search and each native write-root scan.
     #[must_use]
     pub fn with_scan_entries(mut self, entries: usize) -> Self {
         self.confinement.set_scan_entries(entries);
+        self.sandbox.index_limit = entries;
         self
     }
 
@@ -313,6 +315,11 @@ impl ToolHost {
     /// Why the audit log is off for this run, if it is. The caller can report it once.
     pub fn audit_error(&self) -> Option<String> {
         self.pipeline.audit_error()
+    }
+
+    /// The repository search may reach its limit during a script. Report that once per task.
+    pub fn take_git_warning(&self) -> Option<String> {
+        self.sandbox.git.take_warning().map(|w| self.pipeline.redactor().redact_str(&w).into_owned())
     }
 
     /// The host calls finished since the last call, and how many more were not kept.
@@ -566,7 +573,12 @@ impl ToolHost {
         self.pipeline.run_numbered(
             ctx.seq,
             call,
-            policy,
+            || {
+                if matches!(function, "fs.write" | "fs.remove" | "fs.rename") {
+                    self.sandbox.git.ensure(&self.sandbox, ctx, function)?;
+                }
+                policy()
+            },
             |p| {
                 budget(p)?;
                 #[cfg(test)]
@@ -627,7 +639,7 @@ impl ToolHost {
                 &call(&fs::RENAME, &[]),
                 || fs::rename_policy(sb, &args),
                 |_| Ok(()),
-                fs::rename_body,
+                |r| fs::rename_body(sb, r),
             ),
             "fs.list" => self.run(
                 ctx,
@@ -650,7 +662,13 @@ impl ToolHost {
                     ctx,
                     function,
                     &call(&exec::EXEC, &EXEC_TRUNCATE),
-                    || exec::policy(sb, &self.programs, &self.confinement, &args),
+                    || {
+                        let req = exec::policy(sb, &self.programs, &self.confinement, &args)?;
+                        if !self.confinement.is_off() {
+                            sb.git.ensure(sb, ctx, function)?;
+                        }
+                        Ok(req)
+                    },
                     |_| Ok(()),
                     |r| exec::body(r, &env, ctx),
                 )
