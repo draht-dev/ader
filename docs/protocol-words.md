@@ -75,6 +75,7 @@ Every key must also be at least 16 bytes after trimming. See
 - `source_unreadable`
 - `truncated_fields`
 - `unparsed_exports`
+- `unreadable_directories`
 - `unreadable_files`
 - `unresolved_import`
 - `upstream_inference_completions_cost`
