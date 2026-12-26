@@ -16,6 +16,7 @@ mod lock;
 mod names;
 mod net;
 mod net_fetch;
+mod net_lookup;
 mod net_proxy;
 mod paths;
 mod prefix;

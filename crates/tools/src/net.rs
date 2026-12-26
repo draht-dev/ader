@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
 use std::thread;
@@ -17,6 +17,8 @@ use ader_hooks::{Pipeline, Redactor, Violation, ViolationKind};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS};
 use serde_json::{json, Value};
 
+use crate::net_lookup::{Lookups, OF_THIS_PROCESS};
+
 pub const RULE: &str = "allow.net";
 /// How the audit log names a connection, whoever made it. Not an identifier, so no tool has it.
 const RECORD: &str = "@net";
@@ -24,7 +26,7 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Addresses of one name that are tried. All of them are checked.
 const MAX_ADDRESSES: usize = 16;
 /// How often a wait looks whether the call is over.
-const STOP_POLL: Duration = Duration::from_millis(20);
+pub const STOP_POLL: Duration = Duration::from_millis(20);
 
 /// Why a connection was not made.
 #[derive(Debug)]
@@ -40,11 +42,17 @@ pub enum NetError {
 pub struct Net {
     rules: Arc<[NetRule]>,
     redactor: Redactor,
+    lookups: &'static Lookups,
 }
 
 impl Net {
     pub fn new(rules: &[NetRule], redactor: Redactor) -> Self {
-        Self { rules: rules.into(), redactor }
+        Self { rules: rules.into(), redactor, lookups: &OF_THIS_PROCESS }
+    }
+
+    #[cfg(test)]
+    pub fn with_lookups(self, lookups: &'static Lookups) -> Self {
+        Self { lookups, ..self }
     }
 
     /// Whether anything can be reached at all.
@@ -87,15 +95,16 @@ impl Net {
     }
 
     /// The addresses of a host that [`Net::check_host`] let through, all of them checked. Connect to
-    /// these and never to the name again: it could stand for something else by then. Blocks as
-    /// long as the system's resolver does; see [`in_background`].
-    pub fn resolve(&self, host: &NetHost, port: u16) -> Result<Vec<SocketAddr>, NetError> {
+    /// these and never to the name again: it could stand for something else by then.
+    pub fn resolve(
+        &self,
+        host: &NetHost,
+        port: u16,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Vec<SocketAddr>, NetError> {
         let mut addresses: Vec<SocketAddr> = match host {
             NetHost::Ip(ip) => vec![SocketAddr::new(*ip, port)],
-            NetHost::Name(name) => (name.as_str(), port)
-                .to_socket_addrs()
-                .map_err(|e| NetError::Failed(format!("cannot resolve `{host}`: {e}")))?
-                .collect(),
+            NetHost::Name(name) => self.lookups.ask(name, port, stopped)?,
         };
         if addresses.is_empty() {
             return Err(NetError::Failed(format!("`{host}` has no address")));
@@ -114,8 +123,7 @@ impl Net {
         port: u16,
         stopped: &dyn Fn() -> bool,
     ) -> Result<TcpStream, NetError> {
-        let (net, target) = (self.clone(), host.clone());
-        let addresses = in_background(stopped, move || net.resolve(&target, port))??;
+        let addresses = self.resolve(host, port, stopped)?;
         in_background(stopped, move || {
             let until = Instant::now() + CONNECT_TIMEOUT;
             let mut last = io::Error::from(io::ErrorKind::TimedOut);
@@ -170,7 +178,7 @@ pub fn authority(host: &NetHost, port: u16) -> String {
 }
 
 /// Runs `work` on a thread of its own and waits for it until `stopped` says so. The thread is then left
-/// alone: a system call that resolves or connects cannot be interrupted. It ends by itself, and what
+/// alone: a system call that connects cannot be interrupted. It ends by itself, and what
 /// it opened is closed unused.
 pub fn in_background<T: Send + 'static>(
     stopped: &dyn Fn() -> bool,

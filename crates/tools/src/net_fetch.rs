@@ -196,10 +196,7 @@ fn send(req: &FetchReq, net: &Net, ctx: &CallContext<'_>, line: &mut Record) -> 
         NetError::Stopped => over(ctx, &at),
     };
     check(net, req)?;
-    let (resolver, name) = (net.clone(), host.clone());
-    let port = *port;
-    let addresses =
-        in_background(&stopped, move || resolver.resolve(&name, port)).and_then(|r| r).map_err(failed)?;
+    let addresses = net.resolve(host, *port, &stopped).map_err(failed)?;
 
     let mut request = Request::builder().method(req.method.clone()).uri(req.target.to_string());
     if let Some(headers) = request.headers_mut() {

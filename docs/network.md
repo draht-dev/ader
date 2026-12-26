@@ -72,6 +72,7 @@ A refusal is a `Violation` that names the rule and the host:
 | `credential` | The URL (host included), a header or the body contains one of ader's credentials (every value it masks in its output), as it is, percent-encoded or in a Base64 `Basic` header. Nothing is sent. |
 | `net.body` (kind `budget`) | The body is larger than 32 MiB. |
 | `net.full_output` (kind `budget`) | The body is too long for a result and the task's space for full results is used up. The request was made: `status` is that of the answer. A larger `hooks.truncate_kb` lets longer bodies fit in a result. |
+| `net.lookups` (kind `budget`) | 16 name lookups are open without an answer (see [Known limits](#known-limits)). |
 
 To reach a development server by name, list both: `net = ["localhost:3000", "127.0.0.1:3000", "[::1]:3000"]`.
 
@@ -86,7 +87,8 @@ interface with ader's proxy on it, `http://127.0.0.1:3128`. `HTTP_PROXY`, `HTTPS
 * passes on plain `http://` requests and `CONNECT host:port`, to listed hosts, with the same check of
   the resolved addresses as `net.fetch`; anything else gets `403` with the reason in its body, and the result of
   `exec` names it in `net_refused` (at most 20 hosts);
-* resolves the names itself: the program has no DNS;
+* resolves the names itself: the program has no DNS. With too many lookups open it answers `503`, which is
+  not in `net_refused`;
 * takes the host from the request line, never from the `Host` header, and serves one request per
   connection, so that a second one cannot reach another host;
 * refuses a request that contains one of ader's credentials, as far as it can see one (not inside a tunnel);
@@ -153,4 +155,9 @@ and a `host_call` event ([events.md](events.md)), with the function `@net`:
   inside a `CONNECT` tunnel.
 * Names are resolved by the system's resolver, so `/etc/hosts` and the search domains of the machine apply. The result
   is checked like any other.
+* The system's resolver cannot be interrupted. A deadline or a cancel ends the call at once, but a lookup without an answer
+  keeps a thread and a socket of ader until the resolver gives up, often after 5 to 30 seconds. At most 16 lookups
+  are open at a time in one ader process, for `net.fetch` and programs together; calls for the same name and port
+  share one. A call that would need another fails at once with `net.lookups`. A program that connects to more
+  than 16 different hosts at the same moment can run into this too.
 * International names with symbols or emoji must be listed in their `xn--` form.

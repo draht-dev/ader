@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use ader_config::NetHost;
 use ader_engine::HostError;
-use ader_hooks::{ByteMasker, Violation};
+use ader_hooks::{ByteMasker, Violation, ViolationKind};
 use ader_sandbox::Handoff;
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::io::Errno;
@@ -74,9 +74,9 @@ impl<'a> ExecNet<'a> {
     fn log(&mut self) {
         let Some(proxy) = &self.proxy else { return };
         for record in proxy.records.try_iter() {
-            if record.error.as_ref().is_some_and(|e| e.name == "Violation")
-                && self.refused.len() < MAX_REFUSED
-            {
+            // A policy, not a limit that is reached for the moment.
+            let refused = |e: &HostError| e.fields.get("kind").is_some_and(|kind| kind == "policy");
+            if record.error.as_ref().is_some_and(refused) && self.refused.len() < MAX_REFUSED {
                 self.refused.insert(format!("{}:{}", record.host, record.port));
             }
             (self.record)(record);
@@ -307,7 +307,11 @@ fn serve(client: &TcpStream, shared: &Shared) -> Option<Record> {
 
 fn refused(violation: Violation) -> (Reject, HostError) {
     let text = format!("{}. {}", violation.message, violation.hint);
-    (Reject(403, "Forbidden", text), violation.into())
+    let reject = match violation.kind {
+        ViolationKind::Budget => Reject(503, "Service Unavailable", text),
+        _ => Reject(403, "Forbidden", text),
+    };
+    (reject, violation.into())
 }
 
 /// An exchange that ended before it was complete.
@@ -968,6 +972,7 @@ mod tests {
     use ader_hooks::Redactor;
 
     use super::*;
+    use crate::net_lookup;
 
     /// What is recorded of `request` when the server answers `reply` and is then silent (or resets the
     /// connection), and the call ends once the client has read what there is.
@@ -1012,6 +1017,30 @@ mod tests {
         let r = recorded("CONNECT SERVER HTTP/1.1\r\n\r\nword", "abc", true);
         assert_eq!((r.status, r.sent, r.received), (Some(200), 4, 3));
         assert!(r.error.is_some());
+    }
+
+    /// That is no refusal of the host, which only the user could change.
+    #[test]
+    fn too_many_open_lookups_are_a_temporary_failure() {
+        fn silent(_: &str, _: u16) -> io::Result<Vec<std::net::SocketAddr>> {
+            loop {
+                thread::park();
+            }
+        }
+        let net = Net::new(&[NetRule::parse("*.example.com").unwrap()], Redactor::default())
+            .with_lookups(net_lookup::tests::all_in_use(silent));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut proxy = Proxy::start(listener, net).unwrap();
+        client.write_all(b"CONNECT one-more.example.com:443 HTTP/1.1\r\n\r\n").unwrap();
+        let mut got = String::new();
+        client.read_to_string(&mut got).unwrap();
+        assert!(got.starts_with("HTTP/1.1 503 ") && got.contains("lookups"), "{got}");
+        drop(client);
+        proxy.stop();
+        let e = proxy.records.try_recv().unwrap().error.unwrap();
+        assert_eq!(e.fields["kind"], "budget", "{e:?}");
     }
 
     /// Runs the proxy on a plain socket of this machine, with a server behind it that sends `reply`
