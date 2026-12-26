@@ -224,9 +224,9 @@ impl SandboxRuntime {
     #[must_use]
     pub fn with_net(mut self, net: &NetHosts, emptied: bool) -> Self {
         self.proxy = net.is_open();
-        // What a program started itself. A server of this machine is behind the proxy: if one is listed, the
-        // program has to ask there.
-        self.no_proxy = if net.lists_loopback() { "" } else { "localhost,127.0.0.1,::1" };
+        // What a program started itself. Some look for an IPv6 address as it stands in a URL. A server of this
+        // machine is behind the proxy: if one is listed, the program has to ask there.
+        self.no_proxy = if net.lists_loopback() { "" } else { "localhost,127.0.0.1,::1,[::1]" };
         self.net_limited = self.proxy || emptied;
         self
     }

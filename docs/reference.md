@@ -106,7 +106,7 @@ describes what each budget counts and what happens at its limit.
 | Key | Type | Default | Example | Meaning |
 | --- | --- | --- | --- | --- |
 | `mcp.project_env` | array of strings | `[]` | `["DOCS_TOKEN"]` | Global file only. Environment variables that servers defined in a project may refer to. |
-| `mcp.project_hosts` | array of strings | `[]` | `["docs.example", "127.0.0.1:8080"]` | Global file only. Hosts that servers defined in a project may use. |
+| `mcp.project_hosts` | array of strings | `[]` | `["docs.example", "127.0.0.1:8080"]` | Global file only. Hosts that the `url` of a server defined in a project may name. |
 
 A server is a table `[mcp.<name>]` with these keys. [MCP servers](mcp.md) has examples and the rules for
 secrets and for servers that a project defines.

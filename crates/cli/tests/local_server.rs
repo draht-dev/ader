@@ -217,7 +217,9 @@ fn programs_ask_the_proxy_for_this_machine_only_if_it_is_listed() {
     }
     let f = Fixture::new();
     for (net, expected) in [
-        ("example.com", "localhost,127.0.0.1,::1"),
+        ("example.com", "localhost,127.0.0.1,::1,[::1]"),
+        // Nobody calls their own server that, so both can be reached.
+        ("0.0.0.0:3000", "localhost,127.0.0.1,::1,[::1]"),
         ("localhost:3000", ""),
         ("app.localhost:3000", ""),
         ("127.0.0.1:8080", ""),
