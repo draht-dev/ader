@@ -636,13 +636,21 @@ fn f12_the_read_limit_of_scripts_does_not_hold_for_what_ader_reads_itself() {
 fn f12_a_graph_or_source_over_its_own_limit_is_a_typed_error() {
     let dir = project("review");
     let source = File::options().append(true).open(dir.path().join("f3/lib.ts")).unwrap();
-    source.set_len(8_000_001).unwrap();
+    // Valid source and JSON even if a limit were accidentally lifted.
+    let pad = |mut file: &File, len: u64| {
+        use std::io::Read;
+        let mut spaces = std::io::repeat(b' ').take(len - file.metadata().unwrap().len());
+        std::io::copy(&mut spaces, &mut file).unwrap();
+    };
+    let original = source.metadata().unwrap().len();
+    pad(&source, 8_000_001);
     source.set_modified(SystemTime::now() - Duration::from_secs(60)).unwrap();
     let h = host(dir.path(), |_| {});
     let err = call(&h, "code.exports", json!({})).unwrap_err();
     assert_eq!(code_of(&err), "source_unreadable", "{err:?}");
     let graph = File::options().append(true).open(dir.path().join(DEFAULT_CODE_GRAPH)).unwrap();
-    graph.set_len((256 << 20) + 1).unwrap();
+    source.set_len(original).unwrap();
+    pad(&graph, (256 << 20) + 1);
     let err = call(&h, "code.exports", json!({})).unwrap_err();
     assert_eq!(code_of(&err), "graph_invalid", "{err:?}");
 }

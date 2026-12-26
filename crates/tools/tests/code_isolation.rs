@@ -1484,7 +1484,7 @@ fn r15_a_package_name_that_cannot_be_read_or_spelled_is_any_name() {
     assert_eq!(status_of(&call_in(&host, 60).unwrap(), "a.ts:value"), json!("uncertain"));
     // A manifest of more than ader reads: it may name the project by anything.
     let dir = named(&[("a.ts", "value"), ("b.ts", "other")]);
-    let manifest = format!("{{ \"name\": \"@pkg/lib\", \"pad\": \"{}\" }}", "x".repeat(8_000_000));
+    let manifest = format!("{{ \"name\": \"somewhere-else\", \"pad\": \"{}\" }}", "x".repeat(8_000_000));
     fs::write(dir.path().join("package.json"), manifest).unwrap();
     fs::write(dir.path().join("b.ts"), caller("import x from '@pkg/lib/feature'")).unwrap();
     let (host, _) = self::host(dir.path(), WORKER);
@@ -1493,7 +1493,7 @@ fn r15_a_package_name_that_cannot_be_read_or_spelled_is_any_name() {
     // A manifest that is readable and names nothing the failed file spells leaves the export alone.
     let dir = named(&[("a.ts", "value"), ("b.ts", "other")]);
     fs::write(dir.path().join("package.json"), r#"{ "name": "somewhere-else" }"#).unwrap();
-    fs::write(dir.path().join("b.ts"), caller("import x from 'left-pad'")).unwrap();
+    fs::write(dir.path().join("b.ts"), caller("import x from '@pkg/lib/feature'")).unwrap();
     let (host, _) = self::host(dir.path(), WORKER);
     assert_eq!(status_of(&call_in(&host, 60).unwrap(), "a.ts:value"), json!("unreferenced"));
 }
