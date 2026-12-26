@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, ChildStdout, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
@@ -462,14 +462,11 @@ fn ctrl_c_during_the_answer_stops_it_and_the_prompt_comes_back() {
     assert_eq!((texts[0], texts[texts.len() - 1]), ("first", "second"));
 }
 
-#[test]
-fn ctrl_c_ends_an_answer_that_nobody_reads() {
-    let dir = tempfile::tempdir().unwrap();
-    let lines: String = (0..20_000).map(|n| format!("line {n}\n")).collect();
-    let replies = vec![answer(&"x".repeat(1_200_000)), answer(&lines)];
-    let mut t = Terminal::start_with(dir.path(), replies, Shows::Unread);
+/// Cancels an answer while nobody reads it. Returns the pipe, how many bytes it holds, and those bytes
+/// with what completes them: the end of the last character and a line break.
+fn cancel_unread(t: &mut Terminal, text: &str) -> (ChildStdout, usize, String) {
     t.enter("first");
-    let mut pipe = t.child.stdout.take().unwrap();
+    let pipe = t.child.stdout.take().unwrap();
     let (mut held, mut since) = (0, Instant::now());
     t.until("full pipe", || {
         let now = ioctl_fionread(&pipe).unwrap();
@@ -480,19 +477,68 @@ fn ctrl_c_ends_an_answer_that_nobody_reads() {
     });
     t.ctrl_c();
     t.ready();
-    // What was written before the cancel is there, and the next answer is whole however late it is read.
-    let mut cut = vec![0u8; usize::try_from(held).unwrap()];
-    pipe.read_exact(&mut cut).unwrap();
-    assert!(cut.iter().all(|b| *b == b'x'), "{:?}", String::from_utf8_lossy(&cut));
+    let held = usize::try_from(held).unwrap();
+    assert!(!text.is_char_boundary(held), "the cut is to be inside a character: {held}");
+    (pipe, held, format!("{}\n", &text[..text.ceil_char_boundary(held)]))
+}
+
+/// Four bytes each and one in front, so that a pipe is never full at the end of a character.
+fn wide() -> String {
+    format!("a{}", "🙂".repeat(300_000))
+}
+
+/// Compares raw bytes and shows only where they part.
+fn assert_bytes(got: &[u8], want: &str, what: &str) {
+    let same = got.iter().zip(want.as_bytes()).take_while(|(a, b)| a == b).count();
+    let near = |b: &[u8]| {
+        b[same.saturating_sub(8).min(b.len())..(same + 24).min(b.len())].escape_ascii().to_string()
+    };
+    assert!(got == want.as_bytes(), "{what}: at {same} `{}`, not `{}`", near(got), near(want.as_bytes()));
+}
+
+#[test]
+fn ctrl_c_ends_an_answer_that_nobody_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let lines: String = (0..20_000).map(|n| format!("line {n} ä\n")).collect();
+    let mut t = Terminal::start_with(dir.path(), vec![answer(&wide()), answer(&lines)], Shows::Unread);
+    let (mut pipe, _, before) = cancel_unread(&mut t, &wide());
+    // The next task starts although the pipe is still full.
     t.press("second\n");
     t.until_requests(2);
     thread::sleep(Duration::from_millis(300));
-    t.stdout = collect(pipe);
+    let reader = thread::spawn(move || {
+        let mut all = Vec::new();
+        pipe.read_to_end(&mut all).map(|_| all)
+    });
     t.ready();
     t.press(CTRL_D);
     assert_eq!(t.exit_code(), Some(0));
-    t.until("whole answer", || t.stdout().len() >= lines.len());
-    assert!(t.stdout().trim_start_matches(['x', '\n']) == lines, "{} bytes", t.stdout().len());
+    // The cut answer ends properly, and the next one is whole on lines of its own.
+    assert_bytes(&reader.join().unwrap().unwrap(), &(before + &lines), "both answers");
+}
+
+#[test]
+fn the_end_of_the_session_completes_a_cut_answer_if_there_is_room() {
+    for read_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut t = Terminal::start_with(dir.path(), vec![answer(&wide())], Shows::Unread);
+        let (mut pipe, held, before) = cancel_unread(&mut t, &wide());
+        let mut got = vec![0u8; held];
+        if read_first {
+            pipe.read_exact(&mut got).unwrap();
+        }
+        t.press(CTRL_D);
+        // It does not wait for a reader.
+        assert_eq!(t.exit_code(), Some(0));
+        if read_first {
+            pipe.read_to_end(&mut got).unwrap();
+            assert_bytes(&got, &before, "read before the end");
+        } else {
+            got.clear();
+            pipe.read_to_end(&mut got).unwrap();
+            assert!(got == before.as_bytes()[..held], "{} bytes, not {held}", got.len());
+        }
+    }
 }
 
 #[test]

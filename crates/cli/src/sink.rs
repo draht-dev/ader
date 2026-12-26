@@ -65,18 +65,21 @@ pub fn answer(text: &str) {
     let _ = stdout.flush();
 }
 
-/// The answer on stdout while it streams in, by the rules of [`answer`]. The filter for a terminal
-/// can join the two halves of a credential that a control character separated, also over two
-/// pieces, so the masking comes after it and holds the end of the text back while it could be one.
+/// The answers of a session on stdout while they stream in, by the rules of [`answer`]. The filter
+/// for a terminal can join the two halves of a credential that a control character separated, also over
+/// two pieces, so the masking comes after it and holds the end of the text back while it could be one.
 ///
 /// A write that blocks, because nobody reads the pipe, cannot be cancelled. So it writes only what
-/// stdout takes at once, and drops the rest of the answer when `cancel` is set.
+/// stdout takes at once, and drops the rest of the answer when `cancel` is set. What completes the part
+/// that is out (the end of a character, a line break) then comes before the next answer.
 pub struct AnswerStream<'a> {
     /// `None` when stdout is no terminal: it gets the bytes as they are.
     filter: Option<sanitize::Stream>,
     masker: StreamMasker,
     /// Text was written since the last line end.
     open_line: bool,
+    /// To be written before anything else: the rest of a character that is partly out, and a line break.
+    owed: Vec<u8>,
     cancel: &'a AtomicBool,
     cut: bool,
 }
@@ -87,14 +90,15 @@ impl<'a> AnswerStream<'a> {
             filter: io::stdout().is_terminal().then(sanitize::Stream::default),
             masker: Self::masker(),
             open_line: false,
+            owed: Vec::new(),
             cancel,
             cut: false,
         }
     }
 
-    /// Whether a cancel dropped a part of the answer.
-    pub fn is_cut(&self) -> bool {
-        self.cut
+    /// Whether a cancel dropped a part of the answer since the last call.
+    pub fn take_cut(&mut self) -> bool {
+        std::mem::take(&mut self.cut)
     }
 
     fn masker() -> StreamMasker {
@@ -117,44 +121,64 @@ impl<'a> AnswerStream<'a> {
         text.push_str(&self.masker.finish());
         self.masker = Self::masker();
         self.write(&text);
-        // What is out already gets its line end after a cancel too, if there is room for it.
-        if std::mem::take(&mut self.open_line) && self.wait() {
-            let _ = write(stdio::stdout(), b"\n");
+        // Only then: a task that has written nothing must not wait for what an earlier one owes.
+        if std::mem::take(&mut self.open_line) {
+            self.owed.push(b'\n');
+            self.pay(true);
         }
     }
 
     fn write(&mut self, text: &str) {
-        let mut rest = text.as_bytes();
-        while !rest.is_empty() {
-            if self.cancel.load(Ordering::SeqCst) || !self.wait() {
-                self.cut = true;
-                return;
+        let (bytes, mut at) = (text.as_bytes(), 0);
+        while at < bytes.len() {
+            // After a cancel nothing new begins, even if there is room.
+            let go_on = !self.cancel.load(Ordering::SeqCst) && self.pay(true);
+            let Some(n) = go_on.then(|| self.put(&bytes[at..], true)).flatten() else {
+                self.cut |= self.cancel.load(Ordering::SeqCst);
+                break;
+            };
+            at += n;
+            self.open_line = bytes[at - 1] != b'\n';
+        }
+        self.owed.extend_from_slice(&bytes[at..text.ceil_char_boundary(at)]);
+    }
+
+    /// Writes what is owed, as [`AnswerStream::put`] does. `false` if some of it is left.
+    fn pay(&mut self, wait: bool) -> bool {
+        while !self.owed.is_empty() {
+            let Some(n) = self.put(&self.owed, wait) else { return false };
+            self.owed.drain(..n);
+        }
+        true
+    }
+
+    /// Writes the first of these bytes once stdout has room, and says how many. `None` if it has none
+    /// right now and the task is cancelled or `wait` is false, or if stdout is closed (ignored, as in
+    /// `answer`).
+    fn put(&self, bytes: &[u8], wait: bool) -> Option<usize> {
+        loop {
+            let wait = wait && !self.cancel.load(Ordering::SeqCst);
+            let step = Timespec { tv_sec: 0, tv_nsec: if wait { 100_000_000 } else { 0 } };
+            match poll(&mut [PollFd::new(&stdio::stdout(), PollFlags::OUT)], Some(&step)) {
+                Ok(0) | Err(Errno::INTR) if wait => continue,
+                Ok(0) | Err(Errno::INTR) => return None,
+                // There is room, or `poll` cannot tell for this kind of file: the write will.
+                Ok(_) | Err(_) => {}
             }
             // A pipe that is ready takes this much without blocking.
-            match write(stdio::stdout(), &rest[..rest.len().min(PIPE_BUF)]) {
-                Ok(n @ 1..) => {
-                    self.open_line = rest[n - 1] != b'\n';
-                    rest = &rest[n..];
-                }
-                Err(Errno::INTR | Errno::AGAIN) => {}
-                // A closed stdout is ignored, as in `answer`.
-                _ => return,
+            match write(stdio::stdout(), &bytes[..bytes.len().min(PIPE_BUF)]) {
+                Ok(n @ 1..) => return Some(n),
+                Err(Errno::INTR | Errno::AGAIN) if wait => {}
+                _ => return None,
             }
         }
     }
+}
 
-    /// Waits until stdout takes more, or for the cancel: then `false`, unless there is room right now.
-    fn wait(&self) -> bool {
-        loop {
-            let cancelled = self.cancel.load(Ordering::SeqCst);
-            let step = Timespec { tv_sec: 0, tv_nsec: if cancelled { 0 } else { 100_000_000 } };
-            match poll(&mut [PollFd::new(&stdio::stdout(), PollFlags::OUT)], Some(&step)) {
-                Ok(0) | Err(Errno::INTR) if cancelled => return false,
-                Ok(0) | Err(Errno::INTR) => {}
-                // There is room, or `poll` cannot tell for this kind of file: the write will.
-                Ok(_) | Err(_) => return true,
-            }
-        }
+/// The end of the session, which does not wait for a reader.
+impl Drop for AnswerStream<'_> {
+    fn drop(&mut self) {
+        self.pay(false);
     }
 }
 
