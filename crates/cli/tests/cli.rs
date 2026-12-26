@@ -1380,9 +1380,17 @@ fn many_short_shutdowns_behind_a_blocked_task_are_all_answered() {
 
 /// One run of the blocked-output fixture: `get_state` answers (about 4 KB each) fill the stdout
 /// pipe while nobody reads it, `input` is then written in one go, and everything is drained.
-fn blocked_round(parent: &Path, root: &Path, input: &[u8]) -> (Vec<Value>, Option<i32>) {
+/// `None` if `input` does not fit into the pipe: who has many pipes open gets new ones of only 8 KiB
+/// from Linux, and the write would wait for ever.
+fn blocked_round(parent: &Path, root: &Path, input: &[u8]) -> Option<(Vec<Value>, Option<i32>)> {
     let api = mock(vec![]);
     let (child, mut stdin) = rpc_unread(parent, &api, Some(root));
+    #[cfg(target_os = "linux")]
+    if rustix::pipe::fcntl_getpipe_size(&stdin).unwrap() < input.len() {
+        drop(stdin);
+        drain(child);
+        return None;
+    }
     let mut first = String::new();
     for n in 0..20 {
         first.push_str(&format!("{{\"id\":\"g{n}\",\"type\":\"get_state\"}}\n"));
@@ -1393,7 +1401,7 @@ fn blocked_round(parent: &Path, root: &Path, input: &[u8]) -> (Vec<Value>, Optio
     stdin.write_all(input).unwrap();
     stdin.flush().unwrap();
     thread::sleep(std::time::Duration::from_millis(100));
-    drain(child)
+    Some(drain(child))
 }
 
 fn acked(lines: &[Value]) -> Vec<&str> {
@@ -1410,7 +1418,7 @@ fn shutdowns_inside_one_buffer_are_never_lost_across_many_runs() {
     }
     batch.push_str("{\"id\":\"s2\",\"type\":\"shutdown\"}\n");
     for round in 0..25 {
-        let (lines, code) = blocked_round(parent.path(), &root, batch.as_bytes());
+        let (lines, code) = blocked_round(parent.path(), &root, batch.as_bytes()).unwrap();
         assert_eq!((acked(&lines), code), (vec!["s1", "s2"], Some(0)), "round {round}");
     }
 }
@@ -1429,7 +1437,10 @@ fn a_shutdown_behind_thousands_of_blank_lines_in_the_next_buffer_is_never_lost()
     }
     assert_eq!(input.len(), 16384);
     for round in 0..25 {
-        let (lines, code) = blocked_round(parent.path(), &root, input.as_bytes());
+        let Some((lines, code)) = blocked_round(parent.path(), &root, input.as_bytes()) else {
+            eprintln!("round {round} skipped: the pipe is too small");
+            continue;
+        };
         assert_eq!((acked(&lines), code), (vec!["s1", "s2"], Some(0)), "round {round}");
     }
 }
