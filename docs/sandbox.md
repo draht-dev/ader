@@ -197,29 +197,41 @@ configuration names (`gitconfig.rs`).
 
 ### Git configuration
 
-Before `fs.write`, `fs.remove`, `fs.rename` or a sandboxed `exec` with write access, ader looks
-for repositories in the project and under the resolved `allow.read` and `allow.write` roots.
+The first `fs.write`, `fs.remove`, `fs.rename` or sandboxed `exec` with write access searches
+for repositories once per task. The host searches the project and the resolved `allow.write`
+roots breadth-first, then the remaining `allow.read` roots. It visits ignored directories
+and skips directory symlinks. Startup, reads and listings do no search. Cancellation or the
+script deadline stops an unfinished search. The next change starts it again.
+
 For example, if only `area/transit/out` is writable and `area/vendor/.git/config` sets
 `core.hooksPath = ../transit/out`, the entire write root is protected. The host checks
 `area/vendor` even if the script cannot read it. This grants the program no additional access.
 
-The host reads Git configuration as text without running Git. A relative `core.hooksPath`
-starts at the worktree. A relative `include.path` starts at the including file's directory.
-The included file itself and the hooks directory it names are protected even when the file
-or directory does not yet exist. A `.git` file can point to a worktree or submodule's Git
-directory. The host also reads `commondir`, the common configuration and `config.worktree`.
+The index keeps repository directories. Each change rereads their settings and checks the
+repositories above the target. An edit to a known configuration therefore takes effect on
+the next call. The host reads Git configuration as text without running Git. A relative
+`core.hooksPath` starts at the worktree. A relative `include.path` starts at the including
+file's directory. The included file and its configured hooks directory are protected even
+when they do not yet exist. A `.git` file can point to a worktree or submodule's Git directory.
+The host also reads `commondir`, the common configuration and `config.worktree`.
 
-The search runs once per call, covering both ends of a rename. It includes ignored directories
-and does not follow directory symlinks during discovery. The `exec` search reuses the write-root
-walk and searches the remaining trees separately. Landlock omits the protected paths from
-its grants. Bubblewrap checks the same targets when validating the batch, so a change to
-one of them rejects the entire batch. The next call reads the settings again.
+Each symbolic link on the way to a hooks directory or included file is itself protected.
+Other files in the link's target keep their normal permissions. A rename can move a
+repository with its hooks and includes. If moving it would change which external paths
+its settings name, `fs.rename` refuses the move. A successful move updates the index.
 
-Each walk has a limit of 1,000,000 entries. The write-root walk also counts each directory
-it opens. Git configuration files, including those reached by an include, are limited to
-1 MiB each. If a directory or a regular configuration file cannot be read, or either limit
-is exceeded, the call fails with a `Violation` (rule `sandbox`) before a write or the
-start of a program. No repository search runs at startup or for `fs.read` or `fs.list`.
+The search stops after 1,000,000 entries. The host keeps the repositories found so far and
+reports the incomplete search once per task, naming the root where it stopped. A directory
+that cannot be listed is still checked for `.git` by name. Entries that disappear and
+configuration files that this user cannot open for lack of permission are skipped. A readable
+Git configuration file larger than 16 MiB, including an included file, causes a `Violation`
+(rule `sandbox`) before a write or the start of a program.
+
+Each sandboxed program also has its own write-root walk. Landlock omits protected paths
+from its grants and refuses an incomplete walk (limit 1,000,000 entries). Bubblewrap uses
+up to 100,000 entries to find read-only mounts. It can proceed after a partial walk because
+the host checks every staged change against the protected paths before applying the batch.
+Links themselves are checked at apply. Mounting a link read-only would also cover its target.
 
 ### bwrap: staging
 
@@ -373,15 +385,17 @@ body, so a host-side edit cannot interleave with staging and its apply step. The
 * Network is all-or-nothing until #14.
 * **Git discovery** stops at the project and the configured roots. A repository elsewhere on
   the machine can still point into a write root. Discovery looks for `.git` entries and skips
-  the contents of `.git` and `.ader`. Within write roots the sandbox walk also skips entries
+  the contents of `.git` and `.ader`. Repositories below a directory the host cannot list or
+  beyond the search limit can be missed. If the user adds a repository elsewhere after
+  discovery, the next task finds it. Within write roots the sandbox walk also skips entries
   reserved by name and directories set aside for the global configuration lookup. A write
   root kept separately below one of those directories has its own walk. Discovery does not
   interpret bare repositories' settings.
   The parser follows one level of unconditional `include.path`. It does not interpret
   `includeIf`, nested includes, system configuration, `GIT_CONFIG_COUNT`, `GIT_DIR`, `~user`
-  or multiline values. Only regular configuration files are read. The parser needs paths
-  it can resolve as UTF-8 and cannot follow a dangling link. The [project lock](#project-lock)
-  does not prevent another process from changing settings during a call.
+  or multiline values. Only regular configuration files are read. The parser expects UTF-8
+  configuration text. The [project lock](#project-lock) does not prevent another process
+  from changing settings during a call.
 * Staging applies after the call: a program that needs to see its own outputs through another
   process of ader at the same time cannot. Changes are not visible to the project until the end.
 * Native cannot hide other processes: `/proc` is closed, but a program can signal a process of
@@ -427,12 +441,14 @@ Release binary: 6,010,088 bytes (before this work: 5,584,056); `ader --version`:
 (was about 1.13 ms). The same cargo, npm and bun runs also work under staging with no
 pre-created `target/` or `node_modules/`; the tests print the timings with `--nocapture`.
 
-The separate Git discovery measurement used a temporary project and a read-only checkout
-with 107,130 entries, including 11,355 directories. On a shared NixOS machine with other
-builds running, the optimized test binary took 0.50 ms to set up the host. The first
-`fs.write` took 3.83 s and the median of nine warm writes was 131 ms (91–163 ms). The
-first call used the filesystem cache as it was. No cache was flushed. Each call searched
-the whole checkout again.
+The Git discovery measurement used a temporary project and a read-only checkout with
+107,130 entries outside the contents of `.git` and `.ader`. On a shared NixOS machine,
+the release test binary (LTO off) took 0.21 ms to set up the host. The first `fs.write`
+including the search took 3.70 s with the filesystem cache as found. No cache was flushed.
+With a warm filesystem cache, a first write including a fresh search took a median of
+69.5 ms across nine new tasks. Nine further writes in the original task took a median of
+0.79 ms each. A separate Linux test counted directory opens with inotify. Across 300
+writes in one task, the search opened an unrelated directory once.
 
 ## Tested on
 
@@ -449,7 +465,7 @@ The tests live in the `ader` crate because the helper is the `ader` binary
 ```sh
 cargo test -p ader --test sandbox --test sandbox_staging --test sandbox_apply --test sandbox_hookspath -- --nocapture --test-threads=1
 cargo test -p ader --test sandbox_staging -- --ignored --nocapture   # timings
-ADER_SCAN_TREE=/path/to/checkout cargo test --release -p ader --test sandbox_hookspath -- --ignored --nocapture
+CARGO_PROFILE_RELEASE_LTO=false ADER_SCAN_TREE=/path/to/checkout cargo test --release -p ader --test sandbox_hookspath -- --ignored --nocapture
 ```
 
 Each test prints `backend Landlock` or `backend Bwrap` for the backends that work, and

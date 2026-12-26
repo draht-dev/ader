@@ -1,8 +1,8 @@
 //! Git configuration that can make `git` run programs from the project, so that the files and
 //! directories it names can be protected from scripts.
 //!
-//! Git itself is never run. Discovery lasts for one call, so a change by the user takes effect
-//! on the next one.
+//! Git itself is never run. Discovery indexes directories once per task. Read their settings again
+//! on each change so a user edit takes effect on the next call.
 //!
 //! Followed, for the project and every repository or submodule under it or an allowed root:
 //! `.git/config`; a `.git` file (`gitdir: <path>`, worktrees and submodules) and the
@@ -23,10 +23,10 @@ use std::path::{Path, PathBuf};
 
 use ader_hooks::{open_regular, Violation, ViolationKind};
 
-use crate::paths::Sandbox;
+use crate::paths::{git_lookup, Relocation, Sandbox};
 
 /// A larger config file makes the search incomplete. A hook setting may follow the limit.
-const MAX_CONFIG_BYTES: u64 = 1 << 20;
+const MAX_CONFIG_BYTES: u64 = 16 << 20;
 
 /// The repository search shares the native sandbox's default bound.
 pub const SCAN_ENTRIES: usize = 1_000_000;
@@ -37,7 +37,7 @@ pub struct GitPaths {
     /// Hooks directories and the directories that matter next to them: protected with
     /// everything below them.
     pub dirs: Vec<PathBuf>,
-    /// Config files that are included from a git config.
+    /// Included files and each symbolic link on a lookup path (the link itself).
     pub files: Vec<PathBuf>,
     /// What stopped parsing. Partial results must never authorize a change.
     pub incomplete: Option<&'static str>,
@@ -77,7 +77,7 @@ impl Repositories {
     }
 }
 
-fn refused(why: &str) -> Violation {
+pub(crate) fn refused(why: &str) -> Violation {
     Violation {
         kind: ViolationKind::Policy,
         rule: "sandbox".into(),
@@ -88,70 +88,57 @@ fn refused(why: &str) -> Violation {
     }
 }
 
-/// Find repositories once per mutation. For exec, skip the subtrees already covered by the
-/// write-root walk. Only the configured roots are resolved through symlinks. Do not follow
-/// directory links found on the way, or let an ignore file hide a repository.
-pub fn discover(sb: &Sandbox, covered: &[PathBuf], mut left: usize) -> Result<Repositories, Violation> {
+/// Read the known repositories and also check the ancestors of the actual targets. A user
+/// can have added a repository there since the search, or the search may have hit its limit.
+pub fn indexed(
+    sb: &Sandbox,
+    targets: &[&Path],
+    moved: Option<Relocation<'_>>,
+) -> Result<Repositories, Violation> {
     let mut found = Repositories::default();
     if sb.write_roots().is_empty() {
         return Ok(found);
     }
-    let mut roots = vec![sb.root().to_owned()];
-    roots.extend_from_slice(sb.read_roots());
-    roots.extend_from_slice(sb.write_roots());
-    roots.sort();
-    roots.dedup();
-    let mut stack = Vec::new();
-    let unreadable = |_: io::Error| refused("cannot examine a directory entry");
-    for root in roots {
-        if covered.iter().chain(&stack).any(|p| root.starts_with(p)) {
-            continue;
-        }
-        match fs::symlink_metadata(&root) {
-            Ok(meta) if meta.is_dir() => stack.push(root),
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(unreadable(e)),
-        }
-    }
-    if stack.is_empty() {
-        return Ok(found);
+    let mut dirs = sb.git.directories();
+    dirs.insert(sb.root().to_owned());
+    for path in targets {
+        dirs.extend(
+            path.ancestors()
+                .skip(1)
+                .take_while(|p| p.starts_with(sb.root()) || sb.write_roots().iter().any(|r| p.starts_with(r)))
+                .map(Path::to_owned),
+        );
     }
     let env = |name: &str| std::env::var_os(name);
     let global = global_settings(sb, &env);
-    while let Some(dir) = stack.pop() {
-        let mut repo = dir == sb.root();
-        for entry in fs::read_dir(&dir).map_err(unreadable)? {
-            left = left.checked_sub(1).ok_or_else(|| refused("directory entry limit exceeded"))?;
-            let entry = entry.map_err(unreadable)?;
-            let name = entry.file_name();
-            if name.eq_ignore_ascii_case(".git") {
-                repo = true;
-            } else if !name.eq_ignore_ascii_case(".ader") && entry.file_type().map_err(unreadable)?.is_dir() {
-                let path = entry.path();
-                if !covered.contains(&path) {
-                    stack.push(path);
-                }
-            }
+    for dir in dirs {
+        let mut paths = GitPaths::default();
+        if dir == sb.root() {
+            paths.files.extend(global.files.iter().cloned());
         }
-        if repo {
-            let mut paths = GitPaths::default();
-            if dir == sb.root() {
-                paths.files.extend(global.files.iter().cloned());
-            }
-            repo_paths(sb, &dir, &global, &env, &mut paths);
-            if let Some(why) = paths.incomplete {
-                return Err(refused(why));
-            }
-            if !paths.dirs.is_empty() || !paths.files.is_empty() {
-                found.0.push((dir, paths));
-            }
+        let moving = moved.filter(|m| dir.starts_with(m.from));
+        if repo_paths(sb, &dir, &global, &env, &mut paths, moving) {
+            return Err(Violation {
+                kind: ViolationKind::Policy,
+                rule: "protected".into(),
+                limit: None,
+                used: None,
+                message: "fs.rename would change an external path named by a Git repository".into(),
+                hint: "Keep the repository's hooks, includes and Git directory together or move it by hand."
+                    .into(),
+            });
+        }
+        if let Some(why) = paths.incomplete {
+            return Err(refused(why));
+        }
+        if !paths.dirs.is_empty() || !paths.files.is_empty() {
+            found.0.push((dir, paths));
         }
     }
     Ok(found)
 }
 
-fn global_settings(sb: &Sandbox, env: &dyn Fn(&str) -> Option<OsString>) -> Settings {
+fn global_settings(sb: &Sandbox, env: &dyn Fn(&str) -> Option<OsString>) -> Settings<'static> {
     let mut global = Settings::default();
     for config in global_configs(env) {
         scan_config(sb, &config, env, &mut global);
@@ -163,7 +150,7 @@ fn global_settings(sb: &Sandbox, env: &dyn Fn(&str) -> Option<OsString>) -> Sett
 pub fn repository(sb: &Sandbox, repo: &Path) -> GitPaths {
     let env = |name: &str| std::env::var_os(name);
     let mut found = GitPaths::default();
-    repo_paths(sb, repo, &global_settings(sb, &env), &env, &mut found);
+    repo_paths(sb, repo, &global_settings(sb, &env), &env, &mut found, None);
     found
 }
 
@@ -179,14 +166,16 @@ pub fn collect_for(sb: &Sandbox, target: &Path, env: &dyn Fn(&str) -> Option<OsS
 
     let nested = target.ancestors().skip(1).take_while(|a| *a != root && a.starts_with(root));
     for repo in std::iter::once(root).chain(nested) {
-        repo_paths(sb, repo, &global, env, &mut found);
+        repo_paths(sb, repo, &global, env, &mut found, None);
     }
     found
 }
 
 /// `core.hooksPath` values (as written) and included files.
 #[derive(Default)]
-struct Settings {
+struct Settings<'a> {
+    moved: Option<Relocation<'a>>,
+    changed_external: bool,
     hooks: Vec<String>,
     files: Vec<PathBuf>,
     incomplete: Option<&'static str>,
@@ -200,36 +189,34 @@ fn relevant(sb: &Sandbox, path: &Path) -> bool {
 
 /// Adds what the repository at `repo` protects. The root always counts (the global config
 /// applies even without a `.git`); a nested level only if it has a `.git`.
+/// Returns whether a proposed move would change any path outside the moved directory.
 fn repo_paths(
     sb: &Sandbox,
     repo: &Path,
     global: &Settings,
     env: &dyn Fn(&str) -> Option<OsString>,
     found: &mut GitPaths,
-) {
+    moved: Option<Relocation<'_>>,
+) -> bool {
     let dot_git = repo.join(".git");
-    let mut local = Settings::default();
+    let mut local = Settings { moved, ..Settings::default() };
     let git_dir = match fs::metadata(&dot_git) {
         Ok(meta) if meta.is_dir() => Some(dot_git),
         Ok(meta) if meta.is_file() => local
             .read_text(&dot_git)
             .as_deref()
             .and_then(gitdir_line)
-            .and_then(|line| resolve_in(sb, repo, &line, env)),
+            .and_then(|line| local.resolve(sb, repo, &line, env)),
         Ok(_) => None,
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            found.incomplete = Some("cannot examine a Git directory");
-            return;
-        }
         Err(_) if repo == sb.root() => None,
-        Err(_) => return,
+        Err(_) => return false,
     };
     if let Some(dir) = git_dir {
         let common = local
             .read_text(&dir.join("commondir"))
             .and_then(|text| text.lines().next().map(|l| l.trim().to_owned()))
             .filter(|line| !line.is_empty())
-            .and_then(|line| resolve_in(sb, &dir, &line, env))
+            .and_then(|line| local.resolve(sb, &dir, &line, env))
             .unwrap_or_else(|| dir.clone());
         if common != dir {
             scan_config(sb, &common.join("config"), env, &mut local);
@@ -245,10 +232,9 @@ fn repo_paths(
         }
     }
     found.incomplete = found.incomplete.or(global.incomplete).or(local.incomplete);
-    found.files.extend(local.files);
-
-    let values = local.hooks.iter().chain(&global.hooks);
-    for dir in values.filter_map(|v| resolve_in(sb, repo, v, env)) {
+    let hooks = std::mem::take(&mut local.hooks);
+    for value in hooks.iter().chain(&global.hooks) {
+        let Some(dir) = local.resolve(sb, repo, value, env) else { continue };
         // husky keeps the hooks in `_` as stubs that run the scripts one level up.
         let parent = dir.parent().filter(|p| dir.file_name().is_some_and(|n| n == "_") && *p != repo);
         found.dirs.extend(parent.filter(|p| relevant(sb, p)).map(Path::to_path_buf));
@@ -256,6 +242,8 @@ fn repo_paths(
             found.dirs.push(dir);
         }
     }
+    found.files.extend(local.files);
+    local.changed_external
 }
 
 /// Reads one config file: its hooks path, and the files it includes (one level deep: their own
@@ -265,7 +253,7 @@ fn scan_config(sb: &Sandbox, config: &Path, env: &dyn Fn(&str) -> Option<OsStrin
     out.hooks.extend(hooks_path_setting(&text));
     let base = config.parent().unwrap_or(sb.root());
     for include in include_paths(&text) {
-        let Some(target) = resolve_in(sb, base, &include, env) else { continue };
+        let Some(target) = out.resolve(sb, base, &include, env) else { continue };
         if let Some(text) = out.read_text(&target) {
             out.hooks.extend(hooks_path_setting(&text));
         }
@@ -286,29 +274,44 @@ fn global_configs(env: &dyn Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     xdg.map(|x| x.join("git/config")).into_iter().chain(home.map(|h| h.join(".gitconfig"))).collect()
 }
 
-/// Absolute path of a path named inside a config file: `~/` is the home directory, relative
-/// paths are relative to `base`, symlinks are resolved like for every script path.
-fn resolve_in(
-    sb: &Sandbox,
-    base: &Path,
-    value: &str,
-    env: &dyn Fn(&str) -> Option<OsString>,
-) -> Option<PathBuf> {
-    let expanded = match value.strip_prefix("~/") {
-        Some(rest) => PathBuf::from(env("HOME").filter(|h| !h.is_empty())?).join(rest),
-        None => PathBuf::from(value),
-    };
-    let absolute = if expanded.is_absolute() { expanded } else { base.join(expanded) };
-    sb.resolve(absolute.to_str()?, true).ok()
-}
+impl Settings<'_> {
+    /// Compare the same setting at both locations before filtering to writable paths. Relative
+    /// links within a moved tree travel too. A target that travels inside the tree is safe.
+    fn resolve(
+        &mut self,
+        sb: &Sandbox,
+        base: &Path,
+        value: &str,
+        env: &dyn Fn(&str) -> Option<OsString>,
+    ) -> Option<PathBuf> {
+        let expanded = match value.strip_prefix("~/") {
+            Some(rest) => PathBuf::from(env("HOME").filter(|h| !h.is_empty())?).join(rest),
+            None => PathBuf::from(value),
+        };
+        let mut links = Vec::new();
+        let target = git_lookup(&sb.root().join(base).join(&expanded), None, &mut links).ok();
+        self.files.extend(links.into_iter().filter(|p| relevant(sb, p)));
+        if let Some(m) = self.moved {
+            let after = git_lookup(&m.destination(base).join(&expanded), Some(m), &mut Vec::new()).ok();
+            // Even an unchanged absolute name can become external if it stays behind.
+            let old_external = target.as_ref().filter(|p| !p.starts_with(m.from));
+            let new_external = after.as_ref().filter(|p| !p.starts_with(m.to));
+            self.changed_external |= old_external != new_external;
+        }
+        target
+    }
 
-impl Settings {
     /// Missing and non-regular files (including FIFOs and final symlinks) are skipped as before.
     /// Refuse a partial read instead of treating it as the entire configuration.
     fn read_text(&mut self, path: &Path) -> Option<String> {
         let file = match open_regular(OpenOptions::new().read(true), path) {
             Ok(file) => file,
-            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::PermissionDenied
+                ) =>
+            {
                 return None
             }
             Err(_) if fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) => return None,
@@ -323,7 +326,7 @@ impl Settings {
             return None;
         }
         if bytes.len() as u64 > MAX_CONFIG_BYTES {
-            self.incomplete = Some("Git configuration file exceeds 1 MiB");
+            self.incomplete = Some("Git configuration file exceeds 16 MiB");
             return None;
         }
         Some(String::from_utf8_lossy(&bytes).into_owned())

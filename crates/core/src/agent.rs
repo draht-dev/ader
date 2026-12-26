@@ -859,6 +859,9 @@ impl Agent {
                         cancel,
                         on_event,
                     );
+                    if let Some(warning) = host.take_git_warning() {
+                        on_event(Event::SessionError(warning));
+                    }
                     // The log is opened on the first call, so this is the earliest point to know.
                     if !stats.audit_warned {
                         if let Some(reason) = host.audit_error() {

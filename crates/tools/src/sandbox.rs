@@ -374,16 +374,15 @@ impl SandboxRuntime {
             landlock_abi_cap: self.landlock_abi_cap,
         };
         let mut roots = write_roots(sb);
-        // The grant walk finds repositories inside the write roots. A repository elsewhere
-        // can name one of those roots, too. Never search the full tree per staged change.
-        let outside = gitconfig::discover(sb, &roots, self.scan_entries)?.into_paths();
+        // A repository outside the write-root walk can name a write root, too.
+        let indexed = gitconfig::indexed(sb, &[], None)?.into_paths();
         match chosen.backend {
             Backend::Landlock => {
                 // Before the scan: a `.ader` that appears during the call is taken for one the program
                 // planted. The first spill of a host whose state was not set up would be that. A state
                 // directory that cannot be had (a link, a file) is left to the scan, which protects it.
                 let _ = ader_hooks::state_dir(sb.root());
-                let found = settled_scan(sb, &mut roots, self.scan_entries, true, outside);
+                let found = settled_scan(sb, &mut roots, self.scan_entries, true, indexed);
                 if let Some(why) = found.incomplete {
                     return Err(violation(
                         format!("exec is refused: the native sandbox cannot be used for this project ({why})"),
@@ -403,25 +402,22 @@ impl SandboxRuntime {
                         fs::create_dir_all(root).map_err(|e| fail("write root", &e))?;
                     }
                 }
-                let mut found = settled_scan(sb, &mut roots, self.scan_entries, false, GitPaths::default());
-                if let Some(why) = found.incomplete {
-                    return Err(violation(
-                        format!(
-                            "exec is refused: cannot search the write roots for Git repositories ({why})"
-                        ),
-                        "Check directory permissions and the size of the write roots.",
-                    )
-                    .into());
+                // This walk only adds read-only mounts. The batch is checked at apply even
+                // when the walk could not list every directory or ran out of entries.
+                let mut found = settled_scan(sb, &mut roots, 100_000, false, GitPaths::default());
+                if let Some(why) = found.git.incomplete {
+                    return Err(gitconfig::refused(why).into());
                 }
                 // Check these targets at apply, including ones that don't exist to bind yet.
-                found.independent.extend(outside.dirs);
-                found.independent.extend(outside.files);
+                found.independent.extend(indexed.dirs);
+                found.independent.extend(indexed.files);
                 // Only what lies in a write root is mounted again, read-only, over its overlay: that
                 // is readable already. Anything else would widen what the program may read.
                 spec.read_only = found
                     .protected
                     .iter()
-                    .filter(|p| roots.iter().any(|r| p.starts_with(r)))
+                    // A bind follows a symbolic link and would cover unrelated target files.
+                    .filter(|p| roots.iter().any(|r| p.starts_with(r)) && !p.is_symlink())
                     .map(Os::new)
                     .collect();
                 let mut staged = Vec::new();

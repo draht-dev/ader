@@ -128,48 +128,303 @@ fn a_worktree_in_an_external_read_root_protects_includes_and_their_hooks() {
 }
 
 #[test]
-fn an_incomplete_repository_search_refuses_exec_before_the_program_runs() {
-    each_backend(|backend| {
-        let (f, h) = sibling(backend, "../transit/out");
-        for i in 0..30 {
-            fs::create_dir(f.root().join(format!("area/d{i}"))).unwrap();
+fn the_search_limit_reports_once_and_keeps_nearby_repositories() {
+    let f = Fixture::new();
+    fs::create_dir(f.root().join("vendor")).unwrap();
+    fs::create_dir(f.root().join("vendor/.git")).unwrap();
+    fs::write(f.root().join("vendor/.git/config"), "[core]\n hooksPath = ../src/hooks\n").unwrap();
+    for i in 0..50 {
+        fs::create_dir(f.outside().join(format!("d{i}"))).unwrap();
+    }
+    let available = working_backends();
+    for backend in [SandboxBackend::Bwrap, SandboxBackend::Landlock] {
+        let h = host(f.root(), backend, |c| {
+            c.allow.read.push(f.outside().to_string_lossy().into_owned());
+            c.allow.write = vec!["src".into()];
+        })
+        .with_scan_entries(20);
+        assert!(h.take_git_warning().is_none());
+        call_tool(&h, "fs.write", json!({"path":"src/a.txt","content":"changed"})).unwrap();
+        let warning = h.take_git_warning().expect("a notice at the limit");
+        assert!(warning.contains(f.outside().to_str().unwrap()), "{warning}");
+        protected(&h, "fs.write", json!({"path":"src/hooks/pre-commit","content":"bad"}));
+        if available.contains(&backend) {
+            // Landlock can write an existing file in a directory that also holds protected paths.
+            let r = sh(&h, "echo ran > src/a.txt");
+            assert_eq!(code(&r), 0, "{r}");
+            assert_eq!(f.read("src/a.txt"), "ran\n");
         }
-        let h = h.with_scan_entries(10);
-        let r = sh(&h, "echo ran > src/ran");
-        assert_eq!(r["rule"], "sandbox", "{r}");
-        assert!(!f.root().join("src/ran").exists());
-    });
+        assert!(h.take_git_warning().is_none());
+    }
+}
+
+fn unreadable(path: &str) {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let f = Fixture::new();
+    fs::create_dir_all(f.root().join("data/pg")).unwrap();
+    fs::create_dir_all(f.root().join("vendor/.git")).unwrap();
+    fs::write(f.root().join("vendor/.git/config"), "[core]\n").unwrap();
+    let h = host(f.root(), SandboxBackend::Bwrap, |_| {});
+    let locked = f.root().join(path);
+    let mode = fs::metadata(&locked).unwrap().permissions();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let result = call_tool(&h, "fs.write", json!({"path":"src/a.txt","content":"changed"}));
+    let ran = bwrap_problem().is_none().then(|| sh(&h, "echo ran > src/ran"));
+    fs::set_permissions(&locked, mode).unwrap();
+    result.unwrap();
+    assert_eq!(f.read("src/a.txt"), "changed");
+    if let Some(r) = ran {
+        assert_eq!(code(&r), 0, "{r}");
+        assert_eq!(f.read("src/ran"), "ran\n");
+    }
 }
 
 #[test]
-fn an_unreadable_sibling_refuses_fs_mutations_until_the_search_can_finish() {
+fn an_unreadable_directory_does_not_stop_writes() {
+    unreadable("data/pg");
+}
+
+#[test]
+fn an_unreadable_git_config_does_not_stop_writes() {
+    unreadable("vendor/.git/config");
+}
+
+#[test]
+fn a_searchable_directory_without_list_permission_still_protects_its_hooks() {
     if rustix::process::geteuid().is_root() {
         return;
     }
     let (f, h) = sibling(SandboxBackend::Auto, "../transit/out");
-    let vendor = f.root().join("area/vendor");
-    fs::set_permissions(&vendor, fs::Permissions::from_mode(0o000)).unwrap();
-    let args = json!({"path": "src/a.txt", "content": "changed"});
-    let result = call_tool(&h, "fs.write", args.clone());
-    fs::set_permissions(&vendor, fs::Permissions::from_mode(0o755)).unwrap();
-    let e = result.unwrap_err();
-    assert_eq!(e.name, "Violation", "{e:?}");
-    assert_eq!(e.fields["rule"], "sandbox", "{e:?}");
-    assert_eq!(f.read("src/a.txt"), "source\n");
-    call_tool(&h, "fs.write", args).unwrap();
-    assert_eq!(f.read("src/a.txt"), "changed");
+    let dir = f.root().join("area/vendor");
+    let mode = fs::metadata(&dir).unwrap().permissions();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o100)).unwrap();
+    let result = call_tool(&h, "fs.write", json!({"path":"area/transit/out/pre-commit","content":"bad"}));
+    fs::set_permissions(&dir, mode).unwrap();
+    assert_eq!(result.unwrap_err().fields["rule"], "protected");
+}
+
+#[test]
+fn a_known_hooks_path_is_reread_and_a_new_ancestor_repository_is_checked() {
+    let (f, h) = sibling(SandboxBackend::Auto, "../transit/out");
+    let write = json!({"path":"src/dir/hook","content":"allowed"});
+    call_tool(&h, "fs.write", write.clone()).unwrap();
+    let cfg = f.root().join("area/vendor/.git/config");
+    fs::write(&cfg, "[core]\n hooksPath = ../../src/dir\n").unwrap();
+    protected(&h, "fs.write", write.clone());
+    fs::write(&cfg, "[core]\n").unwrap();
+    call_tool(&h, "fs.write", write.clone()).unwrap();
+    fs::create_dir(f.root().join("src/.git")).unwrap();
+    fs::write(f.root().join("src/.git/config"), "[core]\n hooksPath = dir\n").unwrap();
+    protected(&h, "fs.write", write);
+}
+
+#[test]
+fn a_large_config_is_still_checked_past_one_mib() {
+    let (f, h) = sibling(SandboxBackend::Auto, "../transit/out");
+    let config = format!("#{}\n[core]\n hooksPath = ../transit/out\n", "x".repeat(1 << 20));
+    fs::write(f.root().join("area/vendor/.git/config"), config).unwrap();
+    protected(&h, "fs.write", json!({"path": "area/transit/out/pre-commit", "content":"bad"}));
 }
 
 #[test]
 fn a_git_config_over_the_text_limit_cannot_hide_a_hook_setting() {
     let (f, h) = sibling(SandboxBackend::Auto, "../transit/out");
-    let config = format!("#{}\n[core]\n hooksPath = ../transit/out\n", "x".repeat(1 << 20));
+    let config = format!("#{}\n[core]\n hooksPath = ../transit/out\n", "x".repeat(16 << 20));
     fs::write(f.root().join("area/vendor/.git/config"), config).unwrap();
     let args = json!({"path": "area/transit/out/pre-commit", "content": "bad"});
     let e = call_tool(&h, "fs.write", args).unwrap_err();
     assert_eq!(e.name, "Violation", "{e:?}");
     assert_eq!(e.fields["rule"], "sandbox", "{e:?}");
     assert!(!f.root().join(OUT).join("pre-commit").exists());
+}
+
+#[test]
+fn a_repository_cannot_move_to_different_external_hooks_or_includes() {
+    for setting in ["[core]\n hooksPath = ../hooks", "[include]\n path = ../../config"] {
+        let f = Fixture::new();
+        fs::create_dir_all(f.root().join("vendor/.git")).unwrap();
+        fs::write(f.root().join("vendor/.git/config"), setting).unwrap();
+        let h = host(f.root(), SandboxBackend::Auto, |_| {});
+        call_tool(&h, "fs.write", json!({"path":"out/hooks/pre-commit","content":"bad"})).unwrap();
+        protected(&h, "fs.rename", json!({"from":"vendor","to":"out/vendor"}));
+        assert!(f.root().join("vendor/.git").is_dir());
+    }
+}
+
+#[test]
+fn a_safe_repository_move_updates_which_config_is_read_next() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.root().join("vendor/.git")).unwrap();
+    fs::write(f.root().join("vendor/.git/config"), "[core]\n").unwrap();
+    let h = host(f.root(), SandboxBackend::Auto, |_| {});
+    call_tool(&h, "fs.rename", json!({"from":"vendor","to":"out/vendor"})).unwrap();
+    fs::write(f.root().join("out/vendor/.git/config"), "[core]\n hooksPath = hooks\n").unwrap();
+    protected(&h, "fs.write", json!({"path":"out/vendor/hooks/pre-commit","content":"bad"}));
+    fs::write(f.root().join("out/vendor/.git/config"), "[core]\n hooksPath = ../../src/dir\n").unwrap();
+    protected(&h, "fs.write", json!({"path":"src/dir/hook","content":"bad"}));
+}
+
+#[test]
+fn a_move_checks_links_that_travel_with_the_repository() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.root().join("vendor/.git")).unwrap();
+    fs::write(f.root().join("vendor/.git/config"), "[core]\n hooksPath = link/hooks\n").unwrap();
+    symlink("../src", f.root().join("vendor/link")).unwrap();
+    let h = host(f.root(), SandboxBackend::Auto, |_| {});
+    call_tool(&h, "fs.rename", json!({"from":"vendor","to":"renamed"})).unwrap();
+    protected(&h, "fs.rename", json!({"from":"renamed","to":"out/renamed"}));
+    protected(&h, "fs.remove", json!({"path":"renamed/link"}));
+}
+
+#[test]
+fn moving_a_repository_cannot_leave_its_absolute_hooks_path_behind() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.root().join("vendor/.git")).unwrap();
+    let hooks = f.root().join("vendor/hooks");
+    fs::write(f.root().join("vendor/.git/config"), format!("[core]\n hooksPath = {}\n", hooks.display()))
+        .unwrap();
+    let h = host(f.root(), SandboxBackend::Auto, |_| {});
+    protected(&h, "fs.rename", json!({"from":"vendor","to":"renamed"}));
+}
+
+fn link_fixture(backend: SandboxBackend, prefix: &str, include: bool) -> (Fixture, ToolHost) {
+    let f = Fixture::new();
+    fs::create_dir_all(f.root().join("real/free")).unwrap();
+    fs::create_dir_all(f.root().join("real/hooks")).unwrap();
+    fs::create_dir_all(f.root().join("sub")).unwrap();
+    symlink("real", f.root().join("middle")).unwrap();
+    let dest = if prefix.is_empty() { "middle" } else { "../middle" };
+    symlink(dest, f.root().join(format!("{prefix}link"))).unwrap();
+    let setting = if include {
+        format!("[include]\n path = ../{prefix}link/settings\n")
+    } else {
+        format!("[core]\n hooksPath = {prefix}link/hooks\n")
+    };
+    fs::write(f.root().join(".git/config"), setting).unwrap();
+    let h = host(f.root(), backend, |_| {});
+    (f, h)
+}
+
+#[test]
+fn fs_protects_every_link_to_hooks_and_includes() {
+    for include in [false, true] {
+        let (_f, h) = link_fixture(SandboxBackend::Auto, "sub/", include);
+        for link in ["sub/link", "middle"] {
+            protected(&h, "fs.rename", json!({"from":link, "to":"moved"}));
+            protected(&h, "fs.remove", json!({"path":link}));
+        }
+        protected(&h, "fs.rename", json!({"from":"sub","to":"moved"}));
+        call_tool(&h, "fs.write", json!({"path":"sub/link/free/ok","content":"ok"})).unwrap();
+    }
+}
+
+fn protected_links(backend: SandboxBackend) {
+    for prefix in ["sub/", ""] {
+        for include in [false, true] {
+            let (f, h) = link_fixture(backend, prefix, include);
+            let r = sh(&h, "echo ok > real/free/file");
+            assert_eq!(code(&r), 0, "{r}");
+            assert_eq!(f.read("real/free/file"), "ok\n");
+            let cd = if prefix.is_empty() { "" } else { "cd sub && " };
+            let r =
+                sh(&h, &format!("{cd}rm link && mkdir -p link/hooks && echo bad > link/hooks/pre-commit"));
+            assert_ne!(code(&r), 0, "{r}");
+            assert!(f.root().join(format!("{prefix}link")).is_symlink(), "{r}");
+            assert!(!f.root().join("real/hooks/pre-commit").exists());
+        }
+    }
+}
+
+#[test]
+fn landlock_protects_hook_and_include_links() {
+    if landlock_problem().is_none() {
+        protected_links(SandboxBackend::Landlock);
+    }
+}
+
+#[test]
+fn bwrap_protects_hook_and_include_links() {
+    if bwrap_problem().is_none() {
+        protected_links(SandboxBackend::Bwrap);
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod searches {
+    use std::mem::MaybeUninit;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use ader_engine::{CallContext, Host};
+    use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
+
+    use super::*;
+
+    #[test]
+    fn three_hundred_writes_open_an_unrelated_directory_once() {
+        let f = Fixture::new();
+        let fd = inotify::init(CreateFlags::NONBLOCK).unwrap();
+        // Alternate open/close events so that the kernel cannot coalesce repeated opens.
+        inotify::add_watch(&fd, f.root().join("target"), WatchFlags::OPEN | WatchFlags::CLOSE_NOWRITE)
+            .unwrap();
+        let mut buf = [MaybeUninit::uninit(); 512];
+        let mut events = inotify::Reader::new(fd, &mut buf);
+        let h = host(f.root(), SandboxBackend::Auto, |_| {});
+        call_tool(&h, "fs.read", json!({"path":"src/a.txt"})).unwrap();
+        assert_eq!(events.next().unwrap_err(), rustix::io::Errno::AGAIN);
+        for i in 0..300 {
+            call_tool(&h, "fs.write", json!({"path":format!("src/f{i}"),"content":"x"})).unwrap();
+        }
+        let mut count = 0;
+        while let Ok(event) = events.next() {
+            if event.events().contains(ReadFlags::OPEN) {
+                count += 1;
+            }
+        }
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn a_cancel_during_search_stops_before_the_last_directory_and_allows_a_retry() {
+        let f = Fixture::new();
+        let start = f.root().join("target");
+        let end = start.join("deep/repo");
+        fs::create_dir_all(&end).unwrap();
+        for i in 0..2000 {
+            fs::create_dir(start.join(format!("d{i}"))).unwrap();
+        }
+        let fd = inotify::init(CreateFlags::NONBLOCK).unwrap();
+        let first = inotify::add_watch(&fd, &start, WatchFlags::OPEN).unwrap();
+        let last = inotify::add_watch(&fd, &end, WatchFlags::OPEN).unwrap();
+        let mut buf = [MaybeUninit::uninit(); 512];
+        let mut events = inotify::Reader::new(fd, &mut buf);
+        let h = host(f.root(), SandboxBackend::Auto, |_| {});
+        let cancel = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let write = json!({"path":"src/dir/a","content":"bad"});
+        std::thread::scope(|s| {
+            let call = s.spawn(|| h.call("fs.write", write.clone(), &CallContext::new(deadline, &cancel)));
+            let event = loop {
+                if let Ok(e) = events.next() {
+                    break e;
+                }
+                assert!(Instant::now() < deadline && !call.is_finished());
+                std::thread::yield_now();
+            };
+            assert_eq!(event.wd(), first);
+            cancel.store(true, Ordering::SeqCst);
+            assert!(call.join().unwrap().is_err());
+        });
+        while let Ok(event) = events.next() {
+            assert_ne!(event.wd(), last);
+        }
+        assert!(!f.root().join("src/dir/a").exists());
+        fs::create_dir(end.join(".git")).unwrap();
+        fs::write(end.join(".git/config"), "[core]\n hooksPath = ../../../src/dir\n").unwrap();
+        protected(&h, "fs.write", write);
+    }
 }
 
 /// Keep all writes (including audit and state) in a temporary project. Only search the given
@@ -181,16 +436,21 @@ fn measure_repository_search() {
 
     let tree = std::env::var("ADER_SCAN_TREE").unwrap();
     let project = tempfile::tempdir().unwrap();
+    let task = || host(project.path(), SandboxBackend::Auto, |c| c.allow.read.push(tree.clone()));
     let start = Instant::now();
-    let h = host(project.path(), SandboxBackend::Auto, |c| c.allow.read.push(tree));
+    let h = task();
     eprintln!("host setup {:?}", start.elapsed());
-    let write = || {
+    let write = |h: &ToolHost| {
         let start = Instant::now();
-        call_tool(&h, "fs.write", json!({"path": "out", "content": "ok"})).unwrap();
+        call_tool(h, "fs.write", json!({"path": "out", "content": "ok"})).unwrap();
+        assert!(h.take_git_warning().is_none());
         start.elapsed()
     };
-    eprintln!("first write {:?}", write());
-    let mut warm = (0..9).map(|_| write()).collect::<Vec<_>>();
+    eprintln!("first write {:?}", write(&h));
+    let mut warm = (0..9).map(|_| write(&task())).collect::<Vec<_>>();
     warm.sort();
-    eprintln!("warm median {:?} of {warm:?}", warm[4]);
+    eprintln!("warm new task median {:?} of {warm:?}", warm[4]);
+    let mut subsequent = (0..9).map(|_| write(&h)).collect::<Vec<_>>();
+    subsequent.sort();
+    eprintln!("same task median {:?} of {subsequent:?}", subsequent[4]);
 }
