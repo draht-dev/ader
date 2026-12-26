@@ -232,7 +232,7 @@ fn progress(event: &Event) {
             say(format_args!("ader: time budget used up ({used} of {limit} min)"));
         }
         Event::BudgetExceeded { used, limit, .. } => {
-            say(format_args!("ader: token budget exceeded ({used} of {limit} tokens)"));
+            say(format_args!("ader: token budget used up ({used} of {limit} tokens)"));
         }
         Event::SessionError(message) => say(format_args!("ader: warning: {message}")),
         Event::TaskStarted { .. }

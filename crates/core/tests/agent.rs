@@ -570,6 +570,28 @@ fn token_budget_stops_the_task_without_further_calls_or_scripts() {
 }
 
 #[test]
+fn a_token_budget_used_to_the_last_token_ends_the_task_like_one_that_is_passed() {
+    let mut h = Harness::new();
+    h.config.budget.tokens = usage_total(&script("t1", "return 1").usage);
+    let limit = h.config.budget.tokens;
+    let used_up = Event::BudgetExceeded { rule: "budget.tokens", used: limit, limit };
+    // Nothing is left for the call that would take the script's result.
+    let run = h.run(vec![ok(script("t1", "return 1")), ok(done("no"))]);
+    assert_eq!((run.report.exit, run.report.scripts, run.requests.len()), (Exit::BudgetExceeded, 0, 1));
+    assert!(run.events.contains(&used_up), "{:?}", run.events);
+    // Nor for another try after a failure that was billed.
+    let billed = ader_llm::Billing::anthropic(Usage { input: limit, ..Usage::default() });
+    let run = h.run(vec![Err(LlmError::Overloaded { status: 529 }.with_earlier(vec![billed]))]);
+    assert_eq!(run.report.exit, Exit::BudgetExceeded);
+    assert!(run.events.contains(&used_up), "{:?}", run.events);
+    // A final answer needs no further call.
+    let mut answer = done("fine");
+    answer.usage = Usage { input: limit, ..Usage::default() };
+    let run = h.run(vec![ok(answer)]);
+    assert_eq!((run.report.exit, run.report.final_text.as_str()), (Exit::Ok, "fine"));
+}
+
+#[test]
 fn refusal_max_tokens_provider_error_and_cut_off_script() {
     let h = Harness::new();
 
@@ -1036,12 +1058,12 @@ fn a_cancelled_outcome_ends_the_task_with_exit_cancelled() {
 
 #[test]
 fn huge_token_counts_saturate_instead_of_overflowing() {
-    // A budget no count can exceed, so the loop goes on and sums the counts of both turns.
+    // One token is left after the first turn, so the loop goes on and sums the counts of both.
     let mut h = Harness::new();
     h.config.budget.tokens = u64::MAX;
     let huge = Usage { input: u64::MAX, output: u64::MAX, cache_read: u64::MAX, cache_write: u64::MAX };
     let mut first = script("t1", "return 1");
-    first.usage = huge;
+    first.usage = Usage { input: u64::MAX - 1, ..Usage::default() };
     let mut last = done("fin");
     last.usage = huge;
     let run = h.run(vec![ok(first), ok(last)]);

@@ -88,13 +88,13 @@ impl TokenBudget {
         Self { limit, used: AtomicU64::new(0) }
     }
 
-    /// Counts `tokens`. Using exactly the limit is still [`BudgetState::Ok`].
+    /// Counts `tokens`. Exactly the limit is [`BudgetState::Exceeded`] too: every further call costs tokens.
     pub fn add(&self, tokens: u64) -> BudgetState {
         let used = self
             .used
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |u| Some(u.saturating_add(tokens)))
             .map_or(u64::MAX, |before| before.saturating_add(tokens));
-        if used > self.limit {
+        if used >= self.limit {
             BudgetState::Exceeded
         } else {
             BudgetState::Ok
@@ -144,7 +144,7 @@ mod tests {
     fn token_budget_below_at_and_above_limit() {
         let b = TokenBudget::new(100);
         assert_eq!(b.add(99), BudgetState::Ok);
-        assert_eq!(b.add(1), BudgetState::Ok);
+        assert_eq!(b.add(1), BudgetState::Exceeded);
         assert_eq!((b.used(), b.limit()), (100, 100));
         assert_eq!(b.add(1), BudgetState::Exceeded);
         assert_eq!(b.used(), 101);
