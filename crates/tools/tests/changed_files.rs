@@ -89,7 +89,10 @@ fn partial_reads_only_refresh_a_changed_file_that_cannot_be_read_whole() {
     part();
     fs::write(&file, "first plus").unwrap();
     part();
-    changed(write(&h, "out/file", "stale"), "fs.write");
+    let refused = write(&h, "out/file", "stale");
+    let hint = refused.as_ref().unwrap_err().fields["hint"].to_string();
+    assert!(hint.contains("the whole file"), "a part would be refused again: {hint}");
+    changed(refused, "fs.write");
     read(&h, "out/file");
     part();
     File::open(&file).unwrap().set_modified(UNIX_EPOCH).unwrap();

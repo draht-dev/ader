@@ -125,8 +125,8 @@ tool host.
 ## File changes
 
 If a file changed since the conversation last read or wrote it, replacing or
-removing it throws a `Violation` with `kind: "changed"`. Read it again with
-`tools.fs.read` and apply the edit to the current text. Changes by `exec` and MCP
+removing it throws a `Violation` with `kind: "changed"`. Read the whole file again
+with `tools.fs.read` and apply the edit to the current text. Changes by `exec` and MCP
 servers count too. The check costs no write budget. You can still write a file
 you never read or wrote, or recreate one that disappeared.
 

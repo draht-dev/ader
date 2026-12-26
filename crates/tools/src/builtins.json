@@ -34,7 +34,7 @@
     }
   ],
   "fs.write": [{
-    "description": "Create or replace a regular file, creating missing directories. Throws Violation (allow.write, protected, budget.max_file_kb). On a 'changed' violation, reread and reapply your edit. Protected paths include git metadata, hooks, included configs, HEAD and directories containing HEAD, .ader and ader.toml.",
+    "description": "Create or replace a regular file, creating missing directories. Throws Violation (allow.write, protected, budget.max_file_kb). On a 'changed' violation, read the whole file again and reapply your edit. Protected paths include git metadata, hooks, included configs, HEAD and directories containing HEAD, .ader and ader.toml.",
     "inputSchema": {
       "properties": { "path": { "type": "string" }, "content": { "type": "string" } },
       "required": ["path", "content"]

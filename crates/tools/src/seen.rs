@@ -105,8 +105,8 @@ impl SeenFiles {
             limit: None,
             used: None,
             message: format!("`{shown}` changed since the last read or write. {function} left it unchanged."),
-            hint: "Someone else may be working on this file. Read it again with tools.fs.read and \
-                   apply your edit to the current contents."
+            hint: "Someone else may be working on this file. Read the whole file again with \
+                   tools.fs.read, a part is not enough, and apply your edit to what is there now."
                 .into(),
         }
         .into())
