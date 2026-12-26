@@ -150,14 +150,22 @@ impl Hints {
 
 fn note(budget: &BudgetUse) -> String {
     let BudgetUse { rule, used, limit } = *budget;
+    let some_left = used < limit;
     let in_units =
         |one: f64, unit: &str| format!("{:.1} of {:.0} {unit}", used as f64 / one, limit as f64 / one);
     let mb = f64::from(1 << 20);
     let (amount, advice) = match rule {
-        "budget.read_mb" => (in_units(mb, "MB read"), "Read only the parts you still need."),
-        "budget.write_mb" => (in_units(mb, "MB written"), "Write only what is still needed."),
+        "budget.read_mb" if some_left => (in_units(mb, "MB read"), "Read only the parts you still need."),
+        "budget.read_mb" => (in_units(mb, "MB read"), "Nothing more can be read. Finish with what you have."),
+        "budget.write_mb" if some_left => (in_units(mb, "MB written"), "Write only what is still needed."),
+        "budget.write_mb" => (in_units(mb, "MB written"), "Nothing more can be written. Say what is left."),
         "budget.exec_max" => {
-            (format!("{used} of {limit} programs started"), "Start only what is still needed.")
+            let advice = if some_left {
+                "Start only what is still needed."
+            } else {
+                "No more programs can be started. Say what was not run."
+            };
+            (format!("{used} of {limit} programs started"), advice)
         }
         TASK_MIN => (in_units(60_000.0, "min"), "Finish the task or say what is left."),
         _ => (format!("{used} of {limit} tokens"), "Print less and finish the task or say what is left."),
@@ -184,6 +192,15 @@ mod tests {
         let second = hints.due(at(TOKENS, 990), [at("budget.read_mb", 1000)], &clock);
         assert!(!second.contains(TOKENS) && second.contains("budget.read_mb is at 100 %"), "{second:?}");
         assert_eq!(hints.due(at(TOKENS, 1000), [at("budget.read_mb", 1000)], &clock), "");
+    }
+
+    #[test]
+    fn a_used_up_budget_does_not_say_that_something_is_left() {
+        for rule in ["budget.read_mb", "budget.write_mb", "budget.exec_max"] {
+            let (left, none) = (note(&at(rule, 999)), note(&at(rule, 1000)));
+            assert!(left.contains("still"), "{left}");
+            assert!(none.contains("100 %") && !none.contains("still"), "{none}");
+        }
     }
 
     #[test]

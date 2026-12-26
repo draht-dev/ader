@@ -322,10 +322,11 @@ fn summary(report: &Report) -> String {
     let (u, k) = (&report.usage, &report.usage_known);
     // A count the provider did not report is shown as ?, not as 0.
     let n = |known: bool, v: u64| if known { v.to_string() } else { "?".to_owned() };
+    let count = |n: u32, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
     let mut line = format!(
-        "{} turns, {} scripts ({} failed), tokens: input {} cache read {} cache write {} output {}",
-        report.turns,
-        report.scripts,
+        "{}, {} ({} failed), tokens: input {} cache read {} cache write {} output {}",
+        count(report.turns, "turn"),
+        count(report.scripts, "script"),
         report.scripts_failed,
         n(k.input, u.input),
         n(k.cache_read, u.cache_read),
@@ -335,9 +336,11 @@ fn summary(report: &Report) -> String {
     if let Some(rate) = report.cache_hit_rate {
         line.push_str(&format!(", cache hit {:.0}%", rate * 100.0));
     }
-    if let Some(cost) = report.cost_usd {
-        line.push_str(&format!(", cost ${cost:.4}"));
-    }
+    line.push_str(&match report.cost_usd.map(|cost| (cost, format!("{cost:.4}"))) {
+        Some((cost, shown)) if cost > 0.0 && shown == "0.0000" => ", cost <$0.0001".to_owned(),
+        Some((_, shown)) => format!(", cost ${shown}"),
+        None => ", cost unknown".to_owned(),
+    });
     line.push_str(&route::summary(report));
     if let Some(path) = &report.session_path {
         line.push_str(&format!(", session {}", path.display()));

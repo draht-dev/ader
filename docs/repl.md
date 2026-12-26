@@ -99,7 +99,8 @@ A task that fails or runs out of budget does not end the session:
 
 ### Session logs
 
-Each prompt has a session log of its own, as each `-p` run has. If the conversation already has messages when
+Each prompt has a session log of its own, as each `-p` run has. ader names the file of the first one after its
+answer; the later ones are next to it, in `.ader/sessions/`. If the conversation already has messages when
 the prompt starts, the second line of the log is
 `{"type": "continues", "messages": <n>, "session": "<file>"}`: the conversation so far had `n` messages, and
 `file` is the log of the prompt before (`null` if it has none). The line is missing while the conversation is

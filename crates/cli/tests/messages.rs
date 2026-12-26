@@ -306,6 +306,24 @@ fn a_long_wait_for_another_attempt_is_said_with_its_reason_and_numbers() {
 }
 
 #[test]
+fn the_summary_counts_in_words_that_fit_and_says_what_it_does_not_know() {
+    let dir = tempfile::tempdir().unwrap();
+    let summary = |model: &str| {
+        let url = mock(vec![answer(&[])]);
+        let env = [("ANTHROPIC_API_KEY", KEY), ("ANTHROPIC_BASE_URL", url.as_str())];
+        let out = ader(&dir, &env, &["-p", "t", "--model", model]);
+        stderr(&out).lines().find(|l| l.contains("tokens:")).unwrap().to_owned()
+    };
+    let cheap = summary("anthropic/claude-haiku-5-5");
+    assert!(cheap.starts_with("1 turn, 0 scripts") && cheap.contains("<$0.0001"), "{cheap}");
+    assert_names(&summary("anthropic/nobody-knows-the-price"), &["cost unknown"]);
+    // Nothing was sent, so nothing was spent: a zero that is one.
+    let out =
+        ader(&dir, &[("ANTHROPIC_API_KEY", KEY), ("ANTHROPIC_BASE_URL", "http://127.0.0.1:1")], &["-p", "t"]);
+    assert_names(&stderr(&out), &["$0.0000"]);
+}
+
+#[test]
 fn the_help_lists_every_exit_code_and_the_address_of_the_documents() {
     let out = ader(&tempfile::tempdir().unwrap(), &[], &["--help"]);
     let help = String::from_utf8(out.stdout).unwrap();
