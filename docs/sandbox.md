@@ -56,8 +56,8 @@ The helper is the ader binary started again with a hidden first argument
   code again and counts as gone, even if a namespace teardown keeps it in the kernel for a
   while on a loaded host; zombies count as dead. The failure goes to a **status file** next to
   the job description (`status`), not to stderr, where the program's own output could precede
-  it; `exec` reads that file after every call. ader waits 12 s for the supervisor after SIGTERM,
-  longer than its cleanup patience.
+  it; `exec` reads that file after every call. After SIGTERM ader waits up to 12 s for the
+  supervisor to exit or report that all children were reaped, longer than its cleanup patience.
   the helper, a host error for `exec`). Zombies count as dead.
 * **apply** sets `no_new_privs`, applies Landlock (native backend) and the seccomp filters, then
   `exec`s the program with a cleared environment, the job's variables and the job's working
@@ -266,9 +266,10 @@ filesystem holding the staging directory, including data from other programs. Th
 uses bubblewrap's `--info-fd` and `--block-fd` to open the mount namespace before the program
 starts. It keeps that descriptor until every child is reaped. Only after `wait` reports
 `ECHILD` does it write the exit code to the private job lock file and close the output pipes.
-Once both pipes are drained, ader can validate the batch and remove staging while the empty
-supervisor closes the namespace. A separate thread reaps that supervisor. Exiting ader does
-not wait for this thread.
+This also applies after a timeout, output cap or cancellation. Once the supervisor reports
+completion, ader can finish collecting output and validate the batch or discard it for a
+stopped call. It removes staging while the empty supervisor closes the namespace. A separate
+thread reaps that supervisor. Exiting ader does not wait for this thread.
 
 If opening the namespace, reporting completion or starting the reaper fails, ader waits for
 the supervisor as usual. On a busy disk that can take seconds. Setting `backend = "landlock"`
@@ -407,12 +408,18 @@ size, after a warm-up call. Before each timed call a separate process buffered t
 amount in one file on the same filesystem. Background writeback could start during that write.
 These are elapsed milliseconds for the whole call, including startup, on a shared machine.
 
-| Buffered MiB | Before median | Before max | After median | After max |
-|---:|---:|---:|---:|---:|
-| 0 | 37 | 145 | 17.5 | 83 |
-| 64 | 285.5 | 2,551 | 29.5 | 674 |
-| 256 | 1,023 | 5,027 | 17 | 410 |
-| 1,024 | 4,013.5 | 8,440 | 18 | 4,735 |
+The timeout rows compare `d0f0fb8` (normal exits already handled) with the extension to
+stopped calls. Each build ran `sleep 30` eight times per size with `timeout_s: 1`. The
+separate writer started 750 ms into each call. The times include the one-second timeout.
+
+| Command | Buffered MiB | Before median | Before max | After median | After max |
+|---|---:|---:|---:|---:|---:|
+| `date` | 0 | 37 | 145 | 17.5 | 83 |
+| `date` | 64 | 285.5 | 2,551 | 29.5 | 674 |
+| `date` | 256 | 1,023 | 5,027 | 17 | 410 |
+| `date` | 1,024 | 4,013.5 | 8,440 | 18 | 4,735 |
+| `sleep 30` (timeout) | 0 | 1,055.5 | 1,216 | 1,027.5 | 1,080 |
+| `sleep 30` (timeout) | 256 | 5,380.5 | 6,497 | 1,026.5 | 2,533 |
 
 At 1,024 MiB the time from the program's timestamp to the answer fell from a median of
 4,003.5 ms to 7 ms (maximum 28 ms after the change). Disk contention can still delay startup.

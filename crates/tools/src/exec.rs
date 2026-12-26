@@ -211,7 +211,7 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
         .stdin(if req.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let sandboxed = job.is_some();
+    let sandboxed = job.as_ref();
     let mut child =
         command.spawn().map_err(|e| HostError::new(format!("exec: cannot start `{}`: {e}", req.cmd)))?;
 
@@ -235,7 +235,7 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
     loop {
         if ctx.is_cancelled() {
             kill_all(&mut child, pid, sandboxed);
-            let _ = reap(&mut child);
+            let _ = reap(&mut child, pid, sandboxed);
             return Err(HostError::new("exec: cancelled; the program was killed"));
         }
         let now = Instant::now();
@@ -243,7 +243,7 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
             if exited(&mut child, pid) {
                 // The program is gone but not yet reaped, so its group id cannot be reused:
                 // kill what it left behind, such as a background process holding the pipes.
-                kill_all(&mut child, pid, false);
+                kill_all(&mut child, pid, None);
                 ended = Some(now);
             } else if now >= deadline {
                 kill_all(&mut child, pid, sandboxed);
@@ -253,11 +253,9 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
                 kill_all(&mut child, pid, sandboxed);
                 ended = Some(now);
             } else if out.pipe.is_none() && err.pipe.is_none() {
-                if let (Some(pid), Some(code)) = (pid, job.as_ref().and_then(sandbox::Job::reaped_code)) {
-                    if reap_later(pid) {
-                        reaped = Some(ExitStatus::from_raw(i32::from(code) << 8));
-                        break;
-                    }
+                reaped = reap_later(pid, sandboxed);
+                if reaped.is_some() {
+                    break;
                 }
             }
         }
@@ -271,7 +269,7 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
         wait_for_io(&out, &err, stdin.as_ref().map(|(f, _, _)| f), wait);
         let mut io_failed = |e: io::Error| {
             kill_all(&mut child, pid, sandboxed);
-            let _ = reap(&mut child);
+            let _ = reap(&mut child, pid, sandboxed);
             HostError::new(format!("exec: cannot save the program's output: {e}"))
         };
         out.drain(env.spill).map_err(&mut io_failed)?;
@@ -349,21 +347,24 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
     Ok(Value::Object(result))
 }
 
-/// The program is gone and both pipes are drained. Only namespace teardown remains. Wait
-/// for this supervisor alone, falling back to the synchronous wait if a thread cannot start.
-fn reap_later(pid: Pid) -> bool {
+/// A report proves the whole program is gone, even after SIGTERM. Hand off this supervisor
+/// only at the final wait, when the caller can no longer signal its pid or process group.
+fn reap_later(pid: Option<Pid>, job: Option<&sandbox::Job>) -> Option<ExitStatus> {
     use rustix::process::{waitpid, WaitOptions};
+    let pid = pid?;
+    let code = job?.reaped_code()?;
     std::thread::Builder::new()
         .name("overlay-reap".into())
         .spawn(move || while let Err(rustix::io::Errno::INTR) = waitpid(Some(pid), WaitOptions::empty()) {})
-        .is_ok()
+        .ok()?;
+    Some(ExitStatus::from_raw(i32::from(code) << 8))
 }
 
 /// How long the sandbox supervisor gets to end the program's whole tree after SIGTERM: longer
 /// than its own cleanup patience, so that it can report a failure instead of being killed.
 const SUPERVISOR_GRACE: Duration = Duration::from_secs(12);
 
-/// Ends the call. With `ask_supervisor` (a sandboxed call) the child is the supervisor, which
+/// Ends the call. With a sandbox job the child is the supervisor, which
 /// kills every descendant, even those that left the process group with `setsid`; it is asked
 /// with SIGTERM first. Then, and without a supervisor at once, SIGKILL to the child itself and to
 /// its process group (the group kill alone misses a child that moved to another group).
@@ -372,11 +373,17 @@ const SUPERVISOR_GRACE: Duration = Duration::from_secs(12);
 /// nothing and there is no group; no other process can have made one, because the child is not reaped
 /// and so its pid is still taken. The child has to go first: the other way round it could take that
 /// step, and start something, after the group kill found no group.
-fn kill_all(child: &mut Child, pid: Option<Pid>, ask_supervisor: bool) {
-    if let (true, Some(pid)) = (ask_supervisor, pid) {
+fn kill_all(child: &mut Child, pid: Option<Pid>, job: Option<&sandbox::Job>) {
+    if let (Some(job), Some(pid)) = (job, pid) {
+        if job.reaped_code().is_some() {
+            return;
+        }
         let _ = kill_process(pid, Signal::TERM);
         let until = Instant::now() + SUPERVISOR_GRACE;
         while !exited(child, Some(pid)) && Instant::now() < until {
+            if job.reaped_code().is_some() {
+                return;
+            }
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -387,12 +394,17 @@ fn kill_all(child: &mut Child, pid: Option<Pid>, ask_supervisor: bool) {
 }
 
 /// Waits for a killed child, but not for good: a process stuck in the kernel must not hang the call.
-fn reap(child: &mut Child) -> Option<ExitStatus> {
+fn reap(child: &mut Child, pid: Option<Pid>, job: Option<&sandbox::Job>) -> Option<ExitStatus> {
     let until = Instant::now() + PIPE_GRACE;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Some(status),
-            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(2)),
+            Ok(None) if Instant::now() < until => {
+                if let Some(status) = reap_later(pid, job) {
+                    return Some(status);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
             _ => return None,
         }
     }
@@ -405,23 +417,27 @@ fn wait_for_exit(
     pid: Option<Pid>,
     ctx: &CallContext<'_>,
     timed_out: &mut bool,
-    sandboxed: bool,
+    sandboxed: Option<&sandbox::Job>,
 ) -> Result<ExitStatus, HostError> {
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
-            Ok(None) => {}
+            Ok(None) => {
+                if let Some(status) = reap_later(pid, sandboxed) {
+                    return Ok(status);
+                }
+            }
             Err(e) => return Err(HostError::new(format!("exec: waiting for the program failed: {e}"))),
         }
         if ctx.is_cancelled() {
             kill_all(child, pid, sandboxed);
-            let _ = reap(child);
+            let _ = reap(child, pid, sandboxed);
             return Err(HostError::new("exec: cancelled; the program was killed"));
         }
         if Instant::now() >= ctx.deadline {
             kill_all(child, pid, sandboxed);
             *timed_out = true;
-            return reap(child)
+            return reap(child, pid, sandboxed)
                 .ok_or_else(|| HostError::new("exec: the program did not exit after it was killed"));
         }
         std::thread::sleep(Duration::from_millis(2));

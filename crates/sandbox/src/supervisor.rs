@@ -23,7 +23,7 @@ use crate::spec::{Backend, Spec};
 use crate::{bwrap, fail, procs, APPLY, SETUP_EXIT, SETUP_FAILED};
 
 /// Exit code after a SIGTERM from ader (128 + 15).
-const TERMINATED: i32 = 143;
+const TERMINATED: u8 = 143;
 
 pub fn read_spec(path: &Path) -> Result<Spec, String> {
     let file = File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
@@ -139,19 +139,27 @@ pub fn run(spec_file: &Path) -> ExitCode {
     // not an error, but the thread finishing the call.
     let terminating = Arc::new(AtomicBool::new(false));
     let terminating_in_thread = terminating.clone();
+    // A stop can race with startup. Only publish completion for an already started, pinned job.
+    let pinned = Arc::new(OnceLock::<std::path::PathBuf>::new());
+    let pinned_on_term = pinned.clone();
     let watcher = thread::Builder::new().name("sigterm".into()).spawn(move || {
         if signals.forever().next().is_some() {
             terminating_in_thread.store(true, Ordering::SeqCst);
             let code = match cleanup(&on_term) {
-                Ok(()) => TERMINATED,
+                Ok(()) => {
+                    if let Some(file) = pinned_on_term.get() {
+                        let _ = report_reaped(file, TERMINATED);
+                    }
+                    TERMINATED
+                }
                 Err(e) => {
                     let message = format!("cleanup after SIGTERM is incomplete: {e}");
                     eprintln!("{SETUP_FAILED} {message}");
                     report(&message);
-                    i32::from(SETUP_EXIT)
+                    SETUP_EXIT
                 }
             };
-            std::process::exit(code);
+            std::process::exit(i32::from(code));
         }
     });
     if let Err(e) = watcher {
@@ -181,8 +189,12 @@ pub fn run(spec_file: &Path) -> ExitCode {
         }
     };
     let namespace = pin_before_start.and_then(|acquire| acquire());
+    if namespace.is_some() {
+        let _ = pinned.set(spec_file.to_owned());
+    }
     let status = child.wait();
-    while status.is_err() && terminating.load(Ordering::SeqCst) {
+    // On SIGTERM the signal thread owns the report. Keep the namespace open until it exits.
+    while (status.is_err() || namespace.is_some()) && terminating.load(Ordering::SeqCst) {
         thread::park();
     }
     if let Err(e) = cleanup(&cgroup) {
