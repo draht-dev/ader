@@ -127,7 +127,7 @@ secrets and for servers that a project defines.
 | `sandbox.backend` | string | `"auto"` | `"bwrap"` | How to confine programs. `auto` tries bubblewrap then Landlock, and says why when it takes Landlock. `bwrap` or `landlock` requires that backend. `off` runs programs unconfined. |
 | `sandbox.bwrap_path` | string | unset | `"/usr/bin/bwrap"` | Global file only. Absolute path of the only bubblewrap executable to consider. By default ader checks fixed system locations and an optional build-time path. |
 | `sandbox.read` | array of paths | `[]` | `["~/.cargo/registry"]` | Global file only. Absolute or `~/` paths of directories and files that programs may also read and execute. An entry that does not exist is skipped. File tools do not see them. See [toolchains and package caches](sandbox.md#toolchains-and-package-caches-in-the-home-directory). |
-| `sandbox.env` | table of strings | `{}` | `{ CARGO_HOME = "~/.cargo" }` | Global file only. Fixed environment variables for programs, also with `backend = "off"`. A leading `~/` in a value is the home directory. Names of credentials and the variables the sandbox sets itself are refused. |
+| `sandbox.env` | table of strings | `{}` | `{ CARGO_HOME = "~/.cargo" }` | Global file only. Fixed environment variables for programs, also with `backend = "off"`. A leading `~/` in a value is the home directory. Names of credentials and the variables the sandbox sets itself are refused. The values are not masked in logs and requests to the model, so they must not be secrets. |
 
 An enforcing backend refuses `exec` if it cannot isolate the program. OS confinement
 is available only on Linux. See [sandbox requirements and limits](sandbox.md) before
