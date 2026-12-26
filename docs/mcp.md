@@ -51,7 +51,7 @@ through the proxy the environment names, like the model provider (`NO_PROXY` exe
 ## Servers of a project file
 
 A cloned repository is not trusted. Its `ader.toml` may define servers only within what the global file
-permits; anything else ends ader with exit code 2 before anything is started or sent.
+permits. Except for `allow.exec`, anything else ends ader with exit code 2 before anything is started or sent.
 
 ```toml
 # ~/.config/ader/ader.toml
@@ -64,11 +64,13 @@ project_hosts = ["docs.example", "127.0.0.1:8080"]   # hosts they may use
   port stands for the scheme's default port, one with a port for that port only.
 - ader's own variables (`ANTHROPIC_API_KEY`, proxies and so on) can never be referred to from a project file.
 - A reference is sent over `https://` only, except to loopback.
-- A program runs only if it is in the effective `allow.exec` and the OS sandbox is on.
+- The OS sandbox must be on for a program.
+- The program must be in the effective `allow.exec`. This is checked when a script first uses the server, not at the
+  start: the script gets a `Violation` with the rule `allow.exec`, nothing is started, and the task goes on.
 - `sandbox` is refused, whatever its value.
 - A server of the global file cannot be redefined; `enabled = false` under its name switches it off. Its name in
   scripts is safe too: the global file's servers are named first, and a project's server whose identifier is taken
-  gets the next free number.
+  gets the first free number from `_2` on.
 - `sandbox.backend = "off"` is refused while a program of the global file relies on the sandbox, unless the global
   file sets `backend` to `off` itself.
 
@@ -79,9 +81,12 @@ answers. No server is started or contacted until a script asks: `api("docs")`, a
 `tools.docs.search({ ... })`.
 
 Names that are no JavaScript identifiers follow the catalog's rules: `dev-docs` is `tools.dev_docs`, and
-a clash gets `_2`. A server called `fs`, `exec`, `net` or `code` is always `tools.fs_2` and so on, because ader has
-functions of these names. So do tools called `then` or `toJSON` (`then_2`), which JavaScript would call by itself.
-A server that offers no tools has an empty namespace, and `api()` says so.
+a clash gets the first free number from `_2` on. A server called `fs`, `exec`, `net` or `code` always gets one,
+because ader has functions of these names: `fs` is `tools.fs_2`, or `tools.fs_3` in a project whose global file has a
+server `fs_2`. So do tools called `then` or `toJSON`, which JavaScript would call by itself.
+
+A server that offers no tools has an empty namespace. `await api("docs")` says so. The overview that `api()` gives
+does not: it leaves the namespace out as soon as ader has asked the server.
 
 A call returns `{ text, structured?, other? }`: all text blocks joined by a line end, the structured content
 (typed by the tool's output schema), and every other content block as it came. A long `text` is cut like the output
@@ -94,17 +99,20 @@ of `exec`; `omitted_bytes` and `full_output` then say what is missing and where 
 | `Violation` | the program may not be started, or it changed something it must not | as for `exec` |
 
 `kind` is `timeout`, `cancelled`, `crashed`, `network`, `http`, `protocol` or `rpc` (the server answered with a
-JSON-RPC error). A failed call is not repeated by ader, because it may have had an effect. If `data` is too large
+JSON-RPC error). A failed call is not repeated by ader, because it may have had an effect, with one exception: if a
+server behind a URL answers that the session has expired (HTTP 404), ader opens a new one and sends the call once
+more. If `data` is too large
 for a script, the other fields of that error are lost with it: a cut text of all of them is left in
 `truncated_fields`.
 
 A call may take as long as its script (`budget.script_s`). Starting a server may take 30 seconds and listing its
 tools another 20, both within the time of the script. A message may have 16 MiB, a server 2000 tools.
 
-A call that is cancelled or runs out of time is stopped at the server too. A program is ended. Behind a URL
-the connection is closed, which other calls do not notice; a server that began with `initialize` also gets
-`notifications/cancelled`. ader does not wait for that message, so it is lost when ader itself ends right after, as
-with Ctrl+C in a run with `-p`: such a server goes on until it is done.
+A call that is cancelled, runs out of time or is left by a script that failed is given up at the server too. A program
+is ended, before the model goes on; the next call starts it again. Behind a URL the connection is always closed,
+which other calls do not notice. For a server that began with `initialize` that does not mean "stop", so ader also
+sends it `notifications/cancelled`, on a best-effort basis: nobody waits for that message, and it is often lost when
+ader itself ends right after, as with Ctrl+C in a run with `-p`. Either way the server may go on working.
 
 ## Servers that are programs
 

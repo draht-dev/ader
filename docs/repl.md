@@ -61,7 +61,7 @@ started. Then the prompt comes back. Ending programs can take some seconds. Pres
 end ader in between, so no program is left behind. There is one exception: with `sandbox.backend = "off"`
 ader reaches only the process group of the program it started. Everything that leaves this group keeps
 running, in every mode: what was started with `setsid`, but also the jobs of a shell with job control
-(`set -m`).
+(`set -m`). The same holds for an [MCP server with `sandbox = false`](mcp.md#outside-the-sandbox).
 
 Ctrl+C also works while nobody reads the answer, for example when ader's stdout is a pipe to a program that
 has stopped reading. The rest of that answer is then not written. Only the end of a character that is partly

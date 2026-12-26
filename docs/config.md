@@ -62,7 +62,7 @@ stricter: `allow.net` and `sandbox.bwrap_path` cannot be opened by a project at 
 | `hooks.hint` | free | either (it only changes the prompt text) |
 | `code.graph` | free | name another graph file; the project value wins over the global one. It names a file, not a permission: reading it is checked against the layered `allow.read` |
 | `mcp.<name>` of the global file | fixed | not change it; may write `enabled = false` to switch the server off ([mcp.md](mcp.md)) |
-| `mcp.<name>` of the project | permitted by the global file | define a server; a stdio server only while the sandbox is on and with its program in the effective `allow.exec`, `env` and `headers` only with variables in `mcp.project_env`, `url` only with a host in `mcp.project_hosts` |
+| `mcp.<name>` of the project | permitted by the global file | define a server; a stdio server only while the sandbox is on, `env` and `headers` only with variables in `mcp.project_env`, `url` only with a host in `mcp.project_hosts`. The program must also be in the effective `allow.exec`, but that is no error at the start: [the first use fails](mcp.md#servers-of-a-project-file) |
 | `mcp.<name>.sandbox` | global only | not set it at all, also not to `true` or on an entry that only switches the server off: `false` runs the server [with the user's rights](mcp.md#outside-the-sandbox) |
 | `mcp.project_env`, `mcp.project_hosts` | global only | not set them at all; without them no server of a project file gets a variable or a connection |
 
