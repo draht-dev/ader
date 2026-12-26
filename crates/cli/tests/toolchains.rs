@@ -421,6 +421,17 @@ fn a_package_manager_that_cannot_get_a_dependency_gets_a_hint() {
     });
 }
 
+/// What the guide tells users of rustup to list, for a `cargo` that is rustup's: more entries for `read` and for
+/// `env`, each after a comma. Rustup names its directory and the toolchain to every program it starts, so also to
+/// `cargo test` and this process.
+fn rustup() -> (String, String) {
+    let var = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let Some(home) = var("RUSTUP_HOME") else { return Default::default() };
+    let toolchain =
+        var("RUSTUP_TOOLCHAIN").map(|name| format!(", RUSTUP_TOOLCHAIN = {name:?}")).unwrap_or_default();
+    (format!(", {home:?}"), format!(", RUSTUP_HOME = {home:?}{toolchain}"))
+}
+
 /// A dependency from a package cache in the home directory, without a network: the cache here is a
 /// directory of sources that `config.toml` in the same place names instead of crates.io.
 #[test]
@@ -456,12 +467,15 @@ fn cargo_builds_with_a_package_from_the_cache_in_the_home_directory() {
             let args = json!({"cmd": "cargo", "args": ["test", "--offline"], "cwd": "app", "timeout_s": 300});
             call(&h, args).unwrap()
         };
-        let r = test("");
+        let (read, env) = rustup();
+        let list = |entries: &str| entries.trim_start_matches(", ").to_owned();
+        let r = test(&format!("read = [{}]\nenv = {{ {} }}", list(&read), list(&env)));
         assert_ne!(code(&r), 0, "{r}");
         assert!(r["stderr"].as_str().unwrap().contains("no matching package named `dep` found"), "{r}");
-        let r = test(
-            "read = [\"@/home/.cargo/registry\", \"@/home/.cargo/config.toml\"]\nenv = { CARGO_HOME = \"@/home/.cargo\" }",
-        );
+        let r = test(&format!(
+            "read = [\"@/home/.cargo/registry\", \"@/home/.cargo/config.toml\"{read}]\n\
+             env = {{ CARGO_HOME = \"@/home/.cargo\"{env} }}"
+        ));
         assert_eq!(code(&r), 0, "{r}");
         assert!(stdout(&r).contains("test it_adds ... ok"), "{r}");
     });

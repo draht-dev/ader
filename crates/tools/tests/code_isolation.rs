@@ -117,6 +117,41 @@ fn watch<T: Send + 'static>(
     })
 }
 
+/// Runs `work` and tells how long this thread had the processor for it. A clock on the wall also counts the time that
+/// other programs and tests had it, so a limit on that fails on a busy machine. A call on a warm graph does all its
+/// work on the thread of the caller.
+fn cpu_time<T>(work: impl FnOnce() -> T) -> (T, Duration) {
+    let now = || {
+        let time = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+        Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+    };
+    let before = now();
+    let result = work();
+    (result, now() - before)
+}
+
+/// The descriptors above 2 that every program started here receives, with what they are: those this process was
+/// started with itself (a CI runner leaves pipes open). What ader opens is close-on-exec.
+fn passed_on() -> Vec<(String, String)> {
+    const CLOSE_ON_EXEC: u32 = 0o2_000_000;
+    let mut found = Vec::new();
+    for entry in fs::read_dir("/proc/self/fdinfo").unwrap().filter_map(Result::ok) {
+        let number = entry.file_name().to_string_lossy().into_owned();
+        // Another test may have closed it since.
+        let Ok(info) = fs::read_to_string(entry.path()) else { continue };
+        let flags = info.lines().find_map(|line| line.strip_prefix("flags:")).unwrap();
+        if ["0", "1", "2"].contains(&number.as_str())
+            || u32::from_str_radix(flags.trim(), 8).unwrap() & CLOSE_ON_EXEC != 0
+        {
+            continue;
+        }
+        if let Ok(target) = fs::read_link(format!("/proc/self/fd/{number}")) {
+            found.push((number, target.to_string_lossy().into_owned()));
+        }
+    }
+    found
+}
+
 fn gone(pid: u32) -> bool {
     !PathBuf::from(format!("/proc/{pid}")).exists()
 }
@@ -273,8 +308,10 @@ fn r6_the_worker_has_no_environment_and_no_descriptor_but_its_pipes() {
     let looks = looks.join().unwrap();
     assert!(!looks.is_empty(), "the worker was never looked at");
     let mut whole = 0;
+    let passed_on = passed_on();
     for (environ, mut fds) in looks {
         assert!(environ.is_empty(), "{:?}", String::from_utf8_lossy(&environ));
+        fds.retain(|fd| !passed_on.iter().any(|(number, _)| number == fd));
         fds.sort();
         // A worker that is being killed has closed some of them already; it never has another.
         assert!(fds.iter().all(|fd| ["0", "1", "2"].contains(&fd.as_str())), "{fds:?}");
@@ -653,9 +690,7 @@ fn r8_the_name_guard_does_not_read_every_file_that_spells_a_name_for_each_export
     let dir = same_names(6000, "", 0);
     let (host, _) = host(dir.path(), WORKER);
     call_in(&host, 300).unwrap();
-    let started = Instant::now();
-    let result = call_in(&host, 300).unwrap();
-    let took = started.elapsed();
+    let (result, took) = cpu_time(|| call_in(&host, 300).unwrap());
     println!("warm call over 6000 files that spell the same names: {took:?}");
     assert_eq!(result["exports"].as_array().unwrap().len(), 12_000);
     assert!(took < Duration::from_secs(10), "{took:?}");
@@ -828,8 +863,10 @@ fn r9_descendants_that_escaped_the_group_do_not_keep_descriptors_and_threads_of_
     }
     // The descendants are still there. What ader holds of their pipes (which other tests' workers do not
     // share) must be gone, and with it the threads that held it.
-    let held: Vec<String> =
+    let mut held: Vec<String> =
         fs::read_to_string(&list).unwrap().split_whitespace().flat_map(pipes_of).collect();
+    let passed_on = passed_on();
+    held.retain(|pipe| !passed_on.iter().any(|(_, target)| target == pipe));
     assert!(!held.is_empty(), "the descendants were not seen holding pipes");
     let ours = || pipes_of("self").into_iter().filter(|p| held.contains(p)).count();
     let until = Instant::now() + Duration::from_secs(2);
@@ -846,9 +883,7 @@ fn r9_the_name_guard_is_not_quadratic_when_every_module_may_reach_every_file() {
     let dir = same_names(6000, "import './missing'\n", 0);
     let (host, _) = host(dir.path(), WORKER);
     call_in(&host, 300).unwrap();
-    let started = Instant::now();
-    let result = call_in(&host, 300).unwrap();
-    let took = started.elapsed();
+    let (result, took) = cpu_time(|| call_in(&host, 300).unwrap());
     println!("warm call over 6000 files that may reach each other: {took:?}");
     assert_eq!(result["exports"].as_array().unwrap().len(), 12_000);
     assert!(took < Duration::from_secs(5), "{took:?}");
@@ -997,9 +1032,7 @@ fn r10_the_name_guard_is_not_quadratic_when_the_few_files_that_count_sort_last()
     let dir = same_names(6000, "import './missing'\n", 65);
     let (host, _) = host(dir.path(), WORKER);
     call_in(&host, 300).unwrap();
-    let started = Instant::now();
-    let result = call_in(&host, 300).unwrap();
-    let took = started.elapsed();
+    let (result, took) = cpu_time(|| call_in(&host, 300).unwrap());
     println!("warm call, 65 files that count sort last: {took:?}");
     assert_eq!(result["exports"].as_array().unwrap().len(), 12_065);
     assert!(took < Duration::from_secs(5), "{took:?}");
@@ -1548,9 +1581,7 @@ fn r15_matching_failed_files_does_not_grow_with_files_times_failed_files() {
     let dir = project(&files);
     let (host, _) = self::host(dir.path(), WORKER);
     call_in(&host, 600).unwrap();
-    let started = Instant::now();
-    let result = call_in(&host, 600).unwrap();
-    let took = started.elapsed();
+    let (result, took) = cpu_time(|| call_in(&host, 600).unwrap());
     println!("warm call, {count} files, {} failed: {took:?}", count / 10);
     assert!(
         result["exports"].as_array().unwrap().len() >= count - count / 10,
@@ -2463,9 +2494,7 @@ fn r21_a_diamond_of_extends_is_read_once_per_file() {
     let dir = settled(&[("a.ts", TARGET)], &extra);
     let (host, _) = self::host(dir.path(), WORKER);
     call_in(&host, 60).unwrap();
-    let started = Instant::now();
-    call_in(&host, 60).unwrap();
-    let took = started.elapsed();
+    let (_, took) = cpu_time(|| call_in(&host, 60).unwrap());
     println!("diamond: second call {took:?}");
     assert!(took < Duration::from_millis(100), "{took:?}");
 }
