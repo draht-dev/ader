@@ -65,7 +65,8 @@ Notes:
 - Usage. Unknown is not 0: a count the provider did not report is `null` in `turn.usage` and
   `task_end.usage`, as in the session log (OpenAI reports no cache writes, so `cache_write` is `null`;
   a server without usage gives four `null`; a call with only a total gives four `null`; Anthropic's `cache_read` and `cache_write` are `null` when the API left that count out). A measured zero stays `0`.
-  A total is `null` as soon as one response of the task left that field unknown. A task that ran no model call
+  A total is `null` as soon as one response of the task left that field unknown. A request that was cancelled after it
+  went out leaves all of them unknown, and `cost_usd` too. A task that ran no model call
   (a startup failure inside rpc) reports zeros: nothing was left unmeasured.
 - Provider errors. `error.message`, `script_end.error` and the session log have the configured provider
   credentials (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`,
