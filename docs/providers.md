@@ -84,13 +84,15 @@ For example, interim and final reports of 120 and 180 output tokens count as
 | API | Usage locations | How the four counters are derived |
 | --- | --- | --- |
 | Messages | `usage`, `message.usage`, `error.usage` | `input_tokens`, `output_tokens`, `cache_read_input_tokens` and cache creation tokens |
-| Chat Completions | `usage`, `error.usage`, `choices[].usage`, `x_groq.usage` | Subtract cache reads and writes from `prompt_tokens` for uncached input. `completion_tokens` includes reasoning. |
+| Chat Completions | `usage`, `error.usage`, `choices[].usage`, `x_groq.usage` | Subtract cache reads and writes from `prompt_tokens` for uncached input. `completion_tokens` usually includes reasoning. |
 
 For Messages, take the largest reported count for each lifetime under
 `cache_creation` (`ephemeral_5m_input_tokens` and `ephemeral_1h_input_tokens`).
 Use the larger of their sum and `cache_creation_input_tokens`. For compaction,
 sum `usage.iterations[]` field by field and compare those counts with the
-outer counts using the same maximum rule.
+outer counts using the same maximum rule. Cache writes are settled within each
+iteration first, because one may report a single count and the next one
+lifetimes.
 
 For Chat Completions, a missing prompt or completion count can be derived
 from `total_tokens` and the other count if the total covers it. Cache reads
@@ -98,6 +100,12 @@ come from `prompt_tokens_details.cached_tokens` or `prompt_cache_hit_tokens`.
 Writes use `prompt_tokens_details.cache_write_tokens` or its `cache_write`
 alias. Both APIs honor `deferred_tools_details.total_tokens` as a floor for
 the total. Messages uses its own counts in place of a generic `total_tokens`.
+
+The total can exceed the prompt and completion counts together. xAI reports
+reasoning beside the completion. If prompt, completion and
+`completion_tokens_details.reasoning_tokens` add up to the total exactly, output
+is completion plus reasoning. For any other gap, as with Gemini, the output count
+is unknown. Input and cache counts stay as reported, and the budget uses the total.
 
 The [token budget](../crates/llm/src/lib.rs) uses the larger of the reported
 total and the sum of known parts. Without a total it needs both input and
@@ -156,7 +164,8 @@ case it is a fee. Add the larger available upstream amount from `cost_details`.
 
 These fields can arrive separately. A fee with neither a positive upstream
 total nor both parts leaves the whole bill unknown, including the token
-counts. The table cannot substitute for it.
+counts. So does `is_byok: true` without a `cost`. The table cannot substitute
+for either.
 
 ## Streams, failures and retries
 
@@ -246,7 +255,9 @@ fragments and appends argument strings with their whitespace. An object
 argument is serialized. A supplied tool type must be `function`.
 
 - With indexes, every fragment must have one. An index can have only one
-  ID and name, and the same ID cannot belong to two indexes.
+  ID and name, and the same ID cannot belong to two indexes. LM Studio can
+  split the name. Its pieces are joined while they spell the start of the
+  offered tool's name and no arguments have arrived.
 - Without indexes, an ID opens or continues that call. An ID alone still
   opens a call. A keyless fragment, even one containing only extra data,
   must continue the sole open call, or start a named call if none is open.
@@ -255,6 +266,7 @@ argument is serialized. A supplied tool type must be `function`.
   the same identified call gives invalid argument text. Conflicting
   identities, missing names, conflicting extras, ambiguous placement
   or a call fragment after the finish reason instead reject the turn.
+  An empty object after the finish reason is ignored.
   Missing IDs are generated without colliding with supplied or prior IDs.
   Repeated equal extras and empty objects can be merged.
 
@@ -271,7 +283,8 @@ event must be a single `message_start` with no content or stop reason. An
 error may come first. Block starts use successive indexes. Duplicate stops,
 a delta for a closed tool, wrong field types or invalid indexes make the
 stream malformed. Tool IDs, names, text and `partial_json` must be strings,
-and starting tool input must be an object.
+and starting tool input must be an object. A thinking block must start with
+a string `thinking`, which can be empty.
 
 A repeated tool ID, a nonempty starting input followed by streamed input,
 a tool start, input or stop after the stop reason, or conflicting stop reasons prevent
@@ -308,5 +321,5 @@ precision when parsed as a 64-bit float. For example,
 
 Masking a signed block could invalidate it. If a configured credential is
 found in opaque content on arrival, including reasoning that would be
-omitted on replay, the agent stops before running any tools or returning
-a final answer.
+omitted on replay and the `encrypted_index` of a citation, the agent stops
+before running any tools or returning a final answer.
