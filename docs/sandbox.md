@@ -442,9 +442,16 @@ when they do not yet exist. A `.git` file can point to a worktree or submodule's
 The host also reads `commondir`, the common configuration and `config.worktree`.
 
 Each symbolic link on the way to a hooks directory or included file is itself protected.
-Other files in the link's target keep their normal permissions. A rename can move a
-repository with its hooks and includes. If moving it would change which external paths
-its settings name, `fs.rename` refuses the move. A successful move updates the index.
+Other files in the link's target keep their normal permissions.
+
+A path can lead into a directory and out of it again, like `core.hooksPath = tools/sub/../hooks`.
+Such a directory keeps its place. It cannot be removed, moved or replaced, because a link in its
+place would send Git to other hooks. What is in it keeps its normal permissions. Under Landlock a
+program cannot create or remove entries beside it either.
+
+A rename can move a repository with its hooks and includes. If moving it would change which
+external paths its settings name, `fs.rename` refuses the move. A successful move updates the
+index.
 
 The search stops after 1,000,000 entries. The host keeps the repositories found so far and
 reports the incomplete search once per task, naming the root where it stopped. A directory

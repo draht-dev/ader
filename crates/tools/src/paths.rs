@@ -423,25 +423,36 @@ impl Relocation<'_> {
     }
 }
 
-/// Keep each symbolic link itself, even when the final hooks directory does not yet exist.
+/// Keep each symbolic link itself, even when the final hooks directory does not yet exist, and each
+/// directory that is left again through `..`.
 pub(crate) fn git_lookup(
     path: &Path,
     moved: Option<Relocation<'_>>,
     links: &mut Vec<PathBuf>,
+    crossed: &mut Vec<PathBuf>,
 ) -> io::Result<PathBuf> {
-    walk_links(path, moved, false, |entry, link| {
-        if link {
-            links.push(entry.to_owned());
-        }
+    walk_links(path, moved, false, |entry, met| match met {
+        Met::Link => links.push(entry.to_owned()),
+        Met::Left => crossed.push(entry.to_owned()),
+        Met::Other => {}
     })
     .map(|(resolved, _)| resolved)
+}
+
+/// What [`walk_links`] meets.
+enum Met {
+    Link,
+    /// Any other entry, or none.
+    Other,
+    /// A directory, resolved, that a `..` leads out of.
+    Left,
 }
 
 fn walk_links(
     file: &Path,
     moved: Option<Relocation<'_>>,
     stop_at_absence: bool,
-    mut visit: impl FnMut(&Path, bool),
+    mut visit: impl FnMut(&Path, Met),
 ) -> io::Result<(PathBuf, Option<PathBuf>)> {
     const MAX_LINKS: usize = 40;
     let names = |path: &Path, from_link: bool| -> VecDeque<(OsString, bool)> {
@@ -454,6 +465,7 @@ fn walk_links(
     let mut absent = None;
     while let Some((name, from_link)) = todo.pop_front() {
         if name == ".." {
+            visit(&resolved, Met::Left);
             resolved.pop();
             continue;
         }
@@ -471,7 +483,8 @@ fn walk_links(
             &entry
         };
         let meta = fs::symlink_metadata(source);
-        visit(&entry, meta.as_ref().is_ok_and(|m| m.is_symlink()));
+        let link = meta.as_ref().is_ok_and(|m| m.is_symlink());
+        visit(&entry, if link { Met::Link } else { Met::Other });
         match meta {
             Ok(meta) if meta.file_type().is_symlink() => {
                 links += 1;

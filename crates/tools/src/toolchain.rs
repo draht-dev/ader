@@ -56,7 +56,7 @@ pub struct Toolchains {
 /// The symbolic links on the way to `path`, and its end.
 fn way(path: &Path) -> Option<(Vec<PathBuf>, PathBuf)> {
     let mut links = Vec::new();
-    let end = git_lookup(path, None, &mut links).ok()?;
+    let end = git_lookup(path, None, &mut links, &mut Vec::new()).ok()?;
     Some((links, end))
 }
 

@@ -351,6 +351,104 @@ fn bwrap_protects_hook_and_include_links() {
     }
 }
 
+/// `out/step/../hooks` is wherever the parent of `out/step` is, so a link in its place would send Git to other
+/// hooks (#84).
+#[test]
+fn a_directory_that_a_git_path_only_leads_through_keeps_its_place_and_stays_writable() {
+    let all = &["."][..];
+    let some = &["out", "src"][..];
+    let settings = [
+        (".git/config", "[core]\n hooksPath = out/step/../hooks\n", all),
+        (".git/config", "[include]\n path = ../out/step/../settings\n", all),
+        ("vendor/.git/config", "[core]\n hooksPath = ../out/step/../hooks\n", all),
+        // Nobody can write in the repository or in the hooks: only the way there can be changed.
+        ("vendor/.git/config", "[core]\n hooksPath = ../out/step/../../.git/hooks\n", some),
+        (".git/config", "[core]\n hooksPath = out/step/../../.git/hooks\n", some),
+    ];
+    each_backend(|backend| {
+        for (config, setting, write) in settings {
+            let f = Fixture::new();
+            for dir in ["out/step", "src/x", "vendor/.git"] {
+                fs::create_dir_all(f.root().join(dir)).unwrap();
+            }
+            fs::write(f.root().join("vendor/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+            fs::write(f.root().join(config), setting).unwrap();
+            symlink("x", f.root().join("src/link")).unwrap();
+            let h =
+                host(f.root(), backend, |c| c.allow.write = write.iter().map(ToString::to_string).collect());
+            let step = f.root().join("out/step");
+
+            let r = sh(&h, "echo ok > out/step/file");
+            assert_eq!(code(&r), 0, "{setting}: {r}");
+            assert_eq!(f.read("out/step/file"), "ok\n");
+            for script in
+                ["rm -r out/step", "mv out/step src/old", "rm -r out/step && ln -s ../src/x out/step"]
+            {
+                let r = sh(&h, script);
+                assert_ne!(code(&r), 0, "{setting}, {script}: {r}");
+                assert!(step.is_dir() && !step.is_symlink(), "{setting}, {script}");
+            }
+            protected(&h, "fs.remove", json!({"path": "out/step"}));
+            protected(&h, "fs.rename", json!({"from": "out/step", "to": "src/old"}));
+
+            // Where there is none yet, a link would do the same.
+            fs::remove_dir_all(&step).unwrap();
+            let r = sh(&h, "ln -s ../src/x out/step");
+            assert_ne!(code(&r), 0, "{setting}: {r}");
+            protected(&h, "fs.rename", json!({"from": "src/link", "to": "out/step"}));
+            assert!(!step.is_symlink(), "{setting}");
+        }
+    });
+}
+
+/// The user's global configuration counts for every repository.
+#[test]
+fn what_the_global_git_configuration_leads_through_is_kept_too() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.root().join("out/step")).unwrap();
+    let global = f.outside().join("gitconfig");
+    fs::write(&global, format!("[include]\n path = {}/out/step/../settings\n", f.root().display())).unwrap();
+    let script = "
+        await tools.fs.write({path: 'out/step/file', content: 'ok'});
+        const refused = [() => tools.fs.rename({from: 'out/step', to: 'out/other'}),
+                         () => tools.fs.write({path: 'out/settings', content: '[core]'})];
+        for (const change of refused) try { await change() } catch (e) {}";
+    let out = task::run(f.root(), f.outside(), &[script], |cmd| {
+        cmd.env("GIT_CONFIG_GLOBAL", &global);
+    });
+    assert_eq!(task::events(&out, "script_end")[0]["ok"], true, "{out:?}");
+    assert_eq!(f.read("out/step/file"), "ok");
+    assert!(!f.root().join("out/settings").exists(), "{out:?}");
+}
+
+/// The usual settings lead out of the repository itself. Its `.git` keeps it in its place already.
+#[test]
+fn a_repository_whose_git_paths_lead_out_of_it_can_change_like_any_other() {
+    each_backend(|backend| {
+        let f = Fixture::new();
+        for dir in ["vendor/.git", "vendor/src", "libs/sub/src", ".git/modules/sub"] {
+            fs::create_dir_all(f.root().join(dir)).unwrap();
+        }
+        fs::write(f.root().join("vendor/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(f.root().join("vendor/.git/config"), "[core]\n hooksPath = ../.githooks\n").unwrap();
+        fs::write(f.root().join("libs/sub/.git"), "gitdir: ../../.git/modules/sub\n").unwrap();
+        let h = host(f.root(), backend, |_| {});
+        let r = sh(
+            &h,
+            "chmod 750 vendor libs libs/sub && echo ok > vendor/src/file && echo ok > libs/sub/src/file",
+        );
+        assert_eq!(code(&r), 0, "{r}");
+        for dir in ["vendor", "libs", "libs/sub"] {
+            assert_eq!(
+                fs::metadata(f.root().join(dir)).unwrap().permissions().mode() & 0o777,
+                0o750,
+                "{dir}"
+            );
+        }
+        assert_eq!(f.read("vendor/src/file") + &f.read("libs/sub/src/file"), "ok\nok\n");
+    });
+}
+
 #[cfg(target_os = "linux")]
 mod searches {
     use std::mem::MaybeUninit;
