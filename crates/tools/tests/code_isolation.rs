@@ -2921,10 +2921,10 @@ fn r23_the_report_kg_writes_after_the_graph_is_part_of_the_build() {
     fs::write(dir.path().join(".planning/codebase/KG_REPORT.md"), "# report\n").unwrap();
     let (host, _) = self::host(dir.path(), WORKER);
     call_in(&host, 60).unwrap();
-    // Something else made there is a change.
+    // A neighbouring input still counts independently of the outputs.
     thread::sleep(Duration::from_millis(60));
-    fs::write(dir.path().join(".planning/codebase/other.txt"), "x").unwrap();
-    stale(call_in(&host, 60), "another file beside the graph");
+    fs::write(dir.path().join(".planning/codebase/tsconfig.json"), "{}").unwrap();
+    stale(call_in(&host, 60), "another input beside the graph");
 }
 
 #[test]

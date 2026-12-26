@@ -1423,8 +1423,9 @@ impl CodeProvider {
         // added, removed or put in the place of another.
         let mut dirs: BTreeSet<String> = BTreeSet::new();
         let mut inputs: BTreeSet<String> = BTreeSet::new();
-        // The directory the graph is in is looked at too: kg's own outputs are not judged, the rest of it is.
-        dirs.insert(self.graph_path.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned());
+        // Check the inputs beside the outputs, even where kg's ordinary walk skips the directory.
+        let output = self.graph_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        dirs.insert(output.to_owned());
         for (n, file) in loaded.graph.files.iter().enumerate() {
             alive(ctx, n)?;
             dirs.insert(file.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned());
@@ -1566,6 +1567,9 @@ impl CodeProvider {
         }
         unreadable.extend(walked_unreadable.iter().map(String::as_str));
         coverage.unreadable = unreadable.len() + walked_inputs;
+        if self.may_have_lost_config(output, written, &chain)? {
+            stale.push(format!("an input may have been removed from `{}`", self.shown(output)));
+        }
         inputs.extend(chain.looked.iter().cloned());
         inputs.extend(self.git_excludes());
         inputs.extend(dirs.iter().cloned());
@@ -1651,7 +1655,7 @@ impl CodeProvider {
     /// counts: a link that dangles is that entry. The change time of an inode cannot be set from a program, and
     /// moves with a deletion, a rename, a replaced directory or link, a file put back with its old time. It also
     /// moves with a change that is none of these (a file added to a directory): then the graph is stale as well, and
-    /// a rebuild settles it. The graph's own file and the report beside it are not judged. A mount is no entry that
+    /// a rebuild settles it. The outputs and their directory are handled separately. A mount is no entry that
     /// a change time can show.
     fn ctime_rule<'a>(
         &self,
@@ -1677,18 +1681,50 @@ impl CodeProvider {
         Ok(())
     }
 
-    /// A report can be regenerated independently. Its time can explain a change to the directory
-    /// containing the outputs, but says nothing about when kg read any of the inputs.
+    /// kg publishes each output by rename. The directory's ctime can be later than both files.
     fn kg_outputs(&self) -> Vec<String> {
         let dir = self.graph_path.rsplit_once('/').map_or("", |(dir, _)| dir);
         let report = if dir.is_empty() { REPORT.to_owned() } else { format!("{dir}/{REPORT}") };
-        let root = self.sandbox.root();
-        let published = fs::metadata(root.join(&report)).and_then(|m| m.modified()).ok();
-        let mut outputs = vec![self.graph_path.clone(), report];
-        if published.is_some_and(|at| fs::metadata(root.join(dir)).is_ok_and(|m| !after(&m, at))) {
-            outputs.push(dir.to_owned());
+        vec![self.graph_path.clone(), report, dir.to_owned()]
+    }
+
+    /// The graph names sources, but not configs. Even on a first visit we must catch a config removed
+    /// beside the graph. A directory edit newer than every remaining file can be such a removal.
+    /// An addition or kg's final rename leaves a file with at least that change time. Subdirectories
+    /// do not count here: e.g. writing the source cache updates `.ader` on a first visit.
+    fn may_have_lost_config(
+        &self,
+        dir: &str,
+        written: SystemTime,
+        chain: &Chain<'_>,
+    ) -> Result<bool, HostError> {
+        let path = self.sandbox.root().join(dir);
+        let Ok(meta) = fs::metadata(&path) else { return Ok(true) };
+        let Ok(edit) = meta.modified() else { return Ok(true) };
+        if edit <= written {
+            return Ok(false);
         }
-        outputs
+        // A later rename of the report cannot account for a missing input named by `extends`.
+        for (n, base) in chain.looked.iter().enumerate() {
+            alive(chain.ctx, n)?;
+            if base.rsplit_once('/').map_or("", |(parent, _)| parent) == dir
+                && !chain.files.contains_key(base)
+                && !self.sandbox.root().join(base).exists()
+            {
+                return Ok(true);
+            }
+        }
+        if changed(&meta) != Some(edit) {
+            return Ok(false);
+        }
+        let Ok(entries) = fs::read_dir(path) else { return Ok(true) };
+        for (n, entry) in entries.enumerate() {
+            alive(chain.ctx, n)?;
+            if entry.and_then(|e| e.metadata()).is_ok_and(|m| !m.is_dir() && changed(&m) >= Some(edit)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// What the call tells the model when the project is not what the graph was made from.
