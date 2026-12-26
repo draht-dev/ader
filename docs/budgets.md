@@ -24,9 +24,9 @@ These are the defaults, except that `task_min` and `deny` are not set by default
 
 | Key | Counts | At the limit |
 |---|---|---|
-| `read_mb` | bytes of files that `fs.read` read. A part counts its own bytes, not the size of the file and not the requested `length`. `fs.list` does not count | the call is refused |
+| `read_mb` | bytes that `fs.read` read from files. A part counts the bytes it covers in the file, not the size of the file. `fs.list` does not count | the call is refused |
 | `write_mb` | bytes that `fs.write` wrote. Every write counts in full, also over an existing file. `fs.rename` and `fs.remove` do not count | the call is refused |
-| `exec_max` | programs that `exec` started, whatever became of them | the call is refused |
+| `exec_max` | processes that `exec` started, whatever became of them | the call is refused |
 | `task_min` | minutes since the start of the task, model and scripts together | the task ends |
 | `tokens` | input and output tokens of all model calls | the task ends |
 
@@ -34,9 +34,15 @@ These are the defaults, except that `task_min` and `deny` are not set by default
 
 A call reserves what it needs before it does anything and is charged what it really used when it
 is over. Calls that run in parallel therefore cannot pass a limit together. A call that fails is
-charged only what it did: nothing if the file could not be opened or the program could not be
-started, and the bytes read or written so far if it failed later. While a call runs, all it
+charged only what it did: nothing if the file could not be opened or no process could be started,
+and the bytes read or written so far if it failed later. While a call runs, all it
 reserved counts, so a call next to it can be refused although there would be room again later.
+
+- A read costs the bytes read from the file, not those of the text that comes back. With
+  `length: 5` on `abcdé` the text is `abcd`, because the length cuts `é` in two, and the read costs 5:
+  a cut character counts.
+- In the sandbox a start that fails costs one as well: ader starts its helper first, and a program
+  can print and exit just like a sandbox that could not be set up.
 
 ### A refused call
 
@@ -82,7 +88,9 @@ already sent is changed, so prompt caching is not affected.
   of their own. Reading one with `fs.read` counts.
 - **Tools that are not built in** (MCP, code graph) are not counted and not matched by deny
   patterns.
-- **A stopped model request** may still be billed. Its cost is unknown, and so is the task's.
+- **A stopped model request** may still be billed. One that is stopped before the first byte of an
+  answer leaves the totals of the task as they were; one that is stopped during the answer makes
+  its cost unknown, and so the task's.
 
 ## Deny patterns
 
@@ -108,7 +116,9 @@ It applies to every path given to `fs.read`, `fs.write`, `fs.remove`, `fs.rename
 `fs.list`. The path is checked as the script wrote it and as it resolves, so `./`, `..`, an
 absolute path or a symlink to a denied file does not get past a pattern. A pattern that starts with
 plain names also covers what these names lead to: with `link/secret*` and `link` pointing to
-`data`, `data/secret1` is denied as well, and the link cannot be moved or removed.
+`data`, `data/secret1` is denied as well, and the link cannot be moved or removed. A link is found by
+the spelling in the pattern: write `link` as the link is called. A rule follows links as they are at
+the time of the call.
 
 A directory that contains a denied entry cannot be renamed, and neither can one whose content would
 get a denied name. ader looks through the whole directory for this.
