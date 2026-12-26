@@ -129,6 +129,9 @@ its `ader.toml` and set your own limits in the global file (usually
 - [Linux sandbox](docs/sandbox.md) covers bubblewrap, Landlock and seccomp. On macOS
   the default sandbox refuses commands. File tools still work.
 
+Git hooks and included Git configuration files are protected from scripts, also when
+a repository elsewhere in the project or the allowed roots names them.
+
 ## Inside codemode
 
 The built-in host functions are `tools.fs.read`, `tools.fs.list`, `tools.fs.write`,
