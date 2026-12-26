@@ -39,11 +39,13 @@ pub struct Answer {
     pub hang: bool,
     /// Not even a status before that.
     pub silent: bool,
+    /// Ends the connection after the answer, unannounced.
+    pub closes: bool,
 }
 
 impl Answer {
     pub fn status(status: u16) -> Self {
-        Self { status, headers: Vec::new(), pieces: Vec::new(), hang: false, silent: false }
+        Self { status, headers: Vec::new(), pieces: Vec::new(), hang: false, silent: false, closes: false }
     }
 
     pub fn body(status: u16, kind: &str, body: impl Into<Vec<u8>>) -> Self {
@@ -75,6 +77,11 @@ impl Answer {
         self
     }
 
+    pub fn closing(mut self) -> Self {
+        self.closes = true;
+        self
+    }
+
     /// Takes the request and never says anything.
     pub fn silence() -> Self {
         Self { silent: true, ..Self::status(200).hanging() }
@@ -94,7 +101,7 @@ pub struct Server {
     pub url: String,
     seen: Arc<Mutex<Vec<Request>>>,
     connections: Arc<AtomicUsize>,
-    /// Hanging answers whose client went away.
+    /// Hanging answers whose client went away, and connections closed after an answer.
     left: Arc<AtomicUsize>,
 }
 
@@ -123,12 +130,17 @@ impl Server {
                     while let Some(request) = read(&conn) {
                         log.lock().unwrap().push(request.clone());
                         let answer = answer(&request);
-                        let hangs = answer.hang;
+                        let (hangs, closes) = (answer.hang, answer.closes);
                         write(&mut conn, answer, keep);
                         if hangs {
                             // Until the end of the connection, or its reset.
                             let _ = conn.read(&mut [0]);
                             left.fetch_add(1, Ordering::SeqCst);
+                        }
+                        if closes {
+                            drop(conn);
+                            left.fetch_add(1, Ordering::SeqCst);
+                            return;
                         }
                         if hangs || !keep {
                             return;
@@ -163,7 +175,7 @@ impl Server {
         self.connections.load(Ordering::SeqCst)
     }
 
-    /// Hanging answers that the client gave up.
+    /// Hanging answers that the client gave up, and connections the server closed after its answer.
     pub fn left(&self) -> usize {
         self.left.load(Ordering::SeqCst)
     }

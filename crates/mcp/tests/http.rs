@@ -408,13 +408,25 @@ fn a_server_of_the_older_protocol_is_told_of_a_cancel() {
 /// A call that is given up takes no other with it, and a connection whose answer came whole is used again.
 #[test]
 fn connections_are_kept_and_end_one_by_one() {
+    for how in ["protocol", "cancelled", "timeout"] {
+        one_of_several_calls_ends(how);
+    }
+}
+
+fn one_of_several_calls_ends(how: &str) {
     let given_up = Arc::new(AtomicBool::new(false));
     let waits = given_up.clone();
     let server = Server::keeping(move |request| match request.method() {
         "server/discover" => Answer::json(200, &result(request, &greeting())),
         "tools/list" => Answer::events(&[result(request, &json!({"tools": [tool("search")]}))]),
-        _ if request.body["params"]["arguments"]["q"] == "page" => {
+        _ if request.body["params"]["arguments"]["q"] == "protocol" => {
             Answer::body(200, "text/html", "<p>hi</p>").hanging()
+        }
+        _ if ["cancelled", "timeout"]
+            .map(Value::from)
+            .contains(&request.body["params"]["arguments"]["q"]) =>
+        {
+            Answer::silence()
         }
         _ if request.body["params"]["arguments"]["q"] == "slow" => {
             soon("the other call", || waits.load(Ordering::SeqCst));
@@ -430,14 +442,40 @@ fn connections_are_kept_and_end_one_by_one() {
     thread::scope(|scope| {
         let slow = scope.spawn(|| s.call("docs.search", json!({"q": "slow"})));
         soon("the slow call", || server.seen().len() == 6);
-        let e = s.call("docs.search", json!({"q": "page"})).unwrap_err();
-        assert_eq!(field(&e, "kind"), "protocol", "{e:?}");
+        let cancel = Arc::new(AtomicBool::new(false));
+        if how == "cancelled" {
+            let (cancel, server) = (cancel.clone(), &server);
+            scope.spawn(move || {
+                soon("the call to cancel", || server.seen().len() == 7);
+                cancel.store(true, Ordering::SeqCst);
+            });
+        }
+        let time = Duration::from_millis(if how == "timeout" { 800 } else { 30_000 });
+        let ctx = CallContext::new(Instant::now() + time, &cancel);
+        let e = s.host.call("docs.search", json!({"q": how}), &ctx).unwrap_err();
+        assert_eq!(field(&e, "kind"), how, "{e:?}");
         soon("the end of the connection", || server.left() == 1);
         given_up.store(true, Ordering::SeqCst);
         assert_eq!(slow.join().unwrap().unwrap(), json!({"text": "slow"}));
     });
     assert_eq!(s.call("docs.search", json!({"q": "x"})).unwrap(), json!({"text": "quick"}));
     assert_eq!(server.connections(), 2, "the slow call's connection is still good");
+}
+
+/// A server may end a connection that nobody uses. The next call makes a new one.
+#[test]
+fn a_connection_the_server_closed_is_not_used_again() {
+    let server = Server::keeping(|request| match request.method() {
+        "server/discover" => Answer::json(200, &result(request, &greeting())),
+        "tools/list" => Answer::json(200, &result(request, &json!({"tools": [tool("search")]}))),
+        _ => Answer::json(200, &result(request, &text("quick"))).closing(),
+    });
+    let s = docs(&server);
+    for n in 1..=3 {
+        assert_eq!(s.call("docs.search", json!({"q": "x"})).unwrap(), json!({"text": "quick"}));
+        soon("the end of the connection", || server.left() == n);
+    }
+    assert_eq!(server.connections(), 3);
 }
 
 /// Dropped in silence, it would come back as a server that asks for a session.

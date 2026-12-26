@@ -304,14 +304,42 @@ fn deny_patterns_and_the_program_budget_hold_for_a_server() {
 fn a_server_has_no_network_even_where_exec_has_one() {
     each_backend(|backend| {
         let f = Fixture::new();
-        fs::write(f.root().join("server.sh"), modern("text \"proxy=$HTTPS_PROXY\"")).unwrap();
-        let top = "allow.exec = [\"sh\"]\nallow.net = [\"docs.example\"]\n";
-        let answer = text(&with_config(&f, backend, top, "command = [\"sh\", \"server.sh\"]"));
+        // Until the test has read the job, which is deleted with the first answer.
+        let wait = "until [ -e \"$HOME/go\" ]; do sleep 0.01; done";
+        fs::write(f.root().join("server.sh"), format!("{wait}\n{}", modern("text up"))).unwrap();
+        let config = |net: &str| {
+            let top = format!("allow.exec = [\"sh\"]\nallow.net = [{net}]\n");
+            with_config(&f, backend, &top, "command = [\"sh\", \"server.sh\"]")
+        };
+        let exec = |h: &ToolHost| call(h, json!({"cmd": "sh", "args": ["-c", wait]})).map(|_| ());
+        // What the helper is told to give each program that is started.
+        let net = |h: &ToolHost, start: &(dyn Fn(&ToolHost) -> Result<(), HostError> + Sync)| {
+            let mut told: Vec<Value> = Vec::new();
+            thread::scope(|scope| {
+                let running = scope.spawn(|| start(h));
+                while !running.is_finished() {
+                    for dir in fs::read_dir(stage(&f)).into_iter().flatten().flatten().map(|c| c.path()) {
+                        let Ok(job) = fs::read(dir.join("job.json")) else { continue };
+                        let Ok(job) = serde_json::from_slice::<Value>(&job) else { continue };
+                        told.push(job["net"].clone());
+                        let _ = fs::write(dir.join("scratch/go"), "");
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                running.join().unwrap().unwrap();
+            });
+            told.dedup();
+            told
+        };
+        let server = |h: &ToolHost| text(h).map(|_| ());
+        assert_eq!(net(&config(""), &server), ["none"], "{backend:?}");
+        let open = config("\"docs.example\"");
         if backend == SandboxBackend::Bwrap {
-            assert_eq!(answer.as_deref(), Ok("proxy="));
+            assert_eq!(net(&open, &server), ["none"]);
+            assert!(net(&open, &exec)[0]["proxy"].is_object());
         } else {
-            // As for `exec`: this backend cannot hold a program to the list.
-            assert_eq!(rule(&answer.unwrap_err()), "sandbox", "{backend:?}");
+            // As for `exec`: this backend cannot hold a program to the list, so there is no policy to choose.
+            assert_eq!(rule(&text(&open).unwrap_err()), "sandbox", "{backend:?}");
         }
     });
 }
