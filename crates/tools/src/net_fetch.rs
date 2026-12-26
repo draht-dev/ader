@@ -1,0 +1,392 @@
+//! `net.fetch`: one HTTP request to a host in `allow.net`.
+
+use std::io::Read;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Instant;
+
+use ader_engine::{CallContext, HostError};
+use ader_hooks::{Violation, ViolationKind};
+use serde_json::{json, Map, Value};
+use ureq::config::Config;
+use ureq::http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, Uri};
+use ureq::tls::TlsConfig;
+use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{Connector, NextTimeout, RustlsConnector, TcpConnector};
+use ureq::Agent;
+
+use crate::args::{Args, Spec};
+use crate::net::{
+    authority, credential_refusal, in_background, Net, NetError, Record, Target, CONNECT_TIMEOUT,
+};
+
+const MAX_REDIRECTS: usize = 10;
+/// The largest body taken, whatever `hooks.truncate_kb` says; it is held in memory.
+const MAX_BODY_BYTES: u64 = 32 << 20;
+const METHODS: [Method; 7] =
+    [Method::GET, Method::HEAD, Method::POST, Method::PUT, Method::PATCH, Method::DELETE, Method::OPTIONS];
+/// Headers that belong to the connection, which is ader's. `host` would ask for another host than the
+/// one that was checked; `accept-encoding` could bring a body that cannot be read as text.
+const RESERVED: [&str; 11] = [
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "upgrade",
+    "te",
+    "trailer",
+    "expect",
+    "accept-encoding",
+    "http2-settings",
+];
+
+pub const FETCH: Spec = Spec {
+    function: "net.fetch",
+    shape: "{ url: string, method?: string, headers?: { [name: string]: string }, body?: string }",
+    known: &["url", "method", "headers", "body"],
+};
+
+/// What the audit log keeps of the arguments: no path, no query, no headers and no body.
+pub fn log_args(args: &Value) -> Value {
+    let mut out = Map::new();
+    let method = args.get("method").map_or(Some("GET"), Value::as_str);
+    if let Some(method) = METHODS.iter().find(|m| Some(m.as_str()) == method) {
+        out.insert("method".into(), method.as_str().into());
+    }
+    if let Some(target) = args.get("url").and_then(Value::as_str).and_then(|url| Target::parse(url).ok()) {
+        out.insert("host".into(), target.host.to_string().into());
+        out.insert("port".into(), target.port.into());
+    }
+    Value::Object(out)
+}
+
+pub struct FetchReq {
+    target: Target,
+    method: Method,
+    headers: HeaderMap,
+    body: Option<String>,
+}
+
+pub fn policy(net: &Net, args: &Value) -> Result<FetchReq, HostError> {
+    let a = Args::parse(&FETCH, args)?;
+    let url = a.string("url")?;
+    let target = Target::parse(&url).map_err(|e| a.error(format!("`url`: {e}")))?;
+    let method = a.opt_string("method")?.unwrap_or_else(|| "GET".into());
+    let method = METHODS.iter().find(|m| m.as_str() == method).cloned().ok_or_else(|| {
+        a.error(format!(
+            "`method` must be one of {}",
+            METHODS.iter().map(Method::as_str).collect::<Vec<_>>().join(", ")
+        ))
+    })?;
+    let body = a.opt_string("body")?;
+    if body.is_some() && matches!(method, Method::GET | Method::HEAD) {
+        return Err(a.error(format!("a {method} request has no `body`")));
+    }
+    let mut headers = HeaderMap::new();
+    match args.get("headers") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(map)) => {
+            for (name, value) in map {
+                let wrong = |what: &str| a.error(format!("header `{name}` {what}"));
+                let lower = name.to_ascii_lowercase();
+                if RESERVED.contains(&lower.as_str()) || lower.starts_with("proxy-") {
+                    return Err(wrong("is set by ader and cannot be given"));
+                }
+                let key =
+                    HeaderName::from_bytes(lower.as_bytes()).map_err(|_| wrong("is not a header name"))?;
+                let text = value.as_str().ok_or_else(|| wrong("must be a string"))?;
+                let text = HeaderValue::from_str(text)
+                    .map_err(|_| wrong("has a value that is not one line of ASCII"))?;
+                headers.append(key, text);
+            }
+        }
+        Some(_) => return Err(a.error("argument `headers` must be an object of strings".into())),
+    }
+    let req = FetchReq { target, method, headers, body };
+    check(net, &req)?;
+    // As it was given too: a host name loses its capitals, and with them the look of a key.
+    if net.has_credential(&url) {
+        return Err(credential_refusal(&req.target.host, req.target.port).into());
+    }
+    Ok(req)
+}
+
+/// The rules every request passes before it is made, the first one and those after a redirect.
+fn check(net: &Net, req: &FetchReq) -> Result<(), Violation> {
+    let Target { host, port, .. } = &req.target;
+    net.check_host(host, *port)?;
+    let headers = req.headers.iter().any(|(name, value)| {
+        net.has_credential(name.as_str()) || net.has_credential(value.to_str().unwrap_or_default())
+    });
+    if headers
+        || net.has_credential(&req.target.to_string())
+        || req.body.as_deref().is_some_and(|b| net.has_credential(b))
+    {
+        return Err(credential_refusal(host, *port));
+    }
+    Ok(())
+}
+
+/// Sends the request and follows its redirects, each a request of its own with the same checks.
+/// `record` gets every connection. Ends at the script's deadline or a cancel; the request thread that is left
+/// behind then has no connection any more and can make none.
+pub fn body(
+    mut req: FetchReq,
+    net: &Net,
+    record: &dyn Fn(Record),
+    ctx: &CallContext<'_>,
+) -> Result<Value, HostError> {
+    for hops in 0..=MAX_REDIRECTS {
+        let mut line = Record::new("net.fetch", req.method.as_str(), &req.target.host, req.target.port);
+        let answer = send(&req, net, ctx, &mut line).map_err(|mut e| {
+            if hops > 0 {
+                e.message = format!("{} (after {hops} redirect(s))", e.message);
+            }
+            e
+        });
+        line.error = answer.as_ref().err().cloned();
+        record(line);
+        let answer = answer?;
+        match answer.location {
+            None => return result(&req, answer),
+            Some(location) => redirect(&mut req, answer.status, &location)?,
+        }
+    }
+    Err(HostError::new(format!("net.fetch: more than {MAX_REDIRECTS} redirects")))
+}
+
+struct Answer {
+    status: u16,
+    headers: HeaderMap,
+    body: Vec<u8>,
+    /// Where the answer sends the request on to.
+    location: Option<Vec<u8>>,
+}
+
+fn send(req: &FetchReq, net: &Net, ctx: &CallContext<'_>, line: &mut Record) -> Result<Answer, HostError> {
+    let Target { host, port, .. } = &req.target;
+    let at = authority(host, *port);
+    let stopped = || ctx.is_cancelled() || Instant::now() >= ctx.deadline;
+    let failed = |e: NetError| match e {
+        NetError::Refused(violation) => violation.into(),
+        NetError::Failed(why) => HostError::new(format!("net.fetch: {why}")),
+        NetError::Stopped if ctx.is_cancelled() => HostError::new("net.fetch: cancelled"),
+        NetError::Stopped => HostError::new(format!("net.fetch: the script's time limit passed at `{at}`")),
+    };
+    check(net, req)?;
+    let (resolver, name) = (net.clone(), host.clone());
+    let port = *port;
+    let addresses =
+        in_background(&stopped, move || resolver.resolve(&name, port)).and_then(|r| r).map_err(failed)?;
+
+    let mut request = Request::builder().method(req.method.clone()).uri(req.target.to_string());
+    if let Some(headers) = request.headers_mut() {
+        headers.extend(req.headers.clone());
+    }
+    let invalid = |e: ureq::http::Error| HostError::new(format!("net.fetch: cannot build the request: {e}"));
+    let body = match &req.body {
+        Some(body) => Some(body.clone()),
+        // These announce the length of their body even when there is none.
+        None if matches!(req.method, Method::POST | Method::PUT | Method::PATCH) => Some(String::new()),
+        None => None,
+    };
+    line.sent = body.as_ref().map_or(0, |b| b.len() as u64);
+    let agent = agent(addresses, ctx.deadline);
+    let worker = agent.clone();
+    let exchange: Box<dyn FnOnce() -> Exchange + Send> = match body {
+        Some(body) => {
+            let request = request.body(body).map_err(invalid)?;
+            Box::new(move || Exchange::run(worker.run(request)))
+        }
+        None => {
+            let request = request.body(()).map_err(invalid)?;
+            Box::new(move || Exchange::run(worker.run(request)))
+        }
+    };
+    let done = in_background(&stopped, exchange).map_err(|e| {
+        // Closes the connection under the thread, and one that it is still making.
+        agent.shutdown();
+        failed(e)
+    })?;
+    line.status = done.status;
+    line.received = done.received;
+    done.answer.map_err(|e| match e {
+        Problem::Network(_) if stopped() => failed(NetError::Stopped),
+        Problem::Network(why) => HostError::new(format!("net.fetch: `{at}`: {why}")),
+        Problem::TooLarge(size) => Violation {
+            kind: ViolationKind::Budget,
+            rule: "net.body".into(),
+            limit: Some(MAX_BODY_BYTES),
+            used: size,
+            message: format!("the body `{at}` sent is larger than {} MiB", MAX_BODY_BYTES >> 20),
+            hint: "Ask for a part of it: a `range` header, a page or a filter, if the server has one.".into(),
+        }
+        .into(),
+    })
+}
+
+enum Problem {
+    Network(String),
+    TooLarge(Option<u64>),
+}
+
+/// What came of a request, also when it broke off.
+struct Exchange {
+    status: Option<u16>,
+    received: u64,
+    answer: Result<Answer, Problem>,
+}
+
+impl Exchange {
+    fn run(response: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Self {
+        let response = match response {
+            Ok(response) => response,
+            Err(e) => {
+                return Self { status: None, received: 0, answer: Err(Problem::Network(e.to_string())) }
+            }
+        };
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let location = matches!(status, 301 | 302 | 303 | 307 | 308)
+            .then(|| headers.get(header::LOCATION).map(|l| l.as_bytes().to_vec()))
+            .flatten();
+        let mut body = Vec::new();
+        let read = if location.is_some() {
+            // Nobody sees this body.
+            Ok(())
+        } else {
+            read_body(response.into_body(), &mut body)
+        };
+        let received = body.len() as u64;
+        let answer = read.map(|()| Answer { status, headers, body, location });
+        Self { status: Some(status), received, answer }
+    }
+}
+
+fn read_body(source: ureq::Body, body: &mut Vec<u8>) -> Result<(), Problem> {
+    let declared = source.content_length();
+    if declared.is_some_and(|n| n > MAX_BODY_BYTES) {
+        return Err(Problem::TooLarge(declared));
+    }
+    // A body shorter than announced, or a chunked one without its end, is an error of the reader.
+    source
+        .into_reader()
+        .take(MAX_BODY_BYTES + 1)
+        .read_to_end(body)
+        .map_err(|e| Problem::Network(format!("the body broke off after {} bytes: {e}", body.len())))?;
+    if body.len() as u64 > MAX_BODY_BYTES {
+        return Err(Problem::TooLarge(None));
+    }
+    Ok(())
+}
+
+/// Turns `req` into the request a redirect asks for, as browsers do it.
+fn redirect(req: &mut FetchReq, status: u16, location: &[u8]) -> Result<(), HostError> {
+    let next = std::str::from_utf8(location)
+        .map_err(|_| "not UTF-8".to_owned())
+        .and_then(|l| req.target.join(l))
+        .map_err(|e| {
+            HostError::new(format!(
+                "net.fetch: `{}` redirects to an address that cannot be used: {e}",
+                authority(&req.target.host, req.target.port)
+            ))
+        })?;
+    let to_get = match status {
+        303 => req.method != Method::HEAD,
+        301 | 302 => req.method == Method::POST,
+        _ => false,
+    };
+    if to_get && req.method != Method::GET {
+        req.method = Method::GET;
+        req.body = None;
+        for name in [
+            header::CONTENT_TYPE,
+            header::CONTENT_ENCODING,
+            header::CONTENT_LANGUAGE,
+            header::CONTENT_LOCATION,
+        ] {
+            req.headers.remove(name);
+        }
+    }
+    if !next.same_origin(&req.target) {
+        req.headers.remove(header::AUTHORIZATION);
+        req.headers.remove(header::COOKIE);
+    }
+    req.target = next;
+    Ok(())
+}
+
+fn result(req: &FetchReq, answer: Answer) -> Result<Value, HostError> {
+    let Answer { status, headers, body, .. } = answer;
+    let unreadable = |what: String| {
+        let mut e = HostError::new(format!(
+            "net.fetch: `{}` answered {status} with a body that {what}",
+            authority(&req.target.host, req.target.port)
+        ));
+        e.fields.insert("status".into(), status.into());
+        e
+    };
+    let encodings = headers.get_all(header::CONTENT_ENCODING);
+    if !body.is_empty() && encodings.iter().any(|e| !e.as_bytes().eq_ignore_ascii_case(b"identity")) {
+        return Err(unreadable("is compressed, which was not asked for".into()));
+    }
+    let bytes = body.len();
+    let body = String::from_utf8(body).map_err(|e| {
+        unreadable(format!("is not UTF-8 text ({bytes} bytes, wrong at {})", e.utf8_error().valid_up_to()))
+    })?;
+    let mut out = Map::new();
+    // Only a server that says how long its body is lets a cut-off one be told from a whole one.
+    let sized =
+        headers.contains_key(header::CONTENT_LENGTH) || headers.contains_key(header::TRANSFER_ENCODING);
+    if !sized && req.method != Method::HEAD && !matches!(status, 204 | 304) {
+        out.insert("length_unknown".into(), true.into());
+    }
+    let mut shown = Map::new();
+    for name in headers.keys() {
+        // Header bytes are Latin-1 where they are not ASCII.
+        let values = headers
+            .get_all(name)
+            .iter()
+            .map(|v| v.as_bytes().iter().map(|b| char::from(*b)).collect::<String>());
+        shown.insert(name.as_str().to_owned(), values.collect::<Vec<_>>().join(", ").into());
+    }
+    out.insert("status".into(), json!(status));
+    out.insert("headers".into(), Value::Object(shown));
+    out.insert("body".into(), body.into());
+    out.insert("truncated".into(), false.into());
+    Ok(Value::Object(out))
+}
+
+/// The addresses that were checked, whatever the name stands for by now.
+#[derive(Debug)]
+struct Checked(Vec<SocketAddr>);
+
+impl Resolver for Checked {
+    fn resolve(&self, _: &Uri, _: &Config, _: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let mut out = self.empty();
+        self.0.iter().for_each(|a| out.push(*a));
+        Ok(out)
+    }
+}
+
+/// An agent for one request: it knows only the addresses that were checked, uses no proxy, follows
+/// nothing by itself and gives up at the deadline.
+fn agent(addresses: Vec<SocketAddr>, deadline: Instant) -> Agent {
+    // rustls deprecates the ring provider only for lacking post-quantum key exchange; see ader-llm.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let tls = TlsConfig::builder().unversioned_rustls_crypto_provider(Arc::new(provider)).build();
+    let config = Agent::config_builder()
+        .tls_config(tls)
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .proxy(None)
+        .user_agent("ader")
+        .accept_encoding("identity")
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_global(Some(deadline.saturating_duration_since(Instant::now())))
+        .build();
+    let connector = ().chain(TcpConnector::default()).chain(RustlsConnector::default());
+    Agent::with_parts(config, connector, Checked(addresses))
+}

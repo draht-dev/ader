@@ -3,7 +3,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::fd::OwnedFd;
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -20,6 +20,8 @@ use rustix::process::{kill_process, kill_process_group, waitid, Pid, Signal, Wai
 use serde_json::{json, Map, Value};
 
 use crate::args::{Args, Spec};
+use crate::net::{Net, Record};
+use crate::net_proxy::ExecNet;
 use crate::paths::Sandbox;
 use crate::sandbox::{self, Chosen, Run, SandboxRuntime};
 use crate::stage::Stop;
@@ -160,6 +162,9 @@ pub struct ExecEnv<'a> {
     pub spill: &'a SpillBudget,
     pub sb: &'a Sandbox,
     pub sandbox: &'a SandboxRuntime,
+    pub net: &'a Net,
+    /// Takes every connection the program makes.
+    pub record: &'a dyn Fn(Record),
 }
 
 /// Runs the program on this thread: one poll loop feeds stdin and drains both pipes, so no
@@ -199,6 +204,9 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
             command
         }
     };
+    // Ends with the call, however that ends.
+    let mut network =
+        job.as_mut().and_then(|job| job.take_handoff()).map(|h| ExecNet::new(h, env.net, env.record));
     command
         .stdin(if req.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
@@ -253,7 +261,13 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
         }
 
         let wait = POLL_INTERVAL.min(deadline.saturating_duration_since(now)).max(Duration::from_millis(1));
-        wait_for_io(&out, &err, stdin.as_ref().map(|(f, _, _)| f), wait);
+        let handoff = network.as_ref().and_then(ExecNet::waits_for);
+        wait_for_io(&out, &err, stdin.as_ref().map(|(f, _, _)| f), handoff, wait);
+        if let Some(Err(e)) = network.as_mut().map(ExecNet::step) {
+            kill_all(&mut child, pid, sandboxed);
+            let _ = reap(&mut child);
+            return Err(HostError::new(format!("exec: cannot start the network proxy: {e}")));
+        }
         let mut io_failed = |e: io::Error| {
             kill_all(&mut child, pid, sandboxed);
             let _ = reap(&mut child);
@@ -269,6 +283,7 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
     }
     drop(stdin);
     let status = wait_for_exit(&mut child, pid, ctx, &mut timed_out, sandboxed)?;
+    let net_refused = network.map(ExecNet::finish).unwrap_or_default();
     if let Some(job) = &job {
         // The supervisor's own account of a failed cleanup, kept apart from the program's stderr.
         if let Some(why) = job.supervisor_report() {
@@ -320,6 +335,9 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
     }
     if outcome.discarded > 0 {
         result.insert("discarded_changes".into(), outcome.discarded.into());
+    }
+    if !net_refused.is_empty() {
+        result.insert("net_refused".into(), net_refused.into());
     }
     if let Some(hint) = outcome.hint {
         result.insert("sandbox_hint".into(), hint.into());
@@ -406,8 +424,15 @@ fn exited(child: &mut Child, pid: Option<Pid>) -> bool {
     }
 }
 
-fn wait_for_io(out: &Stream, err: &Stream, stdin: Option<&File>, timeout: Duration) {
+fn wait_for_io(
+    out: &Stream,
+    err: &Stream,
+    stdin: Option<&File>,
+    handoff: Option<BorrowedFd<'_>>,
+    timeout: Duration,
+) {
     let mut fds = Vec::new();
+    fds.extend(handoff.map(|fd| PollFd::from_borrowed_fd(fd, PollFlags::IN)));
     fds.extend(out.pipe.iter().map(|f| PollFd::new(f, PollFlags::IN)));
     fds.extend(err.pipe.iter().map(|f| PollFd::new(f, PollFlags::IN)));
     fds.extend(stdin.map(|f| PollFd::new(f, PollFlags::OUT)));

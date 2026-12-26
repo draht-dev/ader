@@ -131,7 +131,8 @@ impl Sandbox {
     pub fn check_floor(&self, floor: &Floor) -> Result<(), String> {
         let global_for = |names: &Option<Vec<String>>| -> Result<Option<Vec<PathBuf>>, String> {
             let Some(names) = names else { return Ok(None) };
-            let allow = Allow { read: names.clone(), write: names.clone(), exec: Vec::new() };
+            let allow =
+                Allow { read: names.clone(), write: names.clone(), exec: Vec::new(), net: Vec::new() };
             let global = Self::new(&self.root, &allow).map_err(|e| {
                 format!("the global file {} names a path that cannot be resolved: {e}", floor.file.display())
             })?;

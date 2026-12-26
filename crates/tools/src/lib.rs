@@ -1,5 +1,6 @@
 //! Host functions the model's scripts can call: `fs.read`, `fs.write`, `fs.remove`,
-//! `fs.rename`, `fs.list` and `exec`, each behind the [`ader_hooks::Pipeline`].
+//! `fs.rename`, `fs.list`, `exec` and, with hosts in `allow.net`, `net.fetch`, each behind the
+//! [`ader_hooks::Pipeline`].
 //!
 //! A function returns complete data or a typed error; partial data only when the script asked
 //! for a part, and then marked in a field. Programs started by `exec` run in an OS sandbox
@@ -13,6 +14,9 @@ mod fs;
 mod gitconfig;
 mod lock;
 mod names;
+mod net;
+mod net_fetch;
+mod net_proxy;
 mod paths;
 mod prefix;
 mod ranking;
@@ -45,6 +49,7 @@ use crate::args::Spec;
 use crate::discovery::fit_answer;
 use crate::exec::{ExecEnv, Program};
 use crate::fs::FileLimit;
+use crate::net::{Net, Record};
 use crate::paths::Sandbox;
 use crate::sandbox::SandboxRuntime;
 
@@ -128,6 +133,7 @@ const MAX_LISTED: usize = 20;
 /// `stdout` and `stderr` are cut separately; stderr's keys carry a `stderr_` prefix.
 const EXEC_TRUNCATE: [TruncateField<'static>; 2] =
     [TruncateField { field: "stdout", prefix: "" }, TruncateField { field: "stderr", prefix: "stderr_" }];
+const FETCH_TRUNCATE: [TruncateField<'static>; 1] = [TruncateField { field: "body", prefix: "" }];
 
 pub struct ToolHost {
     sandbox: Sandbox,
@@ -135,6 +141,7 @@ pub struct ToolHost {
     limit: FileLimit,
     programs: Vec<Program>,
     confinement: SandboxRuntime,
+    net: Net,
     exec_allowed: bool,
     catalog: Arc<SanitizedCatalog>,
     /// Sources whose provider panicked; see [`ToolProvider`].
@@ -188,10 +195,12 @@ impl ToolHost {
         let programs = exec::resolve_programs(&config.allow.exec, &dirs, sandbox.root());
         let helper = std::env::current_exe().unwrap_or_default();
         let root = sandbox.root().to_owned();
+        let net = Net::new(&config.allow.net, pipeline.redactor().clone());
         let catalog = if *pipeline.redactor() == Redactor::default() {
-            SanitizedCatalog::builtin()
+            SanitizedCatalog::builtin_for(config)
         } else {
-            Arc::new(ToolCatalog::builtin().sanitized(pipeline.redactor()).map_err(io::Error::other)?)
+            let plain = ToolCatalog::builtin().for_config(config).map_err(io::Error::other)?;
+            Arc::new(plain.sanitized(pipeline.redactor()).map_err(io::Error::other)?)
         };
         Ok(Self {
             sandbox,
@@ -209,7 +218,9 @@ impl ToolHost {
                 helper,
                 config.sandbox.bwrap_path.clone(),
                 dirs,
-            ),
+            )
+            .with_proxy(net.is_open()),
+            net,
             exec_allowed: !config.allow.exec.is_empty(),
             #[cfg(test)]
             after_budget: Mutex::new(None),
@@ -262,6 +273,13 @@ impl ToolHost {
     /// Set when programs may run but the sandbox is switched off (`[sandbox] backend = "off"`).
     /// The caller should show it to the user.
     pub fn sandbox_warning(&self) -> Option<String> {
+        if self.exec_allowed && self.confinement.is_off() && self.net.is_open() {
+            return Some(
+                "the OS sandbox is off ([sandbox] backend = \"off\") and allow.net lists hosts: every exec is \
+                 refused, because without the sandbox ader cannot hold a program to those hosts"
+                    .to_owned(),
+            );
+        }
         (self.exec_allowed && self.confinement.is_off()).then(|| {
             "the OS sandbox is off ([sandbox] backend = \"off\"): programs started by exec can read and \
              write whatever you can, use the network and outlive the call"
@@ -596,6 +614,8 @@ impl ToolHost {
             log_args: args::log_args(spec, &args, self.pipeline.redactor()),
             truncate,
         };
+        // Every network connection of a call gets a line of its own.
+        let record = |connection: Record| connection.write(&self.pipeline);
         match function {
             "fs.read" => self.run(
                 ctx,
@@ -637,6 +657,14 @@ impl ToolHost {
                 |_| Ok(()),
                 |r| fs::list_body(sb, r, ctx),
             ),
+            "net.fetch" => self.run(
+                ctx,
+                function,
+                &Call { function, log_args: net_fetch::log_args(&args), truncate: &FETCH_TRUNCATE },
+                || net_fetch::policy(&self.net, &args),
+                |_| Ok(()),
+                |r| net_fetch::body(r, &self.net, &record, ctx),
+            ),
             "exec" => {
                 let env = ExecEnv {
                     files: self.spills(),
@@ -645,6 +673,8 @@ impl ToolHost {
                     spill: self.spills().budget(),
                     sb,
                     sandbox: &self.confinement,
+                    net: &self.net,
+                    record: &record,
                 };
                 self.run(
                     ctx,
