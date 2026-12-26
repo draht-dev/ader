@@ -160,9 +160,13 @@ fn a_call_that_sends_nothing_more_leaves_no_request_open() {
     assert_eq!(attempts.iter().map(failed).collect::<Vec<_>>(), [None, Some(("overloaded", None))]);
 }
 
-/// Runs a call against a server that reads `until` ends what it got and then sets the cancel flag, answering nothing.
-/// Returns what it read, the error and what was reported.
-fn cancelled_when(scheme: &str, until: &'static [u8]) -> (Vec<u8>, LlmError, Vec<Attempt>) {
+/// Runs a call with `prompt` against a server that reads `until` it has seen enough and then sets the cancel flag,
+/// answering nothing. Returns all it could read, the error and what was reported.
+fn cancelled_when(
+    scheme: &str,
+    prompt: &str,
+    until: impl Fn(&[u8]) -> bool + Sync,
+) -> (Vec<u8>, LlmError, Vec<Attempt>) {
     std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client =
@@ -174,7 +178,7 @@ fn cancelled_when(scheme: &str, until: &'static [u8]) -> (Vec<u8>, LlmError, Vec
             let (mut conn, _) = listener.accept().unwrap();
             let mut got = Vec::new();
             let mut buf = [0; 4096];
-            while !got.ends_with(until) || got.is_empty() {
+            while got.is_empty() || !until(&got) {
                 match conn.read(&mut buf).unwrap() {
                     0 => break,
                     n => got.extend_from_slice(&buf[..n]),
@@ -186,7 +190,7 @@ fn cancelled_when(scheme: &str, until: &'static [u8]) -> (Vec<u8>, LlmError, Vec
             let _ = conn.read_to_end(&mut got);
             got
         });
-        let e = client.send_reporting(&request("PROMPT"), &cancel, &mut |_| {}, &mut |a| attempts.push(a));
+        let e = client.send_reporting(&request(prompt), &cancel, &mut |_| {}, &mut |a| attempts.push(a));
         (server.join().unwrap(), e.unwrap_err(), attempts)
     })
 }
@@ -194,18 +198,27 @@ fn cancelled_when(scheme: &str, until: &'static [u8]) -> (Vec<u8>, LlmError, Vec
 #[test]
 fn a_cancel_before_the_request_left_reports_none_and_bills_nothing() {
     // The connection is there, but the server never answers the TLS handshake, so nothing of the request can go out.
-    let (got, e, attempts) = cancelled_when("https", b"");
+    let (got, e, attempts) = cancelled_when("https", "PROMPT", |_| true);
     assert!(!got.is_empty(), "the handshake began");
     assert_eq!((e, attempts), (LlmError::Cancelled, vec![]));
 }
 
 #[test]
 fn a_cancel_after_the_request_left_keeps_it_with_an_unknown_bill() {
-    let (got, e, attempts) = cancelled_when("http", b"}");
+    let (got, e, attempts) = cancelled_when("http", "PROMPT", |got| got.ends_with(b"}"));
     assert!(String::from_utf8_lossy(&got).contains("PROMPT"), "the whole request arrived");
     assert_eq!((e.kind(), &attempts[..]), (&LlmError::Cancelled, &[SENT][..]));
     let billing = e.billing().expect("a bill nobody knows");
     assert_eq!((billing.budget_tokens(), billing.reported_cost_usd), (None, None));
+}
+
+#[test]
+fn a_cancel_during_the_upload_stops_it_and_bills_nothing() {
+    // More than the two sockets can hold while the server does not read.
+    let prompt = "x".repeat(24 << 20);
+    let (got, e, attempts) = cancelled_when("http", &prompt, |got| got.windows(4).any(|w| w == b"\r\n\r\n"));
+    assert!(got.len() < prompt.len(), "{} bytes arrived", got.len());
+    assert_eq!((e, attempts), (LlmError::Cancelled, vec![]), "a request without its end is none");
 }
 
 /// A stream that brings `events` and then an overload.

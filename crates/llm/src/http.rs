@@ -184,9 +184,9 @@ pub(crate) fn read_error_body(raw: &[u8], json_type: bool) -> ErrorBody {
     }
 }
 
-/// Decides whether a request goes out or is cancelled first: whoever claims it first, the request thread with the first
-/// byte of the body or the caller's cancel. A request without its body is none, so nothing can be answered or billed
-/// that a cancel claimed.
+/// Decides whether a request goes out or is cancelled first: whoever claims it first, the request thread with the last
+/// piece of the body or the caller's cancel. A request without the end of its body is none, so nothing can be answered
+/// or billed that a cancel claimed.
 #[derive(Clone, Default)]
 struct Claim(Arc<AtomicBool>);
 
@@ -195,18 +195,30 @@ impl Claim {
     fn take(&self) -> bool {
         !self.0.swap(true, Ordering::SeqCst)
     }
+
+    fn taken(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
 }
 
-/// The body of a request, read once the connection stands. Its first read claims the request.
+/// The body of a request, read piece by piece once the connection stands. The read of the last piece claims the
+/// request. A cancel before that ends the upload.
 struct ClaimedBody<'a> {
     body: &'a [u8],
+    /// `None` once the request is claimed.
     claim: Option<Claim>,
 }
 
 impl Read for ClaimedBody<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.claim.take().is_some_and(|claim| !claim.take()) {
-            return Err(std::io::Error::other("cancelled before the request was sent"));
+        if let Some(claim) = &self.claim {
+            let last = self.body.len() <= buf.len();
+            if claim.taken() || (last && !claim.take()) {
+                return Err(std::io::Error::other("cancelled before the whole request was sent"));
+            }
+            if last {
+                self.claim = None;
+            }
         }
         self.body.read(buf)
     }
@@ -635,6 +647,13 @@ mod claim_tests {
         let cancelled = Claim::default();
         assert!(cancelled.take());
         assert!(read(&cancelled).is_err(), "nothing goes out after the cancel");
+        // Until its last piece is read the request can still be cancelled, and then the rest stays here.
+        let claim = Claim::default();
+        let mut body = ClaimedBody { body: b"body", claim: Some(claim.clone()) };
+        let mut piece = [0; 3];
+        assert_eq!(body.read(&mut piece).unwrap(), 3);
+        assert!(claim.take(), "a cancel is in time");
+        assert!(body.read(&mut piece).is_err());
     }
 }
 

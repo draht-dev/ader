@@ -129,7 +129,7 @@ arrived: a task can end above its budget, as it can without a role. Two things e
   one: that is kept.
 
 A failure for which the provider reports no bill at all counts as nothing, as it does without a role. A request that was
-cancelled after it went out has an unknown bill.
+cancelled after all of it went out has an unknown bill.
 
 ## Who answered
 
@@ -143,7 +143,7 @@ cancelled after it went out has an unknown bill.
 
 `.ader/costs.jsonl` has one line per request to a model. A call that ader sent three times has three lines, and so has
 one that found no connection three times. A model that was passed over has none, and neither has a request that was
-cancelled before its content went out: it can then not go out any more.
+cancelled before all of it went out: the rest is not sent, and nobody answers a request without its end.
 
 ```json
 {"v":1,"type":"call","time":"2026-12-26T10:00:00.000Z","run":"20261226T095958Z-1da764c4","role":"implement","provider":"anthropic","model":"claude-haiku-5-5","turn":2,"attempt":1,"outcome":"ok","usage":{"input":100,"output":20,"cache_read":300,"cache_write":0},"billed_tokens":420,"cost_usd":0.000023,"prefix_hash":"899b…","cache_hit_rate":0.75}
