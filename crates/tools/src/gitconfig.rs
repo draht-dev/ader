@@ -258,8 +258,10 @@ fn repo_paths(
         }
     }
     found.files.extend(local.files);
-    // One that holds the repository cannot be replaced anyway, because of the `.git` in it.
-    found.crossed.extend(local.crossed.into_iter().filter(|p| !repo.starts_with(p)));
+    // Nothing can take the place of one that holds the repository, because of the `.git` in it, or of one
+    // that is in a `.git` itself.
+    let replaceable = |p: &PathBuf| !repo.starts_with(p) && !sb.protected_by_name(p);
+    found.crossed.extend(local.crossed.into_iter().filter(replaceable));
     local.changed_external
 }
 
@@ -311,11 +313,14 @@ impl Settings<'_> {
         self.files.extend(links.into_iter().filter(|p| relevant(sb, p)));
         if let Some(m) = self.moved {
             let after = m.destination(base).join(&expanded);
-            let after = git_lookup(&after, Some(m), &mut Vec::new(), &mut Vec::new()).ok();
+            let mut crossed = Vec::new();
+            let after = git_lookup(&after, Some(m), &mut Vec::new(), &mut crossed).ok();
             // Even an unchanged absolute name can become external if it stays behind.
             let old_external = target.as_ref().filter(|p| !p.starts_with(m.from));
             let new_external = after.as_ref().filter(|p| !p.starts_with(m.to));
-            self.changed_external |= old_external != new_external;
+            // It can also lead through the old place, and then it leads nowhere.
+            let through = crossed.iter().any(|p| p.starts_with(m.from));
+            self.changed_external |= through || old_external != new_external;
         }
         target
     }

@@ -280,13 +280,16 @@ fn a_move_checks_links_that_travel_with_the_repository() {
 
 #[test]
 fn moving_a_repository_cannot_leave_its_absolute_hooks_path_behind() {
-    let f = Fixture::new();
-    fs::create_dir_all(f.root().join("vendor/.git")).unwrap();
-    let hooks = f.root().join("vendor/hooks");
-    fs::write(f.root().join("vendor/.git/config"), format!("[core]\n hooksPath = {}\n", hooks.display()))
-        .unwrap();
-    let h = host(f.root(), SandboxBackend::Auto, |_| {});
-    protected(&h, "fs.rename", json!({"from":"vendor","to":"renamed"}));
+    // The second one only leads through the repository.
+    for hooks in ["vendor/hooks", "vendor/../hooks"] {
+        let f = Fixture::new();
+        fs::create_dir_all(f.root().join("vendor/.git")).unwrap();
+        let hooks = f.root().join(hooks);
+        fs::write(f.root().join("vendor/.git/config"), format!("[core]\n hooksPath = {}\n", hooks.display()))
+            .unwrap();
+        let h = host(f.root(), SandboxBackend::Auto, |_| {});
+        protected(&h, "fs.rename", json!({"from":"vendor","to":"renamed"}));
+    }
 }
 
 fn link_fixture(backend: SandboxBackend, prefix: &str, include: bool) -> (Fixture, ToolHost) {
@@ -426,26 +429,31 @@ fn what_the_global_git_configuration_leads_through_is_kept_too() {
 fn a_repository_whose_git_paths_lead_out_of_it_can_change_like_any_other() {
     each_backend(|backend| {
         let f = Fixture::new();
-        for dir in ["vendor/.git", "vendor/src", "libs/sub/src", ".git/modules/sub"] {
+        // Hooks and settings beside `.git`, a submodule, and a worktree beside the main one.
+        for dir in
+            ["vendor/.git", ".git/modules/sub", "libs/sub/src", "main/.git/worktrees/topic", "topic/src"]
+        {
             fs::create_dir_all(f.root().join(dir)).unwrap();
         }
-        fs::write(f.root().join("vendor/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        fs::write(f.root().join("vendor/.git/config"), "[core]\n hooksPath = ../.githooks\n").unwrap();
-        fs::write(f.root().join("libs/sub/.git"), "gitdir: ../../.git/modules/sub\n").unwrap();
-        let h = host(f.root(), backend, |_| {});
-        let r = sh(
-            &h,
-            "chmod 750 vendor libs libs/sub && echo ok > vendor/src/file && echo ok > libs/sub/src/file",
-        );
-        assert_eq!(code(&r), 0, "{r}");
-        for dir in ["vendor", "libs", "libs/sub"] {
-            assert_eq!(
-                fs::metadata(f.root().join(dir)).unwrap().permissions().mode() & 0o777,
-                0o750,
-                "{dir}"
-            );
+        for (file, text) in [
+            ("vendor/.git/HEAD", "ref: refs/heads/main\n"),
+            ("vendor/.git/config", "[core]\n hooksPath = ../.githooks\n[include]\n path = ../.gitconfig\n"),
+            ("libs/sub/.git", "gitdir: ../../.git/modules/sub\n"),
+            ("main/.git/worktrees/topic/commondir", "../..\n"),
+            ("topic/.git", "gitdir: ../main/.git/worktrees/topic\n"),
+        ] {
+            fs::write(f.root().join(file), text).unwrap();
         }
-        assert_eq!(f.read("vendor/src/file") + &f.read("libs/sub/src/file"), "ok\nok\n");
+        let h = host(f.root(), backend, |_| {});
+        for dir in ["vendor", "libs", "libs/sub", "main", "topic"] {
+            let r = sh(&h, &format!("chmod 750 {dir}"));
+            assert_eq!(code(&r), 0, "{dir}: {r}");
+            let mode = fs::metadata(f.root().join(dir)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o750, "{dir}");
+        }
+        let r = sh(&h, "for d in libs/sub topic; do echo ok > $d/src/file; done");
+        assert_eq!(code(&r), 0, "{r}");
+        assert_eq!(f.read("libs/sub/src/file") + &f.read("topic/src/file"), "ok\nok\n");
     });
 }
 

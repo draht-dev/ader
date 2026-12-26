@@ -450,8 +450,8 @@ place would send Git to other hooks. What is in it keeps its normal permissions.
 program cannot create or remove entries beside it either.
 
 A rename can move a repository with its hooks and includes. If moving it would change which
-external paths its settings name, `fs.rename` refuses the move. A successful move updates the
-index.
+external paths its settings name, or if such a path leads through the old place, `fs.rename`
+refuses the move. A successful move updates the index.
 
 The search stops after 1,000,000 entries. The host keeps the repositories found so far and
 reports the incomplete search once per task, naming the root where it stopped. A directory
