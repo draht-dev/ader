@@ -168,5 +168,7 @@ fn the_prompt_names_the_hosts_in_one_spelling_and_order() {
     let a = section(r#"["docs.rs", "*.Crates.io:443"]"#);
     assert_eq!(a, section(r#"["*.crates.io.:443", "DOCS.rs", "docs.rs"]"#));
     assert!(a.contains(": *.crates.io:443, docs.rs\n"), "{a}");
-    assert!(section("[]").contains("network hosts: none\n"));
+    // Without a host the text is what it was before there was a network.
+    let line = a.lines().find(|l| l.contains("docs.rs")).unwrap();
+    assert_eq!(section("[]"), a.replace(&format!("{line}\n"), ""));
 }

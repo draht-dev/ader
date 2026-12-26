@@ -265,12 +265,19 @@ impl Config {
                 items.join(", ")
             }
         };
+        // Without a host nothing is said, so that such a task has the prefix it always had.
+        let hosts = if self.allow.net.is_empty() {
+            String::new()
+        } else {
+            let hosts: Vec<_> = self.allow.net.iter().map(NetRule::to_string).collect();
+            format!("- network hosts (tools.net.fetch; programs through HTTP_PROXY): {}\n", list(&hosts))
+        };
         format!(
             "Host limits for scripts (from ader.toml):\n\
              - readable paths: {}\n\
              - writable paths: {}\n\
              - programs exec may start: {}\n\
-             - network hosts{}: {}\n\
+             {hosts}\
              - max file size per read or write: {} KB\n\
              - max script run time: {} s\n\
              - token budget per task: {}\n\
@@ -278,8 +285,6 @@ impl Config {
             list(&self.allow.read),
             list(&self.allow.write),
             list(&self.allow.exec),
-            if self.allow.net.is_empty() { "" } else { " (tools.net.fetch; programs through HTTP_PROXY)" },
-            list(&self.allow.net.iter().map(NetRule::to_string).collect::<Vec<_>>()),
             self.budget.max_file_kb,
             self.budget.script_s,
             self.budget.tokens,
