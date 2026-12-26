@@ -276,6 +276,9 @@ impl Service {
         loop {
             if let Some(at) = self.pending[self.scanned..].iter().position(|b| *b == b'\n') {
                 let end = self.scanned + at;
+                if end > MAX_LINE_BYTES {
+                    return Err(ServiceError::TooLong);
+                }
                 let mut line: Vec<u8> = self.pending.drain(..=end).collect();
                 line.pop();
                 self.scanned = 0;

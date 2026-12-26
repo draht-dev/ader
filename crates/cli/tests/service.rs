@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use ader_config::{Config, SandboxBackend};
 use ader_engine::{CallContext, HostError};
 use ader_hooks::Redactor;
-use ader_tools::{Launcher, Service, ServiceError, ServiceProgram, ToolHost};
+use ader_tools::{Launcher, Service, ServiceError, ServiceProgram, ToolHost, MAX_LINE_BYTES};
 use common::*;
 use serde_json::json;
 
@@ -208,6 +208,21 @@ fn an_endless_line_is_cut_off() {
     let h = host(f.root(), SandboxBackend::Off, |_| {});
     let mut service = start(&h.launcher(), &[]).unwrap();
     assert_eq!(ask(&mut service, "while :; do printf %0100000d 0; done"), Err(ServiceError::TooLong));
+}
+
+/// The last byte that is too much can arrive together with the end of the line.
+#[test]
+fn a_whole_line_is_held_to_the_limit_too() {
+    let f = Fixture::new();
+    let h = host(f.root(), SandboxBackend::Off, |_| {});
+    for (length, taken) in [(MAX_LINE_BYTES, true), (MAX_LINE_BYTES + 1, false)] {
+        let mut line = "k".repeat(length);
+        line.push('\n');
+        fs::write(f.root().join("line"), line).unwrap();
+        let mut service = start(&h.launcher(), &[]).unwrap();
+        let got = ask(&mut service, "cat line").map(|line| line.len());
+        assert_eq!(got, if taken { Ok(length) } else { Err(ServiceError::TooLong) }, "{length}");
+    }
 }
 
 #[test]
