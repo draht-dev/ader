@@ -72,6 +72,8 @@ pub struct SandboxRuntime {
     path_dirs: Vec<PathBuf>,
     /// `allow.net` lists hosts: programs get ader's proxy as their network.
     proxy: bool,
+    /// Only a sandbox can hold a program to what `allow.net` says.
+    net_limited: bool,
     scan_entries: usize,
     landlock_abi_cap: Option<u8>,
     landlock: OnceLock<Result<(), String>>,
@@ -105,6 +107,17 @@ fn no_proxy(why: &str) -> Violation {
         "A program may use the network only through ader's proxy, which needs the bubblewrap backend. Only the \
          user can change this: `[sandbox] backend = \"bwrap\"` or \"auto\" with bubblewrap installed, or an \
          empty `net` under [allow], which leaves programs without a network.",
+    )
+}
+
+/// The same with the sandbox off, where an empty list would not take the network away.
+fn no_net_limit() -> Violation {
+    violation(
+        "exec is refused: allow.net limits the network, and programs cannot be held to that here (the sandbox is \
+         off)"
+            .to_owned(),
+        "Only the user can change this: `[sandbox] backend = \"auto\"` or \"bwrap\" with bubblewrap installed. An \
+         empty `net` in the project does not help: without a sandbox a program has the whole network.",
     )
 }
 
@@ -169,6 +182,7 @@ impl SandboxRuntime {
             project_root,
             path_dirs,
             proxy: false,
+            net_limited: false,
             scan_entries: NATIVE_SCAN_ENTRIES,
             landlock_abi_cap: None,
             landlock: OnceLock::new(),
@@ -178,10 +192,12 @@ impl SandboxRuntime {
         }
     }
 
-    /// Programs may use the network through ader's proxy, and only through it.
+    /// `proxy`: programs may use the network through ader's proxy, and only through it. `emptied`: they
+    /// may not use it at all, although the user's own file lists hosts. Both need a sandbox.
     #[must_use]
-    pub fn with_proxy(mut self, proxy: bool) -> Self {
+    pub fn with_net(mut self, proxy: bool, emptied: bool) -> Self {
         self.proxy = proxy;
+        self.net_limited = proxy || emptied;
         self
     }
 
@@ -220,6 +236,11 @@ impl SandboxRuntime {
 
     pub fn is_off(&self) -> bool {
         self.want.is_none()
+    }
+
+    /// Whether `allow.net` says something about programs that only a sandbox can hold them to.
+    pub fn is_net_limited(&self) -> bool {
+        self.net_limited
     }
 
     fn landlock_ready(&self) -> Result<(), String> {
@@ -268,7 +289,7 @@ impl SandboxRuntime {
     /// fails closed.
     pub fn choose(&self, sb: &Sandbox) -> Result<Option<Chosen>, Violation> {
         let Some(want) = self.want else {
-            return if self.proxy { Err(no_proxy("the sandbox is off")) } else { Ok(None) };
+            return if self.net_limited { Err(no_net_limit()) } else { Ok(None) };
         };
         let mut reasons = Vec::new();
         if matches!(want, Want::Auto | Want::Bwrap) {

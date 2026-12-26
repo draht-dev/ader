@@ -97,6 +97,10 @@ pub struct Config {
     /// The global file this configuration was layered with, whether or not it exists. Whoever
     /// runs scripts must keep them from changing it (and its directory), however they name it.
     pub global_file: Option<PathBuf>,
+    /// The global file lists network hosts and the project's list is empty. Nothing can be reached
+    /// then, and whoever runs programs must hold them to that as it would to the list: a project cannot
+    /// lift a limit by emptying it.
+    pub net_emptied: bool,
 }
 
 /// The path rules of the global file, as written there.
@@ -191,6 +195,7 @@ impl Default for Config {
             sandbox: Sandbox { backend: SandboxBackend::Auto, bwrap_path: None },
             floor: None,
             global_file: None,
+            net_emptied: false,
         }
     }
 }

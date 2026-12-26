@@ -219,7 +219,7 @@ impl ToolHost {
                 config.sandbox.bwrap_path.clone(),
                 dirs,
             )
-            .with_proxy(net.is_open()),
+            .with_net(net.is_open(), config.net_emptied),
             net,
             exec_allowed: !config.allow.exec.is_empty(),
             #[cfg(test)]
@@ -273,10 +273,10 @@ impl ToolHost {
     /// Set when programs may run but the sandbox is switched off (`[sandbox] backend = "off"`).
     /// The caller should show it to the user.
     pub fn sandbox_warning(&self) -> Option<String> {
-        if self.exec_allowed && self.confinement.is_off() && self.net.is_open() {
+        if self.exec_allowed && self.confinement.is_off() && self.confinement.is_net_limited() {
             return Some(
-                "the OS sandbox is off ([sandbox] backend = \"off\") and allow.net lists hosts: every exec is \
-                 refused, because without the sandbox ader cannot hold a program to those hosts"
+                "the OS sandbox is off ([sandbox] backend = \"off\") and allow.net limits the network: every \
+                 exec is refused, because without the sandbox ader cannot hold a program to that"
                     .to_owned(),
             );
         }

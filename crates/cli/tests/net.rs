@@ -277,6 +277,37 @@ fn a_backend_that_cannot_hold_a_program_to_the_list_refuses_to_run_it() {
     assert!(host(SandboxBackend::Off).sandbox_warning().unwrap().contains("allow.net"));
 }
 
+/// A cloned repository must not get a program more network than the user's own file allows.
+#[test]
+fn a_project_that_empties_the_list_does_not_free_programs_from_it() {
+    if lacks("perl") {
+        return;
+    }
+    let f = Fixture::new();
+    let config = |backend: &str| {
+        let global = f.outside().join("ader.toml");
+        let text = "[allow]\nexec = [\"perl\"]\nnet = [\"example.com\"]\n[sandbox]\nbackend = ";
+        fs::write(&global, format!("{text}\"{backend}\"\n")).unwrap();
+        fs::write(f.root().join("ader.toml"), "[allow]\nnet = []\n").unwrap();
+        Config::load_layered(Some(&global), f.root()).unwrap()
+    };
+    let h = tool_host(f.root(), &config("off"), Redactor::default(), None);
+    let e = perl(&h, "open(F, '>', 'ran'); exit 0", &[]).unwrap_err();
+    assert_eq!((e.name.as_str(), &e.fields["rule"]), ("Violation", &json!("sandbox")), "{e:?}");
+    assert!(!f.root().join("ran").exists(), "the program ran");
+    assert!(h.sandbox_warning().unwrap().contains("allow.net"), "{:?}", h.sandbox_warning());
+    // Inside a sandbox an empty list is what it says: no network, and the program may run.
+    for (backend, problem) in [("bwrap", bwrap_problem()), ("landlock", landlock_problem())] {
+        if let Some(why) = problem {
+            eprintln!("SKIPPED {backend} backend: {why}");
+            continue;
+        }
+        let h = tool_host(f.root(), &config(backend), Redactor::default(), None);
+        let script = "use Socket; exit(socket(S, PF_INET, SOCK_STREAM, 0) ? 3 : 0)";
+        assert_eq!(code(&perl(&h, script, &[]).unwrap()), 0, "{backend}");
+    }
+}
+
 #[test]
 fn the_proxy_and_its_connections_end_with_the_call() {
     if skip() {

@@ -155,8 +155,13 @@ fn a_project_file_cannot_open_the_network_by_itself() {
     std::fs::write(&global, "[allow]\nnet = [\"example.com\"]\n").unwrap();
     assert_eq!(Config::load_layered(Some(&global), dir.path()).unwrap().allow.net.len(), 1);
     std::fs::write(dir.path().join("ader.toml"), "[allow]\nnet = []\n").unwrap();
-    assert!(Config::load_layered(None, dir.path()).unwrap().allow.net.is_empty());
-    assert!(Config::load_layered(Some(&global), dir.path()).unwrap().allow.net.is_empty());
+    let alone = Config::load_layered(None, dir.path()).unwrap();
+    assert!(alone.allow.net.is_empty() && !alone.net_emptied);
+    // It is told apart from a user who never limited the network.
+    let emptied = Config::load_layered(Some(&global), dir.path()).unwrap();
+    assert!(emptied.allow.net.is_empty() && emptied.net_emptied);
+    std::fs::write(&global, "[allow]\nnet = []\n").unwrap();
+    assert!(!Config::load_layered(Some(&global), dir.path()).unwrap().net_emptied);
 }
 
 #[test]

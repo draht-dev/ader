@@ -29,7 +29,9 @@ net = ["docs.rs", "*.crates.io", "registry.example.com:8443", "127.0.0.1:8080"]
   address, such as `0x7f.1`) is a configuration error with its line.
 * **The global file decides.** A project's `ader.toml` may list only hosts and ports inside the
   global list, and it cannot open the network when the global file has no list: a cloned repository
-  could otherwise have data sent to a host of its choice. `net = []` in a project turns it off there.
+  could otherwise have data sent to a host of its choice. With `net = []` in a project nothing can be
+  reached from there. That needs the sandbox for programs: with `backend = "off"` an empty list does not take a
+  program offline, so `exec` stays refused as with the global list (see [Backends](#backends)).
 
 ## `tools.net.fetch`
 
@@ -99,7 +101,9 @@ Only bubblewrap can enforce this. **With a non-empty `allow.net`, `exec` is refu
 * `[sandbox] backend = "landlock"`: Landlock limits a connection's port but not its host, so a program could connect
   to the proxy's port of any machine;
 * `backend = "auto"` and bubblewrap does not work here: there is no silent fallback to Landlock;
-* `backend = "off"`: nothing limits the program.
+* `backend = "off"`: nothing limits the program. This also holds when the global file lists hosts and the
+  project's list is empty. Without a list in the global file, `exec` with the sandbox off runs programs with the
+  whole network.
 
 `net.fetch` works in all of these cases.
 

@@ -118,6 +118,7 @@ pub(crate) fn narrow(
     if let Some(v) = m.pick("allow.net", |c| &c.allow.net, |g, p| hosts_within(g, p))? {
         out.allow.net = v;
     }
+    out.net_emptied = out.allow.net.is_empty() && !global.config.allow.net.is_empty();
     if let Some(v) = m.pick("budget.max_file_kb", |c| &c.budget.max_file_kb, at_most)? {
         out.budget.max_file_kb = v;
     }
