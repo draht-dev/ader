@@ -100,8 +100,9 @@ Do not enable it for untrusted code.
   signal another process of the same user. Below ABI 9 native confinement blocks
   creation of UNIX sockets, which can break tools that rely on local daemons.
 - Git configuration in a sibling repository outside the write roots is not scanned.
-  Its hooks directory could point into a writable tree. The project lock coordinates
-  calls in one tool host only. Avoid simultaneous edits by other processes.
+  Its hooks directory could point into a writable tree. The [project lock](tools.md#implementing-a-tool-provider)
+  coordinates hosts using the same project root in one process. Avoid simultaneous
+  edits by other processes.
 - The sandbox does not prevent denial of service through CPU, memory, process count
   or disk use. It assumes a working kernel. Replacing the running ader executable
   can break command supervision. Native cleanup with delegated cgroups is unverified.
@@ -120,7 +121,16 @@ On Linux, a launcher can instead pass `ADER_CREDENTIALS_FD` with the number (abo
 of an inherited anonymous pipe. ader reads NUL-terminated UTF-8 `NAME=value` entries to
 EOF. Only provider credentials, base URLs and proxy variables are accepted.
 Duplicate, unknown or incomplete entries fail startup. The pipe stays open but
-drained. `--help` and `--version` skip the handover.
+drained. An empty pipe supplies no overrides. Invalid handover data also
+prevents argument errors from quoting the command line. `--help` and
+`--version` skip the handover.
+
+On Linux, ader tries to make itself non-dumpable at startup to restrict
+access to its environment via `/proc`. Child programs can inherit the
+drained pipe. The [environment filter](../crates/hooks/src/redact.rs) removes
+`ADER_CREDENTIALS_FD`, the `ANTHROPIC_`, `OPENAI_` and `OPENROUTER_`
+families, secret-looking variable names and the HTTP, HTTPS, ALL and NO
+proxy variables, regardless of case.
 
 Every configured provider credential, including inactive keys, must be at least
 16 bytes after trimming. Blank values count as unset. A credential equal to all

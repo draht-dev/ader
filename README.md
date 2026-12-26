@@ -97,6 +97,9 @@ OPENAI_COMPAT_BASE_URL=http://127.0.0.1:8080/v1 \
   ader --model "openai-compat/${MODEL_ID:?Set MODEL_ID first}" -p "Summarize this project."
 ```
 
+See [provider behavior](docs/providers.md) for request formats, caching, usage,
+costs and the checks before tool calls run.
+
 ## Modes
 
 | Command | Input and output |
@@ -132,6 +135,8 @@ names, `await api("fs.read", "exec")` for signatures or
 `await api({ query: "list files" })` to search. Looking up a function grants no
 permissions. The tool declarations and system prompt stay stable during a task so
 providers can reuse their cached prefix.
+The [tool guide](docs/tools.md) covers discovery, result limits, temporary
+output files and the contract for tool providers.
 
 ## Development
 
