@@ -2317,6 +2317,7 @@ fn a_credential_in_opaque_content_stops_the_task_when_the_response_arrives() {
         json!({"type": "compaction", "content": "s", "encrypted_content": secret.clone()}),
         json!({"type": "reasoning_details", "details": [{"data": secret.clone()}]}),
         json!({"type": "extra_content", "value": {"k": secret.clone()}}),
+        json!({"type": "text", "text": "source", "citations": [{"encrypted_index": secret.clone()}]}),
     ];
     for (place, block) in places.iter().enumerate() {
         // A turn with a tool: nothing of it runs, and no further request is made.
@@ -2351,6 +2352,18 @@ fn a_credential_in_opaque_content_stops_the_task_when_the_response_arrives() {
     let mut first = script("t1", "return 1");
     first.blocks.insert(0, json!({"type": "reasoning_content", "text": "plain"}));
     assert_eq!(h.run(vec![ok(first), ok(done("done"))]).report.exit, Exit::Ok);
+
+    // The readable text of a citation can be masked without changing its opaque index.
+    let mut first = script("t1", "return 1");
+    first.blocks.insert(
+        0,
+        json!({"type": "text", "text": "source",
+        "citations": [{"encrypted_index": "opaque", "cited_text": KEY_ACTIVE}]}),
+    );
+    let run = h.run(vec![ok(first), ok(done("done"))]);
+    assert_eq!(run.report.exit, Exit::Ok);
+    let Message::Assistant { blocks } = &run.requests[1].messages[1] else { panic!("no assistant") };
+    assert_eq!(blocks[0]["citations"][0], json!({"encrypted_index": "opaque", "cited_text": "[redacted]"}));
 }
 
 // Round 20.

@@ -91,8 +91,6 @@ impl Mock {
     /// Serves one reply per connection, in order. Further connections are recorded (so a
     /// surplus attempt shows up in `requests()`) and dropped without a reply.
     fn start(replies: Vec<Reply>) -> Mock {
-        // The client reads the proxy settings of the environment; the mock is on the loopback.
-        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -117,7 +115,7 @@ impl Mock {
     }
 
     fn client(&self, auth: Auth) -> Anthropic {
-        Anthropic::new(self.url.clone(), auth).with_retry_backoff(Duration::from_millis(5))
+        Anthropic::new_without_proxy(self.url.clone(), auth).with_retry_backoff(Duration::from_millis(5))
     }
 
     fn requests(&self) -> usize {
@@ -638,7 +636,7 @@ fn other_status_becomes_api_error() {
 #[test]
 fn connection_refused_is_a_network_error_after_retries() {
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let client = Anthropic::new(format!("http://127.0.0.1:{port}"), api_key())
+    let client = Anthropic::new_without_proxy(format!("http://127.0.0.1:{port}"), api_key())
         .with_retry_backoff(Duration::from_millis(1));
     let r = run(&client, &request()).0;
     assert!(matches!(r, Err(LlmError::Network(_))), "{r:?}");
@@ -709,8 +707,8 @@ fn cancelled_before_sending_makes_no_request() {
 
 #[test]
 fn no_credential_in_debug_output() {
-    let client = Anthropic::new("http://127.0.0.1:1".into(), api_key());
-    let bearer = Anthropic::new("http://127.0.0.1:1".into(), Auth::BearerToken(TOKEN.into()));
+    let client = Anthropic::new_without_proxy("http://127.0.0.1:1".into(), api_key());
+    let bearer = Anthropic::new_without_proxy("http://127.0.0.1:1".into(), Auth::BearerToken(TOKEN.into()));
     let mut out = vec![
         format!("{client:?}"),
         format!("{bearer:?}"),
@@ -720,8 +718,8 @@ fn no_credential_in_debug_output() {
     // Errors from real failing calls, including ones that echo the server's message.
     let mock = Mock::start(vec![Reply::error(401, "authentication_error", "invalid x-api-key")]);
     out.push(format!("{:?}", run(&mock.client(api_key()), &request()).0));
-    let dead =
-        Anthropic::new("http://127.0.0.1:1".into(), api_key()).with_retry_backoff(Duration::from_millis(1));
+    let dead = Anthropic::new_without_proxy("http://127.0.0.1:1".into(), api_key())
+        .with_retry_backoff(Duration::from_millis(1));
     let err = run(&dead, &request()).0.unwrap_err();
     out.push(format!("{err:?} {err}"));
     out.push(format!("{:?} {}", LlmError::MissingCredentials, LlmError::MissingCredentials));
@@ -1050,7 +1048,7 @@ fn cancel_is_seen_while_the_server_never_answers() {
             held.push(conn);
         }
     });
-    let client = Anthropic::new(url, api_key());
+    let client = Anthropic::new_without_proxy(url, api_key());
     let (r, latency) = cancel_after_300ms(&client);
     assert_eq!(r.unwrap_err().kind(), &LlmError::Cancelled);
     assert!(latency < Duration::from_millis(250), "returned {latency:?} after the flag was set");
@@ -1068,7 +1066,7 @@ fn cancel_is_seen_while_the_server_stalls_before_the_headers_end() {
             held.push(conn);
         }
     });
-    let client = Anthropic::new(url, api_key());
+    let client = Anthropic::new_without_proxy(url, api_key());
     let (r, latency) = cancel_after_300ms(&client);
     assert_eq!(r.unwrap_err().kind(), &LlmError::Cancelled);
     assert!(latency < Duration::from_millis(250), "returned {latency:?} after the flag was set");
@@ -1241,7 +1239,7 @@ fn a_short_key_is_refused_by_the_constructor_before_any_request() {
 #[test]
 fn debug_prints_only_scheme_host_and_port() {
     for url in ["http://127.0.0.1:8080/path-secret-1", "https://host.example/tok-secret-2?k=secret-3"] {
-        let text = format!("{:?}", Anthropic::new(url.into(), api_key()));
+        let text = format!("{:?}", Anthropic::new_without_proxy(url.into(), api_key()));
         assert!(!text.contains("secret"), "{text}");
         assert!(text.contains("://127.0.0.1:8080\"") || text.contains("://host.example\""), "{text}");
     }
@@ -3047,3 +3045,6 @@ fn a_gateways_reasoning_delta_is_thinking_text() {
     let e = run_events(ev).unwrap_err();
     assert!(bill_is_unknown(&e), "{e:?}");
 }
+
+#[path = "anthropic/followups.rs"]
+mod followups;

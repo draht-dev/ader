@@ -19,7 +19,12 @@ START=start
 fail() { echo "FAIL: $*"; exit 1; }
 ok() { echo "ok: $*"; }
 git rev-parse -q --verify "$START^{commit}" >/dev/null || fail "tag $START missing"
-tests_green() { bun test >/tmp/.spike-test.$$ 2>&1 || { tail -20 /tmp/.spike-test.$$; rm -f /tmp/.spike-test.$$; fail "bun test"; }; rm -f /tmp/.spike-test.$$; ok "bun test"; }
+tests_green() {
+  local log
+  log=$(mktemp) || fail "cannot create bun test log"
+  bun test > "$log" 2>&1 || { tail -20 "$log"; rm -f "$log"; fail "bun test"; }
+  rm -f "$log"; ok "bun test"
+}
 build_ok() { bun build ./src/index.ts --target=bun --outdir="$(mktemp -d)" >/dev/null 2>&1 || fail "bun build"; ok "bun build"; }
 unchanged() { git diff --quiet "$START" -- "$@" || fail "changed: $(git diff --name-only "$START" -- "$@" | tr '\n' ' ')"; ok "unchanged: $*"; }
 # All changed, added or deleted paths vs START (tracked + untracked, minus ignored), sorted.

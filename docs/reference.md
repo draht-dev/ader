@@ -1,0 +1,100 @@
+# `ader.toml` reference
+
+All settings are optional. A file must be regular UTF-8 text up to 1 MiB. Symlinks,
+unknown keys and invalid values are rejected. To limit every project, use the global
+file. To set preferences for just one project, use `ader.toml` in its root (the current
+directory or `-C`).
+
+ader looks for the global file in the first applicable location.
+
+1. `$ADER_CONFIG_HOME/ader.toml` when set. The directory must be absolute.
+2. `$XDG_CONFIG_HOME/ader/ader.toml` when the directory is absolute.
+3. `$HOME/.config/ader/ader.toml`.
+
+A project may narrow an explicit global rule. For example, a global `allow.write = []`
+prevents projects from granting write access. **Defaults do not constrain projects.**
+A project may pick a different model, effort or prompt hint. The flags `--model` and
+`--effort` take precedence. See [configuration layering](config.md) for merge rules.
+
+## Example
+
+This configuration allows reading source files and the README, with no tool writes
+or commands. ader can still write its own [local logs](security.md#local-files).
+
+```toml
+[allow]
+read = ["src", "README.md"]
+write = []
+exec = []
+
+[budget]
+tokens = 50000
+script_s = 30
+
+[sandbox]
+backend = "auto"
+```
+
+Each table below gives an example **value**. Use the short key inside its section,
+as above, or assign the full dotted key at the top level. For an unset default, omit
+the key. The `_kb` limits use KiB (1,024 bytes).
+
+## Model
+
+| Key | Type | Default | Example | Meaning |
+| --- | --- | --- | --- | --- |
+| `model.use` | string | `"anthropic/claude-haiku-5-5"` | `"openai/gpt-4o"` | Provider and model ID separated by a slash, without whitespace. See [providers](../README.md#providers) for keys and endpoints. |
+| `model.effort` | string | unset | `"high"` | Requested reasoning effort. One of `low`, `medium`, `high`, `xhigh`, `max`. Omit for the provider default. |
+| `model.max_tokens` | integer | `32000` | `4096` | Maximum output tokens requested per model response, from 1 to 4,294,967,295. Provider and model limits still apply. |
+
+Anthropic receives the requested effort. For OpenAI reasoning models that support
+the setting, `xhigh` and `max` map to `high`. OpenRouter maps `max` to `xhigh`.
+`openai-compat` omits effort.
+
+## Allowlists
+
+| Key | Type | Default | Example | Meaning |
+| --- | --- | --- | --- | --- |
+| `allow.read` | array of strings | `["."]` | `["src", "README.md"]` | Files and directory trees that tools may read or list. |
+| `allow.write` | array of strings | `["."]` | `["src", "tests"]` | Files and directory trees tools may create, change, move or remove. Protected paths remain off limits. |
+| `allow.exec` | array of strings | `[]` | `["git", "rg"]` | Bare program names that `tools.exec` may start. An empty list disables this function. |
+
+Paths are relative to the project root. `.` covers the project. Entries name paths,
+without glob expansion. Absolute paths, parent components (`..`), backslashes, NUL
+and blank entries are invalid. A symlink named as a root grants its resolved target,
+which can be outside the project. Check the targets before granting access.
+Program names may contain neither path separators nor `..` nor NUL. See the
+[security model](security.md) for protected paths, exceptions and subprocess access.
+
+## Budgets
+
+| Key | Type | Default | Example | Meaning |
+| --- | --- | --- | --- | --- |
+| `budget.max_file_kb` | integer | `1024` | `512` | Size limit per file read or write, 1–1,048,576 KiB. Scripts can read larger files in parts. |
+| `budget.script_s` | integer | `60` | `30` | Time limit per script including host calls, 1–3,600 seconds. A shorter command timeout still applies. |
+| `budget.tokens` | integer | `200000` | `50000` | Positive token budget across model calls in one task, including input and output. Unknown usage stops further work. |
+| `budget.declaration_tokens` | integer | `1200` | `0` | Nonnegative estimate for tool signatures in the prompt, at four characters per token. Zero keeps just the index and runtime types. |
+
+The declaration estimate excludes the index and runtime types. It changes what the
+model sees up front. It does not change permissions. A project may lower this limit
+and the other budgets. The task budget uses reported usage after each call, so the
+last call can take the total over the limit.
+
+## Hooks
+
+| Key | Type | Default | Example | Meaning |
+| --- | --- | --- | --- | --- |
+| `hooks.log` | boolean | `true` | `false` | Append host calls to `.ader/audit.jsonl`. Session logging is controlled separately by `--no-session`. |
+| `hooks.truncate_kb` | integer | `256` | `64` | Inline limit for eligible result fields such as command stdout and stderr, 1–65,536 KiB. Longer output can spill to `.ader/tmp/` within the task's disk allowance. |
+| `hooks.hint` | boolean | `true` | `false` | Include usage tips for codemode in the tool description. |
+
+## Sandbox
+
+| Key | Type | Default | Example | Meaning |
+| --- | --- | --- | --- | --- |
+| `sandbox.backend` | string | `"auto"` | `"bwrap"` | How to confine programs. `auto` tries bubblewrap then Landlock. `bwrap` or `landlock` requires that backend. `off` runs programs unconfined. |
+| `sandbox.bwrap_path` | string | unset | `"/usr/bin/bwrap"` | Global file only. Absolute path of the only bubblewrap executable to consider. By default ader checks fixed system locations and an optional build-time path. |
+
+An enforcing backend refuses `exec` if it cannot isolate the program. OS confinement
+is available only on Linux. See [sandbox requirements and limits](sandbox.md) before
+enabling commands.

@@ -7,15 +7,18 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use ader_config::{Allow, Floor};
 use ader_engine::HostError;
 use ader_hooks::{spill_dir, Violation, ViolationKind};
 
-use crate::gitconfig;
+use crate::{gitconfig, gitindex};
 
 #[derive(Clone)]
 pub struct Sandbox {
+    pub(crate) git: Arc<gitindex::Index>,
+    pub(crate) index_limit: usize,
     root: PathBuf,
     read: Vec<PathBuf>,
     write: Vec<PathBuf>,
@@ -35,6 +38,8 @@ pub struct Sandbox {
 impl Sandbox {
     pub fn new(root: &Path, allow: &Allow) -> io::Result<Self> {
         let mut sandbox = Self {
+            git: Arc::default(),
+            index_limit: gitconfig::SCAN_ENTRIES,
             root: root.canonicalize()?,
             read: Vec::new(),
             write: Vec::new(),
@@ -206,10 +211,29 @@ impl Sandbox {
 
     pub fn check_write(&self, raw: &str, follow_last: bool) -> Result<PathBuf, HostError> {
         let path = self.resolve(raw, follow_last)?;
+        let git = gitconfig::indexed(self, &[&path], None)?;
+        self.check_change(raw, path, follow_last, &git)
+    }
+
+    pub fn check_rename(&self, from: &str, to: &str) -> Result<(PathBuf, PathBuf), HostError> {
+        let src = self.resolve(from, false)?;
+        let dest = self.resolve(to, false)?;
+        let git = gitconfig::indexed(self, &[&src, &dest], Some(Relocation { from: &src, to: &dest }))?;
+        Ok((self.check_change(from, src, false, &git)?, self.check_change(to, dest, false, &git)?))
+    }
+
+    fn check_change(
+        &self,
+        raw: &str,
+        path: PathBuf,
+        follow_last: bool,
+        git: &gitconfig::Repositories,
+    ) -> Result<PathBuf, HostError> {
         // A write follows a final symlink, but the name the script used still counts: a link
         // named `HEAD` or `.git` is refused whatever it points to.
         let link = if follow_last { self.resolve(raw, false).ok().filter(|l| *l != path) } else { None };
-        if self.is_protected(&path) || link.is_some_and(|l| self.is_protected(&l)) {
+        let protected = |p: &Path| self.protected_by_name(p) || git.touches(p);
+        if protected(&path) || link.as_deref().is_some_and(protected) {
             return Err(Violation {
                 kind: ViolationKind::Policy,
                 rule: "protected".into(),
@@ -229,10 +253,10 @@ impl Sandbox {
         }
         Err(outside("allow.write", "write to", raw, &self.write_names))
     }
-    /// What a script may never write, remove or rename (as source or target). Besides `.git`,
-    /// `.ader`, `ader.toml`, `commondir`, `gitdir` and what git's configuration names (hooks
-    /// directories, included config files), two rules keep a script from planting a git
-    /// directory, whose `config` runs programs for whoever runs `git` there:
+
+    /// What a script may never change by name, independently of Git configuration. Besides
+    /// `.git`, `.ader`, `ader.toml`, `commondir` and `gitdir`, two rules keep a script from
+    /// planting a git directory, whose `config` runs programs for whoever runs `git` there:
     ///
     /// * R1: an entry named `HEAD` (ASCII case ignored) is never created, overwritten, removed
     ///   or moved, and nothing is moved onto that name, whatever its type. Only the last
@@ -249,12 +273,6 @@ impl Sandbox {
     /// the `config` of one that exists; nothing depends on what git accepts for the other
     /// parts. The price: a project file literally named `HEAD` is read-only for scripts, and
     /// so is every directory that holds one.
-    pub(crate) fn is_protected(&self, path: &Path) -> bool {
-        self.protected_by_name(path)
-            || gitconfig::collect_for(self, path, &|name| std::env::var_os(name)).touches(path)
-    }
-
-    /// The part of [`Sandbox::is_protected`] that needs no git configuration: names, R1 and R2.
     pub(crate) fn protected_by_name(&self, path: &Path) -> bool {
         self.name_rules(path, true)
     }
@@ -363,50 +381,8 @@ fn canonical(path: &Path, follow_last: bool) -> io::Result<PathBuf> {
 /// link) means there is no file, as for the config loader, and what lies beyond it is not looked at.
 /// The second value is that absent entry.
 pub(crate) fn lookup_chain(file: &Path) -> io::Result<(Vec<PathBuf>, Option<PathBuf>)> {
-    const MAX_LINKS: usize = 40;
-    let names = |path: &Path, from_link: bool| -> VecDeque<(OsString, bool)> {
-        path.components()
-            .filter(|c| !matches!(c, Component::RootDir | Component::Prefix(_) | Component::CurDir))
-            .map(|c| (c.as_os_str().to_owned(), from_link))
-            .collect()
-    };
-    let (mut resolved, mut todo, mut links) = (PathBuf::from("/"), names(file, false), 0);
     let mut chain = Vec::new();
-    let mut absent = None;
-    while let Some((name, from_link)) = todo.pop_front() {
-        if name == ".." {
-            resolved.pop();
-            continue;
-        }
-        let entry = resolved.join(&name);
-        let meta = fs::symlink_metadata(&entry);
-        chain.push(entry.clone());
-        match meta {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                links += 1;
-                if links > MAX_LINKS {
-                    return Err(io::Error::other(format!(
-                        "too many symbolic links on the way to {}",
-                        file.display()
-                    )));
-                }
-                let target = fs::read_link(&entry)?;
-                if target.is_absolute() {
-                    resolved = PathBuf::from("/");
-                }
-                for name in names(&target, true).into_iter().rev() {
-                    todo.push_front(name);
-                }
-            }
-            Ok(_) => resolved = entry,
-            Err(e) if e.kind() == io::ErrorKind::NotFound && !from_link => {
-                absent = Some(entry);
-                break;
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => resolved = entry,
-            Err(e) => return Err(e),
-        }
-    }
+    let (_, absent) = walk_links(file, None, true, |entry, _| chain.push(entry.to_owned()))?;
     chain.sort();
     chain.dedup();
     // A real directory with another entry of the chain below it is only an ancestor of that entry
@@ -420,6 +396,108 @@ pub(crate) fn lookup_chain(file: &Path) -> io::Result<(Vec<PathBuf>, Option<Path
     let mut keep = keep.into_iter();
     chain.retain(|_| keep.next().unwrap_or(true));
     Ok((chain, absent))
+}
+
+/// Resolve a Git path as it would be looked up after a proposed rename. While traversing the
+/// destination, read the links that will travel with it from their current locations.
+#[derive(Clone, Copy)]
+pub(crate) struct Relocation<'a> {
+    pub from: &'a Path,
+    pub to: &'a Path,
+}
+
+impl Relocation<'_> {
+    pub fn destination(&self, path: &Path) -> PathBuf {
+        path.strip_prefix(self.from).map_or_else(|_| path.to_owned(), |suffix| self.to.join(suffix))
+    }
+
+    fn original(&self, path: &Path) -> Option<PathBuf> {
+        if let Ok(suffix) = path.strip_prefix(self.to) {
+            Some(self.from.join(suffix))
+        } else if path.starts_with(self.from) {
+            None
+        } else {
+            Some(path.to_owned())
+        }
+    }
+}
+
+/// Keep each symbolic link itself, even when the final hooks directory does not yet exist.
+pub(crate) fn git_lookup(
+    path: &Path,
+    moved: Option<Relocation<'_>>,
+    links: &mut Vec<PathBuf>,
+) -> io::Result<PathBuf> {
+    walk_links(path, moved, false, |entry, link| {
+        if link {
+            links.push(entry.to_owned());
+        }
+    })
+    .map(|(resolved, _)| resolved)
+}
+
+fn walk_links(
+    file: &Path,
+    moved: Option<Relocation<'_>>,
+    stop_at_absence: bool,
+    mut visit: impl FnMut(&Path, bool),
+) -> io::Result<(PathBuf, Option<PathBuf>)> {
+    const MAX_LINKS: usize = 40;
+    let names = |path: &Path, from_link: bool| -> VecDeque<(OsString, bool)> {
+        path.components()
+            .filter(|c| !matches!(c, Component::RootDir | Component::Prefix(_) | Component::CurDir))
+            .map(|c| (c.as_os_str().to_owned(), from_link))
+            .collect()
+    };
+    let (mut resolved, mut todo, mut links) = (PathBuf::from("/"), names(file, false), 0);
+    let mut absent = None;
+    while let Some((name, from_link)) = todo.pop_front() {
+        if name == ".." {
+            resolved.pop();
+            continue;
+        }
+        let entry = resolved.join(&name);
+        let original;
+        let source = if let Some(m) = moved {
+            let Some(path) = m.original(&entry) else {
+                // Nothing will remain at the old location.
+                resolved = entry;
+                continue;
+            };
+            original = path;
+            &original
+        } else {
+            &entry
+        };
+        let meta = fs::symlink_metadata(source);
+        visit(&entry, meta.as_ref().is_ok_and(|m| m.is_symlink()));
+        match meta {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                links += 1;
+                if links > MAX_LINKS {
+                    return Err(io::Error::other(format!(
+                        "too many symbolic links on the way to {}",
+                        file.display()
+                    )));
+                }
+                let target = fs::read_link(source)?;
+                if target.is_absolute() {
+                    resolved = PathBuf::from("/");
+                }
+                for name in names(&target, true).into_iter().rev() {
+                    todo.push_front(name);
+                }
+            }
+            Ok(_) => resolved = entry,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !from_link && stop_at_absence => {
+                absent = Some(entry);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => resolved = entry,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((resolved, absent))
 }
 
 fn holds_head(dir: &Path) -> bool {

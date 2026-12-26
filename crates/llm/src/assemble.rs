@@ -109,7 +109,13 @@ const MAX_TOKEN: usize = 64;
 impl Scan {
     /// No value is under way: none has begun, or the last one is whole.
     pub(crate) fn idle(&self) -> bool {
-        !self.started || self.done
+        !self.started || self.complete()
+    }
+
+    // At a fragment boundary a complete literal or number needs no trailing space.
+    // Keep the token itself so a keyed continuation can still extend a number.
+    fn complete(&self) -> bool {
+        self.done || (!self.not_json && !self.token.is_empty() && scalar(&self.token))
     }
 
     pub(crate) fn feed(&mut self, text: &str) {
@@ -233,7 +239,7 @@ impl Group {
     /// Has begun (an id, a name or argument text) and is not yet a whole value: a call that is only an
     /// id is open, its arguments are still to come.
     fn open(&self) -> bool {
-        (self.name.is_some() || self.id.is_some() || !self.args.trim().is_empty()) && !self.scan.done
+        (self.name.is_some() || self.id.is_some() || !self.args.trim().is_empty()) && !self.scan.complete()
     }
 
     fn add(&mut self, f: &Fragment) -> Result<(), Ambiguity> {

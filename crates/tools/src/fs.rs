@@ -453,11 +453,11 @@ pub struct RenameReq {
 pub fn rename_policy(sb: &Sandbox, args: &Value) -> Result<RenameReq, HostError> {
     let a = Args::parse(&RENAME, args)?;
     let (raw_from, raw_to) = (a.string("from")?, a.string("to")?);
-    let (from, to) = (sb.check_write(&raw_from, false)?, sb.check_write(&raw_to, false)?);
+    let (from, to) = sb.check_rename(&raw_from, &raw_to)?;
     Ok(RenameReq { shown: format!("{} -> {}", sb.display(&from), sb.display(&to)), from, to })
 }
 
-pub fn rename_body(req: RenameReq) -> Result<Value, HostError> {
+pub fn rename_body(sb: &Sandbox, req: RenameReq) -> Result<Value, HostError> {
     let fail = |e| io_error("fs.rename", &format!("cannot rename {}", req.shown), e);
     if fs::symlink_metadata(&req.from).is_ok_and(|meta| is_special(&meta)) {
         return Err(not_regular("fs.rename", &req.shown));
@@ -466,6 +466,7 @@ pub fn rename_body(req: RenameReq) -> Result<Value, HostError> {
         fs::create_dir_all(parent).map_err(fail)?;
     }
     fs::rename(&req.from, &req.to).map_err(fail)?;
+    sb.git.renamed(&req.from, &req.to);
     Ok(json!({ "renamed": true }))
 }
 

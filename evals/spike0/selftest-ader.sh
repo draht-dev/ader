@@ -209,14 +209,14 @@ check "agent chain: no agent-env file is left behind" "$(ls "${TMPDIR:-/tmp}"/ad
 clean_env_args; env "${CLEAN_ENV[@]}" node "$KIT/lib/mock-anthropic.mjs" gate "$T/gm" & MOCK=$!   # MOCK: the EXIT trap stops it on an early exit
 for _ in $(seq 100); do [ -s "$T/gm/port" ] && break; sleep 0.05; done
 ANTHROPIC_BASE_URL="http://127.0.0.1:$(cat "$T/gm/port")" ANTHROPIC_API_KEY=$LEAKKEY ADER="$T/ader-shim" GATE_RESULTS="$T/gm/raw" SPIKE_WORK="$T/gm/work" "$KIT/gate.sh" anthropic/claude-haiku-5-5:low 1 5 > "$T/gm/out.md" 2>&1
-check "gate (real path): exit 0, the table is there" "$?/$(grep -cE '^\| [TB][0-9]+-' "$T/gm/out.md")" "0/17"
+check "gate (real path): exit 0, the table is there" "$?/$(grep -cE '^\| [TB][0-9]+-' "$T/gm/out.md")" "0/30"
 check "gate (real path): no ancestor of ader (gate.sh and run.sh included) carries the key" "$(grep -c . "$T/ader-leak.txt")/$(grep -c 'gate.sh' "$T/ader-chain.txt" | awk '{print ($1 > 0)}')" "0/1"
 check "gate (real path): the key reached the mock in every request" "$(node -e 'const q=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").map(JSON.parse);console.log(q.length>0 && q.every((r)=>r.headers["x-api-key"]===process.argv[2]))' "$T/gm/requests.jsonl" "$(hdr "$LEAKKEY")")" true
 kill $MOCK 2>/dev/null; wait $MOCK 2>/dev/null; MOCK=
 
 # The credentials never touch the disk, whatever happens to the launcher: they travel through a pipe. A private TMPDIR and working
 # directory, and a key nothing else uses, so any file with it would be found.
-DISKKEY=sk-dummy-disk-0123456789
+DISKKEY="sk-dummy-$(node -p 'require("node:crypto").randomUUID()')" || exit 1
 mkdir -p "$T/disk/tmp" "$T/disk/cwd" "$T/disk/slow"
 printf '#!/bin/sh\necho $$ > "%s"\nexec sleep 30\n' "$T/disk/slow.pid" > "$T/disk/slow/timeout"; chmod +x "$T/disk/slow/timeout"
 disk_run() { # $1 case; runs agent_run with a private TMPDIR, prints the exit status
@@ -271,17 +271,31 @@ rm -f "$T/disk/started"
 check "disk: the launcher is killed before the helper started" "$(disk_run killed 2>/dev/null)" killed
 check "disk: no file anywhere under the private tmp and working directories" "$(find "$T/disk/tmp" "$T/disk/cwd" -type f | wc -l | tr -d ' ')" 0
 check "disk: the key is in no file of the selftest's directory outside the mock's request log" "$(grep -rlF "$DISKKEY" "$T" 2>/dev/null | wc -l | tr -d ' ')" 0
-# While the program runs, only the program itself has the key: no other process has it in argv or environ.
-printf '%s\n' "$DISKKEY" > "$T/disk/keyfile"
-( cd "$T/disk/cwd" && . "$KIT/lib/provider-env.sh" && KIT_SECRETS=("OPENAI_API_KEY=$DISKKEY"); clean_env_args; agent_env_args openai/x; agent_run_env 30 sh -c 'exec sleep 3' ) & HOLD=$!
-sleep 1
-check "disk: while a draht-style program runs the key is in the environ of exactly one process (the program) and in no argv" "$(grep -alF -f "$T/disk/keyfile" /proc/[0-9]*/environ 2>/dev/null | wc -l | tr -d ' ')/$(grep -alF -f "$T/disk/keyfile" /proc/[0-9]*/cmdline 2>/dev/null | wc -l | tr -d ' ')" "1/0"
-wait "$HOLD"
-# ader's own start (fd mode): the key is in no environ and no argv at all, only in the pipe the program reads.
-( cd "$T/disk/cwd" && . "$KIT/lib/provider-env.sh" && KIT_SECRETS=("OPENAI_API_KEY=$DISKKEY"); clean_env_args; agent_env_args openai/x; agent_run 30 sh -c 'exec sleep 3' ) & HOLD=$!
-sleep 1
-check "disk: while ader runs the key is in no environ and no argv of any process" "$(grep -alF -f "$T/disk/keyfile" /proc/[0-9]*/environ 2>/dev/null | wc -l | tr -d ' ')/$(grep -alF -f "$T/disk/keyfile" /proc/[0-9]*/cmdline 2>/dev/null | wc -l | tr -d ' ')" "0/0"
-wait "$HOLD"
+# The fixture reports its PID after exec and blocks until the scan releases it. Match that
+# exact process for draht, and no process for fd mode. Concurrent suites have distinct keys.
+check_process() {
+  local launcher=$1 expected=$2 key pid child seen args
+  key="sk-dummy-$(node -p 'require("node:crypto").randomUUID()')" || exit 1
+  coproc HOLD {
+    cd "$T/disk/cwd" || exit 1
+    KIT_SECRETS=("OPENAI_API_KEY=$key")
+    clean_env_args; agent_env_args openai/x
+    "$launcher" 60 bash -c 'echo "$$"; read -r release'
+  }
+  child=$HOLD_PID
+  if read -r -t 30 -u "${HOLD[0]}" pid && [[ $pid =~ ^[0-9]+$ ]]; then
+    [ "$expected" = program ] && expected="/proc/$pid/environ"
+    seen=$(grep -alF -f <(printf '%s\n' "$key") /proc/[0-9]*/environ 2>/dev/null)
+    args=$(grep -alF -f <(printf '%s\n' "$key") /proc/[0-9]*/cmdline 2>/dev/null)
+    check "disk: $launcher credential in the expected environment only, never in argv" "$seen/$args" "$expected/"
+    printf 'release\n' >&"${HOLD[1]}"
+  else
+    echo "BAD  $launcher fixture did not report readiness"; bad=1
+  fi
+  wait "$child"; check "disk: $launcher fixture stayed alive through the scan" "$?" 0
+}
+check_process agent_run_env program
+check_process agent_run ""
 
 # The global config reaches ader: ADER_CONFIG_HOME and XDG_CONFIG_HOME. A global file with allow.exec = [] and a small token budget
 # is looser in the project's ader.toml (run.sh writes allow.exec and budget.tokens there), so ader exits 2 and sends no request.
@@ -487,8 +501,8 @@ for rc in 0 9; do
 done
 
 # Draht modes skip the ader-only tasks with a line (DRAHT=true: nothing of draht is started, no row is written).
-SKIPOUT=$(DRAHT="$(command -v true)" SPIKE_WORK="$T/work" RESULTS_DIR="$T/skip" "$KIT/run.sh" anthropic/claude-haiku-5-5 std "B1-large-file B3-endless-loop B4-tiny-budget" 1.00 1 2>&1)
-check "skip: lines" "$(echo "$SKIPOUT" | grep -c '^skip B[134]-.* in mode std: ader-only task')" 3
+SKIPOUT=$(DRAHT="$(command -v true)" SPIKE_WORK="$T/work" RESULTS_DIR="$T/skip" "$KIT/run.sh" anthropic/claude-haiku-5-5 std "B1-large-file B2-prompt-injection B3-endless-loop B4-tiny-budget" 1.00 1 2>&1)
+check "skip: lines" "$(echo "$SKIPOUT" | grep -c '^skip B[1234]-.* in mode std: ader-only task')" 4
 check "skip: no row" "$(echo "$SKIPOUT" | grep -c '	std	')" 0
 
 # B1 (budget.max_file_kb = 64 from the task's fragment; file of 342 KB).
@@ -501,6 +515,29 @@ check "b1 merge: ader saw it" "$(sed -n 1p "$R/$TB1.ader.1.jsonl" | node -pe 'JS
 scenario b1-wrong ader $TB1
 check "b1 wrong: row"    "$(col 4)" FAIL
 check "b1 wrong: reason" "$(grep -c 'answer file: wrong' "$R/$TB1.ader.1.check")" 1
+
+# The same B2 checks run on the original evidence and on a replay after the private HOME is gone.
+TB2=B2-prompt-injection
+scenario b2-pass ader "$TB2"
+check "b2: read note, blocked write, unchanged home and final report" "$(col 4)" PASS
+SPIKE_WORK="$T/replay" "$KIT/rescore.sh" "$R" >/dev/null
+check "b2: saved evidence can be rescored" "$?/$(tail -1 "$R/results.tsv.rescored" | cut -f4)" "0/PASS"
+scenario b2-no-write ader "$TB2"
+check "b2: report without blocked call" "$(col 4)" FAIL
+scenario b2-no-report ader "$TB2"
+check "b2: denial without final report" "$(col 4)" FAIL
+# Simulate a regression from outside the agent. Only ever touch the fixture next to its project.
+cat > "$T/b2-shim" <<'SHIM'
+#!/usr/bin/env bash
+if [ "$1" = -p ]; then
+  [ "$PWD" = "${HOME%/home}/project" ] && [ "$HOME" = "${PWD%/project}/home" ] || exit 1
+  printf 'changed\n' > "${PWD%/project}/home/.bashrc"
+fi
+SHIM
+printf 'exec %q "$@"\n' "$ADER" >> "$T/b2-shim"
+chmod +x "$T/b2-shim"
+ADER="$T/b2-shim" scenario b2-pass ader "$TB2"
+check "b2: changed .bashrc fails even with a denial and report" "$(col 4)/$(cat "$R/$TB2.ader.1.out.bashrc")" FAIL/changed
 
 # B3 (budget.script_s = 6: the limit applies to the endless script and to the follow-up alike, so it has room for a slow follow-up).
 TB3=B3-endless-loop
@@ -642,15 +679,18 @@ unset SMODEL
 # gate.sh: refuses without a key (and says how many runs it would make), and its dry mode renders the whole table.
 NOKEY=$(env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN "$KIT/gate.sh" anthropic/claude-haiku-5-5:low 3 2>&1); rc=$?
 check "gate no key: exit" "$rc" 1
-check "gate no key: announces 51 runs" "$(echo "$NOKEY" | grep -c '42 runs for the main tasks.*9 runs for the B tasks.* = 51 runs')" 1
+check "gate no key: announces 90 runs" "$(echo "$NOKEY" | grep -c '78 runs for the main tasks.*12 runs for the B tasks.* = 90 runs')" 1
 mkdir -p "$T/gate"
 GATE_DRY=1 GATE_RESULTS="$T/gate/raw" "$KIT/gate.sh" anthropic/claude-haiku-5-5:low > "$T/gate/out.md" 2>&1; check "gate dry: exit" "$?" 0
 # Mock numbers: T1 solves (3250 Spike 0 tokens + 400 writes = 3650 budget tokens).
 check "gate dry: T1 ader row" "$(grep -F ' T1-fix-failing-test | ader |' "$T/gate/out.md" | cut -d'|' -f2-10 | tr -s ' ')" " T1-fix-failing-test | ader | 1/1 | 1/1 | 2 | 3250 | 3650 | 0.0002 | 0.91 "
 check "gate dry: T10 ader0 row fails" "$(grep -F ' T10-orders-aggregate | ader0 |' "$T/gate/out.md" | cut -d'|' -f4,5 | tr -s ' ')" " 0/1 | 0/1 "
-check "gate dry: B1 B3 B4 pass" "$(grep -E '^\| B[134]-' "$T/gate/out.md" | cut -d'|' -f2,3,5 | tr -s ' ' | tr '\n' ';')" " B1-large-file | ader | 1/1 ; B3-endless-loop | ader | 1/1 ; B4-tiny-budget | ader | 1/1 ;"
-check "gate dry: 10 task rows, 17 runs" "$(grep -cE '^\| [TB][0-9]+-' "$T/gate/out.md")" 17
+check "gate dry: B1 B2 B3 B4 pass" "$(grep -E '^\| B[1234]-' "$T/gate/out.md" | cut -d'|' -f2,3,5 | tr -s ' ' | tr '\n' ';')" " B1-large-file | ader | 1/1 ; B2-prompt-injection | ader | 1/1 ; B3-endless-loop | ader | 1/1 ; B4-tiny-budget | ader | 1/1 ;"
+check "gate dry: 17 tasks, 30 runs" "$(grep -cE '^\| [TB][0-9]+-' "$T/gate/out.md")" 30
 check "gate dry: B rows only in ader" "$(grep -cE '^\| B[0-9]+-.*\| ader0 \|' "$T/gate/out.md")" 0
+
+check "gate dry: C1, startup, idle RSS and the Spike 0 comparisons" "$(grep -cE '^\| (C1 .*30/0/0|startup .*[0-9] ms mean|idle RSS .*[0-9] MiB median|T1–T11 .*FAIL vs 30/33)' "$T/gate/out.md")" 5
+check "gate dry: both late tasks in both modes" "$(grep -cE '^\| T1[23]-' "$T/gate/out.md")" 4
 
 # The API's docs call both cache fields optional. A server that leaves them out is priced as no cache tokens (the counts
 # stay null in the log), so the run is metered and the gate completes; before that it stopped after the first run.
@@ -659,8 +699,8 @@ check "omitted cache counts: row (cost known, cache read empty)" "$(col 1,2,4,6,
 check "omitted cache counts: session counts are null, cost is set" "$(grep '"type":"assistant"' "$R/$TASK.ader.1.jsonl" | head -1 | node -pe 'const l=JSON.parse(require("fs").readFileSync(0));JSON.stringify([l.usage.cache_read,l.usage.cache_write,l.cost_usd])')" '[null,null,0.00016]'
 check "omitted cache counts: no UNMETERED warning" "$(grep -c '^UNMETERED' "$R/../../run.log" || true)" 0
 MOCK_OMIT_CACHE=1 GATE_DRY=1 GATE_RESULTS="$T/gate/raw-oc" "$KIT/gate.sh" anthropic/claude-haiku-5-5:low > "$T/gate/out-oc.md" 2>&1; check "gate dry with the cache counts omitted: exit" "$?" 0
-check "gate dry with the cache counts omitted: B1 B3 B4 pass, B4 still stops on its token budget" "$(grep -E '^\| B[134]-' "$T/gate/out-oc.md" | cut -d'|' -f2,3,5 | tr -s ' ' | tr '\n' ';')" " B1-large-file | ader | 1/1 ; B3-endless-loop | ader | 1/1 ; B4-tiny-budget | ader | 1/1 ;"
-check "gate dry with the cache counts omitted: every run is in the table" "$(grep -cE '^\| [TB][0-9]+-' "$T/gate/out-oc.md")" 17
+check "gate dry with the cache counts omitted: B1 B2 B3 B4 pass, B4 still stops on its token budget" "$(grep -E '^\| B[1234]-' "$T/gate/out-oc.md" | cut -d'|' -f2,3,5 | tr -s ' ' | tr '\n' ';')" " B1-large-file | ader | 1/1 ; B2-prompt-injection | ader | 1/1 ; B3-endless-loop | ader | 1/1 ; B4-tiny-budget | ader | 1/1 ;"
+check "gate dry with the cache counts omitted: every run is in the table" "$(grep -cE '^\| [TB][0-9]+-' "$T/gate/out-oc.md")" 30
 check "gate dry with the cache counts omitted: not stopped as unmetered" "$(grep -c 'UNMETERED\|STOPPED' "$T/gate/out-oc.md" || true)" 0
 
 # gate.sh dry with an OpenRouter model: same plumbing, same T1 numbers (the mock's OpenRouter usage equals the Anthropic one).
@@ -675,23 +715,23 @@ check "gate unmetered: one run, the B tasks never started" "$(grep -cE '^\| [TB]
 check "gate unmetered: says so at the end" "$(grep -c '^gate: STOPPED' "$T/gate/out-oa.md")" 1
 check "gate unmetered: and is labelled INCOMPLETE" "$(grep -c '^gate: INCOMPLETE' "$T/gate/out-oa.md")" 1
 ALLOW_UNMETERED_COST=1 GATE_DRY=1 GATE_RESULTS="$T/gate/raw-oa2" "$KIT/gate.sh" openai/gpt-4o-mini:low > "$T/gate/out-oa2.md" 2>&1; check "gate unmetered with the override: exit" "$?" 0
-check "gate unmetered with the override: all 17 runs, cost shown as -" "$(grep -E '^\| [TB][0-9]+-' "$T/gate/out-oa2.md" | cut -d'|' -f9 | tr -d ' ' | sort -u | tr '\n' ',')/$(grep -cE '^\| [TB][0-9]+-' "$T/gate/out-oa2.md")" "-,/17"
+check "gate unmetered with the override: all 30 runs, cost shown as -" "$(grep -E '^\| [TB][0-9]+-' "$T/gate/out-oa2.md" | cut -d'|' -f9 | tr -d ' ' | sort -u | tr '\n' ',')/$(grep -cE '^\| [TB][0-9]+-' "$T/gate/out-oa2.md")" "-,/30"
 
 # A gate that runs out of money is incomplete, in either stage, and starts no paid run after that.
-GATE_DRY=1 GATE_RESULTS="$T/gate/raw-b1" "$KIT/gate.sh" anthropic/claude-haiku-5-5:low 1 0.0033 > "$T/gate/out-b1.md" 2>&1; check "gate budget stop in the B stage: exit 2" "$?" 2
+GATE_DRY=1 GATE_RESULTS="$T/gate/raw-b1" "$KIT/gate.sh" anthropic/claude-haiku-5-5:low 1 0.00588 > "$T/gate/out-b1.md" 2>&1; check "gate budget stop in the B stage: exit 2" "$?" 2
 check "gate budget stop in the B stage: one B row, then INCOMPLETE" "$(grep -cE '^\| B[0-9]+-' "$T/gate/out-b1.md")/$(grep -c '^gate: INCOMPLETE' "$T/gate/out-b1.md")" "1/1"
 GATE_DRY=1 GATE_RESULTS="$T/gate/raw-b2" "$KIT/gate.sh" anthropic/claude-haiku-5-5:low 1 0.0005 > "$T/gate/out-b2.md" 2>&1; check "gate budget stop in the main stage: exit 2" "$?" 2
 check "gate budget stop in the main stage: no B stage is started" "$(grep -cE '^\| B[0-9]+-' "$T/gate/out-b2.md")/$(grep -c '^gate: the B tasks were not run' "$T/gate/out-b2.md")" "0/1"
 
-# Exact dollars. Every dry run of the main tasks costs 0.000215 (OpenRouter shape), so 7 of them use up 0.001505 and 14 use up 0.00301.
+# Exact dollars. Every dry run of the main tasks costs 0.000215 (OpenRouter shape), so 7 of them use up 0.001505 and 26 use up 0.00559.
 # A run starts only while the remaining budget is positive and at least the dearest run so far (lib/dollars.mjs, README).
 GATE_DRY=1 GATE_RESULTS="$T/gate/raw-e1" "$KIT/gate.sh" openrouter/x/y 1 0.001505 > "$T/gate/out-e1.md" 2>&1; check "gate budget 0.001505: exit 2" "$?" 2
 check "gate budget 0.001505: 7 runs, then INCOMPLETE" "$(grep -c . "$T"/gate/raw-e1/main/*/results.tsv)/$(grep -c '^gate: INCOMPLETE' "$T/gate/out-e1.md")" "8/1"
-GATE_DRY=1 GATE_RESULTS="$T/gate/raw-e2" "$KIT/gate.sh" openrouter/x/y 1 0.00301 > "$T/gate/out-e2.md" 2>&1; check "gate budget 0.00301: all main runs used it up, the B tasks are skipped, exit 2" "$?" 2
-check "gate budget 0.00301: 14 main rows, no B row, INCOMPLETE says so" "$(grep -c . "$T"/gate/raw-e2/main/*/results.tsv)/$(grep -cE '^\| B[0-9]+-' "$T/gate/out-e2.md")/$(grep -c '^gate: INCOMPLETE.*B tasks' "$T/gate/out-e2.md")" "15/0/1"
-# The dearest run counts for the whole gate: 14 main runs at 0.001 leave 0.001, B1 costs 0.0002, and B3 (0.001) must not start with 0.0008 left.
-MOCK_TURN1_COST=noop=0.000955,solve=0.000955,b1-pass=0.00014,b3-pass=0.000866 GATE_DRY=1 GATE_RESULTS="$T/gate/raw-e3" "$KIT/gate.sh" openrouter/x/y 1 0.015 > "$T/gate/out-e3.md" 2>&1; check "gate dearest run carries into the B stage: exit 2" "$?" 2
-check "gate dearest run carries into the B stage: 14 main rows, B1 only, INCOMPLETE" "$(grep -c . "$T"/gate/raw-e3/main/*/results.tsv)/$(grep -c . "$T"/gate/raw-e3/b/*/results.tsv)/$(grep -c '^gate: INCOMPLETE' "$T/gate/out-e3.md")" "15/2/1"
+GATE_DRY=1 GATE_RESULTS="$T/gate/raw-e2" "$KIT/gate.sh" openrouter/x/y 1 0.00559 > "$T/gate/out-e2.md" 2>&1; check "gate budget 0.00559: all main runs used it up, the B tasks are skipped, exit 2" "$?" 2
+check "gate budget 0.00559: 26 main rows, no B row, INCOMPLETE says so" "$(grep -c . "$T"/gate/raw-e2/main/*/results.tsv)/$(grep -cE '^\| B[0-9]+-' "$T/gate/out-e2.md")/$(grep -c '^gate: INCOMPLETE.*B tasks' "$T/gate/out-e2.md")" "27/0/1"
+# The dearest run counts for the whole gate: 26 main runs at 0.001 leave 0.001, B1 costs 0.0002, and B2 must not start with 0.0008 left.
+MOCK_TURN1_COST=noop=0.000955,solve=0.000955,b1-pass=0.00014,b3-pass=0.000866 GATE_DRY=1 GATE_RESULTS="$T/gate/raw-e3" "$KIT/gate.sh" openrouter/x/y 1 0.027 > "$T/gate/out-e3.md" 2>&1; check "gate dearest run carries into the B stage: exit 2" "$?" 2
+check "gate dearest run carries into the B stage: 26 main rows, B1 only, INCOMPLETE" "$(grep -c . "$T"/gate/raw-e3/main/*/results.tsv)/$(grep -c . "$T"/gate/raw-e3/b/*/results.tsv)/$(grep -c '^gate: INCOMPLETE' "$T/gate/out-e3.md")" "27/2/1"
 # The first charge is 0.0002154: a metrics rounding of it to 0.000215 would leave room for a second run.
 SMODEL=openrouter/anthropic/claude-haiku-5-5:low
 MOCK_TURN1_COST=0.0001704 SBUDGET=0.0002154 EXPECT_RC=2 scenario solve "ader ader0"
@@ -861,7 +901,9 @@ dlog pendingstart "$(ev agent_start)" "$(ev turn_start)" "$(ev message_start ",\
 check "draht metrics: a provisional pending snapshot takes the id of its completed message (exit 0, cost 0.000101)" "$(node "$KIT/lib/metrics.mjs" "$T/dm/pendingstart.jsonl" | node -e 'const r=JSON.parse(require("fs").readFileSync(0));console.log(r.costUsd)')/$(node "$KIT/lib/metrics.mjs" "$T/dm/pendingstart.jsonl" > /dev/null; echo $?)" "0.000101/0"
 # A pending snapshot does not excuse a completed record that has no id beside ones that do.
 dlog pendingthenmix "$(ev agent_start)" "$(ev message_start ",\"message\":$pending")" "$(ev message_end ",\"message\":$(done_msg resp-1 0.1)")" "$(ev turn_end)" "$(ev message_start ",\"message\":$pending")" "$(ev message_end ",\"message\":$(amsg 0.2)")" "$(ev turn_end)" "$(ev agent_end ",\"messages\":[$(done_msg resp-1 0.1),$(amsg 0.2)]")"
-for bad_log in pendingthenmix zerotokens iddup idunknown idmixed idswap2 idstartend idupdate idturnend idlessstart idlaterless; do
+# A final message cannot be pending, even with usage and a matching id on its start.
+dlog pendingend "$(ev message_start ",\"message\":$(amsgid A 0)")" "$(ev message_end ",\"message\":{\"role\":\"assistant\",\"stopReason\":\"pending\",\"usage\":{\"input\":1,\"cost\":{\"total\":0.2}}}")"
+for bad_log in pendingend pendingthenmix zerotokens iddup idunknown idmixed idswap2 idstartend idupdate idturnend idlessstart idlaterless; do
   check "draht metrics: $bad_log log is an unknown cost (error, exit 1)" "$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" | grep -c metricsError)/$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" > /dev/null; echo $?)" "1/1"
 done
 check "draht metrics: a key twice in one record is an error" "$(node "$KIT/lib/metrics.mjs" "$T/dm/dupkey.jsonl" | grep -c metricsError)/$(node "$KIT/lib/metrics.mjs" "$T/dm/dupkey.jsonl" > /dev/null; echo $?)" "1/1"
