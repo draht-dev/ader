@@ -185,6 +185,8 @@ pub struct Agent {
     providers: Vec<(Source, Arc<dyn ToolProvider>)>,
     project: ProjectContext,
     own_sessions: bool,
+    /// The user was told that programs run under Landlock in place of bubblewrap: once per agent, not per task.
+    fallback_told: AtomicBool,
 }
 
 struct Stats {
@@ -290,6 +292,7 @@ impl Agent {
             providers: Vec::new(),
             project: ProjectContext::default(),
             own_sessions: false,
+            fallback_told: AtomicBool::new(false),
         }
     }
 
@@ -1129,6 +1132,11 @@ impl Agent {
                     );
                     if let Some(warning) = host.take_git_warning() {
                         on_event(Event::SessionError(warning));
+                    }
+                    if let Some(warning) = host.sandbox_fallback() {
+                        if !self.fallback_told.swap(true, Ordering::SeqCst) {
+                            on_event(Event::SessionError(warning));
+                        }
                     }
                     let tokens = BudgetUse { rule: TOKENS, used: budget.used(), limit: budget.limit() };
                     result.content.push_str(&hints.due(tokens, host.budget_usage(), clock));

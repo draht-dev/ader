@@ -31,6 +31,7 @@ use rustix::fs::{flock, FlockOperation};
 
 use crate::gitconfig::{self, GitPaths};
 use crate::paths::Sandbox;
+use crate::refusal;
 use crate::reopen;
 use crate::stage::{self, remove_tree, CollectError, Home, Policy, Stop};
 use crate::toolchain::Toolchains;
@@ -39,8 +40,6 @@ use crate::toolchain::Toolchains;
 /// (rebuilt below), not `HOME`, and no name that could hold a secret.
 const INHERITED_ENV: &[&str] = &["LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "LC_COLLATE", "LC_TIME", "TZ"];
 const PROXY_VARS: [&str; 4] = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"];
-/// Words in a program's error output that mean "the sandbox said no".
-const DENIAL_WORDS: &[&str] = &["Permission denied", "Operation not permitted", "Read-only file system"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Want {
@@ -77,6 +76,8 @@ pub struct SandboxRuntime {
     landlock_abi_cap: Option<u8>,
     landlock: OnceLock<Result<(), String>>,
     bwrap: OnceLock<Result<PathBuf, String>>,
+    /// Why `auto` took Landlock, once it did.
+    fallback: OnceLock<String>,
     seq: AtomicU64,
     reclaimed: Once,
 }
@@ -188,6 +189,7 @@ impl SandboxRuntime {
             landlock_abi_cap: None,
             landlock: OnceLock::new(),
             bwrap: OnceLock::new(),
+            fallback: OnceLock::new(),
             seq: AtomicU64::new(0),
             reclaimed: Once::new(),
         }
@@ -252,6 +254,11 @@ impl SandboxRuntime {
 
     pub fn is_off(&self) -> bool {
         self.want.is_none()
+    }
+
+    /// Why programs run under Landlock although `auto` prefers bubblewrap, once one did.
+    pub fn fallback(&self) -> Option<&str> {
+        self.fallback.get().map(String::as_str)
     }
 
     /// Whether `allow.net` says something about programs that only a sandbox can hold them to.
@@ -322,7 +329,13 @@ impl SandboxRuntime {
         }
         if matches!(want, Want::Auto | Want::Landlock) {
             match self.landlock_ready() {
-                Ok(()) => return Ok(Some(Chosen { backend: Backend::Landlock, bwrap: None })),
+                Ok(()) => {
+                    if want == Want::Auto {
+                        // bubblewrap's own message can have several lines.
+                        self.fallback.get_or_init(|| reasons.join("; ").replace('\n', " "));
+                    }
+                    return Ok(Some(Chosen { backend: Backend::Landlock, bwrap: None }));
+                }
                 Err(e) => reasons.push(e),
             }
         }
@@ -701,18 +714,14 @@ impl Job {
         alive: &(dyn Fn() -> Result<(), Stop> + Sync),
     ) -> Result<Outcome, HostError> {
         self.finished = true;
+        let hint = refusal::hint(matches!(self.plan, Plan::Native { .. }), code, stderr);
         match &self.plan {
             Plan::Staged { overlays, protected } => {
-                finish_staged(&self.sb, overlays, protected, &self.dir, apply, alive)
+                let mut outcome = finish_staged(&self.sb, overlays, protected, &self.dir, apply, alive)?;
+                outcome.hint = [outcome.hint, hint].into_iter().flatten().reduce(|a, b| a + " " + &b);
+                Ok(outcome)
             }
             Plan::Native { before, roots } => {
-                let hint = (code != Some(0) && DENIAL_WORDS.iter().any(|w| contains(stderr, w.as_bytes()))).then(|| {
-                    "The program was refused somewhere. Under the native sandbox a program cannot create, rename or \
-                     remove entries directly in a directory that holds a protected entry (the project root, a \
-                     nested repository): create the directory once with tools.fs.write (for example \
-                     `target/.keep`) and run again."
-                        .to_owned()
-                });
                 let removed = remove_planted(&self.sb, roots, before).map_err(|why| {
                     HostError::from(violation(
                         format!("the project cannot be searched for protected paths the program may have created ({why})"),
@@ -790,10 +799,6 @@ fn remove_names(
         });
     }
     Ok(removed)
-}
-
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 fn protected_violation(message: String, hint: &str) -> HostError {

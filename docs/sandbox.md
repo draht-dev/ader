@@ -107,7 +107,8 @@ holds a protected entry, and names that can still be created). Staging has none 
 program sees a writable copy-on-write view of the project, and ader validates the result.
 Native is used when bubblewrap does not work (for example Ubuntu 24.04 with AppArmor blocking
 unprivileged user namespaces, which is likely on GitHub's `ubuntu-latest`) or when the config
-needs something staging cannot do (write without read).
+needs something staging cannot do (write without read). ader then says so once, as a warning after the first
+script that ran a program, with the reason why it did not use bubblewrap. With `backend = "landlock"` it says nothing.
 
 A backend is chosen by *running it once* (a few milliseconds, cached): "works here" includes a
 helper that can start, user namespaces that are allowed, overlayfs in a user namespace and
@@ -480,7 +481,12 @@ covers it minus the protected ones (`crates/tools/src/sandbox.rs`).
 * **A program cannot create entries directly in a directory that holds a protected entry**,
   above all the project root: `touch new-file` in the root fails. When a program fails with a
   permission error the result has a `sandbox_hint` saying to create the directory once with
-  `tools.fs.write` (for example `target/.keep`), which is not sandboxed.
+  `tools.fs.write` (for example `target/.keep`), which is not sandboxed. A program cannot remove
+  entries there either; after a refused removal the hint names `tools.fs.remove`.
+* **`.git` is read-only for programs, with bubblewrap as well**: `git status` and `git diff` work, `git add`,
+  `git commit` and `git merge` do not. In both backends the `sandbox_hint` then says to leave the changes in the
+  working tree. A hint is read from the program's error output, so a program that does not name the path or
+  hides the error gets another hint or none.
 * **Protected paths are searched too.** The scan starts from what git says about every write root, including repositories *above* it (a nested repo at `packages/app` with `core.hooksPath` inside a root `packages/app/work`), and a write root that is itself a protected path is not granted. The walk descends into git-configured directories only to find planted protected names (nothing there is granted), and the repeated walk keeps the names of the first.
 * **Protected entries beside new ones (global config lookup).** Landlock refuses creating new entries directly in a directory next to protected entries (the lookup chain of the global config file): it can only deny a right for a whole directory. An explicitly granted descendant of a directory that is protected only for traversal stays writable on both backends; lookup integrity does not depend on it. This holds also when a larger grant encloses it (`["area", "area/transit/out"]`): the nested root is kept. Protection beats a nested grant: a nested root is dropped, as it was before it was kept, when something else is protected at it, above it or between it and the enclosing root (a git hooks directory that a repository beside it names, say); protected paths strictly below a kept root stay read-only. With bubblewrap a protected change that no read-only mount stops (a new `ader.toml`) is rejected when the staged changes are checked after the call, all or none, against everything the scan found protected; with Landlock the operation itself is refused (or, for a created protected name, removed after the call) and what the program did before it stays. With bubblewrap, a `mv` of a protected source can fail after the copy to a permitted destination was made (a move across the overlay is copy then remove); the source stays intact and a copy may be left at the destination.
 * **A program can create a protected name** (`sub/.git`, `sub/ader.toml`) in a directory that

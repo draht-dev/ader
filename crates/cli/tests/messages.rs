@@ -1,0 +1,156 @@
+//! What ader says to somebody who does not know it yet: a message names what is wrong (the path, the variable, the
+//! provider, the number) and never a credential. No network.
+
+mod common;
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::process::{Command, Output, Stdio};
+use std::thread;
+
+use ader_config::SandboxBackend;
+use common::{each_backend, host, landlock_problem, sh, Fixture};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+const KEY: &str = "sk-test-key-123456";
+
+/// Status, headers and body.
+type Reply = (u16, &'static str, String);
+
+/// Answers one request per reply.
+fn mock(replies: Vec<Reply>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for (status, headers, body) in replies {
+            let Ok((mut conn, _)) = listener.accept() else { return };
+            let mut reader = BufReader::new(conn.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            let head = format!("HTTP/1.1 {status} X\r\nconnection: close\r\n{headers}\r\n\r\n");
+            let _ = conn.write_all(head.as_bytes()).and_then(|()| conn.write_all(body.as_bytes()));
+        }
+    });
+    url
+}
+
+/// An answer: text, or one script per entry of `scripts`.
+fn answer(scripts: &[&str]) -> Reply {
+    let mut events = vec![json!({"type": "message_start", "message": {"id": "m", "model": "x",
+        "usage": {"input_tokens": 5, "output_tokens": 1}}})];
+    for (index, code) in scripts.iter().enumerate() {
+        events.extend([
+            json!({"type": "content_block_start", "index": index, "content_block":
+                {"type": "tool_use", "id": format!("toolu_{index}"), "name": "codemode", "input": {}}}),
+            json!({"type": "content_block_delta", "index": index, "delta":
+                {"type": "input_json_delta", "partial_json": json!({"code": code}).to_string()}}),
+            json!({"type": "content_block_stop", "index": index}),
+        ]);
+    }
+    if scripts.is_empty() {
+        events.push(json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "ok"}}));
+        events.push(json!({"type": "content_block_stop", "index": 0}));
+    }
+    let stop = if scripts.is_empty() { "end_turn" } else { "tool_use" };
+    events.push(
+        json!({"type": "message_delta", "delta": {"stop_reason": stop}, "usage": {"output_tokens": 2}}),
+    );
+    events.push(json!({"type": "message_stop"}));
+    let body = events.iter().map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()));
+    (200, "content-type: text/event-stream", body.collect())
+}
+
+/// ader in a project of its own, with a home of its own and no variables but the ones given.
+fn ader(dir: &TempDir, env: &[(&str, &str)], args: &[&str]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ader"));
+    cmd.current_dir(dir.path()).env_clear().env("PATH", std::env::var_os("PATH").unwrap_or_default());
+    cmd.env("HOME", dir.path().join("home")).envs(env.iter().copied()).args(args);
+    cmd.stdin(Stdio::null()).output().unwrap()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn events(out: &Output, kind: &str) -> Vec<Value> {
+    let text = String::from_utf8(out.stdout.clone()).unwrap();
+    let all = text.lines().map(|l| serde_json::from_str::<Value>(l).unwrap());
+    all.filter(|e| e["type"] == kind).collect()
+}
+
+fn assert_names(text: &str, names: &[&str]) {
+    for name in names {
+        assert!(text.contains(name), "`{name}` is missing: {text}");
+    }
+}
+
+#[test]
+fn landlock_in_place_of_bubblewrap_is_said_once_with_the_reason() {
+    if let Some(why) = landlock_problem() {
+        eprintln!("SKIPPED: {why}");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let global = dir.path().join("home/.config/ader");
+    fs::create_dir_all(&global).unwrap();
+    fs::write(global.join("ader.toml"), "[sandbox]\nbwrap_path = \"/nonexistent/bwrap\"\n").unwrap();
+    let run = |project: &str, mode: &str| {
+        fs::write(dir.path().join("ader.toml"), project).unwrap();
+        let exec = "await tools.exec({cmd: 'true'}); await tools.exec({cmd: 'true'})";
+        let url = mock(vec![answer(&["return 1"]), answer(&[exec, exec]), answer(&[])]);
+        let out = ader(
+            &dir,
+            &[("ANTHROPIC_API_KEY", KEY), ("ANTHROPIC_BASE_URL", &url)],
+            &["--mode", mode, "-p", "t"],
+        );
+        assert!(out.status.success(), "{}", stderr(&out));
+        out
+    };
+    let said = |out: &Output| -> Vec<String> {
+        stderr(out).lines().filter(|l| l.contains("Landlock")).map(str::to_owned).collect()
+    };
+    let auto = "[allow]\nexec = [\"true\"]\n";
+    let lines = said(&run(auto, "text"));
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_names(&lines[0], &["/nonexistent/bwrap", "docs/sandbox.md"]);
+
+    let out = run(auto, "json");
+    let warnings = events(&out, "warning");
+    assert_eq!((warnings.len(), said(&out).len()), (1, 1), "{warnings:?}");
+    assert_names(warnings[0]["message"].as_str().unwrap(), &["Landlock", "/nonexistent/bwrap"]);
+
+    // Who asked for Landlock is told nothing.
+    let chosen = said(&run(&format!("{auto}[sandbox]\nbackend = \"landlock\"\n"), "text"));
+    assert_eq!(chosen, Vec::<String>::new());
+}
+
+#[test]
+fn a_refused_write_in_git_says_so_and_a_refused_removal_names_the_tool_that_removes() {
+    each_backend(|backend| {
+        let f = Fixture::new();
+        let h = host(f.root(), backend, |_| {});
+        let hint = |script: &str| sh(&h, script)["sandbox_hint"].as_str().unwrap_or_default().to_owned();
+        let git = hint("echo x > .git/index.lock");
+        assert!(git.contains("`.git`") && !git.contains("tools.fs"), "{backend:?}: {git}");
+        // A folder with a similar name is no repository.
+        assert!(!hint("echo '/x/.gitignore: Permission denied' >&2; exit 1").contains("`.git`"));
+        assert_eq!(hint("echo '.git/x: Permission denied' >&2"), "", "it succeeded");
+        if backend == SandboxBackend::Landlock {
+            let remove = hint("rm notes.txt");
+            assert!(remove.contains("tools.fs.remove") && !remove.contains("tools.fs.write"), "{remove}");
+            assert_names(&hint("mkdir dist"), &["tools.fs.write"]);
+        }
+    });
+}
+
