@@ -9,6 +9,7 @@
 mod args;
 #[cfg(test)]
 mod budget_tests;
+mod bwrap_advice;
 mod catalog;
 mod code;
 mod deny;
@@ -59,6 +60,7 @@ use ader_hooks::{BudgetUse, Call, HostCall, Pipeline, Prepared, Redactor, TaskBu
 use serde_json::Value;
 
 use crate::args::Spec;
+use crate::bwrap_advice::BwrapAdvice;
 use crate::deny::Deny;
 use crate::discovery::fit_answer;
 use crate::exec::{ExecEnv, Program};
@@ -279,6 +281,7 @@ impl ToolHost {
                     dirs,
                 )
                 .with_net(net.is_open(), config.net_emptied)
+                .with_advice(BwrapAdvice::new(config.global_file.as_deref(), search_path))
                 .with_toolchains(toolchains),
             ),
             net,

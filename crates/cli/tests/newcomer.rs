@@ -1,5 +1,5 @@
-//! What a second newcomer stumbled over (draht-dev/ader#64): programs without a network and a repository around
-//! the project. No network is needed: the programs here only say that there is none.
+//! What a second newcomer stumbled over (draht-dev/ader#64): programs without a network, a repository around the
+//! project, and a `bwrap` ader cannot use. No network is needed: the programs here only say that there is none.
 
 mod common;
 
@@ -13,7 +13,9 @@ use ader_config::{Config, SandboxBackend};
 use ader_engine::CallContext;
 use ader_hooks::Redactor;
 use ader_tools::{ServiceProgram, ToolHost};
-use common::{call, code, each_backend, on_path, sh, tool_host, Fixture};
+use common::{
+    call, code, each_backend, landlock_problem, on_path, sh, task, tool_host, working_backends, Fixture,
+};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
@@ -203,4 +205,50 @@ fn a_repository_that_git_cannot_see_is_named_with_the_lines_that_open_it() {
         fs::remove_file(m.at("elsewhere/app/.git")).unwrap();
         assert!(code(&r) != 0 && !hint(&r).contains("repo/.git"), "{backend:?}: {r}");
     });
+}
+
+/// The message comes from the real binary, because it looks its global file up in the environment.
+#[test]
+fn a_wrong_bwrap_path_is_to_be_corrected_in_the_file_that_sets_it() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (default, other) = (root.join("home/.config/ader"), root.join("other"));
+    fs::create_dir_all(root.join("p")).unwrap();
+    fs::write(root.join("p/ader.toml"), "[allow]\nexec = [\"true\"]\n").unwrap();
+    // What the refused script saw, or the warning.
+    let run = |place: &Path, backend: &str| {
+        fs::create_dir_all(place).unwrap();
+        let global = format!("[sandbox]\nbackend = \"{backend}\"\nbwrap_path = \"/nonexistent/bwrap\"\n");
+        fs::write(place.join("ader.toml"), global).unwrap();
+        let script = "try { await tools.exec({ cmd: 'true' }) } \
+                      catch (e) { await tools.fs.write({ path: 'said', content: e.message + '\\n' + e.hint }) }";
+        let out = task::run(&root.join("p"), place, &[script], |c| {
+            c.env("HOME", root.join("home"));
+            if place == default {
+                c.env_remove("ADER_CONFIG_HOME");
+            }
+        });
+        assert!(out.status.success(), "{out:?}");
+        let warning =
+            task::events(&out, "warning").first().map(|w| w["message"].as_str().unwrap().to_owned());
+        warning.unwrap_or_else(|| fs::read_to_string(root.join("p/said")).unwrap())
+    };
+    for (place, file) in [
+        (&default, "~/.config/ader/ader.toml".to_owned()),
+        (&other, format!("{}/ader.toml", other.display())),
+    ] {
+        let refused = run(place, "bwrap");
+        let (message, hint) = refused.split_once('\n').unwrap();
+        assert!(message.contains("/nonexistent/bwrap"), "{message}");
+        let correct = hint.find("`bwrap_path`").unwrap_or_else(|| panic!("{hint}"));
+        assert!(correct < hint.find("\"off\"").unwrap(), "{hint}");
+        assert!(hint.contains(&file), "no {file} in {hint}");
+        if landlock_problem().is_none() {
+            let warning = run(place, "auto");
+            for part in ["/nonexistent/bwrap", "`bwrap_path`", &file] {
+                assert!(warning.contains(part), "no {part} in {warning}");
+            }
+        }
+    }
+    assert!(!working_backends().is_empty() || landlock_problem().is_some());
 }
