@@ -17,8 +17,11 @@ use crate::params::{self, Mirror};
 use crate::rpc::{complete, list_tools, Fail, Limit, Reply};
 use crate::stdio::Stdio;
 
-/// How long starting a server, or listing its tools, may take. A call of a tool has the time of its script.
-const SETUP_WAIT: Duration = Duration::from_secs(20);
+/// How long starting and greeting a server may take: `npx -y` downloads it first. A call of a tool has the time
+/// of its script.
+const START_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
+/// How long listing its tools may take after that.
+const LIST_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
 /// Tools left out that a namespace names, with the reason.
 const NAMED_LEFT_OUT: usize = 5;
 
@@ -80,7 +83,7 @@ impl Server {
         let mut server = match running {
             Some(server) => server,
             None => {
-                let setup = limit.at_most(Instant::now() + SETUP_WAIT);
+                let setup = limit.at_most(Instant::now() + START_WAIT);
                 let server = Stdio::open(program, launcher, slot.legacy, setup)?;
                 slot.legacy = server.is_legacy();
                 server
@@ -102,14 +105,16 @@ impl Server {
     fn list(&self, limit: Limit) -> Result<Listing, Fail> {
         let (tools, greeting) = match &self.connection {
             Connection::Stdio { .. } => self.with_program(limit, |server| {
-                let setup = limit.at_most(Instant::now() + SETUP_WAIT);
-                let tools = list_tools(|params| server.request("tools/list", params, setup))?;
-                Ok((tools, server.greeting.clone()))
+                let greeting = server.greeting.clone();
+                let limit = limit.at_most(Instant::now() + LIST_WAIT);
+                let tools = list_tools(&greeting, |params| server.request("tools/list", params, limit))?;
+                Ok((tools, greeting))
             })?,
             Connection::Http { http, .. } => {
-                let setup = limit.at_most(Instant::now() + SETUP_WAIT);
-                let greeting = http.session(setup)?.greeting.clone();
-                (list_tools(|params| http.request("tools/list", params, &Vec::new(), setup))?, greeting)
+                let greeting = http.session(limit.at_most(Instant::now() + START_WAIT))?.greeting.clone();
+                let limit = limit.at_most(Instant::now() + LIST_WAIT);
+                let ask = |params| http.request("tools/list", params, &Vec::new(), limit);
+                (list_tools(&greeting, ask)?, greeting)
             }
         };
         let mut left_out = Vec::new();
@@ -135,6 +140,9 @@ impl Server {
             *mirrors.lock().unwrap_or_else(PoisonError::into_inner) = mirrored;
         }
         let mut instructions = String::new();
+        if tools.is_empty() {
+            instructions = "This server has no tools. ".to_owned();
+        }
         if !left_out.is_empty() {
             let more = left_out.len().saturating_sub(NAMED_LEFT_OUT);
             left_out.truncate(NAMED_LEFT_OUT);
@@ -346,5 +354,46 @@ impl ToolProvider for McpProvider {
 
     fn list_access(&self, namespace: &[String]) -> ProjectAccess {
         self.access(namespace)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use super::*;
+    use crate::test_server::{self, greeting, result, Answer};
+
+    /// Greeting a server and listing its tools each have their time, over HTTP as over stdio (here both
+    /// have two seconds).
+    #[test]
+    fn a_slow_greeting_takes_no_time_from_the_listing() {
+        let list = |greets: Duration, lists: Duration| {
+            let slow = test_server::Server::start(move |request| match request.method() {
+                "server/discover" => {
+                    thread::sleep(greets);
+                    Answer::json(200, &result(request, &greeting()))
+                }
+                _ => {
+                    thread::sleep(lists);
+                    Answer::json(200, &result(request, &json!({"tools": []})))
+                }
+            });
+            let http = Http::new(slow.url.clone(), Vec::new());
+            let connection = Connection::Http { http, mirrors: Mutex::default() };
+            let server = Server { name: "docs".into(), namespace: "docs".into(), connection };
+            let cancel = AtomicBool::new(false);
+            let ctx = CallContext::new(Instant::now() + Duration::from_secs(60), &cancel);
+            server.list(Limit { until: ctx.deadline, ctx: &ctx }).map(|_| ())
+        };
+        let (short, long) = (Duration::from_millis(1300), Duration::from_millis(2600));
+        thread::scope(|scope| {
+            let both = scope.spawn(|| list(short, short));
+            let greeting = scope.spawn(|| list(long, Duration::ZERO));
+            let listing = scope.spawn(|| list(Duration::ZERO, long));
+            assert_eq!(both.join().unwrap(), Ok(()));
+            assert_eq!(greeting.join().unwrap(), Err(Fail::Deadline));
+            assert_eq!(listing.join().unwrap(), Err(Fail::Deadline));
+        });
     }
 }

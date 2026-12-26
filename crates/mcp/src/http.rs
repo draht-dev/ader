@@ -2,8 +2,9 @@
 //! event stream.
 //!
 //! A request runs on a thread of its own, like those to a model provider, so that a cancel is seen
-//! while it blocks. That thread ends with the time given for the request at the latest. Redirects are
-//! never followed: they would carry the configured headers to a place nobody chose.
+//! while it blocks. A request that is given up closes its connection under that thread, which tells the
+//! server that nobody waits any more. Redirects are never followed: they would carry the configured
+//! headers to a place nobody chose.
 
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,6 +25,10 @@ const CANCEL_POLL: Duration = Duration::from_millis(25);
 /// What is read of an error's body, to find a JSON-RPC error in it.
 const ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_SESSION_ID_BYTES: usize = 4096;
+/// An event stream should end with the answer. How long that may take for its connection to be used again.
+const STREAM_END_WAIT: Duration = Duration::from_millis(50);
+/// How long telling a server of a cancel may take. Nobody waits for it.
+const NOTICE_WAIT: Duration = Duration::from_secs(2);
 
 type Headers = Vec<(String, String)>;
 
@@ -31,7 +36,9 @@ pub(crate) struct Http {
     url: String,
     /// The configured headers.
     headers: Headers,
-    agent: ureq::Agent,
+    /// Clients that no exchange uses, with their open connections. An exchange has one for itself: a client can
+    /// only close all its connections at once, and calls run at the same time.
+    idle: Mutex<Vec<ureq::Agent>>,
     session: Mutex<Option<Arc<Session>>>,
     last_id: AtomicU64,
 }
@@ -46,7 +53,7 @@ pub(crate) struct Session {
 
 impl Http {
     pub fn new(url: String, headers: Headers) -> Self {
-        Self { url, headers, agent: http_agent(), session: Mutex::new(None), last_id: AtomicU64::new(0) }
+        Self { url, headers, idle: Mutex::default(), session: Mutex::new(None), last_id: AtomicU64::new(0) }
     }
 
     /// The session, opened if there is none. Calls that need it at the same time wait for each other
@@ -92,11 +99,11 @@ impl Http {
         let opening = Session { era: Era::Opening, greeting: Greeting::default(), id: None };
         let (reply, id) = self.exchange(&opening, "initialize", initialize_params(), Vec::new(), limit)?;
         let (era, greeting) = initialized(reply)?;
+        let id = id.map(session_id).transpose()?;
         let session = Session { era, greeting, id };
         let done = message(&session.era, None, "notifications/initialized", Map::new())?;
         let answer = self.post(&session, "notifications/initialized", done, Vec::new(), limit)?;
-        // Its body says nothing.
-        drop(answer);
+        answer.finish();
         Ok(session)
     }
 
@@ -121,7 +128,7 @@ impl Http {
         }
     }
 
-    /// One request and its answer, with the session id that came along.
+    /// One request and its answer, with the session id that came along, as it was sent.
     fn exchange(
         &self,
         session: &Session,
@@ -129,24 +136,39 @@ impl Http {
         params: Map<String, Value>,
         extra: Headers,
         limit: Limit,
-    ) -> Result<(Reply, Option<String>), Fail> {
+    ) -> Result<(Reply, Option<Vec<u8>>), Fail> {
         let id = self.last_id.fetch_add(1, Ordering::Relaxed) + 1;
         let body = message(&session.era, Some(id), method, params)?;
-        let mut answer = self.post(session, method, body, extra, limit)?;
-        let session_id = answer.head.session.take();
-        Ok((answer.reply(id, limit)?, session_id))
+        let exchange = || {
+            let mut answer = self.post(session, method, body, extra, limit)?;
+            let session_id = answer.head.session.take();
+            Ok((answer.reply(id, limit)?, session_id))
+        };
+        let result = exchange();
+        if let Err(Fail::Cancelled | Fail::Deadline) = result {
+            self.tell_cancelled(session, id);
+        }
+        result
     }
 
-    /// Sends one message. An error status is an error, with the JSON-RPC error its body may hold.
-    fn post(
-        &self,
-        session: &Session,
-        method: &str,
-        body: Vec<u8>,
-        extra: Headers,
-        limit: Limit,
-    ) -> Result<Answer, Fail> {
-        limit.check()?;
+    /// In the older protocol the end of a connection does not cancel a request, so the server is told, as well
+    /// as that works, on a thread nobody waits for.
+    fn tell_cancelled(&self, session: &Session, id: u64) {
+        let Era::Legacy(_) = session.era else { return };
+        let mut params = Map::new();
+        params.insert("requestId".into(), id.into());
+        params.insert("reason".into(), "the task was cancelled or ran out of time".into());
+        let method = "notifications/cancelled";
+        let Ok(body) = message(&session.era, None, method, params) else { return };
+        let (url, headers) = (self.url.clone(), self.headers_for(session, method, Vec::new()));
+        let _ = thread::Builder::new().name("ader-mcp-cancel".into()).spawn(move || {
+            // The answer says nothing.
+            let (tx, _) = mpsc::sync_channel(1);
+            transfer(&http_agent(), &url, &headers, &body, Instant::now() + NOTICE_WAIT, &tx);
+        });
+    }
+
+    fn headers_for(&self, session: &Session, method: &str, extra: Headers) -> Headers {
         let mut headers = self.headers.clone();
         headers.push(("Content-Type".into(), "application/json".into()));
         headers.push(("Accept".into(), "application/json, text/event-stream".into()));
@@ -162,8 +184,21 @@ impl Http {
         if let Some(id) = &session.id {
             headers.push(("Mcp-Session-Id".into(), id.clone()));
         }
-        let until = limit.until.min(limit.ctx.deadline);
-        let answer = send(self.agent.clone(), self.url.clone(), headers, body, until, limit)?;
+        headers
+    }
+
+    /// Sends one message. An error status is an error, with the JSON-RPC error its body may hold.
+    fn post(
+        &self,
+        session: &Session,
+        method: &str,
+        body: Vec<u8>,
+        extra: Headers,
+        limit: Limit,
+    ) -> Result<Answer<'_>, Fail> {
+        limit.check()?;
+        let headers = self.headers_for(session, method, extra);
+        let mut answer = self.send(headers, body, limit)?;
         let status = answer.head.status;
         if (200..300).contains(&status) {
             return Ok(answer);
@@ -179,6 +214,57 @@ impl Http {
         });
         Err(Fail::Http { status, rpc })
     }
+
+    fn send(&self, headers: Headers, body: Vec<u8>, limit: Limit) -> Result<Answer<'_>, Fail> {
+        let idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner).pop();
+        let agent = idle.unwrap_or_else(http_agent);
+        let line = Line { http: self, agent: Some(agent.clone()) };
+        let (url, until) = (self.url.clone(), limit.until.min(limit.ctx.deadline));
+        // A small bound: who reads slowly slows the server down and fills no memory.
+        let (tx, rest) = mpsc::sync_channel(4);
+        thread::Builder::new()
+            .name("ader-mcp-request".into())
+            .spawn(move || transfer(&agent, &url, &headers, &body, until, &tx))
+            .map_err(|e| Fail::Network(format!("cannot start the request: {e}")))?;
+        match receive(&rest, limit)? {
+            Item::Head(head) => Ok(Answer { head, rest, line }),
+            Item::Failed(e) => Err(e),
+            Item::Bytes(_) => Err(Fail::protocol("a body came before the response")),
+        }
+    }
+}
+
+/// The client of one exchange. If the answer did not come to its end, it is shut down: that ends a blocked
+/// read or write of the request thread and closes the connection.
+struct Line<'a> {
+    http: &'a Http,
+    agent: Option<ureq::Agent>,
+}
+
+impl Line<'_> {
+    /// The answer is complete, so the connection can carry the next one.
+    fn keep(&mut self) {
+        if let Some(agent) = self.agent.take() {
+            self.http.idle.lock().unwrap_or_else(PoisonError::into_inner).push(agent);
+        }
+    }
+}
+
+impl Drop for Line<'_> {
+    fn drop(&mut self) {
+        if let Some(agent) = self.agent.take() {
+            agent.shutdown();
+        }
+    }
+}
+
+/// Dropped in silence, an id that cannot be sent back would make the server ask for one.
+fn session_id(sent: Vec<u8>) -> Result<String, Fail> {
+    if sent.len() > MAX_SESSION_ID_BYTES {
+        return Err(Fail::protocol(format!("its session id is longer than {MAX_SESSION_ID_BYTES} bytes")));
+    }
+    let id = String::from_utf8(sent).ok().filter(|id| id.bytes().all(|b| b.is_ascii_graphic()));
+    id.ok_or_else(|| Fail::protocol("its session id has characters that are not allowed there"))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -191,7 +277,7 @@ enum Kind {
 struct Head {
     status: u16,
     kind: Kind,
-    session: Option<String>,
+    session: Option<Vec<u8>>,
 }
 
 enum Item {
@@ -201,14 +287,15 @@ enum Item {
     Failed(Fail),
 }
 
-struct Answer {
+struct Answer<'a> {
     head: Head,
     rest: Receiver<Item>,
+    line: Line<'a>,
 }
 
-impl Answer {
+impl Answer<'_> {
     /// The answer to request `id`. Whatever else comes with it is passed over.
-    fn reply(&self, id: u64, limit: Limit) -> Result<Reply, Fail> {
+    fn reply(mut self, id: u64, limit: Limit) -> Result<Reply, Fail> {
         let find = |text: &[u8]| {
             parse(text).into_iter().flatten().find_map(|m| match m {
                 Incoming::Reply(None, reply) => Some(reply),
@@ -224,10 +311,11 @@ impl Answer {
                 loop {
                     while let Some(data) = events.next_event().map_err(Fail::Protocol)? {
                         if let Some(reply) = find(data.as_bytes()) {
+                            self.finish();
                             return Ok(reply);
                         }
                     }
-                    let bytes = next(&self.rest, limit)?;
+                    let bytes = self.next(limit)?;
                     if bytes.is_empty() {
                         return Err(Fail::protocol("its event stream ended without the answer"));
                     }
@@ -239,10 +327,10 @@ impl Answer {
     }
 
     /// The whole body; more than `most` bytes are an error.
-    fn body(&self, most: usize, limit: Limit) -> Result<Vec<u8>, Fail> {
+    fn body(&mut self, most: usize, limit: Limit) -> Result<Vec<u8>, Fail> {
         let mut body = Vec::new();
         loop {
-            let bytes = next(&self.rest, limit)?;
+            let bytes = self.next(limit)?;
             if bytes.is_empty() {
                 return Ok(body);
             }
@@ -252,14 +340,31 @@ impl Answer {
             }
         }
     }
-}
 
-/// The next piece of a body.
-fn next(rest: &Receiver<Item>, limit: Limit) -> Result<Vec<u8>, Fail> {
-    match receive(rest, limit)? {
-        Item::Bytes(bytes) => Ok(bytes),
-        Item::Failed(e) => Err(e),
-        Item::Head(_) => Err(Fail::protocol("it sent a second response")),
+    /// The next piece of the body, empty at its end.
+    fn next(&mut self, limit: Limit) -> Result<Vec<u8>, Fail> {
+        match receive(&self.rest, limit)? {
+            Item::Bytes(bytes) => {
+                if bytes.is_empty() {
+                    self.line.keep();
+                }
+                Ok(bytes)
+            }
+            Item::Failed(e) => Err(e),
+            Item::Head(_) => Err(Fail::protocol("it sent a second response")),
+        }
+    }
+
+    /// What still comes is of no interest. If the end does, the connection stays open.
+    fn finish(mut self) {
+        let until = Instant::now() + STREAM_END_WAIT;
+        while let Ok(Item::Bytes(bytes)) =
+            self.rest.recv_timeout(until.saturating_duration_since(Instant::now()))
+        {
+            if bytes.is_empty() {
+                return self.line.keep();
+            }
+        }
     }
 }
 
@@ -273,27 +378,6 @@ fn receive(rest: &Receiver<Item>, limit: Limit) -> Result<Item, Fail> {
                 return Err(Fail::Network("the request thread stopped".into()));
             }
         }
-    }
-}
-
-fn send(
-    agent: ureq::Agent,
-    url: String,
-    headers: Headers,
-    body: Vec<u8>,
-    until: Instant,
-    limit: Limit,
-) -> Result<Answer, Fail> {
-    // A small bound: who reads slowly slows the server down and fills no memory.
-    let (tx, rest) = mpsc::sync_channel(4);
-    thread::Builder::new()
-        .name("ader-mcp-request".into())
-        .spawn(move || transfer(&agent, &url, &headers, &body, until, &tx))
-        .map_err(|e| Fail::Network(format!("cannot start the request: {e}")))?;
-    match receive(&rest, limit)? {
-        Item::Head(head) => Ok(Answer { head, rest }),
-        Item::Failed(e) => Err(e),
-        Item::Bytes(_) => Err(Fail::protocol("a body came before the response")),
     }
 }
 
@@ -335,9 +419,8 @@ fn transfer(
         Some(t) if t.eq_ignore_ascii_case("text/event-stream") => Kind::Events,
         _ => Kind::Other,
     };
-    let session = text("mcp-session-id")
-        .filter(|id| !id.is_empty() && id.len() <= MAX_SESSION_ID_BYTES)
-        .map(str::to_owned);
+    let session = response.headers().get("mcp-session-id").map(|id| id.as_bytes().to_vec());
+    let session = session.filter(|id| !id.is_empty());
     let head = Head { status: response.status().as_u16(), kind, session };
     if tx.send(Item::Head(head)).is_err() {
         return;

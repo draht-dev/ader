@@ -316,17 +316,20 @@ fn a_redirect_is_refused_and_not_followed() {
     assert!(other.seen().is_empty());
 }
 
+fn soon(what: &str, done: impl Fn() -> bool) {
+    let until = Instant::now() + Duration::from_secs(5);
+    while !done() {
+        assert!(Instant::now() < until, "not in time: {what}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// A server that never answers holds the call until the time is over or the task is cancelled, and
-/// not longer.
+/// not longer. It is told by the end of the connection, which is how a call is cancelled.
 #[test]
 fn a_hanging_server_ends_with_the_deadline_or_a_cancel() {
-    let hangs: [fn() -> Answer; 2] = [
-        || Answer::events(&[json!({"jsonrpc": "2.0", "method": "x"})]).hanging(),
-        || {
-            thread::sleep(Duration::from_secs(20));
-            Answer::status(200)
-        },
-    ];
+    let hangs: [fn() -> Answer; 2] =
+        [|| Answer::events(&[json!({"jsonrpc": "2.0", "method": "x"})]).hanging(), Answer::silence];
     for hang in hangs {
         let server = Server::start(move |request| match request.method() {
             "server/discover" => Answer::json(200, &result(request, &greeting())),
@@ -340,6 +343,8 @@ fn a_hanging_server_ends_with_the_deadline_or_a_cancel() {
         let ctx = CallContext::new(started + Duration::from_millis(400), &cancel);
         let e = s.host.call("docs.search", json!({"q": "x"}), &ctx).unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(5), "{:?}: {e:?}", started.elapsed());
+        assert_eq!(field(&e, "kind"), "timeout", "{e:?}");
+        soon("the end of the connection after the deadline", || server.left() == 1);
 
         let started = Instant::now();
         let e = thread::scope(|scope| {
@@ -351,7 +356,139 @@ fn a_hanging_server_ends_with_the_deadline_or_a_cancel() {
             s.host.call("docs.search", json!({"q": "x"}), &ctx).unwrap_err()
         });
         assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
-        assert!(e.message.contains("cancel"), "{e:?}");
+        assert_eq!(field(&e, "kind"), "cancelled", "{e:?}");
+        soon("the end of the connection after the cancel", || server.left() == 2);
+    }
+}
+
+/// In a session that began with `initialize` the end of a connection means nothing, so the server is
+/// told. Whether it listens does not hold the cancel up.
+#[test]
+fn a_server_of_the_older_protocol_is_told_of_a_cancel() {
+    let server = Server::start(|request| match request.method() {
+        "server/discover" => Answer::status(400),
+        "initialize" => {
+            let hello = json!({"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}});
+            Answer::json(200, &result(request, &hello)).header("Mcp-Session-Id", "s-1")
+        }
+        "notifications/initialized" => Answer::status(202),
+        "tools/list" => Answer::json(200, &result(request, &json!({"tools": [tool("search")]}))),
+        _ => Answer::silence(),
+    });
+    let s = docs(&server);
+    s.api("docs");
+    let cancel = AtomicBool::new(false);
+    for by_cancel in [true, false] {
+        let before = server.seen().len();
+        let started = Instant::now();
+        let e = thread::scope(|scope| {
+            cancel.store(false, Ordering::SeqCst);
+            if by_cancel {
+                scope.spawn(|| {
+                    soon("the call", || server.methods().last().is_some_and(|m| m == "tools/call"));
+                    cancel.store(true, Ordering::SeqCst);
+                });
+            }
+            let time = Duration::from_millis(if by_cancel { 30_000 } else { 400 });
+            s.host
+                .call("docs.search", json!({"q": "x"}), &CallContext::new(started + time, &cancel))
+                .unwrap_err()
+        });
+        assert_eq!(field(&e, "kind"), if by_cancel { "cancelled" } else { "timeout" });
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        soon("the notification", || server.seen().len() == before + 2);
+        let [call, note] = &server.seen()[before..] else { unreachable!() };
+        assert_eq!((call.method(), note.method()), ("tools/call", "notifications/cancelled"));
+        assert_eq!(note.body["params"]["requestId"], call.body["id"]);
+        assert_eq!((&note.body["id"], note.header("mcp-session-id")), (&Value::Null, Some("s-1")));
+        assert_eq!(note.header("authorization"), Some(format!("Bearer {TOKEN}").as_str()));
+    }
+}
+
+/// A call that is given up takes no other with it, and a connection whose answer came whole is used again.
+#[test]
+fn connections_are_kept_and_end_one_by_one() {
+    let given_up = Arc::new(AtomicBool::new(false));
+    let waits = given_up.clone();
+    let server = Server::keeping(move |request| match request.method() {
+        "server/discover" => Answer::json(200, &result(request, &greeting())),
+        "tools/list" => Answer::events(&[result(request, &json!({"tools": [tool("search")]}))]),
+        _ if request.body["params"]["arguments"]["q"] == "page" => {
+            Answer::body(200, "text/html", "<p>hi</p>").hanging()
+        }
+        _ if request.body["params"]["arguments"]["q"] == "slow" => {
+            soon("the other call", || waits.load(Ordering::SeqCst));
+            Answer::events(&[result(request, &text("slow"))])
+        }
+        _ => Answer::json(200, &result(request, &text("quick"))),
+    });
+    let s = docs(&server);
+    for _ in 0..3 {
+        assert_eq!(s.call("docs.search", json!({"q": "x"})).unwrap(), json!({"text": "quick"}));
+    }
+    assert_eq!(server.connections(), 1);
+    thread::scope(|scope| {
+        let slow = scope.spawn(|| s.call("docs.search", json!({"q": "slow"})));
+        soon("the slow call", || server.seen().len() == 6);
+        let e = s.call("docs.search", json!({"q": "page"})).unwrap_err();
+        assert_eq!(field(&e, "kind"), "protocol", "{e:?}");
+        soon("the end of the connection", || server.left() == 1);
+        given_up.store(true, Ordering::SeqCst);
+        assert_eq!(slow.join().unwrap().unwrap(), json!({"text": "slow"}));
+    });
+    assert_eq!(s.call("docs.search", json!({"q": "x"})).unwrap(), json!({"text": "quick"}));
+    assert_eq!(server.connections(), 2, "the slow call's connection is still good");
+}
+
+/// Dropped in silence, it would come back as a server that asks for a session.
+#[test]
+fn a_session_id_that_cannot_be_used_is_an_error() {
+    for id in ["x".repeat(4097), "s-\u{fc}".to_owned()] {
+        let shown = id.clone();
+        let server = Server::start(move |request| match request.method() {
+            "server/discover" => Answer::status(400),
+            "initialize" => {
+                let hello = json!({"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}});
+                Answer::json(200, &result(request, &hello)).header("Mcp-Session-Id", &id)
+            }
+            _ => Answer::status(400),
+        });
+        let e = docs(&server).call("docs.search", json!({"q": "x"})).unwrap_err();
+        assert_eq!(field(&e, "kind"), "protocol", "{e:?}");
+        assert!(e.message.contains("session id") && !e.message.contains(&shown), "{e:?}");
+    }
+}
+
+/// A server need not have tools. One that says so is not asked for them, and one that does not know the
+/// question has none either.
+#[test]
+fn a_server_without_tools_has_an_empty_listing_that_says_so() {
+    type List = fn(&Request) -> Answer;
+    let unknown: [List; 2] = [
+        |r| Answer::json(200, &error(r, -32601, "Method not found")),
+        |r| Answer::json(404, &error(r, -32601, "Method not found")),
+    ];
+    for modern in [true, false] {
+        for (capabilities, asked, list) in [
+            (json!({"resources": {}}), false, unknown[0]),
+            (json!({"tools": {}}), true, unknown[0]),
+            (json!({"tools": {}}), true, unknown[1]),
+        ] {
+            let hello = json!({"supportedVersions": ["2026-07-28"], "protocolVersion": "2025-06-18",
+                "capabilities": capabilities, "instructions": "Only pages."});
+            let server = Server::start(move |request| match request.method() {
+                "server/discover" if !modern => Answer::status(400),
+                "server/discover" | "initialize" => Answer::json(200, &result(request, &hello)),
+                "notifications/initialized" => Answer::status(202),
+                _ => list(request),
+            });
+            let s = docs(&server);
+            let shown = s.api("docs");
+            assert!(shown.contains("no tools") && shown.contains("Only pages."), "{shown}");
+            assert_eq!(server.methods().contains(&"tools/list".to_owned()), asked, "{:?}", server.methods());
+            let e = s.call("docs.search", json!({})).unwrap_err();
+            assert!(e.message.contains("unknown host function"), "{e:?}");
+        }
     }
 }
 

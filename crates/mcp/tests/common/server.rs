@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -36,11 +37,13 @@ pub struct Answer {
     pub pieces: Vec<Vec<u8>>,
     /// Keeps the connection open and says nothing more, until the client goes away.
     pub hang: bool,
+    /// Not even a status before that.
+    pub silent: bool,
 }
 
 impl Answer {
     pub fn status(status: u16) -> Self {
-        Self { status, headers: Vec::new(), pieces: Vec::new(), hang: false }
+        Self { status, headers: Vec::new(), pieces: Vec::new(), hang: false, silent: false }
     }
 
     pub fn body(status: u16, kind: &str, body: impl Into<Vec<u8>>) -> Self {
@@ -71,6 +74,11 @@ impl Answer {
         self.hang = true;
         self
     }
+
+    /// Takes the request and never says anything.
+    pub fn silence() -> Self {
+        Self { silent: true, ..Self::status(200).hanging() }
+    }
 }
 
 /// The result of `request`, as a JSON-RPC message.
@@ -85,26 +93,51 @@ pub fn error(request: &Request, code: i64, message: &str) -> Value {
 pub struct Server {
     pub url: String,
     seen: Arc<Mutex<Vec<Request>>>,
+    connections: Arc<AtomicUsize>,
+    /// Hanging answers whose client went away.
+    left: Arc<AtomicUsize>,
 }
 
 impl Server {
     /// Requests are answered at the same time, each on its own connection.
     pub fn start(answer: impl Fn(&Request) -> Answer + Send + Sync + 'static) -> Self {
+        Self::serve(false, answer)
+    }
+
+    /// The same, but a connection stays open for the next request.
+    pub fn keeping(answer: impl Fn(&Request) -> Answer + Send + Sync + 'static) -> Self {
+        Self::serve(true, answer)
+    }
+
+    fn serve(keep: bool, answer: impl Fn(&Request) -> Answer + Send + Sync + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let (log, answer) = (seen.clone(), Arc::new(answer));
+        let server = Self { url, seen: Arc::default(), connections: Arc::default(), left: Arc::default() };
+        let (log, connections, left) = (server.seen.clone(), server.connections.clone(), server.left.clone());
+        let answer = Arc::new(answer);
         thread::spawn(move || {
-            for conn in listener.incoming().flatten() {
-                let (log, answer) = (log.clone(), answer.clone());
+            for mut conn in listener.incoming().flatten() {
+                connections.fetch_add(1, Ordering::SeqCst);
+                let (log, left, answer) = (log.clone(), left.clone(), answer.clone());
                 thread::spawn(move || {
-                    let Some(request) = read(&conn) else { return };
-                    log.lock().unwrap().push(request.clone());
-                    write(conn, answer(&request));
+                    while let Some(request) = read(&conn) {
+                        log.lock().unwrap().push(request.clone());
+                        let answer = answer(&request);
+                        let hangs = answer.hang;
+                        write(&mut conn, answer, keep);
+                        if hangs {
+                            // Until the end of the connection, or its reset.
+                            let _ = conn.read(&mut [0]);
+                            left.fetch_add(1, Ordering::SeqCst);
+                        }
+                        if hangs || !keep {
+                            return;
+                        }
+                    }
                 });
             }
         });
-        Self { url, seen }
+        server
     }
 
     /// A server of revision 2026-07-28 with these tools; `call` gives the message that answers a call.
@@ -124,6 +157,15 @@ impl Server {
 
     pub fn methods(&self) -> Vec<String> {
         self.seen().iter().map(|r| r.method().to_owned()).collect()
+    }
+
+    pub fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+
+    /// Hanging answers that the client gave up.
+    pub fn left(&self) -> usize {
+        self.left.load(Ordering::SeqCst)
     }
 }
 
@@ -154,8 +196,16 @@ fn read(conn: &TcpStream) -> Option<Request> {
     Some(Request { path, headers, body: serde_json::from_slice(&body).unwrap_or(Value::Null) })
 }
 
-fn write(mut conn: TcpStream, answer: Answer) {
-    let mut head = format!("HTTP/1.1 {} X\r\nconnection: close\r\n", answer.status);
+fn write(conn: &mut TcpStream, answer: Answer, keep: bool) {
+    if answer.silent {
+        return;
+    }
+    let mut head = format!("HTTP/1.1 {} X\r\n", answer.status);
+    if keep && !answer.hang {
+        head.push_str(&format!("content-length: {}\r\n", answer.pieces.iter().map(Vec::len).sum::<usize>()));
+    } else {
+        head.push_str("connection: close\r\n");
+    }
     for (name, value) in &answer.headers {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
@@ -171,8 +221,5 @@ fn write(mut conn: TcpStream, answer: Answer) {
         if several {
             thread::sleep(Duration::from_millis(5));
         }
-    }
-    if answer.hang {
-        let _ = conn.read(&mut [0]);
     }
 }

@@ -13,6 +13,9 @@ mod params;
 mod provider;
 mod rpc;
 mod stdio;
+#[cfg(test)]
+#[path = "../tests/common/server.rs"]
+mod test_server;
 
 use std::collections::BTreeMap;
 use std::fmt;

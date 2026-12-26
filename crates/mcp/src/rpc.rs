@@ -14,6 +14,7 @@ pub(crate) const MAX_MESSAGE_BYTES: usize = ader_tools::MAX_LINE_BYTES;
 /// Most tools of one server.
 const MAX_TOOLS: usize = 2000;
 
+const UNKNOWN_METHOD: i64 = -32601;
 const HEADER_MISMATCH: i64 = -32020;
 const MISSING_CAPABILITY: i64 = -32021;
 const UNSUPPORTED_VERSION: i64 = -32022;
@@ -252,12 +253,16 @@ pub(crate) fn discovered(reply: Reply) -> Result<Option<Greeting>, Fail> {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Greeting {
     pub instructions: String,
+    /// It names what it offers, and tools are not among it.
+    pub no_tools: bool,
 }
 
 impl From<&Value> for Greeting {
     fn from(result: &Value) -> Self {
         let instructions = result.get("instructions").and_then(Value::as_str).unwrap_or_default();
-        Self { instructions: instructions.to_owned() }
+        let capabilities = result.get("capabilities").and_then(Value::as_object);
+        let no_tools = capabilities.is_some_and(|c| c.get("tools").is_none_or(Value::is_null));
+        Self { instructions: instructions.to_owned(), no_tools }
     }
 }
 
@@ -293,10 +298,15 @@ pub(crate) fn complete(result: Value) -> Result<Value, Fail> {
     }
 }
 
-/// All pages of `tools/list`; `ask` makes one request.
+/// All pages of `tools/list`; `ask` makes one request. A server without tools need not know the method, so
+/// that is an empty list too.
 pub(crate) fn list_tools(
+    greeting: &Greeting,
     mut ask: impl FnMut(Map<String, Value>) -> Result<Reply, Fail>,
 ) -> Result<Vec<Value>, Fail> {
+    if greeting.no_tools {
+        return Ok(Vec::new());
+    }
     let mut tools = Vec::new();
     let mut cursors: Vec<String> = Vec::new();
     loop {
@@ -304,9 +314,15 @@ pub(crate) fn list_tools(
         if let Some(cursor) = cursors.last() {
             params.insert("cursor".into(), cursor.as_str().into());
         }
-        let result = match ask(params)? {
-            Reply::Result(result) => complete(result)?,
-            Reply::Error(error) => return Err(Fail::Rpc(error)),
+        let result = match ask(params) {
+            Ok(Reply::Result(result)) => complete(result)?,
+            Ok(Reply::Error(error)) | Err(Fail::Http { rpc: Some(error), .. })
+                if error.code == UNKNOWN_METHOD && cursors.is_empty() =>
+            {
+                return Ok(tools)
+            }
+            Ok(Reply::Error(error)) => return Err(Fail::Rpc(error)),
+            Err(e) => return Err(e),
         };
         let Some(page) = result.get("tools").and_then(Value::as_array) else {
             return Err(Fail::protocol("its answer to tools/list has no list of tools"));
