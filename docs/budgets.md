@@ -26,7 +26,7 @@ with full budgets.
 | Key | Counts | At the limit |
 |---|---|---|
 | `read_mb` | bytes that `fs.read` read from files. A part counts the bytes it covers in the file, not the size of the file. `fs.list` does not count | the call is refused |
-| `write_mb` | bytes that `fs.write` wrote. Every write counts in full, also over an existing file. `fs.rename` and `fs.remove` do not count | the call is refused |
+| `write_mb` | bytes that `fs.write` wrote, including replacements. A [`changed` refusal](tools.md#file-changes), `fs.rename` and `fs.remove` cost nothing | the call is refused |
 | `exec_max` | processes that `exec` started, whatever became of them, and every start of an [MCP server](mcp.md) that is a program | the call is refused |
 | `task_min` | minutes since the start of the task, model and scripts together | the task ends |
 | `tokens` | input and output tokens of all model calls | the task ends |
@@ -52,14 +52,14 @@ It throws a `Violation` in the script and is a line in the audit log. Nothing of
 
 | Field | Value |
 |---|---|
-| `kind` | `policy` (an `allow` rule), `budget` or `deny` |
-| `rule` | the key, e.g. `budget.write_mb` or `hooks.deny` |
-| `limit` | the configured value; not set for `policy` and `deny` |
-| `used` | what the task would have used with this call, in the same unit and rounded up, so it is always above `limit` |
+| `kind` | `policy` (an `allow` rule), `budget`, `deny` or [`changed`](tools.md#file-changes) |
+| `rule` | the key, e.g. `budget.write_mb` or `hooks.deny`, or the function name for `changed` |
+| `limit` | the configured value for `budget` only |
+| `used` | for `budget`, what the task would have used with this call, in the same unit and rounded up, so it is always above `limit` |
 | `message`, `hint` | what was refused, how much is left, and what to do instead |
 
-The checks run in this order: `allow` rules, budgets, deny patterns. The first that refuses is the
-one reported.
+ader checks `allow` rules, budgets, deny patterns and file changes in that order.
+It reports the first refusal.
 
 ### A task that ends
 

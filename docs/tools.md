@@ -9,9 +9,9 @@ the rule and a hint. [Budgets and deny patterns](budgets.md) also apply.
 | --- | --- | --- | --- |
 | `tools.fs.read` | `{path, offset?, length?}` in bytes | UTF-8 string, or `{text, redacted: true}` for masked text. A range gives `{text, offset, bytes, total_bytes, eof, redacted?}`. | Needs `allow.read` and a regular file. Read large files in parts. Minimum length is 4. |
 | `tools.fs.list` | `{path?, recursive?}`, default `.` and one level | `{entries, truncated, total?, denied?}`. Up to 5,000 entries with `path`, `type` and `size`. | Needs `allow.read`. Recursive lists skip `.git` and ignored files. |
-| `tools.fs.write` | `{path, content}` | Creates or replaces a file and returns `{bytes}`. | Needs `allow.write`. Protected paths and writes over `budget.max_file_kb` are refused. |
-| `tools.fs.rename` | `{from, to}` | Moves a file, link or directory and returns `{renamed}`. | Both paths must pass `allow.write` and be unprotected. |
-| `tools.fs.remove` | `{path}` | Deletes a file, link or empty directory and returns `{removed}`. | Needs `allow.write`. Protected paths and nonempty directories are refused. |
+| `tools.fs.write` | `{path, content}` | Creates or replaces a file and returns `{bytes}`. | Needs `allow.write`. Refuses protected paths, [changed files](#file-changes) and writes over `budget.max_file_kb`. |
+| `tools.fs.rename` | `{from, to}` | Moves a file, link or directory and returns `{renamed}`. | Both paths must pass `allow.write` and be unprotected. Refuses to replace a [changed file](#file-changes). |
+| `tools.fs.remove` | `{path}` | Deletes a file, link or empty directory and returns `{removed}`. | Needs `allow.write`. Refuses protected paths, [changed files](#file-changes) and nonempty directories. |
 | `tools.exec` | `{cmd, args?, cwd?, stdin?, timeout_s?}` | `{code, stdout, stderr, timed_out, truncated}` plus optional [output files](#large-results-and-output-files). | Use a bare program name in `allow.exec` and an allowed directory. The [sandbox](sandbox.md) can block the program or its actions. |
 | `tools.net.fetch` | `{url, method?, headers?, body?}`, default GET | `{status, url, headers, body, truncated}`, even for HTTP errors. | Each host must pass [`allow.net`](network.md). Credentials, oversized bodies and invalid UTF-8 can stop a call. |
 | `tools.code.exports` | `{file?, unreferenced?}` | Exports with status `used`, `unreferenced` or `uncertain`. | A stale [graph](code.md) or an answer too large to return fails the call. |
@@ -129,10 +129,24 @@ tool host.
 
 ## File changes
 
+If a file changed since the conversation last read or wrote it, replacing or
+removing it throws a `Violation` with `kind: "changed"`. Read the whole file again
+with `tools.fs.read` and apply the edit to the current text. Changes by `exec` and MCP
+servers count too. The check costs no write budget. You can still write a file
+you never read or wrote, or recreate one that disappeared.
+
+ader remembers versions by resolved path across scripts and, in [line mode](repl.md),
+across prompts until `/new`. Each RPC prompt starts fresh. Versions follow
+`tools.fs.rename`, including files inside a moved directory. After a whole read
+or write, identical bytes pass even if the timestamps changed. A partial read
+records only file metadata. It updates a known, changed version only if
+`budget.max_file_kb` prevents a whole read.
+
 `tools.fs.write` normally writes a temporary file in the destination directory and
 renames it into place once the write succeeds. A failed write leaves the old file
-unchanged or, for a new file, leaves no file. Bytes written still count toward
-[`budget.write_mb`](budgets.md). A new file gets mode `0666` filtered by the umask.
+unchanged or, for a new file, leaves no file. Except on `changed`, bytes written
+still count toward [`budget.write_mb`](budgets.md). A new file gets mode `0666`
+filtered by the umask.
 A replacement keeps the old permission and sticky bits, without set-ID bits. It has
 a new inode and does not copy extended attributes or access control lists.
 Writing through a symbolic link follows its checked target. Replacing a hard link

@@ -324,7 +324,7 @@ fn the_program_of_a_server_is_treated_like_any_other() {
     };
     each_backend(|backend| {
         let m = machine();
-        let Err(ServiceError::Ended(message)) = ask(&m, backend, "") else {
+        let Err(ServiceError::NotStarted(message)) = ask(&m, backend, "") else {
             panic!("{backend:?}: it started")
         };
         assert!(message.starts_with("the sandbox could not start it: "), "{message}");

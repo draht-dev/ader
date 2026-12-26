@@ -36,6 +36,7 @@ mod reopen;
 mod reopen;
 mod sandbox;
 mod schema;
+mod seen;
 mod service;
 mod stage;
 mod toolchain;
@@ -85,6 +86,7 @@ pub use code::{
 pub use late::Listing;
 pub use ranking::{rank_documents, tokenize, tool_search_text, SearchDocument};
 pub use schema::{schema_to_type, schema_work, schema_work_until};
+pub use seen::SeenFiles;
 pub use service::{Launcher, Service, ServiceError, ServiceProgram, MAX_LINE_BYTES};
 
 /// How a provider's tool touches the project's files; see [`ToolProvider::project_access`].
@@ -179,6 +181,7 @@ const EXEC_TRUNCATE: [TruncateField<'static>; 2] =
 
 pub struct ToolHost {
     sandbox: Sandbox,
+    seen: Arc<SeenFiles>,
     pipeline: Pipeline,
     limit: FileLimit,
     budgets: Arc<TaskBudgets>,
@@ -255,6 +258,7 @@ impl ToolHost {
         };
         Ok(Self {
             sandbox,
+            seen: Arc::default(),
             pipeline,
             limit: FileLimit { kb: config.budget.max_file_kb },
             budgets: Arc::new(TaskBudgets::new(&config.budget)),
@@ -310,6 +314,13 @@ impl ToolHost {
             redactor: self.pipeline.redactor().clone(),
             changes: self.changes.clone(),
         }
+    }
+
+    /// Share the file versions already seen by this conversation across tasks.
+    #[must_use]
+    pub fn with_seen_files(mut self, seen: Arc<SeenFiles>) -> Self {
+        self.seen = seen;
+        self
     }
 
     /// Runs programs through `helper` instead of the current executable. `helper` must run
@@ -500,11 +511,12 @@ impl ToolHost {
 
     /// Runs `run` holding the project lock in the mode `function` needs; gives up when the
     /// deadline passes or the task is cancelled while waiting. An unknown function takes no lock.
+    /// `run` sets the cell when it may have changed the project, whatever its result is.
     fn locked(
         &self,
         function: &str,
         ctx: &CallContext<'_>,
-        run: impl FnOnce() -> Result<Value, HostError>,
+        run: impl FnOnce(&Cell<bool>) -> Result<Value, HostError>,
     ) -> Result<Value, HostError> {
         let access = match function {
             "fs.read" | "fs.list" => ProjectAccess::Read,
@@ -522,11 +534,9 @@ impl ToolHost {
         if let Some(why) = lock_refusal(ctx) {
             return Err(refuse(why));
         }
-        let result = run();
-        // An `exec` says how many staged changes it applied; without them the project is as it was.
-        let unchanged =
-            function == "exec" && result.as_ref().is_ok_and(|r| r.get("applied_changes").is_none());
-        if access == ProjectAccess::Write && !unchanged {
+        let changed = Cell::new(false);
+        let result = run(&changed);
+        if changed.get() {
             self.changes.fetch_add(1, Ordering::SeqCst);
         }
         result
@@ -768,10 +778,18 @@ impl ToolHost {
     }
 
     fn call_builtin(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError> {
-        self.locked(function, ctx, || self.dispatch(function, args, ctx))
+        self.locked(function, ctx, |changed| self.dispatch(function, args, ctx, changed))
     }
 
-    fn dispatch(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError> {
+    /// `changed`: see [`ToolHost::locked`]. A call that a rule, a budget or a deny pattern refuses never gets to
+    /// where it is set.
+    fn dispatch(
+        &self,
+        function: &str,
+        args: Value,
+        ctx: &CallContext<'_>,
+        changed: &Cell<bool>,
+    ) -> Result<Value, HostError> {
         let sb = &self.sandbox;
         let (limit, budgets, deny) = (self.limit, &self.budgets, &self.deny);
         let raw = |name: &str| args.get(name).and_then(Value::as_str).unwrap_or(".");
@@ -789,7 +807,7 @@ impl ToolHost {
                 || fs::read_policy(sb, &args),
                 |r| fs::read_budget(limit, &budgets.read, r),
                 |r| deny.path(sb, raw("path"), &r.path),
-                |r, held| fs::read_body(limit, self.pipeline.redactor(), r, held),
+                |r, held| fs::read_body(limit, self.pipeline.redactor(), &self.seen, r, held),
             ),
             "fs.write" => self.run(
                 ctx,
@@ -797,7 +815,11 @@ impl ToolHost {
                 || fs::write_policy(sb, &args),
                 |r| fs::write_budget(limit, &budgets.write, r),
                 |r| deny.path(sb, raw("path"), &r.path),
-                fs::write_body,
+                |r, held| {
+                    // Also one that fails: it may have made a directory, or written a part.
+                    changed.set(true);
+                    fs::write_body(&self.seen, r, held)
+                },
             ),
             "fs.remove" => self.run(
                 ctx,
@@ -805,7 +827,11 @@ impl ToolHost {
                 || fs::remove_policy(sb, &args),
                 |_| Ok(()),
                 |r| deny.removed(sb, raw("path"), &r.path),
-                |r, ()| fs::remove_body(r),
+                |r, ()| {
+                    let result = fs::remove_body(&self.seen, r);
+                    changed.set(result.is_ok());
+                    result
+                },
             ),
             "fs.rename" => self.run(
                 ctx,
@@ -813,7 +839,7 @@ impl ToolHost {
                 || fs::rename_policy(sb, &args),
                 |_| Ok(()),
                 |r| deny.renamed(sb, (raw("from"), &r.from), (raw("to"), &r.to), ctx),
-                |r, ()| fs::rename_body(sb, r),
+                |r, ()| fs::rename_body(sb, &self.seen, r, changed),
             ),
             "fs.list" => self.run(
                 ctx,
@@ -848,6 +874,7 @@ impl ToolHost {
                     sandbox: &self.confinement,
                     net: &self.net,
                     record: &record,
+                    changed,
                 };
                 self.run(
                     ctx,

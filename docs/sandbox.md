@@ -257,7 +257,8 @@ entries, and programs cannot write there.
 
 * `sandbox.read` lists what programs may read and execute: absolute paths or `~/…`, directories or files.
 * `[sandbox.env]` sets variables, because a program looks for its files below `HOME` unless it is told
-  otherwise. It applies with `backend = "off"` too.
+  otherwise. It applies with `backend = "off"` too. **Never put a secret there.** ader does not mask these
+  values: one that a program prints is in the logs and goes to the model.
 
 Combine the paths you need in one `read` list and the variables in one `[sandbox.env]` table.
 
