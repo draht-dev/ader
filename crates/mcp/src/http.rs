@@ -307,7 +307,7 @@ impl Answer<'_> {
             Kind::Json => find(&self.body(MAX_MESSAGE_BYTES, limit)?)
                 .ok_or_else(|| Fail::protocol("its answer is no JSON-RPC response to the request")),
             Kind::Events => {
-                let mut events = SseParser::default();
+                let mut events = SseParser::with_data_limit(MAX_MESSAGE_BYTES);
                 loop {
                     while let Some(data) = events.next_event().map_err(Fail::Protocol)? {
                         if let Some(reply) = find(data.as_bytes()) {
