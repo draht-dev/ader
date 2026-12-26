@@ -8,7 +8,7 @@
 //! (OpenAI-style caching matches prefixes automatically; there are no breakpoints to place and
 //! nothing is padded to reach a cache threshold).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -121,7 +121,13 @@ impl OpenAi {
         self
     }
 
-    fn attempt(&self, body: &[u8], cancel: &AtomicBool, sink: &mut Sink<'_>) -> Result<Response, Failure> {
+    fn attempt(
+        &self,
+        body: &[u8],
+        tool: &str,
+        cancel: &AtomicBool,
+        sink: &mut Sink<'_>,
+    ) -> Result<Response, Failure> {
         let mut headers =
             vec![("content-type", "application/json".to_owned()), ("accept", "text/event-stream".to_owned())];
         if let Some(key) = &self.key {
@@ -132,7 +138,7 @@ impl OpenAi {
         let chunks = Chunks::open(call, cancel, &|status, raw, retry_after, complete, json_type| {
             http_error(status, raw, retry_after, complete, json_type, &secrets)
         })?;
-        read_stream(&chunks, cancel, sink, &self.ids).map_err(Failure::from)
+        read_stream(&chunks, cancel, sink, &self.ids, tool).map_err(Failure::from)
     }
 }
 
@@ -157,7 +163,7 @@ impl Provider for OpenAi {
         let mut sink = Sink { f: on_event, count: 0 };
         // A server can echo the request headers in an error body or an error event.
         with_retries(self.backoff, cancel, &mut sink, req.token_allowance, |sink| {
-            self.attempt(&body, cancel, sink)
+            self.attempt(&body, &req.tool.name, cancel, sink)
         })
         .map_err(|e| e.redact(&|text| redact_secrets(text, &error_secrets(&self.secrets))))
     }
@@ -354,9 +360,10 @@ fn read_stream(
     cancel: &AtomicBool,
     sink: &mut Sink<'_>,
     ids: &IdBook,
+    tool: &str,
 ) -> Result<Response, LlmError> {
     let mut parser = SseParser::default();
-    let mut acc = Accumulator::default();
+    let mut acc = Accumulator { tool: tool.to_owned(), ..Accumulator::default() };
     // Set when the stream has ended (`[DONE]`, or a last error event): the rest is read through the same parser,
     // whatever the read boundaries, but only within the tail's bound.
     let mut tail: Option<Tail> = None;
@@ -403,6 +410,9 @@ struct Accumulator {
     /// Where the arguments of the calls that carry neither id nor index stand: a name that arrives while
     /// one is still open continues it and is announced once.
     keyless: Scan,
+    /// LM Studio can stream the single advertised tool's name in pieces before its arguments.
+    tool: String,
+    name_prefixes: HashMap<u64, String>,
     announced: HashSet<(Option<u64>, Option<String>)>,
     /// Nonempty reasoning text arrived (DeepSeek's `reasoning_content`, OpenRouter's `reasoning`): output
     /// that bills, whose text is never kept.
@@ -777,7 +787,7 @@ impl Accumulator {
                 None
             }
         };
-        let name = match function.and_then(|x| x.get("name")) {
+        let mut name = match function.and_then(|x| x.get("name")) {
             None | Some(Value::Null) => None,
             Some(Value::String(n)) => Some(n.clone()).filter(|n| !n.is_empty()),
             Some(_) => {
@@ -802,6 +812,20 @@ impl Accumulator {
             Some(_) => self.bad("a tool call whose type is not `function`"),
         }
         let extra = f.get("extra_content").filter(|e| !e.is_null()).cloned();
+        // Only a fixed index can identify a split name. Keep the fragments for id checks,
+        // but announce the name just once, when it exactly matches the offered function.
+        if let Some(i) = index.filter(|_| !self.announced.contains(&(index, None))) {
+            if let Some(mut prefix) = self.name_prefixes.remove(&i) {
+                prefix.push_str(name.as_deref().unwrap_or_default());
+                if !self.tool.starts_with(&prefix) || (!args.is_empty() && prefix != self.tool) {
+                    self.contradiction = Some("conflicting tool call name fragments".into());
+                }
+                name = Some(prefix);
+            }
+            if args.is_empty() && name.as_ref().is_some_and(|n| n != &self.tool && self.tool.starts_with(n)) {
+                self.name_prefixes.insert(i, name.take().unwrap());
+            }
+        }
         if let Some(name) = &name {
             let first = if index.is_some() || id.is_some() {
                 self.announced.insert((index, if index.is_some() { None } else { id.clone() }))

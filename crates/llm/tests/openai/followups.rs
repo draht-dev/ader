@@ -16,3 +16,26 @@ fn an_empty_tool_entry_after_finish_is_ignored() {
     assert!(r.tool_uses.is_empty());
     assert_eq!(r.billing().budget_tokens(), Some(2013));
 }
+
+#[test]
+fn an_indexed_call_can_stream_the_offered_name_in_pieces() {
+    let events = vec![
+        chunk(call_fragment(0, Some("a"), Some("co"), ""), None),
+        chunk(call_fragment(0, None, Some("de"), ""), None),
+        chunk(call_fragment(0, None, Some("mode"), r#"{"code":"42"}"#), None),
+        chunk(json!({}), Some("tool_calls")),
+    ];
+    let (r, seen) = run(&one_stream(events).client(), &request());
+    let r = r.unwrap();
+    assert_eq!(r.tool_uses.len(), 1);
+    assert_eq!(r.tool_uses[0].name, "codemode");
+    assert_eq!(r.tool_uses[0].input, json!({"code": "42"}));
+    assert_eq!(seen, ["start:codemode", r#"input:{"code":"42"}"#]);
+    for (first, args, second) in [("code", "", "other"), ("code", "{", "mode"), ("codemode", "", "mode")] {
+        let events = vec![
+            chunk(call_fragment(0, Some("a"), Some(first), args), None),
+            chunk(call_fragment(0, None, Some(second), "{}"), Some("tool_calls")),
+        ];
+        assert!(run(&one_stream(events).client(), &request()).0.is_err());
+    }
+}
