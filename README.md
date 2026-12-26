@@ -74,6 +74,23 @@ The installer verifies SHA-256 and runs the binary's `--version` before replacin
 `~/.local/bin/ader`. Set `ADER_INSTALL_DIR` to change the destination. Put that
 directory on your `PATH`. See [releases](docs/release.md) for targets and prerequisites.
 
+### Running commands on Linux
+
+Install **bubblewrap** with your distribution's package manager if you want
+ader to run builds or tests. Use a current version. ader needs `--overlay` and
+`--overlay-src`, added in [0.11.0](https://github.com/containers/bubblewrap/releases/tag/v0.11.0).
+It also needs unprivileged user namespaces and overlayfs. Setuid builds are refused.
+
+ader checks [fixed locations](docs/sandbox.md#where-bubblewrap-comes-from) for
+`bwrap` and ignores `PATH`. For another location, set `bwrap_path` under
+`[sandbox]` in your **global** `~/.config/ader/ader.toml` to the absolute path
+of the executable.
+
+If bubblewrap is missing or unusable, the default `auto` setting tries Landlock.
+Under Landlock a program cannot create, rename or remove entries directly in the
+project root. A build that creates `dist/` there can fail. If neither sandbox
+can enforce your rules, ader refuses to run the command.
+
 ## Providers
 
 Select a model with `--model provider/id` or `model.use`. The default is
@@ -147,8 +164,10 @@ its `ader.toml` and set your own limits in the global file (usually
 - [Linux sandbox](docs/sandbox.md) covers bubblewrap, Landlock and seccomp. On macOS
   the default sandbox refuses commands. File tools still work.
 
-Git hooks and included Git configuration files are protected from scripts, also when
-a repository elsewhere in the project or the allowed roots names them.
+**You commit the changes.** ader leaves edits in the working tree. Even when
+you allow `git`, the sandbox makes all of `.git/` read-only. Git can show
+history and differences, but cannot stage, commit or merge. Scripts also cannot
+change Git hooks or included Git configuration files.
 
 ## Inside codemode
 

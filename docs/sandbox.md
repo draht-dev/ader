@@ -147,7 +147,7 @@ the `validate_bwrap` unit tests.
 | TCP bind/connect denied by Landlock | ABI 4 (6.7), best effort on top of seccomp |
 | signal and abstract-socket scope | ABI 6 (6.12), best effort |
 | pathname UNIX socket connect denied | ABI 9, best effort |
-| `bwrap` backend | a bubblewrap with `--overlay` (tested: 0.13.1; an older one fails the start-up probe and is not used), unprivileged user namespaces, overlayfs usable in a user namespace (Linux 5.11+) |
+| `bwrap` backend | bubblewrap with `--overlay` and `--overlay-src` (added in [0.11.0](https://github.com/containers/bubblewrap/releases/tag/v0.11.0), tested with 0.11.2 and 0.13.1), unprivileged user namespaces, overlayfs usable in a user namespace (Linux 5.11+) |
 | seccomp filters | x86_64, aarch64 or riscv64 |
 
 Other architectures have no backend, so `exec` is refused there unless `backend = "off"`. On
@@ -185,7 +185,11 @@ connects nothing outside the program's own processes, and build tools use it); `
 cannot be inspected, libraries fall back to `clone`) and `io_uring_*`. On x86-64 every syscall
 number with bit 30 set (the x32 ABI, which shares the native architecture tag) is answered with
 `EPERM` as well, so a denied call cannot be reached under its x32 number. Everything else is
-allowed, so git, cargo, rg and bun run.
+allowed, so Git, Cargo, rg and Bun can run.
+
+Even when `allow.exec` includes `git`, all of `.git/` is read-only for sandboxed
+programs. Git can show history and differences, but cannot stage, commit or merge.
+ader leaves the edits in the working tree for you to review and commit.
 
 **Network**: with an empty `allow.net` the job carries `net: "none"` and there is none. With entries it carries
 `net: { proxy: { handoff } }`, which only bubblewrap accepts. The helper inside the sandbox then listens on
@@ -526,8 +530,8 @@ binaries, bubblewrap staging:
 | `npm ci --offline` (`file:` dependency, no `node_modules/`) | | | 263 ms |
 | `bun install --frozen-lockfile` (same) | | | 56 ms |
 
-Release binary: 6,010,088 bytes (before this work: 5,584,056); `ader --version`: about 1.1 ms
-(was about 1.13 ms). The same cargo, npm and bun runs also work under staging with no
+In this benchmark `ader --version` took about 1.1 ms
+(previously about 1.13 ms). The same cargo, npm and bun runs also work under staging with no
 pre-created `target/` or `node_modules/`; the tests print the timings with `--nocapture`.
 
 The Git discovery measurement used a temporary project and a read-only checkout with
