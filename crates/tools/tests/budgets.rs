@@ -2,7 +2,7 @@
 //! above it, charged by what really happened, and never passed by parallel calls.
 
 use std::fs;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Barrier;
@@ -160,7 +160,7 @@ fn a_failed_read_is_charged_only_what_it_read() {
 #[test]
 fn what_a_file_holds_beyond_its_reported_size_counts_too() {
     let dir = TempDir::new().unwrap();
-    symlink("/proc", dir.path().join("proc")).unwrap();
+    std::os::unix::fs::symlink("/proc", dir.path().join("proc")).unwrap();
     fs::write(dir.path().join("almost"), "x".repeat(MB - 10)).unwrap();
     fs::write(dir.path().join("ten"), "0123456789").unwrap();
     let limits = |c: &mut Config| {
