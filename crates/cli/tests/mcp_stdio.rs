@@ -313,6 +313,50 @@ fn only_what_may_have_changed_the_project_starts_a_server_again() {
         fresh.push((*tool, args, text(&h).as_deref() == Ok("1")));
     }
     assert!(fresh.iter().all(|(.., fresh)| *fresh), "saw old files after what is `false` here: {fresh:#?}");
+
+    // The same for what fails halfway. Modes mean nothing to root.
+    if rustix::process::geteuid().is_root() {
+        return eprintln!("SKIPPED: root writes where nobody else can");
+    }
+    let mode = |path: &str, mode| {
+        fs::set_permissions(f.root().join(path), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    fs::create_dir_all(f.root().join("closed")).unwrap();
+    fs::create_dir_all(f.root().join(".ader/tmp")).unwrap();
+    fs::write(f.root().join("closed/file.txt"), "f\n").unwrap();
+    fs::write(f.root().join("src/closed.txt"), "c\n").unwrap();
+    mode("closed", 0o555);
+    mode("src/closed.txt", 0o444);
+    mode(".ader/tmp", 0o555);
+    let write = |path: &str| json!({"path": path, "content": "x"});
+    let long = format!("src/made/{}", "n".repeat(300));
+    let halfway = [
+        ("fs.write", write("src/closed.txt"), "2"),
+        ("fs.write", write("closed/new.txt"), "3"),
+        ("fs.write", write("src"), "4"),
+        ("fs.write", write("src/b.txt/below"), "5"),
+        // There is no room for its changes, so none is made.
+        ("exec", sh("echo x >> src/b.txt"), "6"),
+        // It made a directory before it failed.
+        ("fs.write", write(&long), "1"),
+        // Nothing can be put beside this one, so it is written in place.
+        ("fs.write", write("closed/file.txt"), "1"),
+    ];
+    let h = host("");
+    assert_eq!(text(&h).as_deref(), Ok("1"));
+    let mut wrong = Vec::new();
+    for (tool, args, expected) in &halfway {
+        let failed = call_tool(&h, tool, args.clone()).is_err();
+        let next = text(&h);
+        if failed == args["path"].as_str().is_some_and(|path| path == "closed/file.txt")
+            || next.as_deref() != Ok(*expected)
+        {
+            wrong.push((tool, args, failed, next));
+        }
+    }
+    mode("closed", 0o755);
+    mode(".ader/tmp", 0o700);
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// An old server may end at the first request, so one that ends is started again for `initialize`. One that never ran
@@ -356,16 +400,34 @@ fn a_server_that_ends_over_a_refusal_is_told_what_exec_is_told() {
             // Bubblewrap lets it.
             ("echo x > created.txt", backend == SandboxBackend::Landlock),
         ] {
-            let f = Fixture::new();
-            let h = docs(&f, backend, &modern(&format!("{action} || exit 4; text made")));
-            let told = sh(&h, &format!("{action} || exit 4"))["sandbox_hint"].clone();
-            assert_eq!(told.is_string(), explained, "{backend:?}, {action}: {told}");
-            match (text(&h), told.as_str()) {
-                (Err(e), Some(hint)) => {
-                    assert!(e.message.contains("code 4") && e.message.contains(hint), "{backend:?}: {e:?}");
+            // Whatever it writes afterwards, more than the message quotes.
+            let much = "i=0; while [ $i -lt 90 ]; do i=$((i+1)); echo \"closing worker $i\" >&2; done;";
+            for after in ["", much] {
+                let f = Fixture::new();
+                let end = format!("{action} || {{ {after} exit 4; }}");
+                let h = docs(&f, backend, &modern(&format!("{end}; text made")));
+                let told = sh(&h, &end)["sandbox_hint"].clone();
+                assert_eq!(told.is_string(), explained, "{backend:?}, {action}: {told}");
+                match (text(&h), told.as_str()) {
+                    (Err(e), Some(hint)) => {
+                        assert!(
+                            e.message.contains("code 4") && e.message.contains(hint),
+                            "{backend:?}: {e:?}"
+                        );
+                    }
+                    (made, _) => assert_eq!(made.as_deref(), Ok("made"), "{backend:?}, {action}"),
                 }
-                (made, _) => assert_eq!(made.as_deref(), Ok("made"), "{backend:?}, {action}"),
             }
+        }
+        // What was refused during a request that went well does not explain why the next one failed.
+        let f = Fixture::new();
+        let twice =
+            "n=$((n+1)); [ $n = 2 ] && { echo 'no dictionary' >&2; exit 4; }; echo x > .git/planted; text ok";
+        let h = docs(&f, backend, &modern(twice));
+        assert_eq!(text(&h).as_deref(), Ok("ok"), "{backend:?}");
+        if backend == SandboxBackend::Bwrap {
+            let e = text(&h).unwrap_err();
+            assert!(e.message.ends_with("no dictionary"), "{backend:?}: {e:?}");
         }
     });
     // Where no sandbox refused it, the program's own words are all there is to say.

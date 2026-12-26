@@ -371,10 +371,19 @@ fn write_counted(file: &mut fs::File, content: &[u8], done: &mut usize) -> io::R
     Ok(())
 }
 
-pub fn write_body(req: WriteReq, mut held: Reservation<'_>) -> Result<Value, HostError> {
+/// Sets `changed` once something in the project is another than before, also when the call fails after that.
+pub fn write_body(
+    req: WriteReq,
+    mut held: Reservation<'_>,
+    changed: &Cell<bool>,
+) -> Result<Value, HostError> {
     let unchanged = |e| req.unchanged(e);
-    if let Some(parent) = req.path.parent() {
-        fs::create_dir_all(parent).map_err(|e| req.not_created(e))?;
+    if let Some(parent) = req.path.parent().filter(|dir| !dir.is_dir()) {
+        let missing = |dir: &&Path| fs::symlink_metadata(dir).is_err();
+        let top = parent.ancestors().take_while(missing).last();
+        let made = fs::create_dir_all(parent);
+        changed.set(top.is_some_and(|dir| !missing(&dir)));
+        made.map_err(|e| req.not_created(e))?;
     }
     // For a clear message: a FIFO without a reader would only fail to open with ENXIO.
     if let Ok(meta) = fs::symlink_metadata(&req.path) {
@@ -402,9 +411,10 @@ pub fn write_body(req: WriteReq, mut held: Reservation<'_>) -> Result<Value, Hos
     let result = replace_file(&req, original.as_ref().map(|(_, meta)| meta), &mut written);
     held.spend(written as u64);
     match (result, original) {
-        (Ok(()), _) => {}
+        (Ok(()), _) => changed.set(true),
         // A hard link can also name a protected file. Never write through it.
         (Err(ReplaceError::Unavailable(_)), Some((mut file, meta))) if meta.nlink() == 1 => {
+            changed.set(true);
             let mut retried = 0;
             let result = write_in_place(&req, &mut file, &meta, &mut retried);
             // A failed rename already charged the full content. Count a retry only once.
