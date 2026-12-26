@@ -3,7 +3,9 @@
 
 mod common;
 
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -88,6 +90,17 @@ fn with_config(f: &Fixture, backend: SandboxBackend, top: &str, server: &str) ->
 
 /// A host with the servers of these two files.
 fn with_files(f: &Fixture, backend: SandboxBackend, global: &str, project: &str) -> ToolHost {
+    with_path(f, backend, global, project, None)
+}
+
+/// The same with another `PATH`.
+fn with_path(
+    f: &Fixture,
+    backend: SandboxBackend,
+    global: &str,
+    project: &str,
+    path: Option<&OsStr>,
+) -> ToolHost {
     let file = f.outside().join("global.toml");
     fs::write(&file, global).unwrap();
     fs::write(f.root().join("ader.toml"), project).unwrap();
@@ -98,7 +111,7 @@ fn with_files(f: &Fixture, backend: SandboxBackend, global: &str, project: &str)
     let redactor = Redactor::default().plus(servers.secrets());
     let catalog = servers.name_in(&ToolCatalog::builtin()).unwrap().sanitized(&redactor).unwrap();
     // Its own place, which the command lines of all its helpers name.
-    let host = tool_host(f.root(), &config, redactor, None).with_stage_root(stage(f)).with_own_sessions();
+    let host = tool_host(f.root(), &config, redactor, path).with_stage_root(stage(f)).with_own_sessions();
     servers.attach(host.with_catalog(Arc::new(catalog)).unwrap())
 }
 
@@ -230,6 +243,136 @@ fn a_server_works_on_the_project_by_the_rules_of_exec() {
         }
         assert_eq!(text(&h).as_deref(), Ok("changed"), "{backend:?}");
     });
+}
+
+/// Under bubblewrap a server is started again once ader changed the project, because it would see old files. That costs
+/// it its state and the task a start, so a call that changed nothing must not do it.
+#[test]
+fn only_what_may_have_changed_the_project_starts_a_server_again() {
+    if !working_backends().contains(&SandboxBackend::Bwrap) {
+        return eprintln!("SKIPPED: only under bubblewrap does a server stay up between calls");
+    }
+    let f = Fixture::new();
+    fs::write(f.root().join("src/b.txt"), "b\n").unwrap();
+    // One forbidden change, and with it nothing of the call is applied.
+    let refused = "echo part > src/part.txt; echo evil > src/HEAD";
+    let on_call = format!(
+        "case \"$line\" in *refused*) {refused}; text tried ;; *change*) echo x >> src/a.txt; text x ;;
+         *) n=$((n+1)); text \"$n\" ;; esac"
+    );
+    fs::write(f.root().join("server.sh"), modern(&on_call)).unwrap();
+    let host = |more: &str| {
+        let servers =
+            "[mcp.docs]\ncommand = [\"sh\", \"server.sh\"]\n[mcp.other]\ncommand = [\"sh\", \"server.sh\"]\n";
+        let rules = "allow.exec = [\"sh\"]\nhooks.deny = [\"sh -c denied*\", \"**/.env*\"]\n";
+        with_files(&f, SandboxBackend::Bwrap, &format!("{rules}{more}{servers}"), "")
+    };
+    let sh = |script: &str| json!({"cmd": "sh", "args": ["-c", script]});
+
+    // Both servers, the refused program and the one that fails are all the starts there are.
+    let h = host("budget.exec_max = 4\n");
+    assert_eq!(text(&h).as_deref(), Ok("1"));
+    let nothing_changed = [
+        ("protected", "fs.write", json!({"path": ".git/config", "content": "x"})),
+        ("hooks.deny", "fs.write", json!({"path": "src/.env", "content": "x"})),
+        ("hooks.deny", "exec", sh("denied")),
+        ("allow.exec", "exec", json!({"cmd": "cat"})),
+        ("", "fs.remove", json!({"path": "src/missing"})),
+        ("", "fs.remove", json!({"path": "src"})),
+        ("", "fs.rename", json!({"from": "src/missing", "to": "src/new/name"})),
+        // Into itself: it fails after a directory was made for it, which is removed again.
+        ("", "fs.rename", json!({"from": "src", "to": "src/new/name"})),
+        ("protected", "exec", sh(refused)),
+        ("protected", "other.do", json!({"how": "refused"})),
+        ("exit", "exec", sh("exit 3")),
+        ("budget.exec_max", "exec", sh("exit 0")),
+    ];
+    let mut kept = Vec::new();
+    for (at, (why, tool, args)) in nothing_changed.iter().enumerate() {
+        match call_tool(&h, tool, args.clone()) {
+            Ok(result) => assert_eq!((*why, &result["code"]), ("exit", &json!(3)), "{tool} {args}"),
+            Err(e) => assert_eq!(rule(&e), *why, "{tool} {args}: {e:?}"),
+        }
+        kept.push((*tool, args, text(&h).as_ref() == Ok(&(at + 2).to_string())));
+    }
+    assert!(!f.root().join("src/part.txt").exists() && !f.root().join("src/new").exists());
+    assert!(kept.iter().all(|(.., kept)| *kept), "started again after what is `false` here: {kept:#?}");
+
+    let h = host("");
+    assert_eq!(text(&h).as_deref(), Ok("1"));
+    let changes = [
+        ("fs.write", json!({"path": "src/new.txt", "content": "x"})),
+        ("fs.rename", json!({"from": "src/new.txt", "to": "src/moved/new.txt"})),
+        ("fs.remove", json!({"path": "src/moved/new.txt"})),
+        ("exec", sh("echo x >> src/b.txt")),
+        ("other.do", json!({"how": "change"})),
+    ];
+    let mut fresh = Vec::new();
+    for (tool, args) in &changes {
+        call_tool(&h, tool, args.clone()).unwrap();
+        fresh.push((*tool, args, text(&h).as_deref() == Ok("1")));
+    }
+    assert!(fresh.iter().all(|(.., fresh)| *fresh), "saw old files after what is `false` here: {fresh:#?}");
+}
+
+/// An old server may end at the first request, so one that ends is started again for `initialize`. One that never ran
+/// is not: that would cost a second start, and with none left the script would read of the budget, not of the reason.
+#[test]
+fn a_server_that_could_not_be_started_costs_one_start_and_says_why() {
+    let f = Fixture::new();
+    let (bin, home) = (f.outside().join("bin"), f.outside().join("home/pkg"));
+    let program = |path: &Path, text: &str| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    program(&bin.join("no-interpreter"), "#!/no/such/interpreter\n");
+    program(&home.join("server"), &format!("#!/bin/sh\n{}", modern("text up")));
+    symlink(home.join("server"), bin.join("hidden")).unwrap();
+    let own = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths([bin].into_iter().chain(std::env::split_paths(&own))).unwrap();
+    let check = |backend, name: &str, more: &str, says: &str| {
+        let global = format!("budget.exec_max = 1\n[mcp.docs]\ncommand = [\"{name}\"]\n{more}");
+        let h = with_path(&f, backend, &global, "", Some(&path));
+        let e = text(&h).unwrap_err();
+        assert_eq!(kind(&e), "crashed", "{backend:?}, {name}: {e:?}");
+        assert!(e.message.contains(says), "{backend:?}, {name}: {e:?}");
+        assert_eq!(h.budget_usage()[2].used, 1, "{backend:?}, {name}");
+    };
+    each_backend(|backend| {
+        // Programs do not see the place it is in.
+        check(backend, "hidden", "", home.join("server").to_str().unwrap());
+        check(backend, "no-interpreter", "", "could not start it");
+    });
+    everywhere(|backend| check(backend, "no-interpreter", "sandbox = false\n", "cannot be started"));
+}
+
+/// `exec` explains what a sandbox refuses. A server that ends over the same refusal gets the same words.
+#[test]
+fn a_server_that_ends_over_a_refusal_is_told_what_exec_is_told() {
+    each_backend(|backend| {
+        for (action, explained) in [
+            ("echo x > .git/planted", true),
+            // Bubblewrap lets it.
+            ("echo x > created.txt", backend == SandboxBackend::Landlock),
+        ] {
+            let f = Fixture::new();
+            let h = docs(&f, backend, &modern(&format!("{action} || exit 4; text made")));
+            let told = sh(&h, &format!("{action} || exit 4"))["sandbox_hint"].clone();
+            assert_eq!(told.is_string(), explained, "{backend:?}, {action}: {told}");
+            match (text(&h), told.as_str()) {
+                (Err(e), Some(hint)) => {
+                    assert!(e.message.contains("code 4") && e.message.contains(hint), "{backend:?}: {e:?}");
+                }
+                (made, _) => assert_eq!(made.as_deref(), Ok("made"), "{backend:?}, {action}"),
+            }
+        }
+    });
+    // Where no sandbox refused it, the program's own words are all there is to say.
+    let f = Fixture::new();
+    let h = outside(&f, SandboxBackend::Off, "", &modern("echo '.git/x: Permission denied' >&2; exit 4"));
+    let e = text(&h).unwrap_err();
+    assert!(e.message.ends_with("Permission denied"), "{e:?}");
 }
 
 /// The other half of the locking contract: a program may write, so its calls take turns with others.

@@ -1,5 +1,6 @@
 //! `exec`: run an allowed program without a shell.
 
+use std::cell::Cell;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -235,6 +236,8 @@ pub struct ExecEnv<'a> {
     pub net: &'a Net,
     /// Takes every connection the program makes.
     pub record: &'a dyn Fn(Record),
+    /// Set when the call may have changed the project.
+    pub changed: &'a Cell<bool>,
 }
 
 /// Runs the program on this thread: one poll loop feeds stdin and drains both pipes. Only
@@ -268,6 +271,8 @@ pub fn body(
     let mut child =
         command.spawn().map_err(|e| HostError::new(format!("exec: cannot start `{}`: {e}", req.cmd)))?;
     held.spend(1);
+    // Without staging every start may.
+    env.changed.set(job.as_ref().is_none_or(Job::changed_project));
     env.sandbox.started(req.confinement.as_ref());
 
     let setup = |what: &str, e: io::Error| HostError::new(format!("exec: cannot set up {what}: {e}"));
@@ -389,7 +394,9 @@ pub fn body(
                 Ok(())
             }
         };
-        outcome = job.finish(!stopped, code, &err.head, &alive)?;
+        let finished = job.finish(!stopped, code, &err.head, &alive);
+        env.changed.set(job.changed_project());
+        outcome = finished?;
         timed_out |= outcome.timed_out;
         if status.code() != Some(0) && !timed_out {
             let missing = env.sandbox.toolchains.missing_cache(env.sb, &req.cmd, [&out.head, &err.head]);

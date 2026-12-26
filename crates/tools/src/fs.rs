@@ -1,5 +1,6 @@
 //! `fs.*` host functions. Each is split into policy, budget and body for the pipeline.
 
+use std::cell::Cell;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -595,7 +596,13 @@ pub fn rename_policy(sb: &Sandbox, args: &Value) -> Result<RenameReq, HostError>
     Ok(RenameReq { shown: format!("{} -> {}", sb.display(&from), sb.display(&to)), from, to })
 }
 
-pub fn rename_body(sb: &Sandbox, seen: &SeenFiles, req: RenameReq) -> Result<Value, HostError> {
+/// Sets `changed` unless it failed and left nothing behind.
+pub fn rename_body(
+    sb: &Sandbox,
+    seen: &SeenFiles,
+    req: RenameReq,
+    changed: &Cell<bool>,
+) -> Result<Value, HostError> {
     let fail = |e| io_error("fs.rename", &format!("cannot rename {}", req.shown), e);
     let source = fs::symlink_metadata(&req.from).map_err(|e| {
         io_error("fs.rename", &format!("cannot access source `{}`", sb.display(&req.from)), e)
@@ -613,6 +620,7 @@ pub fn rename_body(sb: &Sandbox, seen: &SeenFiles, req: RenameReq) -> Result<Val
         missing.push(dir);
     }
     let mut created = Vec::new();
+    changed.set(true);
     let result: Result<(), HostError> = (|| {
         for dir in missing.into_iter().rev() {
             fs::create_dir(dir).map_err(fail)?;
@@ -634,6 +642,7 @@ pub fn rename_body(sb: &Sandbox, seen: &SeenFiles, req: RenameReq) -> Result<Val
                 ))
             })?;
         }
+        changed.set(false);
         return Err(error);
     }
     sb.git.renamed(&req.from, &req.to);

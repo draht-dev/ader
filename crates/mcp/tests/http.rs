@@ -167,6 +167,37 @@ fn an_answer_can_come_as_an_event_stream() {
     assert_eq!(s.call("docs.search", json!({"q": "x"})).unwrap(), json!({"text": "grüße"}));
 }
 
+/// A message may have 16 MiB, however a server puts it into the body: what an event stream adds is not counted, the
+/// line end between two `data` lines is, as it belongs to the message.
+#[test]
+fn the_longest_message_is_the_same_in_every_framing() {
+    const MOST: usize = 16 << 20;
+    let server = Server::start(|request| match request.method() {
+        "server/discover" => Answer::json(200, &result(request, &greeting())),
+        "tools/list" => Answer::json(200, &result(request, &json!({"tools": [tool("search")]}))),
+        _ => {
+            let args = &request.body["params"]["arguments"];
+            let (framing, size) = (args["q"].as_str().unwrap(), args["size"].as_u64().unwrap() as usize);
+            let empty = result(request, &text("")).to_string().len();
+            let whole = |size: usize| result(request, &text(&"k".repeat(size - empty))).to_string();
+            let events = |data: &str| Answer::body(200, "text/event-stream", format!("{data}\n\n"));
+            match framing {
+                "json" => Answer::body(200, "application/json", whole(size)),
+                "one line" => events(&format!("data: {}", whole(size))),
+                _ => events(&format!("data: {}", whole(size - 1).replacen(',', ",\ndata: ", 1))),
+            }
+        }
+    });
+    let s = docs(&server);
+    for framing in ["json", "one line", "two lines"] {
+        let whole = s.call("docs.search", json!({"q": framing, "size": MOST})).map(|r| r["text"].is_string());
+        assert_eq!(whole, Ok(true), "{framing}");
+        let e = s.call("docs.search", json!({"q": framing, "size": MOST + 1})).err();
+        let kind = e.as_ref().map(|e| field(e, "kind"));
+        assert_eq!(kind, Some(&json!("protocol")), "{framing}: one byte more: {e:?}");
+    }
+}
+
 /// A server of the older protocol: `initialize`, a session, and a new one when the server forgot it.
 #[test]
 fn a_legacy_server_is_initialized_and_its_session_is_renewed() {

@@ -200,6 +200,8 @@ pub enum ServiceError {
     Cancelled,
     /// The time given for the exchange, or the script's, is over.
     Deadline,
+    /// The helper that starts the program could not, so the program never ran; the text says why.
+    NotStarted(String),
     /// The program ended or closed its output; the text says how and quotes the end of its stderr,
     /// redacted.
     Ended(String),
@@ -274,6 +276,9 @@ impl Service {
         loop {
             if let Some(at) = self.pending[self.scanned..].iter().position(|b| *b == b'\n') {
                 let end = self.scanned + at;
+                if end > MAX_LINE_BYTES {
+                    return Err(ServiceError::TooLong);
+                }
                 let mut line: Vec<u8> = self.pending.drain(..=end).collect();
                 line.pop();
                 self.scanned = 0;
@@ -354,7 +359,9 @@ impl Service {
             }
         };
         let done = job.finish(true, status.and_then(|s| s.code()), &self.err_head, &alive);
-        self.changes.fetch_add(1, Ordering::SeqCst);
+        if job.changed_project() {
+            self.changes.fetch_add(1, Ordering::SeqCst);
+        }
         done.map(|_| None).map_err(label)
     }
 
@@ -417,7 +424,7 @@ impl Service {
             let what =
                 if self.job.is_some() { "the sandbox could not start it" } else { "it cannot be started" };
             let cause = self.unseen.as_ref().map_or(String::new(), |cause| format!("; {cause}"));
-            return ServiceError::Ended(format!("{what}: {why}{cause}"));
+            return ServiceError::NotStarted(format!("{what}: {why}{cause}"));
         }
         let how = match code {
             Some(code) if by_itself => format!("it exited with code {code}"),
@@ -425,7 +432,12 @@ impl Service {
             _ => "it closed its input or output".to_owned(),
         };
         let last = self.last_words();
-        ServiceError::Ended(if last.is_empty() { how } else { format!("{how}; stderr ends with: {last}") })
+        if last.is_empty() {
+            return ServiceError::Ended(how);
+        }
+        let hint = self.job.as_ref().and_then(|job| job.refusal_hint(code, last.as_bytes()));
+        let hint = hint.map_or(String::new(), |hint| format!("\n{hint}"));
+        ServiceError::Ended(format!("{how}; stderr ends with: {last}{hint}"))
     }
 
     /// The end of stderr, redacted. The bytes before it are looked at as well, so that the rest of a
