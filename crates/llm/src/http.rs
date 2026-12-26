@@ -670,7 +670,7 @@ pub(crate) fn safe_url(url: &str) -> String {
 /// document pass. Any other text is whatever the server chose to send, so it becomes
 /// `<unrecognized>`, never a part of it.
 pub(crate) fn known_reason(s: &str) -> String {
-    const KNOWN: [&str; 12] = [
+    const KNOWN: [&str; 13] = [
         "stop",
         "length",
         "tool_calls",
@@ -680,6 +680,7 @@ pub(crate) fn known_reason(s: &str) -> String {
         "end_turn",
         "tool_use",
         "max_tokens",
+        "model_context_window_exceeded",
         "refusal",
         "pause_turn",
         "stop_sequence",

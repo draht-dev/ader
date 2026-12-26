@@ -1,8 +1,10 @@
 //! What the prompts of one session share: the message history and the scripts' store.
 //!
 //! The history is append-only: a message that was part of an answered request is never changed,
-//! removed or reordered, so the provider's cache of it stays valid. A prompt that ends early (a
-//! cancel, an error, the budget) is closed so that the next request is one a provider accepts.
+//! removed or reordered. So the provider's cache of it stays valid, and so do its thinking blocks:
+//! Claude models since 5.5 refuse one if anything before it has changed. Only the thinking of the
+//! last answer may be dropped. A prompt that ends early (a cancel, an error, the budget) is closed so
+//! that the next request is one a provider accepts.
 
 use std::path::Path;
 

@@ -23,7 +23,7 @@ the effort.
 ```json
 {
   "implement": {
-    "primary": { "provider": "anthropic", "model": "claude-opus-5-5" },
+    "primary": { "provider": "anthropic", "model": "claude-opus-5-6" },
     "fallbacks": [
       { "provider": "anthropic", "model": "claude-haiku-5-5" },
       { "provider": "openrouter", "model": "deepseek/deepseek-v3.2" }
@@ -113,7 +113,7 @@ no place in another provider's format. ader does not drop them. It passes over t
 `not_replayable`, and if no other is left the task ends with exit code 1:
 
 ```
-API overloaded (HTTP 529) (anthropic/claude-opus-5-5: no model of role `implement` is left to take over:
+API overloaded (HTTP 529) (anthropic/claude-opus-5-6: no model of role `implement` is left to take over:
 openrouter/deepseek/deepseek-v3.2: the conversation holds a `thinking` block that only its own model can take back)
 ```
 
@@ -142,7 +142,7 @@ cancelled after ader had handed all of it to the connection has an unknown bill.
 |---|---|
 | Session log | `role` and `models` (the chain) in the `session` line; `provider` and `model` in every `assistant` and `failed_call` line; a `model_fallback` line per change; `role`, `models` (turns each model answered) and `fallbacks` (their number) in `summary` |
 | JSON events | `task_start.role`, `turn.provider`, `turn.model`, `model_fallback`, `task_end.role`, `task_end.models`, `task_end.fallbacks` ([events.md](events.md)) |
-| stderr | a line per change, and in the summary: `role implement, turns answered by openrouter/deepseek/deepseek-v3.2 (2), no answer from anthropic/claude-opus-5-5 (overloaded)` |
+| stderr | a line per change, and in the summary: `role implement, turns answered by openrouter/deepseek/deepseek-v3.2 (2), no answer from anthropic/claude-opus-5-6 (overloaded)` |
 
 ## Cost log
 

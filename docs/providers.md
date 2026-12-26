@@ -5,10 +5,31 @@ See [models and environment variables](../README.md#providers) for setup,
 for the output format. This guide describes what ader sends, accepts and
 counts. The price tables describe the estimates in this checkout.
 
-[Proxies](#proxies) · [Request mapping](#request-mapping) · [Caching](#prompt-caching) ·
-[Token counts](#token-counts) · [Cost](#cost-in-usd) ·
+[Claude models](#claude-models) · [Proxies](#proxies) · [Request mapping](#request-mapping) ·
+[Caching](#prompt-caching) · [Token counts](#token-counts) · [Cost](#cost-in-usd) ·
 [Failures and retries](#streams-failures-and-retries) ·
 [Tool calls](#when-tools-run) · [Replay](#replay-and-opaque-content)
+
+## Claude models
+
+Use the ID after `anthropic/`, for example `--model anthropic/claude-opus-5-6`.
+Prices are in US dollars per million tokens, as of December 2026.
+
+| Model | Input | Output | Cache read | Notes |
+| --- | --- | --- | --- | --- |
+| `claude-haiku-5-5` | 0.10 | 0.50 | 0.01 | The default. With a prompt over 100,000 tokens everything costs five times as much. |
+| `claude-sonnet-5-6` | 2 | 10 | 0.10 | |
+| `claude-opus-5-6` | 4 | 20 | 0.20 | Requires 30-day data retention. |
+| `claude-fable-5-2` | 8 | 40 | 0.20 | Requires 30-day data retention. |
+
+If your account has zero data retention, the API answers the last two with
+HTTP 400 unless Anthropic has approved them for you. `claude-opus-5-5` works
+there and costs the same as Opus 5.6.
+
+These models think before they answer. Thinking is billed as output and counts
+toward `model.max_tokens`. If an answer is cut off at that limit, raise it (up
+to 128000) or use a lower `--effort`. Without `--effort` the API chooses
+`medium`, for Fable 5.2 `high`.
 
 ## Proxies
 
@@ -161,10 +182,12 @@ billed call has neither, task `cost_usd` is null and `cost_unknown_calls`
 counts the gaps.
 
 The [Messages table](https://github.com/draht-dev/ader/blob/main/crates/llm/src/lib.rs) covers the exact
-`claude-haiku-5-5`, `claude-sonnet-5-5` and `claude-opus-5-5` IDs, including
-on a custom endpoint. Haiku's tier above 100,000 prompt tokens applies to
-the entire call. Reads and writes count toward that threshold. Five-minute
-writes cost 1.25 times input, one-hour or unspecified writes twice input.
+IDs of the [current Claude models](#claude-models) and of `claude-haiku-4-5`,
+`claude-sonnet-5-5`, `claude-sonnet-5`, `claude-sonnet-4-6`, `claude-opus-5-5`,
+`claude-opus-5`, `claude-opus-4-8`, `claude-opus-4-7`, `claude-opus-4-6`,
+`claude-fable-5-1` and `claude-fable-5`, including on a custom endpoint.
+The tier of Haiku 5.5 above 100,000 prompt tokens applies to the entire call.
+Reads and writes count toward that threshold. Five-minute writes cost 1.25 times input, one-hour or unspecified writes twice input.
 Omitted cache counters contribute zero to this estimate.
 
 The [OpenAI table](https://github.com/draht-dev/ader/blob/main/crates/llm/src/openai.rs) applies only to the default
@@ -329,6 +352,11 @@ and opaque content is replayed as parsed JSON values. Key order and escape
 spelling can change. Numbers outside the integer representation can lose
 precision when parsed as a 64-bit float. For example,
 `18446744073709551617` becomes `1.8446744073709552e+19`.
+
+Claude models since 5.5 can refuse a request with HTTP 400 if anything before
+a thinking block has changed. ader therefore reads `AGENTS.md`, skills and
+`ader.toml` once per session and only appends to the history. It may drop the
+thinking of the last answer, which is allowed, if that answer was cut off.
 
 - Messages leaves blank text blocks out, because the API refuses them even
   beside a tool call of its own answer. An answer of blank text alone is not

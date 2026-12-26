@@ -1237,14 +1237,17 @@ impl Agent {
                     }
                 }
                 StopReason::MaxTokens => {
+                    let limit = config.model.max_tokens;
+                    // Thinking counts too, so the limit can be reached before the first word.
+                    let what = if response.text.trim().is_empty() {
+                        format!("the model used up model.max_tokens ({limit}) before it wrote an answer")
+                    } else {
+                        format!("the model's answer was cut off at model.max_tokens ({limit})")
+                    };
                     return Finish::error(
                         response.text,
-                        format!(
-                            "the model's response was cut off at model.max_tokens ({}) without a \
-                             script; the text is partial",
-                            config.model.max_tokens
-                        ),
-                    )
+                        what + "; raise it in ader.toml or use a lower --effort",
+                    );
                 }
                 StopReason::Refusal => {
                     return Finish::error(
@@ -1256,6 +1259,12 @@ impl Agent {
                     return Finish::error(
                         response.text,
                         "the model stopped for a tool call but sent none (stop reason: tool_use)",
+                    )
+                }
+                StopReason::Other(other) if other == "model_context_window_exceeded" => {
+                    return Finish::error(
+                        response.text,
+                        "the conversation fills the model's context window, so its answer was cut off",
                     )
                 }
                 StopReason::Other(other) => {

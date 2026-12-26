@@ -734,10 +734,25 @@ fn cost_values() {
     let close = |a: Option<f64>, b: f64| (a.unwrap() - b).abs() < 1e-9;
     // haiku, 3M prompt tokens so the >100K tier: 0.50 + 2.50 + read 0.05 (0.1x input) + write 0.625
     assert!(close(cost_usd("claude-haiku-5-5", &u), 3.675));
-    // sonnet: 2 + 10 + read 0.10 + write 2.5
-    assert!(close(cost_usd("claude-sonnet-5-5", &u), 14.6));
-    // opus: 4 + 20 + read 0.20 + write 5
-    assert!(close(cost_usd("claude-opus-5-5", &u), 29.2));
+    // input + output + read (0.1x input unless listed) + write (1.25x input)
+    for (model, dollars) in [
+        ("claude-haiku-4-5", 1.0 + 5.0 + 0.1 + 1.25),
+        ("claude-sonnet-5-6", 2.0 + 10.0 + 0.1 + 2.5),
+        ("claude-sonnet-5-5", 2.0 + 10.0 + 0.1 + 2.5),
+        ("claude-sonnet-5", 2.0 + 10.0 + 0.2 + 2.5),
+        ("claude-sonnet-4-6", 3.0 + 15.0 + 0.3 + 3.75),
+        ("claude-opus-5-6", 4.0 + 20.0 + 0.2 + 5.0),
+        ("claude-opus-5-5", 4.0 + 20.0 + 0.2 + 5.0),
+        ("claude-opus-5", 5.0 + 25.0 + 0.5 + 6.25),
+        ("claude-opus-4-8", 5.0 + 25.0 + 0.5 + 6.25),
+        ("claude-opus-4-7", 5.0 + 25.0 + 0.5 + 6.25),
+        ("claude-opus-4-6", 5.0 + 25.0 + 0.5 + 6.25),
+        ("claude-fable-5-2", 8.0 + 40.0 + 0.2 + 10.0),
+        ("claude-fable-5-1", 10.0 + 50.0 + 0.25 + 12.5),
+        ("claude-fable-5", 10.0 + 50.0 + 1.0 + 12.5),
+    ] {
+        assert!(close(cost_usd(model, &u), dollars), "{model}");
+    }
     assert!(close(
         cost_usd("claude-sonnet-5-5", &Usage { input: 500, output: 100, ..Usage::default() }),
         0.002

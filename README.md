@@ -52,10 +52,10 @@ See [local verification](docs/release.md#local-verification) for a static Linux 
 ## Providers
 
 Select a model with `--model provider/id` or `model.use`. The default is
-`anthropic/claude-haiku-5-5`. Set credentials and endpoints outside the project,
-in the environment. Every configured provider key must be at least 16 bytes
-and cannot be all or part of a [reserved protocol word](docs/protocol-words.md).
-Unset unused credentials. See [credential handling](docs/security.md#credentials-and-redaction)
+`anthropic/claude-haiku-5-5`, the cheapest of the [Claude models](docs/providers.md#claude-models).
+Set credentials and endpoints outside the project, in the environment. Every
+configured provider key must be at least 16 bytes and cannot be all or part of a
+[reserved protocol word](docs/protocol-words.md). Unset unused credentials. See [credential handling](docs/security.md#credentials-and-redaction)
 for redaction limits and the Linux pipe option.
 
 | Model | Credential | Base URL variable and default |
