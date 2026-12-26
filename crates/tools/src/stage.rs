@@ -1,6 +1,7 @@
 //! Staging: what a sandboxed program changed in the project is not applied by the program but
 //! read afterwards from the overlay's upper directory by ader, checked against the complete
-//! protected-path policy, and then applied together except for concurrent edits.
+//! protected-path policy and against what somebody else did meanwhile, and then applied all
+//! together or not at all.
 //!
 //! The upper directory of an overlay holds exactly the differences to the project: new and
 //! changed files and directories, symbolic links, and deletions as whiteouts (a character
@@ -15,7 +16,9 @@
 //! moved-aside originals are deleted after the whole batch succeeded.
 
 mod conflict;
-pub use conflict::{start, Start};
+mod ignored;
+mod times;
+pub use conflict::{id, Before, Id};
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -39,6 +42,8 @@ use rustix::io::Errno;
 use crate::gitconfig::{self, GitPaths};
 use crate::paths::Sandbox;
 use crate::seen::lock_parent;
+use conflict::{Check, Place, Placed};
+use times::Times;
 
 /// Mode bits that survive: permissions and sticky, never set-id.
 const KEEP_MODE: u32 = 0o1777;
@@ -438,11 +443,14 @@ pub struct ApplyError {
     pub kept: Vec<PathBuf>,
     /// Set when the call was cancelled or ran out of time before the commit started.
     pub stopped: Option<Stop>,
+    /// What somebody else did since the program was started, if that is the reason: their version stays,
+    /// and as the changes of a program belong together, none of them is applied.
+    pub theirs: Vec<(PathBuf, String)>,
 }
 
 impl ApplyError {
     fn clean(message: String) -> Self {
-        Self { message, restored: true, began: false, kept: Vec::new(), stopped: None }
+        Self { message, restored: true, began: false, kept: Vec::new(), stopped: None, theirs: Vec::new() }
     }
 }
 
@@ -454,7 +462,6 @@ pub struct Home {
     pub root: PathBuf,
     pub base: PathBuf,
     pub dir: PathBuf,
-    pub started: Start,
 }
 
 /// A created [`Home`]. The directory is held open and used through `/proc/self/fd`, so that a
@@ -551,6 +558,7 @@ enum Undo {
     Placed {
         path: PathBuf,
         trash: PathBuf,
+        placed: Option<Placed>,
     },
     Chmod {
         path: PathBuf,
@@ -695,7 +703,7 @@ fn prepare_tree(
     links: &mut HashMap<(u64, u64), PathBuf>,
     top: bool,
     ticker: &Ticker<'_>,
-    ready: &mut dyn FnMut(File) -> Result<(), PrepareError>,
+    ready: &mut dyn FnMut(&Path, File) -> Result<(), PrepareError>,
 ) -> Result<(), PrepareError> {
     DirBuilder::new().mode(0o700).create(to)?;
     for entry in read_sorted::<PrepareError>(from, ticker)? {
@@ -726,7 +734,7 @@ fn prepare_linked(
     meta: &fs::Metadata,
     links: &mut HashMap<(u64, u64), PathBuf>,
     ticker: &Ticker<'_>,
-    ready: &mut dyn FnMut(File) -> Result<(), PrepareError>,
+    ready: &mut dyn FnMut(&Path, File) -> Result<(), PrepareError>,
 ) -> Result<(), PrepareError> {
     if meta.nlink() > 1 {
         let id = (meta.dev(), meta.ino());
@@ -735,11 +743,11 @@ fn prepare_linked(
                 return Ok(());
             }
         }
-        ready(prepare_file(from, to, ticker)?)?;
+        ready(to, prepare_file(from, to, ticker)?)?;
         links.entry(id).or_insert_with(|| to.to_owned());
         return Ok(());
     }
-    ready(prepare_file(from, to, ticker)?)
+    ready(to, prepare_file(from, to, ticker)?)
 }
 
 /// Moves `path` to `aside`. A directory that is not writable is opened up for the move; that
@@ -763,20 +771,63 @@ fn move_aside(path: &Path, aside: &Path, journal: &mut Vec<Undo>) -> io::Result<
     }
 }
 
-/// Puts everything back. Returns what could not be restored.
-fn roll_back(journal: Vec<Undo>) -> Vec<String> {
+/// The directory in which entries are being renamed, locked as `fs.write` does it: two runs of ader can
+/// end at the same moment. The last one is let go first, so that they never wait for each other.
+#[derive(Default)]
+struct Folder {
+    dir: PathBuf,
+    _lock: Option<File>,
+}
+
+impl Folder {
+    fn enter(&mut self, path: &Path) {
+        let dir = path.parent().unwrap_or(path);
+        if self.dir != dir {
+            self._lock = None;
+            self._lock = lock_parent(path);
+            self.dir = dir.to_owned();
+        }
+    }
+}
+
+/// Puts everything back. Returns what could not be restored. What somebody else has changed since the
+/// commit put it there stays as it is, and the original stays aside.
+fn roll_back(journal: Vec<Undo>, check: &mut Check<'_>) -> Vec<String> {
     let mut failed = Vec::new();
+    let mut folder = Folder::default();
+    let mut left = PathBuf::new();
     for undo in journal.into_iter().rev() {
+        let (Undo::Moved { from: path, .. } | Undo::Placed { path, .. } | Undo::Chmod { path, .. }) = &undo;
+        let path = path.clone();
+        // One step for this place was not undone, so the ones before it cannot be either.
+        if path == left {
+            continue;
+        }
+        folder.enter(&path);
+        let taken = fs::symlink_metadata(&path).is_ok();
+        let theirs = match &undo {
+            Undo::Placed { placed, .. } => taken && !check.untouched(&path, *placed),
+            Undo::Moved { .. } => taken,
+            Undo::Chmod { .. } => false,
+        };
         let result = match undo {
-            Undo::Placed { path, trash } => fs::rename(&path, &trash),
-            Undo::Moved { from, aside, mode } => fs::rename(&aside, &from).and_then(|()| match mode {
-                Some(mode) => fs::set_permissions(&from, fs::Permissions::from_mode(mode)),
+            _ if theirs => Err(io::Error::other("somebody else changed it, and their version stays")),
+            Undo::Placed { .. } if !taken => Ok(()),
+            Undo::Placed { trash, .. } => fs::rename(&path, &trash).map(|()| {
+                check.renamed(&trash);
+            }),
+            Undo::Moved { aside, mode, .. } => fs::rename(&aside, &path).and_then(|()| match mode {
+                Some(mode) => fs::set_permissions(&path, fs::Permissions::from_mode(mode)),
                 None => Ok(()),
             }),
-            Undo::Chmod { path, mode } => fs::set_permissions(&path, fs::Permissions::from_mode(mode)),
+            Undo::Chmod { mode, .. } => fs::set_permissions(&path, fs::Permissions::from_mode(mode)),
         };
         if let Err(e) = result {
-            failed.push(e.to_string());
+            // Two builds at once write to the same output. The later one is right.
+            if !(theirs && check.is_ignored(path.parent().unwrap_or(&path))) {
+                failed.push(format!("{}: {e}", path.display()));
+            }
+            left = path;
         }
     }
     failed
@@ -791,8 +842,8 @@ fn depth(path: &Path) -> usize {
 pub struct Applied {
     /// How many changes were applied.
     pub count: usize,
-    /// Concurrent edits left in place, outside the rollback journal.
-    pub skipped: Vec<(PathBuf, String)>,
+    /// Directories with build output that somebody else removed. What the program changed in them is left out.
+    pub gone: Vec<(PathBuf, String)>,
     /// Directories that could not be removed after the commit, with the reason. The changes are
     /// in the project all the same; these still hold the replaced originals and are the user's to
     /// delete.
@@ -805,20 +856,25 @@ pub struct Applied {
 /// the project is touched; once the commit has started it is finished or rolled back, never
 /// abandoned.
 ///
+/// If somebody else worked in the same places since `before`, nothing is applied. One change can need
+/// another: without the new name of a moved file, removing the old one would lose it.
+///
 /// On an error the project is as before unless [`ApplyError::restored`] is false. A directory
 /// that cannot be removed after a successful commit is no error: it is reported in
 /// [`Applied::retained`].
 pub fn apply(
     changes: &[Change],
     homes: &[Home],
+    before: &Before,
     alive: &(dyn Fn() -> Result<(), Stop> + Sync),
 ) -> Result<Applied, ApplyError> {
-    apply_with_sync(changes, homes, alive, &File::sync_all)
+    apply_with_sync(changes, homes, before, alive, &File::sync_all)
 }
 
 fn apply_with_sync(
     changes: &[Change],
     homes: &[Home],
+    before: &Before,
     alive: &(dyn Fn() -> Result<(), Stop> + Sync),
     sync: &(dyn Fn(&File) -> io::Result<()> + Sync),
 ) -> Result<Applied, ApplyError> {
@@ -846,22 +902,26 @@ fn apply_with_sync(
         }
     }
     let home_of = |path: &Path| {
-        by_root.iter().find(|(h, _)| path.starts_with(&h.root)).map(|(h, i)| (*h, &stagings[*i].work))
+        by_root.iter().find(|(h, _)| path.starts_with(&h.root)).map(|(_, i)| &stagings[*i].work)
     };
 
     // Phase 1: prepare. Nothing in the project is touched.
     let ticker = Ticker::new(alive);
     let mut prepared: HashMap<usize, PathBuf> = HashMap::new();
     let mut links: HashMap<(u64, u64), PathBuf> = HashMap::new();
+    let mut theirs = Vec::new();
     let prepare = (|| -> Result<(), PrepareError> {
-        let mut files = Vec::new();
+        if let Some(change) = changes.iter().find(|c| home_of(&c.path).is_none()) {
+            return Err(io::Error::other(format!("no staging home for {}", change.path.display())).into());
+        }
+        let mut check = Check::new(changes, homes, before);
+        let (mut files, mut written) = (Vec::new(), Vec::new());
         for (i, change) in changes.iter().enumerate().filter(|(_, c)| !c.inside) {
             ticker.tick()?;
-            let Some((_, home)) = home_of(&change.path) else {
-                return Err(io::Error::other(format!("no staging home for {}", change.path.display())).into());
-            };
-            let temp = home.join(format!("new-{i}"));
-            let mut ready = |file| {
+            let temp = home_of(&change.path).expect("checked above").join(format!("new-{i}"));
+            let built = check.is_built(change);
+            let mut ready = |new: &Path, file| {
+                written.push((new.to_owned(), built));
                 files.push((change.path.as_path(), file));
                 if files.len() == SYNC_BATCH {
                     sync_batch(&mut files, alive, sync)?;
@@ -884,6 +944,22 @@ fn apply_with_sync(
             prepared.insert(i, temp);
         }
         sync_batch(&mut files, alive, sync)?;
+        for change in changes.iter().filter(|c| !c.inside) {
+            ticker.tick()?;
+            if let Place::Taken(path, what) =
+                check.look(change, fs::symlink_metadata(&change.path).ok().as_ref())
+            {
+                theirs.push((path, what));
+            }
+        }
+        if theirs.is_empty() {
+            // Not before the synchronization, which can take as long as the program did.
+            let times = Times::new(&mut check, &ticker)?;
+            for (new, built) in &written {
+                ticker.tick()?;
+                times.set(new, *built)?;
+            }
+        }
         Ok(alive()?)
     })();
     if let Err(error) = prepare {
@@ -897,6 +973,11 @@ fn apply_with_sync(
             stopped,
             ..ApplyError::clean(format!("{message}; nothing was changed in the project"))
         });
+    }
+    if !theirs.is_empty() {
+        finish(&stagings);
+        theirs.dedup();
+        return Err(ApplyError { theirs, ..ApplyError::clean("somebody else changed the project".into()) });
     }
 
     // Phase 2: commit, with a journal. Directory modes come around the content: a directory
@@ -916,8 +997,21 @@ fn apply_with_sync(
     let mut journal: Vec<Undo> = Vec::new();
     let mut final_modes: Vec<(PathBuf, u32)> = Vec::new();
     let mut count = 0;
-    let mut skipped = Vec::new();
+    let mut gone = Vec::new();
+    // They can still come in between until the last rename, so each place is looked at again.
+    let mut check = Check::new(changes, homes, before);
     let commit = (|| -> io::Result<()> {
+        let mut is_free = |check: &mut Check<'_>, change: &Change, live: Option<&fs::Metadata>| {
+            match check.look(change, live) {
+                Place::Free => return Ok(true),
+                Place::Gone(path) => gone.push((path, "removed".to_owned())),
+                Place::Taken(path, what) => {
+                    theirs.push((path, what));
+                    return Err(io::Error::other("somebody else changed the project at the same moment"));
+                }
+            }
+            Ok(false)
+        };
         let chmod = |change: &Change, mode: u32, journal: &mut Vec<Undo>| -> io::Result<()> {
             let old = fs::symlink_metadata(&change.path)?.mode() & ALL_MODE;
             fs::set_permissions(&change.path, fs::Permissions::from_mode(mode))?;
@@ -925,44 +1019,42 @@ fn apply_with_sync(
             Ok(())
         };
         for (change, mode) in &early {
-            chmod(change, *mode, &mut journal)?;
-            count += 1;
+            if is_free(&mut check, change, None)? {
+                chmod(change, *mode, &mut journal)?;
+                count += 1;
+            }
         }
-        let mut check = conflict::Check::default();
-        // A staged .gitignore must not decide which concurrent edits survive
-        // this batch. Apply those files last, descendants before parents.
+        // A new .gitignore must not decide about an edit in this batch: such files come last, the inner
+        // ones first.
         let targets =
             changes.iter().enumerate().filter(|(_, c)| !c.inside && !matches!(c.kind, Kind::Mode(_)));
         let ordinary = targets.clone().filter(|(_, c)| !c.path.ends_with(".gitignore"));
         let ignores = targets.rev().filter(|(_, c)| c.path.ends_with(".gitignore"));
-        let mut held = None;
+        let mut folder = Folder::default();
         for (i, change) in ordinary.chain(ignores) {
-            let (origin, home) = home_of(&change.path).expect("checked during preparation");
-            // Two runs of ader can end at the same moment, and `fs.write` takes this lock too. The last
-            // folder is let go first, so that they never wait for each other.
-            let dir = change.path.parent();
-            if held.as_ref().is_none_or(|(at, _)| *at != dir) {
-                drop(held.take());
-                held = Some((dir, lock_parent(&change.path)));
-            }
-            let moved = match fs::symlink_metadata(&change.path) {
-                Ok(live) if check.keep(origin, change, &live) => {
-                    let what = if change.kind == Kind::Whiteout { "not removed" } else { "not written" };
-                    skipped.push((change.path.clone(), what.into()));
-                    continue;
-                }
-                Ok(_) => {
-                    let aside = home.join(format!("old-{i}"));
-                    let mode = move_aside(&change.path, &aside, &mut journal);
-                    mode.map(|mode| Undo::Moved { from: change.path.clone(), aside, mode })
-                }
-                Err(e) => Err(e),
-            };
-            match moved {
-                Ok(undo) => journal.push(undo),
-                // It is not there, or went away just now, as another build does it.
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            let home = home_of(&change.path).expect("checked before the preparation");
+            folder.enter(&change.path);
+            let live = match fs::symlink_metadata(&change.path) {
+                Ok(live) => Some(live),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                 Err(e) => return Err(e),
+            };
+            if !is_free(&mut check, change, live.as_ref())? {
+                continue;
+            }
+            if let Some(live) = live {
+                let aside = home.join(format!("old-{i}"));
+                match move_aside(&change.path, &aside, &mut journal) {
+                    Ok(mode) => {
+                        if live.nlink() > 1 {
+                            check.renamed(&aside);
+                        }
+                        journal.push(Undo::Moved { from: change.path.clone(), aside, mode });
+                    }
+                    // It went away just now, as another build does it.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
             }
             match &change.kind {
                 Kind::Mode(_) | Kind::Whiteout => {}
@@ -973,6 +1065,7 @@ fn apply_with_sync(
                     journal.push(Undo::Placed {
                         path: change.path.clone(),
                         trash: home.join(format!("trash-{i}")),
+                        placed: check.renamed(&change.path),
                     });
                     if change.kind == Kind::Dir {
                         let mode = fs::symlink_metadata(&change.upper)?.mode() & KEEP_MODE;
@@ -983,8 +1076,10 @@ fn apply_with_sync(
             count += 1;
         }
         for (change, mode) in &late {
-            chmod(change, *mode, &mut journal)?;
-            count += 1;
+            if is_free(&mut check, change, None)? {
+                chmod(change, *mode, &mut journal)?;
+                count += 1;
+            }
         }
         // A new directory is writable-to-us while it is filled; its real mode comes last.
         final_modes.sort_by_key(|(p, _)| std::cmp::Reverse(depth(p)));
@@ -1001,14 +1096,16 @@ fn apply_with_sync(
             // The commit is done and stays so, whatever the cleanup says.
             let retained =
                 stagings.iter().filter_map(|s| s.remove().map(|why| (s.real.clone(), why))).collect();
-            Ok(Applied { count, skipped, retained })
+            gone.sort();
+            gone.dedup();
+            Ok(Applied { count, gone, retained })
         }
         Err(e) => {
-            let failed = roll_back(journal);
+            let failed = roll_back(journal, &mut check);
             if failed.is_empty() {
                 finish(&stagings);
                 let message = format!("{e}; the project was restored to its state before the call");
-                Err(ApplyError { began: true, ..ApplyError::clean(message) })
+                Err(ApplyError { began: true, theirs, ..ApplyError::clean(message) })
             } else {
                 Err(ApplyError {
                     message: format!(
@@ -1019,6 +1116,7 @@ fn apply_with_sync(
                     began: true,
                     kept: stagings.iter().map(|s| s.real.clone()).collect(),
                     stopped: None,
+                    theirs,
                 })
             }
         }
@@ -1053,7 +1151,9 @@ pub fn list(sb: &Sandbox, items: &[(PathBuf, String)]) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod concurrent;
     mod staged_sync;
+    mod times;
 
     use std::os::unix::fs::MetadataExt;
 
@@ -1090,13 +1190,13 @@ mod tests {
 
     impl Project {
         fn homes(&self) -> Vec<Home> {
-            vec![Home {
-                started: (i64::MAX, 0),
-                root: self.root.clone(),
-                base: self.root.clone(),
-                dir: self.apply.clone(),
-            }]
+            vec![Home { root: self.root.clone(), base: self.root.clone(), dir: self.apply.clone() }]
         }
+    }
+
+    /// Nobody else can have done anything since.
+    fn later() -> Before {
+        Before { started: (i64::MAX, 0), dirs: HashMap::new(), complete: false }
     }
 
     fn put(path: &Path, text: &str) {
@@ -1107,7 +1207,7 @@ mod tests {
     fn apply_all(p: &Project) -> Result<Applied, ApplyError> {
         let found = collect(&p.root, &p.upper, &alive).unwrap();
         assert!(found.unsupported.is_empty(), "{:?}", found.unsupported);
-        apply(&found.changes, &p.homes(), &alive)
+        apply(&found.changes, &p.homes(), &later(), &alive)
     }
 
     fn count_files(dir: &Path) -> usize {
@@ -1186,7 +1286,7 @@ mod tests {
         let mut journal = Vec::new();
         let moved = move_aside(&p.root.join("a"), &p.root.join("locked/aside"), &mut journal);
         // The directory was opened up for the retry; the journal is what puts it back.
-        let failed = roll_back(journal);
+        let failed = roll_back(journal, &mut Check::new(&[], &p.homes(), &later()));
         let mode = mode_of(&p.root.join("a"));
         chmod(&p.root.join("locked"), 0o755);
         chmod(&p.root.join("a"), 0o755);
@@ -1196,47 +1296,19 @@ mod tests {
     }
 
     #[test]
-    fn a_rolled_back_mode_change_restores_every_mode_bit() {
-        let p = project();
-        put(&p.root.join("d/e/f"), "x");
-        chmod(&p.root.join("d/e"), 0o2775);
-        put(&p.upper.join("d/e/f"), "x");
-        chmod(&p.upper.join("d/e"), 0o555);
-        let mut found = collect(&p.root, &p.upper, &alive).unwrap();
-        // A second mode change that cannot be applied: the first has to be undone.
-        found.changes.push(Change {
-            path: p.root.join("gone"),
-            upper: p.upper.clone(),
-            kind: Kind::Mode(0o555),
-            replaces: false,
-            inside: false,
-        });
-        let error = apply(&found.changes, &p.homes(), &alive).unwrap_err();
-        let restored = mode_of(&p.root.join("d/e"));
-        chmod(&p.upper.join("d/e"), 0o755);
-        assert!(error.restored, "{error:?}");
-        assert_eq!(restored, 0o2775);
-    }
-
-    #[test]
     fn roots_that_share_a_staging_directory_create_it_once() {
         let p = project();
         put(&p.root.join("src/old"), "o");
         fs::create_dir_all(p.root.join("out")).unwrap();
         put(&p.upper.join("src/new"), "s");
         put(&p.upper.join("out/new"), "o");
-        let home = |sub: &str| Home {
-            started: (i64::MAX, 0),
-            root: p.root.join(sub),
-            base: p.root.clone(),
-            dir: p.apply.clone(),
-        };
+        let home = |sub: &str| Home { root: p.root.join(sub), base: p.root.clone(), dir: p.apply.clone() };
         let upper = |sub: &str| p.upper.join(sub);
         let mut changes = Vec::new();
         for sub in ["src", "out"] {
             changes.extend(collect(&p.root.join(sub), &upper(sub), &alive).unwrap().changes);
         }
-        assert_eq!(apply(&changes, &[home("src"), home("out")], &alive).unwrap().count, 2);
+        assert_eq!(apply(&changes, &[home("src"), home("out")], &later(), &alive).unwrap().count, 2);
         assert!(p.root.join("src/new").exists() && p.root.join("out/new").exists());
         assert!(!p.apply.exists());
     }
@@ -1253,7 +1325,7 @@ mod tests {
         put(&p.upper.join("dist/doc"), "now a file");
         chmod(&p.upper.join("dist"), 0o555);
         let found = collect(&p.root, &p.upper, &alive).unwrap();
-        let result = apply(&found.changes, &p.homes(), &alive);
+        let result = apply(&found.changes, &p.homes(), &later(), &alive);
         let mode = mode_of(&p.root.join("dist"));
         chmod(&p.root.join("dist"), 0o755);
         chmod(&p.upper.join("dist"), 0o755);
@@ -1269,7 +1341,7 @@ mod tests {
         let found = collect(&p.root, &p.upper, &alive).unwrap();
         assert_eq!(found.changes.len(), 1, "{:?}", found.changes);
         assert_eq!((&found.changes[0].path, &found.changes[0].kind), (&p.root, &Kind::Mode(0o555)));
-        let result = apply(&found.changes, &p.homes(), &alive);
+        let result = apply(&found.changes, &p.homes(), &later(), &alive);
         let mode = mode_of(&p.root);
         chmod(&p.root, 0o755);
         chmod(&p.upper, 0o755);
@@ -1293,7 +1365,7 @@ mod tests {
             }
             Ok(())
         };
-        let error = apply(&found.changes, &p.homes(), &stop_at_third).unwrap_err();
+        let error = apply(&found.changes, &p.homes(), &later(), &stop_at_third).unwrap_err();
         assert_eq!((error.restored, error.stopped), (true, Some(Stop::Cancelled)), "{error:?}");
         assert!(seen.into_inner() < 300, "all files were prepared before the clock was looked at");
         assert_eq!(calls.into_inner(), 3, "asked again after it said stop");
@@ -1315,7 +1387,7 @@ mod tests {
             );
             Err(Stop::CommandTimeout)
         };
-        let error = apply(&found.changes, &p.homes(), &stop).unwrap_err();
+        let error = apply(&found.changes, &p.homes(), &later(), &stop).unwrap_err();
         assert_eq!(error.stopped, Some(Stop::CommandTimeout), "{error:?}");
         let copied = copied.into_inner();
         assert!(copied < 24 << 20, "the whole file was copied first: {copied}");
@@ -1389,28 +1461,6 @@ mod tests {
     }
 
     #[test]
-    fn a_commit_waits_for_another_run_that_is_just_replacing_the_file() {
-        let p = project();
-        let file = p.root.join("src/a");
-        put(&file, "old");
-        put(&p.upper.join("src/a"), "program");
-        let found = collect(&p.root, &p.upper, &alive).unwrap();
-        let started = start(&p.root, &p.upper).unwrap();
-        let homes: Vec<Home> = p.homes().into_iter().map(|home| Home { started, ..home }).collect();
-        let held = lock_parent(&file).unwrap();
-        let applied = thread::scope(|scope| {
-            let commit = scope.spawn(|| apply(&found.changes, &homes, &alive).unwrap());
-            // Without the lock the commit is over by then.
-            thread::sleep(std::time::Duration::from_millis(100));
-            fs::write(&file, "another run").unwrap();
-            drop(held);
-            commit.join().unwrap()
-        });
-        assert_eq!((applied.count, applied.skipped.len()), (0, 1), "{applied:?}");
-        assert_eq!(fs::read_to_string(&file).unwrap(), "another run");
-    }
-
-    #[test]
     fn a_failure_while_preparing_changes_nothing() {
         let p = project();
         put(&p.root.join("a"), "old");
@@ -1420,12 +1470,7 @@ mod tests {
         // Someone put an entry where the first temporary file goes: it is not touched.
         let home = p.apply.clone();
         fs::create_dir_all(&home).unwrap();
-        let error = apply(
-            &found.changes,
-            &[Home { started: (i64::MAX, 0), root: p.root.clone(), base: p.root.clone(), dir: home.clone() }],
-            &alive,
-        )
-        .unwrap_err();
+        let error = apply(&found.changes, &p.homes(), &later(), &alive).unwrap_err();
         assert!(error.message.contains("cannot create"), "{error:?}");
         assert_eq!(fs::read_to_string(p.root.join("a")).unwrap(), "old");
         assert!(home.is_dir(), "a directory that was not created by apply is not removed");
@@ -1438,7 +1483,7 @@ mod tests {
         put(&p.upper.join("a"), "new");
         let found = collect(&p.root, &p.upper, &alive).unwrap();
         let cancelled = || Err(Stop::Cancelled);
-        let error = apply(&found.changes, &p.homes(), &cancelled).unwrap_err();
+        let error = apply(&found.changes, &p.homes(), &later(), &cancelled).unwrap_err();
         assert!(error.restored && error.message.contains("cancelled"), "{error:?}");
         assert_eq!(fs::read_to_string(p.root.join("a")).unwrap(), "old");
     }
@@ -1616,7 +1661,7 @@ mod tests {
         assert!(out.changes.is_empty(), "{} entries were handled after the whole scan", out.changes.len());
 
         let copy = p.root.join("copy");
-        let result = prepare_tree(&p.upper, &copy, &mut HashMap::new(), true, &ticker, &mut |_| Ok(()));
+        let result = prepare_tree(&p.upper, &copy, &mut HashMap::new(), true, &ticker, &mut |_, _| Ok(()));
         assert!(matches!(result, Err(PrepareError::Stop(Stop::Cancelled))));
         assert_eq!(count_files(&copy), 0, "files were copied after the whole scan");
     }

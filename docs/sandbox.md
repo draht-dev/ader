@@ -448,31 +448,64 @@ Links themselves are checked at apply. Mounting a link read-only would also cove
    commits. A write error can first appear at `fsync`. Even a failure on the last file
    discards the entire set of changes, including files synchronized in earlier groups.
 
-   **Concurrent edits.** Before starting the program, ader updates the timestamps of the
-   project's `.ader` directory and reads its change time (`ctime`) from the filesystem.
-   If it cannot do that, it uses the call's private staging directory. At commit, ader
-   checks each original just before moving it aside. A newer file stays in the project
-   unless its bytes match the program's version. This also protects a file the program
-   removed or moved away, or one somebody else created under the same name. When the
-   program removes or replaces a whole directory, a newer entry anywhere inside keeps
-   the whole original tree in place. Directory permission changes still apply.
-   For the check and the rename ader tries to lock the directory, as `tools.fs.write`
-   does, so two ader processes do not replace each other's version unseen.
+   **Concurrent edits.** A program's changes are applied together or not at all. If somebody
+   else worked in the same place while it ran, none of them is applied and their version
+   stays. The changes of one program can depend on each other: applying only one half of a
+   move would delete the only copy of a file.
 
-   Inside a directory ignored by Git, the program's version wins so concurrent builds
-   can update their output. ader checks the project's `.git/info/exclude` and the
-   `.gitignore` files along the path only on a possible conflict. It applies staged
-   `.gitignore` files last. A rule for a single file such as `.env` does not give the
-   program precedence.
+   Before the program starts, ader updates the timestamps of the project's `.ader` directory
+   and reads its change time (`ctime`) from the filesystem. If it cannot do that, it uses the
+   call's private staging directory. The search for protected paths also records the inode of
+   each directory. `sandbox_hint` names up to ten conflicts and what happened:
 
-   `exec` returns the program's output and names skipped paths in `sandbox_hint`.
-   Other changes still apply. Only those count toward `applied_changes`. A sandboxed
-   MCP server uses its start time across exchanges and reports a skipped change as
-   an error of the call.
+   | Word | What somebody else did where the program changed something |
+   | --- | --- |
+   | `changed` | Wrote, moved or created a file, also inside a directory the program removed or replaced. Identical bytes are no conflict. |
+   | `replaced` | Put another directory in place of one on the way there. The files in it can be old. |
+   | `new` | Created or moved a directory to a name the program created as well. |
+   | `removed` | Removed or moved away the directory. |
 
-   **Commit and rollback.** ader moves each remaining original aside into the private
-   directory and records each step in a journal. Any error
-   rolls everything back. Only after the whole batch succeeded are the moved-aside originals
+   ader checks every place after preparing the new content, before it touches the project. It
+   checks again right before each rename, and a conflict found then rolls everything back. For
+   that check and the rename it tries to lock the directory, as `tools.fs.write` does, so two
+   ader processes do not replace each other's version unseen.
+
+   `exec` still returns the program's exit code and output, with `discarded_changes`. A
+   sandboxed MCP server uses its start time across exchanges. Its answer has no
+   `sandbox_hint`, so the message is an error of the call.
+
+   **Directories Git ignores** hold build output, and an editor or another build may write
+   there at the same time. The program's version wins. If somebody else removed such a
+   directory, ader leaves out what the program changed in it and names it in `sandbox_hint`.
+   It does that only if Git ignores everything the program changed. Otherwise the removal is
+   a conflict.
+
+   ader reads `.git/info/exclude` and the `.gitignore` files from the project root down to the
+   directory. It applies staged `.gitignore` files last. A repository inside an ignored
+   directory is not ignored. A rule for a single file such as `.env` does not give the program
+   precedence. ader does not use these rules, so a directory only they name is checked like any
+   other:
+
+   - a pattern with braces, a backslash, `//`, `***` or an unusual `[class]`
+   - an ignore file that is a symbolic link or larger than 1 MiB
+   - rules above the project root, global excludes, and the main repository's exclude file for
+     a linked worktree
+
+   **Modification times.** Make, Cargo and other tools rebuild what is older than its sources.
+   The times from the overlay can mislead them, so ader adjusts them in two cases. The order
+   in which the program wrote its files stays, and so does a time from before its start, as in
+   an unpacked archive.
+
+   - The program changed files Git does not ignore. All its files get the time at which they
+     arrive. Otherwise a build that somebody else ran just before would count as up to date.
+   - Somebody else edited such a file while the program ran. Ignored files get a time just
+     before that edit, because the program may have read the old version.
+
+   **Commit and rollback.** ader moves each original aside into the private directory and
+   records each step in a journal. Any error rolls everything back. What somebody else changed
+   after the program's version was in place stays. The error then names the directory that
+   keeps the original. In a directory Git ignores this happens without a message. Only after
+   the whole batch succeeded are the moved-aside originals
    deleted (failing to do that is reported, see the known limits, and never undoes the commit).
    Directory mode changes, including that of a write root itself, are journaled with the complete
    original mode (set-id and sticky bits too) and come around the content: a directory that
@@ -494,8 +527,8 @@ Links themselves are checked at apply. Mounting a link read-only would also cove
    the paths and says "NOT applied", or a host error says that nothing was changed (or what
    could not be restored). The staging directory is removed in every case.
 
-A call's result carries `applied_changes` (when > 0). A call that timed out or hit the output
-cap applies nothing and says `discarded_changes`. The call holds the project lock (below) from
+A call's result carries `applied_changes` (when > 0). A call that timed out, hit the output
+cap or met a conflict applies nothing and says `discarded_changes`. The call holds the project lock (below) from
 start to the end of the apply.
 
 **Overlay teardown.** Removing the last overlay mount can make Linux write back the whole
@@ -606,10 +639,20 @@ body, so a host-side edit cannot interleave with staging and its apply step. The
 ## Known limits
 
 * The staged check uses a strictly newer `ctime`. It can miss edits in the same clock
-  tick, and clocks can differ between filesystems. It cannot detect that somebody
-  deleted a file that the program writes back. An editor can still write between the
-  final check and the rename. A move can leave both the edited source and the
-  program's copy at its destination. Landlock writes directly and has no staged check.
+  tick, and clocks can differ between filesystems. An editor can still write between the
+  final check and the rename. If somebody deleted a file the program changed, it comes
+  back. In a project with over 100,000 entries, or with a directory ader cannot list, a
+  conflict of the kind `new` goes unnoticed and `replaced` may. Landlock writes directly and
+  has no staged check.
+* The staged check can also be too strict. A file somebody only touched, linked or gave
+  another mode counts as changed. A program that rewrites every file conflicts with an edit
+  of any of them, even if it did not change their content.
+* A tracked file inside an ignored directory counts as ignored. Build output Git does not
+  ignore counts as a source, also for its modification time.
+* A lock a program takes in the project does not reach out of the sandbox. If Cargo runs
+  inside and outside at the same time with the same `target/`, one build can use the other's
+  output and run an older program once. A build that starts outside in the last milliseconds
+  before the changes arrive can even count as up to date.
 * The network proxy needs bubblewrap: with entries in `allow.net`, `exec` is refused under the native backend and
   with `backend = "off"`. Its own limits are in [network.md](network.md#known-limits).
 * **Git discovery** stops at the project and the configured roots. A repository elsewhere on

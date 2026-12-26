@@ -339,7 +339,7 @@ impl Service {
 
     /// To be called after an exchange that ended well, while the caller still holds the project lock for
     /// writing. A program that changed nothing is given back. Any other is ended and its changes are
-    /// applied as after an `exec`. A refusal or a skipped edit is an error of the exchange.
+    /// applied as after an `exec`. If they are not, that is an error of the exchange.
     pub fn settle(mut self, ctx: &CallContext<'_>) -> Result<Option<Self>, HostError> {
         if !self.job.as_ref().is_some_and(Job::touched) {
             // What it wrote before its answer can still be in the pipe.

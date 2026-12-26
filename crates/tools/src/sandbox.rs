@@ -605,8 +605,9 @@ impl SandboxRuntime {
                     });
                     staged.push((dest.clone(), upper));
                 }
-                let started = stage::start(sb.root(), &job.dir).map_err(|e| fail("filesystem clock", &e))?;
-                job.plan = Plan::Staged(Staged { overlays: staged, protected: found.independent, started });
+                let before = stage::Before::now(sb.root(), &job.dir, found.dirs, found.incomplete.is_none())
+                    .map_err(|e| fail("filesystem clock", &e))?;
+                job.plan = Plan::Staged(Staged { overlays: staged, protected: found.independent, before });
             }
         }
         if self.proxy && run.proxy {
@@ -735,7 +736,7 @@ pub struct Run<'a> {
 struct Staged {
     overlays: Vec<(PathBuf, PathBuf)>,
     protected: Vec<PathBuf>,
-    started: stage::Start,
+    before: stage::Before,
 }
 
 enum Plan {
@@ -751,9 +752,11 @@ pub struct Outcome {
     /// The command's time limit passed while its changes were being checked or prepared, so none
     /// were applied.
     pub timed_out: bool,
-    /// Staged changes thrown away because the call did not end normally.
+    /// Staged changes thrown away because the call did not end normally, or somebody else changed the same
+    /// places.
     pub discarded: usize,
-    /// Also returned as an error to a server, whose response has no sandbox_hint.
+    /// What was not applied because of somebody else, and why. For a server this is an error, because its
+    /// answer has no `sandbox_hint`.
     pub conflict: Option<String>,
     pub hint: Option<String>,
 }
@@ -846,7 +849,7 @@ impl Job {
     }
 
     /// After the program is gone, whichever way the call ended. Staged: checks every change
-    /// against the protected-path policy and skips conflicts (`apply` false: none, counted
+    /// against the protected-path policy and applies all or none (`apply` false: none, counted
     /// as discarded). Native: removes protected names that the program managed to create.
     /// `code` and `stderr` are for the hint; `alive` says when to give up.
     pub fn finish(
@@ -964,7 +967,7 @@ fn finish_staged(
     alive: &(dyn Fn() -> Result<(), Stop> + Sync),
     touched: &mut bool,
 ) -> Result<Outcome, HostError> {
-    let Staged { overlays, protected, started } = plan;
+    let Staged { overlays, protected, before } = plan;
     let not_applied = |why: &str| {
         HostError::new(format!(
             "exec: the program's changes were NOT applied ({why}); nothing was changed in the project"
@@ -1035,24 +1038,35 @@ fn finish_staged(
             } else {
                 (root.clone(), root.join(format!(".ader-apply-{id}")))
             };
-            Home { root: root.clone(), base, dir, started: *started }
+            Home { root: root.clone(), base, dir }
         })
         .collect();
-    let result = stage::apply(&changes, &homes, alive);
+    let result = stage::apply(&changes, &homes, before, alive);
     // Also changes that were undone: somebody may have seen them.
     *touched = match &result {
         Ok(applied) => applied.count > 0,
         Err(e) => e.began,
     };
     match result {
-        Ok(applied) => Ok(Outcome {
-            applied: applied.count,
-            conflict: (!applied.skipped.is_empty()).then(|| format!(
-                "Somebody else changed these paths while the program was running, and their version stays: {}. If \
-                 you still need the program's changes, look at the paths and run it again.",
-                stage::list(sb, &applied.skipped)
+        Ok(applied) => {
+            let conflict = (!applied.gone.is_empty()).then(|| {
+                format!(
+                    "Somebody else removed build output while this program was running. What the program changed \
+                     in it was left out: {}.",
+                    stage::list(sb, &applied.gone)
+                )
+            });
+            let hint = retained_hint(&applied.retained);
+            Ok(Outcome { applied: applied.count, conflict, hint, ..Outcome::default() })
+        }
+        Err(e) if e.restored && !e.theirs.is_empty() => Ok(Outcome {
+            discarded: top,
+            conflict: Some(format!(
+                "Nothing this program changed was applied. Somebody else worked in the same place while it was \
+                 running, and their version stays: {}. If you still need the program's changes, look at what is \
+                 there now and run it again.",
+                stage::list(sb, &e.theirs)
             )),
-            hint: retained_hint(&applied.retained),
             ..Outcome::default()
         }),
         Err(e) if e.restored => match e.stopped {
@@ -1097,6 +1111,8 @@ pub struct Scan {
     pub names: BTreeSet<PathBuf>,
     /// Why the search is not complete; then `grants` must not be used.
     pub incomplete: Option<String>,
+    /// The directories that were searched, unless hard links are checked.
+    pub dirs: HashMap<PathBuf, stage::Id>,
 }
 
 fn protected_name(name: &OsStr) -> bool {
@@ -1292,6 +1308,9 @@ impl Walk<'_> {
             }
             return vec![dir.to_owned()];
         }
+        if self.links.is_none() {
+            self.out.dirs.insert(dir.to_owned(), stage::id(&meta));
+        }
         let entries = match fs::read_dir(dir).and_then(|e| e.take(self.budget).collect::<Result<Vec<_>, _>>())
         {
             Ok(entries) => entries,
@@ -1424,7 +1443,8 @@ mod tests {
         let sb = Sandbox::new(&root, &allow(&["."])).unwrap();
         let overlays = vec![(root.clone(), upper)];
         let mut applied = false;
-        let plan = Staged { overlays, protected: vec![], started: (i64::MAX, 0) };
+        let before = stage::Before { started: (i64::MAX, 0), dirs: HashMap::new(), complete: false };
+        let plan = Staged { overlays, protected: vec![], before };
         let mut finish = |stop| finish_staged(&sb, &plan, &job, true, &|| Err(stop), &mut applied);
         let outcome = finish(Stop::CommandTimeout).unwrap();
         assert!(outcome.timed_out && outcome.applied == 0, "{outcome:?}");
