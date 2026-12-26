@@ -162,14 +162,22 @@ fn same_bytes(path: &Path, len: u64, hash: u64) -> io::Result<bool> {
 /// Lock the destination directory even when two runs have different roots.
 /// A program may hold the lock indefinitely, or the mount may lack flock.
 pub fn lock_parent(path: &Path) -> Option<File> {
+    open_parent(path).filter(lock)
+}
+
+pub fn open_parent(path: &Path) -> Option<File> {
     let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW;
-    let file = OpenOptions::new().read(true).custom_flags(flags.bits() as i32).open(path.parent()?).ok()?;
+    OpenOptions::new().read(true).custom_flags(flags.bits() as i32).open(path.parent()?).ok()
+}
+
+/// Waits for the lock of the open directory `dir`. Says whether it has it.
+pub fn lock(dir: &File) -> bool {
     let until = Instant::now() + Duration::from_millis(if cfg!(test) { 10_000 } else { 200 });
     loop {
-        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => return Some(file),
+        match flock(dir, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return true,
             Err(Errno::AGAIN) if Instant::now() < until => std::thread::sleep(Duration::from_millis(2)),
-            Err(_) => return None,
+            Err(_) => return false,
         }
     }
 }

@@ -471,63 +471,41 @@ Links themselves are checked at apply. Mounting a link read-only would also cove
    discards the entire set of changes, including files synchronized in earlier groups.
 
    **Concurrent edits.** A program's changes are applied together or not at all. If somebody
-   else worked in the same place while it ran, none of them is applied and their version
-   stays. The changes of one program can depend on each other: applying only one half of a
-   move would delete the only copy of a file.
+   else changed something the program changed as well, none of them is applied and the other
+   version stays. This also holds for build output and other files Git ignores. The changes of
+   one program can depend on each other: applying only one half of a move would delete the
+   only copy of a file, and the output of two builds does not fit together.
 
-   Before the program starts, ader updates the timestamps of the project's `.ader` directory
-   and reads its change time (`ctime`) from the filesystem. If it cannot do that, it uses the
-   call's private staging directory. The search for protected paths also records the inode of
-   each directory. `sandbox_hint` names up to ten conflicts and what happened:
+   The search for protected paths also records which files and directories there are. Then
+   ader updates the timestamps of the project's `.ader` directory and reads its change time
+   (`ctime`) from the filesystem. If it cannot do that, it uses the call's private staging
+   directory. What is newer, was not there before or is missing now is somebody else's work.
+   `sandbox_hint` names up to ten such places and what happened:
 
    | Word | What somebody else did where the program changed something |
    | --- | --- |
-   | `changed` | Wrote, moved or created a file, also inside a directory the program removed or replaced. Identical bytes are no conflict. |
-   | `replaced` | Put another directory in place of one on the way there. The files in it can be old. |
-   | `new` | Created or moved a directory to a name the program created as well. |
-   | `removed` | Removed or moved away the directory. |
+   | `changed` | Wrote or replaced it, or something in a directory the program removed or replaced. |
+   | `removed` | Removed it or moved it away. |
+   | `replaced` | Put another directory in the place of one above it. The files in it can be old. |
+   | `new` | Created something of the same name, or moved it there. |
+
+   There is no conflict if both wrote the same bytes, both removed the same thing, or both put
+   different files into one directory, even a new one.
 
    ader checks every place after preparing the new content, before it touches the project. It
    checks again right before each rename, and a conflict found then rolls everything back. For
    that check and the rename it tries to lock the directory, as `tools.fs.write` does, so two
-   ader processes do not replace each other's version unseen.
+   ader processes do not replace each other's version unseen. If the filesystem supports it, a
+   rename never replaces a file that appears in the last moment.
 
    `exec` still returns the program's exit code and output, with `discarded_changes`. A
    sandboxed MCP server uses its start time across exchanges. Its answer has no
    `sandbox_hint`, so the message is an error of the call.
 
-   **Directories Git ignores** hold build output, and an editor or another build may write
-   there at the same time. The program's version wins. If somebody else removed such a
-   directory, ader leaves out what the program changed in it and names it in `sandbox_hint`.
-   It does that only if Git ignores everything the program changed. Otherwise the removal is
-   a conflict.
-
-   ader reads `.git/info/exclude` and the `.gitignore` files from the project root down to the
-   directory. It applies staged `.gitignore` files last. A repository inside an ignored
-   directory is not ignored. A rule for a single file such as `.env` does not give the program
-   precedence. ader does not use these rules, so a directory only they name is checked like any
-   other:
-
-   - a pattern with braces, a backslash, `//`, `***` or an unusual `[class]`
-   - an ignore file that is a symbolic link or larger than 1 MiB
-   - rules above the project root, global excludes, and the main repository's exclude file for
-     a linked worktree
-
-   **Modification times.** Make, Cargo and other tools rebuild what is older than its sources.
-   The times from the overlay can mislead them, so ader adjusts them in two cases. The order
-   in which the program wrote its files stays, and so does a time from before its start, as in
-   an unpacked archive.
-
-   - The program changed files Git does not ignore. All its files get the time at which they
-     arrive. Otherwise a build that somebody else ran just before would count as up to date.
-   - Somebody else edited such a file while the program ran. Ignored files get a time just
-     before that edit, because the program may have read the old version.
-
    **Commit and rollback.** ader moves each original aside into the private directory and
    records each step in a journal. Any error rolls everything back. What somebody else changed
    after the program's version was in place stays. The error then names the directory that
-   keeps the original. In a directory Git ignores this happens without a message. Only after
-   the whole batch succeeded are the moved-aside originals
+   keeps the original. Only after the whole batch succeeded are the moved-aside originals
    deleted (failing to do that is reported, see the known limits, and never undoes the commit).
    Directory mode changes, including that of a write root itself, are journaled with the complete
    original mode (set-id and sticky bits too) and come around the content: a directory that
@@ -661,20 +639,26 @@ body, so a host-side edit cannot interleave with staging and its apply step. The
 ## Known limits
 
 * The staged check uses a strictly newer `ctime`. It can miss edits in the same clock
-  tick, and clocks can differ between filesystems. An editor can still write between the
-  final check and the rename. If somebody deleted a file the program changed, it comes
-  back. In a project with over 100,000 entries, or with a directory ader cannot list, a
-  conflict of the kind `new` goes unnoticed and `replaced` may. Landlock writes directly and
+  tick. An editor can still write between the final check and the rename. In a project with
+  over 100,000 entries, or with a directory ader cannot list, it does not know everything that
+  was there before. A file the program changed can then come back after somebody deleted it,
+  and old files somebody moved to the same place can be replaced. Landlock writes directly and
   has no staged check.
 * The staged check can also be too strict. A file somebody only touched, linked or gave
   another mode counts as changed. A program that rewrites every file conflicts with an edit
   of any of them, even if it did not change their content.
-* A tracked file inside an ignored directory counts as ignored. Build output Git does not
-  ignore counts as a source, also for its modification time.
-* A lock a program takes in the project does not reach out of the sandbox. If Cargo runs
-  inside and outside at the same time with the same `target/`, one build can use the other's
-  output and run an older program once. A build that starts outside in the last milliseconds
-  before the changes arrive can even count as up to date.
+* A lock a program takes in the project does not reach out of the sandbox. Cargo inside and
+  outside do not wait for each other. If both build in the same `target/` at the same time,
+  what the one inside built is usually discarded.
+* **Later builds can miss an edit made during a build.** Make, Cargo and `tsc -b` compare
+  modification times, which mislead them in two cases:
+  - Somebody replaces a source file while a program builds in ader. Many editors, `git switch`
+    and `tools.fs.write` replace a file instead of writing into it. A program that has already
+    looked at the file still gets the old one, and its output is newer than the edit.
+  - A program changes a source file, and somebody builds outside before that change arrives.
+    The file is then older than their output.
+
+  Save the file again or `touch` it, and the next build includes it (#80).
 * A program gets no UDP, netlink, raw or other sockets, with bubblewrap neither. So `os.networkInterfaces()` throws in
   Node.js, and so do tools that call it, for example to print the address of a development server.
 * The network proxy needs bubblewrap: with entries in `allow.net`, `exec` is refused under the native backend and
