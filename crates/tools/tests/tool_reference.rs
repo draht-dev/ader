@@ -1,15 +1,32 @@
 use std::sync::Arc;
 
 use ader_config::{Config, NetRule};
-use ader_tools::{register_code, CatalogBuilder};
+use ader_tools::{register_code, CatalogBuilder, ToolCatalog};
+use serde_json::json;
 
-#[test]
-fn script_reference_covers_the_catalog_with_network_and_code_tools() {
+/// Every function ader itself has.
+fn all() -> Arc<ToolCatalog> {
     let mut builder = CatalogBuilder::with_builtins();
     register_code(&mut builder);
     let mut config = Config::default();
     config.allow.net.push(NetRule::parse("example.org").unwrap());
-    let catalog = Arc::new(builder.build().unwrap()).for_config(&config).unwrap();
+    Arc::new(builder.build().unwrap()).for_config(&config).unwrap()
+}
+
+/// What a result means (the `code` of `exec`, say) stands behind the first sentence, which is all that a search shows of
+/// a description that is too long.
+#[test]
+fn a_search_shows_the_whole_description_of_every_function() {
+    let catalog = all();
+    for entry in catalog.entries() {
+        let found = catalog.api(&[json!({ "query": entry.key() })]).unwrap();
+        assert!(found.contains(entry.description.trim()), "{}: {found}", entry.key());
+    }
+}
+
+#[test]
+fn script_reference_covers_the_catalog_with_network_and_code_tools() {
+    let catalog = all();
 
     let table =
         include_str!("../../../docs/tools.md").split("\n\n").find(|block| block.starts_with('|')).unwrap();

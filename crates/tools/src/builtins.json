@@ -71,7 +71,7 @@
     }
   }],
   "exec": [{
-    "description": "Run an allowed program without a shell. cmd is a bare name from allow.exec, resolved on PATH excluding project-local entries. Throws Violation (allow.exec, cwd). The earlier of timeout_s and the script deadline applies; code is null when ader stopped the program (time limit, output cap) and 128 + n when signal n ended it. If truncated, omitted_bytes and full_output (stderr_omitted_bytes and stderr_full_output) give the cut size and project-relative path to read with tools.fs.read({ path, offset, length }). Beyond 64 MiB per stream or 256 MiB spilled per task, the program is killed and output_cap_hit is true; output may be missing.",
+    "description": "Run an allowed program without a shell. cmd is a bare name from allow.exec, resolved on PATH without project-local entries. Throws Violation (allow.exec, cwd). The earlier of timeout_s and the script deadline applies; code is null when ader killed it, 128 + n when signal n did. If truncated, omitted_bytes and full_output (stderr_omitted_bytes and stderr_full_output) give the cut size and path for tools.fs.read({ path, offset, length }). Beyond 64 MiB per stream or 256 MiB spilled per task it is killed and output_cap_hit is true; output may be missing.",
     "inputSchema": {
       "properties": {
         "cmd": { "type": "string" },
