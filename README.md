@@ -92,6 +92,11 @@ Under Landlock a program cannot create, rename or remove entries directly in the
 project root. A build that creates `dist/` there can fail. If neither sandbox
 can enforce your rules, ader refuses to run the command.
 
+Programs do not see your home directory, so `cargo` does not find its downloaded
+packages and `npx` from nvm does not start. List the toolchains and package
+caches they may read in the global file. [The sandbox guide](docs/sandbox.md#toolchains-and-package-caches-in-the-home-directory)
+has lines to copy for Rust, Node, Go and Python.
+
 ## Providers
 
 Select a model with `--model provider/id` or `model.use`. The default is
