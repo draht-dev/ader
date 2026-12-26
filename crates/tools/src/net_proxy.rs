@@ -790,11 +790,13 @@ struct Half<'a, F> {
     ended: bool,
     /// Reading failed: the sender did not end, it is gone.
     lost: bool,
+    /// Bytes the receiver was given.
+    written: u64,
 }
 
 impl<'a, F: Filter> Half<'a, F> {
     fn new(from: &'a TcpStream, to: &'a TcpStream, filter: F) -> Self {
-        Self { from, to, filter, out: Vec::new(), at: 0, ended: false, lost: false }
+        Self { from, to, filter, out: Vec::new(), at: 0, ended: false, lost: false, written: 0 }
     }
 
     fn feed(&mut self, bytes: &[u8]) -> Result<(), Broken> {
@@ -821,6 +823,7 @@ impl<'a, F: Filter> Half<'a, F> {
         let moved = if writes {
             to.write(&self.out[self.at..]).map(|n| {
                 self.at += n;
+                self.written += n as u64;
                 if self.at == self.out.len() {
                     self.out.clear();
                     self.at = 0;
@@ -859,6 +862,8 @@ fn tunnel(client: &TcpStream, server: &TcpStream, rest: &[u8], gate: &Gate, reco
     let mut down = Half::new(server, client, Tunnel(0));
     let _ = up.feed(rest);
     let (mut up_open, mut down_open) = (true, true);
+    // What the client had been given when its end of file was read.
+    let mut given = 0;
     while up_open || down_open {
         let fds: Vec<_> = [up_open.then(|| up.waits_for()), down_open.then(|| down.waits_for())]
             .into_iter()
@@ -870,12 +875,19 @@ fn tunnel(client: &TcpStream, server: &TcpStream, rest: &[u8], gate: &Gate, reco
         }
         // A side that closed for writing can still read, so each direction ends for itself.
         if up_open && (up.step().is_err() || up.over()) {
+            if !up.ended && !up.lost {
+                // The client is there, and the server does not take what it sends.
+                record.error = Some(cut_off(record));
+            }
             up_open = false;
+            given = down.written;
             let _ = server.shutdown(Shutdown::Write);
         }
         if down_open && (down.step().is_err() || down.over()) {
-            // After the program has left, the server may end the connection as it likes.
-            if down.lost && up_open {
+            // Many servers reset a connection that the client has left. A client that only stopped writing
+            // looks the same, unless it was given something since: one that has left resets then.
+            let reads = !up.ended || (down.written > given && matches!(client.take_error(), Ok(None)));
+            if down.lost && !up.lost && reads {
                 record.error = Some(cut_off(record));
             }
             down_open = false;
@@ -974,6 +986,98 @@ mod tests {
     use super::*;
     use crate::net_lookup;
 
+    /// The next connection, which must come soon.
+    fn accept_soon(listener: &TcpListener) -> TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let started = Instant::now();
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    return stream;
+                }
+                Err(e) => assert!(started.elapsed() < Duration::from_secs(5), "nobody connected: {e}"),
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// What is recorded of a tunnel that ends by what `ends` does with the client's and the server's socket.
+    fn tunnelled(ends: impl FnOnce(TcpStream, TcpStream)) -> Record {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let name = server.local_addr().unwrap().to_string();
+        let net = Net::new(&[NetRule::parse(&name).unwrap()], Redactor::default());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let proxy = Proxy::start(listener, net).unwrap();
+        client.write_all(format!("CONNECT {name} HTTP/1.1\r\n\r\n").as_bytes()).unwrap();
+        let stream = accept_soon(&server);
+        for side in [&client, &stream] {
+            side.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        }
+        let mut head = [0u8; 39];
+        client.read_exact(&mut head).unwrap();
+        assert!(head.ends_with(b"\r\n\r\n"), "{head:?}");
+        ends(client, stream);
+        // Not cut off by the end of the proxy: the tunnel came to its own end.
+        proxy.records.recv_timeout(Duration::from_secs(5)).unwrap()
+    }
+
+    fn reset(stream: TcpStream) {
+        rustix::net::sockopt::set_socket_linger(&stream, Some(Duration::ZERO)).unwrap();
+    }
+
+    #[test]
+    fn a_reset_in_the_middle_of_an_upload_is_an_error() {
+        // The server takes nothing, so the proxy waits to write to it.
+        let r = tunnelled(|mut client, server| {
+            client.set_write_timeout(Some(Duration::from_millis(300))).unwrap();
+            while client.write(&[0u8; 64 * 1024]).is_ok() {}
+            reset(server);
+            // Until the proxy has seen it.
+            let _ = client.read_to_end(&mut Vec::new());
+        });
+        assert!(r.error.is_some() && r.sent > 0, "{r:?}");
+    }
+
+    /// The client has said all it wants and reads the answer.
+    #[test]
+    fn a_reset_while_a_half_closed_client_reads_is_an_error() {
+        let r = tunnelled(|mut client, mut server| {
+            client.write_all(b"hello").unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
+            let mut asked = String::new();
+            server.read_to_string(&mut asked).unwrap();
+            server.write_all(b"abc").unwrap();
+            client.read_exact(&mut [0u8; 3]).unwrap();
+            reset(server);
+            assert_eq!(client.read_to_end(&mut Vec::new()).unwrap(), 0);
+        });
+        assert!(r.error.is_some(), "{r:?}");
+        assert_eq!((r.status, r.sent, r.received), (Some(200), 5, 3));
+    }
+
+    /// Many servers reset a connection that the client has left.
+    #[test]
+    fn a_tunnel_that_the_client_leaves_first_is_no_error() {
+        for (last_words, resets) in [("", false), ("", true), ("bye", true)] {
+            let r = tunnelled(|mut client, mut server| {
+                client.write_all(b"hello").unwrap();
+                server.read_exact(&mut [0u8; 5]).unwrap();
+                server.write_all(b"abc").unwrap();
+                client.read_exact(&mut [0u8; 3]).unwrap();
+                drop(client);
+                assert_eq!(server.read_to_end(&mut Vec::new()).unwrap(), 0);
+                server.write_all(last_words.as_bytes()).unwrap();
+                thread::sleep(Duration::from_millis(50));
+                if resets {
+                    reset(server);
+                }
+            });
+            assert!(r.error.is_none() && r.sent == 5, "{last_words:?} {resets}: {r:?}");
+        }
+    }
+
     /// What is recorded of `request` when the server answers `reply` and is then silent (or resets the
     /// connection), and the call ends once the client has read what there is.
     fn recorded(request: &str, reply: &'static str, reset: bool) -> Record {
@@ -985,7 +1089,7 @@ mod tests {
         client.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
         let mut proxy = Proxy::start(listener, net).unwrap();
         client.write_all(request.replace("SERVER", &name).as_bytes()).unwrap();
-        let (mut stream, _) = server.accept().unwrap();
+        let mut stream = accept_soon(&server);
         stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
         while stream.read(&mut [0u8; 4096]).is_ok_and(|n| n > 0) {}
         stream.write_all(reply.as_bytes()).unwrap();
@@ -1022,10 +1126,12 @@ mod tests {
     /// That is no refusal of the host, which only the user could change.
     #[test]
     fn too_many_open_lookups_are_a_temporary_failure() {
+        static GIVES_UP: AtomicBool = AtomicBool::new(false);
         fn silent(_: &str, _: u16) -> io::Result<Vec<std::net::SocketAddr>> {
-            loop {
-                thread::park();
+            while !GIVES_UP.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
             }
+            Ok(Vec::new())
         }
         let net = Net::new(&[NetRule::parse("*.example.com").unwrap()], Redactor::default())
             .with_lookups(net_lookup::tests::all_in_use(silent));
@@ -1035,7 +1141,9 @@ mod tests {
         let mut proxy = Proxy::start(listener, net).unwrap();
         client.write_all(b"CONNECT one-more.example.com:443 HTTP/1.1\r\n\r\n").unwrap();
         let mut got = String::new();
-        client.read_to_string(&mut got).unwrap();
+        let read = client.read_to_string(&mut got);
+        GIVES_UP.store(true, Ordering::SeqCst);
+        read.unwrap();
         assert!(got.starts_with("HTTP/1.1 503 ") && got.contains("lookups"), "{got}");
         drop(client);
         proxy.stop();

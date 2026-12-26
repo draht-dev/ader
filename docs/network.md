@@ -129,8 +129,11 @@ and a `host_call` event ([events.md](events.md)), with the function `@net`:
   content alone. For a `net.fetch` that failed, `sent_bytes` is the size of the body that was to be sent.
 * A refused connection has `outcome: "violation"` and its `rule`, a failed one `outcome: "error"`. An exchange
   that is not complete when the call ends (no answer, a part of one, a cancel) is an `error` too, with the `status` and
-  the bytes seen so far. What goes on in a tunnel cannot be seen: it is an `error` when the server breaks it off or
-  when the program is killed (time limit, cancel, too much output) while it is open, and `ok` when the program ends.
+  the bytes seen so far. What goes on in a tunnel cannot be seen: it is an `error` when the server breaks it off
+  while the client is there, or when the program is killed (time limit, cancel, too much output) while it is
+  open, and `ok` when the program ends. A server may reset the connection once the client has left; that is `ok`.
+  A client that has only stopped writing and still waits for its answer looks the same until it receives something: a
+  reset before that is `ok` too, one after it an `error`.
 * A client of the proxy that sends something else than an HTTP request naming a host gets `400` and leaves no line.
 * `result_bytes` says nothing for these lines.
 * No path, query, header or body is written. The line of the `net.fetch` call itself holds `method`, `host` and
