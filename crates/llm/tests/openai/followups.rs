@@ -62,6 +62,22 @@ fn a_whole_scalar_does_not_absorb_the_next_keyless_call() {
 }
 
 #[test]
+fn an_unexplained_gap_in_the_total_keeps_the_prompt_and_cache_counts() {
+    let mut usage = json!({"prompt_tokens": 758, "completion_tokens": 102, "total_tokens": 1725});
+    for cached in [None, Some(600)] {
+        if let Some(n) = cached {
+            usage["prompt_tokens_details"] = json!({"cached_tokens": n});
+        }
+        let events = vec![chunk(json!({"content":"ok"}), Some("stop")), usage_chunk(usage.clone())];
+        let r = run(&one_stream(events).client(), &request()).0.unwrap();
+        assert!(r.known.input && !r.known.output);
+        assert_eq!(r.usage.input, 758 - cached.unwrap_or(0));
+        assert_eq!(r.known.cache_read.then_some(r.usage.cache_read), cached);
+        assert_eq!(r.billing().budget_tokens(), Some(1725));
+    }
+}
+
+#[test]
 fn stale_usage_parts_are_not_published_as_the_final_breakdown() {
     let interim = usage_chunk(json!({"prompt_tokens": 100, "completion_tokens": 10}));
     for last in [
@@ -72,7 +88,8 @@ fn stale_usage_parts_are_not_published_as_the_final_breakdown() {
         let events = vec![chunk(json!({"content":"ok"}), Some("stop")), interim.clone(), usage_chunk(last)];
         let r = run(&one_stream(events).client(), &request()).0.unwrap();
         assert_eq!(r.billing().budget_tokens(), Some(150));
-        assert!(!r.known.input && !r.known.output, "{r:?}");
+        assert!(r.known.input && !r.known.output, "{r:?}");
+        assert_eq!(r.usage.input, 100);
     }
     let deferred = usage_chunk(json!({"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110,
         "deferred_tools_details": {"total_tokens": 150}}));
