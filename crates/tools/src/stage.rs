@@ -24,6 +24,9 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{symlink, DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
+use std::thread;
 
 use rustix::fs::{
     lgetxattr, lgetxattr_query, mkdirat, openat, seek, unlinkat, AtFlags, Mode, OFlags, SeekFrom, CWD,
@@ -41,6 +44,10 @@ const ALL_MODE: u32 = 0o7777;
 const TICK_EVERY: usize = 16;
 /// Size of one chunk when a file is copied; the clock is looked at between chunks.
 const CHUNK: usize = 1 << 20;
+/// Keep the writing descriptors until fsync, but never one for every file of a large build.
+const SYNC_BATCH: usize = 128;
+/// Enough concurrent fsyncs for the filesystem to share journal commits.
+const SYNC_WORKERS: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
@@ -551,6 +558,7 @@ fn nofollow() -> i32 {
 /// What stops the preparation of new content.
 enum PrepareError {
     Io(io::Error),
+    Sync(PathBuf, io::Error),
     Stop(Stop),
 }
 
@@ -566,19 +574,46 @@ impl From<Stop> for PrepareError {
     }
 }
 
-/// `fsync`, which a test can make fail.
-fn sync(file: &File) -> io::Result<()> {
-    #[cfg(test)]
-    if tests::FAIL_SYNC.with(Cell::get) {
-        return Err(io::Error::other("injected sync failure"));
-    }
-    file.sync_all()
+/// A write error that only shows up at fsync would otherwise be applied as a truncated file.
+/// Sync the original descriptors (reopening could miss an earlier writeback error) and join
+/// every worker before returning, even on failure. Only calls already in progress may finish
+/// after a stop. The caller participates so even a failed thread creation leaves a worker.
+fn sync_batch(
+    files: &mut Vec<(&Path, File)>,
+    alive: &(dyn Fn() -> Result<(), Stop> + Sync),
+    sync: &(dyn Fn(&File) -> io::Result<()> + Sync),
+) -> Result<(), PrepareError> {
+    let next = AtomicUsize::new(0);
+    let failed = OnceLock::new();
+    let work = || {
+        while failed.get().is_none() {
+            let Some((path, file)) = files.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+            if let Err(stop) = alive() {
+                let _ = failed.set(PrepareError::Stop(stop));
+                break;
+            }
+            if let Err(e) = sync(file) {
+                let _ = failed.set(PrepareError::Sync(path.to_path_buf(), e));
+                break;
+            }
+        }
+    };
+    thread::scope(|scope| {
+        for _ in 1..files.len().min(SYNC_WORKERS) {
+            if failed.get().is_some() || thread::Builder::new().spawn_scoped(scope, work).is_err() {
+                break;
+            }
+        }
+        work();
+    });
+    files.clear();
+    failed.into_inner().map_or(Ok(()), Err)
 }
 
 /// Copies `from` to the new file `to`, which must not exist, with its mode and modification
 /// time set through the open descriptor (a read-only mode must not get in the way). The clock is
 /// looked at between chunks, so that a large file does not outlast the call's deadline.
-fn prepare_file(from: &Path, to: &Path, ticker: &Ticker<'_>) -> Result<(), PrepareError> {
+fn prepare_file(from: &Path, to: &Path, ticker: &Ticker<'_>) -> Result<File, PrepareError> {
     ticker.tick()?;
     let mut source = OpenOptions::new().read(true).custom_flags(nofollow()).open(from)?;
     let meta = source.metadata()?;
@@ -594,9 +629,7 @@ fn prepare_file(from: &Path, to: &Path, ticker: &Ticker<'_>) -> Result<(), Prepa
     target.set_permissions(fs::Permissions::from_mode(meta.mode() & KEEP_MODE))?;
     // Build tools compare modification times.
     target.set_times(FileTimes::new().set_modified(meta.modified()?))?;
-    // A write error that only shows up here would otherwise be applied as a truncated file.
-    sync(&target)?;
-    Ok(())
+    Ok(target)
 }
 
 /// Copies the data extents of `source` below `len` to the same offsets of `target`, found with
@@ -655,6 +688,7 @@ fn prepare_tree(
     links: &mut HashMap<(u64, u64), PathBuf>,
     top: bool,
     ticker: &Ticker<'_>,
+    ready: &mut dyn FnMut(File) -> Result<(), PrepareError>,
 ) -> Result<(), PrepareError> {
     DirBuilder::new().mode(0o700).create(to)?;
     for entry in read_sorted::<PrepareError>(from, ticker)? {
@@ -666,9 +700,9 @@ fn prepare_tree(
         }
         let kind = meta.file_type();
         if kind.is_dir() {
-            prepare_tree(&source, &target, links, false, ticker)?;
+            prepare_tree(&source, &target, links, false, ticker, ready)?;
         } else if kind.is_file() {
-            prepare_linked(&source, &target, &meta, links, ticker)?;
+            prepare_linked(&source, &target, &meta, links, ticker, ready)?;
         } else if kind.is_symlink() {
             symlink(fs::read_link(&source)?, &target)?;
         }
@@ -685,6 +719,7 @@ fn prepare_linked(
     meta: &fs::Metadata,
     links: &mut HashMap<(u64, u64), PathBuf>,
     ticker: &Ticker<'_>,
+    ready: &mut dyn FnMut(File) -> Result<(), PrepareError>,
 ) -> Result<(), PrepareError> {
     if meta.nlink() > 1 {
         let id = (meta.dev(), meta.ino());
@@ -693,11 +728,11 @@ fn prepare_linked(
                 return Ok(());
             }
         }
-        prepare_file(from, to, ticker)?;
+        ready(prepare_file(from, to, ticker)?)?;
         links.entry(id).or_insert_with(|| to.to_owned());
         return Ok(());
     }
-    prepare_file(from, to, ticker)
+    ready(prepare_file(from, to, ticker)?)
 }
 
 /// Moves `path` to `aside`. A directory that is not writable is opened up for the move; that
@@ -767,7 +802,16 @@ pub struct Applied {
 pub fn apply(
     changes: &[Change],
     homes: &[Home],
-    alive: &dyn Fn() -> Result<(), Stop>,
+    alive: &(dyn Fn() -> Result<(), Stop> + Sync),
+) -> Result<Applied, ApplyError> {
+    apply_with_sync(changes, homes, alive, &File::sync_all)
+}
+
+fn apply_with_sync(
+    changes: &[Change],
+    homes: &[Home],
+    alive: &(dyn Fn() -> Result<(), Stop> + Sync),
+    sync: &(dyn Fn(&File) -> io::Result<()> + Sync),
 ) -> Result<Applied, ApplyError> {
     let mut stagings: Vec<Staging> = Vec::new();
     let mut by_root: Vec<(PathBuf, usize)> = Vec::new();
@@ -800,36 +844,46 @@ pub fn apply(
     let ticker = Ticker::new(alive);
     let mut prepared: HashMap<usize, PathBuf> = HashMap::new();
     let mut links: HashMap<(u64, u64), PathBuf> = HashMap::new();
-    let prepare = (|| -> Result<(), (String, Option<Stop>)> {
-        let plain = |m: String| (m, None);
+    let prepare = (|| -> Result<(), PrepareError> {
+        let mut files = Vec::new();
         for (i, change) in changes.iter().enumerate().filter(|(_, c)| !c.inside) {
-            ticker.tick().map_err(|s| (s.to_string(), Some(s)))?;
+            ticker.tick()?;
             let Some(home) = home_of(&change.path) else {
-                return Err(plain(format!("no staging home for {}", change.path.display())));
+                return Err(io::Error::other(format!("no staging home for {}", change.path.display())).into());
             };
             let temp = home.join(format!("new-{i}"));
+            let mut ready = |file| {
+                files.push((change.path.as_path(), file));
+                if files.len() == SYNC_BATCH {
+                    sync_batch(&mut files, alive, sync)?;
+                }
+                Ok(())
+            };
             let made = match &change.kind {
                 Kind::File => match fs::symlink_metadata(&change.upper) {
-                    Ok(meta) => prepare_linked(&change.upper, &temp, &meta, &mut links, &ticker),
+                    Ok(meta) => prepare_linked(&change.upper, &temp, &meta, &mut links, &ticker, &mut ready),
                     Err(e) => Err(e.into()),
                 },
                 Kind::Symlink(target) => symlink(target, &temp).map_err(Into::into),
-                Kind::Dir => prepare_tree(&change.upper, &temp, &mut links, true, &ticker),
+                Kind::Dir => prepare_tree(&change.upper, &temp, &mut links, true, &ticker, &mut ready),
                 Kind::Whiteout | Kind::Mode(_) => continue,
             };
-            match made {
-                Ok(()) => {}
-                Err(PrepareError::Stop(s)) => return Err((s.to_string(), Some(s))),
-                Err(PrepareError::Io(e)) => {
-                    return Err(plain(format!("cannot prepare {}: {e}", change.path.display())))
-                }
+            if let Err(PrepareError::Io(e)) = made {
+                return Err(io::Error::other(format!("cannot prepare {}: {e}", change.path.display())).into());
             }
+            made?;
             prepared.insert(i, temp);
         }
-        alive().map_err(|s| (s.to_string(), Some(s)))
+        sync_batch(&mut files, alive, sync)?;
+        Ok(alive()?)
     })();
-    if let Err((message, stopped)) = prepare {
+    if let Err(error) = prepare {
         finish(&stagings);
+        let (message, stopped) = match error {
+            PrepareError::Io(e) => (e.to_string(), None),
+            PrepareError::Sync(path, e) => (format!("cannot sync {}: {e}", path.display()), None),
+            PrepareError::Stop(s) => (s.to_string(), Some(s)),
+        };
         return Err(ApplyError {
             stopped,
             ..ApplyError::clean(format!("{message}; nothing was changed in the project"))
@@ -966,6 +1020,8 @@ pub fn list(sb: &Sandbox, items: &[(PathBuf, String)]) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod staged_sync;
+
     use std::os::unix::fs::MetadataExt;
 
     use ader_config::Allow;
@@ -975,7 +1031,6 @@ mod tests {
     use super::*;
 
     thread_local! {
-        pub(super) static FAIL_SYNC: Cell<bool> = const { Cell::new(false) };
         pub(super) static FAIL_REMOVE: Cell<bool> = const { Cell::new(false) };
     }
 
@@ -1186,20 +1241,19 @@ mod tests {
             put(&p.upper.join(format!("d/f{i}")), "x");
         }
         let found = collect(&p.root, &p.upper, &alive).unwrap();
-        let calls = Cell::new(0);
-        let seen = Cell::new(usize::MAX);
+        let calls = AtomicUsize::new(0);
+        let seen = AtomicUsize::new(usize::MAX);
         let stop_at_third = || {
-            calls.set(calls.get() + 1);
-            if calls.get() == 3 {
-                seen.set(count_files(&p.apply));
+            if calls.fetch_add(1, Ordering::Relaxed) == 2 {
+                seen.store(count_files(&p.apply), Ordering::Relaxed);
                 return Err(Stop::Cancelled);
             }
             Ok(())
         };
         let error = apply(&found.changes, &p.homes(), &stop_at_third).unwrap_err();
         assert_eq!((error.restored, error.stopped), (true, Some(Stop::Cancelled)), "{error:?}");
-        assert!(seen.get() < 300, "all {} files were prepared before the clock was looked at", seen.get());
-        assert_eq!(calls.get(), 3, "asked again after it said stop");
+        assert!(seen.into_inner() < 300, "all files were prepared before the clock was looked at");
+        assert_eq!(calls.into_inner(), 3, "asked again after it said stop");
         assert!(!p.root.join("d").exists() && !p.apply.exists());
     }
 
@@ -1209,30 +1263,20 @@ mod tests {
         // Real data: the holes of a sparse file are not copied, so there would be no chunks.
         fs::write(p.upper.join("big"), vec![7u8; 24 << 20]).unwrap();
         let found = collect(&p.root, &p.upper, &alive).unwrap();
-        let copied = Cell::new(u64::MAX);
+        let copied = std::sync::atomic::AtomicU64::new(u64::MAX);
         let stop = || {
             // The length is set at once; what has been written is what is allocated.
-            copied.set(fs::metadata(p.apply.join("new-0")).map_or(0, |m| m.blocks() * 512));
+            copied.store(
+                fs::metadata(p.apply.join("new-0")).map_or(0, |m| m.blocks() * 512),
+                Ordering::Relaxed,
+            );
             Err(Stop::CommandTimeout)
         };
         let error = apply(&found.changes, &p.homes(), &stop).unwrap_err();
         assert_eq!(error.stopped, Some(Stop::CommandTimeout), "{error:?}");
-        assert!(copied.get() < 24 << 20, "the whole file was copied first: {}", copied.get());
+        let copied = copied.into_inner();
+        assert!(copied < 24 << 20, "the whole file was copied first: {copied}");
         assert!(!p.root.join("big").exists());
-    }
-
-    #[test]
-    fn a_failing_sync_aborts_the_preparation_before_anything_is_committed() {
-        let p = project();
-        put(&p.root.join("a"), "old");
-        put(&p.upper.join("a"), "new");
-        FAIL_SYNC.with(|f| f.set(true));
-        let result = apply_all(&p);
-        FAIL_SYNC.with(|f| f.set(false));
-        let error = result.unwrap_err();
-        assert!(error.restored && error.message.contains("injected sync failure"), "{error:?}");
-        assert_eq!(fs::read_to_string(p.root.join("a")).unwrap(), "old");
-        assert!(!p.apply.exists());
     }
 
     fn mark(path: &Path, name: &str, value: &[u8]) -> bool {
@@ -1507,7 +1551,7 @@ mod tests {
         assert!(out.changes.is_empty(), "{} entries were handled after the whole scan", out.changes.len());
 
         let copy = p.root.join("copy");
-        let result = prepare_tree(&p.upper, &copy, &mut HashMap::new(), true, &ticker);
+        let result = prepare_tree(&p.upper, &copy, &mut HashMap::new(), true, &ticker, &mut |_| Ok(()));
         assert!(matches!(result, Err(PrepareError::Stop(Stop::Cancelled))));
         assert_eq!(count_files(&copy), 0, "files were copied after the whole scan");
     }
