@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -162,8 +162,8 @@ pub struct ExecEnv<'a> {
     pub sandbox: &'a SandboxRuntime,
 }
 
-/// Runs the program on this thread: one poll loop feeds stdin and drains both pipes, so no
-/// helper thread can outlive the call. Ends at exit, at the earlier of `timeout_s` and
+/// Runs the program on this thread: one poll loop feeds stdin and drains both pipes. Only
+/// the wait for an empty supervisor can outlive the call. Ends at exit, at the earlier of `timeout_s` and
 /// `ctx.deadline` (the group is killed, `timed_out: true`), when a stream hits the hard cap or
 /// the task's spill budget is used up (killed, `output_cap_hit: true`) or when `ctx.is_cancelled()` is
 /// set (killed, an error). Every kill also kills the child by pid: a program that left its
@@ -230,6 +230,7 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
 
     let pid = i32::try_from(child.id()).ok().and_then(Pid::from_raw);
     let mut ended: Option<Instant> = None;
+    let mut reaped = None;
     let mut timed_out = false;
     loop {
         if ctx.is_cancelled() {
@@ -251,6 +252,13 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
             } else if out.cap_hit || err.cap_hit {
                 kill_all(&mut child, pid, sandboxed);
                 ended = Some(now);
+            } else if out.pipe.is_none() && err.pipe.is_none() {
+                if let (Some(pid), Some(code)) = (pid, job.as_ref().and_then(sandbox::Job::reaped_code)) {
+                    if reap_later(pid) {
+                        reaped = Some(ExitStatus::from_raw(i32::from(code) << 8));
+                        break;
+                    }
+                }
             }
         }
         if let Some(at) = ended {
@@ -275,7 +283,10 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
         }
     }
     drop(stdin);
-    let status = wait_for_exit(&mut child, pid, ctx, &mut timed_out, sandboxed)?;
+    let status = match reaped {
+        Some(status) => status,
+        None => wait_for_exit(&mut child, pid, ctx, &mut timed_out, sandboxed)?,
+    };
     if let Some(job) = &job {
         // The supervisor's own account of a failed cleanup, kept apart from the program's stderr.
         if let Some(why) = job.supervisor_report() {
@@ -336,6 +347,16 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
         result.insert("sandbox_hint".into(), hint.into());
     }
     Ok(Value::Object(result))
+}
+
+/// The program is gone and both pipes are drained. Only namespace teardown remains. Wait
+/// for this supervisor alone, falling back to the synchronous wait if a thread cannot start.
+fn reap_later(pid: Pid) -> bool {
+    use rustix::process::{waitpid, WaitOptions};
+    std::thread::Builder::new()
+        .name("overlay-reap".into())
+        .spawn(move || while let Err(rustix::io::Errno::INTR) = waitpid(Some(pid), WaitOptions::empty()) {})
+        .is_ok()
 }
 
 /// How long the sandbox supervisor gets to end the program's whole tree after SIGTERM: longer

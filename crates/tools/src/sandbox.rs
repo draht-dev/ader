@@ -332,8 +332,12 @@ impl SandboxRuntime {
         let dir = self.stage_root.join(format!("call-{id}"));
         DirBuilder::new().mode(0o700).create(&building).map_err(fail)?;
         let made = (|| -> std::io::Result<File> {
-            let lock =
-                OpenOptions::new().write(true).create_new(true).mode(0o600).open(building.join("lock"))?;
+            let lock = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(building.join("lock"))?;
             flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
             #[cfg(test)]
             if tests::FAIL_SETUP.with(std::cell::Cell::get) {
@@ -360,7 +364,7 @@ impl SandboxRuntime {
         let (dir, lock) = self.call_dir()?;
         let mut job = Job {
             dir,
-            _lock: lock,
+            lock,
             command: None,
             plan: Plan::Native { before: BTreeSet::new(), roots: Vec::new() },
             finished: false,
@@ -565,7 +569,7 @@ pub struct Job {
     dir: PathBuf,
     /// Held for the life of the call: a directory whose lock is free belongs to a dead ader
     /// and is reclaimed by the next call.
-    _lock: File,
+    lock: File,
     command: Option<Command>,
     plan: Plan,
     finished: bool,
@@ -573,6 +577,17 @@ pub struct Job {
 }
 
 impl Job {
+    /// Only the supervisor can write this byte, after reaping the whole sandbox. The lock
+    /// belongs to this job and stays held by the host independently of the supervisor.
+    pub fn reaped_code(&self) -> Option<u8> {
+        use std::os::unix::fs::FileExt;
+        if !matches!(self.plan, Plan::Staged { .. }) {
+            return None;
+        }
+        let mut code = [0];
+        (self.lock.read_at(&mut code, 0).ok()? == 1).then_some(code[0])
+    }
+
     pub fn command(&mut self) -> Command {
         self.command.take().unwrap_or_else(|| Command::new("false"))
     }

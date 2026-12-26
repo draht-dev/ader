@@ -261,6 +261,19 @@ A call's result carries `applied_changes` (when > 0). A call that timed out or h
 cap applies nothing and says `discarded_changes`. The call holds the project lock (below) from
 start to the end of the apply.
 
+**Overlay teardown.** Removing the last overlay mount can make Linux write back the whole
+filesystem holding the staging directory, including data from other programs. The supervisor
+uses bubblewrap's `--info-fd` and `--block-fd` to open the mount namespace before the program
+starts. It keeps that descriptor until every child is reaped. Only after `wait` reports
+`ECHILD` does it write the exit code to the private job lock file and close the output pipes.
+Once both pipes are drained, ader can validate the batch and remove staging while the empty
+supervisor closes the namespace. A separate thread reaps that supervisor. Exiting ader does
+not wait for this thread.
+
+If opening the namespace, reporting completion or starting the reaper fails, ader waits for
+the supervisor as usual. On a busy disk that can take seconds. Setting `backend = "landlock"`
+avoids overlay teardown. Applying changed files still includes their own `fsync` calls.
+
 **Disk and stale jobs.** A call's staging directory holds every file the program wrote (and a
 copy-up of every file it modified) until the call ends: it needs that much space on the file
 system of `$XDG_CACHE_HOME`. A directory of an ader that was killed mid-call is reclaimed by the
@@ -388,6 +401,22 @@ body, so a host-side edit cannot interleave with staging and its apply step. The
 
 ## Measured
 
+On the NixOS host below, a release build (LTO off) ran `sh -c 'date +%s%3N'` under bubblewrap.
+The benchmark alternated between `e321317` and the change for #40, 20 calls per build and
+size, after a warm-up call. Before each timed call a separate process buffered the indicated
+amount in one file on the same filesystem. Background writeback could start during that write.
+These are elapsed milliseconds for the whole call, including startup, on a shared machine.
+
+| Buffered MiB | Before median | Before max | After median | After max |
+|---:|---:|---:|---:|---:|
+| 0 | 37 | 145 | 17.5 | 83 |
+| 64 | 285.5 | 2,551 | 29.5 | 674 |
+| 256 | 1,023 | 5,027 | 17 | 410 |
+| 1,024 | 4,013.5 | 8,440 | 18 | 4,735 |
+
+At 1,024 MiB the time from the program's timestamp to the answer fell from a median of
+4,003.5 ms to 7 ms (maximum 28 ms after the change). Disk contention can still delay startup.
+
 On the host below (small fixtures, so these are overheads, not build benchmarks; the host was
 loaded by other work, so expect noise of a factor of two), debug test
 binaries, bubblewrap staging:
@@ -418,7 +447,7 @@ The tests live in the `ader` crate because the helper is the `ader` binary
 ### Testing another kernel or machine
 
 ```sh
-cargo test -p ader --test sandbox --test sandbox_staging --test sandbox_apply -- --nocapture --test-threads=1
+cargo test -p ader --test sandbox --test sandbox_staging --test sandbox_apply --test sandbox_overlay -- --nocapture --test-threads=1
 cargo test -p ader --test sandbox_staging -- --ignored --nocapture   # timings
 ```
 

@@ -5,7 +5,8 @@
 //! (exit [`crate::SETUP_EXIT`] with a message), never a silent success.
 
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{self, BufReader, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, ExitCode};
@@ -39,6 +40,49 @@ pub fn report(message: &str) {
 }
 
 type Shared = Arc<Mutex<Option<Cgroup>>>;
+
+/// Hold the mount namespace until the program and bubblewrap have exited. Otherwise the
+/// last descendant can spend seconds in exit_group writing back the overlay's backing disk.
+/// The supervisor starts just one child. Only bubblewrap inherits these two pipe ends and
+/// consumes them before the program runs. Failure to acquire a pin keeps the ordinary wait.
+fn barrier(command: &mut Command) -> io::Result<impl FnOnce() -> Option<File>> {
+    let (info, report) = io::pipe()?;
+    let (block, mut release) = io::pipe()?;
+    rustix::io::fcntl_setfd(&report, rustix::io::FdFlags::empty())?;
+    rustix::io::fcntl_setfd(&block, rustix::io::FdFlags::empty())?;
+    command.arg("--info-fd").arg(report.as_raw_fd().to_string());
+    command.arg("--block-fd").arg(block.as_raw_fd().to_string());
+    Ok(move || {
+        drop((report, block));
+        let mut messages = serde_json::Deserializer::from_reader(info).into_iter::<serde_json::Value>();
+        let pin = messages
+            .next()
+            .and_then(Result::ok)
+            .and_then(|msg| msg["child-pid"].as_u64())
+            .and_then(|pid| File::open(format!("/proc/{pid}/ns/mnt")).ok());
+        let _ = release.write_all(&[1]);
+        pin
+    })
+}
+
+/// Publish the program's status only with positive proof that there are no children left.
+/// The host holds this private file open from before spawn. The program can write neither
+/// the live lock file nor the host's pipes after this point. EOF wakes the output poller.
+fn report_reaped(spec_file: &Path, code: u8) -> io::Result<()> {
+    use rustix::process::{wait, WaitOptions};
+    loop {
+        match wait(WaitOptions::NOHANG) {
+            Ok(Some(_)) | Err(rustix::io::Errno::INTR) => continue,
+            Err(rustix::io::Errno::CHILD) => break,
+            _ => return Ok(()),
+        }
+    }
+    let null = File::options().write(true).open("/dev/null")?;
+    File::options().write(true).open(spec_file.with_file_name("lock"))?.write_all(&[code])?;
+    rustix::stdio::dup2_stdout(&null)?;
+    rustix::stdio::dup2_stderr(&null)?;
+    Ok(())
+}
 
 /// Ends everything below this process.
 fn cleanup(cgroup: &Shared) -> Result<(), String> {
@@ -114,10 +158,14 @@ pub fn run(spec_file: &Path) -> ExitCode {
         return fail(&format!("cannot start the signal thread: {e}"));
     }
 
+    let mut pin_before_start = None;
     let mut command = match (spec.backend, &spec.bwrap) {
         (Backend::Landlock, _) => Command::new(&helper),
         (Backend::Bwrap, Some(bwrap)) => {
             let mut command = Command::new(bwrap.to_path());
+            if !spec.overlays.is_empty() {
+                pin_before_start = barrier(&mut command).ok();
+            }
             command.args(bwrap::args(&spec, &helper, Some(spec_file)));
             command.arg(&helper);
             command
@@ -132,6 +180,7 @@ pub fn run(spec_file: &Path) -> ExitCode {
             return fail(&format!("cannot start the sandbox: {e}"));
         }
     };
+    let namespace = pin_before_start.and_then(|acquire| acquire());
     let status = child.wait();
     while status.is_err() && terminating.load(Ordering::SeqCst) {
         thread::park();
@@ -142,7 +191,13 @@ pub fn run(spec_file: &Path) -> ExitCode {
     match status {
         Ok(status) => {
             let code = status.code().or_else(|| status.signal().map(|s| 128 + s)).unwrap_or(1);
-            ExitCode::from(u8::try_from(code).unwrap_or(1))
+            let code = u8::try_from(code).unwrap_or(1);
+            if namespace.is_some() {
+                // If notification fails, the host still gets the same status from waitpid.
+                let _ = report_reaped(spec_file, code);
+                drop(namespace);
+            }
+            ExitCode::from(code)
         }
         Err(e) => fail(&format!("waiting for the program failed: {e}")),
     }
