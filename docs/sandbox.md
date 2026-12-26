@@ -682,8 +682,9 @@ body, so a host-side edit cannot interleave with staging and its apply step. The
   tick. An editor can still write between the final check and the rename. In a project with
   over 100,000 entries, or with a directory ader cannot list, it does not know everything that
   was there before. A file the program changed can then come back after somebody deleted it,
-  and old files somebody moved to the same place can be replaced. Landlock writes directly and
-  has no staged check.
+  and old files somebody moved to the same place can be replaced. If the filesystem does not
+  record when a directory was made, ader can take one that somebody made anew for the old one.
+  Landlock writes directly and has no staged check.
 * **Open files stay the old ones.** Under bubblewrap ader replaces what a program changed, it
   does not write into the old files. A process that already has such a file open, for example
   a server with its database, keeps using the old one. The same goes for a process that works
