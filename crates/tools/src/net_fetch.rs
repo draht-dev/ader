@@ -2,6 +2,7 @@
 
 use std::io::{self, Read};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -214,24 +215,25 @@ fn send(req: &FetchReq, net: &Net, ctx: &CallContext<'_>, line: &mut Record) -> 
     line.sent = body.as_ref().map_or(0, |b| b.len() as u64);
     let agent = agent(addresses, ctx.deadline);
     let worker = agent.clone();
-    let exchange: Box<dyn FnOnce() -> Exchange + Send> = match body {
+    let seen = Arc::new(Seen::default());
+    let progress = Arc::clone(&seen);
+    let exchange: Box<dyn FnOnce() -> Result<Answer, Problem> + Send> = match body {
         Some(body) => {
             let request = request.body(body).map_err(invalid)?;
-            Box::new(move || Exchange::run(worker.run(request)))
+            Box::new(move || take(worker.run(request), &progress))
         }
         None => {
             let request = request.body(()).map_err(invalid)?;
-            Box::new(move || Exchange::run(worker.run(request)))
+            Box::new(move || take(worker.run(request), &progress))
         }
     };
-    let done = in_background(&stopped, exchange).map_err(|e| {
+    let done = in_background(&stopped, exchange).inspect_err(|_| {
         // Closes the connection under the thread, and one that it is still making.
         agent.shutdown();
-        failed(e)
-    })?;
-    line.status = done.status;
-    line.received = done.received;
-    done.answer.map_err(|e| match e {
+    });
+    line.status = Some(seen.status.load(Ordering::SeqCst)).filter(|status| *status != 0);
+    line.received = seen.received.load(Ordering::SeqCst);
+    done.map_err(failed)?.map_err(|e| match e {
         Problem::Network(_) if stopped() => failed(NetError::Stopped),
         Problem::Network(why) => HostError::new(format!("net.fetch: `{at}`: {why}")),
         Problem::TooLarge(size) => Violation {
@@ -251,54 +253,54 @@ enum Problem {
     TooLarge(Option<u64>),
 }
 
-/// What came of a request, also when it broke off.
-struct Exchange {
-    status: Option<u16>,
-    received: u64,
-    answer: Result<Answer, Problem>,
+/// What came of an answer so far, for the audit log: also when it breaks off or the call ends.
+#[derive(Default)]
+struct Seen {
+    /// 0 before there is one.
+    status: AtomicU16,
+    received: AtomicU64,
 }
 
-impl Exchange {
-    fn run(response: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Self {
-        let response = match response {
-            Ok(response) => response,
-            Err(e) => {
-                return Self { status: None, received: 0, answer: Err(Problem::Network(e.to_string())) }
-            }
-        };
-        let status = response.status().as_u16();
-        let headers = response.headers().clone();
-        let location = matches!(status, 301 | 302 | 303 | 307 | 308)
-            .then(|| headers.get(header::LOCATION).map(|l| l.as_bytes().to_vec()))
-            .flatten();
-        let mut body = Vec::new();
-        let read = if location.is_some() {
-            // Nobody sees this body.
-            Ok(())
-        } else {
-            read_body(response.into_body(), &mut body)
-        };
-        let received = body.len() as u64;
-        let answer = read.map(|()| Answer { status, headers, body, location });
-        Self { status: Some(status), received, answer }
-    }
+fn take(
+    response: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    seen: &Seen,
+) -> Result<Answer, Problem> {
+    let response = response.map_err(|e| Problem::Network(e.to_string()))?;
+    let status = response.status().as_u16();
+    seen.status.store(status, Ordering::SeqCst);
+    let headers = response.headers().clone();
+    let location = matches!(status, 301 | 302 | 303 | 307 | 308)
+        .then(|| headers.get(header::LOCATION).map(|l| l.as_bytes().to_vec()))
+        .flatten();
+    // Nobody sees the body of a redirect.
+    let body = if location.is_some() { Vec::new() } else { read_body(response.into_body(), seen)? };
+    Ok(Answer { status, headers, body, location })
 }
 
-fn read_body(source: ureq::Body, body: &mut Vec<u8>) -> Result<(), Problem> {
+fn read_body(source: ureq::Body, seen: &Seen) -> Result<Vec<u8>, Problem> {
     let declared = source.content_length();
     if declared.is_some_and(|n| n > MAX_BODY_BYTES) {
         return Err(Problem::TooLarge(declared));
     }
-    // A body shorter than announced, or a chunked one without its end, is an error of the reader.
-    source
-        .into_reader()
-        .take(MAX_BODY_BYTES + 1)
-        .read_to_end(body)
-        .map_err(|e| Problem::Network(format!("the body broke off after {} bytes: {e}", body.len())))?;
+    let mut source = source.into_reader().take(MAX_BODY_BYTES + 1);
+    let mut body = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match source.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => body.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            // A body shorter than announced, or a chunked one without its end, is an error of the reader.
+            Err(e) => {
+                return Err(Problem::Network(format!("the body broke off after {} bytes: {e}", body.len())))
+            }
+        }
+        seen.received.store(body.len() as u64, Ordering::SeqCst);
+    }
     if body.len() as u64 > MAX_BODY_BYTES {
         return Err(Problem::TooLarge(None));
     }
-    Ok(())
+    Ok(body)
 }
 
 /// Turns `req` into the request a redirect asks for, as browsers do it.

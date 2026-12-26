@@ -7,12 +7,13 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use ader_config::{Config, NetRule, SandboxBackend};
-use ader_engine::HostError;
+use ader_engine::{CallContext, Host, HostError};
 use ader_hooks::Redactor;
 use ader_tools::ToolHost;
 use common::{bwrap_problem, call, code, landlock_problem, on_path, tool_host, Fixture};
@@ -326,12 +327,46 @@ fn the_proxy_and_its_connections_end_with_the_call() {
     let mut got = String::new();
     stream.read_to_string(&mut got).expect("the connection was left open");
     assert_eq!(got, "hello");
+}
+
+/// Whether a tunnel had done its work is only known to the program. One that was killed had not.
+#[test]
+fn a_tunnel_is_an_error_when_the_program_is_killed_and_not_when_it_ends() {
+    if skip() {
+        return;
+    }
+    let f = Fixture::new();
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let name = silent.local_addr().unwrap().to_string();
+    let h = bwrap_host(f.root(), std::slice::from_ref(&name));
+    let request = format!("CONNECT {name} HTTP/1.1\r\n\r\nhello");
+    let run = |script: &str, timeout_s: u64, cancel_after: Option<Duration>| {
+        let cancel = AtomicBool::new(false);
+        let args = json!({"cmd": "perl", "args": ["-e", script, request], "timeout_s": timeout_s});
+        thread::scope(|scope| {
+            if let Some(after) = cancel_after {
+                let cancel = &cancel;
+                scope.spawn(move || {
+                    thread::sleep(after);
+                    cancel.store(true, Ordering::SeqCst);
+                });
+            }
+            h.call("exec", args, &CallContext::new(Instant::now() + Duration::from_secs(60), &cancel))
+        })
+    };
+    // Leaves after the answer of the proxy, with the server's side still open.
+    let leaves = CLIENT.replace("local $/;\nprint <$s>;", "sysread($s, my $b, 100); print $b;");
+    let r = run(&leaves, 20, None).unwrap();
+    assert!(stdout(&r).starts_with("HTTP/1.1 200 "), "{r}");
+    assert_eq!(run(CLIENT, 1, None).unwrap()["timed_out"], true);
+    run(CLIENT, 20, Some(Duration::from_secs(2))).unwrap_err();
     let lines = net_lines(f.root());
-    assert_eq!(
-        (&lines[0]["args"]["status"], &lines[0]["args"]["sent_bytes"]),
-        (&json!(200), &json!(5)),
-        "{lines:?}"
-    );
+    let seen: Vec<_> = lines
+        .iter()
+        .map(|l| (l["outcome"].as_str().unwrap(), &l["args"]["status"], &l["args"]["sent_bytes"]))
+        .collect();
+    let (status, sent) = (json!(200), json!(5));
+    assert_eq!(seen, [("ok", &status, &sent), ("error", &status, &sent), ("error", &status, &sent)]);
 }
 
 #[test]
@@ -381,6 +416,7 @@ fn connections_of_programs_are_in_the_audit_log() {
         json!({"via": "exec", "method": "POST", "host": "127.0.0.1", "port": port, "status": 200,
                "sent_bytes": 4, "received_bytes": 5})
     );
+    assert_eq!(lines[0]["outcome"], "ok");
     assert_eq!((&lines[1]["outcome"], &lines[1]["rule"]), (&json!("violation"), &json!("allow.net")));
     assert_eq!(lines[1]["args"]["host"], "example.com");
     assert!(!format!("{lines:?}").contains("word"), "{lines:?}");

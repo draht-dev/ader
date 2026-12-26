@@ -350,6 +350,34 @@ fn a_body_is_masked_before_it_is_cut() {
 }
 
 #[test]
+fn a_request_that_is_cut_off_is_logged_with_what_was_seen() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let rule = server.local_addr().unwrap().to_string();
+    thread::spawn(move || {
+        let (mut stream, _) = server.accept().unwrap();
+        read_request(&mut stream);
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc").unwrap();
+        thread::sleep(Duration::from_secs(30));
+    });
+    let p = project(std::slice::from_ref(&rule));
+    let cancel = AtomicBool::new(false);
+    let ctx = CallContext::new(Instant::now() + Duration::from_secs(60), &cancel);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            thread::sleep(Duration::from_millis(500));
+            cancel.store(true, Ordering::SeqCst);
+        });
+        p.host.call("net.fetch", json!({"url": format!("http://{rule}/")}), &ctx).unwrap_err()
+    });
+    let line = p.audit().into_iter().find(|l| l["function"] == "@net").unwrap();
+    assert_eq!(
+        (&line["outcome"], &line["args"]["status"], &line["args"]["received_bytes"]),
+        (&json!("error"), &json!(200), &json!(3)),
+        "{line}"
+    );
+}
+
+#[test]
 fn a_request_ends_with_the_script_or_a_cancel() {
     // Accepts and never answers.
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();

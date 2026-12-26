@@ -83,6 +83,14 @@ impl<'a> ExecNet<'a> {
         }
     }
 
+    /// Call this before the program is killed: a tunnel that is still open then was cut off. When a program
+    /// ends by itself, it had what it wanted.
+    pub fn cut(&self) {
+        if let Some(proxy) = &self.proxy {
+            proxy.shared.gate.cut.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// Ends the proxy. The hosts that were refused.
     pub fn finish(mut self) -> Vec<String> {
         self.end();
@@ -100,7 +108,9 @@ impl<'a> ExecNet<'a> {
 }
 
 impl Drop for ExecNet<'_> {
+    /// Without [`ExecNet::finish`] the call failed.
     fn drop(&mut self) {
+        self.cut();
         self.end();
     }
 }
@@ -110,6 +120,8 @@ struct Gate {
     /// Hangs up when the proxy stops.
     end: UnixStream,
     stopped: AtomicBool,
+    /// The program was killed; see [`ExecNet::cut`].
+    cut: AtomicBool,
 }
 
 impl Gate {
@@ -161,7 +173,8 @@ impl Proxy {
     fn start(listener: TcpListener, net: Net) -> io::Result<Self> {
         let (end, observed) = UnixStream::pair()?;
         listener.set_nonblocking(true)?;
-        let shared = Arc::new(Shared { gate: Gate { end: observed, stopped: AtomicBool::new(false) }, net });
+        let gate = Gate { end: observed, stopped: AtomicBool::new(false), cut: AtomicBool::new(false) };
+        let shared = Arc::new(Shared { gate, net });
         let (tx, records) = mpsc::channel();
         let acceptor = thread::Builder::new().name("ader-proxy".into()).spawn({
             let shared = Arc::clone(&shared);
@@ -281,7 +294,8 @@ fn serve(client: &TcpStream, shared: &Shared) -> Option<Record> {
         }
     };
     let _ = server.set_nodelay(true);
-    if server.set_nonblocking(true).is_err() {
+    if let Err(e) = server.set_nonblocking(true) {
+        record.error = Some(HostError::new(format!("cannot use the connection: {e}")));
         return Some(record);
     }
     match request.forward {
@@ -294,6 +308,14 @@ fn serve(client: &TcpStream, shared: &Shared) -> Option<Record> {
 fn refused(violation: Violation) -> (Reject, HostError) {
     let text = format!("{}. {}", violation.message, violation.hint);
     (Reject(403, "Forbidden", text), violation.into())
+}
+
+/// An exchange that ended before it was complete.
+fn cut_off(record: &Record) -> HostError {
+    HostError::new(format!(
+        "the connection to `{}:{}` ended before it was complete",
+        record.host, record.port
+    ))
 }
 
 /// Reads up to the end of the request head; what came after it is the second part. `None`: the
@@ -762,11 +784,13 @@ struct Half<'a, F> {
     at: usize,
     /// Nothing more is read; over once `out` is written.
     ended: bool,
+    /// Reading failed: the sender did not end, it is gone.
+    lost: bool,
 }
 
 impl<'a, F: Filter> Half<'a, F> {
     fn new(from: &'a TcpStream, to: &'a TcpStream, filter: F) -> Self {
-        Self { from, to, filter, out: Vec::new(), at: 0, ended: false }
+        Self { from, to, filter, out: Vec::new(), at: 0, ended: false, lost: false }
     }
 
     fn feed(&mut self, bytes: &[u8]) -> Result<(), Broken> {
@@ -789,7 +813,8 @@ impl<'a, F: Filter> Half<'a, F> {
     /// Writes what is there, else reads some more; neither blocks.
     fn step(&mut self) -> Result<(), Broken> {
         let (mut from, mut to) = (self.from, self.to);
-        let moved = if self.at < self.out.len() {
+        let writes = self.at < self.out.len();
+        let moved = if writes {
             to.write(&self.out[self.at..]).map(|n| {
                 self.at += n;
                 if self.at == self.out.len() {
@@ -812,13 +837,17 @@ impl<'a, F: Filter> Half<'a, F> {
             }
             Ok(Some(bytes)) => self.feed(&bytes),
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => Ok(()),
-            Err(_) => Err(Broken::Io),
+            Err(_) => {
+                self.lost = !writes;
+                Err(Broken::Io)
+            }
         }
     }
 }
 
 fn tunnel(client: &TcpStream, server: &TcpStream, rest: &[u8], gate: &Gate, record: &mut Record) {
     if write_all(client, gate, b"HTTP/1.1 200 Connection established\r\n\r\n").is_err() {
+        record.error = Some(cut_off(record));
         return;
     }
     record.status = Some(200);
@@ -841,11 +870,18 @@ fn tunnel(client: &TcpStream, server: &TcpStream, rest: &[u8], gate: &Gate, reco
             let _ = server.shutdown(Shutdown::Write);
         }
         if down_open && (down.step().is_err() || down.over()) {
+            // After the program has left, the server may end the connection as it likes.
+            if down.lost && up_open {
+                record.error = Some(cut_off(record));
+            }
             down_open = false;
             let _ = client.shutdown(Shutdown::Write);
         }
     }
     (record.sent, record.received) = (up.filter.0, down.filter.0);
+    if gate.cut.load(Ordering::SeqCst) {
+        record.error = Some(cut_off(record));
+    }
 }
 
 /// Passes one plain HTTP request on and its answer back.
@@ -902,7 +938,10 @@ fn exchange(
     let (reject, error) = match result {
         Ok(()) if down.over() => return let_go(client, gate),
         // The call is over.
-        Ok(()) => return,
+        Ok(()) => {
+            record.error = Some(cut_off(record));
+            return;
+        }
         Err(Broken::Credential) => refused(credential_refusal(host, port)),
         Err(Broken::Reject(reject)) => {
             let error = HostError::new(reject.2.clone());
@@ -929,6 +968,51 @@ mod tests {
     use ader_hooks::Redactor;
 
     use super::*;
+
+    /// What is recorded of `request` when the server answers `reply` and is then silent (or resets the
+    /// connection), and the call ends once the client has read what there is.
+    fn recorded(request: &str, reply: &'static str, reset: bool) -> Record {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let name = server.local_addr().unwrap().to_string();
+        let net = Net::new(&[NetRule::parse(&name).unwrap()], Redactor::default());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        let mut proxy = Proxy::start(listener, net).unwrap();
+        client.write_all(request.replace("SERVER", &name).as_bytes()).unwrap();
+        let (mut stream, _) = server.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        while stream.read(&mut [0u8; 4096]).is_ok_and(|n| n > 0) {}
+        stream.write_all(reply.as_bytes()).unwrap();
+        // Up to the silence.
+        let mut buf = [0u8; 4096];
+        while client.read(&mut buf).is_ok_and(|n| n > 0) {}
+        if reset {
+            rustix::net::sockopt::set_socket_linger(&stream, Some(Duration::ZERO)).unwrap();
+            drop(stream);
+            while client.read(&mut buf).is_ok_and(|n| n > 0) {}
+        }
+        proxy.stop();
+        proxy.records.try_recv().unwrap()
+    }
+
+    #[test]
+    fn an_exchange_that_does_not_finish_is_an_error_with_what_was_seen() {
+        const POST: &str = "POST http://SERVER/ HTTP/1.1\r\nContent-Length: 4\r\n\r\nword";
+        for (reply, status, received) in [
+            ("", None, 0),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc", Some(200), 3),
+            ("HTTP/1.1 200 OK\r\n\r\nabc", Some(200), 3),
+        ] {
+            let r = recorded(POST, reply, false);
+            assert_eq!((r.status, r.sent, r.received), (status, 4, received), "{reply:?}");
+            assert!(r.error.is_some(), "{reply:?}");
+        }
+        assert!(recorded(POST, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc", false).error.is_none());
+        let r = recorded("CONNECT SERVER HTTP/1.1\r\n\r\nword", "abc", true);
+        assert_eq!((r.status, r.sent, r.received), (Some(200), 4, 3));
+        assert!(r.error.is_some());
+    }
 
     /// Runs the proxy on a plain socket of this machine, with a server behind it that sends `reply`
     /// once it got a whole head and nothing more comes. What the client was sent (an error if the connection was reset) and

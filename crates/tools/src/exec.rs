@@ -234,6 +234,7 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
     let mut timed_out = false;
     loop {
         if ctx.is_cancelled() {
+            network.iter().for_each(ExecNet::cut);
             kill_all(&mut child, pid, sandboxed);
             let _ = reap(&mut child);
             return Err(HostError::new("exec: cancelled; the program was killed"));
@@ -246,10 +247,12 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
                 kill_all(&mut child, pid, false);
                 ended = Some(now);
             } else if now >= deadline {
+                network.iter().for_each(ExecNet::cut);
                 kill_all(&mut child, pid, sandboxed);
                 timed_out = true;
                 ended = Some(now);
             } else if out.cap_hit || err.cap_hit {
+                network.iter().for_each(ExecNet::cut);
                 kill_all(&mut child, pid, sandboxed);
                 ended = Some(now);
             }
