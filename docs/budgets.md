@@ -30,7 +30,8 @@ These are the defaults, except that `task_min` and `deny` are not set by default
 | `task_min` | minutes since the start of the task, model and scripts together | the task ends |
 | `tokens` | input and output tokens of all model calls | the task ends |
 
-1 KB is 1,024 bytes and 1 MB is 1,048,576 bytes. Using exactly the limit is allowed.
+1 KB is 1,024 bytes and 1 MB is 1,048,576 bytes. A call may use exactly what is left. `tokens` ends the task
+when the limit is reached, because any further request would pass it. A final answer still counts.
 
 A call reserves what it needs before it does anything and is charged what it really used when it
 is over. Calls that run in parallel therefore cannot pass a limit together. A call that fails is
