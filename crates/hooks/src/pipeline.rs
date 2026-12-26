@@ -81,7 +81,7 @@ pub struct HostCall {
     pub function: String,
     pub args: Value,
     pub outcome: Outcome,
-    /// `policy`, `budget` or `deny` when the call was blocked by a violation.
+    /// `policy`, `budget`, `deny` or `changed` when the call was blocked by a violation.
     pub violation: Option<String>,
     /// Rule of the violation, e.g. `allow.write`.
     pub rule: Option<String>,

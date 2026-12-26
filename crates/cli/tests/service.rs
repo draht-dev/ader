@@ -165,6 +165,7 @@ fn a_program_is_outdated_once_ader_changed_the_project() {
             assert!(!service.outdated(), "reading outdated it");
             sh(&h, "echo x >> notes.txt");
             assert!(service.outdated(), "an exec that changed a file did not count");
+            call_tool(&h, "fs.read", json!({"path": "notes.txt"})).unwrap();
         }
         let service = start(&h.launcher(), &[]).unwrap();
         call_tool(&h, "fs.write", json!({"path": "notes.txt", "content": "y"})).unwrap();
