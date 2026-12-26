@@ -122,24 +122,35 @@ pub(crate) struct Place {
     mnt: Option<u64>,
 }
 
-struct Seen {
-    kind: FileType,
-    place: Place,
+pub(crate) struct Seen {
+    pub(crate) kind: FileType,
+    pub(crate) place: Place,
+    pub(crate) mode: Mode,
+    pub(crate) linked: bool,
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn look(dir: &OwnedFd, name: &CStr) -> rustix::io::Result<Seen> {
     use rustix::fs::{statx, StatxFlags};
 
-    let wanted = StatxFlags::TYPE | StatxFlags::MNT_ID;
+    let required = StatxFlags::TYPE | StatxFlags::MODE | StatxFlags::NLINK;
+    let wanted = required | StatxFlags::MNT_ID;
     match statx(dir, name, AtFlags::SYMLINK_NOFOLLOW | AtFlags::EMPTY_PATH, wanted) {
-        Ok(x) => Ok(Seen {
-            kind: FileType::from_raw_mode(x.stx_mode.into()),
-            place: Place {
+        Ok(x) => {
+            let place = Place {
                 dev: (u64::from(x.stx_dev_major) << 32) | u64::from(x.stx_dev_minor),
                 mnt: (x.stx_mask & StatxFlags::MNT_ID.bits() != 0).then_some(x.stx_mnt_id),
-            },
-        }),
+            };
+            if x.stx_mask & required.bits() != required.bits() {
+                return Ok(Seen { place, ..look_plain(dir, name)? });
+            }
+            Ok(Seen {
+                kind: FileType::from_raw_mode(x.stx_mode.into()),
+                place,
+                mode: Mode::from_raw_mode(x.stx_mode.into()),
+                linked: x.stx_nlink > 1,
+            })
+        }
         Err(Errno::NOSYS) => look_plain(dir, name),
         Err(e) => Err(e),
     }
@@ -156,6 +167,8 @@ fn look_plain(dir: &OwnedFd, name: &CStr) -> rustix::io::Result<Seen> {
     Ok(Seen {
         kind: FileType::from_raw_mode(stat.st_mode),
         place: Place { dev: stat.st_dev as u64, mnt: None },
+        mode: Mode::from_raw_mode(stat.st_mode),
+        linked: stat.st_nlink > 1,
     })
 }
 
@@ -470,15 +483,14 @@ fn remove_unless_gone(
     }
 }
 
-/// The place of `fd`, and whether it is a regular file, from one look. `None` when it cannot be
-/// looked at.
-pub(crate) fn place_and_regular(fd: &OwnedFd) -> Option<(Place, bool)> {
-    look(fd, c"").ok().map(|seen| (seen.place, seen.kind == FileType::RegularFile))
+/// Check the open descriptor itself, including the log's link count and permissions in the same call.
+pub(crate) fn inspect(fd: &OwnedFd) -> rustix::io::Result<Seen> {
+    look(fd, c"")
 }
 
 /// The place of `fd`; `None` when it cannot be looked at.
 pub(crate) fn place_of(fd: &OwnedFd) -> Option<Place> {
-    place_and_regular(fd).map(|(place, _)| place)
+    inspect(fd).ok().map(|seen| seen.place)
 }
 
 /// Whether `a` and `b` are on the same device and mount.

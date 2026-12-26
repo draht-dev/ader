@@ -8,11 +8,12 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rustix::fs::{openat, statat, AtFlags, FileType, Mode, OFlags, CWD};
+use rustix::fs::{openat, Mode, OFlags, CWD};
 use serde::Serialize;
 use serde_json::{json, Map, Number, Value};
 
 use crate::redact::{Redactor, MARKER};
+use crate::state_log::LogFile;
 
 /// One line of the audit log.
 #[derive(Debug, Clone, Serialize)]
@@ -101,6 +102,7 @@ pub struct AuditLog {
     root_fd: Option<OwnedFd>,
     /// Where the root is, looked at once: what is opened under it must be there too.
     root_place: Option<crate::teardown::Place>,
+    file: LogFile,
     path: PathBuf,
     limit: u64,
     state: Mutex<LogState>,
@@ -153,6 +155,7 @@ impl AuditLog {
         Self {
             root_place,
             root_fd: root_fd.ok(),
+            file: LogFile::new("audit.jsonl"),
             path: project_root.join(".ader").join("audit.jsonl"),
             limit: limit_bytes,
             state: Mutex::new(LogState { disabled, ..LogState::default() }),
@@ -163,15 +166,17 @@ impl AuditLog {
         &self.path
     }
 
-    /// Why logging is off for this run, if it is: the log is not a regular file (a FIFO or
-    /// device a script put there). The caller can report it once.
+    /// Why logging is off for this run, for example a FIFO or a second hard link.
     pub fn disabled(&self) -> Option<String> {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).disabled.clone()
     }
 
+    pub(crate) fn take_permissions_warning(&self) -> Option<String> {
+        self.file.take_permissions_warning()
+    }
+
     /// Appends one line. Failures are ignored: a broken log must not fail the host call.
-    /// Nothing is written when `.ader` or the log is a symlink or not a regular file (that
-    /// switches the log off for the run, see [`AuditLog::disabled`]), nor past the size limit.
+    /// Nothing is written to an unsafe target or past the size limit.
     pub fn record(&self, entry: &AuditEntry) {
         self.record_with(entry, &Redactor::default());
     }
@@ -195,12 +200,10 @@ impl AuditLog {
         }
         let mut file = match self.open_log() {
             Ok(file) => file,
-            Err((e, not_a_file)) => {
-                // A path that exists and is not a plain file will not become one by itself.
+            Err((e, unsafe_target)) => {
                 // Other failures (a missing directory, permissions) may be fixed: retry next call.
-                if not_a_file {
-                    state.disabled =
-                        Some(format!("audit log {} is not a regular file ({e})", self.path.display()));
+                if unsafe_target {
+                    state.disabled = Some(e.to_string());
                 }
                 return false;
             }
@@ -225,7 +228,7 @@ impl AuditLog {
 
 impl AuditLog {
     /// Opens the log for appending, making `.ader` and the file if need be. The error says whether
-    /// the log's name is taken by something that is not a plain file.
+    /// the log should stay off for the rest of the run.
     fn open_log(&self) -> Result<File, (std::io::Error, bool)> {
         let plain = |e| (e, false);
         // Never missing while logging is on: without the root the log starts switched off.
@@ -236,34 +239,7 @@ impl AuditLog {
             return Err(plain(std::io::Error::other("the project root's place is not known")));
         };
         let ader = crate::state::ensure_state_dir_in(root, home).map_err(plain)?;
-        let flags = OFlags::WRONLY
-            | OFlags::APPEND
-            | OFlags::CREATE
-            | OFlags::NOFOLLOW
-            | OFlags::NONBLOCK
-            | OFlags::CLOEXEC;
-        let opened = openat(&ader, "audit.jsonl", flags, Mode::from_raw_mode(0o600))
-            .map_err(std::io::Error::from)
-            .and_then(|fd| {
-                // One look at the opened descriptor answers both questions. On the project's own
-                // device and mount, like `.ader` and like the cleanup lines `record_at` writes: a
-                // log mounted over `audit.jsonl` gets no line. And a plain file.
-                match crate::teardown::place_and_regular(&fd) {
-                    Some((place, regular)) if place == home => {
-                        if regular {
-                            Ok(File::from(fd))
-                        } else {
-                            Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"))
-                        }
-                    }
-                    _ => Err(std::io::Error::other("audit.jsonl is on another file system or a mount point")),
-                }
-            });
-        opened.map_err(|e| {
-            let taken = statat(&ader, "audit.jsonl", AtFlags::SYMLINK_NOFOLLOW)
-                .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile);
-            (e, taken)
-        })
+        self.file.open_in(&ader, home)
     }
 
     /// Appends `entry` for the task's cleanup, which runs after the project may have been renamed
@@ -287,21 +263,26 @@ impl AuditLog {
         let dir = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let Ok(ader) = openat(root, ".ader", dir, Mode::empty()) else { return false };
         // On the project's own device and mount, like everything teardown touches.
-        if !crate::teardown::same_place(root, &ader) {
+        let Some(home) = crate::teardown::place_of(root) else { return false };
+        if crate::teardown::place_of(&ader) != Some(home) {
             return false;
         }
-        let flags = OFlags::WRONLY
-            | OFlags::APPEND
-            | OFlags::CREATE
-            | OFlags::NOFOLLOW
-            | OFlags::NONBLOCK
-            | OFlags::CLOEXEC;
-        let Ok(fd) = openat(&ader, "audit.jsonl", flags, Mode::from_raw_mode(0o600)) else { return false };
-        if !crate::teardown::same_place(root, &fd) {
-            return false;
+        let mut file = match self.file.open_in(&ader, home) {
+            Ok(file) => file,
+            Err((e, unsafe_target)) => {
+                if unsafe_target {
+                    state.disabled = Some(e.to_string());
+                    let warning = format!("the audit log is off for this run: {e}");
+                    let _ = writeln!(std::io::stderr(), "ader: warning: {}", redactor.redact_str(&warning));
+                }
+                return false;
+            }
+        };
+        // Cleanup runs in Drop, after the last opportunity to send an event.
+        if let Some(warning) = self.take_permissions_warning() {
+            let _ = writeln!(std::io::stderr(), "ader: warning: {}", redactor.redact_str(&warning));
         }
-        let mut file = File::from(fd);
-        if !file.metadata().is_ok_and(|meta| meta.is_file()) || file.write_all(line.as_bytes()).is_err() {
+        if file.write_all(line.as_bytes()).is_err() {
             return false;
         }
         state.written += line.len() as u64;
