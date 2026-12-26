@@ -611,7 +611,7 @@ fn blocks_commands_and_what_is_not_sent() {
     t.enter("/etc/hosts: what is it?");
     t.enter("/new");
     t.enter("fresh");
-    t.enter("/exit");
+    t.enter("/quit");
     assert_eq!(t.exit_code(), Some(0));
     let requests = t.requests();
     let texts: Vec<String> = requests.iter().map(last_text).collect();
@@ -619,7 +619,7 @@ fn blocks_commands_and_what_is_not_sent() {
     let lengths: Vec<usize> = requests.iter().map(|r| messages(r).len()).collect();
     assert_eq!(lengths, [1, 3, 1]);
     let err = t.stderr();
-    for needle in ["/new ", "unknown command `/nwe`", "control characters", "bytes of a line"] {
+    for needle in ["/new ", "/quit", "unknown command `/nwe`", "control characters", "bytes of a line"] {
         assert!(err.contains(needle), "no `{needle}` in {err}");
     }
 }

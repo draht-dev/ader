@@ -580,7 +580,7 @@ fn token_budget_stops_the_task_without_further_calls_or_scripts() {
     assert!(run.events.contains(&Event::BudgetExceeded { rule: "budget.tokens", used: 220, limit: 150 }));
     let text = &run.report.final_text;
     assert!(text.contains("budget of 150 tokens") && text.contains("after 2 turns"), "{text}");
-    assert!(text.contains("1 scripts ran"), "{text}");
+    assert!(text.contains("1 script ran"), "{text}");
 }
 
 #[test]

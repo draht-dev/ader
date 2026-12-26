@@ -35,7 +35,7 @@ const HELP: &str = "\
 Type a prompt and press Enter. All prompts share one conversation; budgets count per prompt.
   /new        start a fresh conversation
   /help       show this help
-  /exit       end ader (or Ctrl+D)
+  /exit       end ader (or /quit, or Ctrl+D)
   <<END       start a prompt of several lines; a line with only END sends it (any word will do)
 Ctrl+C stops the running task, or discards what you typed. Details: docs/repl.md";
 
@@ -242,7 +242,7 @@ impl Input<'_> {
                 Entered::Nothing
             }
             "/new" => Entered::New,
-            "/exit" => Entered::End,
+            "/exit" | "/quit" => Entered::End,
             _ => Entered::Refused(format!(
                 "unknown command `{line}`; /help lists them. A prompt that starts with `/` can be sent as a \
                  block (<<END)"

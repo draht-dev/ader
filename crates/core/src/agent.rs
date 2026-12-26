@@ -1478,6 +1478,12 @@ fn name_time_limit(outcome: &mut Outcome, script_s: u64) {
     error.fields.insert("hint".into(), hint.into());
 }
 
+/// `2 turns`, but `1 turn`.
+fn count(n: impl Into<u64>, what: &str) -> String {
+    let n = n.into();
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
 fn error_text(outcome: &Outcome) -> String {
     match &outcome.error {
         Some(e) => format!("{}: {}", e.name, e.message),
@@ -1510,16 +1516,16 @@ fn with_cache_flags(history: &[Message], previous_last: Option<usize>) -> Vec<Me
 fn budget_text(budget: &TokenBudget, stats: &Stats, last: &Response, metered: bool) -> String {
     let mut text = if metered {
         format!(
-            "The token budget of {} tokens was used up after {} turns ({} tokens used), so the task was stopped.",
+            "The token budget of {} tokens was used up after {} ({} tokens used), so the task was stopped.",
             budget.limit(),
-            stats.turns,
+            count(stats.turns, "turn"),
             budget.used()
         )
     } else {
         format!(
-            "The provider reported no token counts for the last call, so the token budget of {} tokens could not be enforced and the task was stopped after {} turns.",
+            "The provider reported no token counts for the last call, so the token budget of {} tokens could not be enforced and the task was stopped after {}.",
             budget.limit(),
-            stats.turns
+            count(stats.turns, "turn")
         )
     };
     add_state(&mut text, stats, last.tool_uses.len(), &last.text);
@@ -1546,8 +1552,8 @@ fn out_of_time(
     let (used, limit) = clock.minutes();
     stats.exceed(on_event, TASK_MIN, used, limit);
     let mut text = format!(
-        "The time budget of {limit} min was used up after {} turns, so the task was stopped.",
-        stats.turns
+        "The time budget of {limit} min was used up after {}, so the task was stopped.",
+        count(stats.turns, "turn")
     );
     add_state(&mut text, stats, not_run, last_text);
     Finish {
@@ -1563,12 +1569,15 @@ fn add_state(text: &mut String, stats: &Stats, not_run: usize, last_text: &str) 
         text.push_str(" No script had run yet, so the project is unchanged.");
     } else {
         text.push_str(&format!(
-            " {} scripts ran ({} failed); what they changed was not rolled back.",
-            stats.scripts, stats.scripts_failed
+            " {} ran ({} failed); what they changed was not rolled back.",
+            count(stats.scripts, "script"),
+            stats.scripts_failed
         ));
     }
     if not_run > 0 {
-        text.push_str(&format!(" {not_run} script(s) the model asked for last were not run."));
+        let were = if not_run == 1 { "was" } else { "were" };
+        let scripts = count(not_run as u64, "script");
+        text.push_str(&format!(" {scripts} the model asked for last {were} not run."));
     }
     text.push_str(" The work is probably unfinished; check the project before relying on it.");
     if !last_text.is_empty() {
