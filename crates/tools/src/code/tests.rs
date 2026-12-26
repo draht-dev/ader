@@ -37,7 +37,7 @@ fn the_name_guard_stops_at_the_deadline() {
     let live = CallContext::new(Instant::now() + Duration::from_secs(60), &cancel);
     let loaded = provider.load().unwrap();
     let seen = provider.check_fresh(&loaded, &live).unwrap();
-    let index = provider.index(&loaded, &live, &seen.aliases).unwrap();
+    let index = provider.index(&loaded, &live, seen.aliases).unwrap();
     let ok = provider.exports(&loaded, &index, &live, &seen.coverage, None, None).unwrap();
     assert!(ok["exports"].as_array().unwrap().iter().any(|e| e["status"] == "unreferenced"), "{ok}");
     let expired = CallContext::new(Instant::now(), &cancel);

@@ -1,19 +1,17 @@
 # Code graph freshness
 
-`tools.code.exports`, `tools.code.references` and `tools.code.importers` compare project inputs with
-the modification time of the graph itself. Regenerating `KG_REPORT.md` does not refresh the graph.
-After a `graph_stale` error, run `draht-tools kg build`. If a successful build leaves the graph
-unchanged, touch the graph file named in the hint.
+Each `tools.code.*` call checks for added, missing or changed sources. A newer source still
+matches the graph if its contents match the hash saved in `.ader/code-seen.json`. On
+`graph_stale`, run `draht-tools kg build`. If it leaves the graph untouched, follow the hint
+to touch the graph file. Updating `KG_REPORT.md` alone has no effect.
 
-The graph lists source files but omits configuration files. If a config named by `extends`
-is missing beside the graph, regenerating the report cannot clear the stale warning. For
-configs no other file names, a directory edit newer than every remaining file can indicate
-a deletion. Removing an unrelated file can therefore require a rebuild, and a later addition
-in the same directory can hide an earlier deletion.
+Ader reads current configs and ignore rules on each call. It rebuilds the import index when
+a setting affects resolution or a path the resolver checked appears, disappears or changes kind.
 
-If Git starts ignoring an importer or stops tracking it while it remains on disk, the graph can
-still list that importer and report the symbol as `used` until the next build. Conversely, the
-file walk can flag a source excluded only by a custom Git excludes file as missing from the graph.
+`unreferenced` means the graph found no reference. Verify before deleting.
 
-`git add -f` can add an ignored importer without editing any source or ignore file. A newer Git
-index therefore triggers `graph_stale`, even when Git rewrote the index for an unrelated reason.
+- Ader may miss files that Git ignores, including importers added with `git add -f` until
+  the next build. A listed importer that Git starts ignoring can still count as a user.
+- Other gaps include path aliases, symlinked or workspace packages, package entry points,
+  unreadable or package `extends`, suffixed declarations with `.d` specifiers, nonliteral
+  imports, some JSDoc imports, Vue or Svelte files, and code outside `allow.read`.

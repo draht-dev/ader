@@ -93,11 +93,6 @@ fn call(host: &ToolHost, function: &str, args: Value) -> Result<Value, HostError
     host.call(function, args, &CallContext::new(Instant::now() + Duration::from_secs(60), &cancel))
 }
 
-fn code_of(err: &HostError) -> &str {
-    assert_eq!(err.name, "CodeError", "{err:?}");
-    err.fields["code"].as_str().unwrap()
-}
-
 fn exports_of(dir: &Path, file: &str) -> Value {
     call(&host(dir, |_| {}), "code.exports", json!({ "file": file })).unwrap()
 }
@@ -328,8 +323,7 @@ fn r5_the_real_kinds_of_declarations_are_reported() {
 
 // The cache of the freshness check.
 
-/// A project whose first visit leaves a cache: a visit that finds the project as the graph saw it, which has its
-/// `.ader` by the time the graph is made (a state directory made later is a change of the project's directory).
+/// A project in which the first visit can persist the source seals.
 fn visited() -> TempDir {
     visited_with(|dir| fs::create_dir(dir.join(".ader")).unwrap())
 }
@@ -409,7 +403,7 @@ fn r5_a_manifest_the_policy_now_denies_is_coverage_and_is_never_named() {
 
 #[test]
 fn r5_a_package_name_that_resolved_to_a_file_and_does_not_now_is_a_deleted_manifest() {
-    // The manifest is gone after the graph was made: that is the freshness rule's, whatever the statements say.
+    // A missing manifest leaves the graph's recorded use in place.
     let dir = visited();
     let path = dir.path().join("use.ts");
     let text = fs::read_to_string(&path).unwrap();
@@ -419,8 +413,8 @@ fn r5_a_package_name_that_resolved_to_a_file_and_does_not_now_is_a_deleted_manif
     set_mtime(&dir.path().join(DEFAULT_CODE_GRAPH), SystemTime::now());
     std::thread::sleep(Duration::from_millis(60));
     fs::remove_file(dir.path().join("package.json")).unwrap();
-    let err = call(&host(dir.path(), |_| {}), "code.exports", json!({ "file": "a.ts" })).unwrap_err();
-    assert_eq!(code_of(&err), "graph_stale", "{err:?}");
+    let result = exports_of(dir.path(), "a.ts");
+    assert_eq!(result["exports"][0]["status"], "used", "{result}");
     // Without the manifest in a project whose graph is as old as it is, the graph's edge that no statement explains
     // is no staleness either: it is what the answer cannot explain.
     let dir = fixture("f7c");

@@ -267,6 +267,7 @@ fn a_changed_deleted_or_added_file_makes_the_graph_stale() {
     let changed = project("mix");
     let h = host(changed.path(), |_| {});
     assert!(call(&h, "code.exports", json!({})).is_ok());
+    fs::write(changed.path().join("src/lib.ts"), "export const replacement = 1").unwrap();
     set_mtime(&changed.path().join("src/lib.ts"), later);
     let err = call(&h, "code.exports", json!({})).unwrap_err();
     assert_eq!(code_of(&err), "graph_stale");

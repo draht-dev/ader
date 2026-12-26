@@ -359,7 +359,7 @@ fn r07_a_copied_importer_with_an_old_mtime_makes_the_graph_stale() {
 }
 
 #[test]
-fn r07_a_changed_manifest_makes_the_graph_stale() {
+fn r07_a_changed_manifest_is_read_regardless_of_its_timestamp() {
     let manifest = "{ \"name\": \"localpkg\", \"exports\": \"./b.ts\" }\n";
     // Newer than the graph.
     let dir = project("f7c");
@@ -367,8 +367,7 @@ fn r07_a_changed_manifest_makes_the_graph_stale() {
     assert!(call(&h, "code.exports", json!({ "file": "b.ts" })).is_ok());
     fs::write(dir.path().join("package.json"), manifest).unwrap();
     set_mtime(&dir.path().join("package.json"), later(3600));
-    let err = call(&h, "code.exports", json!({ "file": "b.ts" })).unwrap_err();
-    assert_eq!(code_of(&err), "graph_stale", "{err:?}");
+    assert_eq!(status_of(&exports(&h, "b.ts"), "b.ts:foo"), "uncertain");
     // Changed after the graph was read, with its old mtime put back.
     let dir = project("f7c");
     settle(&dir);
@@ -378,8 +377,7 @@ fn r07_a_changed_manifest_makes_the_graph_stale() {
     let before = fs::metadata(&path).unwrap().modified().unwrap();
     fs::write(&path, manifest).unwrap();
     set_mtime(&path, before);
-    let err = call(&h, "code.exports", json!({ "file": "b.ts" })).unwrap_err();
-    assert_eq!(code_of(&err), "graph_stale", "{err:?}");
+    assert_eq!(status_of(&exports(&h, "b.ts"), "b.ts:foo"), "uncertain");
     // A manifest of the same size and time but other bytes counts too.
     let dir = project("f7c");
     settle(&dir);
@@ -390,8 +388,7 @@ fn r07_a_changed_manifest_makes_the_graph_stale() {
     let original = fs::read_to_string(&path).unwrap();
     fs::write(&path, original.replace("a.ts", "b.ts")).unwrap();
     set_mtime(&path, before);
-    let err = call(&h, "code.exports", json!({ "file": "b.ts" })).unwrap_err();
-    assert_eq!(code_of(&err), "graph_stale", "{err:?}");
+    assert_eq!(status_of(&exports(&h, "b.ts"), "b.ts:foo"), "uncertain");
 }
 
 // Finding 8: readable files the graph lacks.
@@ -672,7 +669,7 @@ fn r3_denied_files_in_the_graph_count_against_coverage() {
 }
 
 #[test]
-fn r3_a_manifest_changed_before_the_first_call_with_its_old_mtime_is_stale() {
+fn r3_a_manifest_changed_before_the_first_call_is_read_with_its_old_mtime() {
     let dir = project("f7c");
     let graph = dir.path().join(DEFAULT_CODE_GRAPH);
     set_mtime(&graph, SystemTime::now());
@@ -682,8 +679,7 @@ fn r3_a_manifest_changed_before_the_first_call_with_its_old_mtime_is_stale() {
     fs::write(&path, "{ \"name\": \"localpkg\", \"exports\": \"./b.ts\" }\n").unwrap();
     set_mtime(&path, before);
     let h = host(dir.path(), |_| {});
-    let err = call(&h, "code.exports", json!({ "file": "b.ts" })).unwrap_err();
-    assert_eq!(code_of(&err), "graph_stale", "{err:?}");
+    assert_eq!(status_of(&exports(&h, "b.ts"), "b.ts:foo"), "uncertain");
 }
 
 #[test]
@@ -805,12 +801,11 @@ fn r4_a_source_changed_with_its_old_mtime_is_stale_on_the_first_call() {
 }
 
 #[test]
-fn r4_a_manifest_deleted_before_the_first_call_is_stale() {
+fn r4_a_manifest_deleted_before_the_first_call_leaves_the_graph_reference() {
     let dir = project("f7c");
     settle(&dir);
     fs::remove_file(dir.path().join("package.json")).unwrap();
-    let err = call(&host(dir.path(), |_| {}), "code.exports", json!({ "file": "a.ts" })).unwrap_err();
-    assert_eq!(code_of(&err), "graph_stale", "{err:?}");
+    assert_eq!(status_of(&exports(&host(dir.path(), |_| {}), "a.ts"), "a.ts:foo"), "used");
 }
 
 #[test]
@@ -828,20 +823,17 @@ fn r4_a_metadata_only_change_is_not_stale_and_one_rebuild_restores_service() {
     // A source whose mode changed is the file the visit read: kg leaves a graph whose content is unchanged alone.
     chmod(&dir.path().join("use.ts"));
     assert!(call(&host(dir.path(), |_| {}), "code.exports", json!({ "file": "b.ts" })).is_ok());
-    // A change of a manifest's content with the old mtime put back is caught by its change time.
+    // A manifest is read even if the old mtime is put back.
     let manifest = dir.path().join("package.json");
     let before = fs::metadata(&manifest).unwrap().modified().unwrap();
     fs::write(&manifest, "{ \"name\": \"localpkg\", \"exports\": \"./b.ts\" }\n").unwrap();
     set_mtime(&manifest, before);
-    let err = call(&host(dir.path(), |_| {}), "code.exports", json!({ "file": "b.ts" })).unwrap_err();
-    assert_eq!(code_of(&err), "graph_stale", "{err:?}");
-    // Any change of a manifest after the graph, a mode too, is a change of what names stand for.
+    assert_eq!(status_of(&exports(&host(dir.path(), |_| {}), "b.ts"), "b.ts:foo"), "uncertain");
+    // A mode change alone preserves the package name.
     let other = project("f7c");
     settle(&other);
     chmod(&other.path().join("package.json"));
-    let err = call(&host(other.path(), |_| {}), "code.exports", json!({ "file": "b.ts" })).unwrap_err();
-    assert_eq!(code_of(&err), "graph_stale", "{err:?}");
-    assert!(err.fields["hint"].as_str().unwrap().contains("rebuild with `draht-tools kg build`"), "{err:?}");
+    assert_eq!(status_of(&exports(&host(other.path(), |_| {}), "b.ts"), "b.ts:foo"), "uncertain");
     // No visit before: the content of a source cannot be compared, so it is stale, and the hint names the way out.
     let other = project("f7c");
     settle(&other);

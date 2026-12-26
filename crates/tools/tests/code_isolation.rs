@@ -2164,16 +2164,12 @@ fn r19_a_config_that_extends_what_cannot_be_followed_may_name_anything() {
 }
 
 #[test]
-fn r19_a_config_that_an_extended_one_changes_makes_the_graph_stale() {
-    let dir = settled(
-        &[("a.ts", TARGET)],
-        &[("tsconfig.json", "{ \"extends\": \"./base.json\" }"), ("base.json", "{}")],
-    );
+fn r19_a_changed_base_changes_resolution_on_the_next_call() {
+    let dir = ios_project(&[("tsconfig.json", r#"{"extends":"./base.json"}"#), ("base.json", "{}")]);
     let (host, _) = self::host(dir.path(), WORKER);
-    call_in(&host, 60).unwrap();
-    fs::write(dir.path().join("base.json"), suffixes("[\".ios\", \"\"]")).unwrap();
-    let err = call_in(&host, 60).unwrap_err();
-    assert_eq!(err.fields["code"], "graph_stale", "{err:?}");
+    assert_eq!(status_of(&call_in(&host, 60).unwrap(), "button.ts:value"), "used");
+    fs::write(dir.path().join("base.json"), suffixes(r#"[".ios", ""]"#)).unwrap();
+    assert_eq!(reasons_of(&call_in(&host, 60).unwrap(), "button.ts"), json!(["ambiguous_import"]));
 }
 
 #[test]
@@ -2257,8 +2253,7 @@ fn settled(files: &[(&str, &str)], extra: &[(&str, &str)]) -> TempDir {
     settled_pinned(files, extra, &[])
 }
 
-/// [`settled`] without the `.ader` that a project of ader has by the time its graph is made: a directory made
-/// after the graph is a change of the project's directory.
+/// A project that has never been opened in ader.
 fn settled_bare(files: &[(&str, &str)], extra: &[(&str, &str)]) -> TempDir {
     settled_in(files, extra, &[], false)
 }
@@ -2291,7 +2286,7 @@ fn settled_in(files: &[(&str, &str)], extra: &[(&str, &str)], pin: &[&str], ader
 }
 
 #[test]
-fn r20_a_config_that_is_extended_is_an_input_whichever_file_says_the_option() {
+fn r20_changing_an_extended_config_respects_overrides_and_the_last_base() {
     let ios = suffixes("[\".ios\", \"\"]");
     // (tsconfig, the extended files, the one that is tampered with)
     type Shape<'a> = (String, Vec<(&'a str, String)>, &'a str);
@@ -2313,7 +2308,7 @@ fn r20_a_config_that_is_extended_is_an_input_whichever_file_says_the_option() {
         for action in ["delete", "corrupt", "change"] {
             let mut extra: Vec<(&str, &str)> = vec![("tsconfig.json", config.as_str())];
             extra.extend(bases.iter().map(|(n, t)| (*n, t.as_str())));
-            let dir = settled(&[("a.ts", TARGET)], &extra);
+            let dir = ios_project(&extra);
             let (host, _) = self::host(dir.path(), WORKER);
             call_in(&host, 60).unwrap_or_else(|e| panic!("{config} {action}: {e:?}"));
             drop(host);
@@ -2331,8 +2326,14 @@ fn r20_a_config_that_is_extended_is_an_input_whichever_file_says_the_option() {
             }
             // A later process: it has only what the first left in `.ader`.
             let (host, _) = self::host(dir.path(), WORKER);
-            let err = call_in(&host, 60).unwrap_err();
-            assert_eq!(err.fields["code"], "graph_stale", "{config} {victim} {action}: {err:?}");
+            let result = call_in(&host, 60).unwrap();
+            let expected =
+                if config.contains("moduleSuffixes") || bases.len() == 2 { "uncertain" } else { "used" };
+            assert_eq!(
+                status_of(&result, "button.ts:value"),
+                expected,
+                "{config} {victim} {action}: {result}"
+            );
         }
     }
 }
@@ -2395,8 +2396,8 @@ fn r21_a_config_that_is_gone_before_the_first_visit_is_gone() {
         let dir = settled(&files, &extra);
         fs::remove_file(dir.path().join(gone)).unwrap();
         let (host, _) = self::host(dir.path(), WORKER);
-        let err = call_in(&host, 60).unwrap_err();
-        assert_eq!(err.fields["code"], "graph_stale", "{gone}: {err:?}");
+        let result = call_in(&host, 60).unwrap();
+        assert_eq!(status_of(&result, "button.ts:value"), "used", "{gone}: {result}");
     }
     // A project that never had one is fresh, also to a later process after the first left its state in `.ader`.
     let dir = settled(&files, &[]);
@@ -2428,8 +2429,8 @@ fn r21_a_replaced_directory_is_not_taken_for_the_one_that_was_seen() {
     fs::rename(dir.path().join("conf"), dir.path().join("old")).unwrap();
     fs::rename(dir.path().join("next"), dir.path().join("conf")).unwrap();
     let (host, _) = self::host(dir.path(), WORKER);
-    let err = call_in(&host, 60).unwrap_err();
-    assert_eq!(err.fields["code"], "graph_stale", "{err:?}");
+    let result = call_in(&host, 60).unwrap();
+    assert_eq!(status_of(&result, "button.web.ts:value"), "used", "{result}");
 
     // The same for a source directory, whose replacement waits where kg does not look.
     let dir = settled_pinned(
@@ -2511,15 +2512,14 @@ fn bare_ios_project(extra: &[(&str, &str)]) -> TempDir {
 }
 
 #[test]
-fn r22_a_config_deleted_after_the_build_is_stale_whether_or_not_ader_was_made_before() {
+fn r22_deleted_configs_are_absent_whenever_the_state_directory_was_made() {
     let ios = suffixes("[\".ios\", \"\"]");
     // No `.ader` before the build, and the call is made well after the deletion.
     let dir = bare_ios_project(&[("tsconfig.json", &ios)]);
     fs::remove_file(dir.path().join("tsconfig.json")).unwrap();
     thread::sleep(Duration::from_millis(1200));
     let (host, _) = self::host(dir.path(), WORKER);
-    let err = stale(call_in(&host, 60), "no .ader, a late call");
-    assert!(err.fields["hint"].as_str().unwrap().contains("rebuild with `draht-tools kg build`"), "{err:?}");
+    assert_eq!(status_of(&call_in(&host, 60).unwrap(), "button.ts:value"), "used");
 
     // `.ader` made after the build, and the config deleted a moment after it.
     let dir = bare_ios_project(&[("tsconfig.json", &ios)]);
@@ -2527,14 +2527,13 @@ fn r22_a_config_deleted_after_the_build_is_stale_whether_or_not_ader_was_made_be
     thread::sleep(Duration::from_millis(140));
     fs::remove_file(dir.path().join("tsconfig.json")).unwrap();
     let (host, _) = self::host(dir.path(), WORKER);
-    stale(call_in(&host, 60), ".ader made after the build, the config deleted at once");
+    assert_eq!(status_of(&call_in(&host, 60).unwrap(), "button.ts:value"), "used");
 
-    // `.ader` alone, made after the build, is a change of the project's directory: one rebuild settles it.
+    // Creating the state directory alone leaves the original config in effect.
     let dir = bare_ios_project(&[("tsconfig.json", &ios)]);
     fs::create_dir(dir.path().join(".ader")).unwrap();
     let (host, _) = self::host(dir.path(), WORKER);
-    let err = stale(call_in(&host, 60), ".ader made after the build");
-    assert!(err.fields["hint"].as_str().unwrap().contains("rebuild with `draht-tools kg build`"), "{err:?}");
+    assert_eq!(reasons_of(&call_in(&host, 60).unwrap(), "button.ts"), json!(["ambiguous_import"]));
 }
 
 #[test]
@@ -2545,10 +2544,10 @@ fn r22_a_config_that_goes_is_missed_by_no_call_whichever_process_makes_it() {
     call_in(&host, 60).unwrap();
     // The same process, which holds the index.
     fs::remove_file(dir.path().join("tsconfig.json")).unwrap();
-    stale(call_in(&host, 60), "the same process");
+    assert_eq!(status_of(&call_in(&host, 60).unwrap(), "button.ts:value"), "used");
     // A new one.
     let (later_host, _) = self::host(dir.path(), WORKER);
-    stale(call_in(&later_host, 60), "a later process");
+    assert_eq!(status_of(&call_in(&later_host, 60).unwrap(), "button.ts:value"), "used");
 }
 
 #[test]
@@ -2560,11 +2559,15 @@ fn r22_a_config_the_caller_cannot_read_is_never_taken_for_one_that_is_absent() {
         &[("tsconfig.json", &ios)],
     );
     let (narrow, _) = host_reading(dir.path(), &["src", ".planning/codebase"]);
-    call_in(&narrow, 60).unwrap();
+    let before = call_in(&narrow, 60).unwrap();
+    assert_eq!(before["coverage"]["complete"], false);
+    assert!(!before.to_string().contains("tsconfig.json"));
     fs::remove_file(dir.path().join("tsconfig.json")).unwrap();
     let (full, _) = self::host(dir.path(), WORKER);
-    stale(call_in(&full, 60), "a full reader after the deletion");
-    stale(call_in(&narrow, 60), "the narrow reader after the deletion");
+    let current = call_in(&full, 60).unwrap();
+    assert_eq!(current["coverage"]["complete"], true);
+    assert_eq!(status_of(&current, "src/button.ts:value"), "used");
+    assert_eq!(call_in(&narrow, 60).unwrap(), current);
 }
 
 #[test]
@@ -2579,9 +2582,9 @@ fn r22_a_nested_config_is_an_input_as_much_as_the_root_one() {
         let (host, _) = self::host(dir.path(), WORKER);
         call_in(&host, 60).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         fs::remove_file(dir.path().join(name)).unwrap();
-        stale(call_in(&host, 60), name);
+        assert_eq!(status_of(&call_in(&host, 60).unwrap(), "src/button.ts:value"), "used", "{name}");
         let (later_host, _) = self::host(dir.path(), WORKER);
-        stale(call_in(&later_host, 60), name);
+        assert_eq!(status_of(&call_in(&later_host, 60).unwrap(), "src/button.ts:value"), "used", "{name}");
         // Gone before any call has seen the project.
         let dir = settled(
             &[("src/button.ios.ts", TARGET), ("src/button.ts", TARGET), ("src/caller.ts", caller.as_str())],
@@ -2589,7 +2592,7 @@ fn r22_a_nested_config_is_an_input_as_much_as_the_root_one() {
         );
         fs::remove_file(dir.path().join(name)).unwrap();
         let (host, _) = self::host(dir.path(), WORKER);
-        stale(call_in(&host, 60), &format!("{name} before the first call"));
+        assert_eq!(status_of(&call_in(&host, 60).unwrap(), "src/button.ts:value"), "used", "{name}");
     }
 }
 
@@ -2602,10 +2605,10 @@ fn r22_an_extended_config_whose_directory_never_existed_is_not_a_change() {
         call_in(&host, 60).unwrap();
         call_in(&host, 60).unwrap();
     }
-    // The directory made now is a change of the place the config was looked for.
+    // The base is still missing after an empty directory appears.
     fs::create_dir(dir.path().join("generated")).unwrap();
     let (host, _) = self::host(dir.path(), WORKER);
-    stale(call_in(&host, 60), "generated/ made after the build");
+    assert_eq!(status_of(&call_in(&host, 60).unwrap(), "a.ts:value"), "unreferenced");
 }
 
 #[test]
@@ -2627,15 +2630,15 @@ fn r22_a_directory_swapped_under_an_index_the_process_holds_is_stale() {
 }
 
 #[test]
-fn r22_a_line_with_several_statements_is_no_staleness_and_a_deleted_manifest_is() {
+fn r22_a_local_import_still_counts_after_a_manifest_is_deleted() {
     // The graph says `caller.ts` imports `a.ts` at line 1: `localpkg` made it, and its manifest is gone, or `./a` did.
     let caller = "import { value } from 'localpkg'; import './a'\n";
     let dir = project_with_import(&[("a.ts", TARGET), ("caller.ts", caller)], "caller.ts", "a.ts", 1);
     let (host, _) = self::host(dir.path(), WORKER);
-    // A statement of the line places the edge, whichever made it: the manifest's deletion is the rule's to see.
+    // A statement of the line places the edge, whichever made it.
     let result = call_in(&host, 60).unwrap();
     assert_ne!(status_of(&result, "a.ts:value"), json!("unreferenced"));
-    // The manifest that made the edge is gone after the graph was built: that is the rule's.
+    // The manifest that made the edge is gone after the graph was built.
     let caller = "import { value } from 'localpkg'; import './a'\n";
     let dir = settled(
         &[("a.ts", TARGET), ("caller.ts", caller)],
@@ -2643,7 +2646,7 @@ fn r22_a_line_with_several_statements_is_no_staleness_and_a_deleted_manifest_is(
     );
     fs::remove_file(dir.path().join("package.json")).unwrap();
     let (host, _) = self::host(dir.path(), WORKER);
-    stale(call_in(&host, 60), "the manifest is gone");
+    assert_ne!(status_of(&call_in(&host, 60).unwrap(), "a.ts:value"), "unreferenced");
     // One statement on the line, and it is the one that resolves.
     let caller = "import 'node:fs'\nimport { value } from './a'\n";
     let dir = project_with_import(&[("a.ts", TARGET), ("caller.ts", caller)], "caller.ts", "a.ts", 2);
@@ -2666,7 +2669,11 @@ fn deep_diamond(reversed: bool) -> TempDir {
     extra.push(("shared.json".into(), "{ \"extends\": \"./leaf.json\" }".into()));
     extra.push(("leaf.json".into(), ios));
     let extra: Vec<(&str, &str)> = extra.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
-    settled_pinned(&[("a.ts", TARGET)], &extra, &["leaf.json"])
+    settled_pinned(
+        &[("button.ts", TARGET), ("button.web.ts", TARGET), ("caller.ts", &importing("./button"))],
+        &extra,
+        &["leaf.json"],
+    )
 }
 
 #[test]
@@ -2679,9 +2686,10 @@ fn r22_a_config_at_the_end_of_a_deep_chain_is_an_input_whichever_way_the_chain_i
         let modified = fs::metadata(&leaf).unwrap().modified().unwrap();
         fs::write(&leaf, "{\"compilerOptions\":{\"moduleSuffixes\":[\".web\",\"\"]}}").unwrap();
         File::options().write(true).open(&leaf).unwrap().set_modified(modified).unwrap();
-        stale(call_in(&host, 60), &format!("reversed {reversed}, the same process"));
+        let current = call_in(&host, 60).unwrap();
+        assert_eq!(reasons_of(&current, "button.web.ts"), json!(["ambiguous_import"]), "{reversed}");
         let (later_host, _) = self::host(dir.path(), WORKER);
-        stale(call_in(&later_host, 60), &format!("reversed {reversed}, a later process"));
+        assert_eq!(call_in(&later_host, 60).unwrap(), current);
     }
 }
 
@@ -2793,14 +2801,15 @@ fn r23_a_symlinked_config_and_one_that_git_ignores_are_read_and_followed() {
         assert_eq!(status_of(&result, "button.ios.ts:value"), json!("uncertain"), "{kind}: {result}");
         assert_eq!(reasons_of(&result, "button.ios.ts"), json!(["ambiguous_import"]), "{kind}");
         rewrite_in_place(&dir.path().join(edited), &web);
-        stale(call_in(&host, 60), &format!("{kind}, cached"));
+        let current = call_in(&host, 60).unwrap();
+        assert_eq!(status_of(&current, "button.ts:value"), "used", "{kind}: {current}");
         let (cold, _) = self::host(dir.path(), WORKER);
-        stale(call_in(&cold, 60), &format!("{kind}, cold"));
+        assert_eq!(call_in(&cold, 60).unwrap(), current);
     }
 }
 
 #[test]
-fn r23_a_link_that_is_switched_on_the_way_to_a_config_or_to_an_importer_is_stale() {
+fn r23_switching_a_link_updates_a_config_but_invalidates_a_changed_importer() {
     use std::os::unix::fs::symlink;
     let ios = suffixes("[\".ios\", \"\"]");
     let web = suffixes("[\".web\", \"\"]");
@@ -2819,9 +2828,10 @@ fn r23_a_link_that_is_switched_on_the_way_to_a_config_or_to_an_importer_is_stale
     let (host, _) = self::host(dir.path(), WORKER);
     call_in(&host, 60).unwrap();
     fs::rename(dir.path().join(".cfg/next.json"), dir.path().join(".cfg/pick.json")).unwrap();
-    stale(call_in(&host, 60), "config link, cached");
+    let current = call_in(&host, 60).unwrap();
+    assert_eq!(status_of(&current, "button.ts:value"), "used");
     let (cold, _) = self::host(dir.path(), WORKER);
-    stale(call_in(&cold, 60), "config link, cold");
+    assert_eq!(call_in(&cold, 60).unwrap(), current);
 
     // The directory of an importer is a link that is set to another directory of the same files.
     let dir = project(&owned(&[("a.mjs", TARGET), ("src/caller.mjs", "// the first\n")]));
@@ -2845,10 +2855,12 @@ fn r23_a_link_that_is_switched_on_the_way_to_a_config_or_to_an_importer_is_stale
     call_in(&host, 60).unwrap();
     fs::rename(dir.path().join(".hid/next"), dir.path().join(".hid/cur")).unwrap();
     stale(call_in(&host, 60), "importer's directory link, cached");
+    let (cold, _) = self::host(dir.path(), WORKER);
+    stale(call_in(&cold, 60), "importer's directory link, cold");
 }
 
 #[test]
-fn r23_a_manifest_made_in_a_directory_the_walk_leaves_out_is_stale() {
+fn r23_a_manifest_can_appear_in_a_directory_the_walk_leaves_out() {
     // `dist` is not walked and not in the graph; `./dist` is looked at.
     let caller = "import { value } from './dist'\nexport const other = value\n";
     let dir = project(&owned(&[("caller.js", caller)]));
@@ -2859,13 +2871,14 @@ fn r23_a_manifest_made_in_a_directory_the_walk_leaves_out_is_stale() {
     call_in(&host, 60).unwrap();
     call_in(&host, 60).unwrap();
     fs::write(dir.path().join("dist/package.json"), "{ \"main\": \"./index.js\" }").unwrap();
-    stale(call_in(&host, 60), "dist/package.json, cached");
+    let current = call_in(&host, 60).unwrap();
+    assert_eq!(status_of(&current, "caller.js:other"), "unreferenced");
     let (cold, _) = self::host(dir.path(), WORKER);
-    stale(call_in(&cold, 60), "dist/package.json, cold");
+    assert_eq!(call_in(&cold, 60).unwrap(), current);
 }
 
 #[test]
-fn r23_a_dangling_link_on_the_way_to_an_extended_config_is_the_nearest_entry() {
+fn r23_replacing_a_dangling_link_with_an_empty_directory_leaves_the_base_absent() {
     use std::os::unix::fs::symlink;
     let dir = project(&owned(&[("a.ts", TARGET)]));
     fs::write(dir.path().join("tsconfig.json"), "{ \"extends\": \"./generated/sub/base.json\" }").unwrap();
@@ -2880,20 +2893,25 @@ fn r23_a_dangling_link_on_the_way_to_an_extended_config_is_the_nearest_entry() {
     // The link is replaced by a directory.
     fs::remove_file(dir.path().join("generated")).unwrap();
     fs::create_dir(dir.path().join("generated")).unwrap();
-    stale(call_in(&host, 60), "link replaced, cached");
+    let current = call_in(&host, 60).unwrap();
+    assert_eq!(status_of(&current, "a.ts:value"), "unreferenced");
     let (cold, _) = self::host(dir.path(), WORKER);
-    stale(call_in(&cold, 60), "link replaced, cold");
+    assert_eq!(call_in(&cold, 60).unwrap(), current);
 }
 
 #[test]
-fn r23_a_change_that_leaves_the_graph_as_it_was_is_cured_by_the_hint() {
+fn r23_chmod_of_a_config_is_harmless_and_the_hint_cures_an_unsealed_source() {
     let ios = suffixes("[\".ios\", \"\"]");
     let dir = ios_project(&[("tsconfig.json", &ios)]);
     let (host, _) = self::host(dir.path(), WORKER);
     call_in(&host, 60).unwrap();
     // A change of mode only; kg then leaves a graph that is as it was alone, so its time is the same.
     fs::set_permissions(dir.path().join("tsconfig.json"), fs::Permissions::from_mode(0o400)).unwrap();
-    let err = stale(call_in(&host, 60), "chmod");
+    assert_eq!(reasons_of(&call_in(&host, 60).unwrap(), "button.ts"), json!(["ambiguous_import"]));
+    let dir = ios_project(&[("tsconfig.json", &ios)]);
+    fs::set_permissions(dir.path().join("button.ts"), fs::Permissions::from_mode(0o400)).unwrap();
+    let (host, _) = self::host(dir.path(), WORKER);
+    let err = stale(call_in(&host, 60), "unsealed source chmod");
     let hint = err.fields["hint"].as_str().unwrap();
     assert!(
         hint.contains(
@@ -2915,7 +2933,7 @@ fn r23_a_change_that_leaves_the_graph_as_it_was_is_cured_by_the_hint() {
 }
 
 #[test]
-fn r23_the_report_kg_writes_after_the_graph_is_part_of_the_build() {
+fn r23_a_new_report_is_harmless_and_a_neighbouring_config_is_read() {
     let dir = ios_project(&[]);
     thread::sleep(Duration::from_millis(60));
     fs::write(dir.path().join(".planning/codebase/KG_REPORT.md"), "# report\n").unwrap();
@@ -2923,8 +2941,8 @@ fn r23_the_report_kg_writes_after_the_graph_is_part_of_the_build() {
     call_in(&host, 60).unwrap();
     // A neighbouring input still counts independently of the outputs.
     thread::sleep(Duration::from_millis(60));
-    fs::write(dir.path().join(".planning/codebase/tsconfig.json"), "{}").unwrap();
-    stale(call_in(&host, 60), "another input beside the graph");
+    fs::write(dir.path().join(".planning/codebase/tsconfig.json"), suffixes(r#"[".ios", ""]"#)).unwrap();
+    assert_eq!(reasons_of(&call_in(&host, 60).unwrap(), "button.ts"), json!(["ambiguous_import"]));
 }
 
 #[test]
@@ -2941,7 +2959,7 @@ fn r23_a_config_beside_the_graph_or_in_the_root_with_the_graph_there_is_an_input
             call_in(&host, 60).unwrap();
         }
         fs::remove_file(dir.path().join(".planning/codebase/tsconfig.json")).unwrap();
-        stale(call_in(&host, 60), &format!("beside the graph, visited {first_visit}"));
+        assert_eq!(status_of(&call_in(&host, 60).unwrap(), "button.ts:value"), "used");
     }
     // The graph at the root of the project.
     for first_visit in [false, true] {
@@ -2963,16 +2981,13 @@ fn r23_a_config_beside_the_graph_or_in_the_root_with_the_graph_there_is_an_input
             call_fn(&host, "code.exports", json!({})).unwrap();
         }
         fs::remove_file(dir.path().join("tsconfig.json")).unwrap();
-        stale(
-            call_fn(&host, "code.exports", json!({})),
-            &format!("graph at the root, visited {first_visit}"),
-        );
+        assert_eq!(status_of(&call_in(&host, 60).unwrap(), "button.ts:value"), "used");
     }
 }
 
 #[test]
-fn r23_what_git_excludes_by_is_an_input() {
-    let files = owned(&[("a.ts", TARGET), ("use.ts", "export const x = 1\n")]);
+fn r23_an_importer_still_in_the_graph_counts_even_if_git_now_ignores_it() {
+    let files = owned(&[("a.ts", TARGET), ("use.ts", &importing("./a"))]);
     let git = |dir: &Path| {
         assert!(std::process::Command::new("git")
             .args(["init", "-q"])
@@ -2991,9 +3006,10 @@ fn r23_what_git_excludes_by_is_an_input() {
     let mut text = fs::read_to_string(dir.path().join(".gitignore")).unwrap();
     text.push_str("use.ts\n");
     fs::write(dir.path().join(".gitignore"), text).unwrap();
-    stale(call_in(&host, 60), ".gitignore, cached");
+    let current = call_in(&host, 60).unwrap();
+    assert_eq!(status_of(&current, "a.ts:value"), "used");
     let (cold, _) = self::host(dir.path(), WORKER);
-    stale(call_in(&cold, 60), ".gitignore, cold");
+    assert_eq!(call_in(&cold, 60).unwrap(), current);
     // The repository's own exclude file.
     let dir = project(&files);
     git(dir.path());
@@ -3006,9 +3022,10 @@ fn r23_what_git_excludes_by_is_an_input() {
         .unwrap()
         .write_all(b"use.ts\n")
         .unwrap();
-    stale(call_in(&host, 60), ".git/info/exclude, cached");
+    let current = call_in(&host, 60).unwrap();
+    assert_eq!(status_of(&current, "a.ts:value"), "used");
     let (cold, _) = self::host(dir.path(), WORKER);
-    stale(call_in(&cold, 60), ".git/info/exclude, cold");
+    assert_eq!(call_in(&cold, 60).unwrap(), current);
 }
 
 #[test]
