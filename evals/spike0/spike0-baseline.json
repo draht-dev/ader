@@ -1,0 +1,9 @@
+{
+  "source": "https://github.com/draht-dev/ader/blob/ace27f6d6256d4596a01b2a4fe6807465149f28c/evals/spike0/results/SUMMARY.md",
+  "description": "Spike 0, draht 2026.12.8-1, code (codemode only), strict passes per task T1 through T11 in numeric order",
+  "repeats": 3,
+  "models": {
+    "anthropic/claude-haiku-5-5:low":  [3, 3, 3, 3, 3, 3, 2, 3, 3, 2, 2],
+    "anthropic/claude-sonnet-5-5:low": [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3]
+  }
+}
