@@ -33,6 +33,8 @@ case $0 in */*) KIT="${0%/*}";; *) KIT=.;; esac; KIT="$(cd "$KIT" && pwd)"; expo
 . "$KIT/lib/provider-env.sh"; kit_enter "$0" "${1-}" "$@"
 DRAHT="${DRAHT:-$KIT/tools/node_modules/.bin/draht}"
 ADER="${ADER:-$KIT/../../target/release/ader}"
+# The version probe and the invocation after cd into a fixture must run the same binary.
+case $ADER in /*) ;; *) ADER="$PWD/$ADER";; esac
 # budget.tokens sums input + cache reads + cache writes + output over EVERY call. The dollar budget below is the
 # real spending guard; this only catches loops. Measured in the M1 gate (102 runs, low effort): the largest run
 # used 51405 tokens, so ader's default of 200000 would also have been enough for these tasks.
