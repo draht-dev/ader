@@ -22,6 +22,7 @@ use rquickjs::{
 use serde_json::{json, Map, Value};
 
 use crate::bound::{self, ERROR_FLOOR};
+use crate::names;
 use crate::output::{Collected, Sink};
 use crate::source;
 use crate::{CallContext, Engine, ErrorKind, Host, Limits, Outcome, ScriptError, Store, Truncation};
@@ -1038,7 +1039,7 @@ fn run_script(job: &Job, shared: &Rc<Shared>) -> Result<(), ScriptError> {
         // These are how a failure without a reason looks: a pending main promise, or a script or
         // job that threw `null` (the driver's wording, or the prelude's for the main promise).
         Err(e) if shared.memory_exhausted.get() && is_reasonless(&e.message) => Err(memory_error()),
-        result => result,
+        result => result.map_err(|e| names::explain(e, &job.code, &functions)),
     }
 }
 

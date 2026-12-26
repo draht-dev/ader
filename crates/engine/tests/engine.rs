@@ -264,6 +264,31 @@ fn node_habits_fail_with_a_helpful_message() {
     }
 }
 
+/// The name is looked for on the line that failed. Nothing about the functions themselves changes.
+#[test]
+fn a_call_of_a_function_that_does_not_exist_names_the_ones_there_are() {
+    for (source, name) in [
+        ("text(1);\nconst t = await tools.fs.readFile({ path: 'a' });", "tools.fs.readFile"),
+        ("const f = 'a';\nif (!tools.fs.exists (f)) text(1)", "tools.fs.exists"),
+        ("await tools.fail({ path: 'a' }).catch(() => 1);\nawait tools.fs.glob('*'); await tools.fs.read({ path: 'a' })", "tools.fs.glob"),
+    ] {
+        let error = failure(source);
+        assert_eq!((error.name.as_str(), error.line), ("TypeError", Some(2)), "{error:?}");
+        let expected = format!("not a function: `{name}` does not exist; there are tools.fs.read, tools.fs.write");
+        assert_eq!(error.message, expected);
+    }
+    // Something else on that line is no function, or it is not clear what.
+    for source in [
+        "await tools.fs.read({ path: 'a' }); const x = 1; x()",
+        "const t = (await tools.fs.read({ path: 'a' })).text.lines()",
+        "const s = 'tools.fs.glob'; s()",
+    ] {
+        assert_eq!(failure(source).message, "not a function", "{source}");
+    }
+    let shown = run("text([typeof tools.fs.glob, Boolean(tools.net), 'glob' in tools.fs].join(' '))");
+    assert_eq!(shown.output, "undefined false false");
+}
+
 #[test]
 fn import_fails_with_a_helpful_message() {
     let hint = "`import` is not available: this script is not Node. Use the host functions: tools.fs.read";
