@@ -33,6 +33,7 @@ use crate::gitconfig::{self, GitPaths};
 use crate::paths::Sandbox;
 use crate::reopen;
 use crate::stage::{self, remove_tree, CollectError, Home, Policy, Stop};
+use crate::toolchain::Toolchains;
 
 /// Environment variables of ader that the program may inherit. Nothing else is: not `PATH`
 /// (rebuilt below), not `HOME`, and no name that could hold a secret.
@@ -67,6 +68,7 @@ pub struct SandboxRuntime {
     project_root: PathBuf,
     /// Absolute `PATH` entries outside the project, for the program's `PATH`.
     path_dirs: Vec<PathBuf>,
+    pub toolchains: Toolchains,
     /// `allow.net` lists hosts: programs get ader's proxy as their network.
     proxy: bool,
     /// Only a sandbox can hold a program to what `allow.net` says.
@@ -179,6 +181,7 @@ impl SandboxRuntime {
             stage_root: default_stage_root(&project_root),
             project_root,
             path_dirs,
+            toolchains: Toolchains::default(),
             proxy: false,
             net_limited: false,
             scan_entries: gitconfig::SCAN_ENTRIES,
@@ -196,6 +199,12 @@ impl SandboxRuntime {
     pub fn with_net(mut self, proxy: bool, emptied: bool) -> Self {
         self.proxy = proxy;
         self.net_limited = proxy || emptied;
+        self
+    }
+
+    #[must_use]
+    pub fn with_toolchains(mut self, toolchains: Toolchains) -> Self {
+        self.toolchains = toolchains;
         self
     }
 
@@ -422,8 +431,6 @@ impl SandboxRuntime {
         let scratch = job.dir.join("scratch");
         DirBuilder::new().mode(0o700).create(&scratch).map_err(|e| fail("scratch directory", &e))?;
 
-        let mut read = sb.read_roots().to_vec();
-        read.extend(self.path_dirs.iter().cloned());
         let mut spec = Spec {
             backend: chosen.backend,
             bwrap: chosen.bwrap.as_deref().map(Os::new),
@@ -432,7 +439,7 @@ impl SandboxRuntime {
             args: run.args.to_vec(),
             cwd: Os::new(run.cwd),
             env: self.environment(&scratch),
-            read: read.iter().map(Os::new).collect(),
+            read: self.toolchains.read(sb).iter().map(Os::new).collect(),
             write: Vec::new(),
             overlays: Vec::new(),
             read_only: Vec::new(),
@@ -547,6 +554,8 @@ impl SandboxRuntime {
                 vars.push(((*name).into(), value));
             }
         }
+        // Later ones win where the environment is set.
+        vars.extend(self.toolchains.env().iter().map(|(name, value)| (name.into(), value.into())));
         vars.iter().map(|(k, v)| (Os::new(k), Os::new(v))).collect()
     }
 }

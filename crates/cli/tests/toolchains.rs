@@ -1,0 +1,354 @@
+//! `[sandbox] read` and `[sandbox.env]`: programs that need a toolchain or a package cache from the
+//! home directory (draht-dev/ader#42). The home directory here is always a temporary one.
+
+mod common;
+
+use std::ffi::OsString;
+use std::fs;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::PathBuf;
+
+use ader_config::{Config, SandboxBackend};
+use ader_hooks::Redactor;
+use ader_tools::ToolHost;
+use common::{call, call_tool, code, each_backend, on_path, sh, task, SECRET};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+/// `home/.cargo` with a package and a credential next to it, `bin` for programs on `PATH`, a project
+/// and a place for the global file.
+struct Machine {
+    _dir: TempDir,
+    root: PathBuf,
+}
+
+impl Machine {
+    fn new() -> Self {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for sub in ["home/.cargo/registry", "bin", "project", "config"] {
+            fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        fs::write(root.join("home/.cargo/registry/package"), "a package\n").unwrap();
+        fs::write(root.join("home/.cargo/credentials.toml"), SECRET).unwrap();
+        Self { _dir: dir, root }
+    }
+
+    fn at(&self, path: &str) -> PathBuf {
+        self.root.join(path)
+    }
+
+    fn script(&self, path: &str, text: &str) {
+        fs::create_dir_all(self.at(path).parent().unwrap()).unwrap();
+        fs::write(self.at(path), text).unwrap();
+        fs::set_permissions(self.at(path), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// `bin` and the test's own `PATH`.
+    fn search(&self) -> OsString {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        std::env::join_paths([self.at("bin")].into_iter().chain(std::env::split_paths(&path))).unwrap()
+    }
+
+    /// A host whose global file has `sandbox` in its `[sandbox]` section. `@` stands for the root of
+    /// this machine.
+    fn host(&self, backend: SandboxBackend, sandbox: &str) -> ToolHost {
+        self.host_with(backend, sandbox, |_| {})
+    }
+
+    fn host_with(&self, backend: SandboxBackend, sandbox: &str, tweak: impl FnOnce(&mut Config)) -> ToolHost {
+        let global = self.at("config/ader.toml");
+        let text = format!("[sandbox]\n{}\n", sandbox.replace('@', self.root.to_str().unwrap()));
+        fs::write(&global, text).unwrap();
+        let mut config = Config::load_layered(Some(&global), &self.at("project")).unwrap();
+        config.sandbox.backend = backend;
+        config.allow.exec = vec!["sh".into()];
+        tweak(&mut config);
+        common::tool_host(&self.at("project"), &config, Redactor::default(), Some(&self.search()))
+    }
+
+    /// `sh -c script`, with `@` as above.
+    fn sh(&self, h: &ToolHost, script: &str) -> Value {
+        sh(h, &script.replace('@', self.root.to_str().unwrap()))
+    }
+}
+
+fn stdout(result: &Value) -> &str {
+    result["stdout"].as_str().unwrap_or_else(|| panic!("{result}"))
+}
+
+#[test]
+fn programs_read_the_listed_directory_and_nothing_next_to_it() {
+    each_backend(|backend| {
+        let m = Machine::new();
+        m.script("home/.cargo/registry/tool", "#!/bin/sh\necho ran\n");
+        let h = m.host(backend, "read = [\"@/home/.cargo/registry\"]");
+        let r = m.sh(&h, "cat @/home/.cargo/registry/package && @/home/.cargo/registry/tool");
+        assert_eq!(stdout(&r), "a package\nran\n", "{r}");
+
+        let r = m.sh(&h, "cat @/home/.cargo/credentials.toml");
+        assert_ne!(code(&r), 0, "{r}");
+        assert!(!r.to_string().contains(SECRET), "{r}");
+
+        let r = m.sh(&h, "echo x > @/home/.cargo/registry/new; echo x >> @/home/.cargo/registry/package");
+        assert_ne!(code(&r), 0, "{r}");
+        assert!(!m.at("home/.cargo/registry/new").exists());
+        assert_eq!(fs::read_to_string(m.at("home/.cargo/registry/package")).unwrap(), "a package\n");
+
+        // The host functions do not know about it.
+        let path = m.at("home/.cargo/registry/package");
+        let error = call_tool(&h, "fs.read", json!({ "path": path })).unwrap_err();
+        assert_eq!(error.fields.get("rule"), Some(&json!("allow.read")), "{error:?}");
+
+        // Without the key nothing of it is there.
+        let r = m.sh(&m.host(backend, ""), "cat @/home/.cargo/registry/package");
+        assert_ne!(code(&r), 0, "{r}");
+    });
+}
+
+#[test]
+fn a_linked_entry_is_found_under_its_name_and_where_it_leads() {
+    each_backend(|backend| {
+        let m = Machine::new();
+        // The directory above the entry is a link, as with a `~/.cargo` on another disk.
+        fs::rename(m.at("home/.cargo"), m.at("disk")).unwrap();
+        symlink(m.at("disk"), m.at("home/.cargo")).unwrap();
+        // One entry is a link itself, inside another entry.
+        m.script("versions/v2/bin/tool", "#!/bin/sh\necho v2\n");
+        symlink(m.at("versions/v2"), m.at("home/.cargo/registry/current")).unwrap();
+        let h = m.host(
+            backend,
+            "read = [\"@/home/.cargo/registry\", \"@/home/.cargo/registry/current\", \"@/home/none\"]",
+        );
+        for path in [
+            "home/.cargo/registry/package",
+            "disk/registry/package",
+            "home/.cargo/registry/current/bin/tool",
+            "disk/registry/current/bin/tool",
+            "versions/v2/bin/tool",
+        ] {
+            let r = m.sh(&h, &format!("cat @/{path}"));
+            assert_eq!(code(&r), 0, "{path}: {r}");
+        }
+        for path in ["home/.cargo/credentials.toml", "disk/credentials.toml"] {
+            let r = m.sh(&h, &format!("cat @/{path}"));
+            assert!(code(&r) != 0 && !r.to_string().contains(SECRET), "{path}: {r}");
+        }
+    });
+}
+
+#[test]
+fn an_entry_around_the_project_leaves_the_projects_own_rules_alone() {
+    each_backend(|backend| {
+        let m = Machine::new();
+        for dir in ["work/app/out", "work/app/.git", "work/lib"] {
+            fs::create_dir_all(m.at(dir)).unwrap();
+        }
+        fs::write(m.at("work/lib/data"), "shared\n").unwrap();
+        fs::write(m.at("work/app/.git/config"), "[core]\n").unwrap();
+        fs::write(m.at("config/ader.toml"), format!("[sandbox]\nread = [{:?}]\n", m.at("work"))).unwrap();
+        let mut config = Config::load_layered(Some(&m.at("config/ader.toml")), &m.at("work/app")).unwrap();
+        config.sandbox.backend = backend;
+        config.allow.exec = vec!["sh".into()];
+        config.allow.write = vec!["out".into()];
+        let h = common::tool_host(&m.at("work/app"), &config, Redactor::default(), None);
+        let r = sh(&h, "cat ../lib/data && echo built > out/file && cat out/file");
+        assert_eq!(stdout(&r), "shared\nbuilt\n", "{r}");
+        assert_eq!(fs::read_to_string(m.at("work/app/out/file")).unwrap(), "built\n");
+        for target in ["../lib/data", "../lib/new", "new", ".git/config"] {
+            let r = sh(&h, &format!("echo x >> {target}"));
+            assert_ne!(code(&r), 0, "{target}: {r}");
+        }
+        assert_eq!(fs::read_to_string(m.at("work/lib/data")).unwrap(), "shared\n");
+        assert_eq!(fs::read_to_string(m.at("work/app/.git/config")).unwrap(), "[core]\n");
+        assert!(!m.at("work/lib/new").exists() && !m.at("work/app/new").exists());
+    });
+}
+
+/// What a script or a cloned repository can put in the place of an entry must not decide what
+/// programs may read.
+#[test]
+fn a_link_that_scripts_can_change_is_not_followed() {
+    each_backend(|backend| {
+        let m = Machine::new();
+        fs::create_dir_all(m.at("home/.ssh")).unwrap();
+        fs::write(m.at("home/.ssh/id_rsa"), SECRET).unwrap();
+        // One came with the repository, the other one is a directory until a program replaces it.
+        fs::create_dir_all(m.at("project/sub/tools")).unwrap();
+        symlink(m.at("home/.ssh"), m.at("project/sub/planted")).unwrap();
+        let entries = "read = [\"@/project/sub/planted\", \"@/project/sub/tools\"]";
+        let h = m.host(backend, entries);
+        let r = m.sh(&h, "rm -r sub/tools && ln -s @/home/.ssh sub/tools; ls -l sub");
+        assert_eq!(code(&r), 0, "{r}");
+        assert!(m.at("project/sub/tools").is_symlink(), "{r}");
+        for host in [&h, &m.host(backend, entries)] {
+            for path in ["sub/planted/id_rsa", "sub/tools/id_rsa", "@/home/.ssh/id_rsa"] {
+                let r = m.sh(host, &format!("cat {path}"));
+                assert!(code(&r) != 0 && !r.to_string().contains(SECRET), "{path}: {r}");
+            }
+        }
+    });
+}
+
+#[test]
+fn programs_get_the_fixed_variables_in_every_backend() {
+    let check = |backend| {
+        let m = Machine::new();
+        let h =
+            m.host(backend, "env = { CARGO_HOME = \"@/home/.cargo\", PLAIN = \"a $HOME b\", LANG = \"xx\" }");
+        let r = m.sh(&h, "printf '%s|%s|%s' \"$CARGO_HOME\" \"$PLAIN\" \"$LANG\"");
+        assert_eq!(stdout(&r), format!("{}|a $HOME b|xx", m.at("home/.cargo").display()), "{backend:?}: {r}");
+    };
+    each_backend(check);
+    check(SandboxBackend::Off);
+}
+
+#[test]
+fn a_program_that_leads_out_of_reach_is_named_with_the_key() {
+    each_backend(|backend| {
+        let m = Machine::new();
+        // As npm lays out a global package, and as pipx lays out a virtual environment.
+        m.script("home/npm/lib/tool/cli.sh", "#!/bin/sh\necho linked\n");
+        symlink(m.at("home/npm/lib/tool/cli.sh"), m.at("bin/tool")).unwrap();
+        fs::create_dir_all(m.at("home/venv/bin")).unwrap();
+        symlink("/bin/sh", m.at("home/venv/bin/python")).unwrap();
+        m.script(
+            "bin/venv-tool",
+            &format!("#!{} -u\necho in venv\n", m.at("home/venv/bin/python").display()),
+        );
+        m.script("bin/broken", "#!/nonexistent/interpreter\n");
+        let allow = |c: &mut Config| {
+            c.allow.exec = ["tool", "venv-tool", "broken"].map(String::from).into();
+        };
+
+        let h = m.host_with(backend, "", allow);
+        let error = |cmd: &str| call(&h, json!({ "cmd": cmd })).unwrap_err().message;
+        let message = error("tool");
+        assert!(message.contains(m.at("home/npm/lib/tool/cli.sh").to_str().unwrap()), "{message}");
+        assert!(message.contains("sandbox.read"), "{message}");
+        // Under Landlock a link may be followed through a directory that cannot be read.
+        if backend == SandboxBackend::Bwrap {
+            let message = error("venv-tool");
+            assert!(message.contains(m.at("home/venv/bin/python").to_str().unwrap()), "{message}");
+            assert!(message.contains("sandbox.read"), "{message}");
+        }
+        // Nothing the key could help with.
+        let message = error("broken");
+        assert!(message.contains("could not start `broken`"), "{message}");
+        assert!(!message.contains("sandbox.read"), "{message}");
+
+        let h = m.host_with(backend, "read = [\"@/home/npm\", \"@/home/venv\"]", allow);
+        for (cmd, says) in [("tool", "linked\n"), ("venv-tool", "in venv\n")] {
+            let r = call(&h, json!({ "cmd": cmd })).unwrap();
+            assert_eq!(stdout(&r), says, "{r}");
+        }
+    });
+}
+
+/// The real binary, because it reads `HOME` from its environment.
+#[test]
+fn a_package_manager_that_fails_without_its_cache_gets_a_hint() {
+    each_backend(|backend| {
+        let m = Machine::new();
+        for tool in ["cargo", "go", "mvn", "npm"] {
+            m.script(&format!("bin/{tool}"), "#!/bin/sh\nexit \"$1\"\n");
+        }
+        fs::create_dir_all(m.at("home/go/pkg/mod")).unwrap();
+        fs::write(m.at("project/ader.toml"), "[allow]\nexec = [\"cargo\", \"go\", \"mvn\", \"npm\"]\n")
+            .unwrap();
+        let hints = |keys: &str| -> Value {
+            let bwrap = common::bwrap_path().map_or(String::new(), |p| format!("bwrap_path = {p:?}\n"));
+            let backend = format!("{backend:?}").to_lowercase();
+            let global = format!("[sandbox]\nbackend = \"{backend}\"\n{bwrap}{keys}\n");
+            fs::write(m.at("config/ader.toml"), global).unwrap();
+            let script = "const out = {}; \
+                 for (const [cmd, code] of [['cargo', '1'], ['cargo', '0'], ['go', '1'], ['mvn', '1'], ['npm', '1']]) \
+                 out[cmd + code] = (await tools.exec({ cmd, args: [code] })).sandbox_hint ?? null; \
+                 await tools.fs.write({ path: 'out.json', content: JSON.stringify(out) })";
+            let out = task::run(&m.at("project"), &m.at("config"), &[script], |c| {
+                c.env("HOME", m.at("home")).env("PATH", m.search());
+            });
+            assert_eq!(out.status.code(), Some(0), "{out:?}");
+            let text =
+                fs::read_to_string(m.at("project/out.json")).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+            serde_json::from_str(&text).unwrap()
+        };
+
+        let found = hints("");
+        for (call, cache) in [("cargo1", "~/.cargo/registry"), ("go1", "~/go/pkg/mod")] {
+            let hint = found[call].as_str().unwrap_or_else(|| panic!("no hint for {call}: {found}"));
+            for part in [cache, "sandbox.read", "sandbox.env"] {
+                assert!(hint.contains(part), "{hint}");
+            }
+            assert!(!hint.contains(m.at("home").to_str().unwrap()), "{hint}");
+        }
+        // It worked; there is no such cache; there is no entry for this program.
+        for call in ["cargo0", "mvn1", "npm1"] {
+            assert_eq!(found[call], Value::Null, "{call}: {found}");
+        }
+        let granted = hints("read = [\"~/.cargo/registry\", \"~/go/pkg\"]");
+        assert_eq!((&granted["cargo1"], &granted["go1"]), (&Value::Null, &Value::Null), "{granted}");
+    });
+}
+
+/// A dependency from a package cache in the home directory, without a network: the cache here is a
+/// directory of sources that `config.toml` in the same place names instead of crates.io.
+#[test]
+fn cargo_builds_with_a_package_from_the_cache_in_the_home_directory() {
+    each_backend(|backend| {
+        if !on_path("cargo") {
+            return eprintln!("SKIPPED: cargo is not on PATH");
+        }
+        let m = Machine::new();
+        let cache = m.at("home/.cargo/registry/sources");
+        let files = [
+            (cache.join("dep/Cargo.toml"), "[package]\nname = \"dep\"\nversion = \"1.2.0\"\nedition = \"2021\"\n".into()),
+            (cache.join("dep/src/lib.rs"), "pub fn two() -> u8 { 2 }\n".into()),
+            (cache.join("dep/.cargo-checksum.json"), "{\"files\":{},\"package\":null}".into()),
+            (
+                m.at("home/.cargo/config.toml"),
+                format!(
+                    "[source.crates-io]\nreplace-with = \"home\"\n[source.home]\ndirectory = {cache:?}\n"
+                ),
+            ),
+            (
+                m.at("project/app/Cargo.toml"),
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = \"1\"\n".into(),
+            ),
+            (m.at("project/app/src/lib.rs"), "#[test]\nfn it_adds() { assert_eq!(dep::two(), 2); }\n".into()),
+        ];
+        for (path, text) in files {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let test = |sandbox: &str| {
+            let h = m.host_with(backend, sandbox, |c| c.allow.exec = vec!["cargo".into()]);
+            let args = json!({"cmd": "cargo", "args": ["test", "--offline"], "cwd": "app", "timeout_s": 300});
+            call(&h, args).unwrap()
+        };
+        let r = test("");
+        assert_ne!(code(&r), 0, "{r}");
+        assert!(r["stderr"].as_str().unwrap().contains("no matching package named `dep` found"), "{r}");
+        let r = test(
+            "read = [\"@/home/.cargo/registry\", \"@/home/.cargo/config.toml\"]\nenv = { CARGO_HOME = \"@/home/.cargo\" }",
+        );
+        assert_eq!(code(&r), 0, "{r}");
+        assert!(stdout(&r).contains("test it_adds ... ok"), "{r}");
+    });
+}
+
+/// The keys belong to the user: a cloned project cannot show programs another directory.
+#[test]
+fn a_project_file_that_sets_a_key_ends_with_a_usage_error() {
+    let m = Machine::new();
+    for key in ["read = [\"~/.ssh\"]", "env = { CARGO_HOME = \"/x\" }"] {
+        fs::write(m.at("project/ader.toml"), format!("[sandbox]\n{key}\n")).unwrap();
+        let out = task::run(&m.at("project"), &m.at("config"), &[], |c| {
+            c.env("HOME", m.at("home"));
+        });
+        let error = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(2), "{error}");
+        let field = format!("sandbox.{}", key.split(' ').next().unwrap());
+        assert!(error.starts_with(&format!("ader.toml:2: {field}: only the global file")), "{error}");
+    }
+}

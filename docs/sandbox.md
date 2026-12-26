@@ -19,7 +19,7 @@ to stop it from:
   project reaches it through a symlink. A repository elsewhere in the project or under
   `allow.read` can also name a protected path inside a write root
   (see [Git configuration](#git-configuration)).
-* reading anything but the `[allow] read` paths and the system files programs need to run
+* reading anything but the `[allow] read` paths, what the user lists in `sandbox.read`, and the system files programs need to run
   (this includes other processes' `/proc/<pid>/environ` and `mem`, `~/.ssh`, `~/.config`);
 * seeing ader's environment (API key) or inheriting `PATH` with relative or project entries;
 * using the network, except through ader's proxy to the hosts in `[allow] net` ([network.md](network.md)); this includes any daemon that is reachable through a
@@ -85,7 +85,8 @@ The helper is the ader binary started again with a hidden first argument
 
 Both keys take part in the config layering of [config.md](config.md): a project `ader.toml` may
 not weaken `backend` (no `off` over an enforcing global value, no switch away from a global
-`landlock` or `bwrap`), and `bwrap_path` is accepted from the global file only.
+`landlock` or `bwrap`), and `bwrap_path` is accepted from the global file only. The same goes for `read` and
+`env` ([below](#toolchains-and-package-caches-in-the-home-directory)).
 
 | | native (`landlock`) | `bwrap` (staging) |
 |---|---|---|
@@ -162,7 +163,8 @@ built for a real Darwin target.
 **Read** (and execute): the `[allow] read` paths; the system directories `/usr`, `/bin`,
 `/sbin`, `/lib*`, `/nix/store`, `/run/current-system/sw`; a list of files in `/etc` (`passwd`,
 `group`, `nsswitch.conf`, `ld.so.cache`, `ssl`, `localtime`, ...; `crates/sandbox/src/lib.rs`);
-the directories of `PATH`; `/sys/devices/system/cpu`. Not `/etc` as a whole, not `$HOME`.
+the directories of `PATH`; `/sys/devices/system/cpu`; what `sandbox.read` lists. Not `/etc` as a whole, not
+`$HOME`.
 
 **Write** (read, write, execute): the `[allow] write` paths minus the protected paths, a private
 scratch directory per call (`HOME` and `TMPDIR`; deleted afterwards), and `/dev/null`,
@@ -172,7 +174,8 @@ private tmpfs.
 **Environment**: nothing is inherited except `LANG`, `LC_*`, `TZ`. `PATH` is rebuilt from ader's
 own `PATH` without empty, relative and project entries (the same list `allow.exec` is resolved
 against); `HOME` and `TMPDIR` are the scratch directory; `TERM=dumb`. ader itself starts the
-helper with an empty environment, so a secret does not even pass through it.
+helper with an empty environment, so a secret does not even pass through it. `[sandbox.env]` adds fixed
+values.
 
 **seccomp** (deny-list, answers `EPERM`): `socket` and `socketpair` for every family but
 `AF_UNIX`, and, on the native backend when Landlock enforces an ABI below 9 (it cannot scope
@@ -198,6 +201,97 @@ ader leaves the edits in the working tree for you to review and commit.
 outside. seccomp then also lets `AF_INET` and `AF_INET6` sockets through, of type `SOCK_STREAM` with the
 protocol TCP only. The native backend refuses such a job: Landlock can limit the port of a connection, not the
 host, so `exec` is a `Violation` there. [network.md](network.md) describes the proxy.
+
+## Toolchains and package caches in the home directory
+
+Programs do not see the home directory: `HOME` is an empty directory for each call. So `cargo` does not find
+its downloaded packages, and a program that is only a link into the home directory (`npx` of nvm, a global npm
+package, a tool of uv or pipx) cannot start. Two keys of the **global** `ader.toml` change that, for `exec`
+only. `tools.fs.*` does not see the entries, and programs cannot write there.
+
+* `sandbox.read` lists what programs may read and execute: absolute paths or `~/…`, directories or files.
+* `[sandbox.env]` sets variables, because a program looks for its files below `HOME` unless it is told
+  otherwise. It applies with `backend = "off"` too.
+
+Copy what you need.
+
+**Rust** (without rustup, leave out `"~/.rustup"` and `RUSTUP_HOME`):
+
+```toml
+[sandbox]
+read = ["~/.cargo/registry", "~/.cargo/git", "~/.rustup"]
+
+[sandbox.env]
+CARGO_HOME = "~/.cargo"
+RUSTUP_HOME = "~/.rustup"
+```
+
+Add `"~/.cargo/config.toml"` if your builds need its settings and it holds no token.
+
+**Node** (nvm, and global packages in `~/.npm-global`; the `bin` directories have to be on `PATH`):
+
+```toml
+[sandbox]
+read = ["~/.nvm/versions/node", "~/.npm-global/lib"]
+```
+
+**Go**:
+
+```toml
+[sandbox]
+read = ["~/go/pkg/mod"]
+
+[sandbox.env]
+GOMODCACHE = "~/go/pkg/mod"
+```
+
+**Python** (uv; for pipx list `~/.local/share/pipx/venvs`):
+
+```toml
+[sandbox]
+read = ["~/.local/share/uv/python", "~/.local/share/uv/tools"]
+
+[sandbox.env]
+UV_PYTHON_INSTALL_DIR = "~/.local/share/uv/python"
+```
+
+**Maven**: `read = ["~/.m2/repository"]` (not tried).
+
+Several of these go into one `read` list and one `[sandbox.env]` table.
+
+**List the directory with the packages, never its parent.** Only what is listed becomes visible. With the lines
+above these files stay out of reach: `~/.cargo/credentials.toml`, `~/.npmrc`,
+`~/.local/share/uv/credentials`, `~/.pypirc`, `~/.netrc`, `~/.m2/settings.xml`. If you list `~/.cargo`,
+`~/.local/share/uv` or `~/.npm` as a whole, programs can read the tokens and logs in there. They could print
+them, or send them to a host in `allow.net`.
+
+**What does not work**, because nothing can be written there:
+
+* A crate that was downloaded but never unpacked: cargo fails with "failed to unpack package". Build once
+  outside ader, or run `cargo fetch`.
+* New packages and private registries: get them outside ader first.
+* Go's build cache: it is in the empty `HOME`, so every call compiles from the start.
+* The package cache of uv: uv locks it for writing even to read it, so listing `~/.cache/uv` makes uv fail.
+
+How entries are read:
+
+* An entry that does not exist is skipped. A relative path, the home directory or one above it, ader's own
+  configuration and cache directories, the temporary directory, `/proc` and `/dev` are errors
+  ([config.md](config.md)). `..` and links are judged by where they lead.
+* An entry that is a link, or lies behind one, is found under the name you wrote and where it leads. One with
+  `..` is found only where it leads.
+* An entry is not followed through a link inside the project or a write root: a cloned repository or a script
+  could point that link anywhere. Such an entry is left out.
+* An entry around the project changes nothing about the project's own rules.
+* What an entry leads to is fixed when ader starts. After an update that moves a link, start it again.
+
+ader helps to find a missing entry. When a program cannot start because it is a link to a place that programs
+cannot read, or because its `#!` line names an interpreter there, the error says which path that is. When
+`cargo`, `go` or `mvn` ends with an error and `~/.cargo/registry`, `~/go/pkg/mod` or `~/.m2/repository` exists
+but is not listed, the result has a `sandbox_hint`. It says no more about the home directory than that.
+
+Tried by hand on NixOS with both backends: cargo with the real package cache, cargo through rustup, npx, npm and
+a global npm package, a Python and a tool of uv, `go test` with a module cache.
 
 ## Protected paths inside a writable project
 
@@ -444,6 +538,9 @@ body, so a host-side edit cannot interleave with staging and its apply step. The
   tool that talks to a local daemon it starts) fails there with `EPERM`; use the bubblewrap
   backend, or a newer kernel. `socketpair` works at every ABI. Above the bar the native backend
   allows the sockets and Landlock refuses `connect` to paths outside the grants.
+* With bubblewrap a program can connect to a UNIX socket that lies in a directory it may read, so do not list one
+  that holds the socket of a daemon (an ssh-agent, Docker). Landlock refuses that from ABI 9 on, and below it there
+  are no UNIX sockets.
 * Resource limits (CPU, memory, disk, process count) are not part of this change (#16). A
   staged call that writes a lot fills the staging directory's file system.
 * Staged files keep their holes: apply copies the data extents (`SEEK_DATA`/`SEEK_HOLE`) and

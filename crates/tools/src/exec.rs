@@ -229,6 +229,7 @@ pub fn body(
                     command.env_remove(name);
                 }
             }
+            command.envs(env.sandbox.toolchains.env().iter().map(|(name, value)| (name, value)));
             command
         }
     };
@@ -333,7 +334,12 @@ pub fn body(
             )));
         }
         if let Some(why) = sandbox::setup_failure(status.code(), &err.head) {
-            return Err(HostError::new(format!("exec: the sandbox could not start `{}`: {why}", req.cmd)));
+            let cause = env.sandbox.toolchains.out_of_reach(env.sb, &req.program);
+            let cause = cause.map_or(String::new(), |cause| format!("; {cause}"));
+            return Err(HostError::new(format!(
+                "exec: the sandbox could not start `{}`: {why}{cause}",
+                req.cmd
+            )));
         }
     } else if starter.is_some() {
         if let Some(why) = sandbox::setup_failure(status.code(), &err.head) {
@@ -357,6 +363,11 @@ pub fn body(
         };
         outcome = job.finish(ended_normally, status.code(), &err.head, &alive)?;
         timed_out |= outcome.timed_out;
+        if status.code() != Some(0) && !timed_out {
+            let missing = env.sandbox.toolchains.missing_cache(env.sb, &req.cmd);
+            let hints: Vec<String> = outcome.hint.take().into_iter().chain(missing).collect();
+            outcome.hint = (!hints.is_empty()).then(|| hints.join(" "));
+        }
     }
 
     out.seal()

@@ -36,9 +36,7 @@ pub fn args(spec: &Spec, helper: &Path, spec_file: Option<&Path>) -> Vec<OsStrin
         ]
         .map(OsString::from),
     );
-    for path in
-        SYSTEM_READ.iter().map(Path::new).map(Path::to_path_buf).chain(spec.read.iter().map(|p| p.to_path()))
-    {
+    for path in read_mounts(spec) {
         mount(&mut a, "--ro-bind-try", &path);
     }
     let read_only: Vec<PathBuf> = spec.read_only.iter().map(|p| p.to_path()).collect();
@@ -73,6 +71,18 @@ pub fn args(spec: &Spec, helper: &Path, spec_file: Option<&Path>) -> Vec<OsStrin
     a.push(spec.cwd.to_path().into());
     a.push("--".into());
     a
+}
+
+/// What is mounted for reading. Nothing inside a directory that is mounted already: it is visible
+/// there, and bubblewrap refuses to mount over a link.
+fn read_mounts(spec: &Spec) -> Vec<PathBuf> {
+    let mut mounts: Vec<PathBuf> = Vec::new();
+    for path in SYSTEM_READ.iter().map(PathBuf::from).chain(spec.read.iter().map(|p| p.to_path())) {
+        if !mounts.iter().any(|outer| path.starts_with(outer)) {
+            mounts.push(path);
+        }
+    }
+    mounts
 }
 
 fn mount(a: &mut Vec<OsString>, flag: &str, path: &Path) {
