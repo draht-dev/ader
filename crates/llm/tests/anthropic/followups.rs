@@ -1,6 +1,13 @@
 use super::*;
 
 #[test]
+fn a_mock_preserves_the_process_proxy_settings() {
+    let before = std::env::var_os("NO_PROXY");
+    let _mock = Mock::start(vec![]);
+    assert_eq!(std::env::var_os("NO_PROXY"), before);
+}
+
+#[test]
 fn a_thinking_block_must_start_with_string_content() {
     for block in [
         json!({"type": "thinking"}),

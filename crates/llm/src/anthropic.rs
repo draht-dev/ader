@@ -83,10 +83,19 @@ impl Anthropic {
     }
 
     pub fn new(base_url: String, auth: Auth) -> Self {
+        Self::with_agent(base_url, auth, new_agent(true))
+    }
+
+    /// Connect directly to a local server without consulting the configured proxy.
+    pub fn new_without_proxy(base_url: String, auth: Auth) -> Self {
+        Self::with_agent(base_url, auth, new_agent(false))
+    }
+
+    fn with_agent(base_url: String, auth: Auth, agent: ureq::Agent) -> Self {
         let base = base_url.trim_end_matches('/');
         let (Auth::ApiKey(key) | Auth::BearerToken(key)) = &auth;
         Self {
-            agent: new_agent(),
+            agent,
             url: format!("{base}/v1/messages"),
             refused: ader_credentials::check_key("the Anthropic credential", key).err(),
             auth,

@@ -99,11 +99,20 @@ impl OpenAi {
     /// `base_url` is the API root, such as `https://api.openai.com/v1`; the endpoint is
     /// `<base_url>/chat/completions`. It must not carry credentials (see `provider::select`).
     pub fn new(flavor: OpenAiFlavor, base_url: String, key: Option<String>) -> Self {
+        Self::with_agent(flavor, base_url, key, new_agent(true))
+    }
+
+    /// Connect directly to a local server without consulting the configured proxy.
+    pub fn new_without_proxy(flavor: OpenAiFlavor, base_url: String, key: Option<String>) -> Self {
+        Self::with_agent(flavor, base_url, key, new_agent(false))
+    }
+
+    fn with_agent(flavor: OpenAiFlavor, base_url: String, key: Option<String>, agent: ureq::Agent) -> Self {
         let base = base_url.trim_end_matches('/');
         // A blank key is no key, as for a variable that is set to nothing.
         let key = key.filter(|k| !k.trim().is_empty());
         Self {
-            agent: new_agent(),
+            agent,
             url: format!("{base}/chat/completions"),
             refused: key.as_deref().and_then(|k| ader_credentials::check_key("the API key", k).err()),
             secrets: key.as_deref().map(secret_forms).unwrap_or_default(),

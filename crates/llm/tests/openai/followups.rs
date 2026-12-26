@@ -1,6 +1,13 @@
 use super::*;
 
 #[test]
+fn a_mock_preserves_the_process_proxy_settings() {
+    let before = std::env::var_os("NO_PROXY");
+    let _mock = Mock::start(vec![]);
+    assert_eq!(std::env::var_os("NO_PROXY"), before);
+}
+
+#[test]
 fn byok_without_a_fee_and_only_one_upstream_part_is_unknown() {
     let u = json!({"prompt_tokens": 20, "completion_tokens": 5, "is_byok": true,
         "cost_details": {"upstream_inference_prompt_cost": 0.6}});
