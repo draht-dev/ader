@@ -58,6 +58,9 @@ Ctrl+C ends the running task and nothing else: the model call, the script, and e
 started. Then the prompt comes back. Ending programs can take some seconds. Pressing Ctrl+C again does not
 end ader in between, so no program is left behind.
 
+Ctrl+C also works while nobody reads the answer, for example when ader's stdout is a pipe to a program that
+has stopped reading. The rest of that answer is then not written.
+
 SIGTERM ends the task and then ader (exit 130); a second one ends ader at once. Closing the terminal
 (SIGHUP) ends the task and then ader too (exit 129). A repeated SIGHUP changes nothing, because one closed
 terminal often sends several.

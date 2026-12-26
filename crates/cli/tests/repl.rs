@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use ader_config::SandboxBackend;
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
-use rustix::io::{fcntl_setfd, FdFlags};
+use rustix::io::{fcntl_setfd, ioctl_fionread, FdFlags};
 use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
 use rustix::termios::{tcgetattr, LocalModes};
 use serde_json::{json, Value};
@@ -140,6 +140,8 @@ enum Shows {
     Answers,
     /// Everything, so `Terminal::stderr` is the screen.
     Everything,
+    /// Nothing, and nobody reads the pipe with the answers.
+    Unread,
 }
 
 /// ader with its stdin on a pseudo-terminal in line mode, as a shell would start it.
@@ -223,8 +225,9 @@ impl Terminal {
                 }
             }
         });
+        let unread = shows == Shows::Unread;
         Self {
-            stdout: child.stdout.take().map(collect).unwrap_or_default(),
+            stdout: child.stdout.take_if(|_| !unread).map(collect).unwrap_or_default(),
             stderr: child.stderr.take().map_or_else(|| screen.clone(), collect),
             screen,
             closed,
@@ -457,6 +460,39 @@ fn ctrl_c_during_the_answer_stops_it_and_the_prompt_comes_back() {
     let texts: Vec<&str> =
         sent[0]["content"].as_array().unwrap().iter().map(|b| b["text"].as_str().unwrap()).collect();
     assert_eq!((texts[0], texts[texts.len() - 1]), ("first", "second"));
+}
+
+#[test]
+fn ctrl_c_ends_an_answer_that_nobody_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let lines: String = (0..20_000).map(|n| format!("line {n}\n")).collect();
+    let replies = vec![answer(&"x".repeat(1_200_000)), answer(&lines)];
+    let mut t = Terminal::start_with(dir.path(), replies, Shows::Unread);
+    t.enter("first");
+    let mut pipe = t.child.stdout.take().unwrap();
+    let (mut held, mut since) = (0, Instant::now());
+    t.until("full pipe", || {
+        let now = ioctl_fionread(&pipe).unwrap();
+        if now != held {
+            (held, since) = (now, Instant::now());
+        }
+        held > 0 && since.elapsed() > Duration::from_millis(300)
+    });
+    t.ctrl_c();
+    t.ready();
+    // What was written before the cancel is there, and the next answer is whole however late it is read.
+    let mut cut = vec![0u8; usize::try_from(held).unwrap()];
+    pipe.read_exact(&mut cut).unwrap();
+    assert!(cut.iter().all(|b| *b == b'x'), "{:?}", String::from_utf8_lossy(&cut));
+    t.press("second\n");
+    t.until_requests(2);
+    thread::sleep(Duration::from_millis(300));
+    t.stdout = collect(pipe);
+    t.ready();
+    t.press(CTRL_D);
+    assert_eq!(t.exit_code(), Some(0));
+    t.until("whole answer", || t.stdout().len() >= lines.len());
+    assert!(t.stdout().trim_start_matches(['x', '\n']) == lines, "{} bytes", t.stdout().len());
 }
 
 #[test]

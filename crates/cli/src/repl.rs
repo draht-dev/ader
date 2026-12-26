@@ -137,7 +137,7 @@ pub fn start(
 /// Runs one prompt: its text streams to stdout, everything else goes to stderr.
 fn run(agent: &Agent, conversation: &mut Conversation, task: &Task, signals: &Signals) {
     let before = conversation.messages();
-    let mut answer = AnswerStream::new();
+    let mut answer = AnswerStream::new(&signals.cancel);
     let report = agent.run_in(conversation, task, &signals.cancel, &mut |event| match event {
         Event::TextDelta(text) => answer.push(&text),
         other => {
@@ -149,6 +149,8 @@ fn run(agent: &Agent, conversation: &mut Conversation, task: &Task, signals: &Si
     if report.exit == Exit::Cancelled {
         // The terminal left the cursor behind its `^C`.
         say("");
+    } else if answer.is_cut() {
+        say("ader: the answer was complete, but Ctrl+C came before stdout had taken all of it");
     }
     if let Some(error) = &report.error {
         say(format_args!("ader: {error}"));
