@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+rustix = { version = "1", features = ["process"] }
 serde.workspace = true
 serde_json.workspace = true
 
@@ -18,7 +19,7 @@ serde_json.workspace = true
 landlock = "0.4"
 seccompiler = "0.5"
 libc = "0.2"
-rustix = { version = "1", features = ["net", "process", "thread"] }
+rustix = { version = "1", features = ["net", "process", "stdio", "thread"] }
 signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }
 
 [dev-dependencies]

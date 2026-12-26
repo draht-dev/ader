@@ -71,6 +71,7 @@ for (const line of readFileSync(process.argv[2], "utf8").split("\n")) {
   if (e.type === "message_update" && e.message !== null && typeof e.message === "object") takeId(e.message);
   if (e.type === "message_update" && e.usage !== null && typeof e.usage === "object" && !Array.isArray(e.usage)) takeUpdate(e.usage);
   if (e.type === "message_end" && e.message?.role === "assistant") {
+    if (e.message.stopReason === "pending") fail("an assistant message_end is still pending, so its final charge is unknown");
     const u = e.message.usage ?? {};
     const up = update ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, nano: 0n };
     const snap = { input: Math.max(u.input ?? 0, up.input), output: Math.max(u.output ?? 0, up.output), cacheRead: Math.max(u.cacheRead ?? 0, up.cacheRead), cacheWrite: Math.max(u.cacheWrite ?? 0, up.cacheWrite), nano: up.nano, turn: false, rid: rid(e.message) };

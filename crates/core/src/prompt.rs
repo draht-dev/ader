@@ -42,6 +42,12 @@ impl Prefix {
 
     /// The prefix for `catalog`: byte-identical for the same tools, however they were registered.
     pub fn with_catalog(config: &Config, catalog: &SanitizedCatalog) -> Self {
+        Self::with_project(config, catalog, "")
+    }
+
+    /// Like [`Prefix::with_catalog`], with `project` (see [`crate::ProjectContext::prompt_section`], already
+    /// redacted) at the end of the config part. Empty text changes nothing.
+    pub fn with_project(config: &Config, catalog: &SanitizedCatalog, project: &str) -> Self {
         let tool = Tool {
             name: TOOL_NAME.to_owned(),
             description: tool_description(config.hooks.hint),
@@ -60,7 +66,7 @@ impl Prefix {
         let types = catalog.declarations(config.budget.declaration_tokens);
         let system = vec![
             SystemBlock { text: format!("{SYSTEM}\n{types}"), cache: true },
-            SystemBlock { text: config.prompt_section(), cache: true },
+            SystemBlock { text: config.prompt_section() + project, cache: true },
         ];
         let hash = hash(&tool, &system);
         Self { tool, system, hash }

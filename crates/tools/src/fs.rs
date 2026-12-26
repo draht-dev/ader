@@ -4,15 +4,19 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ader_engine::{CallContext, HostError};
-use ader_hooks::{open_nonblocking, open_regular, Redactor, Violation, ViolationKind};
+use ader_hooks::{
+    open_nonblocking, open_regular, Exhausted, Meter, Redactor, Reservation, Violation, ViolationKind,
+};
 use ignore::WalkBuilder;
 use serde_json::{json, Value};
 
 use crate::args::{Args, Spec};
+use crate::deny::Listing;
 use crate::paths::Sandbox;
 
 /// At most this many entries come back from `fs.list`.
@@ -68,7 +72,7 @@ fn io_error(function: &str, what: &str, e: std::io::Error) -> HostError {
 // fs.read
 
 pub struct ReadReq {
-    path: PathBuf,
+    pub path: PathBuf,
     shown: String,
     /// `Some` when the script asked for a part.
     part: Option<(u64, Option<u64>)>,
@@ -95,22 +99,42 @@ fn read_hint(limit: FileLimit) -> String {
     )
 }
 
-pub fn read_budget(limit: FileLimit, req: &ReadReq) -> Result<(), HostError> {
-    match req.part {
+fn no_bytes_left(full: Exhausted, shown: &str) -> HostError {
+    let left = full.left;
+    let hint = if left < MIN_PART_BYTES {
+        "Read nothing more: finish with what you have, or say what is missing.".to_owned()
+    } else {
+        format!(
+            "Read only what you still need, in parts: tools.fs.read({{ path, offset, length }}) with length <= \
+             {left} bytes."
+        )
+    };
+    let limit = full.limit;
+    full.violation(
+        format!("reading `{shown}` would pass the limit of {limit} MB per task; {left} bytes are left"),
+        hint,
+    )
+    .into()
+}
+
+/// Holds what the call is about to read: the file's size, or the part of it that exists.
+pub fn read_budget<'m>(
+    limit: FileLimit,
+    task: &'m Meter,
+    req: &ReadReq,
+) -> Result<Reservation<'m>, HostError> {
+    // A file that cannot be examined holds nothing; the read itself reports why.
+    let size = fs::metadata(&req.path).ok().filter(fs::Metadata::is_file).map_or(0, |meta| meta.len());
+    let need = match req.part {
         None => {
-            let Ok(meta) = fs::metadata(&req.path) else { return Ok(()) };
-            if meta.is_file() && meta.len() > limit.bytes() {
+            if size > limit.bytes() {
                 return Err(limit.violation(
-                    meta.len(),
-                    format!(
-                        "`{}` is {} bytes, over the limit of {} KB per read",
-                        req.shown,
-                        meta.len(),
-                        limit.kb
-                    ),
+                    size,
+                    format!("`{}` is {size} bytes, over the limit of {} KB per read", req.shown, limit.kb),
                     read_hint(limit),
                 ));
             }
+            size
         }
         Some((_, Some(length))) if length > limit.bytes() => {
             return Err(limit.violation(
@@ -119,12 +143,67 @@ pub fn read_budget(limit: FileLimit, req: &ReadReq) -> Result<(), HostError> {
                 read_hint(limit),
             ));
         }
-        Some(_) => {}
-    }
-    Ok(())
+        Some((offset, length)) => length.unwrap_or(limit.bytes()).min(size.saturating_sub(offset)),
+    };
+    task.reserve(need).map_err(|full| no_bytes_left(full, &req.shown))
 }
 
-pub fn read_body(limit: FileLimit, redactor: &Redactor, req: ReadReq) -> Result<Value, HostError> {
+/// Why a whole file was not read to its end.
+enum Stopped {
+    Io(io::Error),
+    /// It has more than this many bytes.
+    TooLarge(u64),
+    Budget(Exhausted),
+}
+
+/// How much more of a file that grew is held at a time.
+const GROW_BYTES: u64 = 64 * 1024;
+
+/// Reads to the end of `file`, which can hold more than when its size was looked up: what is read
+/// beyond the reservation is reserved first, except for the one byte that tells whether there is any.
+fn read_whole(file: &mut fs::File, max: u64, held: &mut Reservation<'_>) -> Result<Vec<u8>, Stopped> {
+    let mut bytes = Vec::new();
+    loop {
+        let room = held.held().min(max) - bytes.len() as u64;
+        let read = Read::by_ref(file).take(room).read_to_end(&mut bytes);
+        held.spend(bytes.len() as u64);
+        read.map_err(Stopped::Io)?;
+        let mut next = Vec::new();
+        Read::by_ref(file).take(1).read_to_end(&mut next).map_err(Stopped::Io)?;
+        if next.is_empty() {
+            return Ok(bytes);
+        }
+        let len = bytes.len() as u64;
+        if len >= max {
+            return Err(Stopped::TooLarge(len + 1));
+        }
+        held.grow(GROW_BYTES.min(max - len)).map_err(Stopped::Budget)?;
+        bytes.append(&mut next);
+        held.spend(bytes.len() as u64);
+    }
+}
+
+/// Reads a part, the `asked` bytes after `lead`, and what lies around it. The bytes of the part that
+/// were read are charged, whatever becomes of them; those around it, which only help to find
+/// secrets and the ends of characters, are not.
+pub(crate) fn read_window(
+    mut file: impl Read,
+    lead: usize,
+    asked: usize,
+    held: &mut Reservation<'_>,
+) -> io::Result<Vec<u8>> {
+    let mut window = Vec::new();
+    let read = file.read_to_end(&mut window);
+    held.spend(window.len().saturating_sub(lead).min(asked) as u64);
+    read.map(|_| window)
+}
+
+pub fn read_body(
+    limit: FileLimit,
+    redactor: &Redactor,
+    req: ReadReq,
+    mut held: Reservation<'_>,
+) -> Result<Value, HostError> {
     let fail = |what: &str, e| io_error("fs.read", &format!("{what} `{}`", req.shown), e);
     let mut file =
         open_nonblocking(OpenOptions::new().read(true), &req.path).map_err(|e| fail("cannot open", e))?;
@@ -139,16 +218,16 @@ pub fn read_body(limit: FileLimit, redactor: &Redactor, req: ReadReq) -> Result<
         ))
     };
     let Some((offset, length)) = req.part else {
-        let mut bytes = Vec::new();
-        (&mut file).take(limit.bytes() + 1).read_to_end(&mut bytes).map_err(|e| fail("cannot read", e))?;
-        if bytes.len() as u64 > limit.bytes() {
+        let bytes = read_whole(&mut file, limit.bytes(), &mut held).map_err(|why| match why {
+            Stopped::Io(e) => fail("cannot read", e),
             // The file grew after the budget check.
-            return Err(limit.violation(
-                bytes.len() as u64,
+            Stopped::TooLarge(len) => limit.violation(
+                len,
                 format!("`{}` is over the limit of {} KB per read", req.shown, limit.kb),
                 read_hint(limit),
-            ));
-        }
+            ),
+            Stopped::Budget(full) => no_bytes_left(full, &req.shown),
+        })?;
         let text = String::from_utf8(bytes)
             .map_err(|e| not_utf8(format!("invalid byte at offset {}", e.utf8_error().valid_up_to())))?;
         // A redacted whole read is `{ text, redacted: true }`; an unredacted one stays a string.
@@ -161,6 +240,11 @@ pub fn read_body(limit: FileLimit, redactor: &Redactor, req: ReadReq) -> Result<
     let total = meta.len();
     let offset = offset.min(total);
     let target_end = offset.saturating_add(length.unwrap_or(limit.bytes())).min(total);
+    // More than was held only when the file grew after the budget check.
+    while held.held() < target_end - offset {
+        let more = target_end - offset - held.held();
+        held.grow(more).map_err(|full| no_bytes_left(full, &req.shown))?;
+    }
     // The window is widened by one byte past the end, to see whether the cut lands inside a
     // character, and by `pad` on both sides, so a secret that straddles an edge of the part is
     // still found whole and every fragment of it can be replaced.
@@ -168,16 +252,21 @@ pub fn read_body(limit: FileLimit, redactor: &Redactor, req: ReadReq) -> Result<
     let window_start = offset.saturating_sub(pad);
     let window_end = target_end.saturating_add(1).saturating_add(pad).min(total);
     file.seek(SeekFrom::Start(window_start)).map_err(|e| fail("cannot seek in", e))?;
-    let mut window = Vec::new();
-    file.take(window_end - window_start).read_to_end(&mut window).map_err(|e| fail("cannot read", e))?;
-
-    let lead = (offset - window_start) as usize;
+    let (lead, asked) = ((offset - window_start) as usize, (target_end - offset) as usize);
+    let window = read_window(file.take(window_end - window_start), lead, asked, &mut held)
+        .map_err(|e| fail("cannot read", e))?;
+    if window.len() < lead + asked {
+        return Err(HostError::new(format!(
+            "fs.read: `{}` became shorter while it was read; read it again",
+            req.shown
+        )));
+    }
     let is_continuation = |b: u8| b & 0xC0 == 0x80;
     let mut start = lead;
     while start < window.len().min(lead + 3) && is_continuation(window[start]) {
         start += 1;
     }
-    let mut end = lead + (target_end - offset) as usize;
+    let mut end = lead + asked;
     let mut back = 0;
     while end > start && end < window.len() && is_continuation(window[end]) && back < 3 {
         end -= 1;
@@ -214,7 +303,7 @@ fn not_regular(function: &str, shown: &str) -> HostError {
 // fs.write
 
 pub struct WriteReq {
-    path: PathBuf,
+    pub path: PathBuf,
     shown: String,
     content: String,
 }
@@ -226,7 +315,12 @@ pub fn write_policy(sb: &Sandbox, args: &Value) -> Result<WriteReq, HostError> {
     Ok(WriteReq { shown: sb.display(&path), path, content })
 }
 
-pub fn write_budget(limit: FileLimit, req: &WriteReq) -> Result<(), HostError> {
+/// Holds the size of the content.
+pub fn write_budget<'m>(
+    limit: FileLimit,
+    task: &'m Meter,
+    req: &WriteReq,
+) -> Result<Reservation<'m>, HostError> {
     let len = req.content.len() as u64;
     if len > limit.bytes() {
         return Err(limit.violation(
@@ -241,10 +335,39 @@ pub fn write_budget(limit: FileLimit, req: &WriteReq) -> Result<(), HostError> {
             ),
         ));
     }
+    task.reserve(len).map_err(|full| {
+        let Exhausted { limit, left, .. } = full;
+        full.violation(
+            format!(
+                "writing {len} bytes to `{}` would pass the limit of {limit} MB per task; {left} bytes are left",
+                req.shown
+            ),
+            "Every write counts in full, also over an existing file. Write only what is still needed, or finish \
+             and say what is missing."
+                .into(),
+        )
+        .into()
+    })
+}
+
+/// Writes all of `content`, charging what reached the file also when it fails half way.
+fn write_counted(file: &mut fs::File, content: &[u8], held: &mut Reservation<'_>) -> io::Result<()> {
+    let mut done = 0;
+    while done < content.len() {
+        match file.write(&content[done..]) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                done += n;
+                held.spend(done as u64);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
     Ok(())
 }
 
-pub fn write_body(req: WriteReq) -> Result<Value, HostError> {
+pub fn write_body(req: WriteReq, mut held: Reservation<'_>) -> Result<Value, HostError> {
     let fail = |e| io_error("fs.write", &format!("cannot write `{}`", req.shown), e);
     if let Some(parent) = req.path.parent() {
         fs::create_dir_all(parent).map_err(fail)?;
@@ -264,22 +387,22 @@ pub fn write_body(req: WriteReq) -> Result<Value, HostError> {
         // Another name leads to this file (a hard link, possibly to one the path rules protect):
         // writing through would change it too. A new file takes this name instead.
         drop(file);
-        replace_file(&req.path, meta.mode() & 0o777, req.content.as_bytes()).map_err(fail)?;
+        replace_file(&req.path, meta.mode() & 0o777, req.content.as_bytes(), &mut held).map_err(fail)?;
     } else {
         file.set_len(0).map_err(fail)?;
-        file.write_all(req.content.as_bytes()).map_err(fail)?;
+        write_counted(&mut file, req.content.as_bytes(), &mut held).map_err(fail)?;
     }
     Ok(json!({ "bytes": req.content.len() }))
 }
 
 /// Writes `content` to a new file next to `path` and renames it over `path`.
-fn replace_file(path: &Path, mode: u32, content: &[u8]) -> io::Result<()> {
+fn replace_file(path: &Path, mode: u32, content: &[u8], held: &mut Reservation<'_>) -> io::Result<()> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     let temp = path.with_file_name(format!(".{name}.ader-{}-{nanos}.tmp", std::process::id()));
     // `create_new` never opens an existing path, so nothing planted there is written to.
     let mut file = open_regular(OpenOptions::new().write(true).create_new(true).mode(mode), &temp)?;
-    let written = file.write_all(content).and_then(|()| fs::rename(&temp, path));
+    let written = write_counted(&mut file, content, held).and_then(|()| fs::rename(&temp, path));
     if written.is_err() {
         let _ = fs::remove_file(&temp);
     }
@@ -289,7 +412,7 @@ fn replace_file(path: &Path, mode: u32, content: &[u8]) -> io::Result<()> {
 // fs.remove
 
 pub struct RemoveReq {
-    path: PathBuf,
+    pub path: PathBuf,
     shown: String,
 }
 
@@ -322,19 +445,19 @@ fn is_special(meta: &fs::Metadata) -> bool {
 // fs.rename
 
 pub struct RenameReq {
-    from: PathBuf,
-    to: PathBuf,
+    pub from: PathBuf,
+    pub to: PathBuf,
     shown: String,
 }
 
 pub fn rename_policy(sb: &Sandbox, args: &Value) -> Result<RenameReq, HostError> {
     let a = Args::parse(&RENAME, args)?;
     let (raw_from, raw_to) = (a.string("from")?, a.string("to")?);
-    let (from, to) = (sb.check_write(&raw_from, false)?, sb.check_write(&raw_to, false)?);
+    let (from, to) = sb.check_rename(&raw_from, &raw_to)?;
     Ok(RenameReq { shown: format!("{} -> {}", sb.display(&from), sb.display(&to)), from, to })
 }
 
-pub fn rename_body(req: RenameReq) -> Result<Value, HostError> {
+pub fn rename_body(sb: &Sandbox, req: RenameReq) -> Result<Value, HostError> {
     let fail = |e| io_error("fs.rename", &format!("cannot rename {}", req.shown), e);
     if fs::symlink_metadata(&req.from).is_ok_and(|meta| is_special(&meta)) {
         return Err(not_regular("fs.rename", &req.shown));
@@ -343,13 +466,14 @@ pub fn rename_body(req: RenameReq) -> Result<Value, HostError> {
         fs::create_dir_all(parent).map_err(fail)?;
     }
     fs::rename(&req.from, &req.to).map_err(fail)?;
+    sb.git.renamed(&req.from, &req.to);
     Ok(json!({ "renamed": true }))
 }
 
 // fs.list
 
 pub struct ListReq {
-    path: PathBuf,
+    pub path: PathBuf,
     shown: String,
     recursive: bool,
 }
@@ -375,21 +499,39 @@ fn ignore_files_are_safe(dir: &Path) -> bool {
     })
 }
 
-/// Stops a listing that outlived the script or whose task was cancelled.
-fn check_alive(ctx: &CallContext<'_>) -> Result<(), HostError> {
+/// Stops a walk through a directory that outlived the script or whose task was cancelled.
+pub(crate) fn check_alive(function: &str, ctx: &CallContext<'_>) -> Result<(), HostError> {
     if ctx.is_cancelled() {
-        return Err(HostError::new("fs.list: cancelled"));
+        return Err(HostError::new(format!("{function}: cancelled")));
     }
     if Instant::now() >= ctx.deadline {
-        return Err(HostError::new("fs.list: stopped at the script's time limit"));
+        return Err(HostError::new(format!("{function}: stopped at the script's time limit")));
     }
     Ok(())
 }
 
-pub fn list_body(sb: &Sandbox, req: ListReq, ctx: &CallContext<'_>) -> Result<Value, HostError> {
+/// `deny` tells what is left out; the result says how many entries that were.
+pub fn list_body(
+    sb: &Sandbox,
+    req: ListReq,
+    deny: Option<Listing>,
+    ctx: &CallContext<'_>,
+) -> Result<Value, HostError> {
     let fail =
         |e: &dyn std::fmt::Display| HostError::new(format!("fs.list: cannot list `{}`: {e}", req.shown));
     let mut found: Vec<(String, PathBuf, bool)> = Vec::new();
+    // A denied directory counts as one entry: it is not entered.
+    let denied = Arc::new(AtomicU64::new(0));
+    let count = Arc::clone(&denied);
+    let left_out = move |path: &Path| {
+        let out = deny.as_ref().is_some_and(|deny| deny.leaves_out(path));
+        count.fetch_add(u64::from(out), Ordering::Relaxed);
+        out
+    };
+    // The walker comes back only with an entry its filter lets through. So the filter leaves out
+    // directories alone, and none once the time is over; files are left out where every one is
+    // preceded by a look at cancel and deadline.
+    let (dir_left_out, deadline) = (left_out.clone(), ctx.deadline);
     // The crate also reads the ignore files of every directory above the start, so those count.
     let walkable = req.recursive && req.path.ancestors().all(ignore_files_are_safe);
     if walkable {
@@ -406,10 +548,13 @@ pub fn list_body(sb: &Sandbox, req: ListReq, ctx: &CallContext<'_>) -> Result<Va
                 if e.depth() == 0 {
                     return true;
                 }
-                if e.file_name() == ".git" {
+                let is_dir = e.file_type().is_some_and(|t| t.is_dir());
+                if e.file_name() == ".git"
+                    || (is_dir && (Instant::now() >= deadline || dir_left_out(e.path())))
+                {
                     return false;
                 }
-                if e.file_type().is_some_and(|t| t.is_dir()) && !ignore_files_are_safe(e.path()) {
+                if is_dir && !ignore_files_are_safe(e.path()) {
                     if let Ok(mut dirs) = record.lock() {
                         dirs.push(e.path().to_path_buf());
                     }
@@ -419,22 +564,25 @@ pub fn list_body(sb: &Sandbox, req: ListReq, ctx: &CallContext<'_>) -> Result<Va
             })
             .build();
         for entry in walker {
-            check_alive(ctx)?;
+            check_alive("fs.list", ctx)?;
             let entry = entry.map_err(|e| fail(&e))?;
             if entry.depth() == 0 {
                 continue;
             }
             let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
-            found.push((sb.display(entry.path()), entry.into_path(), is_dir));
+            if is_dir || !left_out(entry.path()) {
+                found.push((sb.display(entry.path()), entry.into_path(), is_dir));
+            }
         }
+        check_alive("fs.list", ctx)?;
         let entered_not = unsafe_dirs.lock().map(|dirs| dirs.clone()).unwrap_or_default();
         found.extend(entered_not.into_iter().map(|path| (sb.display(&path), path, true)));
     } else {
         for entry in fs::read_dir(&req.path).map_err(|e| fail(&e))? {
-            check_alive(ctx)?;
+            check_alive("fs.list", ctx)?;
             let entry = entry.map_err(|e| fail(&e))?;
             // A recursive listing that cannot use the ignore files is its first level only.
-            if req.recursive && entry.file_name() == ".git" {
+            if (req.recursive && entry.file_name() == ".git") || left_out(&entry.path()) {
                 continue;
             }
             let is_dir = entry.file_type().map_err(|e| fail(&e))?.is_dir();
@@ -454,6 +602,10 @@ pub fn list_body(sb: &Sandbox, req: ListReq, ctx: &CallContext<'_>) -> Result<Va
     let mut result = json!({ "entries": entries, "truncated": total > MAX_LIST_ENTRIES });
     if total > MAX_LIST_ENTRIES {
         result["total"] = json!(total);
+    }
+    let denied = denied.load(Ordering::Relaxed);
+    if denied > 0 {
+        result["denied"] = json!(denied);
     }
     Ok(result)
 }

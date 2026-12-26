@@ -57,10 +57,18 @@ aarch64-apple-darwin)
     *Mach-O*) ;;
     *) fail "$binary is not a Mach-O binary" ;;
     esac
-    otool_out=$(otool -L "$binary") || fail "otool -L failed on $binary"
-    libs=$(printf '%s\n' "$otool_out" | tail -n +2 | awk '{print $1}')
+    host=$(uname -s)
+    python3 -I "$(dirname "$0")/verify-macho.py" "$binary" "$host"
+    if [ "$host" = Darwin ]; then
+        deps=$(otool -L "$binary") || fail "otool -L failed on $binary"
+    else
+        # llvm-tools-preview supplies a Mach-O reader on the Linux build host.
+        objdump=${LLVM_OBJDUMP:-$(rustc --print target-libdir)/../bin/llvm-objdump}
+        deps=$("$objdump" --macho --dylibs-used "$binary") || fail "cannot read Mach-O libraries"
+    fi
+    libs=$(printf '%s\n' "$deps" | tail -n +2 | awk '{print $1}')
     echo "$libs"
-    [ -n "$libs" ] || fail "otool -L listed no libraries; refusing to treat that as static"
+    [ -n "$libs" ] || fail "no Mach-O libraries listed"
     # Everything the binary links must ship with macOS: /usr/lib (libSystem, libc++) or /System.
     for lib in $libs; do
         case "$lib" in

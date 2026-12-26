@@ -5,14 +5,15 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use ader_engine::{CallContext, HostError};
 use ader_hooks::{
-    is_private_env_name, ByteMasker, Redactor, SpillBudget, TaskSpills, Violation, ViolationKind,
+    is_private_env_name, ByteMasker, Meter, Redactor, Reservation, SpillBudget, TaskSpills, Violation,
+    ViolationKind,
 };
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
@@ -73,9 +74,9 @@ pub fn resolve_programs(names: &[String], dirs: &[PathBuf], project_root: &Path)
 }
 
 pub struct ExecReq {
-    cmd: String,
+    pub cmd: String,
     program: PathBuf,
-    args: Vec<String>,
+    pub args: Vec<String>,
     cwd: PathBuf,
     stdin: Option<String>,
     timeout: Duration,
@@ -153,6 +154,19 @@ pub fn policy(
     })
 }
 
+/// Holds one program start.
+pub fn budget<'m>(task: &'m Meter, req: &ExecReq) -> Result<Reservation<'m>, HostError> {
+    task.reserve(1).map_err(|full| {
+        full.violation(
+            format!("`{}` was not started: the task may start {} programs", req.cmd, full.limit),
+            "No more programs can be started in this task. Finish with what you have and say what is still to be \
+             run."
+                .into(),
+        )
+        .into()
+    })
+}
+
 /// What the body needs from the host besides the request.
 pub struct ExecEnv<'a> {
     pub files: &'a TaskSpills,
@@ -167,13 +181,19 @@ pub struct ExecEnv<'a> {
     pub record: &'a dyn Fn(Record),
 }
 
-/// Runs the program on this thread: one poll loop feeds stdin and drains both pipes, so no
-/// helper thread can outlive the call. Ends at exit, at the earlier of `timeout_s` and
+/// Runs the program on this thread: one poll loop feeds stdin and drains both pipes. Only
+/// the wait for an empty supervisor can outlive the call. Ends at exit, at the earlier of `timeout_s` and
 /// `ctx.deadline` (the group is killed, `timed_out: true`), when a stream hits the hard cap or
 /// the task's spill budget is used up (killed, `output_cap_hit: true`) or when `ctx.is_cancelled()` is
 /// set (killed, an error). Every kill also kills the child by pid: a program that left its
-/// process group is out of the group's reach.
-pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Value, HostError> {
+/// process group is out of the group's reach. `held` is charged once a process was started, also
+/// when the sandbox then reports that it could not start the program: a program can print the same.
+pub fn body(
+    req: ExecReq,
+    env: &ExecEnv<'_>,
+    ctx: &CallContext<'_>,
+    mut held: Reservation<'_>,
+) -> Result<Value, HostError> {
     let start = Instant::now();
     let command_deadline = start + req.timeout;
     let deadline = command_deadline.min(ctx.deadline);
@@ -181,9 +201,10 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
         return Err(HostError::new("exec: the script's time limit is already over"));
     }
     // A sandboxed call runs `helper supervise <job>`, which sandboxes the program and kills what
-    // it leaves behind; the job files live as long as `job`. Without a sandbox the program is
-    // started directly with ader's environment minus what looks like a secret.
+    // it leaves behind; the job files live as long as `job`. Without a sandbox the program gets ader's
+    // environment minus what looks like a secret, and a helper becomes it in a session of its own.
     let mut job = None;
+    let starter = env.sandbox.starter().filter(|_| req.confinement.is_none());
     let mut command = match &req.confinement {
         Some(available) => {
             let run = Run { program: &req.program, argv0: &req.cmd, args: &req.args, cwd: &req.cwd };
@@ -193,8 +214,15 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
             command
         }
         None => {
-            let mut command = Command::new(&req.program);
-            command.arg0(&req.cmd).args(&req.args).current_dir(&req.cwd);
+            let mut command = match starter {
+                Some(helper) => ader_sandbox::own_session(helper, &req.program, &req.cmd),
+                None => {
+                    let mut command = Command::new(&req.program);
+                    command.arg0(&req.cmd).process_group(0);
+                    command
+                }
+            };
+            command.args(&req.args).current_dir(&req.cwd);
             // Lossy: a name that is not UTF-8 (`OPENAI_\xff`) keeps its prefix and is still removed.
             for (name, _) in std::env::vars_os() {
                 if is_private_env_name(&name.to_string_lossy()) {
@@ -210,11 +238,11 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
     command
         .stdin(if req.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
-    let sandboxed = job.is_some();
+        .stderr(Stdio::piped());
+    let sandboxed = job.as_ref();
     let mut child =
         command.spawn().map_err(|e| HostError::new(format!("exec: cannot start `{}`: {e}", req.cmd)))?;
+    held.spend(1);
 
     let setup = |what: &str, e: io::Error| HostError::new(format!("exec: cannot set up {what}: {e}"));
     let mut stdin = match (req.stdin, child.stdin.take()) {
@@ -231,12 +259,13 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
 
     let pid = i32::try_from(child.id()).ok().and_then(Pid::from_raw);
     let mut ended: Option<Instant> = None;
+    let mut reaped = None;
     let mut timed_out = false;
     loop {
         if ctx.is_cancelled() {
             network.iter().for_each(ExecNet::cut);
             kill_all(&mut child, pid, sandboxed);
-            let _ = reap(&mut child);
+            let _ = reap(&mut child, pid, sandboxed);
             return Err(HostError::new("exec: cancelled; the program was killed"));
         }
         let now = Instant::now();
@@ -244,7 +273,7 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
             if exited(&mut child, pid) {
                 // The program is gone but not yet reaped, so its group id cannot be reused:
                 // kill what it left behind, such as a background process holding the pipes.
-                kill_all(&mut child, pid, false);
+                kill_all(&mut child, pid, None);
                 ended = Some(now);
             } else if now >= deadline {
                 network.iter().for_each(ExecNet::cut);
@@ -255,6 +284,11 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
                 network.iter().for_each(ExecNet::cut);
                 kill_all(&mut child, pid, sandboxed);
                 ended = Some(now);
+            } else if out.pipe.is_none() && err.pipe.is_none() {
+                reaped = reap_later(pid, sandboxed);
+                if reaped.is_some() {
+                    break;
+                }
             }
         }
         if let Some(at) = ended {
@@ -268,12 +302,12 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
         wait_for_io(&out, &err, stdin.as_ref().map(|(f, _, _)| f), handoff, wait);
         if let Some(Err(e)) = network.as_mut().map(ExecNet::step) {
             kill_all(&mut child, pid, sandboxed);
-            let _ = reap(&mut child);
+            let _ = reap(&mut child, pid, sandboxed);
             return Err(HostError::new(format!("exec: cannot start the network proxy: {e}")));
         }
         let mut io_failed = |e: io::Error| {
             kill_all(&mut child, pid, sandboxed);
-            let _ = reap(&mut child);
+            let _ = reap(&mut child, pid, sandboxed);
             HostError::new(format!("exec: cannot save the program's output: {e}"))
         };
         out.drain(env.spill).map_err(&mut io_failed)?;
@@ -285,7 +319,10 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
         }
     }
     drop(stdin);
-    let status = wait_for_exit(&mut child, pid, ctx, &mut timed_out, sandboxed)?;
+    let status = match reaped {
+        Some(status) => status,
+        None => wait_for_exit(&mut child, pid, ctx, &mut timed_out, sandboxed)?,
+    };
     let net_refused = network.map(ExecNet::finish).unwrap_or_default();
     if let Some(job) = &job {
         // The supervisor's own account of a failed cleanup, kept apart from the program's stderr.
@@ -297,6 +334,10 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
         }
         if let Some(why) = sandbox::setup_failure(status.code(), &err.head) {
             return Err(HostError::new(format!("exec: the sandbox could not start `{}`: {why}", req.cmd)));
+        }
+    } else if starter.is_some() {
+        if let Some(why) = sandbox::setup_failure(status.code(), &err.head) {
+            return Err(HostError::new(format!("exec: cannot start `{}`: {why}", req.cmd)));
         }
     }
     let mut outcome = sandbox::Outcome::default();
@@ -348,35 +389,64 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
     Ok(Value::Object(result))
 }
 
+/// A report proves the whole program is gone, even after SIGTERM. Hand off this supervisor
+/// only at the final wait, when the caller can no longer signal its pid or process group.
+fn reap_later(pid: Option<Pid>, job: Option<&sandbox::Job>) -> Option<ExitStatus> {
+    use rustix::process::{waitpid, WaitOptions};
+    let pid = pid?;
+    let code = job?.reaped_code()?;
+    std::thread::Builder::new()
+        .name("overlay-reap".into())
+        .spawn(move || while let Err(rustix::io::Errno::INTR) = waitpid(Some(pid), WaitOptions::empty()) {})
+        .ok()?;
+    Some(ExitStatus::from_raw(i32::from(code) << 8))
+}
+
 /// How long the sandbox supervisor gets to end the program's whole tree after SIGTERM: longer
 /// than its own cleanup patience, so that it can report a failure instead of being killed.
 const SUPERVISOR_GRACE: Duration = Duration::from_secs(12);
 
-/// Ends the call. With `ask_supervisor` (a sandboxed call) the child is the supervisor, which
+/// Ends the call. With a sandbox job the child is the supervisor, which
 /// kills every descendant, even those that left the process group with `setsid`; it is asked
-/// with SIGTERM first. Then, and without a supervisor at once, SIGKILL to the process group
-/// and to the child itself (the group kill alone misses a child that moved to another group).
-fn kill_all(child: &mut Child, pid: Option<Pid>, ask_supervisor: bool) {
-    if let (true, Some(pid)) = (ask_supervisor, pid) {
+/// with SIGTERM first. Then, and without a supervisor at once, SIGKILL to the child itself and to
+/// its process group (the group kill alone misses a child that moved to another group).
+///
+/// A helper makes that group with `setsid`, its first step. Killed before it, the helper has started
+/// nothing and there is no group; no other process can have made one, because the child is not reaped
+/// and so its pid is still taken. The child has to go first: the other way round it could take that
+/// step, and start something, after the group kill found no group.
+fn kill_all(child: &mut Child, pid: Option<Pid>, job: Option<&sandbox::Job>) {
+    if let (Some(job), Some(pid)) = (job, pid) {
+        if job.reaped_code().is_some() {
+            return;
+        }
         let _ = kill_process(pid, Signal::TERM);
         let until = Instant::now() + SUPERVISOR_GRACE;
         while !exited(child, Some(pid)) && Instant::now() < until {
+            if job.reaped_code().is_some() {
+                return;
+            }
             std::thread::sleep(Duration::from_millis(2));
         }
     }
+    let _ = child.kill();
     if let Some(pid) = pid {
         let _ = kill_process_group(pid, Signal::KILL);
     }
-    let _ = child.kill();
 }
 
 /// Waits for a killed child, but not for good: a process stuck in the kernel must not hang the call.
-fn reap(child: &mut Child) -> Option<ExitStatus> {
+fn reap(child: &mut Child, pid: Option<Pid>, job: Option<&sandbox::Job>) -> Option<ExitStatus> {
     let until = Instant::now() + PIPE_GRACE;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Some(status),
-            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(2)),
+            Ok(None) if Instant::now() < until => {
+                if let Some(status) = reap_later(pid, job) {
+                    return Some(status);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
             _ => return None,
         }
     }
@@ -389,23 +459,27 @@ fn wait_for_exit(
     pid: Option<Pid>,
     ctx: &CallContext<'_>,
     timed_out: &mut bool,
-    sandboxed: bool,
+    sandboxed: Option<&sandbox::Job>,
 ) -> Result<ExitStatus, HostError> {
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
-            Ok(None) => {}
+            Ok(None) => {
+                if let Some(status) = reap_later(pid, sandboxed) {
+                    return Ok(status);
+                }
+            }
             Err(e) => return Err(HostError::new(format!("exec: waiting for the program failed: {e}"))),
         }
         if ctx.is_cancelled() {
             kill_all(child, pid, sandboxed);
-            let _ = reap(child);
+            let _ = reap(child, pid, sandboxed);
             return Err(HostError::new("exec: cancelled; the program was killed"));
         }
         if Instant::now() >= ctx.deadline {
             kill_all(child, pid, sandboxed);
             *timed_out = true;
-            return reap(child)
+            return reap(child, pid, sandboxed)
                 .ok_or_else(|| HostError::new("exec: the program did not exit after it was killed"));
         }
         std::thread::sleep(Duration::from_millis(2));
