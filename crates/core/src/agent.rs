@@ -22,6 +22,7 @@ use ader_llm::{
     Billing, LlmError, Message, Provider, Request, Response, StopReason, StreamEvent, SystemBlock, Tool,
     ToolUse, Usage, UsageKnown,
 };
+use ader_mcp::Servers;
 use ader_tools::{SanitizedCatalog, Source, ToolCatalog, ToolHost, ToolProvider};
 use serde_json::{json, Value};
 
@@ -155,6 +156,7 @@ pub struct Agent {
     spill_allowance: u64,
     catalog: Arc<ToolCatalog>,
     providers: Vec<(Source, Arc<dyn ToolProvider>)>,
+    mcp: Servers,
 }
 
 struct Stats {
@@ -231,7 +233,16 @@ impl Agent {
             spill_allowance: SPILL_ALLOWANCE,
             catalog: ToolCatalog::builtin(),
             providers: Vec::new(),
+            mcp: Servers::default(),
         }
+    }
+
+    /// Gives every task the tools of these MCP servers and masks the secrets they are configured with.
+    #[must_use]
+    pub fn with_mcp(mut self, servers: Servers) -> Self {
+        self.redactor = self.redactor.plus(servers.secrets());
+        self.mcp = servers;
+        self
     }
 
     /// The tools of this agent's tasks. One catalog renders the prompt prefix and decides what
@@ -250,7 +261,7 @@ impl Agent {
     }
 
     pub fn with_redactor(mut self, redactor: Redactor) -> Self {
-        self.redactor = redactor;
+        self.redactor = redactor.plus(self.mcp.secrets());
         self
     }
 
@@ -493,7 +504,7 @@ impl Agent {
         let (catalog, catalog_error) = if cancel.load(Ordering::Relaxed) {
             (SanitizedCatalog::builtin(), None)
         } else {
-            match self.catalog.sanitized(&self.redactor) {
+            match self.mcp.name_in(&self.catalog).and_then(|c| c.sanitized(&self.redactor)) {
                 Ok(catalog) => (Arc::new(catalog), None),
                 Err(e) => (SanitizedCatalog::builtin(), Some(e.to_string())),
             }
@@ -619,7 +630,9 @@ impl Agent {
                         return Finish::error(String::new(), format!("cannot use the tool catalog: {e}"))
                     }
                 };
-                Arc::new(self.providers.iter().fold(host, |h, (s, p)| h.with_provider(s.clone(), p.clone())))
+                let host =
+                    self.providers.iter().fold(host, |h, (s, p)| h.with_provider(s.clone(), p.clone()));
+                Arc::new(self.mcp.attach(host))
             }
             Err(e) => {
                 return Finish::error(

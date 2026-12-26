@@ -17,6 +17,7 @@ use ader_core::{Agent, Event, Report, Task};
 use ader_engine::QuickJs;
 use ader_hooks::{env_credentials, env_secrets, Redactor};
 use ader_llm::provider_from_env;
+use ader_mcp::Servers;
 use ader_tools::ToolHost;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::flag;
@@ -167,6 +168,12 @@ fn run(options: Options) -> ExitCode {
     if options.effort.is_some() {
         config.model.effort = options.effort;
     }
+    // Before anything runs or is sent: from here on the secrets of the MCP servers are masked too.
+    let servers = match Servers::resolve(&config.mcp, &ader_credentials::var) {
+        Ok(servers) => servers,
+        Err(e) => return die(mode, 1, &e, &e),
+    };
+    sink::install(Redactor::with_credentials(env_secrets(), env_credentials()).plus(servers.secrets()));
     let client = match provider_from_env(&config.model.use_) {
         Ok(client) => client,
         Err(e) => return fail(mode, e),
@@ -188,7 +195,7 @@ fn run(options: Options) -> ExitCode {
         return fail(mode, "cannot install the signal handler");
     }
 
-    let agent = Agent::new(client, Box::new(QuickJs));
+    let agent = Agent::new(client, Box::new(QuickJs)).with_mcp(servers);
     if mode == Mode::Rpc {
         let settings = rpc::Settings {
             agent: &agent,
