@@ -24,6 +24,7 @@ use crate::args::{Args, Spec};
 use crate::net::{Net, Record};
 use crate::net_proxy::ExecNet;
 use crate::offline;
+use crate::outer_repository;
 use crate::paths::Sandbox;
 use crate::sandbox::{self, Chosen, Job, Run, SandboxRuntime};
 use crate::stage::Stop;
@@ -400,6 +401,7 @@ pub fn body(
             }
             if !timed_out {
                 hints.extend(toolchains.missing_cache(env.sb, &req.cmd, output));
+                hints.extend(outer_repository::hint(env.sb, toolchains, &err.head));
             }
             outcome.hint = (!hints.is_empty()).then(|| hints.join(" "));
         }

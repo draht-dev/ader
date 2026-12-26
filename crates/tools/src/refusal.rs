@@ -26,8 +26,10 @@ pub fn hint(native: bool, code: Option<i32>, stderr: &[u8]) -> Option<String> {
     }
     let text = String::from_utf8_lossy(stderr).to_lowercase();
     let mut hints: Vec<&str> = Vec::new();
-    // Go reports a socket it does not get as "not permitted". That is about no change; `offline` speaks of it.
-    let denied = |line: &&str| DENIAL_WORDS.iter().any(|word| line.contains(word)) && !misses_network(line);
+    // Go reports a socket it does not get as "not permitted", and git a `.git` it cannot read as "denied". Neither
+    // is about a change; `offline` and `outer_repository` speak of them.
+    let other = |line: &str| misses_network(line) || line.starts_with("fatal: error opening '");
+    let denied = |line: &&str| DENIAL_WORDS.iter().any(|word| line.contains(word)) && !other(line);
     for line in text.lines().filter(denied) {
         let hint = if line.split(|c: char| "/'\"`‘’ :".contains(c)).any(|part| part == ".git") {
             GIT

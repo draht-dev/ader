@@ -96,7 +96,7 @@ impl Toolchains {
         sb.read_roots().iter().chain(&self.path_dirs).chain(&self.read).filter(unmoved).cloned().collect()
     }
 
-    fn shows(&self, sb: &Sandbox, path: &Path) -> bool {
+    pub(crate) fn shows(&self, sb: &Sandbox, path: &Path) -> bool {
         self.read(sb).iter().any(|dir| path.starts_with(dir))
             || SYSTEM_READ.iter().any(|dir| path.starts_with(dir))
     }

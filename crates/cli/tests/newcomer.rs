@@ -1,10 +1,11 @@
-//! What a second newcomer stumbled over (draht-dev/ader#64): programs without a network.
-//! No network is needed: the programs here only say that there is none.
+//! What a second newcomer stumbled over (draht-dev/ader#64): programs without a network and a repository around
+//! the project. No network is needed: the programs here only say that there is none.
 
 mod common;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
@@ -12,8 +13,9 @@ use ader_config::{Config, SandboxBackend};
 use ader_engine::CallContext;
 use ader_hooks::Redactor;
 use ader_tools::{ServiceProgram, ToolHost};
-use common::{call, each_backend, sh, tool_host, Fixture};
+use common::{call, code, each_backend, on_path, sh, tool_host, Fixture};
 use serde_json::{json, Value};
+use tempfile::TempDir;
 
 /// A host for `project` whose global file, in `place`, has this text.
 fn with_global(project: &Path, place: &Path, backend: SandboxBackend, global: &str) -> ToolHost {
@@ -122,4 +124,83 @@ fn a_program_that_misses_the_network_is_told_that_there_is_none_and_who_can_open
     });
     let open = with_global(f.root(), f.outside(), SandboxBackend::Off, "");
     assert_eq!(hint(&run(&open, NO_NETWORK[1], "exit 1", 60)), "");
+}
+
+/// A repository with a project in a subfolder, and a worktree of it next to it.
+struct Repository {
+    _dir: TempDir,
+    root: PathBuf,
+}
+
+impl Repository {
+    fn new() -> Self {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for sub in ["repo/packages/app", "config", "elsewhere/app"] {
+            fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        fs::write(root.join("repo/packages/app/a.txt"), "a\n").unwrap();
+        let repository = Self { _dir: dir, root };
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["add", "."],
+            &["-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "-qm", "the first one"],
+            &["worktree", "add", "-q", "../wt", "-b", "side"],
+        ] {
+            let mut git = Command::new("git");
+            git.current_dir(repository.at("repo")).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null");
+            let out = git.env("GIT_CONFIG_SYSTEM", "/dev/null").output().unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        }
+        repository
+    }
+
+    fn at(&self, path: &str) -> PathBuf {
+        self.root.join(path)
+    }
+
+    fn log(&self, project: &str, backend: SandboxBackend, global: &str) -> Value {
+        let h = with_global(&self.at(project), &self.at("config"), backend, global);
+        call(&h, json!({"cmd": "git", "args": ["log", "--oneline"]})).unwrap()
+    }
+}
+
+const DISCOVERY: &str = "GIT_DISCOVERY_ACROSS_FILESYSTEM = \"1\"";
+
+#[test]
+fn a_repository_that_git_cannot_see_is_named_with_the_lines_that_open_it() {
+    if !on_path("git") {
+        eprintln!("SKIPPED: no git on PATH");
+        return;
+    }
+    let m = Repository::new();
+    each_backend(|backend| {
+        for (project, folders, above) in [
+            ("repo/packages/app", &["repo/.git"][..], true),
+            ("wt", &["repo/.git"], false),
+            ("wt/packages/app", &["repo/.git", "wt/.git"], true),
+        ] {
+            let r = m.log(project, backend, "");
+            assert_ne!(code(&r), 0, "{backend:?}: {project}: {r}");
+            let folders: Vec<PathBuf> = folders.iter().map(|folder| m.at(folder)).collect();
+            let read = format!("read = {}", json!(folders));
+            assert!(hint(&r).contains(&read), "{backend:?}: {project}: no `{read}` in {r}");
+            assert_eq!(hint(&r).contains(DISCOVERY), above, "{backend:?}: {project}: {r}");
+            assert!(hint(&r).contains("Only the user"), "{r}");
+            assert!(!hint(&r).contains("read-only"), "{backend:?}: {project}: {r}");
+
+            let env = if above { DISCOVERY } else { "" };
+            let r = m.log(project, backend, &format!("[sandbox]\n{read}\n[sandbox.env]\n{env}\n"));
+            assert_eq!(code(&r), 0, "{backend:?}: {project}: {r}");
+            assert!(r["stdout"].as_str().unwrap().contains("the first one"), "{r}");
+        }
+        // There is no repository.
+        assert_eq!(hint(&m.log("elsewhere/app", backend, "")), "", "{backend:?}");
+        // A project that only claims to be a worktree of it must not have its history opened.
+        let claim = format!("gitdir: {}\n", m.at("repo/.git/worktrees/wt").display());
+        fs::write(m.at("elsewhere/app/.git"), claim).unwrap();
+        let r = m.log("elsewhere/app", backend, "");
+        fs::remove_file(m.at("elsewhere/app/.git")).unwrap();
+        assert!(code(&r) != 0 && !hint(&r).contains("repo/.git"), "{backend:?}: {r}");
+    });
 }
