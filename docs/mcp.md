@@ -146,7 +146,9 @@ ader itself ends right after, as with Ctrl+C in a run with `-p`. Either way the 
 ## Servers that are programs
 
 By default a server runs in the project root with the same [OS sandbox](sandbox.md) and environment as
-`tools.exec`, plus `env`. It has a private home directory and **no network**, even if `allow.net` lists hosts.
+`tools.exec`, plus `env`. It has a private home directory and **reaches nothing over the network**, even if
+`allow.net` lists hosts. With bubblewrap it can start a server
+[for itself](sandbox.md#tests-that-start-a-local-server).
 The command patterns of [`hooks.deny`](budgets.md#commands) apply to `command`, and every start counts for
 `budget.exec_max`.
 

@@ -90,6 +90,8 @@ pub const SYSTEM_READ: &[&str] = &[
     "/etc/ld.so.conf.d",
     "/etc/passwd",
     "/etc/group",
+    // The address of `localhost`.
+    "/etc/hosts",
     "/etc/nsswitch.conf",
     "/etc/localtime",
     "/etc/os-release",

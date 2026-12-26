@@ -92,9 +92,11 @@ binary. On systems without a backend, including macOS, the file tools still work
 Confined programs get a cleaned environment, private home and temporary space.
 They can read the allowed paths and the system files, libraries and search-path
 directories needed to run programs. They can write to allowed paths subject to
-protection, scratch space and certain devices. Confined programs have no network,
-except through ader's proxy to the hosts in `allow.net`, which needs bubblewrap. This
-does not block ader's own model requests.
+protection, scratch space and certain devices. Confined programs cannot use the
+network, except through ader's proxy to the hosts in `allow.net`, which needs bubblewrap.
+Under bubblewrap a program can also connect to
+[servers it started itself](sandbox.md#tests-that-start-a-local-server), which nobody else can
+reach. This does not block ader's own model requests.
 
 **`off` runs commands with your user account's access.** ader warns when such a
 task can run programs, through `exec` or as [MCP servers](mcp.md). It still filters

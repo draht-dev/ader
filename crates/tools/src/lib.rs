@@ -284,7 +284,7 @@ impl ToolHost {
                     config.sandbox.bwrap_path.clone(),
                     dirs,
                 )
-                .with_net(net.is_open(), config.net_emptied)
+                .with_net(&net, config.net_emptied)
                 .with_advice(BwrapAdvice::new(config.global_file.as_deref(), search_path))
                 .with_toolchains(toolchains),
             ),

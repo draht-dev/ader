@@ -297,16 +297,23 @@ fn a_project_that_empties_the_list_does_not_free_programs_from_it() {
     assert_eq!((e.name.as_str(), &e.fields["rule"]), ("Violation", &json!("sandbox")), "{e:?}");
     assert!(!f.root().join("ran").exists(), "the program ran");
     assert!(h.sandbox_warning().unwrap().contains("allow.net"), "{:?}", h.sandbox_warning());
-    // Inside a sandbox an empty list is what it says: no network, and the program may run.
+    // Inside a sandbox an empty list is what it says: nothing can be reached, and the program may run.
+    let server = Server::start("never");
     for (backend, problem) in [("bwrap", bwrap_problem()), ("landlock", landlock_problem())] {
         if let Some(why) = problem {
             eprintln!("SKIPPED {backend} backend: {why}");
             continue;
         }
         let h = tool_host(f.root(), &config(backend), Redactor::default(), None);
-        let script = "use Socket; exit(socket(S, PF_INET, SOCK_STREAM, 0) ? 3 : 0)";
-        assert_eq!(code(&perl(&h, script, &[]).unwrap()), 0, "{backend}");
+        for (address, port) in [("127.0.0.1", server.port), ("192.0.2.1", 443)] {
+            let connects = format!(
+                "socket(S, PF_INET, SOCK_STREAM, 0) && connect(S, sockaddr_in({port}, inet_aton('{address}')))"
+            );
+            let script = format!("use Socket; exit({connects} ? 3 : 0)");
+            assert_eq!(code(&perl(&h, &script, &[]).unwrap()), 0, "{backend}: {address}");
+        }
     }
+    assert!(server.seen().is_empty());
 }
 
 #[test]

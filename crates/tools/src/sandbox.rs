@@ -31,6 +31,7 @@ use rustix::fs::{flock, FlockOperation};
 
 use crate::bwrap_advice::BwrapAdvice;
 use crate::gitconfig::{self, GitPaths};
+use crate::net::Net as NetHosts;
 use crate::offline::no_retries;
 use crate::paths::Sandbox;
 use crate::refusal;
@@ -75,6 +76,8 @@ pub struct SandboxRuntime {
     advice: BwrapAdvice,
     /// `allow.net` lists hosts: programs get ader's proxy as their network.
     proxy: bool,
+    /// The hosts a program asks without the proxy, as `NO_PROXY` names them.
+    no_proxy: &'static str,
     /// Only a sandbox can hold a program to what `allow.net` says.
     net_limited: bool,
     scan_entries: usize,
@@ -204,6 +207,7 @@ impl SandboxRuntime {
             toolchains: Toolchains::default(),
             advice: BwrapAdvice::default(),
             proxy: false,
+            no_proxy: "",
             net_limited: false,
             scan_entries: gitconfig::SCAN_ENTRIES,
             landlock_abi_cap: None,
@@ -214,12 +218,15 @@ impl SandboxRuntime {
         }
     }
 
-    /// `proxy`: programs may use the network through ader's proxy, and only through it. `emptied`: they
+    /// With hosts in `net` programs may use the network through ader's proxy, and only through it. `emptied`: they
     /// may not use it at all, although the user's own file lists hosts. Both need a sandbox.
     #[must_use]
-    pub fn with_net(mut self, proxy: bool, emptied: bool) -> Self {
-        self.proxy = proxy;
-        self.net_limited = proxy || emptied;
+    pub fn with_net(mut self, net: &NetHosts, emptied: bool) -> Self {
+        self.proxy = net.is_open();
+        // What a program started itself. A server of this machine is behind the proxy: if one is listed, the
+        // program has to ask there.
+        self.no_proxy = if net.lists_loopback() { "" } else { "localhost,127.0.0.1,::1" };
+        self.net_limited = self.proxy || emptied;
         self
     }
 
@@ -615,8 +622,7 @@ impl SandboxRuntime {
             spec.net = Net::Proxy { handoff: Os::new(handoff.path()) };
             let proxy = format!("http://{PROXY_ADDR}");
             spec.env.extend(PROXY_VARS.iter().map(|name| (Os::new(name), Os::new(&proxy))));
-            // Empty, not unset: no host is reached without the proxy, not even one of this machine.
-            spec.env.extend(["NO_PROXY", "no_proxy"].map(|name| (Os::new(name), Os::new(""))));
+            spec.env.extend(["NO_PROXY", "no_proxy"].map(|name| (Os::new(name), Os::new(self.no_proxy))));
             job.handoff = Some(handoff);
         }
         let spec_file = job.dir.join("job.json");

@@ -218,7 +218,7 @@ fn a_detached_descendant_does_not_outlive_the_call() {
 }
 
 #[test]
-fn a_program_cannot_open_a_network_socket() {
+fn a_program_reaches_no_service_of_this_machine_and_gets_no_socket_that_could() {
     if !on_path("perl") {
         eprintln!("SKIPPED: `perl` is not on PATH");
         return;
@@ -241,12 +241,20 @@ fn a_program_cannot_open_a_network_socket() {
              connect(S, sockaddr_in({port}, inet_aton('127.0.0.1'))) or exit 9; exit 0"
             );
             let r = call(&h, json!({"cmd": "perl", "args": ["-e", connect]})).unwrap();
-            assert_eq!(code(&r), 7, "{backend:?} cap {cap:?}: creating a TCP socket must fail: {r}");
+            // Landlock shares the network of the machine, so there is not even a socket. In bubblewrap's own
+            // network nobody listens.
+            let expected = if backend == SandboxBackend::Landlock { 7 } else { 9 };
+            assert_eq!(code(&r), expected, "{backend:?} cap {cap:?}: {r}");
             assert!(listener.accept().is_err(), "{backend:?} cap {cap:?}: something connected");
-            for family in ["PF_INET6", "PF_NETLINK"] {
-                let script = format!("use Socket; socket(S, {family}, SOCK_DGRAM, 0) or exit 7; exit 0");
+            for (family, kind) in [
+                ("PF_INET", "SOCK_DGRAM"),
+                ("PF_INET6", "SOCK_DGRAM"),
+                ("PF_INET", "SOCK_RAW"),
+                ("PF_NETLINK", "SOCK_RAW"),
+            ] {
+                let script = format!("use Socket; socket(S, {family}, {kind}, 0) or exit 7; exit 0");
                 let r = call(&h, json!({"cmd": "perl", "args": ["-e", script]})).unwrap();
-                assert_eq!(code(&r), 7, "{backend:?} cap {cap:?}: {family}: {r}");
+                assert_eq!(code(&r), 7, "{backend:?} cap {cap:?}: {family} {kind}: {r}");
             }
             // Local sockets stay possible where they can be scoped (bubblewrap, Landlock ABI 9): build tools use
             // them. Below that the native backend refuses to create them, but a socket pair still works.

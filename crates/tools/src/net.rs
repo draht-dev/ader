@@ -60,6 +60,11 @@ impl Net {
         !self.rules.is_empty()
     }
 
+    /// Whether `allow.net` lists this machine itself.
+    pub fn lists_loopback(&self) -> bool {
+        self.rules.iter().any(NetRule::is_loopback)
+    }
+
     fn refusal(&self, message: String) -> Violation {
         let hint = if self.rules.is_empty() {
             "No network hosts are allowed. Only the user can change this: `net` under [allow] in the global ader.toml."

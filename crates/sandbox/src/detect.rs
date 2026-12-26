@@ -34,7 +34,8 @@ pub fn confine(spec: &Spec) -> Result<(), String> {
         // Inside bubblewrap only what is mounted can be reached.
         UnixSockets::Allowed
     };
-    seccomp::apply(&spec.net, unix)
+    // Bubblewrap gives every program a network of its own.
+    seccomp::apply(spec.backend == Backend::Bwrap, unix)
 }
 
 /// The probe roles: what the process can do to itself on this machine.
@@ -43,11 +44,12 @@ pub fn probe(kind: &str) -> Result<(), String> {
         "landlock" => {
             native::supported()?;
             set_no_new_privs(true).map_err(|e| e.to_string())?;
-            seccomp::apply(&Net::None, UnixSockets::Allowed)
+            seccomp::apply(false, UnixSockets::Allowed)
         }
+        // Inside bubblewrap.
         "seccomp" => {
             set_no_new_privs(true).map_err(|e| e.to_string())?;
-            seccomp::apply(&Net::None, UnixSockets::Allowed)
+            seccomp::apply(true, UnixSockets::Allowed)
         }
         other => Err(format!("unknown probe `{other}`")),
     }

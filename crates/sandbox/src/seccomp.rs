@@ -1,7 +1,7 @@
 //! The seccomp deny-list. It does not replace Landlock or the mount namespace; it closes what
 //! they do not cover: sockets of every family but `AF_UNIX` (and those too where Landlock cannot
-//! scope them, see [`UnixSockets`]; TCP is let through for [`Net::Proxy`] only), debugging other processes,
-//! mounting, kernel-facing interfaces and namespace creation.
+//! scope them, see [`UnixSockets`]; a program with a network of its own gets TCP as well), debugging other
+//! processes, mounting, kernel-facing interfaces and namespace creation.
 
 use std::collections::BTreeMap;
 
@@ -13,8 +13,6 @@ use seccompiler::{
 // Only the x86-64 x32 guard builds filter instructions by hand.
 #[cfg(target_arch = "x86_64")]
 use seccompiler::sock_filter;
-
-use crate::spec::Net;
 
 type Rules = BTreeMap<i64, Vec<SeccompRule>>;
 
@@ -148,7 +146,8 @@ pub enum UnixSockets {
     Denied,
 }
 
-/// `socket` in a network namespace of its own: UNIX sockets and TCP over IPv4 and IPv6. Every other
+/// `socket` in a network namespace of its own, where TCP leads to nothing but what the program started itself
+/// (and to ader's proxy, if there is one): UNIX sockets and TCP over IPv4 and IPv6. Every other
 /// family, and every other type or protocol of those two (UDP, raw, MPTCP, SCTP), is denied.
 fn tcp_only() -> Result<Vec<SeccompRule>, String> {
     let arg = |arg, op, value: i32| condition(arg, SeccompCmpArgLen::Dword, op, value as u64);
@@ -175,15 +174,15 @@ fn tcp_only() -> Result<Vec<SeccompRule>, String> {
     Ok(denied)
 }
 
-fn filter_rules(net: &Net, unix: UnixSockets) -> Result<Rules, String> {
+fn filter_rules(own_network: bool, unix: UnixSockets) -> Result<Rules, String> {
     let mut eperm: Rules = DENIED.iter().map(|nr| (*nr, Vec::new())).collect();
     let not_unix = |arg| condition(arg, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, libc::AF_UNIX as u64);
     eperm.insert(libc::SYS_socketpair, vec![rule(vec![not_unix(0)?])?]);
     // No rule is a denial whatever the arguments.
-    let socket = match (unix, net) {
-        (UnixSockets::Allowed, Net::None) => vec![rule(vec![not_unix(0)?])?],
-        (UnixSockets::Allowed, Net::Proxy { .. }) => tcp_only()?,
-        (UnixSockets::Denied, _) => Vec::new(),
+    let socket = match unix {
+        UnixSockets::Allowed if own_network => tcp_only()?,
+        UnixSockets::Allowed => vec![rule(vec![not_unix(0)?])?],
+        UnixSockets::Denied => Vec::new(),
     };
     eperm.insert(libc::SYS_socket, socket);
     // Several rules for one call are alternatives: any namespace flag denies it.
@@ -197,9 +196,9 @@ fn filter_rules(net: &Net, unix: UnixSockets) -> Result<Rules, String> {
 }
 
 /// Installs the filters on the calling thread (and so on everything it starts). The caller has
-/// set `no_new_privs`.
-pub fn apply(net: &Net, unix: UnixSockets) -> Result<(), String> {
-    let eperm = filter_rules(net, unix)?;
+/// set `no_new_privs`. `own_network`: it is in a network namespace of its own.
+pub fn apply(own_network: bool, unix: UnixSockets) -> Result<(), String> {
+    let eperm = filter_rules(own_network, unix)?;
     let enosys: Rules = UNIMPLEMENTED.iter().map(|nr| (*nr, Vec::new())).collect();
     for (set, errno, x32) in [(eperm, libc::EPERM, true), (enosys, libc::ENOSYS, false)] {
         let bpf = program(set, errno, x32)?;
@@ -273,7 +272,7 @@ mod tests {
     const ALLOW: u32 = 0x7fff_0000;
 
     fn verdict(unix: UnixSockets, nr: i64, domain: i32) -> u32 {
-        let bpf = program(filter_rules(&Net::None, unix).unwrap(), libc::EPERM, true).unwrap();
+        let bpf = program(filter_rules(false, unix).unwrap(), libc::EPERM, true).unwrap();
         let mut args = [0u64; 6];
         args[0] = domain as u64;
         run_with_args(&bpf, u32::try_from(nr).unwrap(), ARCH, args)
@@ -292,7 +291,7 @@ mod tests {
         for (unix, nr, domain, expected) in cases {
             assert_eq!(verdict(unix, nr, domain), expected, "{unix:?} call {nr} domain {domain}");
         }
-        // Whatever the policy, no other family: not even a pair.
+        // In the network of the machine no other family, whatever the policy: not even a pair.
         for unix in [UnixSockets::Allowed, UnixSockets::Denied] {
             for nr in [libc::SYS_socket, libc::SYS_socketpair] {
                 for domain in [libc::AF_INET, libc::AF_INET6, libc::AF_NETLINK, libc::AF_PACKET] {
@@ -305,10 +304,9 @@ mod tests {
     }
 
     #[test]
-    fn with_the_proxy_a_program_gets_tcp_and_unix_sockets_only() {
+    fn in_a_network_of_its_own_a_program_gets_tcp_and_unix_sockets_only() {
         let eperm = 0x0005_0000 | u32::try_from(libc::EPERM).unwrap();
-        let net = Net::Proxy { handoff: crate::spec::Os::new("/x") };
-        let bpf = program(filter_rules(&net, UnixSockets::Allowed).unwrap(), libc::EPERM, true).unwrap();
+        let bpf = program(filter_rules(true, UnixSockets::Allowed).unwrap(), libc::EPERM, true).unwrap();
         let socket = |family: i32, kind: i32, protocol: i32| {
             let args = [family as u64, kind as u64, protocol as u64, 0, 0, 0];
             run_with_args(&bpf, u32::try_from(libc::SYS_socket).unwrap(), ARCH, args)
