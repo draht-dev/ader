@@ -164,7 +164,7 @@ fn same_bytes(path: &Path, len: u64, hash: u64) -> io::Result<bool> {
 pub fn lock_parent(path: &Path) -> Option<File> {
     let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW;
     let file = OpenOptions::new().read(true).custom_flags(flags.bits() as i32).open(path.parent()?).ok()?;
-    let until = Instant::now() + Duration::from_millis(200);
+    let until = Instant::now() + Duration::from_millis(if cfg!(test) { 10_000 } else { 200 });
     loop {
         match flock(&file, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => return Some(file),

@@ -38,6 +38,7 @@ use rustix::io::Errno;
 
 use crate::gitconfig::{self, GitPaths};
 use crate::paths::Sandbox;
+use crate::seen::lock_parent;
 
 /// Mode bits that survive: permissions and sticky, never set-id.
 const KEEP_MODE: u32 = 0o1777;
@@ -934,19 +935,32 @@ fn apply_with_sync(
             changes.iter().enumerate().filter(|(_, c)| !c.inside && !matches!(c.kind, Kind::Mode(_)));
         let ordinary = targets.clone().filter(|(_, c)| !c.path.ends_with(".gitignore"));
         let ignores = targets.rev().filter(|(_, c)| c.path.ends_with(".gitignore"));
+        let mut held = None;
         for (i, change) in ordinary.chain(ignores) {
             let (origin, home) = home_of(&change.path).expect("checked during preparation");
-            match fs::symlink_metadata(&change.path) {
-                Ok(live) => {
-                    if check.keep(origin, change, &live) {
-                        let what = if change.kind == Kind::Whiteout { "not removed" } else { "not written" };
-                        skipped.push((change.path.clone(), what.into()));
-                        continue;
-                    }
-                    let aside = home.join(format!("old-{i}"));
-                    let mode = move_aside(&change.path, &aside, &mut journal)?;
-                    journal.push(Undo::Moved { from: change.path.clone(), aside, mode });
+            // Two runs of ader can end at the same moment, and `fs.write` takes this lock too. The last
+            // folder is let go first, so that they never wait for each other.
+            let dir = change.path.parent();
+            if held.as_ref().is_none_or(|(at, _)| *at != dir) {
+                drop(held.take());
+                held = Some((dir, lock_parent(&change.path)));
+            }
+            let moved = match fs::symlink_metadata(&change.path) {
+                Ok(live) if check.keep(origin, change, &live) => {
+                    let what = if change.kind == Kind::Whiteout { "not removed" } else { "not written" };
+                    skipped.push((change.path.clone(), what.into()));
+                    continue;
                 }
+                Ok(_) => {
+                    let aside = home.join(format!("old-{i}"));
+                    let mode = move_aside(&change.path, &aside, &mut journal);
+                    mode.map(|mode| Undo::Moved { from: change.path.clone(), aside, mode })
+                }
+                Err(e) => Err(e),
+            };
+            match moved {
+                Ok(undo) => journal.push(undo),
+                // It is not there, or went away just now, as another build does it.
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
@@ -1372,6 +1386,28 @@ mod tests {
         assert_eq!(fs::read_to_string(p.root.join("a/x")).unwrap(), "x-old");
         assert_eq!(fs::read_to_string(p.root.join("ro/y")).unwrap(), "y-old");
         assert!(!p.apply.exists());
+    }
+
+    #[test]
+    fn a_commit_waits_for_another_run_that_is_just_replacing_the_file() {
+        let p = project();
+        let file = p.root.join("src/a");
+        put(&file, "old");
+        put(&p.upper.join("src/a"), "program");
+        let found = collect(&p.root, &p.upper, &alive).unwrap();
+        let started = start(&p.root, &p.upper).unwrap();
+        let homes: Vec<Home> = p.homes().into_iter().map(|home| Home { started, ..home }).collect();
+        let held = lock_parent(&file).unwrap();
+        let applied = thread::scope(|scope| {
+            let commit = scope.spawn(|| apply(&found.changes, &homes, &alive).unwrap());
+            // Without the lock the commit is over by then.
+            thread::sleep(std::time::Duration::from_millis(100));
+            fs::write(&file, "another run").unwrap();
+            drop(held);
+            commit.join().unwrap()
+        });
+        assert_eq!((applied.count, applied.skipped.len()), (0, 1), "{applied:?}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "another run");
     }
 
     #[test]

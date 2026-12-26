@@ -456,6 +456,8 @@ Links themselves are checked at apply. Mounting a link read-only would also cove
    removed or moved away, or one somebody else created under the same name. When the
    program removes or replaces a whole directory, a newer entry anywhere inside keeps
    the whole original tree in place. Directory permission changes still apply.
+   For the check and the rename ader tries to lock the directory, as `tools.fs.write`
+   does, so two ader processes do not replace each other's version unseen.
 
    Inside a directory ignored by Git, the program's version wins so concurrent builds
    can update their output. ader checks the project's `.git/info/exclude` and the
