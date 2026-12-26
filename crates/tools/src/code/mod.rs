@@ -1411,7 +1411,7 @@ impl CodeProvider {
     /// mtime. Only files the call may read count, and none is named otherwise. The configs are judged by
     /// `ctime_rule`, which keeps no state between calls.
     fn check_fresh(&self, loaded: &Loaded, ctx: &CallContext<'_>) -> Result<Observed, HostError> {
-        let written = self.built(loaded);
+        let written = loaded.stamp.1;
         let root = self.sandbox.root();
         let mut stale: Vec<String> = Vec::new();
         let mut files: BTreeMap<String, Stamp> = BTreeMap::new();
@@ -1642,8 +1642,7 @@ impl CodeProvider {
     }
 
     /// The rule for what decides how modules resolve, which no state kept between calls is trusted for. The
-    /// graph was built by the time `written` (the time of its file, or of the report kg writes beside it if that is
-    /// later: kg sets neither earlier, so a change during the build is not told from one after it). Every path in
+    /// graph was built by the time `written` (the graph file's own modification time). Every path in
     /// `paths` (the configs and ignore files that exist, the directories the walk went through and those that hold
     /// the graph's files, each config an `extends` leads to, found or not, what git excludes by, and, after the
     /// index is built, what the resolver looked at) is followed from the project's root one name at a time, and
@@ -1678,19 +1677,18 @@ impl CodeProvider {
         Ok(())
     }
 
-    /// The graph file and the report that kg writes with it, which a change time is not held against.
+    /// A report can be regenerated independently. Its time can explain a change to the directory
+    /// containing the outputs, but says nothing about when kg read any of the inputs.
     fn kg_outputs(&self) -> Vec<String> {
         let dir = self.graph_path.rsplit_once('/').map_or("", |(dir, _)| dir);
         let report = if dir.is_empty() { REPORT.to_owned() } else { format!("{dir}/{REPORT}") };
-        vec![self.graph_path.clone(), report]
-    }
-
-    /// When the graph was built: the time of its file, or of the report beside it when that is later (kg writes it
-    /// after the graph, and leaves both alone when a build changes nothing).
-    fn built(&self, loaded: &Loaded) -> SystemTime {
-        let report = self.kg_outputs().remove(1);
-        let report = fs::metadata(self.sandbox.root().join(report)).and_then(|m| m.modified()).ok();
-        report.map_or(loaded.stamp.1, |at| at.max(loaded.stamp.1))
+        let root = self.sandbox.root();
+        let published = fs::metadata(root.join(&report)).and_then(|m| m.modified()).ok();
+        let mut outputs = vec![self.graph_path.clone(), report];
+        if published.is_some_and(|at| fs::metadata(root.join(dir)).is_ok_and(|m| !after(&m, at))) {
+            outputs.push(dir.to_owned());
+        }
+        outputs
     }
 
     /// What the call tells the model when the project is not what the graph was made from.
@@ -1755,7 +1753,7 @@ impl CodeProvider {
     /// What the resolver looked at to build `index`, held to the graph's time on every call that the index serves.
     fn check_probed(&self, loaded: &Loaded, index: &Index, ctx: &CallContext<'_>) -> Result<(), HostError> {
         let mut stale = Vec::new();
-        self.ctime_rule(self.built(loaded), &index.probed, ctx, &mut stale)?;
+        self.ctime_rule(loaded.stamp.1, &index.probed, ctx, &mut stale)?;
         if stale.is_empty() {
             return Ok(());
         }

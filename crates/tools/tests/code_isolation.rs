@@ -3024,3 +3024,6 @@ fn r23_a_graph_edited_in_place_with_its_time_kept_is_read_again() {
     let err = call_in(&host, 60).unwrap_err();
     assert_eq!(err.fields["code"], "graph_invalid", "{err:?}");
 }
+
+#[path = "code_isolation/freshness.rs"]
+mod freshness;
