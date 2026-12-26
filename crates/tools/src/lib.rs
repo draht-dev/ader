@@ -6,6 +6,8 @@
 //! (see the `ader-sandbox` crate) unless `[sandbox] backend = "off"`.
 
 mod args;
+#[cfg(test)]
+mod budget_tests;
 mod catalog;
 mod deny;
 mod discovery;
