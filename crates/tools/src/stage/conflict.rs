@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 
 use ader_hooks::open_regular;
 use rustix::fs::{futimens, renameat_with, OFlags, RenameFlags, Timespec, Timestamps, CWD, UTIME_NOW};
+#[cfg(target_os = "linux")]
+use rustix::fs::{statx, AtFlags, StatxFlags};
 use rustix::io::Errno;
 
 use super::{Change, Kind, PrepareError, Stop, Ticker, ALL_MODE, CHUNK};
@@ -18,6 +20,8 @@ use crate::seen::lock_parent;
 type Time = (i64, i64);
 /// Device and inode.
 pub(super) type Id = (u64, u64);
+/// Which directory it is, and when it was made: the inode number of a removed one goes to the next new one.
+pub(super) type Dir = (Id, Option<Time>);
 /// Where somebody else was at work, and in a word what they did.
 pub(super) type Theirs = (PathBuf, String);
 
@@ -27,6 +31,29 @@ fn ctime(meta: &Metadata) -> Time {
 
 pub(super) fn id(meta: &Metadata) -> Id {
     (meta.dev(), meta.ino())
+}
+
+pub(super) fn which(path: &Path, meta: &Metadata) -> Dir {
+    (id(meta), born(path))
+}
+
+/// Not every file system knows this. `Metadata::created` does not work with musl, which releases are built with.
+#[cfg(target_os = "linux")]
+fn born(path: &Path) -> Option<Time> {
+    let meta = statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::BTIME).ok()?;
+    let known = meta.stx_mask & StatxFlags::BTIME.bits() != 0;
+    known.then_some((meta.stx_btime.tv_sec, meta.stx_btime.tv_nsec.into()))
+}
+
+/// Without bubblewrap there is nothing to put into a project.
+#[cfg(not(target_os = "linux"))]
+fn born(_: &Path) -> Option<Time> {
+    None
+}
+
+/// Whether nobody did anything to the file or directory between the two looks at it.
+pub(super) fn untouched(first: &Metadata, second: &Metadata) -> bool {
+    (id(first), ctime(first)) == (id(second), ctime(second))
 }
 
 /// What a write changes, but a rename does not.
@@ -184,7 +211,7 @@ impl<'a> Check<'a> {
             Kind::Mode(mode) => {
                 let now = live.mode() & ALL_MODE;
                 let before = self.before.listed.mode(path);
-                now != mode && before.map_or_else(|| self.newer(&live, since), |before| before != now)
+                now != mode && before.map_or_else(|| new || self.newer(&live, since), |before| before != now)
             }
             _ => {
                 if let (Some(ticker), false, true) = (first, new, live.is_dir()) {
@@ -293,8 +320,7 @@ impl<'a> Check<'a> {
     /// Moves what [`Self::put`] left at `at` to `trash`. False if somebody else has changed it since: then it stays.
     pub fn take_back(&mut self, at: &Path, trash: &Path, placed: &Metadata) -> io::Result<bool> {
         let live = fs::symlink_metadata(at)?;
-        // The `ctime` says little about a directory: the commit sets its mode later.
-        if written(&live) != written(placed) || !live.is_dir() && self.newer(&live, ctime(placed)) {
+        if written(&live) != written(placed) || self.newer(&live, ctime(placed)) {
             return Ok(false);
         }
         let unchanged = self.take_since(at, trash, &live, ctime(placed))?;
@@ -326,8 +352,7 @@ fn equal(change: &Change, at: &Path, live: &Metadata, ticker: &Ticker<'_>) -> Re
         }
         _ => false,
     };
-    let untouched = |now: Metadata| (id(&now), ctime(&now)) == (id(live), ctime(live));
-    Ok(same && fs::symlink_metadata(at).is_ok_and(untouched))
+    Ok(same && fs::symlink_metadata(at).is_ok_and(|now| untouched(live, &now)))
 }
 
 // Compare only a suspected conflict, in bounded space even for build output.

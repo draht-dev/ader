@@ -41,7 +41,7 @@ use rustix::io::Errno;
 use crate::gitconfig::{self, GitPaths};
 use crate::paths::Sandbox;
 use commit::Commit;
-use conflict::{Check, Place, Theirs};
+use conflict::{untouched, which, Check, Dir, Place, Theirs};
 
 /// Mode bits that survive: permissions and sticky, never set-id.
 const KEEP_MODE: u32 = 0o1777;
@@ -704,10 +704,10 @@ fn copy_data(
     Ok(())
 }
 
-/// Builds a copy of the directory tree `from` at the new directory `to`. The top directory
-/// stays 0700 (a directory can only be moved to another parent if it is writable); the caller
-/// sets its final mode after the move. `links` makes a pair of files that were linked in the
-/// program's tree a pair here.
+/// Builds a copy of the directory tree `from` at the new directory `to`. Its owner has all
+/// rights on the top directory, because a directory can only be moved to another parent if it
+/// is writable; the caller sets the final mode after the move. `links` makes a pair of files
+/// that were linked in the program's tree a pair here.
 fn prepare_tree(
     from: &Path,
     to: &Path,
@@ -733,10 +733,8 @@ fn prepare_tree(
             symlink(fs::read_link(&source)?, &target)?;
         }
     }
-    if !top {
-        fs::set_permissions(to, fs::Permissions::from_mode(fs::symlink_metadata(from)?.mode() & KEEP_MODE))?;
-    }
-    Ok(())
+    let mode = fs::symlink_metadata(from)?.mode() & KEEP_MODE | if top { 0o700 } else { 0 };
+    Ok(fs::set_permissions(to, fs::Permissions::from_mode(mode))?)
 }
 
 fn prepare_linked(
@@ -812,7 +810,8 @@ fn apply_with_sync(
     let mut check = Check::new(before);
     let taken =
         |theirs| ApplyError { theirs, ..ApplyError::clean("somebody else changed the project".into()) };
-    for home in homes {
+    let homes = homes.iter().filter(|home| changes.iter().any(|c| c.path.starts_with(&home.root)));
+    for home in homes.clone() {
         // In another place there may not even be room for the new content.
         if let Ok(Some(found)) = check.way(&home.root) {
             return Err(taken(vec![found]));
@@ -849,7 +848,7 @@ fn apply_with_sync(
     let ticker = Ticker::new(alive);
     let mut prepared: HashMap<usize, PathBuf> = HashMap::new();
     let mut links: HashMap<(u64, u64), PathBuf> = HashMap::new();
-    let mut modes: Vec<(&Path, fs::Metadata, u32)> = Vec::new();
+    let mut modes: Vec<(&Path, Dir, u32, u32)> = Vec::new();
     let mut theirs = Vec::new();
     let prepare = (|| -> Result<(), PrepareError> {
         if let Some(change) = changes.iter().find(|c| home_of(&c.path).is_none()) {
@@ -896,9 +895,12 @@ fn apply_with_sync(
                 }
                 way = dir.to_owned();
             }
-            match (check.look(change, &change.path, Some(&ticker))?, &change.kind) {
+            let path = &change.path;
+            match (check.look(change, path, Some(&ticker))?, &change.kind) {
                 (Place::Taken(found), _) => theirs.push(found),
-                (Place::There(live), Kind::Mode(mode)) => modes.push((&change.path, live, *mode)),
+                (Place::There(live), Kind::Mode(mode)) => {
+                    modes.push((path, which(path, &live), live.mode() & ALL_MODE, *mode));
+                }
                 _ => {}
             }
         }
@@ -928,12 +930,12 @@ fn apply_with_sync(
     modes.sort_by_key(|(path, ..)| (std::cmp::Reverse(depth(path)), *path));
     let (late, mut early): (Vec<_>, Vec<_>) = modes.into_iter().partition(|(.., mode)| mode & 0o700 != 0o700);
     early.reverse();
-    let mut final_modes: Vec<(&Path, fs::Metadata, u32)> = Vec::new();
+    let mut closed: Vec<(&Path, fs::Metadata, u32)> = Vec::new();
     let mut count = 0;
     let mut commit = Commit::new(check);
     let done = (|| -> io::Result<()> {
-        for (path, seen, mode) in &early {
-            at(path, commit.chmod(path, seen, *mode))?;
+        for &(path, dir, from, to) in &early {
+            at(path, commit.chmod(path, dir, from, to))?;
             count += 1;
         }
         for (i, change) in changes.iter().enumerate().filter(|(_, c)| !c.inside) {
@@ -949,25 +951,27 @@ fn apply_with_sync(
             let placed = at(&change.path, commit.replace(change, new, aside, trash))?;
             if let (Kind::Dir, Some(placed)) = (&change.kind, placed) {
                 let mode = fs::symlink_metadata(&change.upper)?.mode() & KEEP_MODE;
-                final_modes.push((&change.path, placed, mode));
+                if mode & 0o700 != 0o700 {
+                    closed.push((&change.path, placed, mode));
+                }
             }
             count += 1;
         }
-        for (path, seen, mode) in &late {
-            at(path, commit.chmod(path, seen, *mode))?;
+        for &(path, dir, from, to) in &late {
+            at(path, commit.chmod(path, dir, from, to))?;
             count += 1;
-        }
-        // A new directory is writable-to-us while it is filled; its real mode comes last. That is undone first,
-        // so that the directory can be moved out again.
-        final_modes.sort_by_key(|(p, ..)| std::cmp::Reverse(depth(p)));
-        for (path, placed, mode) in &final_modes {
-            at(path, commit.finish(path, placed, *mode))?;
         }
         Ok(())
     })();
     match done {
         Ok(()) => {
-            // The commit is done and stays so, whatever the cleanup says.
+            // The commit is done and stays so, whatever comes now.
+            for (path, placed, mode) in closed {
+                if fs::symlink_metadata(path).is_ok_and(|live| untouched(&placed, &live)) {
+                    // If this fails, only the owner can do more there than the program wanted.
+                    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+                }
+            }
             let retained =
                 stagings.iter().filter_map(|s| s.remove().map(|why| (s.real.clone(), why))).collect();
             Ok(Applied { count, retained })
