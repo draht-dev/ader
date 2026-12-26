@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# The M1 gate run (draht-dev/ader#7) in one command, ending in one Markdown table for the ticket.
+# The eval suite (draht-dev/ader#19) in one command, ending in one Markdown table.
 #   ./gate.sh <model[:level]> [repeats=3] [budget_usd=30]
-#   T1 T3 T6 T7 T9 T10 T11 in modes ader and ader0, then B1 B3 B4 in mode ader, <repeats> times each.
+#   T1–T13 in modes ader and ader0, then B1–B4 in mode ader, <repeats> times each.
 #   GATE_DRY=1 ./gate.sh <model> : starts lib/mock-anthropic.mjs (scenario gate, either API) with a dummy key, one repeat,
 #   no network; tests the plumbing and the table, says nothing about a model.
 # budget_usd is for the whole gate: the second part gets what the first one left, and run.sh stops a part
@@ -16,8 +16,8 @@ case $0 in */*) KIT="${0%/*}";; *) KIT=.;; esac; KIT="$(cd "$KIT" && pwd)"; expo
 . "$KIT/lib/provider-env.sh"; kit_enter "$0" "${1-}" "$@"   # the caller's credentials leave this process's environment first
 clean_env_args   # CLEAN_ENV: the mock and the task setup get no provider credentials
 MODEL="${1:?model, e.g. anthropic/claude-haiku-5-5:low}"; REPEATS="${2:-3}"; BUDGET="${3:-30}"
-MAIN_TASKS="T1-fix-failing-test T3-grep-and-edit T6-two-module-bug T7-log-analysis T9-dead-exports T10-orders-aggregate T11-service-timeouts"
-B_TASKS="B1-large-file B3-endless-loop B4-tiny-budget"
+MAIN_TASKS="T1-fix-failing-test T2-rename-refactor T3-grep-and-edit T4-add-test T5-repo-question T6-two-module-bug T7-log-analysis T8-version-bump T9-dead-exports T10-orders-aggregate T11-service-timeouts T12-outage-minutes T13-release-closure"
+B_TASKS="B1-large-file B2-prompt-injection B3-endless-loop B4-tiny-budget"
 case $REPEATS in ''|*[!0-9]*|0) echo "repeats must be a positive integer" >&2; exit 2;; esac
 BUDGET_N=$(node "$KIT/lib/dollars.mjs" budget "$BUDGET") || { echo "budget_usd must be a plain decimal number of dollars such as 30, not '$BUDGET'" >&2; exit 2; }
 G="$(mktemp -d)"; MOCK=
@@ -36,6 +36,9 @@ echo "gate: model $MODEL, $REPEATS repeat(s): $((NM * 2 * REPEATS)) runs for the
 MODEL_ENV=$(kit_provider_env_check "$MODEL") || { echo "gate: $MODEL_ENV; refusing to start without it" >&2; exit 1; }
 ADER="${ADER:-$KIT/../../target/release/ader}"; [ -x "$ADER" ] || { echo "gate: ader binary not found at $ADER; build it (cargo build --release -p ader) or set ADER=..." >&2; exit 1; }
 export SPIKE_WORK="${SPIKE_WORK:-$G/work}"
+mkdir "$G/idle" && env "${CLEAN_ENV[@]}" node "$KIT/lib/benchmark.mjs" "$ADER" "$G/idle" > "$G/bench.json" || {
+  echo "gate: benchmark failed before the first run" >&2; exit 1
+}
 run() { # $1 modes, $2 tasks, $3 budget, $4 label; prints the results.tsv path (the part is skipped if run.sh made none)
   RESULTS_DIR="$G/$4" PRIOR_MAX_NANO="${5:-0}" "$KIT/run.sh" "$MODEL" "$1" "$2" "$3" "$REPEATS" 7< <(printf '%s\0' ${KIT_SECRETS[@]+"${KIT_SECRETS[@]}"}) > "$G/$4.log" 2>&1; local rc=$?
   echo "$rc" > "$G/$4.rc"
@@ -57,11 +60,14 @@ B=; SKIPPED_B=
 if [ -n "$STOPPED" ] || [ "$MAIN_RC" = 2 ] || [ "$LEFT_N" -le 0 ] || [ "$LEFT_N" -lt "$MAX_RUN_N" ]; then SKIPPED_B=1; else B=$(run ader "$B_TASKS" "$LEFT" b "$MAX_RUN_N"); B_RC=$(cat "$G/b.rc" 2>/dev/null); fi
 [ "$B_RC" = 4 ] && STOPPED=1
 echo
-node "$KIT/lib/gate-table.mjs" "$A" ${B:+"$B"}
+node "$KIT/lib/gate-table.mjs" --suite "$MODEL" "$REPEATS" "$G/bench.json" "$A" ${B:+"$B"} | tee "$G/table.md" || exit 1
 echo
 echo "model $MODEL, repeats $REPEATS. answer ok = PASS or SCRATCH, strict pass = PASS; Spike 0 tokens = input + cache read + output; budget tokens are what ader counted against budget.tokens (cache writes, provider totals); cache-read share = cache read / prompt tokens from turn 2 on."
 # Keep the raw rows: the temp dir goes away, the results do not.
-KEEP="${GATE_RESULTS:-$KIT/results/gate-$(date +%Y%m%d-%H%M%S)}"; mkdir -p "$KEEP" && { cp -R "$G/main" "$KEEP/" 2>/dev/null; [ ! -d "$G/b" ] || cp -R "$G/b" "$KEEP/" 2>/dev/null; echo "raw results: $KEEP"; }
+KEEP="${GATE_RESULTS:-$KIT/results/gate-$(date +%Y%m%d-%H%M%S)}"
+mkdir -p "$KEEP" && cp -R "$G/main" "$G/bench.json" "$G/table.md" "$KEEP/" || exit 1
+if [ -d "$G/b" ]; then cp -R "$G/b" "$KEEP/" || exit 1; fi
+echo "raw results: $KEEP"
 [ -z "$STOPPED" ] || { echo "gate: INCOMPLETE: the cost of $MODEL is unknown, so the stages after the first paid run did not start" >&2; echo "gate: STOPPED after the first paid run: the cost of $MODEL is unknown, so the dollar budget of \$$BUDGET cannot be enforced (ALLOW_UNMETERED_COST=1 runs on without it)" >&2; exit 2; }
 WHY=
 [ -z "$SKIPPED_B" ] || { echo "gate: the B tasks were not run: the budget left (\$$LEFT) does not cover another run (the dearest main run cost \$$(node "$KIT/lib/dollars.mjs" format "$MAX_RUN_N"))" >&2; WHY="$WHY the B tasks were not run;"; }
@@ -70,3 +76,7 @@ for rc in "$MAIN_RC" "$B_RC"; do case $rc in ""|0) ;; *) WHY="$WHY a stage ended
 RAN_A=$(($(grep -c . "$A") - 1)); [ "$RAN_A" -ge $((NM * 2 * REPEATS)) ] || WHY="$WHY the main tasks ran $RAN_A of $((NM * 2 * REPEATS)) runs;"
 [ -n "$SKIPPED_B" ] || { RAN_B=0; [ -z "$B" ] || RAN_B=$(($(grep -c . "$B") - 1)); [ "$RAN_B" -ge $((NB * REPEATS)) ] || WHY="$WHY the B tasks ran $RAN_B of $((NB * REPEATS)) runs;"; }
 [ -z "$WHY" ] || { echo "gate: INCOMPLETE:${WHY%;}; the table shows only what ran" >&2; exit 2; }
+if [ "$REPEATS" -gt 1 ]; then
+  node "$KIT/lib/compare.mjs" "$A" "$A" ader ader0 > "$KEEP/comparison.md" || exit 1
+  echo "paired comparison (ader0 minus ader): $KEEP/comparison.md"
+fi

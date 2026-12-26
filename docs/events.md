@@ -32,7 +32,7 @@ answer streams), per script a `script_start`, its `host_call`s, a `script_end`, 
 | `events_truncated` | `script`, `last_seq` | The script made more than 10000 calls and reporting stopped: calls that finished after the last reported one are not reported as events (they are still enforced, and written to the audit log while it is available and below its own cap). `last_seq` is the `seq` of the last `host_call` event sent: a position in the event stream, not a cutoff in invocation order. Events come in completion order, so a call with a lower `seq` than `last_seq` may be among the unreported; the count is in `host_calls_dropped`. The audit log has those calls only while it is available and below its own size cap (after a `log_full` line it has no more), so it is not a guaranteed way to recover them. Sent once, right after the last `host_call` and before `host_calls_dropped`. |
 | `host_calls_dropped` | `script`, `count` | The script made more than 10000 calls; this many were not reported (they are still enforced, and in the audit log while it is available and below its cap). |
 | `script_end` | `index`, `ok`, `duration_ms`, `error` (first line, redacted, or null) | The script ended. |
-| `budget_exceeded` | `used`, `limit` | The token budget is used up; the task ends with exit code 3. |
+| `budget_exceeded` | `rule`, `used`, `limit` | A budget of the whole task is used up; the task ends with exit code 3. `rule` is `budget.tokens` (`used` and `limit` in tokens) or `budget.task_min` (in whole minutes). A budget for host calls does not end the task: the refused call is a `host_call` with `violation` `budget`. |
 | `warning` | `message` | A problem that does not stop the task (session log, audit log or cost log cannot be written; `.draht/router.json` has fields ader ignores). |
 | `final_answer` | `text` | The model's final answer (also for tasks that end in an error, if there is partial text). Not sent when empty or only whitespace. |
 | `error` | `message`, `exit_code` | The task failed (`exit_code` is the task's), or, in json mode, ader could not start (config error, missing credential, unknown provider, empty task) and `exit_code` is the process exit code. |
@@ -42,8 +42,12 @@ Notes:
 
 - `host_call` events of a script are written when the script ends, just before its
   `script_end`, in completion order: the call that finished first comes first. Calls a script
-  runs in parallel (`Promise.all`) can therefore appear out of invocation order; `seq` is the
-  invocation order: the order the script made its calls in, whatever order they ran or finished in. A call that is skipped (the script ended or was cancelled first) still used its number, so `seq` can skip numbers; it never repeats and never runs against script order. A call the engine refused because too many calls were waiting for an answer is numbered and
+  runs in parallel (`Promise.all`) can therefore appear out of invocation order. `seq` normally
+  follows the order in which the script made its calls. A skipped call still used its number,
+  so `seq` can have gaps but never repeats. There is one exception to invocation order. If a
+  host panics while numbering a refused call, the pipeline assigns a number when it records
+  the refusal. A later call may already have a lower number. The event and audit line still
+  agree. A call the engine refused because too many calls were waiting for an answer is numbered and
   reported like any refused call (`outcome` `error`, no `args`); only a call made after the script
   was already stopped, or one whose wait for room to be reported was ended by the time limit or
   a cancel, has no number. The audit log lists the same calls in the same order with
@@ -79,7 +83,7 @@ Notes:
 ## `--mode json`
 
 `ader --mode json -p "<task>"` runs one task like text mode, with the same flags and exit codes
-(0 done, 1 error, 2 usage or a project file that loosens the global one, 3 token budget
+(0 done, 1 error, 2 usage or a project file that loosens the global one, 3 token or time budget
 exceeded, 129 hangup, 130 cancelled), and writes the events above. stdout holds only events; the
 final answer is the `final_answer` event, not a bare text line.
 

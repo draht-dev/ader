@@ -1,9 +1,10 @@
 //! Hook pipeline and budgets around host functions. See draht-dev/ader#5.
 //!
-//! Every host call runs through [`Pipeline`]: policy, budget, the function, then redact,
-//! truncate and log. A function returns complete data or a typed [`Violation`] or error.
+//! Every host call runs through [`Pipeline`]: policy, budget, deny patterns, the function, then
+//! redact, truncate and log. A function returns complete data or a typed [`Violation`] or error.
 
 mod audit;
+mod budgets;
 mod pipeline;
 mod redact;
 mod state;
@@ -19,6 +20,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 pub use audit::{now_rfc3339, AuditEntry, AuditLog, Outcome};
+pub use budgets::{BudgetUse, Exhausted, Meter, Reservation, TaskBudgets, HINT_PERCENT};
 pub use pipeline::{
     truncate_field, truncate_field_until, Call, HostCall, Pipeline, Prepared, TruncateField, Until,
     MAX_PENDING_CALLS,
@@ -773,7 +775,7 @@ mod tests {
     #[test]
     fn audit_log_disabled_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let hooks = ader_config::Hooks { log: false, truncate_kb: 1, hint: true };
+        let hooks = ader_config::Hooks { log: false, truncate_kb: 1, ..ader_config::Config::default().hooks };
         let p = Pipeline::from_config(dir.path(), &hooks, Redactor::default());
         p.run(&call(&[]), || Ok(()), |()| Ok(()), |()| Ok(json!(1))).unwrap();
         assert!(!dir.path().join(".ader").exists());
@@ -782,7 +784,7 @@ mod tests {
     #[test]
     fn finished_calls_are_handed_out_once_redacted_and_capped() {
         let dir = tempfile::tempdir().unwrap();
-        let hooks = ader_config::Hooks { log: false, truncate_kb: 1, hint: true };
+        let hooks = ader_config::Hooks { log: false, truncate_kb: 1, ..ader_config::Config::default().hooks };
         let p = Pipeline::from_config(
             dir.path(),
             &hooks,

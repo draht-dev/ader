@@ -1,7 +1,9 @@
 //! `ader.toml`. Every key has a default, so ader runs without a file. See draht-dev/ader#1.
 
+mod deny;
 mod layer;
 mod roles;
+mod task_budget;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -10,11 +12,13 @@ use std::io::{ErrorKind, Read};
 use std::ops::Range;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use rustix::fs::OFlags;
 use rustix::io::Errno;
 use toml_edit::{Document, Item, TableLike};
 
+pub use deny::{CommandPattern, DenyPattern, DenyRule, PathPattern};
 pub use layer::global_config_file;
 pub use roles::{load_role, ModelChoice, RoleChain, ROUTER_FILE};
 
@@ -26,8 +30,17 @@ const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const SECTIONS: &[&str] = &["model", "allow", "budget", "hooks", "sandbox"];
 const MODEL_KEYS: &[&str] = &["use", "effort", "max_tokens"];
 const ALLOW_KEYS: &[&str] = &["read", "write", "exec"];
-const BUDGET_KEYS: &[&str] = &["max_file_kb", "script_s", "tokens", "declaration_tokens"];
-const HOOKS_KEYS: &[&str] = &["log", "truncate_kb", "hint"];
+const BUDGET_KEYS: &[&str] = &[
+    "max_file_kb",
+    "script_s",
+    "tokens",
+    "declaration_tokens",
+    "read_mb",
+    "write_mb",
+    "exec_max",
+    "task_min",
+];
+const HOOKS_KEYS: &[&str] = &["log", "truncate_kb", "hint", "deny"];
 const SANDBOX_KEYS: &[&str] = &["backend", "bwrap_path"];
 /// Valid values of `sandbox.backend`.
 pub const SANDBOX_BACKENDS: [&str; 4] = ["auto", "landlock", "bwrap", "off"];
@@ -40,15 +53,7 @@ const TRUNCATE_KB_LIMIT: u64 = 65_536;
 
 /// Keys that are on the roadmap. Rejected with a dedicated message so that a user who copies
 /// them from the plan is not told they are misspelled.
-const PLANNED_KEYS: &[&str] = &[
-    "allow.net",
-    "budget.read_mb",
-    "budget.write_mb",
-    "budget.exec_max",
-    "budget.task_min",
-    "budget.cost_usd",
-    "hooks.deny",
-];
+const PLANNED_KEYS: &[&str] = &["allow.net", "budget.cost_usd"];
 
 /// A problem in `ader.toml`, located by line and field where the parser can tell.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,6 +146,14 @@ pub struct Budget {
     pub tokens: u64,
     /// Estimated tokens for tool signatures in the prefix. Zero leaves just the index.
     pub declaration_tokens: usize,
+    /// Read with `fs.read` per task, in MB of 1,048,576 bytes.
+    pub read_mb: u64,
+    /// Written with `fs.write` per task, in MB of 1,048,576 bytes.
+    pub write_mb: u64,
+    /// Programs `exec` may start per task.
+    pub exec_max: u64,
+    /// `task_min`: how long a task may take, model and scripts together. `None`: no limit.
+    pub task_time: Option<Duration>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -152,6 +165,8 @@ pub struct Hooks {
     /// Add the "how to use codemode well" points to the tool description (draht-dev/ader#3).
     /// Off for the with/without comparison in the M1 gate (draht-dev/ader#7).
     pub hint: bool,
+    /// Paths `fs.*` never touches and command lines `exec` never starts, whatever `allow` says.
+    pub deny: Vec<DenyRule>,
 }
 
 /// OS sandbox for programs started by `exec` (draht-dev/ader#13).
@@ -180,8 +195,17 @@ impl Default for Config {
         Self {
             model: Model { use_: "anthropic/claude-haiku-5-5".into(), effort: None, max_tokens: 32_000 },
             allow: Allow { read: vec![".".into()], write: vec![".".into()], exec: Vec::new() },
-            budget: Budget { max_file_kb: 1024, script_s: 60, tokens: 200_000, declaration_tokens: 1200 },
-            hooks: Hooks { log: true, truncate_kb: 256, hint: true },
+            budget: Budget {
+                max_file_kb: 1024,
+                script_s: 60,
+                tokens: 200_000,
+                declaration_tokens: 1200,
+                read_mb: task_budget::READ_MB,
+                write_mb: task_budget::WRITE_MB,
+                exec_max: task_budget::EXEC_MAX,
+                task_time: None,
+            },
+            hooks: Hooks { log: true, truncate_kb: 256, hint: true, deny: Vec::new() },
             sandbox: Sandbox { backend: SandboxBackend::Auto, bwrap_path: None },
             floor: None,
             global_file: None,
@@ -263,6 +287,7 @@ impl Config {
              - max file size per read or write: {} KB\n\
              - max script run time: {} s\n\
              - token budget per task: {}\n\
+             {}\
              Anything else is denied.\n",
             list(&self.allow.read),
             list(&self.allow.write),
@@ -270,6 +295,7 @@ impl Config {
             self.budget.max_file_kb,
             self.budget.script_s,
             self.budget.tokens,
+            task_budget::prompt_lines(self),
         )
     }
 }
@@ -502,7 +528,7 @@ impl Source<'_> {
                     )
                 })?;
         }
-        Ok(())
+        self.task_budgets(table, out)
     }
 
     fn hooks(&self, table: &dyn TableLike, out: &mut Hooks) -> Result<(), ConfigError> {
@@ -514,6 +540,9 @@ impl Source<'_> {
         }
         if let Some(item) = table.get("hint") {
             out.hint = self.boolean(item, "hooks.hint")?;
+        }
+        if let Some(item) = table.get("deny") {
+            out.deny = self.deny(item, "hooks.deny")?;
         }
         Ok(())
     }
@@ -663,6 +692,14 @@ impl Source<'_> {
                     span,
                     Some(field),
                     format!("path {entry:?} must not be blank or contain \"\\\" or NUL"),
+                ));
+            }
+            // Only the star: `[id]` and `(group)` are common folder names.
+            if entry.contains('*') {
+                return Err(self.error(
+                    span,
+                    Some(field),
+                    format!("`{field}` takes paths, not patterns; `.` is the whole project"),
                 ));
             }
             let mut parts = Vec::new();

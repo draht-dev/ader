@@ -7,6 +7,7 @@ mod cost_log;
 mod prompt;
 mod route;
 mod session;
+mod task_budget;
 
 pub use agent::{Agent, Event, Exit, Report, Task};
 pub use prompt::{tool_description, Prefix, CODEMODE, HINT, SYSTEM, TOOL_NAME};

@@ -451,6 +451,10 @@ impl Pool<'_> {
     /// early on cancel or deadline, so the queue can be drained by skipping.
     fn wait_for_room(&self) {
         while self.outstanding.load(Ordering::SeqCst) >= self.max_pending_replies && !self.halted() {
+            #[cfg(test)]
+            if let Some(waiting) = ON_REPLY_WAIT.take() {
+                let _ = waiting.send(());
+            }
             thread::sleep(WAIT_FOR_ROOM);
         }
     }
@@ -575,6 +579,7 @@ fn refund_reply(outstanding: &AtomicUsize, bytes: usize) {
 thread_local! {
     // Makes the next worker spawns of this thread fail, in unit tests.
     static FAIL_SPAWNS: Cell<usize> = const { Cell::new(0) };
+    static ON_REPLY_WAIT: Cell<Option<mpsc::Sender<()>>> = const { Cell::new(None) };
     // Makes the next refusal reporter start of this thread fail.
     static FAIL_REPORTER: Cell<bool> = const { Cell::new(false) };
     // The most reply bytes the last run of this thread had outstanding at once, workers' and
@@ -1737,6 +1742,7 @@ fn eval_options(filename: &str) -> EvalOptions {
 
 #[cfg(test)]
 mod tests {
+    mod reply_budget;
     use super::*;
 
     #[test]

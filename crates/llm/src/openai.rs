@@ -8,7 +8,7 @@
 //! (OpenAI-style caching matches prefixes automatically; there are no breakpoints to place and
 //! nothing is padded to reach a cache threshold).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -100,11 +100,20 @@ impl OpenAi {
     /// `base_url` is the API root, such as `https://api.openai.com/v1`; the endpoint is
     /// `<base_url>/chat/completions`. It must not carry credentials (see `provider::select`).
     pub fn new(flavor: OpenAiFlavor, base_url: String, key: Option<String>) -> Self {
+        Self::with_agent(flavor, base_url, key, new_agent(true))
+    }
+
+    /// Connect directly to a local server without consulting the configured proxy.
+    pub fn new_without_proxy(flavor: OpenAiFlavor, base_url: String, key: Option<String>) -> Self {
+        Self::with_agent(flavor, base_url, key, new_agent(false))
+    }
+
+    fn with_agent(flavor: OpenAiFlavor, base_url: String, key: Option<String>, agent: ureq::Agent) -> Self {
         let base = base_url.trim_end_matches('/');
         // A blank key is no key, as for a variable that is set to nothing.
         let key = key.filter(|k| !k.trim().is_empty());
         Self {
-            agent: new_agent(),
+            agent,
             url: format!("{base}/chat/completions"),
             refused: key.as_deref().and_then(|k| ader_credentials::check_key("the API key", k).err()),
             secrets: key.as_deref().map(secret_forms).unwrap_or_default(),
@@ -122,7 +131,13 @@ impl OpenAi {
         self
     }
 
-    fn attempt(&self, body: &[u8], cancel: &AtomicBool, sink: &mut Sink<'_>) -> Result<Response, Failure> {
+    fn attempt(
+        &self,
+        body: &[u8],
+        tool: &str,
+        cancel: &AtomicBool,
+        sink: &mut Sink<'_>,
+    ) -> Result<Response, Failure> {
         let mut headers =
             vec![("content-type", "application/json".to_owned()), ("accept", "text/event-stream".to_owned())];
         if let Some(key) = &self.key {
@@ -133,7 +148,7 @@ impl OpenAi {
         let chunks = Chunks::open(call, cancel, &|status, raw, retry_after, complete, json_type| {
             http_error(status, raw, retry_after, complete, json_type, &secrets)
         })?;
-        read_stream(&chunks, cancel, sink, &self.ids).map_err(Failure::from)
+        read_stream(&chunks, cancel, sink, &self.ids, tool).map_err(Failure::from)
     }
 }
 
@@ -168,7 +183,7 @@ impl Provider for OpenAi {
         let mut sink = Sink { f: on_event, on_attempt, count: 0, answer_began: false };
         // A server can echo the request headers in an error body or an error event.
         with_retries(self.backoff, cancel, &mut sink, req.token_allowance, |sink| {
-            self.attempt(&body, cancel, sink)
+            self.attempt(&body, &req.tool.name, cancel, sink)
         })
         .map_err(|e| e.redact(&|text| redact_secrets(text, &error_secrets(&self.secrets))))
     }
@@ -365,9 +380,10 @@ fn read_stream(
     cancel: &AtomicBool,
     sink: &mut Sink<'_>,
     ids: &IdBook,
+    tool: &str,
 ) -> Result<Response, LlmError> {
     let mut parser = SseParser::default();
-    let mut acc = Accumulator::default();
+    let mut acc = Accumulator { tool: tool.to_owned(), ..Accumulator::default() };
     // Set when the stream has ended (`[DONE]`, or a last error event): the rest is read through the same parser,
     // whatever the read boundaries, but only within the tail's bound.
     let mut tail: Option<Tail> = None;
@@ -414,6 +430,9 @@ struct Accumulator {
     /// Where the arguments of the calls that carry neither id nor index stand: a name that arrives while
     /// one is still open continues it and is announced once.
     keyless: Scan,
+    /// LM Studio can stream the single advertised tool's name in pieces before its arguments.
+    tool: String,
+    name_prefixes: HashMap<u64, String>,
     announced: HashSet<(Option<u64>, Option<String>)>,
     /// Nonempty reasoning text arrived (DeepSeek's `reasoning_content`, OpenRouter's `reasoning`): output
     /// that bills, whose text is never kept.
@@ -757,6 +776,10 @@ impl Accumulator {
     /// Records one `tool_calls` entry as it came; which call it belongs to is decided at the end. No field is
     /// dropped on the way: one of the wrong type makes the turn malformed.
     fn fragment(&mut self, f: &Value, sink: &mut Sink<'_>) {
+        // An empty placeholder after finish carries no call. A key, even alone, still counts.
+        if self.finish.is_some() && f.as_object().is_some_and(Map::is_empty) {
+            return;
+        }
         if !f.is_object() {
             self.bad("a tool call that is not an object");
             return;
@@ -787,7 +810,7 @@ impl Accumulator {
                 None
             }
         };
-        let name = match function.and_then(|x| x.get("name")) {
+        let mut name = match function.and_then(|x| x.get("name")) {
             None | Some(Value::Null) => None,
             Some(Value::String(n)) => Some(n.clone()).filter(|n| !n.is_empty()),
             Some(_) => {
@@ -812,6 +835,20 @@ impl Accumulator {
             Some(_) => self.bad("a tool call whose type is not `function`"),
         }
         let extra = f.get("extra_content").filter(|e| !e.is_null()).cloned();
+        // Only a fixed index can identify a split name. Keep the fragments for id checks,
+        // but announce the name just once, when it exactly matches the offered function.
+        if let Some(i) = index.filter(|_| !self.announced.contains(&(index, None))) {
+            if let Some(mut prefix) = self.name_prefixes.remove(&i) {
+                prefix.push_str(name.as_deref().unwrap_or_default());
+                if !self.tool.starts_with(&prefix) || (!args.is_empty() && prefix != self.tool) {
+                    self.contradiction = Some("conflicting tool call name fragments".into());
+                }
+                name = Some(prefix);
+            }
+            if args.is_empty() && name.as_ref().is_some_and(|n| n != &self.tool && self.tool.starts_with(n)) {
+                self.name_prefixes.insert(i, name.take().unwrap());
+            }
+        }
         if let Some(name) = &name {
             let first = if index.is_some() || id.is_some() {
                 self.announced.insert((index, if index.is_some() { None } else { id.clone() }))
@@ -1229,12 +1266,20 @@ impl Normalized {
     }
 }
 
-/// The prompt and completion counts of a usage: as reported, or derived from `total_tokens` when one of them is
-/// missing. A part is derived only when the total covers the other one; a total that contradicts it leaves the part
-/// unknown, so the total itself is what the budget counts.
+/// The prompt and completion counts shared by validation and billing. Derive a missing part only
+/// when the total covers the other one. Otherwise the budget counts the total itself.
 fn derived_parts(u: &Value) -> (Option<u64>, Option<u64>) {
     let num = |v: Option<&Value>| v.and_then(Value::as_u64);
     match (num(u.get("prompt_tokens")), num(u.get("completion_tokens")), num(u.get("total_tokens"))) {
+        (Some(p), Some(c), Some(t)) => {
+            // Grok counts reasoning separately. Add it only when it explains the entire gap.
+            let reasoning = num(u.pointer("/completion_tokens_details/reasoning_tokens")).unwrap_or(0);
+            if reasoning > 0 && p.checked_add(c).and_then(|n| n.checked_add(reasoning)) == Some(t) {
+                (Some(p), Some(t - p))
+            } else {
+                (Some(p), Some(c))
+            }
+        }
         (Some(p), None, Some(t)) if t >= p => (Some(p), Some(t - p)),
         (None, Some(c), Some(t)) if t >= c => (Some(t - c), Some(c)),
         (p, c, _) => (p, c),
@@ -1259,10 +1304,11 @@ pub(crate) enum Charge {
 /// charged its `cost`.
 pub(crate) fn reported_charge(u: &Value) -> Charge {
     let money = |v: Option<&Value>| v.and_then(Value::as_f64).filter(|c| c.is_finite() && *c >= 0.0);
-    let Some(fee) = money(u.get("cost")) else { return Charge::Unreported };
+    let fee = money(u.get("cost"));
     if u.get("is_byok").and_then(Value::as_bool) != Some(true) {
-        return Charge::Known(fee);
+        return fee.map_or(Charge::Unreported, Charge::Known);
     }
+    let Some(fee) = fee else { return Charge::Unknown };
     let Some(details) = u.get("cost_details").filter(|d| d.is_object()) else { return Charge::Unknown };
     let parts = || {
         Some(
@@ -1284,7 +1330,7 @@ pub(crate) fn reported_charge(u: &Value) -> Charge {
 /// `prompt_tokens` includes the cached part (`prompt_tokens_details.cached_tokens`, or
 /// DeepSeek's `prompt_cache_hit_tokens`) and, on OpenRouter, the part written to the cache
 /// (`prompt_tokens_details.cache_write_tokens`). `input` is what is left, the uncached prompt,
-/// like Anthropic's `input_tokens`. `completion_tokens` already includes reasoning tokens.
+/// like Anthropic's `input_tokens`. `completion_tokens` usually includes reasoning tokens (see `derived_parts`).
 /// A server that sends `total_tokens` and only one of the two parts gets the other derived
 /// from it. OpenAI reports no cache writes, so `cache_write` stays unknown there. A missing
 /// field is unknown, never 0. Input and output are tracked separately.
@@ -1297,7 +1343,13 @@ pub(crate) fn normalize_usage(u: &Value) -> Normalized {
         .into_iter()
         .flatten()
         .max();
-    let (prompt, completion) = derived_parts(u);
+    // The prompt is fixed before generation. If the native total exceeds both parts
+    // together, the completion may be stale or omit thinking tokens. Keep the prompt
+    // and its cache breakdown. A deferred-tools floor spans several turns.
+    let (prompt, completion) = match (derived_parts(u), num(u.get("total_tokens"))) {
+        ((Some(p), Some(c)), Some(t)) if p.saturating_add(c) < t => (Some(p), None),
+        (parts, _) => parts,
+    };
     let read =
         num(details.and_then(|d| d.get("cached_tokens"))).or_else(|| num(u.get("prompt_cache_hit_tokens")));
     let write = num(details.and_then(|d| d.get("cache_write_tokens")))

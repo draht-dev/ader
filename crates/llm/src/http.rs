@@ -23,7 +23,7 @@ pub(crate) const MAX_RETRY_AFTER_SECS: f64 = 86_400.0;
 /// How often a blocked wait looks at the cancel flag.
 pub(crate) const CANCEL_POLL: Duration = Duration::from_millis(25);
 
-pub(crate) fn new_agent() -> ureq::Agent {
+pub(crate) fn new_agent(detect_proxy: bool) -> ureq::Agent {
     // rustls deprecates the ring provider only for lacking post-quantum key exchange;
     // classical X25519/P-256 is what we can offer without aws-lc.
     #[allow(deprecated)]
@@ -39,7 +39,7 @@ pub(crate) fn new_agent() -> ureq::Agent {
         // A peer that accepts the connection and stops reading would hold the request thread (and its
         // body) in the write for ever: a cancel cannot reach a blocked write.
         .timeout_send_body(Some(Duration::from_secs(120)))
-        .proxy(proxy_from(&ader_credentials::var))
+        .proxy(if detect_proxy { proxy_from(&ader_credentials::var) } else { None })
         .build()
         .new_agent()
 }

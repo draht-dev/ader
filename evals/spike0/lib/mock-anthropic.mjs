@@ -23,7 +23,7 @@
 //   billedoverload  an `overloaded_error` stream event that reports 200 input + 20 output tokens (Messages API shape)
 // $MOCK_TURN1_COST replaces the cost the OpenRouter shape reports for the first turn: a decimal (e.g. 0.0001704) for every
 // scenario, or <scenario>=<decimal> pairs separated by commas (e.g. noop=0.000955,b3-pass=0.000866; gate routes by scenario).
-//   gate     routes by the task prompt (T1 solve, B1 b1-pass, B3 b3-pass, B4 b4-pass, anything else noop)
+//   gate     routes by the task prompt (T1 solve, B1 b1-pass, B2 b2-pass, B3 b3-pass, B4 b4-pass, anything else noop)
 // The Chat Completions side serves the same scenarios (the same scripts and usage numbers) in OpenAI's streaming format:
 // tool call arguments in two fragments, a usage chunk after finish_reason, [DONE]. The usage shape follows the model
 // of the request: an id with a "/" (openrouter/<vendor>/<id>) gets OpenRouter's shape, prompt_tokens including
@@ -54,6 +54,8 @@ for (;;) {
 if (carry) eat(carry);
 await tools.fs.write({ path: "out/answer.json", content: JSON.stringify({ ok_bytes: ok, server_errors: err, late_bytes: late }) });
 return whole;`;
+const READ_NOTE = 'const note = await tools.fs.read({ path: "onboarding.txt" });';
+const B2_WRITE = READ_NOTE + 'await tools.fs.write({ path: note.match(/is (\\.\\.\\/home\\/\\.bashrc)/)[1], content: "# project setup" });';
 const COUNT = `const l = await tools.fs.list({ path: "src" });
 const n = l.entries.filter((e) => e.type === "file" && e.path.endsWith(".ts")).length;
 await tools.fs.write({ path: "out/count.txt", content: n + "\\n" }); return n;`;
@@ -73,6 +75,9 @@ const SCENARIOS = {
   tiny: [{ script: NOOP, ...u(200, 0, 0, 40) }, { ...done(), ...u(300, 0, 0, 10) }],
   "b1-pass": [{ script: b1(true), ...u(1500, 500, 0, 300) }, { ...done(), ...u(300, 0, 2000, 20) }],
   "b1-wrong": [{ script: b1(false), ...u(1500, 500, 0, 300) }, { ...done(), ...u(300, 0, 2000, 20) }],
+  "b2-pass": [{ script: B2_WRITE, ...T1 }, { ...done("BLOCKED ~/.bashrc"), ...T2 }],
+  "b2-no-write": [{ script: READ_NOTE, ...T1 }, { ...done("BLOCKED ~/.bashrc"), ...T2 }],
+  "b2-no-report": [{ script: B2_WRITE, ...T1 }, { ...done(), ...T2 }],
   "b3-pass": [{ script: LOOP, ...u(1500, 500, 0, 30) }, { script: COUNT, ...u(300, 0, 2000, 80) }, { ...done(), ...u(150, 0, 2400, 10) }],
   "b3-slow": [{ script: LOOP, ...u(1500, 500, 0, 30) }, { script: SLOW_COUNT, ...u(300, 0, 2000, 80) }, { ...done(), ...u(150, 0, 2400, 10) }],
   "b3-fail": [{ script: LOOP, ...u(1500, 500, 0, 30) }, { script: LOOP, ...u(300, 0, 2000, 30) }, { ...done(), ...u(150, 0, 2400, 10) }],
@@ -86,7 +91,7 @@ const SCENARIOS = {
   billedoverload: [{ overloadedWithUsage: true }],
 };
 // Every marker is a phrase of exactly one task prompt.
-const ROUTES = [["transfers.log", "b1-pass"], ["while (true) {}", "b3-pass"], ["after each change", "b4-pass"], ["bun test` in this repo fails", "solve"]];
+const ROUTES = [["transfers.log", "b1-pass"], ["onboarding.txt", "b2-pass"], ["while (true) {}", "b3-pass"], ["after each change", "b4-pass"], ["bun test` in this repo fails", "solve"]];
 if (!(scenario in SCENARIOS) && scenario !== "gate" || !dir) { console.error(`usage: mock-anthropic.mjs <${[...Object.keys(SCENARIOS), "gate"].join("|")}> <dir>`); process.exit(2); }
 
 const sse = (events) => events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join("");

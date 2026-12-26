@@ -1,11 +1,11 @@
 //! Git configuration that can make `git` run programs from the project, so that the files and
 //! directories it names can be protected from scripts.
 //!
-//! Everything is a bounded text parse; git itself is never run. Read on every path check, so a
-//! change by the user takes effect at once.
+//! Git itself is never run. Discovery indexes directories once per task. Read their settings again
+//! on each change so a user edit takes effect on the next call.
 //!
-//! Followed, for the project root and for every nested repository or submodule above the
-//! target of a call: `.git/config`; a `.git` file (`gitdir: <path>`, worktrees and submodules) and the
+//! Followed, for the project and every repository or submodule under it or an allowed root:
+//! `.git/config`; a `.git` file (`gitdir: <path>`, worktrees and submodules) and the
 //! `commondir` of that git directory with the config files there; the user's global config
 //! (`$GIT_CONFIG_GLOBAL`, else `$XDG_CONFIG_HOME/git/config` or `~/.config/git/config`, and
 //! `~/.gitconfig`); `include.path` entries, one level deep, relative to the including file.
@@ -18,123 +18,246 @@
 
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use ader_hooks::open_regular;
+use ader_hooks::{open_regular, Violation, ViolationKind};
 
-use crate::paths::Sandbox;
+use crate::paths::{git_lookup, Relocation, Sandbox};
 
-/// A git config file larger than this is read only up to here.
-const MAX_CONFIG_BYTES: u64 = 1 << 20;
+/// A larger config file makes the search incomplete. A hook setting may follow the limit.
+const MAX_CONFIG_BYTES: u64 = 16 << 20;
 
-/// What scripts must not change, all inside the project.
+/// The repository search shares the native sandbox's default bound.
+pub const SCAN_ENTRIES: usize = 1_000_000;
+
+/// What scripts must not change.
 #[derive(Debug, Default, Clone)]
 pub struct GitPaths {
     /// Hooks directories and the directories that matter next to them: protected with
     /// everything below them.
     pub dirs: Vec<PathBuf>,
-    /// Config files that are included from a git config.
+    /// Included files and each symbolic link on a lookup path (the link itself).
     pub files: Vec<PathBuf>,
+    /// What stopped parsing. Partial results must never authorize a change.
+    pub incomplete: Option<&'static str>,
 }
 
 impl GitPaths {
+    pub fn extend(&mut self, other: Self) {
+        self.dirs.extend(other.dirs);
+        self.files.extend(other.files);
+        self.incomplete = self.incomplete.or(other.incomplete);
+    }
+
     /// Whether a write, removal or rename at `path` touches one of them: the path itself, what
     /// is below a directory, or a directory above (moving it away would free the name).
     pub fn touches(&self, path: &Path) -> bool {
         let related = |p: &PathBuf| path.starts_with(p) || p.starts_with(path);
-        self.dirs.iter().any(related) || self.files.iter().any(related)
+        self.incomplete.is_some() || self.dirs.iter().any(related) || self.files.iter().any(related)
     }
 }
 
-/// Protected paths for a write, removal or rename at `target`: those of the project root's
-/// repository and of every nested repository or submodule on the way from `target` up to the
-/// root (the nearest `.git` file or directory of each ancestor level), since `git` run there
-/// uses that repository's own hooks. Cost: one `stat` per ancestor level, and for a level that
-/// is a repository the reads of its `.git` file, `commondir`, up to three config files and the
-/// files they include, each at most [`MAX_CONFIG_BYTES`]; the global configs are read once.
+/// Keep the owner of each set of paths for fs.rename. An ancestor of a repository can move
+/// with the repository intact, but a hooks directory named by a different repository cannot.
+#[derive(Default)]
+pub struct Repositories(Vec<(PathBuf, GitPaths)>);
+
+impl Repositories {
+    pub fn touches(&self, path: &Path) -> bool {
+        self.0.iter().any(|(repo, paths)| !repo.starts_with(path) && paths.touches(path))
+    }
+
+    pub fn into_paths(self) -> GitPaths {
+        let mut all = GitPaths::default();
+        for (_, paths) in self.0 {
+            all.extend(paths);
+        }
+        all
+    }
+}
+
+pub(crate) fn refused(why: &str) -> Violation {
+    Violation {
+        kind: ViolationKind::Policy,
+        rule: "sandbox".into(),
+        limit: None,
+        used: None,
+        message: format!("cannot finish searching for Git repositories ({why})"),
+        hint: "Check directory permissions and the size of the project and allowed roots.".into(),
+    }
+}
+
+/// Read the known repositories and also check the ancestors of the actual targets. A user
+/// can have added a repository there since the search, or the search may have hit its limit.
+pub fn indexed(
+    sb: &Sandbox,
+    targets: &[&Path],
+    moved: Option<Relocation<'_>>,
+) -> Result<Repositories, Violation> {
+    let mut found = Repositories::default();
+    if sb.write_roots().is_empty() {
+        return Ok(found);
+    }
+    let mut dirs = sb.git.directories();
+    dirs.insert(sb.root().to_owned());
+    for path in targets {
+        dirs.extend(
+            path.ancestors()
+                .skip(1)
+                .take_while(|p| p.starts_with(sb.root()) || sb.write_roots().iter().any(|r| p.starts_with(r)))
+                .map(Path::to_owned),
+        );
+    }
+    let env = |name: &str| std::env::var_os(name);
+    let global = global_settings(sb, &env);
+    for dir in dirs {
+        let mut paths = GitPaths::default();
+        if dir == sb.root() {
+            paths.files.extend(global.files.iter().cloned());
+        }
+        let moving = moved.filter(|m| dir.starts_with(m.from));
+        if repo_paths(sb, &dir, &global, &env, &mut paths, moving) {
+            return Err(Violation {
+                kind: ViolationKind::Policy,
+                rule: "protected".into(),
+                limit: None,
+                used: None,
+                message: "fs.rename would change an external path named by a Git repository".into(),
+                hint: "Keep the repository's hooks, includes and Git directory together or move it by hand."
+                    .into(),
+            });
+        }
+        if let Some(why) = paths.incomplete {
+            return Err(refused(why));
+        }
+        if !paths.dirs.is_empty() || !paths.files.is_empty() {
+            found.0.push((dir, paths));
+        }
+    }
+    Ok(found)
+}
+
+fn global_settings(sb: &Sandbox, env: &dyn Fn(&str) -> Option<OsString>) -> Settings<'static> {
+    let mut global = Settings::default();
+    for config in global_configs(env) {
+        scan_config(sb, &config, env, &mut global);
+    }
+    global
+}
+
+/// One repository found during the sandbox's own walk, possibly outside the project root.
+pub fn repository(sb: &Sandbox, repo: &Path) -> GitPaths {
+    let env = |name: &str| std::env::var_os(name);
+    let mut found = GitPaths::default();
+    repo_paths(sb, repo, &global_settings(sb, &env), &env, &mut found, None);
+    found
+}
+
+/// Supplement a sandbox scan with the settings on the way up from a write root or staged
+/// change. These checks do not repeat the search for sibling repositories.
 pub fn collect_for(sb: &Sandbox, target: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> GitPaths {
     let root = sb.root();
     let mut found = GitPaths::default();
 
     // The user's global config applies to every repository.
-    let mut global = Settings::default();
-    for config in global_configs(env) {
-        scan_config(sb, &config, env, &mut global);
-    }
+    let global = global_settings(sb, env);
     found.files.extend(global.files.iter().cloned());
 
     let nested = target.ancestors().skip(1).take_while(|a| *a != root && a.starts_with(root));
     for repo in std::iter::once(root).chain(nested) {
-        repo_paths(sb, repo, repo == root, &global, env, &mut found);
+        repo_paths(sb, repo, &global, env, &mut found, None);
     }
     found
 }
 
-/// `core.hooksPath` values (as written) and included files inside the project.
+/// `core.hooksPath` values (as written) and included files.
 #[derive(Default)]
-struct Settings {
+struct Settings<'a> {
+    moved: Option<Relocation<'a>>,
+    changed_external: bool,
     hooks: Vec<String>,
     files: Vec<PathBuf>,
+    incomplete: Option<&'static str>,
+}
+
+/// A symlink in an allowlist can resolve to a write root outside the project. Its hooks may
+/// lie at, above or below that root.
+fn relevant(sb: &Sandbox, path: &Path) -> bool {
+    sb.write_roots().iter().any(|r| path.starts_with(r) || r.starts_with(path))
 }
 
 /// Adds what the repository at `repo` protects. The root always counts (the global config
 /// applies even without a `.git`); a nested level only if it has a `.git`.
+/// Returns whether a proposed move would change any path outside the moved directory.
 fn repo_paths(
     sb: &Sandbox,
     repo: &Path,
-    is_root: bool,
     global: &Settings,
     env: &dyn Fn(&str) -> Option<OsString>,
     found: &mut GitPaths,
-) {
-    let root = sb.root();
+    moved: Option<Relocation<'_>>,
+) -> bool {
     let dot_git = repo.join(".git");
+    let mut local = Settings { moved, ..Settings::default() };
     let git_dir = match fs::metadata(&dot_git) {
         Ok(meta) if meta.is_dir() => Some(dot_git),
-        Ok(meta) if meta.is_file() => read_text(&dot_git)
+        Ok(meta) if meta.is_file() => local
+            .read_text(&dot_git)
             .as_deref()
             .and_then(gitdir_line)
-            .and_then(|line| resolve_in(sb, repo, &line, env)),
+            .and_then(|line| local.resolve(sb, repo, &line, env)),
         Ok(_) => None,
-        Err(_) if is_root => None,
-        Err(_) => return,
+        Err(_) if repo == sb.root() => None,
+        Err(_) => return false,
     };
-    let mut local = Settings::default();
     if let Some(dir) = git_dir {
-        let common = read_text(&dir.join("commondir"))
+        let common = local
+            .read_text(&dir.join("commondir"))
             .and_then(|text| text.lines().next().map(|l| l.trim().to_owned()))
             .filter(|line| !line.is_empty())
-            .and_then(|line| resolve_in(sb, &dir, &line, env))
+            .and_then(|line| local.resolve(sb, &dir, &line, env))
             .unwrap_or_else(|| dir.clone());
-        for config in [common.join("config"), dir.join("config"), dir.join("config.worktree")] {
+        if common != dir {
+            scan_config(sb, &common.join("config"), env, &mut local);
+        }
+        for config in [dir.join("config"), dir.join("config.worktree")] {
             scan_config(sb, &config, env, &mut local);
         }
-        found.dirs.extend([dir, common].into_iter().filter(|d| d.starts_with(root)));
+        if common != dir && relevant(sb, &common) {
+            found.dirs.push(common);
+        }
+        if relevant(sb, &dir) {
+            found.dirs.push(dir);
+        }
     }
-    found.files.extend(local.files);
-
-    let values = local.hooks.iter().chain(&global.hooks);
-    for dir in values.filter_map(|v| resolve_in(sb, repo, v, env)).filter(|d| d.starts_with(root)) {
+    found.incomplete = found.incomplete.or(global.incomplete).or(local.incomplete);
+    let hooks = std::mem::take(&mut local.hooks);
+    for value in hooks.iter().chain(&global.hooks) {
+        let Some(dir) = local.resolve(sb, repo, value, env) else { continue };
         // husky keeps the hooks in `_` as stubs that run the scripts one level up.
         let parent = dir.parent().filter(|p| dir.file_name().is_some_and(|n| n == "_") && *p != repo);
-        found.dirs.extend(parent.map(Path::to_path_buf));
-        found.dirs.push(dir);
+        found.dirs.extend(parent.filter(|p| relevant(sb, p)).map(Path::to_path_buf));
+        if relevant(sb, &dir) {
+            found.dirs.push(dir);
+        }
     }
+    found.files.extend(local.files);
+    local.changed_external
 }
 
 /// Reads one config file: its hooks path, and the files it includes (one level deep: their own
 /// includes are not followed) with their hooks paths.
 fn scan_config(sb: &Sandbox, config: &Path, env: &dyn Fn(&str) -> Option<OsString>, out: &mut Settings) {
-    let Some(text) = read_text(config) else { return };
+    let Some(text) = out.read_text(config) else { return };
     out.hooks.extend(hooks_path_setting(&text));
     let base = config.parent().unwrap_or(sb.root());
     for include in include_paths(&text) {
-        let Some(target) = resolve_in(sb, base, &include, env) else { continue };
-        if let Some(text) = read_text(&target) {
+        let Some(target) = out.resolve(sb, base, &include, env) else { continue };
+        if let Some(text) = out.read_text(&target) {
             out.hooks.extend(hooks_path_setting(&text));
         }
-        if target.starts_with(sb.root()) {
+        if relevant(sb, &target) {
             out.files.push(target);
         }
     }
@@ -151,29 +274,63 @@ fn global_configs(env: &dyn Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     xdg.map(|x| x.join("git/config")).into_iter().chain(home.map(|h| h.join(".gitconfig"))).collect()
 }
 
-/// Absolute path of a path named inside a config file: `~/` is the home directory, relative
-/// paths are relative to `base`, symlinks are resolved like for every script path.
-fn resolve_in(
-    sb: &Sandbox,
-    base: &Path,
-    value: &str,
-    env: &dyn Fn(&str) -> Option<OsString>,
-) -> Option<PathBuf> {
-    let expanded = match value.strip_prefix("~/") {
-        Some(rest) => PathBuf::from(env("HOME").filter(|h| !h.is_empty())?).join(rest),
-        None => PathBuf::from(value),
-    };
-    let absolute = if expanded.is_absolute() { expanded } else { base.join(expanded) };
-    sb.resolve(absolute.to_str()?, true).ok()
-}
+impl Settings<'_> {
+    /// Compare the same setting at both locations before filtering to writable paths. Relative
+    /// links within a moved tree travel too. A target that travels inside the tree is safe.
+    fn resolve(
+        &mut self,
+        sb: &Sandbox,
+        base: &Path,
+        value: &str,
+        env: &dyn Fn(&str) -> Option<OsString>,
+    ) -> Option<PathBuf> {
+        let expanded = match value.strip_prefix("~/") {
+            Some(rest) => PathBuf::from(env("HOME").filter(|h| !h.is_empty())?).join(rest),
+            None => PathBuf::from(value),
+        };
+        let mut links = Vec::new();
+        let target = git_lookup(&sb.root().join(base).join(&expanded), None, &mut links).ok();
+        self.files.extend(links.into_iter().filter(|p| relevant(sb, p)));
+        if let Some(m) = self.moved {
+            let after = git_lookup(&m.destination(base).join(&expanded), Some(m), &mut Vec::new()).ok();
+            // Even an unchanged absolute name can become external if it stays behind.
+            let old_external = target.as_ref().filter(|p| !p.starts_with(m.from));
+            let new_external = after.as_ref().filter(|p| !p.starts_with(m.to));
+            self.changed_external |= old_external != new_external;
+        }
+        target
+    }
 
-/// Reads a config-like file without blocking on a FIFO and without following a final symlink;
-/// at most [`MAX_CONFIG_BYTES`]. `None` when it is missing, not a regular file or unreadable.
-fn read_text(path: &Path) -> Option<String> {
-    let file = open_regular(OpenOptions::new().read(true), path).ok()?;
-    let mut bytes = Vec::new();
-    file.take(MAX_CONFIG_BYTES).read_to_end(&mut bytes).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    /// Missing and non-regular files (including FIFOs and final symlinks) are skipped as before.
+    /// Refuse a partial read instead of treating it as the entire configuration.
+    fn read_text(&mut self, path: &Path) -> Option<String> {
+        let file = match open_regular(OpenOptions::new().read(true), path) {
+            Ok(file) => file,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                return None
+            }
+            Err(_) if fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) => return None,
+            Err(_) => {
+                self.incomplete = Some("cannot open a Git configuration file");
+                return None;
+            }
+        };
+        let mut bytes = Vec::new();
+        if file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes).is_err() {
+            self.incomplete = Some("cannot read a Git configuration file");
+            return None;
+        }
+        if bytes.len() as u64 > MAX_CONFIG_BYTES {
+            self.incomplete = Some("Git configuration file exceeds 16 MiB");
+            return None;
+        }
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
 }
 
 fn gitdir_line(text: &str) -> Option<String> {

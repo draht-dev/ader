@@ -226,7 +226,10 @@ fn progress(event: &Event) {
                 one_line(error.as_deref().unwrap_or("unknown error"), MAX_ERROR_LINE_CHARS)
             ));
         }
-        Event::BudgetExceeded { used, limit } => {
+        Event::BudgetExceeded { rule: "budget.task_min", used, limit } => {
+            say(format_args!("ader: time budget used up ({used} of {limit} min)"));
+        }
+        Event::BudgetExceeded { used, limit, .. } => {
             say(format_args!("ader: token budget exceeded ({used} of {limit} tokens)"));
         }
         Event::SessionError(message) => say(format_args!("ader: warning: {message}")),
