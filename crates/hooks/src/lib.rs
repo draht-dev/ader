@@ -1,9 +1,10 @@
 //! Hook pipeline and budgets around host functions. See draht-dev/ader#5.
 //!
-//! Every host call runs through [`Pipeline`]: policy, budget, the function, then redact,
-//! truncate and log. A function returns complete data or a typed [`Violation`] or error.
+//! Every host call runs through [`Pipeline`]: policy, budget, deny patterns, the function, then
+//! redact, truncate and log. A function returns complete data or a typed [`Violation`] or error.
 
 mod audit;
+mod budgets;
 mod pipeline;
 mod redact;
 mod state;
@@ -18,6 +19,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 pub use audit::{now_rfc3339, AuditEntry, AuditLog, Outcome};
+pub use budgets::{BudgetUse, Exhausted, Meter, Reservation, TaskBudgets, HINT_PERCENT};
 pub use pipeline::{
     truncate_field, truncate_field_until, Call, HostCall, Pipeline, Prepared, TruncateField, Until,
     MAX_PENDING_CALLS,

@@ -7,6 +7,7 @@
 
 mod args;
 mod catalog;
+mod deny;
 mod discovery;
 mod exec;
 mod fs;
@@ -38,10 +39,11 @@ use std::time::Instant;
 use ader_config::Config;
 use ader_engine::{CallContext, Host, HostError};
 pub use ader_hooks::TruncateField;
-use ader_hooks::{Call, HostCall, Pipeline, Prepared, Redactor, TaskSpills, Until};
+use ader_hooks::{BudgetUse, Call, HostCall, Pipeline, Prepared, Redactor, TaskBudgets, TaskSpills, Until};
 use serde_json::Value;
 
 use crate::args::Spec;
+use crate::deny::Deny;
 use crate::discovery::fit_answer;
 use crate::exec::{ExecEnv, Program};
 use crate::fs::FileLimit;
@@ -133,6 +135,8 @@ pub struct ToolHost {
     sandbox: Sandbox,
     pipeline: Pipeline,
     limit: FileLimit,
+    budgets: TaskBudgets,
+    deny: Deny,
     programs: Vec<Program>,
     confinement: SandboxRuntime,
     exec_allowed: bool,
@@ -197,6 +201,8 @@ impl ToolHost {
             sandbox,
             pipeline,
             limit: FileLimit { kb: config.budget.max_file_kb },
+            budgets: TaskBudgets::new(&config.budget),
+            deny: Deny::new(&config.hooks.deny),
             programs,
             catalog,
             disabled: Mutex::new(BTreeSet::new()),
@@ -318,6 +324,11 @@ impl ToolHost {
     /// The host calls finished since the last call, and how many more were not kept.
     pub fn take_calls(&self) -> (Vec<HostCall>, u64) {
         self.pipeline.take_calls()
+    }
+
+    /// What the calls so far used of `read_mb`, `write_mb` and `exec_max`.
+    pub fn budget_usage(&self) -> [BudgetUse; 3] {
+        self.budgets.usage()
     }
 
     /// The lock every host call holds from its policy check to its end: exclusive for
@@ -551,24 +562,28 @@ impl ToolHost {
 }
 
 impl ToolHost {
-    /// The pipeline, with a last look at cancel and deadline between the budget and the body: the
-    /// body is the side effect, and policy or budget may have taken long enough for either to
-    /// have come.
-    fn run<P>(
+    /// The pipeline with the deny patterns after the budget, and with a last look at cancel and
+    /// deadline before the body: the body is the side effect, and the checks may have taken long
+    /// enough for either to have come. What `budget` holds goes to the body, or back to the budget
+    /// when the call ends before it.
+    fn run<P, R>(
         &self,
         ctx: &CallContext<'_>,
-        function: &str,
         call: &Call<'_>,
         policy: impl FnOnce() -> Result<P, HostError>,
-        budget: impl FnOnce(&P) -> Result<(), HostError>,
-        body: impl FnOnce(P) -> Result<Value, HostError>,
+        budget: impl FnOnce(&P) -> Result<R, HostError>,
+        deny: impl FnOnce(&P) -> Result<(), HostError>,
+        body: impl FnOnce(P, R) -> Result<Value, HostError>,
     ) -> Result<Value, HostError> {
+        let function = call.function;
+        let held = RefCell::new(None);
         self.pipeline.run_numbered(
             ctx.seq,
             call,
             policy,
             |p| {
-                budget(p)?;
+                *held.borrow_mut() = Some(budget(p)?);
+                deny(p)?;
                 #[cfg(test)]
                 if let Some(hook) = &*self.after_budget.lock().unwrap_or_else(|e| e.into_inner()) {
                     hook();
@@ -579,7 +594,10 @@ impl ToolHost {
                 if let Some(why) = lock_refusal(ctx) {
                     return Err(not_started(function, why));
                 }
-                body(p)
+                match held.take() {
+                    Some(held) => body(p, held),
+                    None => Err(HostError::new(format!("`{function}` has no budget"))),
+                }
             },
         )
     }
@@ -590,7 +608,8 @@ impl ToolHost {
 
     fn dispatch(&self, function: &str, args: Value, ctx: &CallContext<'_>) -> Result<Value, HostError> {
         let sb = &self.sandbox;
-        let limit = self.limit;
+        let (limit, budgets, deny) = (self.limit, &self.budgets, &self.deny);
+        let raw = |name: &str| args.get(name).and_then(Value::as_str).unwrap_or(".");
         let call = |spec: &Spec, truncate| Call {
             function,
             log_args: args::log_args(spec, &args, self.pipeline.redactor()),
@@ -599,43 +618,46 @@ impl ToolHost {
         match function {
             "fs.read" => self.run(
                 ctx,
-                function,
                 &call(&fs::READ, &[]),
                 || fs::read_policy(sb, &args),
-                |r| fs::read_budget(limit, r),
-                |r| fs::read_body(limit, self.pipeline.redactor(), r),
+                |r| fs::read_budget(limit, &budgets.read, r),
+                |r| deny.path(sb, raw("path"), &r.path),
+                |r, held| fs::read_body(limit, self.pipeline.redactor(), r, held),
             ),
             "fs.write" => self.run(
                 ctx,
-                function,
                 &call(&fs::WRITE, &[]),
                 || fs::write_policy(sb, &args),
-                |r| fs::write_budget(limit, r),
+                |r| fs::write_budget(limit, &budgets.write, r),
+                |r| deny.path(sb, raw("path"), &r.path),
                 fs::write_body,
             ),
             "fs.remove" => self.run(
                 ctx,
-                function,
                 &call(&fs::REMOVE, &[]),
                 || fs::remove_policy(sb, &args),
                 |_| Ok(()),
-                fs::remove_body,
+                |r| deny.removed(sb, raw("path"), &r.path),
+                |r, ()| fs::remove_body(r),
             ),
             "fs.rename" => self.run(
                 ctx,
-                function,
                 &call(&fs::RENAME, &[]),
                 || fs::rename_policy(sb, &args),
                 |_| Ok(()),
-                fs::rename_body,
+                |r| deny.renamed(sb, (raw("from"), &r.from), (raw("to"), &r.to), ctx),
+                |r, ()| fs::rename_body(r),
             ),
             "fs.list" => self.run(
                 ctx,
-                function,
                 &call(&fs::LIST, &[]),
                 || fs::list_policy(sb, &args),
                 |_| Ok(()),
-                |r| fs::list_body(sb, r, ctx),
+                |r| deny.path(sb, raw("path"), &r.path),
+                |r, ()| {
+                    let listing = deny.listing(sb, raw("path"), &r.path);
+                    fs::list_body(sb, r, listing, ctx)
+                },
             ),
             "exec" => {
                 let env = ExecEnv {
@@ -648,11 +670,11 @@ impl ToolHost {
                 };
                 self.run(
                     ctx,
-                    function,
                     &call(&exec::EXEC, &EXEC_TRUNCATE),
                     || exec::policy(sb, &self.programs, &self.confinement, &args),
-                    |_| Ok(()),
-                    |r| exec::body(r, &env, ctx),
+                    |r| exec::budget(&budgets.exec, r),
+                    |r| deny.command(&r.cmd, &r.args),
+                    |r, held| exec::body(r, &env, ctx, held),
                 )
             }
             other => Err(HostError::new(format!("`{other}` has no built-in implementation"))),
