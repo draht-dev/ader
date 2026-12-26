@@ -6,7 +6,7 @@
 //! Two backends, tried in this order by `auto`:
 //!
 //! * **bwrap, staged:** every write root is an overlay; the program's changes land outside the
-//!   project and ader applies them afterwards, after checking each one, or none of them.
+//!   project and ader checks them all before applying those without concurrent edits.
 //! * **landlock, split:** the program writes in place, but only where the write roots minus
 //!   the protected paths are granted; protected names created anyway are removed afterwards.
 
@@ -560,7 +560,8 @@ impl SandboxRuntime {
                     });
                     staged.push((dest.clone(), upper));
                 }
-                job.plan = Plan::Staged { overlays: staged, protected: found.independent };
+                let started = stage::start(sb.root(), &job.dir).map_err(|e| fail("filesystem clock", &e))?;
+                job.plan = Plan::Staged(Staged { overlays: staged, protected: found.independent, started });
             }
         }
         if self.proxy && run.proxy {
@@ -679,8 +680,14 @@ pub struct Run<'a> {
     pub proxy: bool,
 }
 
+struct Staged {
+    overlays: Vec<(PathBuf, PathBuf)>,
+    protected: Vec<PathBuf>,
+    started: stage::Start,
+}
+
 enum Plan {
-    Staged { overlays: Vec<(PathBuf, PathBuf)>, protected: Vec<PathBuf> },
+    Staged(Staged),
     Native { before: BTreeSet<PathBuf>, roots: Vec<PathBuf> },
 }
 
@@ -694,6 +701,8 @@ pub struct Outcome {
     pub timed_out: bool,
     /// Staged changes thrown away because the call did not end normally.
     pub discarded: usize,
+    /// Also returned as an error to a server, whose response has no sandbox_hint.
+    pub conflict: Option<String>,
     pub hint: Option<String>,
 }
 
@@ -732,7 +741,7 @@ impl Job {
     /// belongs to this job and stays held by the host independently of the supervisor.
     pub fn reaped_code(&self) -> Option<u8> {
         use std::os::unix::fs::FileExt;
-        if !matches!(self.plan, Plan::Staged { .. }) {
+        if !matches!(self.plan, Plan::Staged(_)) {
             return None;
         }
         let mut code = [0];
@@ -765,7 +774,7 @@ impl Job {
     /// look at the upper directories, which hold an entry for every change. Native: always, as nothing
     /// short of `finish` can tell.
     pub fn touched(&self) -> bool {
-        let Plan::Staged { overlays, .. } = &self.plan else { return true };
+        let Plan::Staged(Staged { overlays, .. }) = &self.plan else { return true };
         let mode = |path: &Path| fs::symlink_metadata(path).map(|m| m.mode()).ok();
         overlays.iter().any(|(live, upper)| {
             mode(live) != mode(upper)
@@ -785,7 +794,7 @@ impl Job {
     }
 
     /// After the program is gone, whichever way the call ended. Staged: checks every change
-    /// against the protected-path policy and applies all or none (`apply` false: none, counted
+    /// against the protected-path policy and skips conflicts (`apply` false: none, counted
     /// as discarded). Native: removes protected names that the program managed to create.
     /// `code` and `stderr` are for the hint; `alive` says when to give up.
     pub fn finish(
@@ -798,10 +807,8 @@ impl Job {
         self.finished = true;
         let hint = self.refusal_hint(code, stderr);
         match &self.plan {
-            Plan::Staged { overlays, protected } => {
-                let applied = &mut self.applied;
-                let mut outcome =
-                    finish_staged(&self.sb, overlays, protected, &self.dir, apply, alive, applied)?;
+            Plan::Staged(plan) => {
+                let mut outcome = finish_staged(&self.sb, plan, &self.dir, apply, alive, &mut self.applied)?;
                 outcome.hint = [outcome.hint, hint].into_iter().flatten().reduce(|a, b| a + " " + &b);
                 Ok(outcome)
             }
@@ -899,13 +906,13 @@ fn protected_violation(message: String, hint: &str) -> HostError {
 
 fn finish_staged(
     sb: &Sandbox,
-    overlays: &[(PathBuf, PathBuf)],
-    protected: &[PathBuf],
+    plan: &Staged,
     job_dir: &Path,
     apply: bool,
     alive: &(dyn Fn() -> Result<(), Stop> + Sync),
     touched: &mut bool,
 ) -> Result<Outcome, HostError> {
+    let Staged { overlays, protected, started } = plan;
     let not_applied = |why: &str| {
         HostError::new(format!(
             "exec: the program's changes were NOT applied ({why}); nothing was changed in the project"
@@ -976,7 +983,7 @@ fn finish_staged(
             } else {
                 (root.clone(), root.join(format!(".ader-apply-{id}")))
             };
-            Home { root: root.clone(), base, dir }
+            Home { root: root.clone(), base, dir, started: *started }
         })
         .collect();
     let result = stage::apply(&changes, &homes, alive);
@@ -988,6 +995,11 @@ fn finish_staged(
     match result {
         Ok(applied) => Ok(Outcome {
             applied: applied.count,
+            conflict: (!applied.skipped.is_empty()).then(|| format!(
+                "Someone else changed these paths while the program was running. The project kept their version: {}. \
+                 Run the program again if you still need its changes.",
+                stage::list(sb, &applied.skipped)
+            )),
             hint: retained_hint(&applied.retained),
             ..Outcome::default()
         }),
@@ -1360,7 +1372,8 @@ mod tests {
         let sb = Sandbox::new(&root, &allow(&["."])).unwrap();
         let overlays = vec![(root.clone(), upper)];
         let mut applied = false;
-        let mut finish = |stop| finish_staged(&sb, &overlays, &[], &job, true, &|| Err(stop), &mut applied);
+        let plan = Staged { overlays, protected: vec![], started: (i64::MAX, 0) };
+        let mut finish = |stop| finish_staged(&sb, &plan, &job, true, &|| Err(stop), &mut applied);
         let outcome = finish(Stop::CommandTimeout).unwrap();
         assert!(outcome.timed_out && outcome.applied == 0, "{outcome:?}");
         for stop in [Stop::Cancelled, Stop::ScriptDeadline] {

@@ -1,6 +1,6 @@
 //! Staging: what a sandboxed program changed in the project is not applied by the program but
 //! read afterwards from the overlay's upper directory by ader, checked against the complete
-//! protected-path policy, and then applied entirely or not at all.
+//! protected-path policy, and then applied together except for concurrent edits.
 //!
 //! The upper directory of an overlay holds exactly the differences to the project: new and
 //! changed files and directories, symbolic links, and deletions as whiteouts (a character
@@ -13,6 +13,9 @@
 //! project's own file system (every entry created exclusively, never following a link). *Commit*
 //! only renames: originals are moved aside, not deleted, and put back if anything fails. The
 //! moved-aside originals are deleted after the whole batch succeeded.
+
+mod conflict;
+pub use conflict::{start, Start};
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -448,6 +451,7 @@ pub struct Home {
     pub root: PathBuf,
     pub base: PathBuf,
     pub dir: PathBuf,
+    pub started: Start,
 }
 
 /// A created [`Home`]. The directory is held open and used through `/proc/self/fd`, so that a
@@ -784,6 +788,8 @@ fn depth(path: &Path) -> usize {
 pub struct Applied {
     /// How many changes were applied.
     pub count: usize,
+    /// Concurrent edits left in place, outside the rollback journal.
+    pub skipped: Vec<(PathBuf, String)>,
     /// Directories that could not be removed after the commit, with the reason. The changes are
     /// in the project all the same; these still hold the replaced originals and are the user's to
     /// delete.
@@ -814,7 +820,7 @@ fn apply_with_sync(
     sync: &(dyn Fn(&File) -> io::Result<()> + Sync),
 ) -> Result<Applied, ApplyError> {
     let mut stagings: Vec<Staging> = Vec::new();
-    let mut by_root: Vec<(PathBuf, usize)> = Vec::new();
+    let mut by_root = Vec::new();
     let finish = |stagings: &[Staging]| {
         for staging in stagings {
             let _ = staging.remove();
@@ -822,12 +828,12 @@ fn apply_with_sync(
     };
     for home in homes {
         if let Some(i) = stagings.iter().position(|s| s.real == home.dir) {
-            by_root.push((home.root.clone(), i));
+            by_root.push((home, i));
             continue;
         }
         match Staging::create(&home.base, &home.dir) {
             Ok(s) => {
-                by_root.push((home.root.clone(), stagings.len()));
+                by_root.push((home, stagings.len()));
                 stagings.push(s);
             }
             Err(e) => {
@@ -837,7 +843,7 @@ fn apply_with_sync(
         }
     }
     let home_of = |path: &Path| {
-        by_root.iter().find(|(root, _)| path.starts_with(root)).map(|(_, i)| stagings[*i].work.clone())
+        by_root.iter().find(|(h, _)| path.starts_with(&h.root)).map(|(h, i)| (*h, &stagings[*i].work))
     };
 
     // Phase 1: prepare. Nothing in the project is touched.
@@ -848,7 +854,7 @@ fn apply_with_sync(
         let mut files = Vec::new();
         for (i, change) in changes.iter().enumerate().filter(|(_, c)| !c.inside) {
             ticker.tick()?;
-            let Some(home) = home_of(&change.path) else {
+            let Some((_, home)) = home_of(&change.path) else {
                 return Err(io::Error::other(format!("no staging home for {}", change.path.display())).into());
             };
             let temp = home.join(format!("new-{i}"));
@@ -907,6 +913,7 @@ fn apply_with_sync(
     let mut journal: Vec<Undo> = Vec::new();
     let mut final_modes: Vec<(PathBuf, u32)> = Vec::new();
     let mut count = 0;
+    let mut skipped = Vec::new();
     let commit = (|| -> io::Result<()> {
         let chmod = |change: &Change, mode: u32, journal: &mut Vec<Undo>| -> io::Result<()> {
             let old = fs::symlink_metadata(&change.path)?.mode() & ALL_MODE;
@@ -918,24 +925,31 @@ fn apply_with_sync(
             chmod(change, *mode, &mut journal)?;
             count += 1;
         }
-        for (i, change) in changes.iter().enumerate().filter(|(_, c)| !c.inside) {
-            let home = home_of(&change.path).unwrap_or_default();
-            let exists = fs::symlink_metadata(&change.path).is_ok();
-            match &change.kind {
-                Kind::Mode(_) => continue,
-                Kind::Whiteout => {
-                    if exists {
-                        let aside = home.join(format!("old-{i}"));
-                        let mode = move_aside(&change.path, &aside, &mut journal)?;
-                        journal.push(Undo::Moved { from: change.path.clone(), aside, mode });
+        let mut check = conflict::Check::default();
+        // A staged .gitignore must not decide which concurrent edits survive
+        // this batch. Apply those files last, descendants before parents.
+        let targets =
+            changes.iter().enumerate().filter(|(_, c)| !c.inside && !matches!(c.kind, Kind::Mode(_)));
+        let ordinary = targets.clone().filter(|(_, c)| !c.path.ends_with(".gitignore"));
+        let ignores = targets.rev().filter(|(_, c)| c.path.ends_with(".gitignore"));
+        for (i, change) in ordinary.chain(ignores) {
+            let (origin, home) = home_of(&change.path).expect("checked during preparation");
+            match fs::symlink_metadata(&change.path) {
+                Ok(live) => {
+                    if check.keep(origin, change, &live) {
+                        skipped.push((change.path.clone(), "kept".into()));
+                        continue;
                     }
+                    let aside = home.join(format!("old-{i}"));
+                    let mode = move_aside(&change.path, &aside, &mut journal)?;
+                    journal.push(Undo::Moved { from: change.path.clone(), aside, mode });
                 }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            match &change.kind {
+                Kind::Mode(_) | Kind::Whiteout => {}
                 Kind::File | Kind::Symlink(_) | Kind::Dir => {
-                    if exists {
-                        let aside = home.join(format!("old-{i}"));
-                        let mode = move_aside(&change.path, &aside, &mut journal)?;
-                        journal.push(Undo::Moved { from: change.path.clone(), aside, mode });
-                    }
                     let temp =
                         prepared.remove(&i).ok_or_else(|| io::Error::other("content was not prepared"))?;
                     fs::rename(&temp, &change.path)?;
@@ -970,7 +984,7 @@ fn apply_with_sync(
             // The commit is done and stays so, whatever the cleanup says.
             let retained =
                 stagings.iter().filter_map(|s| s.remove().map(|why| (s.real.clone(), why))).collect();
-            Ok(Applied { count, retained })
+            Ok(Applied { count, skipped, retained })
         }
         Err(e) => {
             let failed = roll_back(journal);
@@ -1057,7 +1071,12 @@ mod tests {
 
     impl Project {
         fn homes(&self) -> Vec<Home> {
-            vec![Home { root: self.root.clone(), base: self.root.clone(), dir: self.apply.clone() }]
+            vec![Home {
+                started: (i64::MAX, 0),
+                root: self.root.clone(),
+                base: self.root.clone(),
+                dir: self.apply.clone(),
+            }]
         }
     }
 
@@ -1187,7 +1206,12 @@ mod tests {
         fs::create_dir_all(p.root.join("out")).unwrap();
         put(&p.upper.join("src/new"), "s");
         put(&p.upper.join("out/new"), "o");
-        let home = |sub: &str| Home { root: p.root.join(sub), base: p.root.clone(), dir: p.apply.clone() };
+        let home = |sub: &str| Home {
+            started: (i64::MAX, 0),
+            root: p.root.join(sub),
+            base: p.root.clone(),
+            dir: p.apply.clone(),
+        };
         let upper = |sub: &str| p.upper.join(sub);
         let mut changes = Vec::new();
         for sub in ["src", "out"] {
@@ -1357,7 +1381,7 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
         let error = apply(
             &found.changes,
-            &[Home { root: p.root.clone(), base: p.root.clone(), dir: home.clone() }],
+            &[Home { started: (i64::MAX, 0), root: p.root.clone(), base: p.root.clone(), dir: home.clone() }],
             &alive,
         )
         .unwrap_err();

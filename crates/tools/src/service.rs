@@ -335,7 +335,7 @@ impl Service {
 
     /// To be called after an exchange that ended well, while the caller still holds the project lock for
     /// writing. A program that changed nothing is given back. Any other is ended and its changes are
-    /// applied, all or none, as after an `exec`: a refused change is the error.
+    /// applied as after an `exec`. A refusal or a skipped edit is an error of the exchange.
     pub fn settle(mut self, ctx: &CallContext<'_>) -> Result<Option<Self>, HostError> {
         if !self.job.as_ref().is_some_and(Job::touched) {
             return Ok(Some(self));
@@ -362,7 +362,11 @@ impl Service {
         if job.changed_project() {
             self.changes.fetch_add(1, Ordering::SeqCst);
         }
-        done.map(|_| None).map_err(label)
+        let outcome = done.map_err(label)?;
+        if let Some(conflict) = outcome.conflict {
+            return Err(label(HostError::new(conflict)));
+        }
+        Ok(None)
     }
 
     /// Closes stdin, which asks the program to end, gives it a moment and then ends it with
