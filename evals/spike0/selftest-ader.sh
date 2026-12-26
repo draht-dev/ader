@@ -861,7 +861,9 @@ dlog pendingstart "$(ev agent_start)" "$(ev turn_start)" "$(ev message_start ",\
 check "draht metrics: a provisional pending snapshot takes the id of its completed message (exit 0, cost 0.000101)" "$(node "$KIT/lib/metrics.mjs" "$T/dm/pendingstart.jsonl" | node -e 'const r=JSON.parse(require("fs").readFileSync(0));console.log(r.costUsd)')/$(node "$KIT/lib/metrics.mjs" "$T/dm/pendingstart.jsonl" > /dev/null; echo $?)" "0.000101/0"
 # A pending snapshot does not excuse a completed record that has no id beside ones that do.
 dlog pendingthenmix "$(ev agent_start)" "$(ev message_start ",\"message\":$pending")" "$(ev message_end ",\"message\":$(done_msg resp-1 0.1)")" "$(ev turn_end)" "$(ev message_start ",\"message\":$pending")" "$(ev message_end ",\"message\":$(amsg 0.2)")" "$(ev turn_end)" "$(ev agent_end ",\"messages\":[$(done_msg resp-1 0.1),$(amsg 0.2)]")"
-for bad_log in pendingthenmix zerotokens iddup idunknown idmixed idswap2 idstartend idupdate idturnend idlessstart idlaterless; do
+# A final message cannot be pending, even with usage and a matching id on its start.
+dlog pendingend "$(ev message_start ",\"message\":$(amsgid A 0)")" "$(ev message_end ",\"message\":{\"role\":\"assistant\",\"stopReason\":\"pending\",\"usage\":{\"input\":1,\"cost\":{\"total\":0.2}}}")"
+for bad_log in pendingend pendingthenmix zerotokens iddup idunknown idmixed idswap2 idstartend idupdate idturnend idlessstart idlaterless; do
   check "draht metrics: $bad_log log is an unknown cost (error, exit 1)" "$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" | grep -c metricsError)/$(node "$KIT/lib/metrics.mjs" "$T/dm/$bad_log.jsonl" > /dev/null; echo $?)" "1/1"
 done
 check "draht metrics: a key twice in one record is an error" "$(node "$KIT/lib/metrics.mjs" "$T/dm/dupkey.jsonl" | grep -c metricsError)/$(node "$KIT/lib/metrics.mjs" "$T/dm/dupkey.jsonl" > /dev/null; echo $?)" "1/1"
