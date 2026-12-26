@@ -110,6 +110,7 @@ impl Launcher {
         let failed = |e: io::Error| HostError::new(format!("cannot start `{name}`: {e}"));
         let (mut child, keeper) = spawn_kept(command).map_err(failed)?;
         held.spend(1);
+        self.confinement.started(req.confinement.as_ref());
         let pid = i32::try_from(child.id()).ok().and_then(Pid::from_raw);
         let open = |pipe: Option<OwnedFd>| pipe.map(nonblocking).transpose();
         let pipes = (|| {
