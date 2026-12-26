@@ -1,6 +1,9 @@
 //! The built binary: argument handling, exit codes and end-to-end runs against a local mock
 //! of the Anthropic API. No network.
 
+#[path = "cli/changed_files.rs"]
+mod changed_files;
+
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};

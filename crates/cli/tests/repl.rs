@@ -1,6 +1,8 @@
 //! The line mode of the built binary on a pseudo-terminal, against a local mock of the Anthropic
 //! API, and what `AGENTS.md` and skills do in every mode. No network.
 
+#[path = "repl/changed_files.rs"]
+mod changed_files;
 mod common;
 
 use std::fs::{self, File, OpenOptions};

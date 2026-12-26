@@ -843,6 +843,7 @@ impl Agent {
         let config = task.config;
         let host = match ToolHost::new(task.project_root.to_path_buf(), config, self.redactor.clone()) {
             Ok(host) => {
+                let host = host.with_seen_files(conversation.seen.clone());
                 let host = if self.own_sessions { host.with_own_sessions() } else { host };
                 let host = match host.with_catalog(catalog.clone()) {
                     Ok(host) => host,
