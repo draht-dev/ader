@@ -450,6 +450,10 @@ With a warm filesystem cache, a first write including a fresh search took a medi
 0.79 ms each. A separate Linux test counted directory opens with inotify. Across 300
 writes in one task, the search opened an unrelated directory once.
 
+Reading the settings again on every change costs about 17 file system calls per known repository.
+With 400 nested repositories one write made about 6,850 calls, with a single repository about 50
+(counted with `strace`).
+
 ## Tested on
 
 | host | kernel | Landlock ABI | bubblewrap | result |
