@@ -580,37 +580,26 @@ fn r12_diagnostics_do_not_name_denied_nodes() {
 
 #[test]
 fn r12_an_edge_between_the_wrong_kinds_of_node_changes_no_answer() {
-    let wrong_target = edited(|g| {
-        let nodes = g["nodes"].as_array().unwrap().clone();
+    // Add edges at lines no actual statement could duplicate. The two targets have distinct ids
+    // and neither id is shared. Check the answers that list edges, even when no status changes.
+    let wrong = edited(|g| {
         let edges = g["edges"].as_array_mut().unwrap();
-        let edge = edges.iter_mut().find(|e| e["relation"] == "imports").unwrap();
-        let symbol = nodes.iter().find(|n| n["id"] == edge["target"]).unwrap();
-        let file = nodes
-            .iter()
-            .find(|n| {
-                n["source_file"] == symbol["source_file"]
-                    && n["label"]
-                        .as_str()
-                        .is_some_and(|l| symbol["source_file"].as_str().unwrap().ends_with(l))
-            })
-            .unwrap();
-        edge["target"] = file["id"].clone();
+        for (relation, target) in [("imports", "f10_a"), ("imports_from", "f10_a_twin")] {
+            edges.push(json!({
+                "source":"f7_caller","target":target,"relation":relation,
+                "source_file":"f7/caller.ts","source_location":"L40"
+            }));
+        }
     });
-    let wrong_file_edge = edited(|g| {
-        let nodes = g["nodes"].as_array().unwrap().clone();
-        let edges = g["edges"].as_array_mut().unwrap();
-        let edge = edges.iter_mut().find(|e| e["relation"] == "imports_from").unwrap();
-        let symbol = nodes
-            .iter()
-            .find(|n| {
-                n["label"].as_str().is_some_and(|l| l.ends_with("()")) && n["source_file"].as_str().is_some()
-            })
-            .unwrap();
-        edge["target"] = symbol["id"].clone();
-    });
-    let whole = call(&host(edited(|_| {}).path(), |_| {}), "code.exports", json!({})).unwrap();
-    for dir in [&wrong_target, &wrong_file_edge] {
-        assert_eq!(call(&host(dir.path(), |_| {}), "code.exports", json!({})).unwrap(), whole);
+    let original = review_project();
+    let before = host(original.path(), |_| {});
+    let after = host(wrong.path(), |_| {});
+    for (tool, args) in [
+        ("code.exports", json!({})),
+        ("code.references", json!({"symbol":"f10/a.js:twin"})),
+        ("code.importers", json!({"file":"f10/a.js"})),
+    ] {
+        assert_eq!(call(&after, tool, args.clone()).unwrap(), call(&before, tool, args).unwrap());
     }
 }
 
