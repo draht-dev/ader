@@ -28,6 +28,35 @@ errors with line and field.
 A server in your [global file](config.md) needs no entry in `allow.exec`: that list says what scripts may start,
 and naming the command there is permission enough. So the server also works in a project with a list of its own.
 
+## Install a server from npm
+
+Install the server once outside ader so it can run without a network. This example uses a separate directory
+for the server and its dependencies. Run these commands in your shell. Keep the `PATH` setting in the shell
+where you start ader.
+
+```sh
+npm install --ignore-scripts --prefix "$HOME/.local/share/ader-mcp" @modelcontextprotocol/server-everything
+export PATH="$HOME/.local/share/ader-mcp/node_modules/.bin:$PATH"
+```
+
+Add these lines to your [global file](config.md), usually `~/.config/ader/ader.toml`. If you already have
+a `[sandbox]` table, add the path to its `read` list.
+
+```toml
+[sandbox]
+read = ["~/.local/share/ader-mcp/node_modules"]
+
+[mcp.everything]
+command = ["mcp-server-everything"]
+```
+
+List the **whole `node_modules` directory**. If you list only the executable or its package, Node can fail
+with `ERR_MODULE_NOT_FOUND` because other packages sit beside it. All sandboxed programs can read that
+directory. If Node itself lives in your home directory, [allow its files too](sandbox.md#toolchains-and-package-caches-in-the-home-directory).
+
+A script can now call `await tools.everything.echo({message: "hello"})`. To download the server with
+`npx -y` instead, see [outside the sandbox](#outside-the-sandbox).
+
 ## Secrets
 
 Values of `env` and `headers` refer to environment variables: `$NAME` or `${NAME}`; `$$` is a dollar
@@ -116,14 +145,13 @@ ader itself ends right after, as with Ctrl+C in a run with `-p`. Either way the 
 
 ## Servers that are programs
 
-They run like a program of `tools.exec`: in the same OS sandbox ([sandbox.md](sandbox.md)), in the project root,
-with the same environment plus `env`. In particular they have **no network and a private home directory**. So
-`npx -y some-server` cannot download anything there. A server that is installed in your home directory runs there
-once the global file [lists the place](sandbox.md#toolchains-and-package-caches-in-the-home-directory) in
-`sandbox.read`; the error says which one is missing. If that is not enough,
-[take the server out of the sandbox](#outside-the-sandbox). The hosts in `allow.net` are for `exec` and
-`tools.net.fetch`, not for servers. The command patterns of [`hooks.deny`](budgets.md#commands) apply to `command`,
-and every start counts for `budget.exec_max`.
+By default a server runs in the project root with the same [OS sandbox](sandbox.md) and environment as
+`tools.exec`, plus `env`. It has a private home directory and **no network**, even if `allow.net` lists hosts.
+The command patterns of [`hooks.deny`](budgets.md#commands) apply to `command`, and every start counts for
+`budget.exec_max`.
+
+Under Landlock a server cannot create files directly in the project root. If you see `EACCES` there, try
+an existing writable subdirectory or [use bubblewrap](sandbox.md#where-bubblewrap-comes-from).
 
 They may change the project where `exec` may, so their calls hold the project lock for writing and take turns
 with `fs` and `exec`. Changes are applied or refused as a whole after each call. For that the program has to
@@ -144,13 +172,14 @@ and marks programs that no sandbox holds.
 
 ### Outside the sandbox
 
-A program that needs the network or your home directory, such as one that `npx` or `uvx` installs on first use, can be
-taken out of the sandbox, alone and without switching the sandbox off for anything else:
+To let `npx -y` download a server on first use, set `sandbox = false` for that server in the global file.
+This also works for programs that need your home directory. Use this example **instead of** the
+[installed server](#install-a-server-from-npm) above. Other programs keep their sandbox.
 
 ```toml
 # ~/.config/ader/ader.toml
-[mcp.docs]
-command = ["npx", "-y", "some-docs-server"]
+[mcp.everything]
+command = ["npx", "-y", "@modelcontextprotocol/server-everything"]
 sandbox = false
 ```
 
