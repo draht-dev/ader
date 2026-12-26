@@ -263,7 +263,7 @@ impl Config {
         let label = Path::new(FILE_NAME);
         match read_file(&project_root.join(FILE_NAME), label)? {
             Some(text) => {
-                let layer = Layer::parse(&text, label, &Places::new(&|n| env::var_os(n), None))?;
+                let layer = Layer::parse(&text, label, None)?;
                 layer::check_project(&layer, label)?;
                 layer::check_net(None, None, &layer, label)?;
                 Ok(layer.config)
@@ -274,7 +274,7 @@ impl Config {
 
     /// Parses `text`; `path` is only used to label errors. Absent keys keep their defaults.
     pub fn parse(text: &str, path: &Path) -> Result<Config, ConfigError> {
-        Layer::parse(text, path, &Places::new(&|n| env::var_os(n), None)).map(|layer| layer.config)
+        Layer::parse(text, path, Some(&Places::new(&|n| env::var_os(n), None))).map(|layer| layer.config)
     }
 
     /// Like [`Config::load`], but `global_file` (see [`global_config_file`]) is read first and
@@ -283,9 +283,8 @@ impl Config {
     /// examined is an error (`global_lookup`), never "no global file".
     pub fn load_layered(global_file: Option<&Path>, project_root: &Path) -> Result<Config, ConfigError> {
         let project_label = Path::new(FILE_NAME);
-        let places = Places::new(&|name| env::var_os(name), global_file);
         let project = read_file(&project_root.join(FILE_NAME), project_label)?
-            .map(|text| Layer::parse(&text, project_label, &places))
+            .map(|text| Layer::parse(&text, project_label, None))
             .transpose()?;
         if let Some(project) = &project {
             layer::check_project(project, project_label)?;
@@ -293,7 +292,8 @@ impl Config {
         let global = match global_file {
             Some(file) => {
                 layer::check_lookup(file)?;
-                read_file(file, file)?.map(|text| Layer::parse(&text, file, &places)).transpose()?
+                let places = Places::new(&|name| env::var_os(name), global_file);
+                read_file(file, file)?.map(|text| Layer::parse(&text, file, Some(&places))).transpose()?
             }
             None => None,
         };
@@ -410,8 +410,9 @@ pub struct Layer {
 }
 
 impl Layer {
-    /// Parses `text`; `path` is only used to label errors.
-    pub(crate) fn parse(text: &str, path: &Path, places: &Places) -> Result<Layer, ConfigError> {
+    /// Parses `text`; `path` is only used to label errors. Without `places` it is a project file: what
+    /// `sandbox.read` and `sandbox.env` say there is not looked at, only that they are set.
+    pub(crate) fn parse(text: &str, path: &Path, places: Option<&Places>) -> Result<Layer, ConfigError> {
         let src = Source { text, path, places };
         let doc = Document::parse(text).map_err(|e| {
             let field = e.span().and_then(|span| src.field_at(span.start));
@@ -477,7 +478,7 @@ fn valid_keys(section: &str) -> &'static [&'static str] {
 struct Source<'a> {
     text: &'a str,
     path: &'a Path,
-    places: &'a Places,
+    places: Option<&'a Places>,
 }
 
 impl Source<'_> {
@@ -652,11 +653,11 @@ impl Source<'_> {
             }
             out.bwrap_path = Some(PathBuf::from(value));
         }
-        if let Some(item) = table.get("read") {
-            out.read = self.sandbox_read(item)?;
+        if let (Some(places), Some(item)) = (self.places, table.get("read")) {
+            out.read = self.sandbox_read(places, item)?;
         }
-        if let Some(item) = table.get("env") {
-            out.env = self.sandbox_env(item)?;
+        if let (Some(places), Some(item)) = (self.places, table.get("env")) {
+            out.env = self.sandbox_env(places, item)?;
         }
         Ok(())
     }

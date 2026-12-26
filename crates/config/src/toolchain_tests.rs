@@ -41,7 +41,7 @@ impl Home {
         };
         let file = self.at("me/.config/ader/ader.toml");
         let text = text.replace('@', self.root.to_str().unwrap());
-        Layer::parse(&text, &file, &Places::new(&var, Some(&file))).map(|layer| layer.config)
+        Layer::parse(&text, &file, Some(&Places::new(&var, Some(&file)))).map(|layer| layer.config)
     }
 
     fn parse(&self, text: &str) -> Result<Config, ConfigError> {

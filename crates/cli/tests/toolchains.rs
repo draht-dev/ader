@@ -6,7 +6,7 @@ mod common;
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ader_config::{Config, SandboxBackend};
 use ader_hooks::Redactor;
@@ -337,17 +337,34 @@ fn cargo_builds_with_a_package_from_the_cache_in_the_home_directory() {
     });
 }
 
-/// The keys belong to the user: a cloned project cannot show programs another directory.
+/// The keys belong to the user: a cloned project cannot show programs another directory. What it wrote
+/// there is not even looked at, so the answer does not depend on what is in the home directory.
 #[test]
 fn a_project_file_that_sets_a_key_ends_with_a_usage_error() {
     let m = Machine::new();
-    for key in ["read = [\"~/.ssh\"]", "env = { CARGO_HOME = \"/x\" }"] {
+    fs::create_dir_all(m.at("home/closed/lib")).unwrap();
+    fs::set_permissions(m.at("home/closed"), fs::Permissions::from_mode(0o000)).unwrap();
+    let home = m.at("home");
+    let results = [
+        ("read = [\"~/.ssh\"]", home.as_path()),
+        ("read = [\"~/closed/lib\"]", &home),
+        ("read = [\"~/.ssh\"]", Path::new("")),
+        ("read = 1", &home),
+        ("env = { CARGO_HOME = \"/x\" }", &home),
+        ("env = { CARGO_HOME = \"~/x\" }", Path::new("")),
+    ]
+    .map(|(key, home)| {
         fs::write(m.at("project/ader.toml"), format!("[sandbox]\n{key}\n")).unwrap();
         let out = task::run(&m.at("project"), &m.at("config"), &[], |c| {
-            c.env("HOME", m.at("home"));
+            c.env("HOME", home);
         });
+        (key, home, out)
+    });
+    // Before anything can fail, so that the directory can be removed.
+    fs::set_permissions(m.at("home/closed"), fs::Permissions::from_mode(0o700)).unwrap();
+    for (key, home, out) in results {
         let error = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert_eq!(out.status.code(), Some(2), "{error}");
+        assert_eq!(out.status.code(), Some(2), "{key} with HOME={home:?}: {error}");
         let field = format!("sandbox.{}", key.split(' ').next().unwrap());
         assert!(error.starts_with(&format!("ader.toml:2: {field}: only the global file")), "{error}");
     }

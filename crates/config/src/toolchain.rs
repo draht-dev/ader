@@ -120,7 +120,7 @@ fn lead(path: &Path) -> std::io::Result<(PathBuf, bool)> {
 
 // Errors name an entry by its number and never repeat its text.
 impl Source<'_> {
-    pub(crate) fn sandbox_read(&self, item: &Item) -> Result<Vec<ReadGrant>, ConfigError> {
+    pub(crate) fn sandbox_read(&self, places: &Places, item: &Item) -> Result<Vec<ReadGrant>, ConfigError> {
         const FIELD: &str = "sandbox.read";
         let array = item
             .as_array()
@@ -130,14 +130,18 @@ impl Source<'_> {
             let grant = entry
                 .as_str()
                 .ok_or_else(|| "must be a string".to_owned())
-                .and_then(|text| self.places.grant(text))
+                .and_then(|text| places.grant(text))
                 .map_err(|why| self.error(entry.span(), Some(FIELD), format!("entry {} {why}", i + 1)))?;
             grants.extend(grant);
         }
         Ok(grants)
     }
 
-    pub(crate) fn sandbox_env(&self, item: &Item) -> Result<Vec<(String, String)>, ConfigError> {
+    pub(crate) fn sandbox_env(
+        &self,
+        places: &Places,
+        item: &Item,
+    ) -> Result<Vec<(String, String)>, ConfigError> {
         const FIELD: &str = "sandbox.env";
         let table = item
             .as_table_like()
@@ -163,7 +167,7 @@ impl Source<'_> {
                 .as_str()
                 .filter(|v| !v.contains('\0'))
                 .ok_or_else(|| "expected a string without NUL".to_owned())
-                .and_then(|text| self.places.expand(text))
+                .and_then(|text| places.expand(text))
                 .map_err(|why| self.error(item.span(), Some(&field), why))?;
             // The parts came from a string and from `HOME`.
             let value = value.into_os_string().into_string();
