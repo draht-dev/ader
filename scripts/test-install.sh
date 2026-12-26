@@ -229,8 +229,8 @@ fake_tool() { # fake_tool <name> <stdout> <exit status>
     } > "$vfake/$1"
     chmod 755 "$vfake/$1"
 }
-expect_verify() { # expect_verify <ok|fail> <description> <target>
-    if PATH="$vfake:$PATH" sh "$vb" "$3" "$stub" >/dev/null 2>&1; then got=ok; else got=fail; fi
+expect_verify() { # expect_verify <ok|fail> <description> <target> [binary]
+    if PATH="$vfake:$PATH" sh "$vb" "$3" "${4:-$stub}" >/dev/null 2>&1; then got=ok; else got=fail; fi
     if [ "$got" = "$1" ]; then pass "verify: $2"; else bad "verify: $2 (got $got)"; fi
 }
 fake_tool file "x: ELF 64-bit LSB executable, x86-64, statically linked, stripped" 0
@@ -243,40 +243,66 @@ expect_verify fail "unstripped binary rejected" x86_64-unknown-linux-musl
 fake_tool file "x: ELF 64-bit LSB executable, ARM aarch64, statically linked, stripped" 0
 expect_verify ok "aarch64 static stripped" aarch64-unknown-linux-musl
 fake_tool file "x: Mach-O 64-bit executable arm64" 0
+# A thin arm64 header, two load commands, and a SHA-256 CodeDirectory covering
+# one full page and a short last page. The newer target has valid hashes too.
+mkdir -p "$work/macho"
+python3 -I - "$work/macho" <<'PY'
+import hashlib
+import sys
+from pathlib import Path
+from struct import pack
+
+work = Path(sys.argv[1])
+
+def macho(minos, slots=2, signed=True):
+    limit = 4096 + 16
+    length = 20 + 48 + 32 * slots if signed else 0
+    header = pack("<8I", 0xFEEDFACF, 0x0100000C, 0, 2, 2, 40, 0, 0)
+    build = pack("<6I", 0x32, 24, 1, minos, 27 << 16, 0)
+    signature = pack("<4I", 0x1D, 16, limit, length)
+    data = (header + build + signature).ljust(limit, b"\x00")
+    if not signed:
+        return data
+    blob = pack(">5I", 0xFADE0CC0, length, 1, 0, 20)
+    directory = pack(">9I4BI", 0xFADE0C02, length - 20, 0x20001, 2, 48, 44,
+                     0, slots, limit, 32, 2, 0, 12, 0) + b"app\x00"
+    hashes = b"".join(hashlib.sha256(data[i * 4096:(i + 1) * 4096]).digest() for i in range(slots))
+    return data + blob + directory + hashes
+
+target = 11 << 16
+image = macho(target)
+(work / "mac").write_bytes(image)
+(work / "newer").write_bytes(macho(target + 1))
+(work / "unsigned").write_bytes(pack("<8I", 0xFEEDFACF, 0x0100000C, 0, 2, 1, 24, 0, 0) + image[32:56])
+(work / "empty").write_bytes(macho(target, signed=False))
+(work / "partial").write_bytes(macho(target, slots=1))
+damaged = bytearray(image)
+damaged[4096] ^= 1
+(work / "damaged").write_bytes(damaged)
+PY
 fake_tool uname Darwin 0
-cat > "$vfake/otool" <<'EOF'
-#!/bin/sh
-case "$*" in
-    -l\ *|--macho\ --private-headers\ *) exec headers ;;
-    -L\ *|--macho\ --dylibs-used\ *) exec deps ;;
-    *) exit 1 ;;
-esac
-EOF
-chmod +x "$vfake/otool"
-fake_tool headers "    cmd LC_CODE_SIGNATURE
- datasize 13992" 0
-fake_tool deps "ignored header
+fake_tool otool "ignored header
 	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)
 	/System/Library/Frameworks/Security.framework/Security (compatibility version 1.0.0)" 0
-expect_verify ok "macOS system libraries only" aarch64-apple-darwin
+expect_verify ok "macOS system libraries only" aarch64-apple-darwin "$work/macho/mac"
+expect_verify fail "native build requires newer macOS" aarch64-apple-darwin "$work/macho/newer"
 fake_tool uname Linux 0
 export LLVM_OBJDUMP="$vfake/otool"
-expect_verify ok "cross-built signed Mach-O with system libraries" aarch64-apple-darwin
-fake_tool deps "ignored header
+expect_verify ok "cross-built signed Mach-O with system libraries" aarch64-apple-darwin "$work/macho/mac"
+expect_verify fail "cross-build requires newer macOS" aarch64-apple-darwin "$work/macho/newer"
+expect_verify fail "single changed byte in last page" aarch64-apple-darwin "$work/macho/damaged"
+expect_verify fail "page missing from signature" aarch64-apple-darwin "$work/macho/partial"
+fake_tool otool "ignored header
 	/opt/homebrew/lib/libfoo.dylib (compatibility version 1.0.0)" 0
-expect_verify fail "macOS non-system library rejected" aarch64-apple-darwin
-fake_tool deps "" 1
-expect_verify fail "failing library inspection rejected" aarch64-apple-darwin
-fake_tool deps "ignored header" 0
-expect_verify fail "empty library listing rejected" aarch64-apple-darwin
-fake_tool deps "ignored header
+expect_verify fail "macOS non-system library rejected" aarch64-apple-darwin "$work/macho/mac"
+fake_tool otool "" 1
+expect_verify fail "failing library inspection rejected" aarch64-apple-darwin "$work/macho/mac"
+fake_tool otool "ignored header" 0
+expect_verify fail "empty library listing rejected" aarch64-apple-darwin "$work/macho/mac"
+fake_tool otool "ignored header
 	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)" 0
-fake_tool headers "    cmd LC_FUNCTION_STARTS
- datasize 321" 0
-expect_verify fail "unsigned Mach-O rejected" aarch64-apple-darwin
-fake_tool headers "    cmd LC_CODE_SIGNATURE
- datasize 0" 0
-expect_verify fail "empty code signature rejected" aarch64-apple-darwin
+expect_verify fail "unsigned Mach-O rejected" aarch64-apple-darwin "$work/macho/unsigned"
+expect_verify fail "empty code signature rejected" aarch64-apple-darwin "$work/macho/empty"
 
 # 16. Version syntax follows SemVer 2.0.0; a pin never degrades to "latest".
 for v in 01.0.0 1.02.3 1.2.3-. 1.2.3-x..y 1.2.3-01 1.2.3-rc. 1.2.3-.rc v '1.2.3

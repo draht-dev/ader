@@ -57,20 +57,15 @@ aarch64-apple-darwin)
     *Mach-O*) ;;
     *) fail "$binary is not a Mach-O binary" ;;
     esac
-    if [ "$(uname -s)" = Darwin ]; then
+    host=$(uname -s)
+    python3 -I "$(dirname "$0")/verify-macho.py" "$binary" "$host"
+    if [ "$host" = Darwin ]; then
         deps=$(otool -L "$binary") || fail "otool -L failed on $binary"
-        headers=$(otool -l "$binary") || fail "otool -l failed on $binary"
     else
         # llvm-tools-preview supplies a Mach-O reader on the Linux build host.
         objdump=${LLVM_OBJDUMP:-$(rustc --print target-libdir)/../bin/llvm-objdump}
         deps=$("$objdump" --macho --dylibs-used "$binary") || fail "cannot read Mach-O libraries"
-        headers=$("$objdump" --macho --private-headers "$binary") || fail "cannot read Mach-O headers"
     fi
-    printf '%s\n' "$headers" | awk '
-        $1 == "cmd" { signature = ($2 == "LC_CODE_SIGNATURE") }
-        signature && $1 == "datasize" && $2 > 0 { found = 1 }
-        END { exit !found }
-    ' || fail "no embedded code signature"
     libs=$(printf '%s\n' "$deps" | tail -n +2 | awk '{print $1}')
     echo "$libs"
     [ -n "$libs" ] || fail "no Mach-O libraries listed"

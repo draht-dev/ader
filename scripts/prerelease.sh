@@ -7,6 +7,8 @@ args=()
 for target in "${targets[@]}"; do
     args+=(--target "$target")
 done
+MACOSX_DEPLOYMENT_TARGET=$(cat scripts/macos-target)
+export MACOSX_DEPLOYMENT_TARGET
 cargo zigbuild --release --locked --package ader "${args[@]}"
 
 mkdir -p dist
@@ -29,7 +31,7 @@ for target in "${targets[@]}"; do
             ;;
         aarch64-apple-darwin)
             scripts/verify-binary.sh "$target" "$bin"
-            result='built on Linux, checked system libraries and signature presence, not run'
+            result="built on Linux for macOS $MACOSX_DEPLOYMENT_TARGET or later, checked system libraries and signed page hashes, not run"
             ;;
         *) echo "unrecognized target: $target" >&2; exit 1 ;;
     esac

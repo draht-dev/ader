@@ -35,11 +35,17 @@ The `plesk-freye` runner needs Rust via rustup, Python 3 with pip, `file`,
 
 - `file` checks each architecture. Linux binaries must be stripped, static
   musl ELF executables. Native Linux checks also inspect `ldd` output.
-- The Apple silicon binary must be arm64 Mach-O, list only libraries under
-  `/usr/lib` or `/System`, and have a nonempty code signature. Linux uses
-  `llvm-objdump` from rustup's `llvm-tools-preview`. macOS uses `otool`.
-  The Linux check detects presence of Zig's ad hoc signature. It cannot
-  validate a launch on macOS, signing identity or notarization.
+- The Apple silicon binary requires **macOS 11.0 or later**. Both builds
+  set `MACOSX_DEPLOYMENT_TARGET` from [the shared target](../scripts/macos-target).
+  The [Mach-O check](../scripts/verify-macho.py) rejects a missing or higher
+  `minos` in `LC_BUILD_VERSION` and requires an embedded signature. Only
+  libraries under `/usr/lib` or `/System` are allowed. Linux checks them with
+  `llvm-objdump` from rustup's `llvm-tools-preview`, macOS with `otool`.
+- On Linux the verifier also recomputes the SHA-256 hash of each page before
+  the signature, including the final partial page. The primary CodeDirectory
+  must cover that entire range and every hash must match. This catches changes
+  to signed bytes after linking. It cannot verify a launch on macOS, a signing
+  identity or notarization.
 - Native runs warm up with ten `ader --version` calls, then require a mean
   below 20 ms over 200 runs. Emulated checks skip timing.
 

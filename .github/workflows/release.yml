@@ -86,7 +86,10 @@ jobs:
 
       - name: Build
         if: runner.os == 'macOS'
-        run: cargo build --release --locked --package ader --target ${{ matrix.target }}
+        run: |
+          MACOSX_DEPLOYMENT_TARGET=$(cat scripts/macos-target)
+          export MACOSX_DEPLOYMENT_TARGET
+          cargo build --release --locked --package ader --target ${{ matrix.target }}
 
       - name: Verify binary
         env:

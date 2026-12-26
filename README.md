@@ -56,6 +56,8 @@ ader --version
 On Linux, `nix build .#ader-static` also builds a static musl binary at
 `result/bin/ader` for the host architecture (x86_64 or arm64).
 
+The macOS release binary requires Apple silicon and macOS 11.0 or later.
+
 Use the source instructions until a [release](https://github.com/draht-dev/ader/releases)
 exists for your platform. For a published tag, set `TAG` to its full name, including
 the leading `v`. From the checkout, use the GitHub CLI to download the assets.
