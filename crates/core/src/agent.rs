@@ -25,6 +25,7 @@ use ader_llm::{
 use ader_tools::{SanitizedCatalog, Source, ToolCatalog, ToolHost, ToolProvider};
 use serde_json::{json, Value};
 
+use crate::conversation::Conversation;
 use crate::project::ProjectContext;
 use crate::prompt::{Prefix, TOOL_NAME};
 use crate::session::Session;
@@ -493,6 +494,18 @@ impl Agent {
     /// Runs the task to its end. Every failure ends up in the [`Report`]; nothing panics on
     /// provider or script behaviour.
     pub fn run(&self, task: &Task, cancel: &AtomicBool, emit: &mut dyn FnMut(Event)) -> Report {
+        self.run_in(&mut Conversation::new(), task, cancel, emit)
+    }
+
+    /// Like [`Agent::run`], as the next prompt of `conversation`: the model sees what came before. Budgets
+    /// and limits are those of one task. However the task ends, the conversation can go on.
+    pub fn run_in(
+        &self,
+        conversation: &mut Conversation,
+        task: &Task,
+        cancel: &AtomicBool,
+        emit: &mut dyn FnMut(Event),
+    ) -> Report {
         let started = Instant::now();
         // One rule for everything that leaves the agent: no configured credential, in any event.
         let mut masked = |event: Event| emit(self.mask_event(event));
@@ -558,11 +571,26 @@ impl Agent {
             }),
         );
 
+        if let Some(line) = conversation.continues() {
+            log(&mut session, on_event, line);
+        }
+
         let mut stats = Stats::new();
         let finish = match catalog_error {
             Some(e) => Finish::error(String::new(), format!("cannot use the tool catalog: {e}")),
-            None => self.drive(task, &prefix, &catalog, &model, cancel, on_event, &mut session, &mut stats),
+            None => self.drive(
+                conversation,
+                task,
+                &prefix,
+                &catalog,
+                &model,
+                cancel,
+                on_event,
+                &mut session,
+                &mut stats,
+            ),
         };
+        conversation.settle(finish.exit, session.path());
 
         let finish = Finish {
             exit: finish.exit,
@@ -613,6 +641,7 @@ impl Agent {
     #[allow(clippy::too_many_arguments)]
     fn drive(
         &self,
+        conversation: &mut Conversation,
         task: &Task,
         prefix: &Prefix,
         catalog: &Arc<SanitizedCatalog>,
@@ -661,14 +690,13 @@ impl Agent {
             max_pending_reply_bytes: DEFAULT_MAX_PENDING_REPLY_BYTES,
         };
         let budget = TokenBudget::new(config.budget.tokens);
-        let mut store = Store::new();
         let mut pauses = 0u32;
 
         // The history keeps what happened; what leaves is masked at the sinks (the request below, the
         // session log, the events), so that one value is masked the same way wherever it is written.
-        let mut history = vec![Message::User { text: task.prompt.to_owned(), cache: false }];
+        conversation.begin(task.prompt);
+        let Conversation { history, previous_last, store, .. } = conversation;
         log(session, on_event, json!({"type": "user", "time": now_rfc3339(), "text": task.prompt}));
-        let mut previous_last: Option<usize> = None;
 
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -678,13 +706,13 @@ impl Agent {
                 model: model.to_owned(),
                 system: prefix.system.clone(),
                 tool: prefix.tool.clone(),
-                messages: with_cache_flags(&history, previous_last),
+                messages: with_cache_flags(history, *previous_last),
                 max_tokens: config.model.max_tokens,
                 effort: config.model.effort.clone(),
                 // What the budget still allows, so the provider stops retrying billed attempts at it.
                 token_allowance: Some(budget.limit().saturating_sub(budget.used())),
             };
-            previous_last = Some(history.len() - 1);
+            *previous_last = Some(history.len() - 1);
 
             // A key can arrive split over several deltas: the masker holds back the end of the text.
             let mut masker = StreamMasker::new(&self.redactor);
@@ -807,6 +835,8 @@ impl Agent {
             // sent nor masked. It is found when the response arrives: nothing of the turn runs, and a final answer
             // is no success.
             if self.opaque_secret(&response.blocks) {
+                // Kept, it would stop every later request of the conversation too.
+                history.pop();
                 return Finish::error(String::new(), OPAQUE_SECRET.to_owned());
             }
 
@@ -866,7 +896,7 @@ impl Agent {
                         task,
                         &host,
                         &mut limits,
-                        &mut store,
+                        store,
                         stats,
                         cancel,
                         on_event,
@@ -892,15 +922,15 @@ impl Agent {
                             "duration_s": result.duration.map(|d| d.as_secs_f64()),
                         }),
                     );
-                    if result.cancelled {
-                        return Finish::cancelled();
-                    }
                     history.push(Message::ToolResult {
                         tool_use_id: tool_use.id.clone(),
                         content: result.content,
                         is_error: result.is_error,
                         cache: false,
                     });
+                    if result.cancelled {
+                        return Finish::cancelled();
+                    }
                 }
                 continue;
             }

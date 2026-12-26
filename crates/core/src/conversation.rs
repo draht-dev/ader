@@ -1,0 +1,137 @@
+//! What the prompts of one session share: the message history and the scripts' store.
+//!
+//! The history is append-only: a message that was part of an answered request is never changed,
+//! removed or reordered, so the provider's cache of it stays valid. A prompt that ends early (a
+//! cancel, an error, the budget) is closed so that the next request is one a provider accepts.
+
+use std::path::Path;
+
+use ader_engine::Store;
+use ader_llm::Message;
+use serde_json::{json, Value};
+
+use crate::agent::Exit;
+
+/// Tells the model that what it was doing was stopped on purpose, so that it does not go on with it.
+const CANCELLED_NOTE: &str = "[The user cancelled this task before it was finished.]";
+
+/// The conversation of one session, for [`crate::Agent::run_in`]. A new one is empty.
+#[derive(Debug, Default)]
+pub struct Conversation {
+    pub(crate) history: Vec<Message>,
+    /// Index of the last message of the previous request, which keeps its cache breakpoint.
+    pub(crate) previous_last: Option<usize>,
+    /// What scripts kept with `store()`.
+    pub(crate) store: Store,
+    /// File name of the previous prompt's session log.
+    last_session: Option<String>,
+    /// Where the running prompt began.
+    open: Option<Mark>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Mark {
+    len: usize,
+    previous_last: Option<usize>,
+}
+
+impl Conversation {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Messages the next request will repeat.
+    pub fn messages(&self) -> usize {
+        self.history.len()
+    }
+
+    /// Session log line of a prompt that goes on with an earlier conversation; `None` for the first.
+    pub(crate) fn continues(&self) -> Option<Value> {
+        (!self.history.is_empty()).then(
+            || json!({"type": "continues", "messages": self.history.len(), "session": self.last_session}),
+        )
+    }
+
+    pub(crate) fn begin(&mut self, prompt: &str) {
+        self.open = Some(Mark { len: self.history.len(), previous_last: self.previous_last });
+        self.history.push(Message::User { text: prompt.to_owned(), cache: false });
+    }
+
+    /// Closes the running prompt, whatever ended it:
+    /// - every tool call gets a result, because a call without one makes the next request invalid;
+    /// - an answer that was cut off, refused or failed is kept as its text only, and one without text
+    ///   (reasoning alone, blank text) not at all: providers refuse to be sent those;
+    /// - a prompt that failed and left nothing but itself is taken out again. It was never answered,
+    ///   and what made the provider refuse it would make it refuse every later request too;
+    /// - after a cancel the model is told so.
+    pub(crate) fn settle(&mut self, exit: Exit, session: Option<&Path>) {
+        self.last_session = session.and_then(Path::file_name).map(|name| name.to_string_lossy().into_owned());
+        let Some(mark) = self.open.take() else { return };
+        self.answer_open_calls(mark.len, exit);
+        self.close_last_answer(exit);
+        match exit {
+            Exit::Cancelled => {
+                self.history.push(Message::User { text: CANCELLED_NOTE.to_owned(), cache: false });
+            }
+            Exit::Error | Exit::BudgetExceeded if self.history.len() == mark.len + 1 => {
+                self.history.truncate(mark.len);
+                self.previous_last = mark.previous_last;
+            }
+            _ => {}
+        }
+    }
+
+    fn answer_open_calls(&mut self, from: usize, exit: Exit) {
+        let last_answer = self.history.iter().rposition(|m| matches!(m, Message::Assistant { .. }));
+        let Some(at) = last_answer.filter(|at| *at >= from) else { return };
+        let Message::Assistant { blocks } = &self.history[at] else { return };
+        let answered = |id: &str| {
+            self.history[at..]
+                .iter()
+                .any(|m| matches!(m, Message::ToolResult { tool_use_id, .. } if tool_use_id == id))
+        };
+        let open: Vec<String> = blocks
+            .iter()
+            .filter(|b| kind(b) == "tool_use")
+            .filter_map(|b| b.get("id").and_then(Value::as_str))
+            .filter(|id| !answered(id))
+            .map(str::to_owned)
+            .collect();
+        let why = match exit {
+            Exit::Cancelled => "the user cancelled the task",
+            Exit::BudgetExceeded => "the token budget of the task was used up",
+            Exit::Ok | Exit::Error => "the task ended with an error",
+        };
+        self.history.extend(open.into_iter().map(|tool_use_id| Message::ToolResult {
+            tool_use_id,
+            content: format!("Not run: {why}."),
+            is_error: true,
+            cache: false,
+        }));
+    }
+
+    /// The last message, if it is an answer no request has carried yet.
+    fn close_last_answer(&mut self, exit: Exit) {
+        let last = self.history.len().saturating_sub(1);
+        if self.previous_last.is_some_and(|sent| sent >= last) {
+            return;
+        }
+        let Some(Message::Assistant { blocks }) = self.history.last_mut() else { return };
+        // `compaction` stands for the conversation before it, so it stays with any answer.
+        blocks.retain(|b| match kind(b) {
+            "text" => b.get("text").and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty()),
+            "compaction" => true,
+            _ => exit == Exit::Ok,
+        });
+        while blocks.last().is_some_and(|b| !matches!(kind(b), "text" | "compaction")) {
+            blocks.pop();
+        }
+        if blocks.is_empty() {
+            self.history.pop();
+        }
+    }
+}
+
+fn kind(block: &Value) -> &str {
+    block.get("type").and_then(Value::as_str).unwrap_or_default()
+}
