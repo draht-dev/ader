@@ -34,18 +34,20 @@ fn clean(text: &str) -> String {
 
 /// One line on stderr. Whatever it quotes (script errors, provider messages, paths) may carry
 /// terminal control sequences, so every line passes the filter, terminal or not.
+/// A failed write is ignored: `eprintln!` panics when the terminal was closed, and ader still has
+/// programs to end.
 pub fn say(line: impl std::fmt::Display) {
-    eprintln!("{}", clean(&line.to_string()));
+    let _ = writeln!(io::stderr().lock(), "{}", clean(&line.to_string()));
 }
 
 /// Fixed text of ader itself (version, usage), written as it is.
 pub fn print_static(text: &str) {
-    println!("{text}");
+    let _ = writeln!(io::stdout().lock(), "{text}");
 }
 
 /// The usage error: the message quotes what was typed.
 pub fn say_usage(message: &str, usage: &str) {
-    eprintln!("{}\n{usage}", clean(&format!("ader: {message}")));
+    let _ = writeln!(io::stderr().lock(), "{}\n{usage}", clean(&format!("ader: {message}")));
 }
 
 /// The final answer on stdout. A terminal gets text without control sequences; a pipe consumer

@@ -9,12 +9,15 @@ use std::net::TcpListener;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ader_config::SandboxBackend;
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use rustix::io::{fcntl_setfd, FdFlags};
 use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
 use rustix::termios::{tcgetattr, LocalModes};
 use serde_json::{json, Value};
@@ -130,11 +133,23 @@ fn ader(dir: &Path, url: &str) -> Command {
 
 // ---- the terminal ----
 
+/// What ader writes to the terminal, and what to pipes.
+#[derive(Clone, Copy, PartialEq)]
+enum Shows {
+    Nothing,
+    Answers,
+    /// Everything, so `Terminal::stderr` is the screen.
+    Everything,
+}
+
 /// ader with its stdin on a pseudo-terminal in line mode, as a shell would start it.
 struct Terminal {
     child: Child,
     keyboard: File,
     screen: Arc<Mutex<String>>,
+    /// Reads the screen until the terminal is closed.
+    closed: Arc<AtomicBool>,
+    watcher: Option<JoinHandle<()>>,
     stdout: Arc<Mutex<String>>,
     stderr: Arc<Mutex<String>>,
     /// The terminal is the controlling one of ader, so that its driver turns Ctrl+C into a SIGINT.
@@ -157,13 +172,19 @@ fn collect(mut from: impl Read + Send + 'static) -> Arc<Mutex<String>> {
 
 impl Terminal {
     fn start(dir: &Path, replies: Vec<Reply>) -> Self {
-        Self::start_with(dir, replies, false)
+        Self::start_with(dir, replies, Shows::Nothing)
     }
 
-    /// With `screen` stdout is the terminal too.
-    fn start_with(dir: &Path, replies: Vec<Reply>, screen: bool) -> Self {
+    fn start_with(dir: &Path, replies: Vec<Reply>, shows: Shows) -> Self {
         let (url, bodies) = mock(replies);
+        Self::attach(&ader(dir, &url), bodies, shows, true)
+    }
+
+    /// Runs the command on a new terminal, if possible (and wanted) as its controlling one.
+    fn attach(plain: &Command, bodies: Arc<Mutex<Vec<Value>>>, shows: Shows, controlling: bool) -> Self {
         let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        // A copy in ader or a program would keep the terminal open.
+        fcntl_setfd(&master, FdFlags::CLOEXEC).unwrap();
         grantpt(&master).unwrap();
         unlockpt(&master).unwrap();
         let name = ptsname(&master, Vec::new()).unwrap().into_string().unwrap();
@@ -173,29 +194,54 @@ impl Terminal {
             .custom_flags(rustix::fs::OFlags::NOCTTY.bits() as i32)
             .open(name)
             .unwrap();
-        let plain = ader(dir, &url);
         // `setsid --ctty` makes the terminal on stdin the controlling one and becomes ader (same pid).
         let path = std::env::var_os("PATH").unwrap_or_default();
-        let controlling = std::env::split_paths(&path).any(|d| d.join("setsid").is_file());
+        let controlling = controlling && std::env::split_paths(&path).any(|d| d.join("setsid").is_file());
         let mut cmd = if controlling { Command::new("setsid") } else { Command::new(plain.get_program()) };
         if controlling {
             cmd.arg("--ctty").arg(plain.get_program());
         }
-        cmd.current_dir(dir).env_clear().envs(plain.get_envs().filter_map(|(k, v)| Some((k, v?))));
-        cmd.stdin(tty.try_clone().unwrap()).stderr(Stdio::piped());
-        cmd.stdout(if screen { Stdio::from(tty) } else { Stdio::piped() });
+        cmd.args(plain.get_args()).current_dir(plain.get_current_dir().unwrap());
+        cmd.env_clear().envs(plain.get_envs().filter_map(|(k, v)| Some((k, v?))));
+        let on = |screen: bool| if screen { tty.try_clone().unwrap().into() } else { Stdio::piped() };
+        cmd.stdin(on(true)).stderr(on(shows == Shows::Everything));
+        cmd.stdout(on(matches!(shows, Shows::Answers | Shows::Everything)));
         let mut child = cmd.spawn().unwrap();
         let keyboard = File::from(master);
+        let (screen, closed) = (Arc::new(Mutex::new(String::new())), Arc::new(AtomicBool::new(false)));
+        let watcher = thread::spawn({
+            let (mut from, to, closed) = (keyboard.try_clone().unwrap(), screen.clone(), closed.clone());
+            move || {
+                let step = Timespec { tv_sec: 0, tv_nsec: 20_000_000 };
+                let mut buf = [0u8; 4096];
+                while !closed.load(Ordering::SeqCst) {
+                    if poll(&mut [PollFd::new(&from, PollFlags::IN)], Some(&step)) == Ok(0) {
+                        continue;
+                    }
+                    let Ok(n @ 1..) = from.read(&mut buf) else { return };
+                    to.lock().unwrap().push_str(&String::from_utf8_lossy(&buf[..n]));
+                }
+            }
+        });
         Self {
             stdout: child.stdout.take().map(collect).unwrap_or_default(),
-            stderr: collect(child.stderr.take().unwrap()),
-            screen: collect(keyboard.try_clone().unwrap()),
+            stderr: child.stderr.take().map_or_else(|| screen.clone(), collect),
+            screen,
+            closed,
+            watcher: Some(watcher),
             child,
             keyboard,
             controlling,
             prompts: 0,
             bodies,
         }
+    }
+
+    /// Closes the terminal, as closing its window does.
+    fn hang_up(&mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.watcher.take().unwrap().join().unwrap();
+        self.keyboard = File::open("/dev/null").unwrap();
     }
 
     fn until(&self, what: &str, mut done: impl FnMut() -> bool) {
@@ -490,7 +536,7 @@ fn a_terminal_gets_the_streamed_answer_without_control_sequences_and_credentials
     let dir = tempfile::tempdir().unwrap();
     let pieces = ["safe \u{1b}", "]52;c;aGVs", "bG8=\u{7}text ", "sk-test-\u{8}", "key-123456", " end"];
     let reply = answer_of(pieces.iter().map(|p| delta(p)).collect());
-    let mut t = Terminal::start_with(dir.path(), vec![reply], true);
+    let mut t = Terminal::start_with(dir.path(), vec![reply], Shows::Answers);
     t.enter("go");
     t.ready();
     let screen = t.screen.lock().unwrap().clone();
@@ -622,6 +668,52 @@ fn a_killed_supervisor_takes_the_program_and_its_children_along() {
         t.ready();
         t.until(&format!("end of the programs ({backend})"), || !runs(&mark));
     }
+}
+
+#[test]
+fn a_closed_terminal_ends_ader_with_129_and_leaves_nothing() {
+    let mut wrong = Vec::new();
+    for (backend, dir, mark) in backends() {
+        for (args, program) in [(&[][..], false), (&[], true), (&["-p", "go"], true)] {
+            let cache = tempfile::tempdir().unwrap();
+            let (url, bodies) = mock(vec![scripts(&[&stubborn(&mark)])]);
+            let mut command = ader(dir.path(), &url);
+            command.args(args).env("XDG_CACHE_HOME", cache.path());
+            let mut t = Terminal::attach(&command, bodies, Shows::Everything, true);
+            if !t.controlling {
+                return eprintln!("SKIPPED: `setsid` is not on PATH, so ader has no controlling terminal");
+            }
+            if args.is_empty() {
+                t.ready();
+            }
+            if program {
+                t.press("go\n");
+                t.until("program", || runs(&mark));
+            }
+            t.hang_up();
+            // The shell passes the signal on, and the system sends one more when the shell ends.
+            let again = format!("for i in 1 2 3 4 5 6 7 8; do kill -HUP {} || exit 0; done", t.child.id());
+            Command::new("sh").args(["-c", &again]).stderr(Stdio::null()).status().unwrap();
+            let code = t.exit_code();
+            let stage = fs::read_dir(cache.path().join("ader/stage")).map_or(0, Iterator::count);
+            if (code, runs(&mark), stage) != (Some(129), false, 0) {
+                let programs = runs(&mark);
+                wrong.push(format!("{backend} {args:?}, program {program}: exit {code:?}, program left {programs}, {stage} staging directories left"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn an_idle_prompt_notices_a_closed_terminal_before_the_signal() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, bodies) = mock(Vec::new());
+    // The terminal is not the controlling one, so no signal comes at all.
+    let mut t = Terminal::attach(&ader(dir.path(), &url), bodies, Shows::Everything, false);
+    t.ready();
+    t.hang_up();
+    assert_eq!(t.exit_code(), Some(129));
 }
 
 // ---- AGENTS.md and skills, in every mode ----

@@ -56,8 +56,11 @@ unless Ctrl+C discards it.
 
 Ctrl+C ends the running task and nothing else: the model call, the script, and every program the script
 started. Then the prompt comes back. Ending programs can take some seconds. Pressing Ctrl+C again does not
-end ader in between, so no program is left behind. SIGTERM ends the task and then ader (exit 130),
-SIGHUP too (exit 129); a second one of these ends ader at once.
+end ader in between, so no program is left behind.
+
+SIGTERM ends the task and then ader (exit 130); a second one ends ader at once. Closing the terminal
+(SIGHUP) ends the task and then ader too (exit 129). A repeated SIGHUP changes nothing, because one closed
+terminal often sends several.
 
 Programs that scripts start do not have your terminal, in any backend. One that wants a password there, such as
 `git` over HTTPS, fails at once, and the model sees its message. With `sandbox.backend = "off"` there is one way

@@ -54,9 +54,9 @@ impl Signals {
         let new = || Arc::new(AtomicBool::new(false));
         let signals = Self { cancel: new(), leave: new(), hangup: new() };
         flag::register(SIGHUP, signals.hangup.clone())?;
-        for (signal, code) in [(SIGTERM, EXIT_CANCELLED), (SIGHUP, EXIT_HANGUP)] {
-            // As in the other modes, a second one of these ends the process at once.
-            flag::register_conditional_shutdown(signal, code, signals.leave.clone())?;
+        // As in the other modes, a second SIGTERM ends the process at once, a second SIGHUP does not.
+        flag::register_conditional_shutdown(SIGTERM, EXIT_CANCELLED, signals.leave.clone())?;
+        for signal in [SIGTERM, SIGHUP] {
             // Before `cancel`: see `take_interrupt`.
             flag::register(signal, signals.leave.clone())?;
             flag::register(signal, signals.cancel.clone())?;
@@ -69,6 +69,12 @@ impl Signals {
     /// is set before its `cancel`, so whoever looks at `leaving` next sees it.
     fn take_interrupt(&self) -> bool {
         self.cancel.swap(false, Ordering::SeqCst)
+    }
+
+    /// The terminal is gone, as if its SIGHUP had come already.
+    fn hang_up(&self) {
+        self.hangup.store(true, Ordering::SeqCst);
+        self.leave.store(true, Ordering::SeqCst);
     }
 
     /// The exit code, once a signal asked ader to end.
@@ -274,16 +280,21 @@ impl Input<'_> {
                 line.pop();
                 return Line::Text(line);
             }
-            match poll(&mut [PollFd::new(&stdin, PollFlags::IN)], Some(&POLL)) {
+            let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
+            match poll(&mut fds, Some(&POLL)) {
                 Ok(0) | Err(Errno::INTR) => continue,
                 // A read tells what is wrong, if anything is.
                 Ok(_) | Err(_) => {}
             }
+            let closed = fds[0].revents().contains(PollFlags::HUP);
             match read(stdin, &mut buf) {
                 Ok(n) if n > 0 => self.pending.extend_from_slice(&buf[..n]),
                 Err(Errno::INTR | Errno::AGAIN) => {}
                 // Ctrl+D, or the terminal is gone.
                 _ => {
+                    if closed {
+                        self.signals.hang_up();
+                    }
                     say("");
                     return Line::End;
                 }
