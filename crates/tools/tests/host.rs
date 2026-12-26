@@ -927,6 +927,8 @@ fn a_secret_at_the_exec_cut_leaves_no_fragment_at_any_offset() {
     let mut config = off();
     config.allow.exec = strings(&["sh"]);
     config.hooks.truncate_kb = 1;
+    // The sweep starts 320 programs in one task.
+    config.budget.exec_max = 1000;
     let h = ToolHost::new(dir.path().to_path_buf(), &config, Redactor::new([secret.to_owned()])).unwrap();
     for (field, redirect) in [("stdout", ""), ("stderr", ">&2")] {
         let mut cut_inside_secret = 0;

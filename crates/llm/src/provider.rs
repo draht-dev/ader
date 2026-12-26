@@ -24,13 +24,16 @@ pub fn from_env(model_use: &str) -> Result<Box<dyn Provider>, LlmError> {
     select(model_use, ader_credentials::var)
 }
 
-fn select(model_use: &str, get: impl Fn(&str) -> Option<String>) -> Result<Box<dyn Provider>, LlmError> {
+pub(crate) fn select(
+    model_use: &str,
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<Box<dyn Provider>, LlmError> {
     let provider = model_use.split_once('/').map_or("", |(p, _)| p);
     let var = |k: &str| get(k).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     // The key as the environment holds it: the provider also redacts its untrimmed form.
     let raw = |k: &str| get(k).filter(|v| !v.trim().is_empty());
     ader_credentials::check_lengths(&get).map_err(LlmError::Setup)?;
-    let need = |k: &str| var(k).ok_or_else(|| LlmError::Setup(format!("no credentials: set {k}")));
+    let need = |k: &str| var(k).ok_or_else(|| LlmError::NotConfigured(format!("no credentials: set {k}")));
     Ok(match provider {
         "anthropic" => {
             if let Some(base) = var("ANTHROPIC_BASE_URL") {
@@ -43,7 +46,9 @@ fn select(model_use: &str, get: impl Fn(&str) -> Option<String>) -> Result<Box<d
             let key = match (&base, raw("OPENAI_API_KEY")) {
                 (_, Some(key)) => Some(key),
                 (Some(_), None) => None,
-                (None, None) => return Err(LlmError::Setup("no credentials: set OPENAI_API_KEY".into())),
+                (None, None) => {
+                    return Err(LlmError::NotConfigured("no credentials: set OPENAI_API_KEY".into()))
+                }
             };
             let base = base.unwrap_or_else(|| OPENAI_BASE_URL.to_owned());
             Box::new(OpenAi::new(OpenAiFlavor::OpenAi, checked_base("OPENAI_BASE_URL", &base)?, key))
@@ -59,7 +64,9 @@ fn select(model_use: &str, get: impl Fn(&str) -> Option<String>) -> Result<Box<d
         }
         "openai-compat" => {
             let base = need("OPENAI_COMPAT_BASE_URL").map_err(|_| {
-                LlmError::Setup("no base URL: set OPENAI_COMPAT_BASE_URL (e.g. http://127.0.0.1:8080/v1)".into())
+                LlmError::NotConfigured(
+                    "no base URL: set OPENAI_COMPAT_BASE_URL (e.g. http://127.0.0.1:8080/v1)".into(),
+                )
             })?;
             Box::new(OpenAi::new(
                 OpenAiFlavor::Compatible,
@@ -68,7 +75,7 @@ fn select(model_use: &str, get: impl Fn(&str) -> Option<String>) -> Result<Box<d
             ))
         }
         other => {
-            return Err(LlmError::Setup(format!(
+            return Err(LlmError::NotConfigured(format!(
                 "unknown provider `{other}` in `{model_use}`; available: anthropic, openai, openrouter, openai-compat"
             )))
         }

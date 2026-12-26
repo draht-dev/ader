@@ -34,11 +34,6 @@ use crate::paths::Sandbox;
 use crate::reopen;
 use crate::stage::{self, remove_tree, CollectError, Home, Policy, Stop};
 
-/// Directory entries one search of a write root may look at. A tree this big is refused by
-/// the native backend (it cannot show that nothing protected is in it) and cut short for
-/// bubblewrap, which only uses the result to keep known protected paths read-only up front.
-const NATIVE_SCAN_ENTRIES: usize = 1_000_000;
-const STAGED_SCAN_ENTRIES: usize = 100_000;
 /// Environment variables of ader that the program may inherit. Nothing else is: not `PATH`
 /// (rebuilt below), not `HOME`, and no name that could hold a secret.
 const INHERITED_ENV: &[&str] = &["LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "LC_COLLATE", "LC_TIME", "TZ"];
@@ -158,7 +153,7 @@ impl SandboxRuntime {
             stage_root: default_stage_root(&project_root),
             project_root,
             path_dirs,
-            scan_entries: NATIVE_SCAN_ENTRIES,
+            scan_entries: gitconfig::SCAN_ENTRIES,
             landlock_abi_cap: None,
             landlock: OnceLock::new(),
             bwrap: OnceLock::new(),
@@ -395,13 +390,15 @@ impl SandboxRuntime {
             landlock_abi_cap: self.landlock_abi_cap,
         };
         let mut roots = write_roots(sb);
+        // A repository outside the write-root walk can name a write root, too.
+        let indexed = gitconfig::indexed(sb, &[], None)?.into_paths();
         match chosen.backend {
             Backend::Landlock => {
                 // Before the scan: a `.ader` that appears during the call is taken for one the program
                 // planted. The first spill of a host whose state was not set up would be that. A state
                 // directory that cannot be had (a link, a file) is left to the scan, which protects it.
                 let _ = ader_hooks::state_dir(sb.root());
-                let found = settled_scan(sb, &mut roots, self.scan_entries, true);
+                let found = settled_scan(sb, &mut roots, self.scan_entries, true, indexed);
                 if let Some(why) = found.incomplete {
                     return Err(violation(
                         format!("exec is refused: the native sandbox cannot be used for this project ({why})"),
@@ -421,13 +418,22 @@ impl SandboxRuntime {
                         fs::create_dir_all(root).map_err(|e| fail("write root", &e))?;
                     }
                 }
-                let found = settled_scan(sb, &mut roots, STAGED_SCAN_ENTRIES, false);
+                // This walk only adds read-only mounts. The batch is checked at apply even
+                // when the walk could not list every directory or ran out of entries.
+                let mut found = settled_scan(sb, &mut roots, 100_000, false, GitPaths::default());
+                if let Some(why) = found.git.incomplete {
+                    return Err(gitconfig::refused(why).into());
+                }
+                // Check these targets at apply, including ones that don't exist to bind yet.
+                found.independent.extend(indexed.dirs);
+                found.independent.extend(indexed.files);
                 // Only what lies in a write root is mounted again, read-only, over its overlay: that
                 // is readable already. Anything else would widen what the program may read.
                 spec.read_only = found
                     .protected
                     .iter()
-                    .filter(|p| roots.iter().any(|r| p.starts_with(r)))
+                    // A bind follows a symbolic link and would cover unrelated target files.
+                    .filter(|p| roots.iter().any(|r| p.starts_with(r)) && !p.is_symlink())
                     .map(Os::new)
                     .collect();
                 let mut staged = Vec::new();
@@ -524,8 +530,14 @@ fn write_roots(sb: &Sandbox) -> Vec<PathBuf> {
 /// lookup alone. Where something else is protected at the nested root, above it, or between it and
 /// the root that encloses it (a git hooks directory, say), that protection wins: the grant of the
 /// enclosing root never reached into it, so the nested root would be the only way to write there.
-fn settled_scan(sb: &Sandbox, roots: &mut Vec<PathBuf>, budget: usize, check_links: bool) -> Scan {
-    let found = scan(sb, roots, budget, check_links);
+fn settled_scan(
+    sb: &Sandbox,
+    roots: &mut Vec<PathBuf>,
+    budget: usize,
+    check_links: bool,
+    outside: GitPaths,
+) -> Scan {
+    let found = scan_after(sb, roots, budget, check_links, outside, None);
     let all = roots.clone();
     let overridden = |r: &PathBuf| {
         all.iter().any(|outer| outer != r && r.starts_with(outer))
@@ -535,7 +547,7 @@ fn settled_scan(sb: &Sandbox, roots: &mut Vec<PathBuf>, budget: usize, check_lin
         return found;
     }
     roots.retain(|r| !overridden(r));
-    scan_after(sb, roots, budget, check_links, Some(&found))
+    scan_after(sb, roots, budget, check_links, GitPaths::default(), Some(&found))
 }
 
 /// The program of one call.
@@ -763,6 +775,14 @@ fn finish_staged(
     for change in &changes {
         match policy.refuse(change) {
             Ok(Some(why)) => refused.push((change.path.clone(), why)),
+            // A missing parent has no live subtree to check for removal. A new symlink there
+            // could redirect a sibling repository's hooks to files from the same batch.
+            Ok(None)
+                if matches!(change.kind, stage::Kind::Symlink(_))
+                    && protected.iter().any(|p| p.starts_with(&change.path)) =>
+            {
+                refused.push((change.path.clone(), "would redirect a protected path".into()));
+            }
             Ok(None) => {}
             Err(stop) => return stopped(stop, top),
         }
@@ -855,7 +875,7 @@ fn protected_name(name: &OsStr) -> bool {
 /// The search has no depth limit. If it cannot finish (more than `budget` entries, a directory
 /// that cannot be listed) `incomplete` says why and nothing unexamined is granted.
 pub fn scan(sb: &Sandbox, roots: &[PathBuf], budget: usize, check_links: bool) -> Scan {
-    scan_after(sb, roots, budget, check_links, None)
+    scan_after(sb, roots, budget, check_links, GitPaths::default(), None)
 }
 
 /// [`scan`], continuing from `before`, the result of a scan over more roots: what it found (git paths,
@@ -866,10 +886,12 @@ fn scan_after(
     roots: &[PathBuf],
     budget: usize,
     check_links: bool,
+    outside: GitPaths,
     before: Option<&Scan>,
 ) -> Scan {
     let env = |name: &str| env::var_os(name);
     let mut initial = gitconfig::collect_for(sb, &sb.root().join(".ader-scan"), &env);
+    initial.extend(outside);
     if let Some(before) = before {
         initial.dirs.extend(before.git.dirs.iter().cloned());
         initial.files.extend(before.git.files.iter().cloned());
@@ -878,6 +900,7 @@ fn scan_after(
     // root and the root itself (their hooks directories, included configs).
     for root in roots {
         let above = gitconfig::collect_for(sb, &root.join(".ader-scan"), &env);
+        initial.incomplete = initial.incomplete.or(above.incomplete);
         for d in above.dirs {
             if !initial.dirs.contains(&d) {
                 initial.dirs.push(d);
@@ -915,6 +938,9 @@ fn scan_after(
     } else {
         first
     };
+    if let Some(why) = git.incomplete {
+        out.incomplete.get_or_insert_with(|| why.to_owned());
+    }
     // A file with links that lie outside what was searched can be changed through them, and
     // Landlock cannot tell. Fail closed.
     for (path, nlink, seen) in links.into_iter().flat_map(HashMap::into_values) {
@@ -1029,7 +1055,8 @@ impl Walk<'_> {
             }
             return vec![dir.to_owned()];
         }
-        let entries = match fs::read_dir(dir).and_then(|e| e.collect::<Result<Vec<_>, _>>()) {
+        let entries = match fs::read_dir(dir).and_then(|e| e.take(self.budget).collect::<Result<Vec<_>, _>>())
+        {
             Ok(entries) => entries,
             Err(e) => return self.incomplete(format!("cannot list {}: {e}", dir.display())),
         };
@@ -1039,6 +1066,9 @@ impl Walk<'_> {
                 .incomplete(format!("more than the limit of directory entries under {}", dir.display()));
         }
         self.budget -= entries.len() + 1;
+        if entries.iter().any(|e| e.file_name().eq_ignore_ascii_case(".git")) {
+            self.git.extend(gitconfig::repository(self.sb, dir));
+        }
         // A directory with an entry named HEAD is treated like `.git`: nothing at or below it.
         if entries.iter().any(|e| e.file_name().eq_ignore_ascii_case("HEAD")) {
             self.out.protected.push(dir.to_owned());
@@ -1054,12 +1084,6 @@ impl Walk<'_> {
             }
             return Vec::new();
         }
-        if entries.iter().any(|e| e.file_name() == ".git") {
-            let found = gitconfig::collect_for(self.sb, &dir.join(".ader-scan"), &|n| env::var_os(n));
-            self.git.dirs.extend(found.dirs);
-            self.git.files.extend(found.files);
-        }
-
         let mut whole = !must_split;
         let mut parts = Vec::new();
         for entry in entries {
@@ -1359,7 +1383,7 @@ mod tests {
                 sb.protect_global_config(&root.join("area/cfg/ader.toml")).unwrap();
                 let mut roots = write_roots(&sb);
                 assert!(roots.contains(&root.join("area/transit/out")), "{roots:?}");
-                let found = settled_scan(&sb, &mut roots, 1000, check_links);
+                let found = settled_scan(&sb, &mut roots, 1000, check_links, GitPaths::default());
                 // The nested root is dropped when the hooks directory is at or above it; the rest stays.
                 let dropped = !roots.contains(&root.join("area/transit/out"));
                 assert_eq!(dropped, hooks == "area/transit", "{hooks} {check_links}: {roots:?}");

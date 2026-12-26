@@ -23,6 +23,8 @@ pub struct Conversation {
     pub(crate) previous_last: Option<usize>,
     /// What scripts kept with `store()`.
     pub(crate) store: Store,
+    /// `provider/model-id` of the model that answered last: with a role not always the same one.
+    pub(crate) author: Option<String>,
     /// File name of the previous prompt's session log.
     last_session: Option<String>,
     /// Where the running prompt began.
@@ -99,7 +101,7 @@ impl Conversation {
             .collect();
         let why = match exit {
             Exit::Cancelled => "the user cancelled the task",
-            Exit::BudgetExceeded => "the token budget of the task was used up",
+            Exit::BudgetExceeded => "a budget of the task was used up",
             Exit::Ok | Exit::Error => "the task ended with an error",
         };
         self.history.extend(open.into_iter().map(|tool_use_id| Message::ToolResult {

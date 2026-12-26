@@ -3,6 +3,7 @@
 mod args;
 mod events;
 mod repl;
+mod route;
 mod rpc;
 mod sanitize;
 mod sink;
@@ -14,10 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use ader_config::Config;
-use ader_core::{Agent, Event, ProjectContext, Report, Task};
-use ader_engine::QuickJs;
+use ader_core::{Event, ProjectContext, Report, Task};
 use ader_hooks::{env_credentials, env_secrets, Redactor};
-use ader_llm::provider_from_env;
 use ader_tools::ToolHost;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::flag;
@@ -168,9 +167,9 @@ fn run(options: Options) -> ExitCode {
     if options.effort.is_some() {
         config.model.effort = options.effort;
     }
-    let client = match provider_from_env(&config.model.use_) {
-        Ok(client) => client,
-        Err(e) => return fail(mode, e),
+    let agent = match route::agent(mode, &mut config, &root) {
+        Ok(agent) => agent,
+        Err(code) => return code,
     };
 
     let (project, notices) = match ProjectContext::load(&root, &config) {
@@ -181,7 +180,7 @@ fn run(options: Options) -> ExitCode {
         say(format_args!("ader: {notice}"));
     }
     if mode == Mode::Repl {
-        return repl::start(client, &config, &root, options.session, project);
+        return repl::start(agent, &config, &root, options.session, project);
     }
 
     // The first signal asks the run to stop (children killed, temp files removed, summary
@@ -202,7 +201,7 @@ fn run(options: Options) -> ExitCode {
         return fail(mode, "cannot install the signal handler");
     }
 
-    let agent = Agent::new(client, Box::new(QuickJs)).with_project(project).with_own_sessions();
+    let agent = agent.with_project(project).with_own_sessions();
     if mode == Mode::Rpc {
         let settings = rpc::Settings {
             agent: &agent,
@@ -242,10 +241,14 @@ fn progress(event: &Event) {
                 one_line(error.as_deref().unwrap_or("unknown error"), MAX_ERROR_LINE_CHARS)
             ));
         }
-        Event::BudgetExceeded { used, limit } => {
+        Event::BudgetExceeded { rule: "budget.task_min", used, limit } => {
+            say(format_args!("ader: time budget used up ({used} of {limit} min)"));
+        }
+        Event::BudgetExceeded { used, limit, .. } => {
             say(format_args!("ader: token budget exceeded ({used} of {limit} tokens)"));
         }
         Event::SessionError(message) => say(format_args!("ader: warning: {message}")),
+        Event::ModelFallback(fallback) => say(route::fallback_line(fallback)),
         Event::TaskStarted { .. }
         | Event::TextDelta(_)
         | Event::ScriptStarted { .. }
@@ -292,6 +295,7 @@ fn summary(report: &Report) -> String {
     if let Some(cost) = report.cost_usd {
         line.push_str(&format!(", cost ${cost:.4}"));
     }
+    line.push_str(&route::summary(report));
     if let Some(path) = &report.session_path {
         line.push_str(&format!(", session {}", path.display()));
     }

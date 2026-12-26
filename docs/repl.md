@@ -56,11 +56,14 @@ unless Ctrl+C discards it.
 
 Ctrl+C ends the running task and nothing else: the model call, the script, and every program the script
 started. Then the prompt comes back. Ending programs can take some seconds. Pressing Ctrl+C again does not
-end ader in between, so no program is left behind. There is one exception: with `sandbox.backend = "off"` a
-program that moved itself into a session of its own (`setsid`) keeps running, in every mode.
+end ader in between, so no program is left behind. There is one exception: with `sandbox.backend = "off"`
+ader reaches only the process group of the program it started. Everything that leaves this group keeps
+running, in every mode: what was started with `setsid`, but also the jobs of a shell with job control
+(`set -m`).
 
 Ctrl+C also works while nobody reads the answer, for example when ader's stdout is a pipe to a program that
-has stopped reading. The rest of that answer is then not written.
+has stopped reading. The rest of that answer is then not written. Only the end of a character that is partly
+out and a line break still follow, before the next answer or when ader ends, if there is room.
 
 SIGTERM ends the task and then ader (exit 130); a second one ends ader at once. Closing the terminal
 (SIGHUP) ends the task and then ader too (exit 129). A repeated SIGHUP changes nothing, because one closed
@@ -77,6 +80,9 @@ through `GPG_TTY`, can still ask there. An answer typed after its timeout is tak
 The prompts of a session share one conversation. Each request holds the same prefix and all earlier
 messages unchanged, so the provider's prompt cache keeps working from prompt to prompt. Values that
 scripts keep with `store()` stay until `/new`.
+
+With a role (`--model implement`) every prompt starts at the first model of its chain again, unless that model
+cannot continue the conversation: [router.md](router.md).
 
 Budgets count per prompt, as if each were an `ader -p` run. A long conversation is sent again
 with every request and counts against `budget.tokens` each time, also when it comes from the cache: when
@@ -97,8 +103,9 @@ Each prompt has a session log of its own, as each `-p` run has. If the conversat
 the prompt starts, the second line of the log is
 `{"type": "continues", "messages": <n>, "session": "<file>"}`: the conversation so far had `n` messages, and
 `file` is the log of the prompt before (`null` if it has none). The line is missing while the conversation is
-empty: for the first prompt, after `/new`, and also for the next prompt when the first one got no answer.
-The results and the note that ader adds after a cancel are not in the logs.
+empty: for the first prompt, after `/new`, and also for the next prompt when the first one failed and was
+taken out of the conversation. A first prompt that you cancelled stays in it, even without an answer, so the
+next one has the line. The results and the note that ader adds after a cancel are not in the logs.
 
 ## AGENTS.md
 
@@ -169,3 +176,5 @@ in the project may also change them, for later sessions.
 - Output files under `.ader/tmp/` are deleted when their prompt ends. A later prompt of the conversation that
   wants to read one gets an error and has to run the script again.
 - A paste without `<<END` is one prompt per line.
+- With `ader 2>&1 | program`, a program that stops reading makes ader wait at its next message on stderr:
+  Ctrl+C has no effect until it reads again, and only a second SIGTERM ends ader.

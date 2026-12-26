@@ -12,8 +12,6 @@ use std::sync::Arc;
 
 use ader_config::Config;
 use ader_core::{Agent, Conversation, Event, Exit, ProjectContext, Task};
-use ader_engine::QuickJs;
-use ader_llm::Provider;
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::io::{read, Errno};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
@@ -86,17 +84,13 @@ impl Signals {
 
 /// Runs the session to its end. The exit code is 0 however the last task ended, unless a signal
 /// ended ader.
-pub fn start(
-    client: Box<dyn Provider>,
-    config: &Config,
-    root: &Path,
-    session: bool,
-    project: ProjectContext,
-) -> ExitCode {
+pub fn start(agent: Agent, config: &Config, root: &Path, session: bool, project: ProjectContext) -> ExitCode {
     let Ok(signals) = Signals::install() else {
         return fail(Mode::Repl, "cannot install the signal handler");
     };
-    say(format_args!("ader {}, {}, {}", env!("CARGO_PKG_VERSION"), config.model.use_, root.display()));
+    let role = agent.role().map(|role| format!(" (role {role})")).unwrap_or_default();
+    let model = &config.model.use_;
+    say(format_args!("ader {}, {model}{role}, {}", env!("CARGO_PKG_VERSION"), root.display()));
     if let Some(bytes) = project.instructions_bytes() {
         say(format_args!("AGENTS.md is part of the prompt ({bytes} bytes)"));
     }
@@ -106,9 +100,10 @@ pub fn start(
     }
     say("/help lists the commands, Ctrl+D ends ader");
 
-    let agent = Agent::new(client, Box::new(QuickJs)).with_project(project).with_own_sessions();
+    let agent = agent.with_project(project).with_own_sessions();
     let mut conversation = Conversation::new();
     let mut input = Input { signals: &signals, pending: Vec::new() };
+    let mut answer = AnswerStream::new(&signals.cancel);
     loop {
         let prompt = match input.next() {
             Entered::Prompt(text) => text,
@@ -125,7 +120,7 @@ pub fn start(
             Entered::End => return signals.leaving().unwrap_or(ExitCode::SUCCESS),
         };
         let task = Task { prompt: &prompt, project_root: root, config, session };
-        run(&agent, &mut conversation, &task, &signals);
+        run(&agent, &mut conversation, &mut answer, &task, &signals);
         // A Ctrl+C that ended the task, or came just after it, is not meant for the next line.
         signals.take_interrupt();
         if let Some(code) = signals.leaving() {
@@ -135,9 +130,14 @@ pub fn start(
 }
 
 /// Runs one prompt: its text streams to stdout, everything else goes to stderr.
-fn run(agent: &Agent, conversation: &mut Conversation, task: &Task, signals: &Signals) {
+fn run(
+    agent: &Agent,
+    conversation: &mut Conversation,
+    answer: &mut AnswerStream,
+    task: &Task,
+    signals: &Signals,
+) {
     let before = conversation.messages();
-    let mut answer = AnswerStream::new(&signals.cancel);
     let report = agent.run_in(conversation, task, &signals.cancel, &mut |event| match event {
         Event::TextDelta(text) => answer.push(&text),
         other => {
@@ -146,11 +146,14 @@ fn run(agent: &Agent, conversation: &mut Conversation, task: &Task, signals: &Si
         }
     });
     answer.end();
+    let cut = answer.take_cut();
     if report.exit == Exit::Cancelled {
         // The terminal left the cursor behind its `^C`.
         say("");
-    } else if answer.is_cut() {
-        say("ader: the answer was complete, but Ctrl+C came before stdout had taken all of it");
+    } else if cut {
+        say(
+            "ader: the answer was complete, but its output was interrupted before stdout had taken all of it",
+        );
     }
     if let Some(error) = &report.error {
         say(format_args!("ader: {error}"));
