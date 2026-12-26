@@ -32,7 +32,8 @@ ader.toml:3: budget.tokens: loosens the global rule: 5000 is above the global li
 ```
 
 Only fields the global file sets are constrained. A field it leaves out is free in the project
-file, and one that neither file sets keeps its default. Defaults are not rules.
+file, and one that neither file sets keeps its default. Defaults are not rules. Two fields are
+stricter: `allow.net` and `sandbox.bwrap_path` cannot be opened by a project at all (see the table).
 
 ## Field by field
 
@@ -43,6 +44,7 @@ file, and one that neither file sets keeps its default. Defaults are not rules.
 | `allow.read` | allowlist | list only paths inside one of the global entries (`.` covers all; `src` covers `src` and `src/a`, not `src2`); `[]` is always allowed |
 | `allow.write` | allowlist | same as `allow.read` |
 | `allow.exec` | allowlist | list only programs the global list has; `[]` is always allowed |
+| `allow.net` | allowlist ([network.md](network.md)) | list only hosts and ports inside one of the global entries (`*.example.com` covers `a.example.com` and `*.a.example.com`, not `example.com`; an entry without a port is one for 443 and 80); without a global list only `[]`: a project cannot open the network by itself |
 | `budget.max_file_kb` | limit | set a value at most the global one (the minimum wins) |
 | `budget.script_s` | limit | at most the global value |
 | `budget.tokens` | limit | at most the global value |
@@ -69,7 +71,7 @@ These keys are rejected today. When they arrive they follow these rules, so that
 written now keeps its meaning:
 
 - Deny lists (`hooks.deny`): union. The project may add patterns, never remove a global one.
-- Network allowlist (`allow.net`) and other allowlists: subset, as `allow.exec`.
+- Other allowlists: subset, as `allow.exec`.
 - Other limits and budgets (`budget.read_mb`, `budget.write_mb`, `budget.exec_max`,
   `budget.task_min`, `budget.cost_usd`): minimum wins, as `budget.tokens`.
 - Booleans that grant a capability: the project may only turn them off.
