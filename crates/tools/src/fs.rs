@@ -527,6 +527,10 @@ pub fn list_body(
         count.fetch_add(u64::from(out), Ordering::Relaxed);
         out
     };
+    // The walker comes back only with an entry its filter lets through. So the filter leaves out
+    // directories alone, and none once the time is over; files are left out where every one is
+    // preceded by a look at cancel and deadline.
+    let (dir_left_out, deadline) = (left_out.clone(), ctx.deadline);
     // The crate also reads the ignore files of every directory above the start, so those count.
     let walkable = req.recursive && req.path.ancestors().all(ignore_files_are_safe);
     if walkable {
@@ -543,7 +547,10 @@ pub fn list_body(
                 if e.depth() == 0 {
                     return true;
                 }
-                if e.file_name() == ".git" || left_out(e.path()) {
+                let is_dir = e.file_type().is_some_and(|t| t.is_dir());
+                if e.file_name() == ".git"
+                    || (is_dir && (Instant::now() >= deadline || dir_left_out(e.path())))
+                {
                     return false;
                 }
                 if is_dir && !ignore_files_are_safe(e.path()) {
@@ -562,8 +569,11 @@ pub fn list_body(
                 continue;
             }
             let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
-            found.push((sb.display(entry.path()), entry.into_path(), is_dir));
+            if is_dir || !left_out(entry.path()) {
+                found.push((sb.display(entry.path()), entry.into_path(), is_dir));
+            }
         }
+        check_alive("fs.list", ctx)?;
         let entered_not = unsafe_dirs.lock().map(|dirs| dirs.clone()).unwrap_or_default();
         found.extend(entered_not.into_iter().map(|path| (sb.display(&path), path, true)));
     } else {

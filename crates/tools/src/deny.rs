@@ -154,18 +154,19 @@ struct View {
 impl View {
     /// The first pattern that covers `path`, an absolute path without `.` and `..`.
     fn covering(&self, path: &Path) -> Option<&DenyRule> {
-        let covers =
-            |rule: &&Rule| {
-                let written = match path.strip_prefix(&self.root) {
-                    Ok(inside) => rule.pattern.covers(0, components(inside)),
-                    // Outside the project, reached through a link that `allow` names.
-                    Err(_) => rule.pattern.floats() && rule.pattern.covers(0, components(path)),
-                };
-                written
-                    || rule.real.as_ref().and_then(|real| path.strip_prefix(real).ok()).is_some_and(|below| {
-                        rule.pattern.covers(rule.pattern.fixed().len(), components(below))
-                    })
+        let covers = |rule: &&Rule| {
+            let written = match path.strip_prefix(&self.root) {
+                Ok(inside) => rule.pattern.covers(0, components(inside)),
+                // Outside the project, reached through a link that `allow` names.
+                Err(_) => rule.pattern.floats() && rule.pattern.covers(0, components(path)),
             };
+            written
+                || rule
+                    .real
+                    .as_ref()
+                    .and_then(|real| below(path, real))
+                    .is_some_and(|below| rule.pattern.covers(rule.pattern.fixed().len(), below))
+        };
         self.rules.iter().find(covers).map(|rule| &rule.rule)
     }
 
@@ -219,6 +220,12 @@ fn components(path: &Path) -> impl Iterator<Item = &[u8]> {
         Component::Normal(name) => Some(name.as_bytes()),
         _ => None,
     })
+}
+
+/// The names `path` has below `dir`, if it is in it. ASCII case does not matter, as in the patterns.
+fn below<'a>(path: &'a Path, dir: &Path) -> Option<impl Iterator<Item = &'a [u8]>> {
+    let mut names = components(path);
+    components(dir).all(|d| names.next().is_some_and(|name| name.eq_ignore_ascii_case(d))).then_some(names)
 }
 
 /// The names of a path argument: as spelled, with the links above it resolved, and `path`.

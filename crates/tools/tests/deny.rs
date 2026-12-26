@@ -158,6 +158,55 @@ fn a_pattern_covers_what_its_names_lead_to() {
     assert_eq!(list(&h, "hop", false).1, 1);
 }
 
+/// Names are compared without regard to ASCII case behind a link too.
+#[test]
+fn the_target_of_a_link_is_denied_in_any_case() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    put(root, "data/SECRET");
+    put(root, "data/secrets");
+    symlink("data", root.join("link")).unwrap();
+    let h = host(root, &["link/secret"], |_| {});
+    for path in ["link/SECRET", "data/SECRET", "data/secret"] {
+        assert_denied(read(&h, path), path);
+        assert_denied(write(&h, path), path);
+    }
+    assert_eq!(list(&h, "data", false), (vec!["data/secrets".into()], 1));
+    read(&h, "data/secrets").expect("another name");
+}
+
+/// Leaving out thousands of entries must not outlast the script or a cancelled task.
+#[test]
+fn a_listing_that_leaves_everything_out_still_ends_in_time() {
+    let dir = TempDir::new().unwrap();
+    let name = "alpha-beta-gamma-delta-".repeat(6);
+    fs::create_dir(dir.path().join("files")).unwrap();
+    for i in 0..4000 {
+        fs::create_dir_all(dir.path().join("dirs").join(format!("{name}{i}"))).unwrap();
+        fs::write(dir.path().join("files").join(format!("{name}{i}")), "").unwrap();
+    }
+    let mut deny: Vec<String> = (0..1000).map(|i| format!("**/*alpha*beta*gamma*delta*zzz{i}*")).collect();
+    deny.push("**/alpha*".into());
+    let h = host(dir.path(), &deny.iter().map(String::as_str).collect::<Vec<_>>(), |_| {});
+    let list = |path: &str, deadline: Duration, cancel: &AtomicBool| {
+        let ctx = CallContext::new(Instant::now() + deadline, cancel);
+        h.call("fs.list", json!({"path": path, "recursive": true}), &ctx)
+    };
+    for path in ["files", "dirs"] {
+        let e = list(path, Duration::from_millis(200), &AtomicBool::new(false)).expect_err(path);
+        assert!(e.message.contains("time limit"), "{e:?}");
+    }
+    let cancel = AtomicBool::new(false);
+    let e = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(200));
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        list("files", Duration::from_secs(120), &cancel).expect_err("the task was cancelled")
+    });
+    assert!(e.message.contains("cancelled"), "{e:?}");
+}
+
 #[test]
 fn a_wildcard_pattern_also_counts_for_the_name_the_script_used() {
     let dir = TempDir::new().unwrap();
