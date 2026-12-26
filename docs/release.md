@@ -33,6 +33,10 @@ extra archive or failed check blocks publication.
 The `plesk-freye` runner needs Rust via rustup, Python 3 with pip, `file`,
 `ldd`, GNU tar and checksum tools, and the GitHub CLI for publishing.
 
+CI and releases use the Rust version of the dev shell. It is written in `ci.yml`
+(two jobs) and `release.yml` (two jobs). Raise it there together with `flake.lock`,
+and fix the new lints in the same change.
+
 - `file` checks each architecture. Linux binaries must be stripped, static
   musl ELF executables. Native Linux checks also inspect `ldd` output.
 - The Apple silicon binary requires **macOS 11.0 or later**. Both builds
