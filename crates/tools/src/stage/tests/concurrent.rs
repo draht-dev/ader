@@ -337,14 +337,22 @@ fn undoing_the_commit_does_not_bring_back_what_somebody_else_removed() {
 
 #[test]
 fn a_directory_can_only_get_one_mode() {
-    // The one from before and somebody else's, and whether the program's 700 is in conflict with it.
-    for (first, theirs, conflict) in
-        [(0o755, 0o700, false), (0o755, 0o750, true), (0o755, 0o2755, true), (0o2755, 0o2755, false)]
-    {
+    // The one from before and somebody else's, whether the walk before the program got there, and whether the
+    // program's 700 is in conflict with it.
+    for (first, theirs, listed, conflict) in [
+        (0o755, 0o700, true, false),
+        (0o755, 0o750, true, true),
+        (0o755, 0o2755, true, true),
+        (0o2755, 0o2755, true, false),
+        (0o755, 0o750, false, true),
+    ] {
         let p = old(&["dir/x"]);
         let (live, upper) = (p.root.join("dir"), p.upper.join("dir"));
         chmod(&live, first);
-        let before = now(&p);
+        let mut before = now(&p);
+        if !listed {
+            before.listed = Listed::default();
+        }
         fs::create_dir(&upper).unwrap();
         chmod(&upper, 0o700);
         let found = changes(&p, &before);
