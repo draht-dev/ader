@@ -83,10 +83,19 @@ impl Anthropic {
     }
 
     pub fn new(base_url: String, auth: Auth) -> Self {
+        Self::with_agent(base_url, auth, new_agent(true))
+    }
+
+    /// Connect directly to a local server without consulting the configured proxy.
+    pub fn new_without_proxy(base_url: String, auth: Auth) -> Self {
+        Self::with_agent(base_url, auth, new_agent(false))
+    }
+
+    fn with_agent(base_url: String, auth: Auth, agent: ureq::Agent) -> Self {
         let base = base_url.trim_end_matches('/');
         let (Auth::ApiKey(key) | Auth::BearerToken(key)) = &auth;
         Self {
-            agent: new_agent(),
+            agent,
             url: format!("{base}/v1/messages"),
             refused: ader_credentials::check_key("the Anthropic credential", key).err(),
             auth,
@@ -453,6 +462,11 @@ impl Accumulator {
                 {
                     return Err(self.bad("a text block whose text is not a string"));
                 }
+                if block.get("type").and_then(Value::as_str) == Some("thinking")
+                    && !block.get("thinking").is_some_and(Value::is_string)
+                {
+                    return Err(self.bad("a thinking block whose thinking is not a string"));
+                }
                 if block.get("type").and_then(Value::as_str) == Some("tool_use") {
                     let Some(id) = block.get("id").and_then(Value::as_str) else {
                         return Err(self.bad("a tool_use block whose id is not a string"));
@@ -815,9 +829,25 @@ impl Counts {
             };
             let mut sum = Map::new();
             for key in COUNT_FIELDS {
+                if key == "cache_creation_input_tokens" {
+                    continue;
+                }
                 if let Some(n) = total(&format!("/{key}")) {
                     sum.insert(key.to_owned(), json!(n));
                 }
+            }
+            // Take the larger of flat and split writes before summing. The next iteration
+            // may use only the other spelling. Keep the lifetimes below for pricing.
+            let mut writes = None;
+            for iteration in iterations {
+                let mut part = Self::default();
+                part.merge_counts(iteration);
+                if part.seen.cache_write || part.write_5m.is_some() || part.write_1h.is_some() {
+                    writes = Some(writes.unwrap_or(0u64).saturating_add(part.writes()));
+                }
+            }
+            if let Some(n) = writes {
+                sum.insert("cache_creation_input_tokens".to_owned(), json!(n));
             }
             let mut created = Map::new();
             for key in ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"] {

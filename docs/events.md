@@ -41,8 +41,12 @@ Notes:
 
 - `host_call` events of a script are written when the script ends, just before its
   `script_end`, in completion order: the call that finished first comes first. Calls a script
-  runs in parallel (`Promise.all`) can therefore appear out of invocation order; `seq` is the
-  invocation order: the order the script made its calls in, whatever order they ran or finished in. A call that is skipped (the script ended or was cancelled first) still used its number, so `seq` can skip numbers; it never repeats and never runs against script order. A call the engine refused because too many calls were waiting for an answer is numbered and
+  runs in parallel (`Promise.all`) can therefore appear out of invocation order. `seq` normally
+  follows the order in which the script made its calls. A skipped call still used its number,
+  so `seq` can have gaps but never repeats. There is one exception to invocation order. If a
+  host panics while numbering a refused call, the pipeline assigns a number when it records
+  the refusal. A later call may already have a lower number. The event and audit line still
+  agree. A call the engine refused because too many calls were waiting for an answer is numbered and
   reported like any refused call (`outcome` `error`, no `args`); only a call made after the script
   was already stopped, or one whose wait for room to be reported was ended by the time limit or
   a cancel, has no number. The audit log lists the same calls in the same order with

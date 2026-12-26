@@ -85,8 +85,6 @@ fn accept_until(listener: &TcpListener, stop: &AtomicBool) -> Option<TcpStream> 
 
 impl Mock {
     fn start(replies: Vec<Reply>) -> Mock {
-        // The client reads the proxy settings of the environment; the mock is on the loopback.
-        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -113,7 +111,7 @@ impl Mock {
     }
 
     fn client(&self) -> OpenAi {
-        OpenAi::new(OpenAiFlavor::OpenAi, self.url.clone(), Some(KEY.into()))
+        OpenAi::new_without_proxy(OpenAiFlavor::OpenAi, self.url.clone(), Some(KEY.into()))
             .with_retry_backoff(Duration::from_millis(5))
     }
 
@@ -268,14 +266,14 @@ fn credentials_and_headers_on_the_wire() {
 #[test]
 fn no_key_sends_no_authorization_header() {
     let mock = Mock::start(vec![Reply::sse(vec![data(&text_stream(&["x"])), done()])]);
-    let client = OpenAi::new(OpenAiFlavor::Compatible, mock.url.clone(), None);
+    let client = OpenAi::new_without_proxy(OpenAiFlavor::Compatible, mock.url.clone(), None);
     run(&client, &request()).0.unwrap();
     assert!(!mock.nth(0).0.contains_key("authorization"));
 }
 
 #[test]
 fn the_key_is_never_printed() {
-    let client = OpenAi::new(OpenAiFlavor::OpenAi, "http://x/v1".into(), Some(KEY.into()));
+    let client = OpenAi::new_without_proxy(OpenAiFlavor::OpenAi, "http://x/v1".into(), Some(KEY.into()));
     assert!(!format!("{client:?}").contains("SECRET"));
 }
 
@@ -422,7 +420,7 @@ fn openrouter_usage_with_cache_write_and_cost() {
     body.extend(data(&ev));
     body.extend(done());
     let mock = Mock::start(vec![Reply::sse(vec![body])]);
-    let client = OpenAi::new(OpenAiFlavor::OpenRouter, mock.url.clone(), Some(KEY.into()));
+    let client = OpenAi::new_without_proxy(OpenAiFlavor::OpenRouter, mock.url.clone(), Some(KEY.into()));
     let r = run(&client, &request()).0.unwrap();
     assert_eq!(r.usage, Usage { input: 100, output: 40, cache_read: 1000, cache_write: 400 });
     assert_eq!(r.known, UsageKnown::ALL);
@@ -720,7 +718,7 @@ fn cancel_is_seen_while_the_server_never_answers() {
             held.push(conn);
         }
     });
-    let client = OpenAi::new(OpenAiFlavor::OpenAi, url, Some(KEY.into()));
+    let client = OpenAi::new_without_proxy(OpenAiFlavor::OpenAi, url, Some(KEY.into()));
     let (r, latency) = cancel_after_300ms(&client);
     assert_eq!(r.unwrap_err().kind(), &LlmError::Cancelled);
     assert!(latency < Duration::from_millis(250), "returned {latency:?} after the flag was set");
@@ -869,7 +867,7 @@ fn reasoning_effort_goes_where_the_api_supports_it() {
         (OpenAiFlavor::Compatible, ""),
     ] {
         let mock = Mock::start(vec![Reply::sse(vec![data(&text_stream(&["x"])), done()])]);
-        let client = OpenAi::new(flavor, mock.url.clone(), None);
+        let client = OpenAi::new_without_proxy(flavor, mock.url.clone(), None);
         run(&client, &req).0.unwrap();
         let body = mock.nth(0).1;
         match check {
@@ -1015,7 +1013,7 @@ fn opaque_reasoning_details_are_collected_in_order() {
     req.messages.push(Message::Assistant { blocks: r.blocks.clone() });
     req.messages.push(Message::User { text: "go on".into(), cache: false });
     let mock = one_stream(text_stream(&["x"]));
-    let client = OpenAi::new(OpenAiFlavor::OpenRouter, mock.url.clone(), None);
+    let client = OpenAi::new_without_proxy(OpenAiFlavor::OpenRouter, mock.url.clone(), None);
     run(&client, &req).0.unwrap();
     let sent = &mock.nth(0).1["messages"][1];
     assert_eq!(sent["reasoning_details"][0]["text"], "Let me think.");
@@ -1067,7 +1065,7 @@ fn credentials_echoed_by_the_server_are_redacted_from_every_error() {
         let mock = Mock::start(
             (0..3).map(|_| Reply::error(status, body.clone()).with_header("retry-after", "0")).collect(),
         );
-        let client = OpenAi::new(OpenAiFlavor::OpenAi, mock.url.clone(), Some(spaced.clone()))
+        let client = OpenAi::new_without_proxy(OpenAiFlavor::OpenAi, mock.url.clone(), Some(spaced.clone()))
             .with_retry_backoff(Duration::from_millis(1));
         let e = run(&client, &request()).0.unwrap_err();
         assert_no_secret(&e);
@@ -1081,7 +1079,7 @@ fn credentials_echoed_by_the_server_are_redacted_from_every_error() {
     let mut reply = Reply::error(401, json!(null));
     reply.chunks = vec![format!("Authorization: Bearer {SECRET}").into_bytes()];
     let mock = Mock::start(vec![reply]);
-    let client = OpenAi::new(OpenAiFlavor::OpenAi, mock.url.clone(), Some(spaced.clone()));
+    let client = OpenAi::new_without_proxy(OpenAiFlavor::OpenAi, mock.url.clone(), Some(spaced.clone()));
     assert_no_secret(&run(&client, &request()).0.unwrap_err());
     // An error event inside the stream, after output and before.
     for lead in [true, false] {
@@ -1089,12 +1087,13 @@ fn credentials_echoed_by_the_server_are_redacted_from_every_error() {
         ev.push(json!({"error": {"message": format!("key {SECRET} is invalid"), "code": 500}}));
         let replies = (0..3).map(|_| Reply::sse(vec![data(&ev)])).collect();
         let mock = Mock::start(replies);
-        let client = OpenAi::new(OpenAiFlavor::OpenAi, mock.url.clone(), Some(spaced.clone()))
+        let client = OpenAi::new_without_proxy(OpenAiFlavor::OpenAi, mock.url.clone(), Some(spaced.clone()))
             .with_retry_backoff(Duration::from_millis(1));
         assert_no_secret(&run(&client, &request()).0.unwrap_err());
     }
     // Debug of the client.
-    let client = OpenAi::new(OpenAiFlavor::OpenAi, "http://127.0.0.1:1/v1".into(), Some(spaced));
+    let client =
+        OpenAi::new_without_proxy(OpenAiFlavor::OpenAi, "http://127.0.0.1:1/v1".into(), Some(spaced));
     assert!(!format!("{client:?}").contains("SECRET"));
 }
 
@@ -1164,7 +1163,7 @@ fn a_plaintext_error_body_is_redacted_before_it_is_cut() {
         chunks: vec![body.into_bytes()],
         stall: Duration::ZERO,
     }]);
-    let client = OpenAi::new(OpenAiFlavor::OpenAi, mock.url.clone(), Some(SECRET.into()));
+    let client = OpenAi::new_without_proxy(OpenAiFlavor::OpenAi, mock.url.clone(), Some(SECRET.into()));
     let e = run(&client, &request()).0.unwrap_err();
     let text = format!("{e} | {e:?}");
     assert!(!text.contains("sk-SEC") && !text.contains("SECRET-never"), "{text}");
@@ -1179,7 +1178,8 @@ fn an_unknown_finish_reason_is_never_echoed() {
             ev.push(chunk(call_fragment(0, Some("c1"), Some("codemode"), "{}"), None));
         }
         ev.push(chunk(json!({}), Some(&leak)));
-        let client = OpenAi::new(OpenAiFlavor::OpenAi, one_stream(ev).url.clone(), Some(SECRET.into()));
+        let client =
+            OpenAi::new_without_proxy(OpenAiFlavor::OpenAi, one_stream(ev).url.clone(), Some(SECRET.into()));
         match run(&client, &request()).0 {
             Err(e) => assert_no_secret(&e),
             Ok(r) => assert_eq!(r.stop_reason, StopReason::Other("<unrecognized>".into())),
@@ -1224,7 +1224,7 @@ fn a_made_up_id_never_repeats_one_in_the_conversation() {
 }
 
 fn client_with_key(mock: &Mock, key: &str) -> OpenAi {
-    OpenAi::new(OpenAiFlavor::OpenAi, mock.url.clone(), Some(key.into()))
+    OpenAi::new_without_proxy(OpenAiFlavor::OpenAi, mock.url.clone(), Some(key.into()))
         .with_retry_backoff(Duration::from_millis(1))
 }
 
@@ -1262,14 +1262,14 @@ fn a_short_key_is_refused_by_the_constructor_before_any_request() {
     }
     // A blank key is no key: allowed for a local server.
     let mock = Mock::start(vec![Reply::error(401, json!({"error": {"message": "no"}}))]);
-    let blank = OpenAi::new(OpenAiFlavor::Compatible, mock.url.clone(), Some("  ".into()));
+    let blank = OpenAi::new_without_proxy(OpenAiFlavor::Compatible, mock.url.clone(), Some("  ".into()));
     assert!(!matches!(run(&blank, &request()).0.unwrap_err(), LlmError::Setup(_)));
 }
 
 #[test]
 fn debug_prints_only_scheme_host_and_port() {
     for url in ["http://127.0.0.1:8080/v1/path-secret-1", "https://host.example/tok-secret-2/v1?k=secret-3"] {
-        let client = OpenAi::new(OpenAiFlavor::Compatible, url.into(), None);
+        let client = OpenAi::new_without_proxy(OpenAiFlavor::Compatible, url.into(), None);
         let text = format!("{client:?}");
         assert!(!text.contains("secret"), "{text}");
         assert!(text.contains("://127.0.0.1:8080\"") || text.contains("://host.example\""), "{text}");
@@ -1505,7 +1505,7 @@ fn an_index_that_follows_the_id_is_refused_and_indexed_calls_interleave() {
 #[test]
 fn a_blank_key_is_no_key() {
     let mock = Mock::start(vec![Reply::sse(vec![data(&text_stream(&["ok"])), done()])]);
-    let client = OpenAi::new(OpenAiFlavor::Compatible, mock.url.clone(), Some(" \n".into()));
+    let client = OpenAi::new_without_proxy(OpenAiFlavor::Compatible, mock.url.clone(), Some(" \n".into()));
     run(&client, &request()).0.unwrap();
     let (headers, ..) = mock.nth(0);
     assert!(!headers.contains_key("authorization"), "{headers:?}");
@@ -1519,7 +1519,7 @@ fn provider_error_text_loses_overlapping_credential_matches_whole() {
     let echoed = format!("bad {key}{}", &key[3..]);
     let body = json!({"error": {"message": echoed, "type": "invalid_request_error"}});
     let mock = Mock::start(vec![Reply::error(400, body)]);
-    let client = OpenAi::new(OpenAiFlavor::Compatible, mock.url.clone(), Some(key.into()));
+    let client = OpenAi::new_without_proxy(OpenAiFlavor::Compatible, mock.url.clone(), Some(key.into()));
     let e = run(&client, &request()).0.unwrap_err().to_string();
     assert!(!e.contains("0123456789012"), "{e}");
 }
@@ -1540,7 +1540,8 @@ fn overlapping_configured_credentials_are_masked_whole_in_http_and_sse_errors() 
         assert!(!text.contains("second-key") && !text.contains("zyxwvutsrq"), "{text}");
         assert!(text.contains("[redacted]"), "{text}");
     };
-    let client = |mock: &Mock| OpenAi::new(OpenAiFlavor::OpenAi, mock.url.clone(), Some(ACTIVE.into()));
+    let client =
+        |mock: &Mock| OpenAi::new_without_proxy(OpenAiFlavor::OpenAi, mock.url.clone(), Some(ACTIVE.into()));
     let mock = Mock::start(vec![Reply::error(400, json!({"error": {"message": echoed}}))]);
     check(run(&client(&mock), &request()).0.unwrap_err());
     let mock = ending_in(vec![json!({"error": {"message": echoed, "code": 400}})]);
@@ -1704,7 +1705,8 @@ fn configure_everything() {
 #[test]
 fn heuristic_and_superseded_secrets_are_masked_in_provider_errors_even_at_the_cut() {
     configure_everything();
-    let client = |mock: &Mock| OpenAi::new(OpenAiFlavor::OpenAi, mock.url.clone(), Some(ACTIVE.into()));
+    let client =
+        |mock: &Mock| OpenAi::new_without_proxy(OpenAiFlavor::OpenAi, mock.url.clone(), Some(ACTIVE.into()));
     let leaked = |e: &LlmError| {
         let text = format!("{e} | {e:?}");
         ["review-secret", "qwertyuiop", "superseded", "asdfghjkl", "standalone-heur", "second-key"]
@@ -1811,18 +1813,23 @@ fn a_retryable_error_in_the_event_of_the_finish_reason_is_not_retried() {
 
 #[test]
 fn reasoning_output_before_a_disconnect_is_one_unknown_bill() {
+    let disconnect = |partial| Mock::start(vec![Reply::sse(vec![data(&[partial])])]);
     for delta in [
         json!({"reasoning_content": "thinking"}),
         json!({"reasoning": "thinking"}),
         json!({"reasoning_details": [{"type": "reasoning.text", "text": "t"}]}),
     ] {
-        let e = run(&one_stream(vec![chunk(delta.clone(), None)]).client(), &request()).0.unwrap_err();
-        let b = e.billing().unwrap_or_else(|| panic!("no bill for {delta}: {e:?}"));
-        assert_eq!((b.known, b.budget_tokens()), (UsageKnown::NONE, None), "{delta}");
+        let mut partial = chunk(delta.clone(), None);
+        for usage in [Value::Null, json!({"prompt_tokens": 10, "completion_tokens": 1})] {
+            // Even a reported interim count cannot settle a bill before the terminator.
+            partial["usage"] = usage;
+            let e = run(&disconnect(partial.clone()).client(), &request()).0.unwrap_err();
+            let b = e.billing().unwrap_or_else(|| panic!("no bill for {delta}: {e:?}"));
+            assert_eq!((b.known, b.budget_tokens()), (UsageKnown::NONE, None), "{delta}");
+        }
     }
     // A role-only chunk is no output, but a stream that reported no usage at all billed an unknown amount.
-    let e =
-        run(&one_stream(vec![chunk(json!({"role": "assistant"}), None)]).client(), &request()).0.unwrap_err();
+    let e = run(&disconnect(chunk(json!({"role": "assistant"}), None)).client(), &request()).0.unwrap_err();
     assert!(e.billing().is_some_and(|b| b.budget_tokens().is_none()), "{e:?}");
 }
 
@@ -3605,3 +3612,6 @@ fn reasoning_beside_reasoning_details_is_assembled_for_the_credential_scan_but_n
         "{assistant}"
     );
 }
+
+#[path = "openai/followups.rs"]
+mod followups;
