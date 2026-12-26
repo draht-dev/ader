@@ -24,8 +24,13 @@ the rule and a hint. [Budgets and deny patterns](budgets.md) also apply.
 | `load(key)` | String key | Saved value or `undefined` if absent. | A non-string key fails. |
 | `// @options:` | First line only, for example `// @options: {"timeout_ms": 30000, "max_output_tokens": 2000}` | Can lower either or both limits for this script. | Unknown fields or invalid JSON fail. Use integer milliseconds from 1 to 2,147,483,647 and a nonnegative safe integer token count. |
 
-`api()` tells you what is available here. The network tool needs at least one
-host in `allow.net`. The graph tools need a readable graph when the task starts.
+`api()` tells you what is available here. If a call such as `tools.fs.readFile`
+fails, use `await api("fs")` to find the name and arguments. The network tool
+needs at least one host in `allow.net`. The graph tools need a readable graph
+when the task starts.
+
+If a script times out early, check its first line. A `timeout_ms` of 300
+stops it after 0.3 seconds even if `budget.script_s` allows 60 seconds.
 
 The [catalog](https://github.com/draht-dev/ader/blob/main/crates/tools/src/catalog.rs) is fixed for one task. It drives
 the prompt's TypeScript declarations, discovery and host dispatch. The

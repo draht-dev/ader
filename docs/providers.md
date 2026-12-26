@@ -226,6 +226,12 @@ overrides any such bill.
 
 ### HTTP errors
 
+| Status | What to check |
+| --- | --- |
+| 401 | Check the [credential for the selected provider](../README.md#providers). For Anthropic, a configured `ANTHROPIC_API_KEY` takes precedence over `ANTHROPIC_AUTH_TOKEN`. |
+| 404 | Check the model ID in `--model` or `model.use` and the provider's base URL. |
+| 429 | Wait before starting another task. ader may already have tried the request three times. See [retry decisions](#retry-decisions). |
+
 At most 64 KiB of an HTTP error body is read for classification. If it is
 too large or cannot be read completely, only the status is used and the bill
 is unknown. Cancellation while reading also leaves the bill unknown.
