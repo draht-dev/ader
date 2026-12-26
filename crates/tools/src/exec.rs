@@ -16,6 +16,7 @@ use ader_hooks::{
     is_private_env_name, ByteMasker, Meter, Redactor, Reservation, SpillBudget, TaskSpills, Violation,
     ViolationKind,
 };
+use ader_sandbox::Backend;
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
 use rustix::process::{kill_process, kill_process_group, waitid, Pid, Signal, WaitId, WaitIdOptions};
@@ -403,9 +404,8 @@ pub fn body(
         if status.code() != Some(0) {
             let (output, toolchains) = ([&out.head[..], &err.head], &env.sandbox.toolchains);
             let mut hints: Vec<String> = outcome.hint.take().into_iter().collect();
-            if !env.sandbox.has_proxy() {
-                hints.extend(offline::hint(output));
-            }
+            let native = req.confinement.as_ref().is_some_and(|chosen| chosen.backend == Backend::Landlock);
+            hints.extend(offline::hint(output, native, env.sandbox.has_proxy()));
             if !timed_out {
                 hints.extend(toolchains.missing_cache(env.sb, &req.cmd, output));
                 hints.extend(outer_repository::hint(env.sb, toolchains, &err.head));

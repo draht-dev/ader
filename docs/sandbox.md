@@ -230,6 +230,9 @@ Many tests start a small server and connect to it. **With bubblewrap this works*
 there, and Landlock can only tell ports apart, not addresses. So ader allows no network sockets at all.
 [Use bubblewrap](#where-bubblewrap-comes-from) for these projects.
 
+In both cases the result of a failed program has a `sandbox_hint` with the reason. ader reads it from the program's
+output, so a program that gives neither an address nor an error number gets no hint.
+
 Bubblewrap starts every program in a network namespace with nothing but a loopback interface. seccomp therefore lets
 `AF_INET` and `AF_INET6` sockets of type `SOCK_STREAM` with the protocol TCP through there, and nothing else besides
 UNIX sockets. On the native backend it refuses both families.

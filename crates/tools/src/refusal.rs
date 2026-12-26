@@ -1,10 +1,9 @@
 //! What to tell the model when a program reported that something was refused. Only the program's error output says
 //! what it was, so a hint names a way out for the kind of path and action it reads there, line by line.
 
-use crate::offline::misses_network;
-
-/// Words, in lower case, that mean "the sandbox said no".
-const DENIAL_WORDS: [&str; 3] = ["permission denied", "operation not permitted", "read-only file system"];
+/// Words, in lower case, that mean "the sandbox refused a file". "Operation not permitted" is none of them: that is what
+/// the system call filter says, of a socket for example (see `offline`), and never Landlock or a mount.
+const DENIAL_WORDS: [&str; 2] = ["permission denied", "read-only file system"];
 /// How words begin that say what was tried. The first such word of a line counts.
 const REMOVAL_WORDS: [&str; 4] = ["remov", "unlink", "rmdir", "delet"];
 const CREATION_WORDS: [&str; 6] = ["creat", "mkdir", "touch", "open", "writ", "renam"];
@@ -54,11 +53,10 @@ impl Refusals {
     }
 }
 
-/// Whether `line`, in lower case, says that a change was refused. Go reports a socket it does not get as "not
-/// permitted", and git a `.git` it cannot read as "denied": `offline` and `outer_repository` speak of those.
+/// Whether `line`, in lower case, says that a change was refused. git reports a `.git` it cannot read as "denied":
+/// `outer_repository` speaks of that.
 fn denied(line: &str) -> bool {
-    let other = || misses_network(line) || line.starts_with("fatal: error opening '");
-    DENIAL_WORDS.iter().any(|word| line.contains(word)) && !other()
+    DENIAL_WORDS.iter().any(|word| line.contains(word)) && !line.starts_with("fatal: error opening '")
 }
 
 /// `native`: the program wrote in place, under Landlock.
@@ -132,8 +130,8 @@ mod tests {
             refusals.read(b"[info] still working\n");
         }
         assert_eq!(refusals.text(), refused);
-        refusals.read(b"no line end: operation not permitted");
-        assert_eq!(refusals.text(), [&refused[..], b"no line end: operation not permitted"].concat());
+        refusals.read(b"no line end: read-only file system");
+        assert_eq!(refusals.text(), [&refused[..], b"no line end: read-only file system"].concat());
 
         let mut long = Refusals::default();
         for _ in 0..1000 {
