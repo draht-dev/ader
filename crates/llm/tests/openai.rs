@@ -1811,18 +1811,23 @@ fn a_retryable_error_in_the_event_of_the_finish_reason_is_not_retried() {
 
 #[test]
 fn reasoning_output_before_a_disconnect_is_one_unknown_bill() {
+    let disconnect = |partial| Mock::start(vec![Reply::sse(vec![data(&[partial])])]);
     for delta in [
         json!({"reasoning_content": "thinking"}),
         json!({"reasoning": "thinking"}),
         json!({"reasoning_details": [{"type": "reasoning.text", "text": "t"}]}),
     ] {
-        let e = run(&one_stream(vec![chunk(delta.clone(), None)]).client(), &request()).0.unwrap_err();
-        let b = e.billing().unwrap_or_else(|| panic!("no bill for {delta}: {e:?}"));
-        assert_eq!((b.known, b.budget_tokens()), (UsageKnown::NONE, None), "{delta}");
+        let mut partial = chunk(delta.clone(), None);
+        for usage in [Value::Null, json!({"prompt_tokens": 10, "completion_tokens": 1})] {
+            // Even a reported interim count cannot settle a bill before the terminator.
+            partial["usage"] = usage;
+            let e = run(&disconnect(partial.clone()).client(), &request()).0.unwrap_err();
+            let b = e.billing().unwrap_or_else(|| panic!("no bill for {delta}: {e:?}"));
+            assert_eq!((b.known, b.budget_tokens()), (UsageKnown::NONE, None), "{delta}");
+        }
     }
     // A role-only chunk is no output, but a stream that reported no usage at all billed an unknown amount.
-    let e =
-        run(&one_stream(vec![chunk(json!({"role": "assistant"}), None)]).client(), &request()).0.unwrap_err();
+    let e = run(&disconnect(chunk(json!({"role": "assistant"}), None)).client(), &request()).0.unwrap_err();
     assert!(e.billing().is_some_and(|b| b.budget_tokens().is_none()), "{e:?}");
 }
 
