@@ -171,7 +171,7 @@ fn cancelled_when(
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client =
         Anthropic::new(format!("{scheme}://{}", listener.local_addr().unwrap()), Auth::ApiKey(KEY.into()));
-    let cancel = AtomicBool::new(false);
+    let (cancel, gave_up) = (AtomicBool::new(false), AtomicBool::new(false));
     let mut attempts = Vec::new();
     thread::scope(|s| {
         let server = s.spawn(|| {
@@ -185,12 +185,16 @@ fn cancelled_when(
                 }
             }
             cancel.store(true, Ordering::SeqCst);
-            // The connection stays open until the client has given up.
+            // The connection stays open until the client has given up, and nothing is read before that.
+            while !gave_up.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
             let _ = conn.set_read_timeout(Some(Duration::from_millis(300)));
             let _ = conn.read_to_end(&mut got);
             got
         });
         let e = client.send_reporting(&request(prompt), &cancel, &mut |_| {}, &mut |a| attempts.push(a));
+        gave_up.store(true, Ordering::SeqCst);
         (server.join().unwrap(), e.unwrap_err(), attempts)
     })
 }
@@ -257,7 +261,20 @@ fn content_that_arrived_before_an_overload_is_reported_and_the_retries_stay() {
         let sent: Vec<_> = attempts.iter().filter(|a| matches!(a, Attempt::Sent { .. })).collect();
         assert_eq!(sent, vec![&Attempt::Sent { answer_began }; 3], "{events:?}");
     }
-    let reasoning = json!({"id": "c", "choices": [{"index": 0, "delta": {"reasoning": "hm"}}]});
+    // The same with a provider of the other format: a signature, or a reasoning that is still empty.
+    let delta = |delta: serde_json::Value| json!({"id": "c", "choices": [{"index": 0, "delta": delta}]});
+    for (event, answer_began) in [
+        (delta(json!({"role": "assistant"})), false),
+        (delta(json!({"extra_content": {"google": {"thought_signature": "c2ln"}}})), true),
+        (delta(json!({"reasoning_content": ""})), true),
+    ] {
+        let replies = (0..3).map(|_| cut_short(true, std::slice::from_ref(&event))).collect();
+        let (error, attempts, seen) = run(true, replies, "hi", usize::MAX);
+        assert_eq!((error, seen), (Some("overloaded"), 3), "{event}");
+        let sent: Vec<_> = attempts.iter().filter(|a| matches!(a, Attempt::Sent { .. })).collect();
+        assert_eq!(sent, vec![&Attempt::Sent { answer_began }; 3], "{event}");
+    }
+    let reasoning = delta(json!({"reasoning": "hm"}));
     let (error, attempts, _) = run(true, vec![cut_short(true, &[reasoning])], "hi", usize::MAX);
     assert_eq!((error, attempts), (Some("stream_error"), vec![Attempt::Sent { answer_began: true }]));
 }

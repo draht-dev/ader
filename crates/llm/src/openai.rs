@@ -559,7 +559,9 @@ impl Accumulator {
         // Everything the chunk shows (output, finish_reason, usage) is booked before an error in it is
         // classified: an error in the event of the finish_reason is not a call that can be repeated.
         let _ = self.take_choice(&chunk, sink);
-        sink.answer_began |= self.has_output();
+        // A signature, or a reasoning that is still empty, is no output that forbids a retry, but it is part of an answer.
+        sink.answer_began |=
+            self.has_output() || self.extra_content.is_some() || self.reasoning_content.is_some();
         if let Some(why) = &self.malformed {
             return Err(LlmError::Stream(format!("malformed stream chunk: {why}")));
         }

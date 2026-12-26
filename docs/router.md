@@ -53,8 +53,9 @@ environment (README: Providers). ader ignores every other field, for example `ba
 `effort`, and names it in one warning per task, without its value. A symbolic link at `.draht` or at the file is not
 followed.
 
-What a cloned project can do is choose, among the providers you have a key for, which one gets the task and at what
-price. `model.use` in its `ader.toml` can do the same.
+What a cloned project can do is choose, among the providers your environment is set up for, which one gets the task and
+at what price. That is a key, or for `openai` and `openai-compat` a base URL alone. `model.use` in its `ader.toml` can
+do the same.
 
 A missing or unreadable file, an unknown role, an empty chain, or an entry without `provider` or `model` ends ader with
 exit code 1 before any request. The message names the file and the field:
@@ -84,7 +85,7 @@ In every other case the task ends as it does without a role. These are the ones 
   for it is not final. ader may still ask the same model again, as without a role.
 
 A provider that is set up wrongly (a malformed base URL, a key that is too short) is an error at the start, wherever it
-is in the chain. The base URL of a provider whose model is passed over for a missing key is not checked.
+is in the chain. Only `OPENROUTER_BASE_URL` is not looked at while the key for it is missing.
 
 The place in the chain only moves forward. A model that has answered keeps the task until it fails, which keeps its
 prompt cache, and a model that failed is not asked again in that task. The next task (`--mode rpc`) starts at the front.
@@ -129,7 +130,7 @@ arrived: a task can end above its budget, as it can without a role. Two things e
   one: that is kept.
 
 A failure for which the provider reports no bill at all counts as nothing, as it does without a role. A request that was
-cancelled after all of it went out has an unknown bill.
+cancelled after ader had handed all of it to the connection has an unknown bill.
 
 ## Who answered
 
@@ -143,7 +144,9 @@ cancelled after all of it went out has an unknown bill.
 
 `.ader/costs.jsonl` has one line per request to a model. A call that ader sent three times has three lines, and so has
 one that found no connection three times. A model that was passed over has none, and neither has a request that was
-cancelled before all of it went out: the rest is not sent, and nobody answers a request without its end.
+cancelled before ader had handed all of it to the connection: the rest is not sent, and nobody answers a request without
+its end. If the connection breaks right after that point, the line stays, with an unknown cost, although the provider may
+not have the whole request.
 
 ```json
 {"v":1,"type":"call","time":"2026-12-26T10:00:00.000Z","run":"20261226T095958Z-1da764c4","role":"implement","provider":"anthropic","model":"claude-haiku-5-5","turn":2,"attempt":1,"outcome":"ok","usage":{"input":100,"output":20,"cache_read":300,"cache_write":0},"billed_tokens":420,"cost_usd":0.000023,"prefix_hash":"899b…","cache_hit_rate":0.75}
