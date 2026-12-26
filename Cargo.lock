@@ -95,6 +95,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ader-mcp"
+version = "0.0.1"
+dependencies = [
+ "ader-config",
+ "ader-credentials",
+ "ader-engine",
+ "ader-hooks",
+ "ader-llm",
+ "ader-tools",
+ "base64",
+ "serde_json",
+ "tempfile",
+ "ureq",
+]
+
+[[package]]
 name = "ader-sandbox"
 version = "0.0.1"
 dependencies = [

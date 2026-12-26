@@ -148,7 +148,7 @@ fn only_code_that_is_not_for_tests_is_scanned() {
 fn every_structural_word_is_short_or_listed() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut files = Vec::new();
-    for name in ["llm", "core", "cli", "hooks", "tools", "engine", "config"] {
+    for name in ["llm", "core", "cli", "hooks", "tools", "engine", "config", "mcp"] {
         sources(&crates.join(name).join("src"), &mut files);
     }
     assert!(files.len() > 20, "the sources were not found");

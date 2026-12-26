@@ -20,8 +20,10 @@ use serde_json::Value;
 
 pub use anthropic::{Anthropic, Auth};
 pub use error::LlmError;
+pub use http::new_agent as http_agent;
 pub use openai::{openai_cost_usd, OpenAi, OpenAiFlavor};
 pub use provider::from_env as provider_from_env;
+pub use sse::SseParser;
 
 /// A system prompt block; `cache` puts a 5-minute ephemeral cache breakpoint on it.
 #[derive(Debug, Clone, PartialEq)]

@@ -130,7 +130,6 @@ pub enum ServiceError {
     Ended(String),
     /// A line longer than [`MAX_LINE_BYTES`].
     TooLong,
-    Io(String),
 }
 
 /// A running program. Dropping it ends the program and everything it started; what it changed since the
@@ -225,6 +224,11 @@ impl Service {
                 self.stdout = None;
             }
         }
+    }
+
+    /// Whether the program has not ended by itself.
+    pub fn is_running(&mut self) -> bool {
+        self.over.is_none() && !exited(&mut self.child, self.pid)
     }
 
     /// Whether ader changed the project since the program was started. It may then see old files.
