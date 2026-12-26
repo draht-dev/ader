@@ -183,6 +183,21 @@ fn read_whole(file: &mut fs::File, max: u64, held: &mut Reservation<'_>) -> Resu
     }
 }
 
+/// Reads a part, the `asked` bytes after `lead`, and what lies around it. The bytes of the part that
+/// were read are charged, whatever becomes of them; those around it, which only help to find
+/// secrets and the ends of characters, are not.
+pub(crate) fn read_window(
+    mut file: impl Read,
+    lead: usize,
+    asked: usize,
+    held: &mut Reservation<'_>,
+) -> io::Result<Vec<u8>> {
+    let mut window = Vec::new();
+    let read = file.read_to_end(&mut window);
+    held.spend(window.len().saturating_sub(lead).min(asked) as u64);
+    read.map(|_| window)
+}
+
 pub fn read_body(
     limit: FileLimit,
     redactor: &Redactor,
@@ -237,24 +252,27 @@ pub fn read_body(
     let window_start = offset.saturating_sub(pad);
     let window_end = target_end.saturating_add(1).saturating_add(pad).min(total);
     file.seek(SeekFrom::Start(window_start)).map_err(|e| fail("cannot seek in", e))?;
-    let mut window = Vec::new();
-    file.take(window_end - window_start).read_to_end(&mut window).map_err(|e| fail("cannot read", e))?;
-
-    let lead = (offset - window_start) as usize;
+    let (lead, asked) = ((offset - window_start) as usize, (target_end - offset) as usize);
+    let window = read_window(file.take(window_end - window_start), lead, asked, &mut held)
+        .map_err(|e| fail("cannot read", e))?;
+    if window.len() < lead + asked {
+        return Err(HostError::new(format!(
+            "fs.read: `{}` became shorter while it was read; read it again",
+            req.shown
+        )));
+    }
     let is_continuation = |b: u8| b & 0xC0 == 0x80;
     let mut start = lead;
     while start < window.len().min(lead + 3) && is_continuation(window[start]) {
         start += 1;
     }
-    let mut end = lead + (target_end - offset) as usize;
+    let mut end = lead + asked;
     let mut back = 0;
     while end > start && end < window.len() && is_continuation(window[end]) && back < 3 {
         end -= 1;
         back += 1;
     }
     let end = end.max(start);
-    // The part counts, not what was read around it to find secrets and character boundaries.
-    held.spend((end - start) as u64);
     let raw = std::str::from_utf8(&window[start..end]).map_err(|e| {
         not_utf8(format!("invalid byte at offset {}", window_start + (start + e.valid_up_to()) as u64))
     })?;
@@ -528,7 +546,7 @@ pub fn list_body(
                 if e.file_name() == ".git" || left_out(e.path()) {
                     return false;
                 }
-                if e.file_type().is_some_and(|t| t.is_dir()) && !ignore_files_are_safe(e.path()) {
+                if is_dir && !ignore_files_are_safe(e.path()) {
                     if let Ok(mut dirs) = record.lock() {
                         dirs.push(e.path().to_path_buf());
                     }

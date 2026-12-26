@@ -126,8 +126,9 @@ fn a_partial_read_counts_the_part_that_was_read() {
     let mut expected = 0;
     for (args, counted) in [
         (json!({"path": "text", "offset": 2, "length": 4}), 4),
-        // Cut before the two-byte character it would split.
-        (json!({"path": "text", "offset": 6, "length": 5}), 4),
+        // The text ends before the two-byte character that the length splits; its byte was read.
+        (json!({"path": "text", "offset": 6, "length": 5}), 5),
+        (json!({"path": "text", "offset": 11, "length": 4}), 1),
         // More than there is, and past the end.
         (json!({"path": "text", "offset": 8, "length": 100_000}), 4),
         (json!({"path": "text", "offset": 99}), 0),
@@ -211,6 +212,27 @@ fn parallel_calls_cannot_pass_a_budget_together() {
     for rule in ["budget.read_mb", "budget.write_mb"] {
         assert_eq!(used(&h, rule), MB as u64, "{rule}");
     }
+}
+
+/// A file can hold less than its size says: files in /sys report 4096, and a file can be cut
+/// between the check and the read.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_part_that_is_no_longer_there_is_an_error_and_costs_what_was_there() {
+    let source = Path::new("/sys/devices/system/cpu/online");
+    let Ok(text) = fs::read(source) else {
+        eprintln!("SKIPPED: no {}", source.display());
+        return;
+    };
+    let dir = TempDir::new().unwrap();
+    std::os::unix::fs::symlink(source.parent().unwrap(), dir.path().join("cpu")).unwrap();
+    let h = host(dir.path(), |c| c.allow.read = vec!["cpu".into()]);
+    let e = call(&h, "fs.read", json!({"path": "cpu/online", "offset": 0})).unwrap_err();
+    assert!(e.name == "Error" && e.message.contains("shorter"), "{e:?}");
+    assert_eq!(used(&h, "budget.read_mb"), text.len() as u64);
+    // What is there can still be read in parts.
+    let part = call(&h, "fs.read", json!({"path": "cpu/online", "length": text.len()})).unwrap();
+    assert_eq!(part["text"], String::from_utf8(text).unwrap());
 }
 
 #[test]
