@@ -3,7 +3,9 @@
 
 /// Words, in lower case, that mean "the sandbox said no".
 const DENIAL_WORDS: [&str; 3] = ["permission denied", "operation not permitted", "read-only file system"];
-const REMOVAL_WORDS: [&str; 4] = ["remove", "unlink", "rmdir", "delete"];
+/// How words begin that say what was tried. The first such word of a line counts.
+const REMOVAL_WORDS: [&str; 4] = ["remov", "unlink", "rmdir", "delet"];
+const CREATION_WORDS: [&str; 6] = ["creat", "mkdir", "touch", "open", "writ", "renam"];
 
 const GIT: &str =
     "`.git` is read-only for programs, so staging, committing and merging do not work here. Leave the \
@@ -27,7 +29,7 @@ pub fn hint(native: bool, code: Option<i32>, stderr: &[u8]) -> Option<String> {
             GIT
         } else if !native {
             continue;
-        } else if REMOVAL_WORDS.iter().any(|word| line.contains(word)) {
+        } else if is_removal(line) {
             REMOVE
         } else {
             CREATE
@@ -37,4 +39,37 @@ pub fn hint(native: bool, code: Option<i32>, stderr: &[u8]) -> Option<String> {
         }
     }
     (!hints.is_empty()).then(|| hints.join(" "))
+}
+
+/// Whether `line`, in lower case, reports a removal: `rm: cannot remove 'x'`, but not `mkdir: cannot create directory
+/// 'remove-me'` nor `sh: line 1: delete: permission denied`. A name in quotes is no word, nor is one with more than
+/// letters or one before a colon, unless it is the program at the start.
+fn is_removal(line: &str) -> bool {
+    let mut words = String::new();
+    let mut quote = None;
+    let mut before = ' ';
+    for c in line.chars() {
+        match quote {
+            Some(end) if c == end => quote = None,
+            Some(_) => {}
+            None => match c {
+                // Not the one in `can't`.
+                '\'' | '"' | '`' if !before.is_alphanumeric() => quote = Some(c),
+                '‘' => quote = Some('’'),
+                _ => words.push(c),
+            },
+        }
+        before = c;
+    }
+    let starts = |word: &str, with: &[&str]| with.iter().any(|start| word.starts_with(start));
+    words
+        .split_whitespace()
+        .enumerate()
+        .filter_map(|(at, word)| match word.strip_suffix(':') {
+            Some(name) => (at == 0).then_some(name),
+            None => Some(word.trim_end_matches(',')),
+        })
+        .filter(|word| word.chars().all(char::is_alphabetic))
+        .find(|word| *word == "rm" || starts(word, &REMOVAL_WORDS) || starts(word, &CREATION_WORDS))
+        .is_some_and(|word| !starts(word, &CREATION_WORDS))
 }

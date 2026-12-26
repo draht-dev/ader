@@ -244,6 +244,7 @@ pub fn body(
     let mut child =
         command.spawn().map_err(|e| HostError::new(format!("exec: cannot start `{}`: {e}", req.cmd)))?;
     held.spend(1);
+    env.sandbox.started(req.confinement.as_ref());
 
     let setup = |what: &str, e: io::Error| HostError::new(format!("exec: cannot set up {what}: {e}"));
     let mut stdin = match (req.stdin, child.stdin.take()) {

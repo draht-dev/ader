@@ -53,6 +53,8 @@ enum Want {
 pub struct Chosen {
     pub backend: Backend,
     pub bwrap: Option<PathBuf>,
+    /// Why this is Landlock although `auto` prefers bubblewrap.
+    fallback: Option<String>,
 }
 
 /// How `exec` confines programs, and the one-time checks that the chosen ways work.
@@ -256,6 +258,14 @@ impl SandboxRuntime {
         self.want.is_none()
     }
 
+    /// Called once a program was started on `chosen`: a choice for one that a budget or a rule then kept from
+    /// starting is not worth a word to the user.
+    pub fn started(&self, chosen: Option<&Chosen>) {
+        if let Some(why) = chosen.and_then(|chosen| chosen.fallback.as_ref()) {
+            self.fallback.get_or_init(|| why.clone());
+        }
+    }
+
     /// Why programs run under Landlock although `auto` prefers bubblewrap, once one did.
     pub fn fallback(&self) -> Option<&str> {
         self.fallback.get().map(String::as_str)
@@ -317,7 +327,9 @@ impl SandboxRuntime {
         let mut reasons = Vec::new();
         if matches!(want, Want::Auto | Want::Bwrap) {
             match self.staging_fits(sb).and_then(|()| self.bwrap_ready()) {
-                Ok(path) => return Ok(Some(Chosen { backend: Backend::Bwrap, bwrap: Some(path) })),
+                Ok(path) => {
+                    return Ok(Some(Chosen { backend: Backend::Bwrap, bwrap: Some(path), fallback: None }))
+                }
                 Err(e) => reasons.push(e),
             }
         }
@@ -330,11 +342,9 @@ impl SandboxRuntime {
         if matches!(want, Want::Auto | Want::Landlock) {
             match self.landlock_ready() {
                 Ok(()) => {
-                    if want == Want::Auto {
-                        // bubblewrap's own message can have several lines.
-                        self.fallback.get_or_init(|| reasons.join("; ").replace('\n', " "));
-                    }
-                    return Ok(Some(Chosen { backend: Backend::Landlock, bwrap: None }));
+                    // bubblewrap's own message can have several lines.
+                    let fallback = (want == Want::Auto).then(|| reasons.join("; ").replace('\n', " "));
+                    return Ok(Some(Chosen { backend: Backend::Landlock, bwrap: None, fallback }));
                 }
                 Err(e) => reasons.push(e),
             }

@@ -135,6 +135,10 @@ fn landlock_in_place_of_bubblewrap_is_said_once_with_the_reason() {
     assert_eq!((warnings.len(), said(&out).len()), (1, 1), "{warnings:?}");
     assert_names(warnings[0]["message"].as_str().unwrap(), &["Landlock", "/nonexistent/bwrap"]);
 
+    // Nor is a program that a rule kept from starting worth a line: none ran under Landlock.
+    let denied = said(&run(&format!("{auto}[hooks]\ndeny = [\"exec:true\"]\n"), "text"));
+    assert_eq!(denied, Vec::<String>::new());
+
     // Who asked for Landlock is told nothing.
     let chosen = said(&run(&format!("{auto}[sandbox]\nbackend = \"landlock\"\n"), "text"));
     assert_eq!(chosen, Vec::<String>::new());
@@ -154,7 +158,9 @@ fn a_refused_write_in_git_says_so_and_a_refused_removal_names_the_tool_that_remo
         if backend == SandboxBackend::Landlock {
             let remove = hint("rm notes.txt");
             assert!(remove.contains("tools.fs.remove") && !remove.contains("tools.fs.write"), "{remove}");
-            assert_names(&hint("mkdir dist"), &["tools.fs.write"]);
+            for create in ["mkdir dist", "mkdir remove-me", "touch deleted.txt", "echo x > delete"] {
+                assert_names(&hint(create), &["tools.fs.write"]);
+            }
         }
     });
 }
