@@ -6,9 +6,14 @@
 
 use std::borrow::Cow;
 use std::io::{self, IsTerminal, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use ader_hooks::{Redactor, StreamMasker};
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use rustix::io::{write, Errno};
+use rustix::pipe::PIPE_BUF;
+use rustix::stdio;
 use serde_json::Value;
 
 use crate::sanitize::{self, sanitize};
@@ -34,18 +39,20 @@ fn clean(text: &str) -> String {
 
 /// One line on stderr. Whatever it quotes (script errors, provider messages, paths) may carry
 /// terminal control sequences, so every line passes the filter, terminal or not.
+/// A failed write is ignored: `eprintln!` panics when the terminal was closed, and ader still has
+/// programs to end.
 pub fn say(line: impl std::fmt::Display) {
-    eprintln!("{}", clean(&line.to_string()));
+    let _ = writeln!(io::stderr().lock(), "{}", clean(&line.to_string()));
 }
 
 /// Fixed text of ader itself (version, usage), written as it is.
 pub fn print_static(text: &str) {
-    println!("{text}");
+    let _ = writeln!(io::stdout().lock(), "{text}");
 }
 
 /// The usage error: the message quotes what was typed.
 pub fn say_usage(message: &str, usage: &str) {
-    eprintln!("{}\n{usage}", clean(&format!("ader: {message}")));
+    let _ = writeln!(io::stderr().lock(), "{}\n{usage}", clean(&format!("ader: {message}")));
 }
 
 /// The final answer on stdout. A terminal gets text without control sequences; a pipe consumer
@@ -61,21 +68,33 @@ pub fn answer(text: &str) {
 /// The answer on stdout while it streams in, by the rules of [`answer`]. The filter for a terminal
 /// can join the two halves of a credential that a control character separated, also over two
 /// pieces, so the masking comes after it and holds the end of the text back while it could be one.
-pub struct AnswerStream {
+///
+/// A write that blocks, because nobody reads the pipe, cannot be cancelled. So it writes only what
+/// stdout takes at once, and drops the rest of the answer when `cancel` is set.
+pub struct AnswerStream<'a> {
     /// `None` when stdout is no terminal: it gets the bytes as they are.
     filter: Option<sanitize::Stream>,
     masker: StreamMasker,
     /// Text was written since the last line end.
     open_line: bool,
+    cancel: &'a AtomicBool,
+    cut: bool,
 }
 
-impl AnswerStream {
-    pub fn new() -> Self {
+impl<'a> AnswerStream<'a> {
+    pub fn new(cancel: &'a AtomicBool) -> Self {
         Self {
             filter: io::stdout().is_terminal().then(sanitize::Stream::default),
             masker: Self::masker(),
             open_line: false,
+            cancel,
+            cut: false,
         }
+    }
+
+    /// Whether a cancel dropped a part of the answer.
+    pub fn is_cut(&self) -> bool {
+        self.cut
     }
 
     fn masker() -> StreamMasker {
@@ -98,18 +117,44 @@ impl AnswerStream {
         text.push_str(&self.masker.finish());
         self.masker = Self::masker();
         self.write(&text);
-        if std::mem::take(&mut self.open_line) {
-            self.write("\n");
+        // What is out already gets its line end after a cancel too, if there is room for it.
+        if std::mem::take(&mut self.open_line) && self.wait() {
+            let _ = write(stdio::stdout(), b"\n");
         }
     }
 
     fn write(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
+        let mut rest = text.as_bytes();
+        while !rest.is_empty() {
+            if self.cancel.load(Ordering::SeqCst) || !self.wait() {
+                self.cut = true;
+                return;
+            }
+            // A pipe that is ready takes this much without blocking.
+            match write(stdio::stdout(), &rest[..rest.len().min(PIPE_BUF)]) {
+                Ok(n @ 1..) => {
+                    self.open_line = rest[n - 1] != b'\n';
+                    rest = &rest[n..];
+                }
+                Err(Errno::INTR | Errno::AGAIN) => {}
+                // A closed stdout is ignored, as in `answer`.
+                _ => return,
+            }
         }
-        let mut stdout = io::stdout().lock();
-        let _ = stdout.write_all(text.as_bytes()).and_then(|()| stdout.flush());
-        self.open_line = !text.ends_with('\n');
+    }
+
+    /// Waits until stdout takes more, or for the cancel: then `false`, unless there is room right now.
+    fn wait(&self) -> bool {
+        loop {
+            let cancelled = self.cancel.load(Ordering::SeqCst);
+            let step = Timespec { tv_sec: 0, tv_nsec: if cancelled { 0 } else { 100_000_000 } };
+            match poll(&mut [PollFd::new(&stdio::stdout(), PollFlags::OUT)], Some(&step)) {
+                Ok(0) | Err(Errno::INTR) if cancelled => return false,
+                Ok(0) | Err(Errno::INTR) => {}
+                // There is room, or `poll` cannot tell for this kind of file: the write will.
+                Ok(_) | Err(_) => return true,
+            }
+        }
     }
 }
 

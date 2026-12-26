@@ -54,9 +54,9 @@ impl Signals {
         let new = || Arc::new(AtomicBool::new(false));
         let signals = Self { cancel: new(), leave: new(), hangup: new() };
         flag::register(SIGHUP, signals.hangup.clone())?;
-        for (signal, code) in [(SIGTERM, EXIT_CANCELLED), (SIGHUP, EXIT_HANGUP)] {
-            // As in the other modes, a second one of these ends the process at once.
-            flag::register_conditional_shutdown(signal, code, signals.leave.clone())?;
+        // As in the other modes, a second SIGTERM ends the process at once, a second SIGHUP does not.
+        flag::register_conditional_shutdown(SIGTERM, EXIT_CANCELLED, signals.leave.clone())?;
+        for signal in [SIGTERM, SIGHUP] {
             // Before `cancel`: see `take_interrupt`.
             flag::register(signal, signals.leave.clone())?;
             flag::register(signal, signals.cancel.clone())?;
@@ -69,6 +69,12 @@ impl Signals {
     /// is set before its `cancel`, so whoever looks at `leaving` next sees it.
     fn take_interrupt(&self) -> bool {
         self.cancel.swap(false, Ordering::SeqCst)
+    }
+
+    /// The terminal is gone, as if its SIGHUP had come already.
+    fn hang_up(&self) {
+        self.hangup.store(true, Ordering::SeqCst);
+        self.leave.store(true, Ordering::SeqCst);
     }
 
     /// The exit code, once a signal asked ader to end.
@@ -131,7 +137,7 @@ pub fn start(
 /// Runs one prompt: its text streams to stdout, everything else goes to stderr.
 fn run(agent: &Agent, conversation: &mut Conversation, task: &Task, signals: &Signals) {
     let before = conversation.messages();
-    let mut answer = AnswerStream::new();
+    let mut answer = AnswerStream::new(&signals.cancel);
     let report = agent.run_in(conversation, task, &signals.cancel, &mut |event| match event {
         Event::TextDelta(text) => answer.push(&text),
         other => {
@@ -143,6 +149,8 @@ fn run(agent: &Agent, conversation: &mut Conversation, task: &Task, signals: &Si
     if report.exit == Exit::Cancelled {
         // The terminal left the cursor behind its `^C`.
         say("");
+    } else if answer.is_cut() {
+        say("ader: the answer was complete, but Ctrl+C came before stdout had taken all of it");
     }
     if let Some(error) = &report.error {
         say(format_args!("ader: {error}"));
@@ -231,7 +239,8 @@ impl Input<'_> {
                 Line::Discarded => return Entered::Nothing,
                 Line::End => return Entered::End,
             };
-            if line.trim_ascii_end() == end.as_bytes() {
+            // A line that may have lost its end is not the end word, even if the rest looks like it.
+            if line.len() < MAX_LINE_BYTES && line.trim_ascii_end() == end.as_bytes() {
                 break;
             }
             match text(line) {
@@ -274,16 +283,21 @@ impl Input<'_> {
                 line.pop();
                 return Line::Text(line);
             }
-            match poll(&mut [PollFd::new(&stdin, PollFlags::IN)], Some(&POLL)) {
+            let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
+            match poll(&mut fds, Some(&POLL)) {
                 Ok(0) | Err(Errno::INTR) => continue,
                 // A read tells what is wrong, if anything is.
                 Ok(_) | Err(_) => {}
             }
+            let closed = fds[0].revents().contains(PollFlags::HUP);
             match read(stdin, &mut buf) {
                 Ok(n) if n > 0 => self.pending.extend_from_slice(&buf[..n]),
                 Err(Errno::INTR | Errno::AGAIN) => {}
                 // Ctrl+D, or the terminal is gone.
                 _ => {
+                    if closed {
+                        self.signals.hang_up();
+                    }
                     say("");
                     return Line::End;
                 }

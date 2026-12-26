@@ -185,12 +185,14 @@ fn run(options: Options) -> ExitCode {
     }
 
     // The first signal asks the run to stop (children killed, temp files removed, summary
-    // written); a second one ends the process at once. Ctrl-C and SIGTERM exit 130, a lost
-    // terminal (SIGHUP) 129.
+    // written); a second SIGINT or SIGTERM ends the process at once. A second SIGHUP does not: a
+    // terminal that closes sends one through the shell and one more when the shell ends. Ctrl-C and
+    // SIGTERM exit 130, a lost terminal (SIGHUP) 129.
     let cancel = Arc::new(AtomicBool::new(false));
     let hangup = Arc::new(AtomicBool::new(false));
-    for (signal, code) in [(SIGINT, EXIT_CANCELLED), (SIGTERM, EXIT_CANCELLED), (SIGHUP, EXIT_HANGUP)] {
-        if flag::register_conditional_shutdown(signal, code, cancel.clone()).is_err()
+    for signal in [SIGINT, SIGTERM, SIGHUP] {
+        let at_once = signal != SIGHUP;
+        if (at_once && flag::register_conditional_shutdown(signal, EXIT_CANCELLED, cancel.clone()).is_err())
             || flag::register(signal, cancel.clone()).is_err()
         {
             return fail(mode, "cannot install the signal handler");
