@@ -264,14 +264,22 @@ fn a_new_task_starts_with_full_budgets() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = Config::default();
     config.budget.write_mb = 1;
-    let write = "await tools.fs.write({ path: 'a', content: 'x'.repeat(1 << 20) })";
+    // The first write takes the whole budget, so the second is refused, in each task.
+    let write = "await tools.fs.write({ path: 'a', content: 'x'.repeat(1 << 20) }); \
+                 try { await tools.fs.write({ path: 'b', content: 'x' }) } catch (e) { return e.rule }";
     let steps = [scripts(&[write]), Step::Reply(done("ok")), scripts(&[write]), Step::Reply(done("ok"))];
     let provider = Scripted { steps: Mutex::new(steps.into()), seen: Arc::default() };
+    let seen = Arc::clone(&provider.seen);
     let agent = Agent::new(Box::new(provider), Box::new(QuickJs));
     for _ in 0..2 {
         let task = Task { prompt: "do it", project_root: dir.path(), config: &config, session: false };
         let report = agent.run(&task, &AtomicBool::new(false), &mut |_| {});
         assert_eq!((report.exit, report.scripts_failed), (Exit::Ok, 0));
+        let requests = seen.lock().unwrap();
+        let Some(Message::ToolResult { content, .. }) = requests.last().unwrap().messages.last() else {
+            panic!("no tool result: {requests:?}")
+        };
+        assert!(content.contains("budget.write_mb"), "{content}");
     }
 }
 
@@ -295,11 +303,18 @@ fn the_time_budget_ends_a_running_script_and_the_ones_after_it() {
     let results: Vec<_> = session.iter().filter(|l| l["type"] == "tool_result").collect();
     assert_eq!(results.len(), 1);
     assert_eq!(results[0]["is_error"], true);
-    assert!(
-        results[0]["content"].as_str().unwrap().contains("\"rule\":\"budget.task_min\""),
-        "{}",
-        results[0]
-    );
+    // Like every other budget: a violation with all its fields.
+    let content = results[0]["content"].as_str().unwrap();
+    for part in [
+        "Violation",
+        "\"kind\":\"budget\"",
+        "\"rule\":\"budget.task_min\"",
+        "\"limit\":",
+        "\"used\":",
+        "\"hint\":",
+    ] {
+        assert!(content.contains(part), "{part}: {content}");
+    }
 }
 
 #[test]

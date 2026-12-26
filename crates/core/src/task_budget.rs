@@ -7,9 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ader_engine::{ErrorKind, Outcome};
-use ader_hooks::{BudgetUse, HINT_PERCENT};
-use serde_json::json;
+use ader_engine::{ErrorKind, HostError, Outcome};
+use ader_hooks::{BudgetUse, Violation, ViolationKind, HINT_PERCENT};
 
 pub const TOKENS: &str = "budget.tokens";
 pub const TASK_MIN: &str = "budget.task_min";
@@ -97,15 +96,19 @@ impl TaskClock {
             return false;
         }
         let (used, limit) = self.minutes();
-        error.message = format!("the task's time limit of {limit} min was reached while the script ran");
-        for (key, value) in [
-            ("kind", json!("budget")),
-            ("rule", json!(TASK_MIN)),
-            ("limit", json!(limit)),
-            ("used", json!(used)),
-        ] {
-            error.fields.insert(key.into(), value);
-        }
+        let violation = HostError::from(Violation {
+            kind: ViolationKind::Budget,
+            rule: TASK_MIN.into(),
+            limit: Some(limit),
+            used: Some(used),
+            message: format!("the task's time limit of {limit} min was reached while the script ran"),
+            hint: "The task ends here. Give the next one less to do, or raise `task_min` under [budget] in \
+                   ader.toml."
+                .into(),
+        });
+        error.name = violation.name;
+        error.message = violation.message;
+        error.fields.extend(violation.fields);
         true
     }
 }
