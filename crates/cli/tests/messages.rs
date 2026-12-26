@@ -358,6 +358,24 @@ fn a_provider_ader_does_not_know_is_named_once_with_the_ones_there_are() {
 }
 
 #[test]
+fn a_project_that_cannot_be_written_to_is_one_warning_that_names_the_folder() {
+    for args in [&["-p", "t"][..], &["-p", "t", "--no-session"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        fs::set_permissions(&project, fs::Permissions::from_mode(0o555)).unwrap();
+        let url = mock(vec![answer(&["return 1"]), answer(&[])]);
+        let env = [("ANTHROPIC_API_KEY", KEY), ("ANTHROPIC_BASE_URL", url.as_str())];
+        let out = ader(&dir, &env, &[args, &["-C", "project"]].concat());
+        assert!(out.status.success(), "{}", stderr(&out));
+        let said = stderr(&out);
+        let lines: Vec<&str> = said.lines().filter(|l| l.contains("Permission denied")).collect();
+        assert_eq!(lines.len(), 1, "{args:?}: {said}");
+        assert_names(lines[0], &[".ader"]);
+    }
+}
+
+#[test]
 fn a_long_wait_for_another_attempt_is_said_with_its_reason_and_numbers() {
     let dir = tempfile::tempdir().unwrap();
     let busy =

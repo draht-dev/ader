@@ -227,6 +227,8 @@ struct Stats {
     scripts: u32,
     scripts_failed: u32,
     audit_warned: bool,
+    /// The user knows that `.ader` cannot be used.
+    no_state_dir: bool,
     /// The budget that ended the task.
     exceeded: Option<&'static str>,
 }
@@ -245,6 +247,7 @@ impl Stats {
             scripts: 0,
             scripts_failed: 0,
             audit_warned: false,
+            no_state_dir: false,
             exceeded: None,
         }
     }
@@ -711,10 +714,10 @@ impl Agent {
                 Err(e) => on_event(Event::SessionError(format!("cannot create the session log: {e}"))),
             },
             Ok(_) => {}
-            Err(e) if task.session => on_event(Event::SessionError(format!(
-                "cannot use the state directory, so no session log and no cost log is written: {e}"
+            Err(e) => on_event(Event::SessionError(format!(
+                "cannot use `.ader` in the project folder, so {}output that is too long is cut and not kept: {e}",
+                if task.session { "no session log and no cost log is written, and " } else { "" }
             ))),
-            Err(_) => {}
         }
         let mut costs = CostLog::disabled();
         if task.session && state.is_ok() {
@@ -760,6 +763,7 @@ impl Agent {
         }
 
         let mut stats = Stats::new();
+        stats.no_state_dir = state.is_err();
         let clock = TaskClock::new(started, task.config.budget.task_time);
         let finish = match catalog_error {
             Some(e) => Finish::error(String::new(), format!("cannot use the tool catalog: {e}")),
@@ -866,6 +870,9 @@ impl Agent {
                 };
                 let host =
                     self.providers.iter().fold(host, |h, (s, p)| h.with_provider(s.clone(), p.clone()));
+                if stats.no_state_dir {
+                    host.spills().refusal_is_told();
+                }
                 Arc::new(self.mcp.attach(host))
             }
             Err(e) => {
