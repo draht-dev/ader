@@ -297,6 +297,53 @@ fn a_program_that_leads_out_of_reach_is_named_with_the_key() {
     });
 }
 
+/// npm links the program of a package from a `bin` folder, and Node looks for what it loads in every `node_modules`
+/// folder above it, so the outermost one is what has to be listed.
+#[test]
+fn a_program_of_an_npm_package_is_named_with_the_folder_its_dependencies_are_in() {
+    each_backend(|backend| {
+        let m = Machine::new();
+        let folder = m.at("home/lib/node_modules");
+        let package = "home/lib/node_modules/@scope/tool/node_modules/inner/cli.sh";
+        m.script(
+            package,
+            &format!("#!/bin/sh\nread -r line < {}/dep/text\necho \"$line\"\n", folder.display()),
+        );
+        fs::create_dir_all(folder.join("dep")).unwrap();
+        fs::write(folder.join("dep/text"), "found\n").unwrap();
+        symlink(m.at(package), m.at("bin/tool")).unwrap();
+
+        let run = |sandbox: &str| {
+            let h = m.host_with(backend, sandbox, |c| c.allow.exec = vec!["tool".into()]);
+            call(&h, json!({ "cmd": "tool" })).map_err(|e| e.message)
+        };
+        let serve = |sandbox: &str| {
+            let (cancel, until) = (AtomicBool::new(false), Instant::now() + Duration::from_secs(30));
+            let ctx = CallContext::new(until, &cancel);
+            let program = ServiceProgram {
+                name: "tool".into(),
+                args: vec![],
+                env: vec![],
+                global: true,
+                sandbox: true,
+            };
+            let mut service = m.host(backend, sandbox).launcher().start(&program, &ctx).unwrap();
+            match service.receive(until, &ctx) {
+                Err(e) => Err(format!("{e:?}")),
+                Ok(line) => Ok(json!({ "stdout": String::from_utf8(line).unwrap() + "\n" })),
+            }
+        };
+        for refused in [run("").unwrap_err(), serve("").unwrap_err()] {
+            let named = refused.split(['`', ' ', ',', '"']).any(|word| Path::new(word) == folder);
+            assert!(named && refused.contains("sandbox.read"), "{backend:?}: {refused}");
+        }
+        let listed = "read = [\"@/home/lib/node_modules\"]";
+        for ran in [run(listed), serve(listed)] {
+            assert_eq!(stdout(&ran.unwrap()), "found\n", "{backend:?}");
+        }
+    });
+}
+
 /// The program of an MCP server gets the same directories and variables, its own `env` last, and the same
 /// explanation when it cannot start.
 #[test]
