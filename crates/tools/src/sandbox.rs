@@ -80,7 +80,6 @@ pub struct SandboxRuntime {
     bwrap: OnceLock<Result<PathBuf, String>>,
     /// Why `auto` took Landlock, once it did.
     fallback: OnceLock<String>,
-    seq: AtomicU64,
     reclaimed: Once,
 }
 
@@ -192,7 +191,6 @@ impl SandboxRuntime {
             landlock: OnceLock::new(),
             bwrap: OnceLock::new(),
             fallback: OnceLock::new(),
-            seq: AtomicU64::new(0),
             reclaimed: Once::new(),
         }
     }
@@ -401,7 +399,9 @@ impl SandboxRuntime {
         let root = ensure_stage_root(&self.stage_root).map_err(fail)?;
         self.reclaim_stale();
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
-        let n = self.seq.fetch_add(1, Ordering::Relaxed);
+        // One counter for the process: two runtimes can start a call in the same tick of the clock.
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        let n = CALLS.fetch_add(1, Ordering::Relaxed);
         let id = format!("{}-{n}-{nanos}", std::process::id());
         // Built under a name that `reclaim_stale` ignores and renamed once the lock is held: an
         // unlocked `lock` file in a `call-` directory would look dead to another ader.
@@ -1354,6 +1354,23 @@ mod tests {
         let _ = r.bwrap_ready();
         r.set_helper(PathBuf::from("/nonexistent-other-helper"));
         assert_eq!(probed(&r), (false, false));
+    }
+
+    #[test]
+    fn two_runtimes_of_a_process_never_choose_the_same_call_directory() {
+        let stage = tempfile::tempdir().unwrap();
+        // The number in `call-<pid>-<number>-<nanos>`: the clock alone does not keep two names apart.
+        let number = || {
+            let project = stage.path().to_path_buf();
+            let helper = PathBuf::from("/nonexistent-helper");
+            let mut runtime =
+                SandboxRuntime::new(SandboxBackend::Landlock, project, helper, None, Vec::new());
+            runtime.set_stage_root(stage.path().join("stage"));
+            let (dir, _lock) = runtime.call_dir().unwrap();
+            let name = dir.file_name().unwrap().to_str().unwrap().to_owned();
+            name.split('-').nth(2).unwrap().to_owned()
+        };
+        assert_ne!(number(), number());
     }
 
     #[test]
