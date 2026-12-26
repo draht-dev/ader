@@ -359,9 +359,9 @@ fn ensure_dir_at(parent: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
         })
     };
     // The common case is a directory that is there: one call, no attempt to make it.
-    match openat(parent, name, dir_flags(), Mode::empty()) {
-        Err(rustix::io::Errno::NOENT) => {}
-        _ => return open(),
+    match open() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        result => return result,
     }
     match mkdirat(parent, name, Mode::from_raw_mode(0o700)) {
         Ok(()) | Err(rustix::io::Errno::EXIST) => {}

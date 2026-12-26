@@ -524,23 +524,41 @@ fn files_with_names_that_are_not_utf8_can_be_used_and_changed() {
 
 #[test]
 fn a_file_change_waits_for_a_running_exec() {
+    use rustix::fs::{openat, Mode, OFlags, CWD};
+
     each_backend(|backend| {
         let f = Fixture::new();
-        let h = std::sync::Arc::new(host(f.root(), backend, |_| {}));
-        let running = h.clone();
-        let t = std::thread::spawn(move || script(&running, "sleep 2; echo done"));
-        std::thread::sleep(Duration::from_millis(700));
-        let start = Instant::now();
-        let cancel = std::sync::atomic::AtomicBool::new(false);
-        let ctx = ader_engine::CallContext::new(Instant::now() + Duration::from_secs(30), &cancel);
-        ader_engine::Host::call(&*h, "fs.write", json!({"path": "src/late.txt", "content": "x"}), &ctx)
-            .unwrap();
-        assert!(
-            start.elapsed() > Duration::from_millis(800),
-            "{backend:?}: the write did not wait: {:?}",
-            start.elapsed()
-        );
-        t.join().unwrap().unwrap();
+        let gate = f.root().join("gate");
+        // The program, because rustix has no `mkfifoat` on macOS.
+        assert!(Command::new("mkfifo").arg(&gate).status().unwrap().success());
+        // Keep the FIFO outside the staged overlay so both processes open the same pipe.
+        let h = host(f.root(), backend, |c| c.allow.write = vec!["src".into()]);
+        std::thread::scope(|scope| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let exec = scope.spawn(|| script(&h, "read line < gate; echo done"));
+            // Opening the writer succeeds only once the shell is reading. Hold it open until
+            // the file change has actually queued behind exec, then let the shell see EOF.
+            let flags = OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            let release = loop {
+                match openat(CWD, &gate, flags, Mode::empty()) {
+                    Ok(fd) => break fd,
+                    Err(rustix::io::Errno::NXIO) if !exec.is_finished() && Instant::now() < deadline => {
+                        std::thread::yield_now();
+                    }
+                    Err(e) => panic!("{backend:?}: exec did not open the gate: {e}"),
+                }
+            };
+            let write =
+                scope.spawn(|| call_tool(&h, "fs.write", json!({"path": "src/late.txt", "content": "x"})));
+            while h.project_lock().waiting_writers() == 0 {
+                assert!(!write.is_finished() && Instant::now() < deadline, "{backend:?}: no waiting write");
+                std::thread::yield_now();
+            }
+            assert!(!f.root().join("src/late.txt").exists());
+            drop(release);
+            assert_eq!(code(&exec.join().unwrap().unwrap()), 0);
+            write.join().unwrap().unwrap();
+        });
         assert_eq!(f.read("src/late.txt"), "x");
     });
 }

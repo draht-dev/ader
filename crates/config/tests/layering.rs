@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use ader_config::{global_config_file, Config, ConfigError, SandboxBackend};
 
@@ -83,6 +84,20 @@ const CASES: &[Case] = &[
         check: |c| assert!(c.allow.exec.is_empty()),
     },
     Case {
+        field: "allow.net",
+        global: "[allow]\nnet = [\"*.example.com\", \"docs.rs:443\"]\n",
+        loosening: "[allow]\nnet = [\"docs.rs\"]\n",
+        narrowing: "[allow]\nnet = [\"api.example.com:443\"]\n",
+        check: |c| assert_eq!(c.allow.net[0].to_string(), "api.example.com:443"),
+    },
+    Case {
+        field: "allow.net",
+        global: "[allow]\nnet = []\n",
+        loosening: "[allow]\nnet = [\"example.com\"]\n",
+        narrowing: "[allow]\nnet = []\n",
+        check: |c| assert!(c.allow.net.is_empty()),
+    },
+    Case {
         field: "budget.max_file_kb",
         global: "[budget]\nmax_file_kb = 100\n",
         loosening: "[budget]\nmax_file_kb = 101\n",
@@ -109,6 +124,34 @@ const CASES: &[Case] = &[
         loosening: "[budget]\ndeclaration_tokens = 101\n",
         narrowing: "[budget]\ndeclaration_tokens = 0\n",
         check: |c| assert_eq!(c.budget.declaration_tokens, 0),
+    },
+    Case {
+        field: "budget.read_mb",
+        global: "[budget]\nread_mb = 20\n",
+        loosening: "[budget]\nread_mb = 21\n",
+        narrowing: "[budget]\nread_mb = 20\n",
+        check: |c| assert_eq!(c.budget.read_mb, 20),
+    },
+    Case {
+        field: "budget.write_mb",
+        global: "[budget]\nwrite_mb = 5\n",
+        loosening: "[budget]\nwrite_mb = 6\n",
+        narrowing: "[budget]\nwrite_mb = 1\n",
+        check: |c| assert_eq!(c.budget.write_mb, 1),
+    },
+    Case {
+        field: "budget.exec_max",
+        global: "[budget]\nexec_max = 100\n",
+        loosening: "[budget]\nexec_max = 101\n",
+        narrowing: "[budget]\nexec_max = 7\n",
+        check: |c| assert_eq!(c.budget.exec_max, 7),
+    },
+    Case {
+        field: "budget.task_min",
+        global: "[budget]\ntask_min = 30\n",
+        loosening: "[budget]\ntask_min = 31\n",
+        narrowing: "[budget]\ntask_min = 10\n",
+        check: |c| assert_eq!(c.budget.task_time, Some(Duration::from_secs(600))),
     },
     Case {
         field: "model.max_tokens",
@@ -166,6 +209,9 @@ const FREE: &[(&str, &str, &str)] = &[
 /// Keys no project file may set; they have their own tests below.
 const GLOBAL_ONLY: &[&str] = &["sandbox.bwrap_path"];
 
+/// Lists a project can only add to, so nothing it sets is an error; tested in tests/deny.rs.
+const UNION: &[&str] = &["hooks.deny"];
+
 #[test]
 fn a_project_cannot_loosen_a_global_rule() {
     for case in CASES {
@@ -211,6 +257,7 @@ fn every_field_is_covered_by_a_case() {
         .map(|c| c.field)
         .chain(FREE.iter().map(|(f, _, _)| *f))
         .chain(GLOBAL_ONLY.iter().copied())
+        .chain(UNION.iter().copied())
         .collect();
     assert_eq!(fields, covered, "a config key has no layering case");
 }
@@ -228,7 +275,10 @@ fn every_case_field_is_inherited_from_whichever_file_sets_it() {
             ..load(global, project).unwrap()
         };
         assert_eq!(merged(case.global, ""), global, "global only: {}", case.field);
-        assert_eq!(merged("", case.narrowing), narrowing, "project only: {}", case.field);
+        // The network is the one thing a project cannot have without the global file.
+        if case.field != "allow.net" {
+            assert_eq!(merged("", case.narrowing), narrowing, "project only: {}", case.field);
+        }
     }
 }
 

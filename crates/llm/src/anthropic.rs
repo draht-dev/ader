@@ -16,7 +16,8 @@ use crate::http::{parse_retry_after, MAX_RETRY_AFTER_SECS};
 use crate::sse::SseParser;
 use crate::strict;
 use crate::{
-    Billing, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage, UsageKnown,
+    Attempt, Billing, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage,
+    UsageKnown,
 };
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
@@ -83,10 +84,19 @@ impl Anthropic {
     }
 
     pub fn new(base_url: String, auth: Auth) -> Self {
+        Self::with_agent(base_url, auth, new_agent(true))
+    }
+
+    /// Connect directly to a local server without consulting the configured proxy.
+    pub fn new_without_proxy(base_url: String, auth: Auth) -> Self {
+        Self::with_agent(base_url, auth, new_agent(false))
+    }
+
+    fn with_agent(base_url: String, auth: Auth, agent: ureq::Agent) -> Self {
         let base = base_url.trim_end_matches('/');
         let (Auth::ApiKey(key) | Auth::BearerToken(key)) = &auth;
         Self {
-            agent: new_agent(),
+            agent,
             url: format!("{base}/v1/messages"),
             refused: ader_credentials::check_key("the Anthropic credential", key).err(),
             auth,
@@ -138,13 +148,23 @@ impl Provider for Anthropic {
         cancel: &AtomicBool,
         on_event: &mut dyn FnMut(StreamEvent<'_>),
     ) -> Result<Response, LlmError> {
+        self.send_reporting(req, cancel, on_event, &mut |_| {})
+    }
+
+    fn send_reporting(
+        &self,
+        req: &Request,
+        cancel: &AtomicBool,
+        on_event: &mut dyn FnMut(StreamEvent<'_>),
+        on_attempt: &mut dyn FnMut(Attempt),
+    ) -> Result<Response, LlmError> {
         if let Some(why) = &self.refused {
             return Err(LlmError::Setup(why.clone()));
         }
         validate(req)?;
         let body = serde_json::to_vec(&build_body(req, self.eager))
             .map_err(|e| LlmError::InvalidRequest(e.to_string()))?;
-        let mut sink = Sink { f: on_event, count: 0 };
+        let mut sink = Sink { f: on_event, on_attempt, count: 0, answer_began: false };
         let secrets = self.secrets();
         with_retries(self.backoff, cancel, &mut sink, req.token_allowance, |sink| {
             self.attempt(&body, cancel, sink)
@@ -438,6 +458,7 @@ impl Accumulator {
                 self.model = s("model");
             }
             "content_block_start" => {
+                sink.answer_began = true;
                 let Some(block) = ev.get("content_block").cloned() else {
                     return Err(self.bad("content_block_start without block"));
                 };
@@ -448,10 +469,19 @@ impl Accumulator {
                     return Err(self.bad("a content block index that is out of order or used twice"));
                 }
                 // The deltas append to the text of the block: one that is not a string would drop them.
-                if block.get("type").and_then(Value::as_str) == Some("text")
-                    && !block.get("text").is_some_and(Value::is_string)
+                if block.get("type").and_then(Value::as_str) == Some("text") {
+                    let Some(text) = block.get("text").and_then(Value::as_str) else {
+                        return Err(self.bad("a text block whose text is not a string"));
+                    };
+                    // Claude starts with an empty text, but other servers that speak this API may not.
+                    if !text.is_empty() {
+                        sink.emit(StreamEvent::TextDelta(text));
+                    }
+                }
+                if block.get("type").and_then(Value::as_str) == Some("thinking")
+                    && !block.get("thinking").is_some_and(Value::is_string)
                 {
-                    return Err(self.bad("a text block whose text is not a string"));
+                    return Err(self.bad("a thinking block whose thinking is not a string"));
                 }
                 if block.get("type").and_then(Value::as_str) == Some("tool_use") {
                     let Some(id) = block.get("id").and_then(Value::as_str) else {
@@ -488,6 +518,7 @@ impl Accumulator {
                     Some(_) => return Err(self.bad("a stop reason that is not a string")),
                 }
                 if let Some(r) = ev.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                    sink.answer_began = true;
                     match &self.stop_reason {
                         Some(first) if first != r => self.refuse("two different stop reasons in one message"),
                         _ => self.stop_reason = Some(r.to_owned()),
@@ -815,9 +846,25 @@ impl Counts {
             };
             let mut sum = Map::new();
             for key in COUNT_FIELDS {
+                if key == "cache_creation_input_tokens" {
+                    continue;
+                }
                 if let Some(n) = total(&format!("/{key}")) {
                     sum.insert(key.to_owned(), json!(n));
                 }
+            }
+            // Take the larger of flat and split writes before summing. The next iteration
+            // may use only the other spelling. Keep the lifetimes below for pricing.
+            let mut writes = None;
+            for iteration in iterations {
+                let mut part = Self::default();
+                part.merge_counts(iteration);
+                if part.seen.cache_write || part.write_5m.is_some() || part.write_1h.is_some() {
+                    writes = Some(writes.unwrap_or(0u64).saturating_add(part.writes()));
+                }
+            }
+            if let Some(n) = writes {
+                sum.insert("cache_creation_input_tokens".to_owned(), json!(n));
             }
             let mut created = Map::new();
             for key in ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"] {
@@ -970,6 +1017,11 @@ fn with_cache(mut block: Value, cache: bool) -> Value {
     block
 }
 
+fn is_blank_text(block: &Value) -> bool {
+    block.get("type").and_then(Value::as_str) == Some("text")
+        && block.get("text").and_then(Value::as_str).is_some_and(|t| t.trim().is_empty())
+}
+
 /// Request JSON. Deliberately absent: `temperature`/`top_p`/`top_k` (rejected by these
 /// models), `thinking` (adaptive by default) and `tool_choice` (auto by default).
 pub(crate) fn build_body(req: &Request, eager: bool) -> Value {
@@ -1007,9 +1059,14 @@ pub(crate) fn build_body(req: &Request, eager: bool) -> Value {
                 }
                 user_blocks.push(with_cache(b, *cache));
             }
+            // The API refuses blank text, even in an answer it gave itself: an empty text before a tool call would
+            // make the next request fail.
             Message::Assistant { blocks } => {
-                flush(&mut messages, &mut user_blocks);
-                messages.push(json!({"role": "assistant", "content": blocks}));
+                let sent: Vec<&Value> = blocks.iter().filter(|b| !is_blank_text(b)).collect();
+                if !sent.is_empty() {
+                    flush(&mut messages, &mut user_blocks);
+                    messages.push(json!({"role": "assistant", "content": sent}));
+                }
             }
         }
     }

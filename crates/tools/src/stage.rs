@@ -1379,9 +1379,11 @@ mod tests {
         let p = project();
         put(&p.root.join("vendor/lib/ader.toml"), "[allow]");
         put(&p.upper.join("vendor"), "now a file");
-        let sb =
-            Sandbox::new(&p.root, &Allow { read: vec![".".into()], write: vec![".".into()], exec: vec![] })
-                .unwrap();
+        let sb = Sandbox::new(
+            &p.root,
+            &Allow { read: vec![".".into()], write: vec![".".into()], exec: vec![], net: vec![] },
+        )
+        .unwrap();
         let roots = vec![sb.root().to_owned()];
         let policy = Policy::new(&sb, &roots, &[], &alive);
         let found = collect(sb.root(), &p.upper, &alive).unwrap();
@@ -1397,9 +1399,11 @@ mod tests {
         // Nothing in the change's own ancestors says so; the scan of the whole root did.
         put(&p.root.join("area/out/review.txt"), "original");
         put(&p.upper.join("area/out/review.txt"), "changed");
-        let sb =
-            Sandbox::new(&p.root, &Allow { read: vec![".".into()], write: vec![".".into()], exec: vec![] })
-                .unwrap();
+        let sb = Sandbox::new(
+            &p.root,
+            &Allow { read: vec![".".into()], write: vec![".".into()], exec: vec![], net: vec![] },
+        )
+        .unwrap();
         let roots = vec![sb.root().to_owned()];
         let found = collect(sb.root(), &p.upper, &alive).unwrap();
         let change = found.changes.iter().find(|c| c.path.ends_with("review.txt")).unwrap();
@@ -1448,7 +1452,7 @@ mod tests {
         put(&p.upper.join("settings/ader/ader.toml"), "x");
         let mut sb = Sandbox::new(
             &p.root,
-            &Allow { read: vec![".".into()], write: vec!["settings".into()], exec: vec![] },
+            &Allow { read: vec![".".into()], write: vec!["settings".into()], exec: vec![], net: vec![] },
         )
         .unwrap();
         sb.protect_global_config(&p.root.join("settings/ader/ader.toml")).unwrap();

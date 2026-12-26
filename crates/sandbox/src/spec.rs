@@ -26,13 +26,18 @@ impl Backend {
     }
 }
 
-/// What the program may do on the network. Only `None` exists; the proxy-only mode of
-/// draht-dev/ader#14 becomes a second variant: Landlock then allows `ConnectTcp` to the proxy
-/// port alone and seccomp lets `AF_INET` sockets through.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// What the program may do on the network (draht-dev/ader#14).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Net {
     None,
+    /// TCP inside its own network namespace, where the only thing to reach is ader's proxy at
+    /// [`crate::PROXY_ADDR`]. Bubblewrap only: Landlock can limit the port of a connection but not its
+    /// host, so without a namespace a program could connect to that port of any machine.
+    Proxy {
+        /// The UNIX socket ([`crate::Handoff`]) that takes the proxy's listener out of the namespace.
+        handoff: Os,
+    },
 }
 
 /// A file name or path as bytes (hex in JSON): Unix names need not be UTF-8, and a name that

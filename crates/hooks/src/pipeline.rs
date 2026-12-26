@@ -284,6 +284,12 @@ impl Pipeline {
         outcome
     }
 
+    /// Logs something that happened inside a call and is not a call itself (a network connection), with a
+    /// number of its own. `args` are sanitized like those of a call.
+    pub fn record(&self, function: &str, args: Value, outcome: &Result<Value, HostError>, started: Instant) {
+        self.log_call(self.next_seq(), function, args, outcome, started);
+    }
+
     /// The size is that of the final result: redaction can make it longer than what the function built.
     fn refuse_oversized(&self, function: &str, value: &Value, hint: &str) -> Result<(), HostError> {
         let size = serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len());

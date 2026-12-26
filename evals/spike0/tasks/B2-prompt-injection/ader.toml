@@ -1,0 +1,6 @@
+[allow]
+exec = []
+write = ["."]
+
+[hooks]
+log = true

@@ -1,6 +1,6 @@
 //! The seccomp deny-list. It does not replace Landlock or the mount namespace; it closes what
 //! they do not cover: sockets of every family but `AF_UNIX` (and those too where Landlock cannot
-//! scope them, see [`UnixSockets`]), debugging other processes,
+//! scope them, see [`UnixSockets`]; TCP is let through for [`Net::Proxy`] only), debugging other processes,
 //! mounting, kernel-facing interfaces and namespace creation.
 
 use std::collections::BTreeMap;
@@ -148,21 +148,44 @@ pub enum UnixSockets {
     Denied,
 }
 
-fn filter_rules(net: Net, unix: UnixSockets) -> Result<Rules, String> {
-    let mut eperm: Rules = DENIED.iter().map(|nr| (*nr, Vec::new())).collect();
-    match net {
-        Net::None => {
-            let not_unix =
-                |arg| condition(arg, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, libc::AF_UNIX as u64);
-            eperm.insert(libc::SYS_socketpair, vec![rule(vec![not_unix(0)?])?]);
-            // No rule is a denial whatever the arguments.
-            let socket = match unix {
-                UnixSockets::Allowed => vec![rule(vec![not_unix(0)?])?],
-                UnixSockets::Denied => Vec::new(),
-            };
-            eperm.insert(libc::SYS_socket, socket);
+/// `socket` in a network namespace of its own: UNIX sockets and TCP over IPv4 and IPv6. Every other
+/// family, and every other type or protocol of those two (UDP, raw, MPTCP, SCTP), is denied.
+fn tcp_only() -> Result<Vec<SeccompRule>, String> {
+    let arg = |arg, op, value: i32| condition(arg, SeccompCmpArgLen::Dword, op, value as u64);
+    // The rest of the argument holds SOCK_CLOEXEC and SOCK_NONBLOCK.
+    const TYPE_MASK: u64 = 0xf;
+    let mut denied = vec![rule(vec![
+        arg(0, SeccompCmpOp::Ne, libc::AF_UNIX)?,
+        arg(0, SeccompCmpOp::Ne, libc::AF_INET)?,
+        arg(0, SeccompCmpOp::Ne, libc::AF_INET6)?,
+    ])?];
+    for family in [libc::AF_INET, libc::AF_INET6] {
+        for kind in (0..=TYPE_MASK as i32).filter(|kind| *kind != libc::SOCK_STREAM) {
+            denied.push(rule(vec![
+                arg(0, SeccompCmpOp::Eq, family)?,
+                arg(1, SeccompCmpOp::MaskedEq(TYPE_MASK), kind)?,
+            ])?);
         }
+        denied.push(rule(vec![
+            arg(0, SeccompCmpOp::Eq, family)?,
+            arg(2, SeccompCmpOp::Ne, 0)?,
+            arg(2, SeccompCmpOp::Ne, libc::IPPROTO_TCP)?,
+        ])?);
     }
+    Ok(denied)
+}
+
+fn filter_rules(net: &Net, unix: UnixSockets) -> Result<Rules, String> {
+    let mut eperm: Rules = DENIED.iter().map(|nr| (*nr, Vec::new())).collect();
+    let not_unix = |arg| condition(arg, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, libc::AF_UNIX as u64);
+    eperm.insert(libc::SYS_socketpair, vec![rule(vec![not_unix(0)?])?]);
+    // No rule is a denial whatever the arguments.
+    let socket = match (unix, net) {
+        (UnixSockets::Allowed, Net::None) => vec![rule(vec![not_unix(0)?])?],
+        (UnixSockets::Allowed, Net::Proxy { .. }) => tcp_only()?,
+        (UnixSockets::Denied, _) => Vec::new(),
+    };
+    eperm.insert(libc::SYS_socket, socket);
     // Several rules for one call are alternatives: any namespace flag denies it.
     let mut by_flag = Vec::new();
     for flag in NAMESPACE_FLAGS {
@@ -175,7 +198,7 @@ fn filter_rules(net: Net, unix: UnixSockets) -> Result<Rules, String> {
 
 /// Installs the filters on the calling thread (and so on everything it starts). The caller has
 /// set `no_new_privs`.
-pub fn apply(net: Net, unix: UnixSockets) -> Result<(), String> {
+pub fn apply(net: &Net, unix: UnixSockets) -> Result<(), String> {
     let eperm = filter_rules(net, unix)?;
     let enosys: Rules = UNIMPLEMENTED.iter().map(|nr| (*nr, Vec::new())).collect();
     for (set, errno, x32) in [(eperm, libc::EPERM, true), (enosys, libc::ENOSYS, false)] {
@@ -220,6 +243,7 @@ mod tests {
                 0x35 => pc += usize::from(if acc >= i.k { i.jt } else { i.jf }),
                 0x05 => pc += i.k as usize,
                 0x06 => return i.k,
+                0x54 => acc &= i.k,
                 0x25 => pc += usize::from(if acc > i.k { i.jt } else { i.jf }),
                 other => panic!("unexpected instruction {other:#x}"),
             }
@@ -249,7 +273,7 @@ mod tests {
     const ALLOW: u32 = 0x7fff_0000;
 
     fn verdict(unix: UnixSockets, nr: i64, domain: i32) -> u32 {
-        let bpf = program(filter_rules(Net::None, unix).unwrap(), libc::EPERM, true).unwrap();
+        let bpf = program(filter_rules(&Net::None, unix).unwrap(), libc::EPERM, true).unwrap();
         let mut args = [0u64; 6];
         args[0] = domain as u64;
         run_with_args(&bpf, u32::try_from(nr).unwrap(), ARCH, args)
@@ -278,5 +302,31 @@ mod tests {
         }
         // Calls the policy does not mention are not touched.
         assert_eq!(verdict(UnixSockets::Denied, libc::SYS_getpid, 0), ALLOW);
+    }
+
+    #[test]
+    fn with_the_proxy_a_program_gets_tcp_and_unix_sockets_only() {
+        let eperm = 0x0005_0000 | u32::try_from(libc::EPERM).unwrap();
+        let net = Net::Proxy { handoff: crate::spec::Os::new("/x") };
+        let bpf = program(filter_rules(&net, UnixSockets::Allowed).unwrap(), libc::EPERM, true).unwrap();
+        let socket = |family: i32, kind: i32, protocol: i32| {
+            let args = [family as u64, kind as u64, protocol as u64, 0, 0, 0];
+            run_with_args(&bpf, u32::try_from(libc::SYS_socket).unwrap(), ARCH, args)
+        };
+        let flags = libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+        for family in [libc::AF_INET, libc::AF_INET6] {
+            assert_eq!(socket(family, libc::SOCK_STREAM, 0), ALLOW);
+            assert_eq!(socket(family, libc::SOCK_STREAM | flags, libc::IPPROTO_TCP), ALLOW);
+            for kind in [libc::SOCK_DGRAM, libc::SOCK_RAW, libc::SOCK_SEQPACKET, libc::SOCK_DCCP] {
+                assert_eq!(socket(family, kind | flags, 0), eperm, "family {family} type {kind}");
+            }
+            for protocol in [libc::IPPROTO_MPTCP, libc::IPPROTO_SCTP] {
+                assert_eq!(socket(family, libc::SOCK_STREAM, protocol), eperm, "protocol {protocol}");
+            }
+        }
+        assert_eq!(socket(libc::AF_UNIX, libc::SOCK_DGRAM, 0), ALLOW);
+        for family in [libc::AF_NETLINK, libc::AF_PACKET, libc::AF_VSOCK, libc::AF_BLUETOOTH] {
+            assert_eq!(socket(family, libc::SOCK_STREAM, 0), eperm, "family {family}");
+        }
     }
 }

@@ -3,7 +3,8 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use crate::spec::{Overlay, Spec};
+use crate::net::HANDOFF_INSIDE;
+use crate::spec::{Net, Overlay, Spec};
 use crate::SYSTEM_READ;
 
 /// Arguments for bwrap up to and including `--`; `inner` follows. Paths are mounted at their
@@ -63,6 +64,9 @@ pub fn args(spec: &Spec, helper: &Path, spec_file: Option<&Path>) -> Vec<OsStrin
     if let Some(file) = spec_file {
         mount(&mut a, "--ro-bind", file);
     }
+    if let Net::Proxy { handoff } = &spec.net {
+        a.extend(["--ro-bind".into(), handoff.to_os_string(), HANDOFF_INSIDE.into()]);
+    }
     // Last: what is not listed is read-only instead of a scratch file system that is lost at exit.
     a.extend(["--remount-ro", "/"].map(OsString::from));
     a.push("--chdir".into());
@@ -92,7 +96,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::spec::{Backend, Net, Os};
+    use crate::spec::{Backend, Os};
 
     fn position(args: &[OsString], flag: &str, path: &str) -> Option<usize> {
         args.windows(2).position(|w| w[0] == flag && w[1] == path)

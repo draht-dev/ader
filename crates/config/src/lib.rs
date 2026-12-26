@@ -1,6 +1,10 @@
 //! `ader.toml`. Every key has a default, so ader runs without a file. See draht-dev/ader#1.
 
+mod deny;
 mod layer;
+mod net;
+mod roles;
+mod task_budget;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -9,12 +13,16 @@ use std::io::{ErrorKind, Read};
 use std::ops::Range;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use rustix::fs::OFlags;
 use rustix::io::Errno;
 use toml_edit::{Document, Item, TableLike};
 
+pub use deny::{CommandPattern, DenyPattern, DenyRule, PathPattern};
 pub use layer::global_config_file;
+pub use net::{parse_port, NetHost, NetRule, DEFAULT_PORTS};
+pub use roles::{load_role, ModelChoice, RoleChain, ROUTER_FILE};
 
 /// Name of the config file inside the project root.
 const FILE_NAME: &str = "ader.toml";
@@ -23,9 +31,18 @@ const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
 const SECTIONS: &[&str] = &["model", "allow", "budget", "hooks", "code", "sandbox"];
 const MODEL_KEYS: &[&str] = &["use", "effort", "max_tokens"];
-const ALLOW_KEYS: &[&str] = &["read", "write", "exec"];
-const BUDGET_KEYS: &[&str] = &["max_file_kb", "script_s", "tokens", "declaration_tokens"];
-const HOOKS_KEYS: &[&str] = &["log", "truncate_kb", "hint"];
+const ALLOW_KEYS: &[&str] = &["read", "write", "exec", "net"];
+const BUDGET_KEYS: &[&str] = &[
+    "max_file_kb",
+    "script_s",
+    "tokens",
+    "declaration_tokens",
+    "read_mb",
+    "write_mb",
+    "exec_max",
+    "task_min",
+];
+const HOOKS_KEYS: &[&str] = &["log", "truncate_kb", "hint", "deny"];
 const CODE_KEYS: &[&str] = &["graph"];
 const SANDBOX_KEYS: &[&str] = &["backend", "bwrap_path"];
 /// Valid values of `sandbox.backend`.
@@ -39,15 +56,7 @@ const TRUNCATE_KB_LIMIT: u64 = 65_536;
 
 /// Keys that are on the roadmap. Rejected with a dedicated message so that a user who copies
 /// them from the plan is not told they are misspelled.
-const PLANNED_KEYS: &[&str] = &[
-    "allow.net",
-    "budget.read_mb",
-    "budget.write_mb",
-    "budget.exec_max",
-    "budget.task_min",
-    "budget.cost_usd",
-    "hooks.deny",
-];
+const PLANNED_KEYS: &[&str] = &["budget.cost_usd"];
 
 /// A problem in `ader.toml`, located by line and field where the parser can tell.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +107,10 @@ pub struct Config {
     /// The global file this configuration was layered with, whether or not it exists. Whoever
     /// runs scripts must keep them from changing it (and its directory), however they name it.
     pub global_file: Option<PathBuf>,
+    /// The global file lists network hosts and the project's list is empty. Nothing can be reached
+    /// then, and whoever runs programs must hold them to that as it would to the list: a project cannot
+    /// lift a limit by emptying it.
+    pub net_emptied: bool,
 }
 
 /// The path rules of the global file, as written there.
@@ -112,7 +125,8 @@ pub struct Floor {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Model {
-    /// `provider/model-id`, e.g. `"anthropic/claude-haiku-5-5"`.
+    /// `provider/model-id`, e.g. `"anthropic/claude-haiku-5-5"`, or a role of `.draht/router.json` (see
+    /// [`ModelChoice`]).
     pub use_: String,
     /// Provider effort level (`low` to `max`). `None` leaves the provider default.
     pub effort: Option<String>,
@@ -127,6 +141,9 @@ pub struct Allow {
     pub write: Vec<String>,
     /// Program names `exec` may start. Empty: no program may run.
     pub exec: Vec<String>,
+    /// Hosts `net.fetch` and the programs of `exec` may reach. Empty: no network. The model provider's
+    /// own traffic is not bound by it.
+    pub net: Vec<NetRule>,
 }
 
 /// Budgets of one task (one `ader -p` run).
@@ -140,6 +157,14 @@ pub struct Budget {
     pub tokens: u64,
     /// Estimated tokens for tool signatures in the prefix. Zero leaves just the index.
     pub declaration_tokens: usize,
+    /// Read with `fs.read` per task, in MB of 1,048,576 bytes.
+    pub read_mb: u64,
+    /// Written with `fs.write` per task, in MB of 1,048,576 bytes.
+    pub write_mb: u64,
+    /// Programs `exec` may start per task.
+    pub exec_max: u64,
+    /// `task_min`: how long a task may take, model and scripts together. `None`: no limit.
+    pub task_time: Option<Duration>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -151,6 +176,8 @@ pub struct Hooks {
     /// Add the "how to use codemode well" points to the tool description (draht-dev/ader#3).
     /// Off for the with/without comparison in the M1 gate (draht-dev/ader#7).
     pub hint: bool,
+    /// Paths `fs.*` never touches and command lines `exec` never starts, whatever `allow` says.
+    pub deny: Vec<DenyRule>,
 }
 
 /// The code graph behind `tools.code.*` (draht-dev/ader#22).
@@ -186,13 +213,28 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             model: Model { use_: "anthropic/claude-haiku-5-5".into(), effort: None, max_tokens: 32_000 },
-            allow: Allow { read: vec![".".into()], write: vec![".".into()], exec: Vec::new() },
-            budget: Budget { max_file_kb: 1024, script_s: 60, tokens: 200_000, declaration_tokens: 1200 },
-            hooks: Hooks { log: true, truncate_kb: 256, hint: true },
+            allow: Allow {
+                read: vec![".".into()],
+                write: vec![".".into()],
+                exec: Vec::new(),
+                net: Vec::new(),
+            },
+            budget: Budget {
+                max_file_kb: 1024,
+                script_s: 60,
+                tokens: 200_000,
+                declaration_tokens: 1200,
+                read_mb: task_budget::READ_MB,
+                write_mb: task_budget::WRITE_MB,
+                exec_max: task_budget::EXEC_MAX,
+                task_time: None,
+            },
+            hooks: Hooks { log: true, truncate_kb: 256, hint: true, deny: Vec::new() },
             code: Code::default(),
             sandbox: Sandbox { backend: SandboxBackend::Auto, bwrap_path: None },
             floor: None,
             global_file: None,
+            net_emptied: false,
         }
     }
 }
@@ -207,6 +249,7 @@ impl Config {
             Some(text) => {
                 let layer = Layer::parse(&text, label)?;
                 layer::check_project(&layer, label)?;
+                layer::check_net(None, None, &layer, label)?;
                 Ok(layer.config)
             }
             None => Ok(Config::default()),
@@ -237,6 +280,9 @@ impl Config {
             }
             None => None,
         };
+        if let Some(project) = &project {
+            layer::check_net(global.as_ref(), global_file, project, project_label)?;
+        }
         let mut config = match (global, project) {
             (Some(global), Some(project)) => {
                 let global_label = global_file.unwrap_or(project_label);
@@ -263,14 +309,23 @@ impl Config {
                 items.join(", ")
             }
         };
+        // Without a host nothing is said, so that such a task has the prefix it always had.
+        let hosts = if self.allow.net.is_empty() {
+            String::new()
+        } else {
+            let hosts: Vec<_> = self.allow.net.iter().map(NetRule::to_string).collect();
+            format!("- network hosts (tools.net.fetch; programs through HTTP_PROXY): {}\n", list(&hosts))
+        };
         format!(
             "Host limits for scripts (from ader.toml):\n\
              - readable paths: {}\n\
              - writable paths: {}\n\
              - programs exec may start: {}\n\
+             {hosts}\
              - max file size per read or write: {} KB\n\
              - max script run time: {} s\n\
              - token budget per task: {}\n\
+             {}\
              Anything else is denied.\n",
             list(&self.allow.read),
             list(&self.allow.write),
@@ -278,6 +333,7 @@ impl Config {
             self.budget.max_file_kb,
             self.budget.script_s,
             self.budget.tokens,
+            task_budget::prompt_lines(self),
         )
     }
 }
@@ -450,14 +506,12 @@ impl Source<'_> {
     fn model(&self, table: &dyn TableLike, out: &mut Model) -> Result<(), ConfigError> {
         if let Some(item) = table.get("use") {
             let value = self.string(item, "model.use")?;
-            let valid = value
-                .split_once('/')
-                .is_some_and(|(p, m)| !p.is_empty() && !m.is_empty() && !value.contains(char::is_whitespace));
+            let valid = ModelChoice::parse(&value).is_some() && !value.contains(char::is_whitespace);
             if !valid {
                 return Err(self.error(
                     item.span(),
                     Some("model.use"),
-                    format!("expected \"provider/model\", got {}", describe(item)),
+                    format!("expected \"provider/model\" or a role name, got {}", describe(item)),
                 ));
             }
             out.use_ = value;
@@ -491,6 +545,9 @@ impl Source<'_> {
         if let Some(item) = table.get("exec") {
             out.exec = self.programs(item, "allow.exec")?;
         }
+        if let Some(item) = table.get("net") {
+            out.net = self.hosts(item, "allow.net")?;
+        }
         Ok(())
     }
 
@@ -514,7 +571,7 @@ impl Source<'_> {
                     )
                 })?;
         }
-        Ok(())
+        self.task_budgets(table, out)
     }
 
     fn code(&self, table: &dyn TableLike, out: &mut Code) -> Result<(), ConfigError> {
@@ -542,6 +599,9 @@ impl Source<'_> {
         }
         if let Some(item) = table.get("hint") {
             out.hint = self.boolean(item, "hooks.hint")?;
+        }
+        if let Some(item) = table.get("deny") {
+            out.deny = self.deny(item, "hooks.deny")?;
         }
         Ok(())
     }
@@ -686,6 +746,14 @@ impl Source<'_> {
         let mut out = Vec::with_capacity(raw.len());
         for (i, entry) in raw.iter().enumerate() {
             let span = array.and_then(|a| a.get(i)).and_then(|v| v.span());
+            // Only the star: `[id]` and `(group)` are common folder names.
+            if entry.contains('*') {
+                return Err(self.error(
+                    span,
+                    Some(field),
+                    format!("`{field}` takes paths, not patterns; `.` is the whole project"),
+                ));
+            }
             out.push(self.relative_path(entry, span, field)?);
         }
         Ok(out)

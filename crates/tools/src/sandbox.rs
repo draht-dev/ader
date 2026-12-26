@@ -26,7 +26,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ader_config::SandboxBackend;
 use ader_engine::HostError;
 use ader_hooks::{Violation, ViolationKind};
-use ader_sandbox::{Backend, Net, Os, Overlay, Spec, STATUS_FILE, SUPERVISE};
+use ader_sandbox::{Backend, Handoff, Net, Os, Overlay, Spec, PROXY_ADDR, STATUS_FILE, SUPERVISE};
 use rustix::fs::{flock, FlockOperation};
 
 use crate::gitconfig::{self, GitPaths};
@@ -34,14 +34,10 @@ use crate::paths::Sandbox;
 use crate::reopen;
 use crate::stage::{self, remove_tree, CollectError, Home, Policy, Stop};
 
-/// Directory entries one search of a write root may look at. A tree this big is refused by
-/// the native backend (it cannot show that nothing protected is in it) and cut short for
-/// bubblewrap, which only uses the result to keep known protected paths read-only up front.
-const NATIVE_SCAN_ENTRIES: usize = 1_000_000;
-const STAGED_SCAN_ENTRIES: usize = 100_000;
 /// Environment variables of ader that the program may inherit. Nothing else is: not `PATH`
 /// (rebuilt below), not `HOME`, and no name that could hold a secret.
 const INHERITED_ENV: &[&str] = &["LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "LC_COLLATE", "LC_TIME", "TZ"];
+const PROXY_VARS: [&str; 4] = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"];
 /// Words in a program's error output that mean "the sandbox said no".
 const DENIAL_WORDS: &[&str] = &["Permission denied", "Operation not permitted", "Read-only file system"];
 
@@ -64,11 +60,17 @@ pub struct Chosen {
 pub struct SandboxRuntime {
     want: Option<Want>,
     helper: PathBuf,
+    /// Programs without a sandbox start through `helper`, in a session of their own.
+    own_sessions: bool,
     bwrap_path: Option<PathBuf>,
     stage_root: PathBuf,
     project_root: PathBuf,
     /// Absolute `PATH` entries outside the project, for the program's `PATH`.
     path_dirs: Vec<PathBuf>,
+    /// `allow.net` lists hosts: programs get ader's proxy as their network.
+    proxy: bool,
+    /// Only a sandbox can hold a program to what `allow.net` says.
+    net_limited: bool,
     scan_entries: usize,
     landlock_abi_cap: Option<u8>,
     landlock: OnceLock<Result<(), String>>,
@@ -93,6 +95,27 @@ fn violation(message: String, hint: &str) -> Violation {
         message,
         hint: hint.into(),
     }
+}
+
+/// The answer when `allow.net` lists hosts and nothing here can hold a program to them.
+fn no_proxy(why: &str) -> Violation {
+    violation(
+        format!("exec is refused: allow.net lists hosts, and programs cannot be held to them here ({why})"),
+        "A program may use the network only through ader's proxy, which needs the bubblewrap backend. Only the \
+         user can change this: `[sandbox] backend = \"bwrap\"` or \"auto\" with bubblewrap installed, or an \
+         empty `net` under [allow], which leaves programs without a network.",
+    )
+}
+
+/// The same with the sandbox off, where an empty list would not take the network away.
+fn no_net_limit() -> Violation {
+    violation(
+        "exec is refused: allow.net limits the network, and programs cannot be held to that here (the sandbox is \
+         off)"
+            .to_owned(),
+        "Only the user can change this: `[sandbox] backend = \"auto\"` or \"bwrap\" with bubblewrap installed. An \
+         empty `net` in the project does not help: without a sandbox a program has the whole network.",
+    )
 }
 
 /// Where staged changes and job files go: outside the project, as an overlay's upper directory
@@ -151,17 +174,29 @@ impl SandboxRuntime {
         Self {
             want,
             helper,
+            own_sessions: false,
             bwrap_path,
             stage_root: default_stage_root(&project_root),
             project_root,
             path_dirs,
-            scan_entries: NATIVE_SCAN_ENTRIES,
+            proxy: false,
+            net_limited: false,
+            scan_entries: gitconfig::SCAN_ENTRIES,
             landlock_abi_cap: None,
             landlock: OnceLock::new(),
             bwrap: OnceLock::new(),
             seq: AtomicU64::new(0),
             reclaimed: Once::new(),
         }
+    }
+
+    /// `proxy`: programs may use the network through ader's proxy, and only through it. `emptied`: they
+    /// may not use it at all, although the user's own file lists hosts. Both need a sandbox.
+    #[must_use]
+    pub fn with_net(mut self, proxy: bool, emptied: bool) -> Self {
+        self.proxy = proxy;
+        self.net_limited = proxy || emptied;
+        self
     }
 
     // The checks of `landlock_ready` and `bwrap_ready` are cached, so a setter that changes what they
@@ -173,6 +208,15 @@ impl SandboxRuntime {
             self.landlock.take();
             self.bwrap.take();
         }
+    }
+
+    pub fn set_own_sessions(&mut self) {
+        self.own_sessions = true;
+    }
+
+    /// The helper that starts programs without a sandbox, if there is one.
+    pub fn starter(&self) -> Option<&Path> {
+        self.own_sessions.then_some(self.helper.as_path())
     }
 
     pub fn set_bwrap(&mut self, bwrap: PathBuf) {
@@ -199,6 +243,11 @@ impl SandboxRuntime {
 
     pub fn is_off(&self) -> bool {
         self.want.is_none()
+    }
+
+    /// Whether `allow.net` says something about programs that only a sandbox can hold them to.
+    pub fn is_net_limited(&self) -> bool {
+        self.net_limited
     }
 
     fn landlock_ready(&self) -> Result<(), String> {
@@ -246,13 +295,21 @@ impl SandboxRuntime {
     /// checked once by running them; if none can be used the answer is a violation, so `exec`
     /// fails closed.
     pub fn choose(&self, sb: &Sandbox) -> Result<Option<Chosen>, Violation> {
-        let Some(want) = self.want else { return Ok(None) };
+        let Some(want) = self.want else {
+            return if self.net_limited { Err(no_net_limit()) } else { Ok(None) };
+        };
         let mut reasons = Vec::new();
         if matches!(want, Want::Auto | Want::Bwrap) {
             match self.staging_fits(sb).and_then(|()| self.bwrap_ready()) {
                 Ok(path) => return Ok(Some(Chosen { backend: Backend::Bwrap, bwrap: Some(path) })),
                 Err(e) => reasons.push(e),
             }
+        }
+        if self.proxy {
+            if want != Want::Bwrap {
+                reasons.push("the native backend (Landlock) cannot limit the hosts of a connection".into());
+            }
+            return Err(no_proxy(&reasons.join("; ")));
         }
         if matches!(want, Want::Auto | Want::Landlock) {
             match self.landlock_ready() {
@@ -320,8 +377,12 @@ impl SandboxRuntime {
         let dir = self.stage_root.join(format!("call-{id}"));
         DirBuilder::new().mode(0o700).create(&building).map_err(fail)?;
         let made = (|| -> std::io::Result<File> {
-            let lock =
-                OpenOptions::new().write(true).create_new(true).mode(0o600).open(building.join("lock"))?;
+            let lock = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(building.join("lock"))?;
             flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
             #[cfg(test)]
             if tests::FAIL_SETUP.with(std::cell::Cell::get) {
@@ -348,9 +409,10 @@ impl SandboxRuntime {
         let (dir, lock) = self.call_dir()?;
         let mut job = Job {
             dir,
-            _lock: lock,
+            lock,
             command: None,
             plan: Plan::Native { before: BTreeSet::new(), roots: Vec::new() },
+            handoff: None,
             finished: false,
             sb: sb.clone(),
         };
@@ -379,13 +441,15 @@ impl SandboxRuntime {
             landlock_abi_cap: self.landlock_abi_cap,
         };
         let mut roots = write_roots(sb);
+        // A repository outside the write-root walk can name a write root, too.
+        let indexed = gitconfig::indexed(sb, &[], None)?.into_paths();
         match chosen.backend {
             Backend::Landlock => {
                 // Before the scan: a `.ader` that appears during the call is taken for one the program
                 // planted. The first spill of a host whose state was not set up would be that. A state
                 // directory that cannot be had (a link, a file) is left to the scan, which protects it.
                 let _ = ader_hooks::state_dir(sb.root());
-                let found = settled_scan(sb, &mut roots, self.scan_entries, true);
+                let found = settled_scan(sb, &mut roots, self.scan_entries, true, indexed);
                 if let Some(why) = found.incomplete {
                     return Err(violation(
                         format!("exec is refused: the native sandbox cannot be used for this project ({why})"),
@@ -405,13 +469,22 @@ impl SandboxRuntime {
                         fs::create_dir_all(root).map_err(|e| fail("write root", &e))?;
                     }
                 }
-                let found = settled_scan(sb, &mut roots, STAGED_SCAN_ENTRIES, false);
+                // This walk only adds read-only mounts. The batch is checked at apply even
+                // when the walk could not list every directory or ran out of entries.
+                let mut found = settled_scan(sb, &mut roots, 100_000, false, GitPaths::default());
+                if let Some(why) = found.git.incomplete {
+                    return Err(gitconfig::refused(why).into());
+                }
+                // Check these targets at apply, including ones that don't exist to bind yet.
+                found.independent.extend(indexed.dirs);
+                found.independent.extend(indexed.files);
                 // Only what lies in a write root is mounted again, read-only, over its overlay: that
                 // is readable already. Anything else would widen what the program may read.
                 spec.read_only = found
                     .protected
                     .iter()
-                    .filter(|p| roots.iter().any(|r| p.starts_with(r)))
+                    // A bind follows a symbolic link and would cover unrelated target files.
+                    .filter(|p| roots.iter().any(|r| p.starts_with(r)) && !p.is_symlink())
                     .map(Os::new)
                     .collect();
                 let mut staged = Vec::new();
@@ -435,6 +508,15 @@ impl SandboxRuntime {
                 }
                 job.plan = Plan::Staged { overlays: staged, protected: found.independent };
             }
+        }
+        if self.proxy {
+            let handoff = Handoff::bind(&job.dir).map_err(|e| fail("network proxy", &e))?;
+            spec.net = Net::Proxy { handoff: Os::new(handoff.path()) };
+            let proxy = format!("http://{PROXY_ADDR}");
+            spec.env.extend(PROXY_VARS.iter().map(|name| (Os::new(name), Os::new(&proxy))));
+            // Empty, not unset: no host is reached without the proxy, not even one of this machine.
+            spec.env.extend(["NO_PROXY", "no_proxy"].map(|name| (Os::new(name), Os::new(""))));
+            job.handoff = Some(handoff);
         }
         let spec_file = job.dir.join("job.json");
         let text = serde_json::to_vec(&spec).map_err(|e| fail("job description", &e))?;
@@ -508,8 +590,14 @@ fn write_roots(sb: &Sandbox) -> Vec<PathBuf> {
 /// lookup alone. Where something else is protected at the nested root, above it, or between it and
 /// the root that encloses it (a git hooks directory, say), that protection wins: the grant of the
 /// enclosing root never reached into it, so the nested root would be the only way to write there.
-fn settled_scan(sb: &Sandbox, roots: &mut Vec<PathBuf>, budget: usize, check_links: bool) -> Scan {
-    let found = scan(sb, roots, budget, check_links);
+fn settled_scan(
+    sb: &Sandbox,
+    roots: &mut Vec<PathBuf>,
+    budget: usize,
+    check_links: bool,
+    outside: GitPaths,
+) -> Scan {
+    let found = scan_after(sb, roots, budget, check_links, outside, None);
     let all = roots.clone();
     let overridden = |r: &PathBuf| {
         all.iter().any(|outer| outer != r && r.starts_with(outer))
@@ -519,7 +607,7 @@ fn settled_scan(sb: &Sandbox, roots: &mut Vec<PathBuf>, budget: usize, check_lin
         return found;
     }
     roots.retain(|r| !overridden(r));
-    scan_after(sb, roots, budget, check_links, Some(&found))
+    scan_after(sb, roots, budget, check_links, GitPaths::default(), Some(&found))
 }
 
 /// The program of one call.
@@ -553,16 +641,33 @@ pub struct Job {
     dir: PathBuf,
     /// Held for the life of the call: a directory whose lock is free belongs to a dead ader
     /// and is reclaimed by the next call.
-    _lock: File,
+    lock: File,
     command: Option<Command>,
     plan: Plan,
+    /// The program's network: where the sandbox passes the proxy's listener out.
+    handoff: Option<Handoff>,
     finished: bool,
     sb: Sandbox,
 }
 
 impl Job {
+    /// Only the supervisor can write this byte, after reaping the whole sandbox. The lock
+    /// belongs to this job and stays held by the host independently of the supervisor.
+    pub fn reaped_code(&self) -> Option<u8> {
+        use std::os::unix::fs::FileExt;
+        if !matches!(self.plan, Plan::Staged { .. }) {
+            return None;
+        }
+        let mut code = [0];
+        (self.lock.read_at(&mut code, 0).ok()? == 1).then_some(code[0])
+    }
+
     pub fn command(&mut self) -> Command {
         self.command.take().unwrap_or_else(|| Command::new("false"))
+    }
+
+    pub fn take_handoff(&mut self) -> Option<Handoff> {
+        self.handoff.take()
     }
 
     /// Why the supervisor says the call failed (cleanup incomplete and the like), from the
@@ -736,6 +841,14 @@ fn finish_staged(
     for change in &changes {
         match policy.refuse(change) {
             Ok(Some(why)) => refused.push((change.path.clone(), why)),
+            // A missing parent has no live subtree to check for removal. A new symlink there
+            // could redirect a sibling repository's hooks to files from the same batch.
+            Ok(None)
+                if matches!(change.kind, stage::Kind::Symlink(_))
+                    && protected.iter().any(|p| p.starts_with(&change.path)) =>
+            {
+                refused.push((change.path.clone(), "would redirect a protected path".into()));
+            }
             Ok(None) => {}
             Err(stop) => return stopped(stop, top),
         }
@@ -828,7 +941,7 @@ fn protected_name(name: &OsStr) -> bool {
 /// The search has no depth limit. If it cannot finish (more than `budget` entries, a directory
 /// that cannot be listed) `incomplete` says why and nothing unexamined is granted.
 pub fn scan(sb: &Sandbox, roots: &[PathBuf], budget: usize, check_links: bool) -> Scan {
-    scan_after(sb, roots, budget, check_links, None)
+    scan_after(sb, roots, budget, check_links, GitPaths::default(), None)
 }
 
 /// [`scan`], continuing from `before`, the result of a scan over more roots: what it found (git paths,
@@ -839,10 +952,12 @@ fn scan_after(
     roots: &[PathBuf],
     budget: usize,
     check_links: bool,
+    outside: GitPaths,
     before: Option<&Scan>,
 ) -> Scan {
     let env = |name: &str| env::var_os(name);
     let mut initial = gitconfig::collect_for(sb, &sb.root().join(".ader-scan"), &env);
+    initial.extend(outside);
     if let Some(before) = before {
         initial.dirs.extend(before.git.dirs.iter().cloned());
         initial.files.extend(before.git.files.iter().cloned());
@@ -851,6 +966,7 @@ fn scan_after(
     // root and the root itself (their hooks directories, included configs).
     for root in roots {
         let above = gitconfig::collect_for(sb, &root.join(".ader-scan"), &env);
+        initial.incomplete = initial.incomplete.or(above.incomplete);
         for d in above.dirs {
             if !initial.dirs.contains(&d) {
                 initial.dirs.push(d);
@@ -888,6 +1004,9 @@ fn scan_after(
     } else {
         first
     };
+    if let Some(why) = git.incomplete {
+        out.incomplete.get_or_insert_with(|| why.to_owned());
+    }
     // A file with links that lie outside what was searched can be changed through them, and
     // Landlock cannot tell. Fail closed.
     for (path, nlink, seen) in links.into_iter().flat_map(HashMap::into_values) {
@@ -1002,7 +1121,8 @@ impl Walk<'_> {
             }
             return vec![dir.to_owned()];
         }
-        let entries = match fs::read_dir(dir).and_then(|e| e.collect::<Result<Vec<_>, _>>()) {
+        let entries = match fs::read_dir(dir).and_then(|e| e.take(self.budget).collect::<Result<Vec<_>, _>>())
+        {
             Ok(entries) => entries,
             Err(e) => return self.incomplete(format!("cannot list {}: {e}", dir.display())),
         };
@@ -1012,6 +1132,9 @@ impl Walk<'_> {
                 .incomplete(format!("more than the limit of directory entries under {}", dir.display()));
         }
         self.budget -= entries.len() + 1;
+        if entries.iter().any(|e| e.file_name().eq_ignore_ascii_case(".git")) {
+            self.git.extend(gitconfig::repository(self.sb, dir));
+        }
         // A directory with an entry named HEAD is treated like `.git`: nothing at or below it.
         if entries.iter().any(|e| e.file_name().eq_ignore_ascii_case("HEAD")) {
             self.out.protected.push(dir.to_owned());
@@ -1027,12 +1150,6 @@ impl Walk<'_> {
             }
             return Vec::new();
         }
-        if entries.iter().any(|e| e.file_name() == ".git") {
-            let found = gitconfig::collect_for(self.sb, &dir.join(".ader-scan"), &|n| env::var_os(n));
-            self.git.dirs.extend(found.dirs);
-            self.git.files.extend(found.files);
-        }
-
         let mut whole = !must_split;
         let mut parts = Vec::new();
         for entry in entries {
@@ -1117,7 +1234,12 @@ mod tests {
     use ader_config::Allow;
 
     fn allow(write: &[&str]) -> Allow {
-        Allow { read: vec![".".into()], write: write.iter().map(|s| (*s).to_owned()).collect(), exec: vec![] }
+        Allow {
+            read: vec![".".into()],
+            write: write.iter().map(|s| (*s).to_owned()).collect(),
+            exec: vec![],
+            net: vec![],
+        }
     }
 
     #[test]
@@ -1332,7 +1454,7 @@ mod tests {
                 sb.protect_global_config(&root.join("area/cfg/ader.toml")).unwrap();
                 let mut roots = write_roots(&sb);
                 assert!(roots.contains(&root.join("area/transit/out")), "{roots:?}");
-                let found = settled_scan(&sb, &mut roots, 1000, check_links);
+                let found = settled_scan(&sb, &mut roots, 1000, check_links, GitPaths::default());
                 // The nested root is dropped when the hooks directory is at or above it; the rest stays.
                 let dropped = !roots.contains(&root.join("area/transit/out"));
                 assert_eq!(dropped, hooks == "area/transit", "{hooks} {check_links}: {roots:?}");

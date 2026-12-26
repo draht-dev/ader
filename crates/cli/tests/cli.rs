@@ -2309,16 +2309,19 @@ fn a_refused_handover_never_lets_a_usage_error_quote_its_bytes() {
     for (why, bytes, secret) in forms {
         let unknown = format!("--{secret}");
         let with_value = format!("--{secret}={secret}");
-        let arg_sets: [Vec<&str>; 5] = [
-            vec!["--mode", secret, "-p", "go"],
-            vec![&unknown, secret, "-p", "go"],
-            vec![&with_value, "-p", "go"],
-            vec!["-p", "go", secret],
-            vec!["--model", secret, "-p", "go"],
+        let half_a_model = format!("{secret}/");
+        let arg_sets: [(i32, Vec<&str>); 6] = [
+            (2, vec!["--mode", secret, "-p", "go"]),
+            (2, vec![&unknown, secret, "-p", "go"]),
+            (2, vec![&with_value, "-p", "go"]),
+            (2, vec!["-p", "go", secret]),
+            (2, vec!["--model", &half_a_model, "-p", "go"]),
+            // Well formed, a role name: the refused handover itself ends the run.
+            (1, vec!["--model", secret, "-p", "go"]),
         ];
-        for args in &arg_sets {
+        for (code, args) in &arg_sets {
             let (out, _) = run_with_descriptor(dir.path(), bytes.as_bytes(), args, &[]);
-            assert_eq!(out.status.code(), Some(2), "{why} {args:?}: {}", stderr(&out));
+            assert_eq!(out.status.code(), Some(*code), "{why} {args:?}: {}", stderr(&out));
             let all = format!("{}{}", stderr(&out), String::from_utf8_lossy(&out.stdout));
             assert!(!all.contains(secret), "{why} {args:?}: {all}");
         }

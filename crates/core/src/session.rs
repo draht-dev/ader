@@ -27,7 +27,7 @@ impl Session {
         let dir = state_dir.join("sessions");
         // The log holds every file the model read: private to the user, whatever the umask.
         DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-        let path = dir.join(format!("{}-{}.jsonl", timestamp(), random_hex()));
+        let path = dir.join(format!("{}.jsonl", run_id()));
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -54,6 +54,11 @@ impl Session {
         }
         result
     }
+}
+
+/// A name for a run: the time it began and a random part.
+pub fn run_id() -> String {
+    format!("{}-{}", timestamp(), random_hex())
 }
 
 /// UTC `yyyymmddThhmmssZ`.
