@@ -99,3 +99,53 @@ fn stale_usage_parts_are_not_published_as_the_final_breakdown() {
     assert!(r.known.input && r.known.output);
     assert_eq!((r.usage.input, r.usage.output), (100, 10));
 }
+
+#[test]
+fn grok_reports_reasoning_beside_the_completion_in_final_and_interim_usage() {
+    // The Chat Completions examples from xAI and Grok on Vertex, respectively.
+    for (prompt, cached, completion, reasoning, total, input, output) in
+        [(32, 6, 9, 94, 135, 26, 103), (663, 654, 50, 124, 837, 9, 174)]
+    {
+        let usage = |c, t| {
+            usage_chunk(json!({"prompt_tokens": prompt, "completion_tokens": c, "total_tokens": t,
+                "prompt_tokens_details": {"cached_tokens": cached, "text_tokens": prompt},
+                "completion_tokens_details": {"reasoning_tokens": reasoning}}))
+        };
+        for interim in [false, true] {
+            let mut events = vec![];
+            if interim {
+                events.push(usage(0, prompt + reasoning));
+            }
+            events.push(chunk(json!({"content":"ok"}), Some("stop")));
+            events.push(usage(completion, total));
+            let r = run(&one_stream(events).client(), &request()).0.unwrap();
+            assert!(r.known.input && r.known.cache_read && r.known.output);
+            assert_eq!((r.usage.input, r.usage.cache_read, r.usage.output), (input, cached, output));
+            assert_eq!(r.billing().budget_tokens(), Some(total));
+        }
+    }
+}
+
+#[test]
+fn reasoning_smaller_than_the_completion_is_added_only_when_the_total_confirms_it() {
+    for (total, output) in [(135, 103), (126, 94)] {
+        let usage = json!({"prompt_tokens": 32, "completion_tokens": 94, "total_tokens": total,
+            "completion_tokens_details": {"reasoning_tokens": 9}});
+        let events = vec![chunk(json!({"content":"ok"}), Some("stop")), usage_chunk(usage)];
+        let r = run(&one_stream(events).client(), &request()).0.unwrap();
+        assert!(r.known.input && r.known.output);
+        assert_eq!((r.usage.input, r.usage.output), (32, output));
+        assert_eq!(r.billing().budget_tokens(), Some(total));
+    }
+}
+
+#[test]
+fn excess_reasoning_with_an_inexact_total_is_still_malformed() {
+    for (prompt, total) in [(32, 134), (32, 136), (u64::MAX, u64::MAX)] {
+        let usage = json!({"prompt_tokens": prompt, "completion_tokens": 9, "total_tokens": total,
+            "completion_tokens_details": {"reasoning_tokens": 94}});
+        let e = refused(vec![chunk(json!({"content":"ok"}), Some("stop")), usage_chunk(usage)]);
+        assert!(matches!(e.kind(), LlmError::Stream(_)));
+        assert!(e.billing().is_some_and(|b| b.budget_tokens().is_none()));
+    }
+}

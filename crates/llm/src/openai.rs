@@ -1252,12 +1252,20 @@ impl Normalized {
     }
 }
 
-/// The prompt and completion counts of a usage: as reported, or derived from `total_tokens` when one of them is
-/// missing. A part is derived only when the total covers the other one; a total that contradicts it leaves the part
-/// unknown, so the total itself is what the budget counts.
+/// The prompt and completion counts shared by validation and billing. Derive a missing part only
+/// when the total covers the other one. Otherwise the budget counts the total itself.
 fn derived_parts(u: &Value) -> (Option<u64>, Option<u64>) {
     let num = |v: Option<&Value>| v.and_then(Value::as_u64);
     match (num(u.get("prompt_tokens")), num(u.get("completion_tokens")), num(u.get("total_tokens"))) {
+        (Some(p), Some(c), Some(t)) => {
+            // Grok counts reasoning separately. Add it only when it explains the entire gap.
+            let reasoning = num(u.pointer("/completion_tokens_details/reasoning_tokens")).unwrap_or(0);
+            if reasoning > 0 && p.checked_add(c).and_then(|n| n.checked_add(reasoning)) == Some(t) {
+                (Some(p), Some(t - p))
+            } else {
+                (Some(p), Some(c))
+            }
+        }
         (Some(p), None, Some(t)) if t >= p => (Some(p), Some(t - p)),
         (None, Some(c), Some(t)) if t >= c => (Some(t - c), Some(c)),
         (p, c, _) => (p, c),
@@ -1308,7 +1316,7 @@ pub(crate) fn reported_charge(u: &Value) -> Charge {
 /// `prompt_tokens` includes the cached part (`prompt_tokens_details.cached_tokens`, or
 /// DeepSeek's `prompt_cache_hit_tokens`) and, on OpenRouter, the part written to the cache
 /// (`prompt_tokens_details.cache_write_tokens`). `input` is what is left, the uncached prompt,
-/// like Anthropic's `input_tokens`. `completion_tokens` already includes reasoning tokens.
+/// like Anthropic's `input_tokens`. `completion_tokens` usually includes reasoning tokens (see `derived_parts`).
 /// A server that sends `total_tokens` and only one of the two parts gets the other derived
 /// from it. OpenAI reports no cache writes, so `cache_write` stays unknown there. A missing
 /// field is unknown, never 0. Input and output are tracked separately.
