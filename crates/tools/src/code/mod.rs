@@ -226,27 +226,23 @@ pub fn register(builder: &mut CatalogBuilder) {
         "required": ["complete"]
     });
     builder.add_namespace(NamespaceInfo::new(&["code"]).description("Code-graph questions.").instructions(
-        "Answers come from the project's code graph (`draht-tools kg build`), one call per whole list. \
-         `unreferenced` is evidence, not proof: no reference was found in the graph ader built (see \
-         `code.exports` for what it misses), so check with `exec` (grep or rg, if allowed) or `fs.read` before \
-         you delete. Symbols are addressed `file:name`, never by a bare name. TypeScript and JavaScript only for \
-         `exported`. Answers cover the readable files only; `coverage.complete: false` says script files \
-         are unread or not in the graph, and `unreferenced` is then withheld. A failed call throws \
-         CodeError with `code` (`graph_missing`, `graph_stale`, `graph_invalid`, `unknown_file`, \
-         `unknown_symbol`, `bad_symbol`, `ambiguous_symbol`, `unsupported`, `source_unreadable`, `parser_failed`, `parser_unavailable`, `config_chain_too_large`) and `hint`. \
-         A result over hooks.truncate_kb or a file over budget.max_file_kb throws a Violation (see its hint).",
+        "The graph comes from `draht-tools kg build`. Use `file:name`. Check `unreferenced` with \
+         `exec` (rg or grep) or `fs.read` before deleting. CodeError has a `hint` and a `code` \
+         (`graph_missing`, `graph_stale`, `graph_invalid`, `unknown_file`, `unknown_symbol`, `bad_symbol`, \
+         `ambiguous_symbol`, `unsupported`, `source_unreadable`, `parser_failed`, `parser_unavailable`, \
+         `config_chain_too_large`).",
     ));
     builder.add_tool(
         ToolEntry::new(&["code"], "exports", Source::Code)
             .description(
-                "Exported TS/JS symbols and whether another file references them. `unreferenced` is \
-                 evidence, not proof: no reference was found in the graph ader built. Not covered: path aliases, \
-                 symlinked/workspace packages, package entry points (main/exports), non-literal specifiers, \
+                "TS/JS exports. `unreferenced` means the graph found no reference. Treat it as evidence only. \
+                 Verify with `exec` (rg or grep if allowed) or `fs.read` before deleting. The scan can miss path \
+                 aliases, symlinked/workspace packages, package entry points (main/exports), non-literal specifiers, \
                  Vue/Svelte, package or unreadable `extends`, `.d` specifiers with suffixed declarations, JSDoc \
-                 imports (multi-line `import(`, `@import`), code outside allow.read. unreferenced: true \
-                 lists only those; false only the used ones. `uncertain` (`reason`, `at`) when the file is \
-                 imported as a whole or through an import the scan cannot resolve, its exports are not all known \
-                 (`unparsed_exports`, `parse_error`), or `coverage.complete` is false. `skipped`: files whose exports cannot be derived (other languages, CommonJS).",
+                 imports (multi-line `import(`, `@import`) and code outside allow.read. Set `unreferenced` to true \
+                 for unreferenced exports or false for used ones. `uncertain` covers whole-module or unresolved \
+                 imports and unknown exports. When unread or unindexed scripts make `coverage.complete` false, \
+                 unreferenced exports are marked `uncertain`. `skipped` counts CommonJS and other languages.",
             )
             .input_schema(json!({
                 "properties": {

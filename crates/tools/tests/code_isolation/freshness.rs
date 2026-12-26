@@ -110,3 +110,15 @@ fn a_force_added_importer_is_missing_even_when_the_ignore_rule_still_matches() {
         }
     }
 }
+
+#[test]
+fn discovery_lists_the_config_limit_code_and_the_default_prefix_keeps_the_verification_tools() {
+    let dir = project(&owned(&[("a.ts", TARGET)]));
+    let config = Config::default();
+    let catalog = catalog_with_code(dir.path(), &config).unwrap();
+    let api = catalog.api(&[json!("code")]).unwrap();
+    assert!(api.contains("config_chain_too_large"), "{api}");
+    let declarations = catalog.declarations(config.budget.declaration_tokens);
+    let exports = declarations.split_once("exports(args").unwrap().0.rsplit_once("/**").unwrap().1;
+    assert!(exports.contains("fs.read") && exports.contains("exec"), "{exports}");
+}
