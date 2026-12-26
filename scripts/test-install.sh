@@ -113,10 +113,13 @@ else
     case "$out" in *"sudo is never used"*) pass "unwritable directory fails clearly" ;; *) bad "unwritable: $out" ;; esac
 fi
 
-# 8. Archive layout from package.sh.
-listing=$(tar -tzf "$release/ader-9.9.9-aarch64-apple-darwin.tar.gz")
+# 8. The README and its linked guides must work together after extraction.
 n=ader-9.9.9-aarch64-apple-darwin
-if [ "$(echo "$listing" | wc -l | tr -d " ")" -eq 4 ] && for f in ader LICENSE README.md; do echo "$listing" | grep -qx "$n/$f" || exit 1; done; then
+mkdir -p "$work/expected/$n" "$work/unpacked"
+cp "$stub" "$work/expected/$n/ader"
+cp -R "$root/LICENSE" "$root/README.md" "$root/docs" "$work/expected/$n/"
+tar -xzf "$release/$n.tar.gz" -C "$work/unpacked"
+if diff -r "$work/expected" "$work/unpacked"; then
     pass "archive layout"
 else bad "archive layout"; fi
 

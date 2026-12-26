@@ -72,7 +72,8 @@ gh release download "${TAG:?Set TAG first}" -R draht-dev/ader \
 
 The installer verifies SHA-256 and runs the binary's `--version` before replacing
 `~/.local/bin/ader`. Set `ADER_INSTALL_DIR` to change the destination. Put that
-directory on your `PATH`. See [releases](docs/release.md) for targets and prerequisites.
+directory on your `PATH`. To read the guides offline, unpack the archive and
+open its `README.md`. See [releases](docs/release.md) for targets and prerequisites.
 
 ### Running commands on Linux
 
@@ -188,7 +189,7 @@ output files and the contract for tool providers.
 
 Run `cargo test --workspace` for the Rust suite and `scripts/test-install.sh` for the
 offline installer tests (Python 3, curl, tar, gzip and a SHA-256 tool). The
-[eval suite](evals/spike0) runs 13 coding tasks, four harness checks, cache
+[eval suite](https://github.com/draht-dev/ader/tree/main/evals/spike0) runs 13 coding tasks, four harness checks, cache
 measurements and benchmarks for startup and idle memory. It can compare two
 variants and says whether a difference is larger than chance.
 

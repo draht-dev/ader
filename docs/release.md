@@ -25,8 +25,11 @@ checks the manifest again before publishing.
 Every release includes the three archives, `SHA256SUMS` and `install.sh`. The
 notes describe which binaries ran. An archive named
 `ader-<version>-<target>.tar.gz` contains a directory with the same name minus
-`.tar.gz` and three files, `ader`, `LICENSE` and `README.md`. A missing target,
-extra archive or failed check blocks publication.
+`.tar.gz`. It holds `ader`, `LICENSE`, `README.md` and the full `docs/` directory.
+The installer copies only the executable. To read the guides offline, unpack
+the archive and open `README.md` beside `docs/`.
+
+A missing target, extra archive or failed check blocks publication.
 
 ## Checks and prerequisites
 

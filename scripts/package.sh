@@ -20,16 +20,19 @@ trap 'rm -rf "$stage"' EXIT
 
 mkdir -p "$stage/$name" "$dist"
 cp "$binary" "$stage/$name/ader"
-cp "$root/LICENSE" "$root/README.md" "$stage/$name/"
-chmod 755 "$stage/$name" "$stage/$name/ader"
-chmod 644 "$stage/$name/LICENSE" "$stage/$name/README.md"
-for f in "$stage/$name" "$stage/$name"/*; do touch -t 200001010000 "$f"; done
+cp -R "$root/LICENSE" "$root/README.md" "$root/docs" "$stage/$name/"
+find "$stage/$name" -type d -exec chmod 755 {} +
+find "$stage/$name" -type f -exec chmod 644 {} +
+chmod 755 "$stage/$name/ader"
+find "$stage/$name" -exec touch -t 200001010000 {} +
 
 # GNU tar and bsdtar (macOS) spell the owner and ordering options differently.
 if tar --version 2>/dev/null | grep -q 'GNU tar'; then
     tar -C "$stage" --sort=name --owner=0 --group=0 --numeric-owner --mtime='2000-01-01 00:00:00 UTC' -cf "$stage/a.tar" "$name"
 else
-    tar -C "$stage" --uid 0 --gid 0 --numeric-owner -n -cf "$stage/a.tar" "$name" "$name/LICENSE" "$name/README.md" "$name/ader"
+    # Give bsdtar the complete sorted list and disable directory recursion.
+    (cd "$stage" && find "$name" -print > entries && LC_ALL=C sort entries > sorted &&
+        tar --uid 0 --gid 0 --numeric-owner -n -cf a.tar -T sorted)
 fi
 gzip -n -9 < "$stage/a.tar" > "$dist/$name.tar.gz"
 echo "$dist/$name.tar.gz"
