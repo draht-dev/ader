@@ -5,10 +5,28 @@ See [models and environment variables](../README.md#providers) for setup,
 for the output format. This guide describes what ader sends, accepts and
 counts. The price tables describe the estimates in this checkout.
 
-[Request mapping](#request-mapping) · [Caching](#prompt-caching) ·
+[Proxies](#proxies) · [Request mapping](#request-mapping) · [Caching](#prompt-caching) ·
 [Token counts](#token-counts) · [Cost](#cost-in-usd) ·
 [Failures and retries](#streams-failures-and-retries) ·
 [Tool calls](#when-tools-run) · [Replay](#replay-and-opaque-content)
+
+## Proxies
+
+Proxy settings also apply to **local model servers**. To reach a local server
+directly, add its host to `NO_PROXY`. For example, `NO_PROXY=127.0.0.1,localhost`
+excludes both spellings. Keep any other hosts you already exclude. Use a
+comma-separated list. ader reads `no_proxy` only if `NO_PROXY` is unset.
+
+For all providers, ader uses the first proxy URL it can parse. It checks these
+variables in order.
+
+1. `ALL_PROXY`, then `all_proxy`
+2. `HTTPS_PROXY`, then `https_proxy`
+3. `HTTP_PROXY`, then `http_proxy`
+
+The order is the same for HTTP and HTTPS. Even `HTTPS_PROXY` can route a
+request to an `http://` server. These variables apply to model requests.
+[Network access for scripts and programs](network.md) has its own rules.
 
 ## Request mapping
 
