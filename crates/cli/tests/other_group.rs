@@ -76,9 +76,12 @@ fn programs_change_a_project_of_another_group_and_the_user_learns_once_why_and_w
     let told: Vec<&str> = told.iter().filter_map(|w| w["message"].as_str()).collect();
     let told: Vec<&&str> = told.iter().filter(|w| w.contains("Landlock")).collect();
     assert_eq!(told.len(), 1, "{told:?}");
-    for part in
-        [&g.main, &g.other, &format!("`sg {} -c ader`", g.other), &format!("`chgrp -hR {} .`", g.main)]
-    {
+    let mut ways = vec![format!("`chgrp -hR {} .`", g.main)];
+    // `sg` takes no number.
+    if g.other.parse::<u32>().is_err() {
+        ways.push(format!("`sg {} -c ader`", g.other));
+    }
+    for part in ways.iter().chain([&g.main, &g.other]) {
         assert!(told[0].contains(part), "no {part} in {}", told[0]);
     }
 
@@ -88,7 +91,7 @@ fn programs_change_a_project_of_another_group_and_the_user_learns_once_why_and_w
     assert_eq!((e.name.as_str(), &e.fields["rule"]), ("Violation", &json!("sandbox")), "{e:?}");
     let hint = e.fields["hint"].as_str().unwrap();
     assert!(e.message.contains(&g.main) && e.message.contains(&g.other), "{e:?}");
-    assert!(hint.contains(&format!("sg {} ", g.other)) && hint.contains("chgrp -hR"), "{e:?}");
+    assert!(ways.iter().all(|way| hint.contains(way)), "{e:?}");
     assert!(hint.contains("backend = \"auto\"") && !hint.contains("off"), "{e:?}");
     assert!(!f.root().join("src/ran").exists());
 
@@ -126,6 +129,12 @@ fn a_project_keeps_bubblewrap_if_most_of_it_can_be_changed_there() {
         g.other_id,
         "ader changes no group"
     );
+    // No program can write in `.git`, whatever `allow.write` says.
+    let listed = Fixture::new();
+    give(&listed.root().join(".git"), g.other_id);
+    let h = host(listed.root(), SandboxBackend::Bwrap, |c| c.allow.write = vec!["src".into(), ".git".into()]);
+    let r = sh(&h, "echo more >> src/a.txt");
+    assert_eq!((code(&r), listed.read("src/a.txt").as_str()), (0, "source\nmore\n"), "{r}");
 }
 
 #[test]

@@ -153,15 +153,16 @@ the `validate_bwrap` unit tests.
 
 ### Files of another group
 
-Bubblewrap can only change files that belong to you and your main group (`id -gn` shows it). Linux copies a file with
-its owner and group before the first change, and no other group exists inside. A program that tries it anyway fails with
-`Value too large for defined data type` or `EOVERFLOW`. You meet this in projects that belong to a team's group, or if a
-service with another main group works in the same folder. Landlock has no such limit.
+Under bubblewrap programs can write only to files that belong to you and your main group (`id -gn` shows it). Linux
+copies a file with its owner and group before the first change, and no other group exists inside. A program that tries it
+anyway fails with `Value too large for defined data type` or `EOVERFLOW`. You meet this in projects that belong to a
+team's group, or if a service with another main group works in the same folder. Landlock has no such limit.
 
-Before each program ader looks at what lies directly in the project, or in each folder of `allow.write`. If most of it
-belongs to another group or user, `auto` uses Landlock and `backend = "bwrap"` refuses to run the program. With hosts in
-`allow.net`, which only bubblewrap can enforce, `auto` refuses, too. The group of the folder itself does not matter.
-The message names both groups and what helps. For files of the group `team` and your main group `users`:
+Before each program ader looks at what lies directly in the project, or in each folder of `allow.write` (at most 200
+entries each). If most of it belongs to another group or user, `auto` uses Landlock and `backend = "bwrap"` refuses to
+run the program. With hosts in `allow.net`, which only bubblewrap can enforce, `auto` refuses, too. The group of the
+folder itself does not matter. The message names both groups and what helps. For files of the group `team` and your main
+group `users`:
 
 ```sh
 sg team -c ader          # start ader with the team's group as main group
@@ -176,7 +177,9 @@ find . ! -group users    # lists them
 chgrp -h users <file>    # repairs one
 ```
 
-ader never changes a group itself.
+ader runs none of these commands itself. But a file that a program under bubblewrap changes, or replaces as `sed -i`
+does, is put into the project as a new one. It gets your main group, or the group of the project if its folder has the
+set-group-ID bit.
 
 ### Minimum kernel and features
 

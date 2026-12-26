@@ -367,11 +367,11 @@ impl SandboxRuntime {
     /// Whether bubblewrap can change what lies in the write roots. Only their direct entries are looked at: what is deeper
     /// seldom has another owner, and a walk would take longer than many programs.
     fn owners_fit(&self, sb: &Sandbox) -> Result<(), NoBwrap> {
-        for root in sb.write_roots() {
-            let entries = fs::read_dir(root).into_iter().flatten().flatten();
+        for root in write_roots(sb) {
+            let entries = fs::read_dir(&root).into_iter().flatten().flatten();
             let entries = entries.filter(|entry| !protected_name(&entry.file_name()));
             let found = entries.filter_map(|entry| entry.metadata().ok());
-            if let Some((why, advice)) = ownership::problem(found, &sb.display(root)) {
+            if let Some((why, advice)) = ownership::problem(found, &sb.display(&root)) {
                 return Err(NoBwrap { why, advice });
             }
         }
@@ -417,18 +417,23 @@ impl SandboxRuntime {
             }
         }
         let first = advice.map_or(String::new(), |advice| format!("{advice}. Otherwise "));
+        let file = &self.advice.file;
         // No sandbox is the last resort, not the first.
-        let (value, effect) = match want {
-            Want::Auto => ("off", "runs programs without confinement"),
-            Want::Landlock | Want::Bwrap => ("auto", "tries the other one, too"),
+        let way = match want {
+            Want::Auto => {
+                format!("`backend = \"off\"` under [sandbox] in {file} runs programs without confinement")
+            }
+            // A project can ask for one of them itself.
+            Want::Landlock | Want::Bwrap => format!(
+                "`backend = \"auto\"` under [sandbox] in {file}, or in the project's ader.toml if that sets it, \
+                 tries the other one, too"
+            ),
         };
         Err(violation(
             format!("exec is refused: no OS sandbox can be used here ({})", reasons.join("; ")),
             format!(
                 "Programs run only inside an OS sandbox: bubblewrap with user namespaces, or Linux 6.2 or newer with \
-                 Landlock. Only the user can change this: {first}`backend = \"{value}\"` under [sandbox] in {} \
-                 {effect}.",
-                self.advice.file
+                 Landlock. Only the user can change this: {first}{way}."
             ),
         ))
     }

@@ -13,6 +13,9 @@ use rustix::process::{getgid, getgroups, getuid};
 const SIGNS: [&str; 3] =
     ["value too large for defined data type", "value too large for data type", "eoverflow"];
 
+/// So many entries are enough to tell whose files a folder holds. It is asked before every program.
+const SAMPLE: usize = 200;
+
 /// Why bubblewrap cannot change most of `entries`, which lie directly in `folder`, and what the user can do about it. The
 /// owner of the folder itself does not matter, because ader makes the top of the overlay. A few entries of somebody else
 /// are no reason to give up bubblewrap: [`hint`] speaks of those.
@@ -20,14 +23,15 @@ pub fn problem(entries: impl Iterator<Item = Metadata>, folder: &str) -> Option<
     let (user, main) = (getuid().as_raw(), getgid().as_raw());
     // How many belong to which group, and to other users (`None`).
     let mut owners: BTreeMap<Option<u32>, usize> = BTreeMap::new();
-    for entry in entries {
+    for entry in entries.take(SAMPLE) {
         *owners.entry((entry.uid() == user).then(|| entry.gid())).or_default() += 1;
     }
     let own = owners.remove(&Some(main)).unwrap_or(0);
-    if owners.values().sum::<usize>() <= own {
+    let foreign: usize = owners.values().sum();
+    if foreign <= own {
         return None;
     }
-    let (owner, _) = owners.into_iter().max_by_key(|(_, count)| *count)?;
+    let (owner, count) = owners.into_iter().max_by_key(|(_, count)| *count)?;
     let place = if folder == "." { "here".to_owned() } else { format!("in `{folder}`") };
     let Some(group) = owner else {
         return Some((format!("bubblewrap cannot change files of another user, as they are {place}"), None));
@@ -37,10 +41,10 @@ pub fn problem(entries: impl Iterator<Item = Metadata>, folder: &str) -> Option<
         "bubblewrap cannot change files of the group `{}` {place}, because your main group is `{main}`",
         shown(group)
     );
-    // `sg` takes a name, and only of a group the user is in.
+    // `sg` takes a name, and only of a group the user is in. With that one as main group most entries have to fit.
     let member = getgroups().is_ok_and(|groups| groups.iter().any(|gid| gid.as_raw() == group));
     let start = name
-        .filter(|_| member)
+        .filter(|_| member && 2 * count >= own + foreign)
         .map_or(String::new(), |name| format!("`sg {name} -c ader` starts ader with that group, and "));
     Some((why, Some(format!("{start}`chgrp -hR {main} {}` gives the files to yours", quoted(folder)))))
 }
@@ -73,12 +77,35 @@ fn group_name(gid: u32) -> Option<String> {
     })
 }
 
-/// `path` as a shell takes it.
+/// `path` as a shell takes it, and so that no program takes it for an option.
 fn quoted(path: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "._-/".contains(c);
+    let start = if path.starts_with('-') { "./" } else { "" };
     if path.chars().all(plain) {
-        path.to_owned()
+        format!("{start}{path}")
     } else {
-        format!("'{}'", path.replace('\'', r"'\''"))
+        format!("'{start}{}'", path.replace('\'', r"'\''"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_large_folder_is_judged_by_some_of_its_entries() {
+        let meta = fs::metadata(".").unwrap();
+        let mut seen = 0;
+        problem(std::iter::repeat_n(meta, 10_000).inspect(|_| seen += 1), ".");
+        assert_eq!(seen, SAMPLE);
+    }
+
+    #[test]
+    fn a_path_in_a_command_is_one_word_and_no_option() {
+        for (path, shown) in
+            [("src", "src"), ("-src", "./-src"), ("a b", "'a b'"), ("-it's", r"'./-it'\''s'"), (".", ".")]
+        {
+            assert_eq!(quoted(path), shown);
+        }
     }
 }
