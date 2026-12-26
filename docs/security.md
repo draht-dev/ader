@@ -97,7 +97,8 @@ except through ader's proxy to the hosts in `allow.net`, which needs bubblewrap.
 does not block ader's own model requests.
 
 **`off` runs commands with your user account's access.** ader warns when such a
-task can run programs. It still filters private environment variables. A program
+task can run programs, through `exec` or as [MCP servers](mcp.md). It still filters
+private environment variables. A program
 can otherwise access your files, credentials, processes and network directly.
 Do not enable it for untrusted code. If only one MCP server needs it, take
 [that server](mcp.md#outside-the-sandbox) out of the sandbox and leave it on for the rest.

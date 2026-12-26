@@ -120,8 +120,9 @@ follows. ABI 4, 6 and 9 add network, signal and UNIX-socket scoping on top, best
 
 **Fail closed.** If no backend works, `exec` is refused with a `Violation` (`rule: "sandbox"`)
 that says why each candidate failed. `backend = "off"` is the only way to run the programs of `exec`
-unconfined: it is a user decision in `ader.toml`, ader warns at the start of every task whose scripts can
-run programs (`SessionError` event), and everything in this document does not apply, except that programs
+unconfined: it is a user decision in `ader.toml`, ader warns at the start of every task that can
+run programs, through `exec` or as MCP servers (`SessionError` event), and everything in this
+document does not apply, except that programs
 have no terminal: the helper starts a session (`ader __start <program> ...`) and then becomes the program.
 Nothing stops an unconfined program from opening the terminal by its device name, if it knows it
 (see [repl.md](repl.md)).

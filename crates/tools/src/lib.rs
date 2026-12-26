@@ -48,7 +48,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Instant;
 
-use ader_config::Config;
+use ader_config::{Config, McpTransport};
 use ader_engine::{CallContext, Host, HostError};
 pub use ader_hooks::TruncateField;
 use ader_hooks::{BudgetUse, Call, HostCall, Pipeline, Prepared, Redactor, TaskBudgets, TaskSpills, Until};
@@ -184,6 +184,8 @@ pub struct ToolHost {
     confinement: Arc<SandboxRuntime>,
     net: Net,
     exec_allowed: bool,
+    /// Whether the task has MCP servers that are programs: some that belong in the sandbox, some that do not.
+    servers: (bool, bool),
     /// Replaced as a whole when the tools of a late namespace become known.
     catalog: RwLock<Arc<SanitizedCatalog>>,
     late: Vec<Late>,
@@ -273,6 +275,13 @@ impl ToolHost {
             ),
             net,
             exec_allowed: !config.allow.exec.is_empty(),
+            servers: {
+                let has = |sandbox: bool| {
+                    let programs = config.mcp.enabled().filter(|s| matches!(s.2, McpTransport::Stdio { .. }));
+                    programs.map(|(_, server, _)| server.sandbox).any(|s| s == sandbox)
+                };
+                (has(true), has(false))
+            },
             #[cfg(test)]
             after_budget: Mutex::new(None),
             #[cfg(test)]
@@ -350,21 +359,39 @@ impl ToolHost {
         self
     }
 
-    /// Set when programs may run but the sandbox is switched off (`[sandbox] backend = "off"`).
-    /// The caller should show it to the user.
+    /// Set when programs may run but the sandbox is switched off (`[sandbox] backend = "off"`), whether scripts
+    /// start them or the user's file names them as MCP servers. The caller should show it to the user.
     pub fn sandbox_warning(&self) -> Option<String> {
-        if self.exec_allowed && self.confinement.is_off() && self.confinement.is_net_limited() {
-            return Some(
-                "the OS sandbox is off ([sandbox] backend = \"off\") and allow.net limits the network: every \
-                 exec is refused, because without the sandbox ader cannot hold a program to that"
-                    .to_owned(),
+        let (kept, taken_out) = self.servers;
+        if !self.confinement.is_off() || !(self.exec_allowed || kept || taken_out) {
+            return None;
+        }
+        let named = |exec: bool, servers: Option<&str>| {
+            let exec = exec.then_some("programs started by exec");
+            exec.into_iter().chain(servers).collect::<Vec<_>>().join(" and ")
+        };
+        let programs = kept.then_some("MCP servers that are programs");
+        let own = taken_out.then_some("MCP servers with `sandbox = false`");
+        let (refused, run) = if self.confinement.is_net_limited() {
+            (named(self.exec_allowed, programs), named(false, own))
+        } else {
+            (String::new(), named(self.exec_allowed, programs.or(own)))
+        };
+        let mut warning = "the OS sandbox is off ([sandbox] backend = \"off\")".to_owned();
+        if !refused.is_empty() {
+            warning += &format!(
+                " and allow.net limits the network: {refused} are refused, because without the sandbox ader \
+                 cannot hold them to that"
             );
         }
-        (self.exec_allowed && self.confinement.is_off()).then(|| {
-            "the OS sandbox is off ([sandbox] backend = \"off\"): programs started by exec can read and \
-             write whatever you can, use the network and outlive the call"
-                .to_owned()
-        })
+        if !run.is_empty() {
+            let span = if self.exec_allowed && refused.is_empty() { "the call" } else { "the task" };
+            let and = if refused.is_empty() { ":" } else { ";" };
+            warning += &format!(
+                "{and} {run} can read and write whatever you can, use the network and outlive {span}"
+            );
+        }
+        Some(warning)
     }
 
     /// Checks `config.floor` against the resolved `allow` roots, as [`ToolHost::new`] does for

@@ -6,10 +6,10 @@ mod common;
 mod server;
 
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -407,6 +407,39 @@ fn a_call_left_by_a_failed_script_is_over_before_the_model_goes_on() {
             });
         }
     });
+}
+
+/// Without a sandbox a server can do what the user can, so the user is told, also when no script can start
+/// anything.
+#[test]
+fn every_mode_warns_of_a_server_that_runs_while_the_sandbox_is_off() {
+    let script = "const why = await tools.exec({cmd: 'sh'}).catch((e) => e.rule);
+        console.log(why, (await tools.docs.do({})).text);";
+    for (mode, enabled) in [("text", true), ("json", true), ("rpc", true), ("text", false)] {
+        let model = model(&[if enabled { script } else { "console.log(1)" }], "done");
+        let m = Machine::new("", if enabled { "" } else { "[mcp.docs]\nenabled = false\n" });
+        let global = "sandbox.backend = \"off\"\n[mcp.docs]\ncommand = [\"sh\", \"server.sh\"]\n\
+             env = { LOGIN = \"$LOCAL_LOGIN\" }\n";
+        fs::write(m.home.path().join("ader.toml"), global).unwrap();
+        let mut ader = m.ader(&model);
+        let mut child =
+            if mode == "rpc" { ader.args(["--mode", mode]) } else { ader.args(["--mode", mode, "-p", "go"]) }
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+        let prompt =
+            if mode == "rpc" { "{\"type\":\"prompt\",\"id\":\"1\",\"message\":\"go\"}\n" } else { "" };
+        child.stdin.take().unwrap().write_all(prompt.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{mode}: {}", stderr(&out));
+        let said = if mode == "text" { stderr(&out) } else { stdout(&out) };
+        let warned = said.lines().any(|line| line.contains("warning") && line.contains("MCP servers"));
+        assert_eq!(warned, enabled, "{mode}: {said}");
+        let last = model.seen().pop().unwrap().body.to_string();
+        assert_eq!(last.contains("allow.exec local says [redacted]"), enabled, "{mode}: {last}");
+    }
 }
 
 /// A server that needs the network or something in the home directory can be taken out of the sandbox,
