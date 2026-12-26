@@ -683,15 +683,31 @@ fn same_names(count: usize, tail: &str, consumers: usize) -> TempDir {
     dir
 }
 
+/// Fails if a warm call costs far more than ten times as much on `large`, a project with ten times the files of `small`.
+/// A cost that grows with the files is about 10 times as high there, one that grows with their square 100 times. A limit
+/// in seconds would rather measure the machine: CI needs up to ten times as long as a desk. One undisturbed pair is
+/// enough.
+fn assert_not_quadratic(small: &ToolHost, large: &ToolHost) {
+    let warm = |host: &ToolHost| cpu_time(|| call_in(host, 600).unwrap()).1;
+    warm(small);
+    let mut seen = Vec::new();
+    while seen.len() < 3 {
+        let (few, many) = (warm(small), warm(large));
+        println!("warm call: {few:?}, with ten times the files {many:?}");
+        if many < few * 35 {
+            return;
+        }
+        seen.push((few, many));
+    }
+    panic!("the cost grows faster than the project: {seen:?}");
+}
+
 #[test]
 fn r8_the_name_guard_does_not_read_every_file_that_spells_a_name_for_each_export() {
-    let dir = same_names(6000, "", 0);
-    let (host, _) = host(dir.path(), WORKER);
-    call_in(&host, 300).unwrap();
-    let (result, took) = cpu_time(|| call_in(&host, 300).unwrap());
-    println!("warm call over 6000 files that spell the same names: {took:?}");
-    assert_eq!(result["exports"].as_array().unwrap().len(), 12_000);
-    assert!(took < Duration::from_secs(10), "{took:?}");
+    let (few, many) = (same_names(600, "", 0), same_names(6000, "", 0));
+    let (small, large) = (host(few.path(), WORKER).0, host(many.path(), WORKER).0);
+    assert_eq!(call_in(&large, 300).unwrap()["exports"].as_array().unwrap().len(), 12_000);
+    assert_not_quadratic(&small, &large);
 }
 
 fn tool(name: &str) -> String {
@@ -878,13 +894,11 @@ fn r9_descendants_that_escaped_the_group_do_not_keep_descriptors_and_threads_of_
 fn r9_the_name_guard_is_not_quadratic_when_every_module_may_reach_every_file() {
     // Each module has a relative import that names no file, so each may reach any file; every module declares the
     // same names, so only their own spellings are left.
-    let dir = same_names(6000, "import './missing'\n", 0);
-    let (host, _) = host(dir.path(), WORKER);
-    call_in(&host, 300).unwrap();
-    let (result, took) = cpu_time(|| call_in(&host, 300).unwrap());
-    println!("warm call over 6000 files that may reach each other: {took:?}");
-    assert_eq!(result["exports"].as_array().unwrap().len(), 12_000);
-    assert!(took < Duration::from_secs(5), "{took:?}");
+    let (few, many) =
+        (same_names(600, "import './missing'\n", 0), same_names(6000, "import './missing'\n", 0));
+    let (small, large) = (host(few.path(), WORKER).0, host(many.path(), WORKER).0);
+    assert_eq!(call_in(&large, 300).unwrap()["exports"].as_array().unwrap().len(), 12_000);
+    assert_not_quadratic(&small, &large);
 }
 
 fn link(dir: &Path, importer: &str, imported: &str, line: u32) {
@@ -1027,13 +1041,11 @@ fn r10_a_file_that_failed_makes_what_the_graph_says_it_imports_uncertain() {
 fn r10_the_name_guard_is_not_quadratic_when_the_few_files_that_count_sort_last() {
     // Every module reaches every file and binds the names; the 65 files that spell `value` without binding it
     // come last, and are all that counts.
-    let dir = same_names(6000, "import './missing'\n", 65);
-    let (host, _) = host(dir.path(), WORKER);
-    call_in(&host, 300).unwrap();
-    let (result, took) = cpu_time(|| call_in(&host, 300).unwrap());
-    println!("warm call, 65 files that count sort last: {took:?}");
-    assert_eq!(result["exports"].as_array().unwrap().len(), 12_065);
-    assert!(took < Duration::from_secs(5), "{took:?}");
+    let (few, many) =
+        (same_names(600, "import './missing'\n", 65), same_names(6000, "import './missing'\n", 65));
+    let (small, large) = (host(few.path(), WORKER).0, host(many.path(), WORKER).0);
+    assert_eq!(call_in(&large, 300).unwrap()["exports"].as_array().unwrap().len(), 12_065);
+    assert_not_quadratic(&small, &large);
 }
 
 /// Calls `code.exports` on a project whose `b.ts` is `text`, with the nesting that makes the parser refuse it.
@@ -1566,27 +1578,18 @@ fn r15_a_released_hold_is_not_held_and_a_later_call_is_served() {
 #[test]
 fn r15_matching_failed_files_does_not_grow_with_files_times_failed_files() {
     // Many files, a tenth of them unreadable; every other file names one of the failed ones by its own word.
-    let count = 12_000;
-    let mut files: Vec<(String, String)> = Vec::new();
-    for i in 0..count {
-        let text = if i % 10 == 0 {
-            unreadable(&format!("import('./m{}')", i + 1))
-        } else {
-            format!("export const v{i} = {i}\n")
+    let many_files = |count: usize| {
+        let text = |i: usize| match i % 10 {
+            0 => unreadable(&format!("import('./m{}')", i + 1)),
+            _ => format!("export const v{i} = {i}\n"),
         };
-        files.push((format!("m{i}.ts"), text));
-    }
-    let dir = project(&files);
-    let (host, _) = self::host(dir.path(), WORKER);
-    call_in(&host, 600).unwrap();
-    let (result, took) = cpu_time(|| call_in(&host, 600).unwrap());
-    println!("warm call, {count} files, {} failed: {took:?}", count / 10);
-    assert!(
-        result["exports"].as_array().unwrap().len() >= count - count / 10,
-        "{}",
-        result["exports"].as_array().unwrap().len()
-    );
-    assert!(took < Duration::from_secs(2), "{took:?}");
+        project(&(0..count).map(|i| (format!("m{i}.ts"), text(i))).collect::<Vec<_>>())
+    };
+    let (few, many) = (many_files(1200), many_files(12_000));
+    let (small, large) = (host(few.path(), WORKER).0, host(many.path(), WORKER).0);
+    let exports = call_in(&large, 600).unwrap()["exports"].as_array().unwrap().len();
+    assert!(exports >= 10_800, "{exports}");
+    assert_not_quadratic(&small, &large);
 }
 
 /// [`verdict`] for a project that also has the plain files `extra` (a tsconfig, a manifest).
