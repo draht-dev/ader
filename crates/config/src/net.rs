@@ -188,10 +188,7 @@ impl NetRule {
             return Err("must be a host name with an optional \":port\", not a URL".to_owned());
         }
         if let Ok(ip) = raw.parse::<Ipv6Addr>() {
-            return Ok(Self {
-                host: Pattern::Exact(NetHost::Ip(IpAddr::V6(ip).to_canonical())),
-                port: None,
-            });
+            return Ok(Self { host: Pattern::Exact(NetHost::Ip(IpAddr::V6(ip).to_canonical())), port: None });
         }
         // The colons of a bracketed address are not a port separator.
         let after_host = raw.rfind(']').map_or(0, |i| i + 1);

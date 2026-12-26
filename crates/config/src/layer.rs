@@ -60,6 +60,33 @@ pub(crate) fn check_project(project: &Layer, project_path: &Path) -> Result<(), 
     }
 }
 
+/// A project file never opens the network by itself, also where the global file does not mention
+/// `allow.net`: a cloned repository could have data sent to a host of its choice. Where the global
+/// file has a list, [`narrow`] compares the two.
+pub(crate) fn check_net(
+    global: Option<&Layer>,
+    global_path: Option<&Path>,
+    project: &Layer,
+    project_path: &Path,
+) -> Result<(), ConfigError> {
+    let listed = global.is_some_and(|g| g.set.contains_key("allow.net"));
+    match project.set.get("allow.net") {
+        Some(line) if !listed && !project.config.allow.net.is_empty() => Err(ConfigError {
+            path: project_path.to_path_buf(),
+            line: *line,
+            field: Some("allow.net".to_owned()),
+            message: format!(
+                "a project file cannot open the network by itself: list the hosts under [allow] net in the global \
+                 file{} too",
+                global_path.map_or(String::new(), |p| format!(" {}", p.display()))
+            ),
+            loosens: true,
+            global_lookup: false,
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// Merges two parsed files. Called only when both exist.
 pub(crate) fn narrow(
     global: &Layer,

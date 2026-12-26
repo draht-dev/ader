@@ -239,7 +239,10 @@ fn every_case_field_is_inherited_from_whichever_file_sets_it() {
             ..load(global, project).unwrap()
         };
         assert_eq!(merged(case.global, ""), global, "global only: {}", case.field);
-        assert_eq!(merged("", case.narrowing), narrowing, "project only: {}", case.field);
+        // The network is the one thing a project cannot have without the global file.
+        if case.field != "allow.net" {
+            assert_eq!(merged("", case.narrowing), narrowing, "project only: {}", case.field);
+        }
     }
 }
 

@@ -205,6 +205,7 @@ impl Config {
             Some(text) => {
                 let layer = Layer::parse(&text, label)?;
                 layer::check_project(&layer, label)?;
+                layer::check_net(None, None, &layer, label)?;
                 Ok(layer.config)
             }
             None => Ok(Config::default()),
@@ -235,6 +236,9 @@ impl Config {
             }
             None => None,
         };
+        if let Some(project) = &project {
+            layer::check_net(global.as_ref(), global_file, project, project_label)?;
+        }
         let mut config = match (global, project) {
             (Some(global), Some(project)) => {
                 let global_label = global_file.unwrap_or(project_label);

@@ -134,6 +134,32 @@ fn a_project_entry_must_lie_inside_the_global_list() {
 }
 
 #[test]
+fn a_project_file_cannot_open_the_network_by_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let global = dir.path().join("global.toml");
+    let project = "[allow]\nexec = [\"git\"]\nnet = [\"example.com\"]\n";
+    std::fs::write(dir.path().join("ader.toml"), project).unwrap();
+    let refused = |config: Result<Config, ader_config::ConfigError>| {
+        let error = config.expect_err("a project opened the network");
+        assert!(
+            error.loosens && error.field.as_deref() == Some("allow.net") && error.line == Some(3),
+            "{error}"
+        );
+    };
+    refused(Config::load(dir.path()));
+    refused(Config::load_layered(None, dir.path()));
+    refused(Config::load_layered(Some(&global), dir.path()));
+    std::fs::write(&global, "[allow]\nexec = [\"git\"]\n").unwrap();
+    refused(Config::load_layered(Some(&global), dir.path()));
+    // The global file alone is enough, and a project may say that it needs no network.
+    std::fs::write(&global, "[allow]\nnet = [\"example.com\"]\n").unwrap();
+    assert_eq!(Config::load_layered(Some(&global), dir.path()).unwrap().allow.net.len(), 1);
+    std::fs::write(dir.path().join("ader.toml"), "[allow]\nnet = []\n").unwrap();
+    assert!(Config::load_layered(None, dir.path()).unwrap().allow.net.is_empty());
+    assert!(Config::load_layered(Some(&global), dir.path()).unwrap().allow.net.is_empty());
+}
+
+#[test]
 fn the_prompt_names_the_hosts_in_one_spelling_and_order() {
     let section = |list: &str| {
         let text = format!("[allow]\nnet = {list}\n");
