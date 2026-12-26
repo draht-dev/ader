@@ -524,12 +524,13 @@ fn files_with_names_that_are_not_utf8_can_be_used_and_changed() {
 
 #[test]
 fn a_file_change_waits_for_a_running_exec() {
-    use rustix::fs::{mkfifoat, openat, Mode, OFlags, CWD};
+    use rustix::fs::{openat, Mode, OFlags, CWD};
 
     each_backend(|backend| {
         let f = Fixture::new();
         let gate = f.root().join("gate");
-        mkfifoat(CWD, &gate, Mode::RUSR | Mode::WUSR).unwrap();
+        // The program, because rustix has no `mkfifoat` on macOS.
+        assert!(Command::new("mkfifo").arg(&gate).status().unwrap().success());
         // Keep the FIFO outside the staged overlay so both processes open the same pipe.
         let h = host(f.root(), backend, |c| c.allow.write = vec!["src".into()]);
         std::thread::scope(|scope| {
