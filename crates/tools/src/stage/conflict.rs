@@ -12,7 +12,7 @@ use ader_hooks::open_regular;
 use rustix::fs::{futimens, renameat_with, OFlags, RenameFlags, Timespec, Timestamps, CWD, UTIME_NOW};
 use rustix::io::Errno;
 
-use super::{Change, Kind, PrepareError, Stop, Ticker, CHUNK, KEEP_MODE};
+use super::{Change, Kind, PrepareError, Stop, Ticker, ALL_MODE, CHUNK};
 use crate::seen::lock_parent;
 
 type Time = (i64, i64);
@@ -52,7 +52,7 @@ pub struct Listed {
 
 impl Listed {
     pub fn add(&mut self, dir: &Path, meta: &Metadata, entries: &[DirEntry]) {
-        self.dirs.insert(dir.to_owned(), (id(meta), meta.mode() & KEEP_MODE));
+        self.dirs.insert(dir.to_owned(), (id(meta), meta.mode() & ALL_MODE));
         let hasher = &self.hasher;
         self.entries.extend(entries.iter().map(|entry| hasher.hash_one(entry.path().as_os_str())));
     }
@@ -182,7 +182,7 @@ impl<'a> Check<'a> {
         let new = had == Some(false);
         let theirs = match change.kind {
             Kind::Mode(mode) => {
-                let now = live.mode() & KEEP_MODE;
+                let now = live.mode() & ALL_MODE;
                 let before = self.before.listed.mode(path);
                 now != mode && before.map_or_else(|| self.newer(&live, since), |before| before != now)
             }
@@ -334,7 +334,7 @@ fn equal(change: &Change, at: &Path, live: &Metadata, ticker: &Ticker<'_>) -> Re
 fn equal_files(upper: &Path, at: &Path, meta: &Metadata, ticker: &Ticker<'_>) -> Result<bool, PrepareError> {
     let mut source = open_regular(OpenOptions::new().read(true), upper)?;
     let made = source.metadata()?;
-    if made.len() != meta.len() || (made.mode() ^ meta.mode()) & KEEP_MODE != 0 {
+    if made.len() != meta.len() || (made.mode() ^ meta.mode()) & ALL_MODE != 0 {
         return Ok(false);
     }
     let mut live = open_regular(OpenOptions::new().read(true), at)?;
