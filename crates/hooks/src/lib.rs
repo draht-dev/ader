@@ -771,7 +771,7 @@ mod tests {
     #[test]
     fn audit_log_disabled_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let hooks = ader_config::Hooks { log: false, truncate_kb: 1, hint: true };
+        let hooks = ader_config::Hooks { log: false, truncate_kb: 1, ..ader_config::Config::default().hooks };
         let p = Pipeline::from_config(dir.path(), &hooks, Redactor::default());
         p.run(&call(&[]), || Ok(()), |()| Ok(()), |()| Ok(json!(1))).unwrap();
         assert!(!dir.path().join(".ader").exists());
@@ -780,7 +780,7 @@ mod tests {
     #[test]
     fn finished_calls_are_handed_out_once_redacted_and_capped() {
         let dir = tempfile::tempdir().unwrap();
-        let hooks = ader_config::Hooks { log: false, truncate_kb: 1, hint: true };
+        let hooks = ader_config::Hooks { log: false, truncate_kb: 1, ..ader_config::Config::default().hooks };
         let p = Pipeline::from_config(
             dir.path(),
             &hooks,

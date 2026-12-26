@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use ader_config::{global_config_file, Config, ConfigError, SandboxBackend};
 
@@ -111,6 +112,34 @@ const CASES: &[Case] = &[
         check: |c| assert_eq!(c.budget.declaration_tokens, 0),
     },
     Case {
+        field: "budget.read_mb",
+        global: "[budget]\nread_mb = 20\n",
+        loosening: "[budget]\nread_mb = 21\n",
+        narrowing: "[budget]\nread_mb = 20\n",
+        check: |c| assert_eq!(c.budget.read_mb, 20),
+    },
+    Case {
+        field: "budget.write_mb",
+        global: "[budget]\nwrite_mb = 5\n",
+        loosening: "[budget]\nwrite_mb = 6\n",
+        narrowing: "[budget]\nwrite_mb = 1\n",
+        check: |c| assert_eq!(c.budget.write_mb, 1),
+    },
+    Case {
+        field: "budget.exec_max",
+        global: "[budget]\nexec_max = 100\n",
+        loosening: "[budget]\nexec_max = 101\n",
+        narrowing: "[budget]\nexec_max = 7\n",
+        check: |c| assert_eq!(c.budget.exec_max, 7),
+    },
+    Case {
+        field: "budget.task_min",
+        global: "[budget]\ntask_min = 30\n",
+        loosening: "[budget]\ntask_min = 31\n",
+        narrowing: "[budget]\ntask_min = 10\n",
+        check: |c| assert_eq!(c.budget.task_time, Some(Duration::from_secs(600))),
+    },
+    Case {
         field: "model.max_tokens",
         global: "[model]\nmax_tokens = 8000\n",
         loosening: "[model]\nmax_tokens = 8001\n",
@@ -164,6 +193,9 @@ const FREE: &[(&str, &str, &str)] = &[
 /// Keys no project file may set; they have their own tests below.
 const GLOBAL_ONLY: &[&str] = &["sandbox.bwrap_path"];
 
+/// Lists a project can only add to, so nothing it sets is an error; tested in tests/deny.rs.
+const UNION: &[&str] = &["hooks.deny"];
+
 #[test]
 fn a_project_cannot_loosen_a_global_rule() {
     for case in CASES {
@@ -208,6 +240,7 @@ fn every_field_is_covered_by_a_case() {
         .map(|c| c.field)
         .chain(FREE.iter().map(|(f, _, _)| *f))
         .chain(GLOBAL_ONLY.iter().copied())
+        .chain(UNION.iter().copied())
         .collect();
     assert_eq!(fields, covered, "a config key has no layering case");
 }
