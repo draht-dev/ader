@@ -51,10 +51,6 @@ pub fn print_static(text: &str) {
 }
 
 /// The usage error: the message quotes what was typed.
-pub fn say_usage(message: &str, usage: &str) {
-    let _ = writeln!(io::stderr().lock(), "{}\n{usage}", clean(&format!("ader: {message}")));
-}
-
 /// The final answer on stdout. A terminal gets text without control sequences; a pipe consumer
 /// gets the exact bytes. A closed stdout (broken pipe) must not turn into a panic.
 pub fn answer(text: &str) {

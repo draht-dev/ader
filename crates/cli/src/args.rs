@@ -27,7 +27,9 @@ Options:
   -V, --version          Print the version
   -h, --help             Print this help
 
-Exit codes: 0 done, 1 error, 2 usage, 3 token or time budget exceeded, 130 cancelled.";
+Exit codes: 0 done, 1 error, 2 usage or a project file that loosens the global one,
+            3 token or time budget exceeded, 129 hangup, 130 cancelled
+Documents:  https://github.com/draht-dev/ader/tree/main/docs";
 
 /// What ader writes to stdout and where the task comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

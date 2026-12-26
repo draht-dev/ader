@@ -22,7 +22,7 @@ use serde_json::Value;
 pub use anthropic::{Anthropic, Auth};
 pub use error::LlmError;
 pub use openai::{openai_cost_usd, OpenAi, OpenAiFlavor};
-pub use provider::from_env as provider_from_env;
+pub use provider::{configured as configured_providers, from_env as provider_from_env};
 pub use route::{check_replay, Attempt, Chain, ChainModel, NotReplayable};
 
 /// A system prompt block; `cache` puts a 5-minute ephemeral cache breakpoint on it.

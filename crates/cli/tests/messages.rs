@@ -6,6 +6,7 @@ mod common;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::thread;
@@ -173,6 +174,66 @@ fn a_program_that_ader_stopped_has_no_code_and_a_signal_counts_from_128() {
     }
 }
 
+#[test]
+fn a_missing_key_names_the_model_its_variables_and_the_provider_that_has_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let error = |env: &[(&str, &str)], args: &[&str]| {
+        let out = ader(&dir, env, &[&["-p", "t"][..], args].concat());
+        assert_eq!(out.status.code(), Some(1));
+        stderr(&out).lines().next().unwrap().to_owned()
+    };
+    let e = error(&[("OPENROUTER_API_KEY", KEY)], &[]);
+    assert_names(&e, &["anthropic/claude-haiku-5-5", "default", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]);
+    assert_names(&e, &["--model", "openrouter"]);
+    assert!(!e.contains("openai") && !e.contains(KEY), "{e}");
+
+    let e = error(&[("ANTHROPIC_API_KEY", KEY)], &["--model", "openai/gpt-4o"]);
+    assert_names(&e, &["openai/gpt-4o", "OPENAI_API_KEY", "--model", "anthropic"]);
+    assert!(!e.contains("default"), "{e}");
+    assert!(!error(&[], &[]).contains("openrouter"), "no other provider has a key");
+}
+
+#[test]
+fn a_project_folder_that_cannot_be_used_is_a_usage_error() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("file.md"), "x").unwrap();
+    let shut = dir.path().join("shut");
+    fs::create_dir(&shut).unwrap();
+    fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+    // Root opens it all the same.
+    let closed = fs::read_dir(&shut).is_err();
+    for (path, what) in
+        [("nope", "does not exist"), ("file.md", "not a directory"), ("shut", "cannot be opened")]
+    {
+        if path == "shut" && !closed {
+            continue;
+        }
+        let env = [("ANTHROPIC_API_KEY", KEY), ("ANTHROPIC_BASE_URL", "http://127.0.0.1:1")];
+        // Before the task is read: this one is empty, which is an error of its own.
+        let out = ader(&dir, &env, &["-C", path, "--mode", "json", "-p", "-"]);
+        assert_eq!(out.status.code(), Some(2), "{path}: {}", stderr(&out));
+        let errors = events(&out, "error");
+        assert_eq!((errors.len(), &errors[0]["exit_code"]), (1, &json!(2)), "{path}");
+        assert_names(stderr(&out).lines().next().unwrap(), &[path, what]);
+    }
+    fs::set_permissions(&shut, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn a_model_without_a_provider_is_told_what_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let error = || stderr(&ader(&dir, &[("ANTHROPIC_API_KEY", KEY)], &["-p", "t", "--model", "claude-x-9"]));
+    let without = error();
+    let first = without.lines().next().unwrap();
+    assert_names(first, &["claude-x-9", "provider", "anthropic/claude-haiku-5-5", ".draht/router.json"]);
+    assert!(first.starts_with("ader: "), "the file is not what is wrong: {first}");
+    fs::create_dir(dir.path().join(".draht")).unwrap();
+    let role = json!({"primary": {"provider": "anthropic", "model": "m"}});
+    fs::write(dir.path().join(".draht/router.json"), json!({"plan": role, "implement": role}).to_string())
+        .unwrap();
+    assert_names(&error(), &["claude-x-9", "`plan`", "`implement`"]);
+}
+
 /// Everything a run wrote: both streams and the session log.
 fn written(dir: &Path, out: &Output) -> String {
     let mut all = stderr(out) + &String::from_utf8_lossy(&out.stdout);
@@ -244,3 +305,16 @@ fn a_long_wait_for_another_attempt_is_said_with_its_reason_and_numbers() {
     assert_names(&lines[0], &["anthropic/claude-haiku-5-5", "rate limited", "2 s", "2 of 3"]);
 }
 
+#[test]
+fn the_help_lists_every_exit_code_and_the_address_of_the_documents() {
+    let out = ader(&tempfile::tempdir().unwrap(), &[], &["--help"]);
+    let help = String::from_utf8(out.stdout).unwrap();
+    let codes = |text: &str| -> Vec<u32> {
+        text.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).collect()
+    };
+    let page = include_str!("../../../docs/events.md");
+    let documented = page.split("exit codes\n(").nth(1).unwrap().split(')').next().unwrap();
+    let listed = help.split("Exit codes:").nth(1).unwrap().split("Documents:").next().unwrap();
+    assert_eq!(codes(listed), codes(documented));
+    assert_names(&help, &["https://github.com/draht-dev/ader/tree/main/docs"]);
+}

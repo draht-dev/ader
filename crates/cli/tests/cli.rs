@@ -45,7 +45,7 @@ fn version_and_help_exit_zero() {
 }
 
 #[test]
-fn usage_errors_exit_two_with_one_line_and_usage() {
+fn usage_errors_exit_two_with_one_line_that_names_the_help() {
     let dir = tempfile::tempdir().unwrap();
     let cases: [&[&str]; 5] =
         [&["--bogus"], &[], &["-p"], &["-p", "t", "extra"], &["-p", "t", "--effort", "wild"]];
@@ -54,7 +54,7 @@ fn usage_errors_exit_two_with_one_line_and_usage() {
         assert_eq!(out.status.code(), Some(2), "{args:?}");
         let err = stderr(&out);
         assert!(err.starts_with("ader: "), "{err}");
-        assert_eq!(err.lines().nth(1), Some("Usage: ader -p <task> [options]"), "{err}");
+        assert!(err.lines().count() == 1 && err.contains("ader --help"), "{err}");
         assert!(stdout(&out).is_empty());
     }
 }

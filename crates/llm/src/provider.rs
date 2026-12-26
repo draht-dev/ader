@@ -24,6 +24,12 @@ pub fn from_env(model_use: &str) -> Result<Box<dyn Provider>, LlmError> {
     select(model_use, ader_credentials::var)
 }
 
+/// The providers that have in the environment what they need.
+pub fn configured() -> Vec<&'static str> {
+    let ready = |provider: &&str| select(&format!("{provider}/m"), ader_credentials::var).is_ok();
+    ["anthropic", "openai", "openrouter", "openai-compat"].into_iter().filter(ready).collect()
+}
+
 pub(crate) fn select(
     model_use: &str,
     get: impl Fn(&str) -> Option<String>,
