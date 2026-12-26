@@ -6,7 +6,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use super::conflict::{id, is_gone, rename_new, Check, Id, Place, Theirs};
+use super::conflict::{id, is_gone, rename_new, which, Check, Dir, Id, Place, Theirs};
 use super::{Change, ALL_MODE};
 use crate::seen::{lock, open_parent};
 
@@ -17,7 +17,7 @@ enum Undo {
     /// `placed` was put at `path`.
     Placed { path: PathBuf, dir: Option<Id>, trash: PathBuf, placed: Metadata },
     /// The mode of the directory at `path`, `dir` itself, was changed.
-    Chmod { path: PathBuf, dir: Id, from: u32, to: u32 },
+    Chmod { path: PathBuf, dir: Dir, from: u32, to: u32 },
 }
 
 /// The directory in which entries are being renamed, locked as `fs.write` does it: two runs of ader can
@@ -79,33 +79,20 @@ impl<'a> Commit<'a> {
         io::Error::other("somebody else changed the project at the same moment")
     }
 
-    /// Sets the mode of the directory at `path`, if it is still the one that was `seen` there, with the same mode.
-    pub fn chmod(&mut self, path: &Path, seen: &Metadata, mode: u32) -> io::Result<()> {
+    /// Changes the mode of the directory at `path`, if that is still `dir` with the mode `from`.
+    pub fn chmod(&mut self, path: &Path, dir: Dir, from: u32, to: u32) -> io::Result<()> {
         let what = match fs::symlink_metadata(path) {
-            Ok(live) if id(&live) != id(seen) => "replaced",
-            Ok(live) if live.mode() != seen.mode() => "changed",
-            Ok(live) => {
-                fs::set_permissions(path, Permissions::from_mode(mode))?;
-                let from = live.mode() & ALL_MODE;
-                self.journal.push(Undo::Chmod { path: path.to_owned(), dir: id(seen), from, to: mode });
+            Ok(live) if which(path, &live) != dir => "replaced",
+            Ok(live) if live.mode() & ALL_MODE != from => "changed",
+            Ok(_) => {
+                fs::set_permissions(path, Permissions::from_mode(to))?;
+                self.journal.push(Undo::Chmod { path: path.to_owned(), dir, from, to });
                 return Ok(());
             }
             Err(e) if is_gone(&e) => "removed",
             Err(e) => return Err(e),
         };
         Err(self.taken((path.to_owned(), what.into())))
-    }
-
-    /// Sets the final mode of the directory that was `placed` at `path`. If somebody else has given it another one,
-    /// replaced or removed it by now, that is as good as a change after the commit.
-    pub fn finish(&mut self, path: &Path, placed: &Metadata, mode: u32) -> io::Result<()> {
-        match fs::symlink_metadata(path) {
-            Ok(live) if (id(&live), live.mode()) == (id(placed), placed.mode()) => {
-                self.chmod(path, placed, mode)
-            }
-            Err(e) if !is_gone(&e) => Err(e),
-            _ => Ok(()),
-        }
     }
 
     /// Makes `change`: what is there goes to `aside`, and what was prepared at `new` takes its place. Undone, it goes
@@ -180,7 +167,8 @@ impl<'a> Commit<'a> {
         let unchanged = match self.check.take(&at, &aside, live) {
             // A directory without write permission cannot be moved to another parent.
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied && live.is_dir() => {
-                self.chmod(path, live, live.mode() & ALL_MODE | 0o700)?;
+                let mode = live.mode() & ALL_MODE;
+                self.chmod(path, which(path, live), mode, mode | 0o700)?;
                 self.check.take(&at, &aside, live)?
             }
             done => done?,
@@ -208,7 +196,7 @@ impl<'a> Commit<'a> {
             let at = self.folder.at(&path);
             let result = match undo {
                 Undo::Chmod { dir, from, to, .. } => match fs::symlink_metadata(&at) {
-                    Ok(live) if id(&live) != dir => Err(moved()),
+                    Ok(live) if which(&at, &live) != dir => Err(moved()),
                     Ok(live) if live.mode() & ALL_MODE == to => {
                         fs::set_permissions(&at, Permissions::from_mode(from))
                     }

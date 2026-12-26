@@ -114,6 +114,16 @@ fn another_directory_above_a_write_root_is_a_conflict() {
     }
 }
 
+#[test]
+fn a_write_root_in_which_the_program_changed_nothing_can_go_away() {
+    let p = old(&["src/file", "out/file"]);
+    let homes = ["out", "src"].map(|name| Home { root: p.root.join(name), ..p.homes().remove(0) });
+    put(&p.upper.join("src/file"), "program");
+    let before = now(&p);
+    fs::rename(p.root.join("out"), p.root.join("moved")).unwrap();
+    assert_eq!(apply(&changes(&p, &before), &homes, &before, &alive).unwrap().count, 1);
+}
+
 /// Applies the same 4 MiB that somebody else wrote as well. `tenth` is called while the two are compared.
 fn both_the_same(p: &Project, tenth: &(dyn Fn() -> Result<(), Stop> + Sync)) -> Result<Applied, ApplyError> {
     let (text, calls) = ("program ".repeat(1 << 19), AtomicUsize::new(0));
@@ -262,9 +272,10 @@ fn a_closed_directory_further_up_is_no_obstacle() {
     put(&p.upper.join("a/b/x"), "program");
     chmod(&p.root.join("a"), 0o555);
     let done = apply(&changes(&p, &before), &p.homes(), &before, &alive);
+    let mode = mode_of(&p.root.join("a"));
     chmod(&p.root.join("a"), 0o755);
     done.unwrap();
-    assert_eq!(read(&p.root.join("a/b/x")), "program");
+    assert_eq!((mode, read(&p.root.join("a/b/x"))), (0o555, "program".into()));
 }
 
 #[test]
@@ -300,7 +311,11 @@ fn undoing_the_commit_does_not_bring_back_what_somebody_else_removed() {
     let error = during_the_commit(&p, || {
         ["a/removed", "a/new"].iter().for_each(|file| fs::remove_file(at(file)).unwrap());
         fs::rename(at("a/moved"), at("a/elsewhere")).unwrap();
+        // The time of the directory tells nothing: some programs set it back.
+        let time = fs::metadata(at("a/dir")).unwrap().modified().unwrap();
+        thread::sleep(Duration::from_millis(20));
         fs::rename(at("a/dir/file"), at("a/saved")).unwrap();
+        File::open(at("a/dir")).unwrap().set_modified(time).unwrap();
         fs::write(at("z/end"), "edit").unwrap();
     })
     .unwrap_err();
@@ -322,14 +337,22 @@ fn undoing_the_commit_does_not_bring_back_what_somebody_else_removed() {
 
 #[test]
 fn a_directory_can_only_get_one_mode() {
-    // The one from before and somebody else's, and whether the program's 700 is in conflict with it.
-    for (first, theirs, conflict) in
-        [(0o755, 0o700, false), (0o755, 0o750, true), (0o755, 0o2755, true), (0o2755, 0o2755, false)]
-    {
+    // The one from before and somebody else's, whether the walk before the program got there, and whether the
+    // program's 700 is in conflict with it.
+    for (first, theirs, listed, conflict) in [
+        (0o755, 0o700, true, false),
+        (0o755, 0o750, true, true),
+        (0o755, 0o2755, true, true),
+        (0o2755, 0o2755, true, false),
+        (0o755, 0o750, false, true),
+    ] {
         let p = old(&["dir/x"]);
         let (live, upper) = (p.root.join("dir"), p.upper.join("dir"));
         chmod(&live, first);
-        let before = now(&p);
+        let mut before = now(&p);
+        if !listed {
+            before.listed = Listed::default();
+        }
         fs::create_dir(&upper).unwrap();
         chmod(&upper, 0o700);
         let found = changes(&p, &before);
@@ -337,6 +360,58 @@ fn a_directory_can_only_get_one_mode() {
         let done = apply(&found, &p.homes(), &before, &alive);
         assert_eq!(done.is_err_and(|e| e.theirs == [(live.clone(), "changed".to_owned())]), conflict);
         assert_eq!(mode_of(&live), if conflict { theirs } else { 0o700 });
+    }
+}
+
+#[test]
+fn a_directory_moved_to_where_the_program_made_one_keeps_its_modes() {
+    // Its own time and those of the directories in it are older than the program.
+    for (mode, conflict) in [(0o755, true), (0o700, false)] {
+        let p = old(&["other/private/mine", "x"]);
+        chmod(&p.root.join("other/private"), 0o700);
+        let before = now(&p);
+        ["made/private/new", "x"].iter().for_each(|file| put(&p.upper.join(file), "program"));
+        chmod(&p.upper.join("made/private"), mode);
+        fs::rename(p.root.join("other"), p.root.join("made")).unwrap();
+        let done = apply(&changes(&p, &before), &p.homes(), &before, &alive);
+        let private = p.root.join("made/private");
+        let theirs = if conflict { vec![(private.clone(), "new".to_owned())] } else { Vec::new() };
+        assert_eq!(done.map_or_else(|e| e.theirs, |_| Vec::new()), theirs);
+        assert_eq!((mode_of(&private), read(&private.join("mine"))), (0o700, "old".into()));
+        assert_eq!(private.join("new").exists(), !conflict);
+        assert_eq!(read(&p.root.join("x")), if conflict { "old" } else { "program" });
+    }
+}
+
+#[test]
+fn a_directory_made_during_the_commit_keeps_its_mode_also_with_the_number_of_the_old_one() {
+    // The program's mode is set before the files, and undone at the end, or it is set after them.
+    for (program, theirs, what) in [(0o700, 0o700, "undone"), (0o555, 0o755, "late")] {
+        let same_number = (0..10).any(|_| {
+            let p = old(&["a/x", "dir/file", "z/end"]);
+            let (dir, upper) = (p.root.join("dir"), p.upper.join("dir"));
+            chmod(&dir, 0o755);
+            fs::create_dir(&upper).unwrap();
+            chmod(&upper, program);
+            let number = fs::metadata(&dir).unwrap().ino();
+            let done = during_the_commit(&p, || {
+                fs::remove_dir_all(&dir).unwrap();
+                DirBuilder::new().mode(theirs).create(&dir).unwrap();
+                if what == "undone" {
+                    fs::write(p.root.join("z/end"), "edit").unwrap();
+                }
+            });
+            let mode = mode_of(&dir);
+            [&dir, &upper].iter().for_each(|dir| chmod(dir, 0o755));
+            assert_eq!(mode, theirs, "{what}: {done:?}");
+            let place = if what == "undone" { "z/end".into() } else { dir.clone() };
+            let word = if what == "undone" { "changed" } else { "replaced" };
+            assert_eq!(done.unwrap_err().theirs, [(p.root.join(place), word.to_owned())]);
+            fs::metadata(&dir).unwrap().ino() == number
+        });
+        if !same_number {
+            eprintln!("SKIPPED: this file system gave no number to two directories");
+        }
     }
 }
 
@@ -387,22 +462,33 @@ fn a_mode_set_by_somebody_else_during_the_commit_stays() {
 
 #[test]
 fn what_somebody_else_does_with_a_new_directory_during_the_commit_stays() {
+    // A directory that its owner cannot write gets its mode after the commit, all others have it from the start.
     let p = old(&["a/x", "a/swapped/file", "z/end"]);
-    let made = ["a/closed", "a/gone", "a/kept", "a/swapped"];
+    let made = ["a/closed", "a/gone", "a/kept", "a/swapped", "a/touched", "a/open"];
+    let at = |path: &str| p.root.join(path);
+    let modes = |mode: u32| made.iter().for_each(|dir| chmod(&p.upper.join(dir), mode));
     made.iter().for_each(|dir| put(&p.upper.join(dir).join("file"), "program"));
     if !mark(&p.upper.join("a/swapped"), "opaque", b"y") {
         return eprintln!("SKIPPED: no user xattrs here");
     }
-    let at = |path: &str| p.root.join(path);
+    modes(0o555);
+    chmod(&p.upper.join("a/open"), 0o775);
     let done = during_the_commit(&p, || {
+        assert_eq!(["a/kept", "a/open"].map(|dir| mode_of(&at(dir))), [0o755, 0o775]);
+        thread::sleep(Duration::from_millis(20));
         chmod(&at("a/closed"), 0o750);
         fs::remove_dir_all(at("a/gone")).unwrap();
         fs::rename(at("a/swapped"), at("a/moved")).unwrap();
-        fs::create_dir(at("a/swapped")).unwrap();
+        DirBuilder::new().mode(0o755).create(at("a/swapped")).unwrap();
+        chmod(&at("a/touched"), 0o755);
+        chmod(&at("a/open"), 0o700);
     });
-    assert_eq!(done.unwrap().count, 6);
-    assert_eq!(mode_of(&at("a/closed")), 0o750);
-    assert_eq!(mode_of(&at("a/kept")), mode_of(&p.upper.join("a/kept")));
+    let mode = mode_of(&at("a/kept"));
+    chmod(&at("a/kept"), 0o755);
+    modes(0o755);
+    assert_eq!((done.unwrap().count, mode), (8, 0o555));
+    let theirs = ["a/closed", "a/moved", "a/swapped", "a/touched", "a/open"];
+    assert_eq!(theirs.map(|dir| mode_of(&at(dir))), [0o750, 0o755, 0o755, 0o755, 0o700]);
     assert_eq!(["a/closed", "a/kept", "a/moved"].map(|dir| read(&at(dir).join("file"))), ["program"; 3]);
     assert!(!at("a/gone").exists() && count_files(&at("a/swapped")) == 0);
 }
@@ -587,6 +673,12 @@ impl Steps {
     }
 }
 
+/// Sets the mode of the directory at `path` to 700, if it is the one at `seen`.
+fn close(commit: &mut Commit<'_>, path: &Path, seen: &Path) -> io::Result<()> {
+    let meta = fs::metadata(seen).unwrap();
+    commit.chmod(path, which(seen, &meta), meta.mode() & ALL_MODE, 0o700)
+}
+
 #[test]
 fn a_directory_exchanged_between_two_changes_keeps_them_together() {
     for undo in [false, true] {
@@ -644,14 +736,16 @@ fn what_happens_right_before_or_after_a_rename_is_seen() {
     assert_eq!(last.theirs, [(root.join("away"), "removed".to_owned())]);
     for (path, seen, what) in [("dir", root.clone(), "replaced"), ("gone", root.join("dir"), "removed")] {
         let mut commit = commit();
-        commit.chmod(&root.join(path), &fs::metadata(seen).unwrap(), 0o700).unwrap_err();
+        close(&mut commit, &root.join(path), &seen).unwrap_err();
         assert_eq!(commit.theirs, [(root.join(path), what.to_owned())]);
     }
     // In a directory that is gone, there is nothing to undo.
     let (swapped, mut last) = (root.join("swapped"), commit());
-    last.chmod(&swapped, &fs::metadata(&swapped).unwrap(), 0o700).unwrap();
+    close(&mut last, &swapped, &swapped).unwrap();
     fs::remove_dir_all(&swapped).unwrap();
     assert_eq!(last.roll_back(), [""; 0]);
+    // It holds the lock that the next one takes.
+    drop(last);
     // Changed after it was put there.
     let mut commit = commit();
     steps.make(&mut commit, 0).unwrap();
@@ -659,6 +753,18 @@ fn what_happens_right_before_or_after_a_rename_is_seen() {
     let failed = commit.roll_back();
     assert!(failed.len() == 1 && failed[0].contains("their version stays"), "{failed:?}");
     assert_eq!((read(&root.join("a")), read(&aside("old-0"))), ("edit".into(), "old".into()));
+}
+
+#[test]
+fn undoing_the_commit_leaves_another_file_with_an_older_time_alone() {
+    // Some file systems do not give a file a new time when it is renamed.
+    let p = old(&["theirs"]);
+    let before = now(&p);
+    put(&p.root.join("ours"), "program");
+    let placed = fs::metadata(p.root.join("ours")).unwrap();
+    let theirs = p.root.join("theirs");
+    assert!(!Check::new(&before).take_back(&theirs, &p.root.join("trash"), &placed).unwrap());
+    assert!(theirs.exists());
 }
 
 #[test]
@@ -672,7 +778,7 @@ fn undoing_the_commit_leaves_another_directory_in_the_same_place_alone() {
     let (gone, kept) = (root.join("in/gone"), steps.p.apply.join("kept"));
     let seen = fs::metadata(&gone).unwrap();
     commit.exchange(&gone, Some(seen), None, kept.clone(), steps.p.apply.join("unused")).unwrap();
-    commit.chmod(&root.join("mode"), &fs::metadata(root.join("mode")).unwrap(), 0o700).unwrap();
+    close(&mut commit, &root.join("mode"), &root.join("mode")).unwrap();
     fs::create_dir(steps.p.apply.join("empty")).unwrap();
     steps.place(&mut commit, "made", "empty");
     chmod(&root.join("next/mode"), 0o750);
