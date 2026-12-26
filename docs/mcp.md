@@ -86,11 +86,12 @@ permits. Except for `allow.exec`, anything else ends ader with exit code 2 befor
 # ~/.config/ader/ader.toml
 [mcp]
 project_env = ["DOCS_TOKEN"]               # variables they may refer to
-project_hosts = ["docs.example", "127.0.0.1:8080"]   # hosts they may use
+project_hosts = ["docs.example", "127.0.0.1:8080"]   # hosts their `url` may name
 ```
 
-- Without these keys a project's servers get no variable and no connection, loopback included. A host without a
-  port stands for the scheme's default port, one with a port for that port only.
+- Without these keys a project's servers get no variable, and none may have a `url`, not even one on your own machine.
+  A host without a port stands for the scheme's default port, one with a port for that port only. `project_hosts` does
+  not concern a server that is a program: it [reaches nothing outside](#servers-that-are-programs) anyway.
 - ader's own variables (`ANTHROPIC_API_KEY`, proxies and so on) can never be referred to from a project file.
 - A reference is sent over `https://` only, except to loopback.
 - The OS sandbox must be on for a program.

@@ -89,8 +89,8 @@ hosts: then `exec` is refused.
 
 With entries, the program's own network, which has only a loopback interface, also holds ader's proxy at
 `http://127.0.0.1:3128`. `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy` and `https_proxy` name it. `NO_PROXY` and `no_proxy`
-are `localhost,127.0.0.1,::1`, so that a program finds the servers it started itself. If `allow.net` lists [a server on
-your machine](#a-server-on-your-machine), they are empty. The proxy
+are `localhost,127.0.0.1,::1,[::1]`, so that a program finds the servers it started itself. If `allow.net` lists
+`localhost`, a name below it or a loopback address, they are [empty](#a-server-on-your-machine). The proxy
 
 * passes on plain `http://` requests and `CONNECT host:port`, to listed hosts, with the same check of
   the resolved addresses as `net.fetch`; anything else gets `403` with the reason in its body, and the result of
