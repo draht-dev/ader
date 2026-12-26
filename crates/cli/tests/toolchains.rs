@@ -600,6 +600,8 @@ fn a_project_file_that_sets_a_key_ends_with_a_usage_error() {
         let error = String::from_utf8_lossy(&out.stderr).into_owned();
         assert_eq!(out.status.code(), Some(2), "{key} with HOME={home:?}: {error}");
         let field = format!("sandbox.{}", key.split(' ').next().unwrap());
-        assert!(error.starts_with(&format!("ader.toml:2: {field}: only the global file")), "{error}");
+        let file = m.at("config/ader.toml");
+        let says = format!("ader.toml:2: {field}: only the global file {} may set this", file.display());
+        assert!(error.starts_with(&says), "{error}");
     }
 }

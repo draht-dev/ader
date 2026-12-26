@@ -657,15 +657,11 @@ pub(crate) fn check_project(project: &Layer) -> Option<(String, Option<usize>, &
     let permission = PERMISSIONS.iter().find_map(|key| {
         let field = format!("mcp.{key}");
         let line = *project.set.get(&field)?;
-        Some((
-            field,
-            line,
-            "only the global file may set this: it says what the servers of a project file may do",
-        ))
+        Some((field, line, "it says what the servers of a project file may do"))
     });
     permission.or_else(|| {
         project.config.mcp.servers.iter().find_map(|(name, server)| {
-            let why = "only the global file may set this: it says which server runs outside the sandbox";
+            let why = "it says which server runs outside the sandbox";
             Some((format!("mcp.{name}.sandbox"), server.sandbox_set?, why))
         })
     })
