@@ -399,8 +399,28 @@ Links themselves are checked at apply. Mounting a link read-only would also cove
    commits. A write error can first appear at `fsync`. Even a failure on the last file
    discards the entire set of changes, including files synchronized in earlier groups.
 
-   *Commit*: only renames. An original that is replaced or removed is
-   moved aside into the same directory, not deleted; a journal records each step. Any error
+   **Concurrent edits.** Before starting the program, ader updates the timestamps of the
+   project's `.ader` directory and reads its change time (`ctime`) from the filesystem.
+   If it cannot do that, it uses the call's private staging directory. At commit, ader
+   checks each original just before moving it aside. A newer file stays in the project
+   unless its bytes match the program's version. This also protects a file the program
+   removed or moved away, or one somebody else created under the same name. When the
+   program removes or replaces a whole directory, a newer entry anywhere inside keeps
+   the whole original tree in place. Directory permission changes still apply.
+
+   Inside a directory ignored by Git, the program's version wins so concurrent builds
+   can update their output. ader checks the project's `.git/info/exclude` and the
+   `.gitignore` files along the path only on a possible conflict. It applies staged
+   `.gitignore` files last. A rule for a single file such as `.env` does not give the
+   program precedence.
+
+   `exec` returns the program's output and names skipped paths in `sandbox_hint`.
+   Other changes still apply. Only those count toward `applied_changes`. A sandboxed
+   MCP server uses its start time across exchanges and reports a skipped change as
+   an error of the call.
+
+   **Commit and rollback.** ader moves each remaining original aside into the private
+   directory and records each step in a journal. Any error
    rolls everything back. Only after the whole batch succeeded are the moved-aside originals
    deleted (failing to do that is reported, see the known limits, and never undoes the commit).
    Directory mode changes, including that of a write root itself, are journaled with the complete
@@ -534,6 +554,11 @@ body, so a host-side edit cannot interleave with staging and its apply step. The
 
 ## Known limits
 
+* The staged check uses a strictly newer `ctime`. It can miss edits in the same clock
+  tick, and clocks can differ between filesystems. It cannot detect that somebody
+  deleted a file that the program writes back. An editor can still write between the
+  final check and the rename. A move can leave both the edited source and the
+  program's copy at its destination. Landlock writes directly and has no staged check.
 * The network proxy needs bubblewrap: with entries in `allow.net`, `exec` is refused under the native backend and
   with `backend = "off"`. Its own limits are in [network.md](network.md#known-limits).
 * **Git discovery** stops at the project and the configured roots. A repository elsewhere on
