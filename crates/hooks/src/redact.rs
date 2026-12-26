@@ -401,18 +401,7 @@ fn js_number_text(value: f64) -> String {
     format!("{sign}{body}")
 }
 
-/// Whether a child process must not inherit the variable: it looks like a secret, or it is a
-/// provider endpoint or credential (the `ANTHROPIC_`, `OPENAI_` and `OPENROUTER_` families) or a
-/// proxy setting that ader's own connection uses.
-pub fn is_private_env_name(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    is_secret_name(name)
-        || upper == ader_credentials::FD_VAR
-        || ["ANTHROPIC_", "OPENAI_", "OPENROUTER_"].iter().any(|p| upper.starts_with(p))
-        || ["ALL_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"].contains(&upper.as_str())
-}
-
-pub use ader_credentials::is_secret_name;
+pub use ader_credentials::{is_private_env_name, is_secret_name};
 
 /// The values of the secret-looking variables among `vars`, each also in its whitespace-trimmed
 /// form: a key set with a trailing newline is sent trimmed, so the untrimmed value never matches.

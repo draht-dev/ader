@@ -231,6 +231,17 @@ pub fn is_secret_name(name: &str) -> bool {
     ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|word| upper.contains(word))
 }
 
+/// Whether a child process must not inherit the variable: it looks like a secret, or it is a
+/// provider endpoint or credential (the `ANTHROPIC_`, `OPENAI_` and `OPENROUTER_` families) or a
+/// proxy setting that ader's own connection uses.
+pub fn is_private_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    is_secret_name(name)
+        || upper == FD_VAR
+        || ["ANTHROPIC_", "OPENAI_", "OPENROUTER_"].iter().any(|p| upper.starts_with(p))
+        || ["ALL_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"].contains(&upper.as_str())
+}
+
 /// Every value text that comes from the provider has to be cleaned of, each also trimmed: the
 /// values of the credential variables and of the secret-looking ones, from the held handover and
 /// from the environment alike (a variable the handover supersedes is still in the environment, and
