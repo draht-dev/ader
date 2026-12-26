@@ -45,6 +45,8 @@ use conflict::{Check, Place, Theirs};
 
 /// Mode bits that survive: permissions and sticky, never set-id.
 const KEEP_MODE: u32 = 0o1777;
+/// Every mode bit, for what somebody else did and what is put back after a failure: set-id and sticky bits included.
+const ALL_MODE: u32 = 0o7777;
 /// Work between two looks at the clock: files and copied chunks.
 const TICK_EVERY: usize = 16;
 /// Size of one chunk when a file is copied; the clock is looked at between chunks.
@@ -245,7 +247,8 @@ pub fn collect(
 /// difference to the `live` one is somebody else's.
 fn new_mode(dir: &Path, live: &fs::Metadata, upper: &fs::Metadata, before: &Before) -> Option<u32> {
     let mode = upper.mode() & KEEP_MODE;
-    (live.mode() & KEEP_MODE != mode && before.listed.mode(dir) != Some(mode)).then_some(mode)
+    let kept = before.listed.mode(dir).is_some_and(|before| before & KEEP_MODE == mode);
+    (live.mode() & KEEP_MODE != mode && !kept).then_some(mode)
 }
 
 fn walk(
@@ -958,7 +961,7 @@ fn apply_with_sync(
         // so that the directory can be moved out again.
         final_modes.sort_by_key(|(p, ..)| std::cmp::Reverse(depth(p)));
         for (path, placed, mode) in &final_modes {
-            at(path, commit.chmod(path, placed, *mode))?;
+            at(path, commit.finish(path, placed, *mode))?;
         }
         Ok(())
     })();

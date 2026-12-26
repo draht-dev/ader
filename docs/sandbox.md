@@ -541,9 +541,10 @@ Links themselves are checked at apply. Mounting a link read-only would also cove
    **Commit and rollback.** ader moves each original aside into the private directory and
    records each step in a journal. Any error rolls everything back. If somebody else changed or
    removed the program's version after it was in place, it stays that way. The error then names
-   the directory that keeps the original. Only after the whole batch succeeded are the
-   moved-aside originals deleted (failing to do that is reported, see the known limits, and
-   never undoes the commit).
+   the directory that keeps the original. A directory comes back with its old permissions, also
+   if somebody gave the program's version others in that moment. Only after the whole batch
+   succeeded are the moved-aside originals deleted (failing to do that is reported, see the
+   known limits, and never undoes the commit).
    Directory mode changes, including that of a write root itself, are journaled with the complete
    original mode (set-id and sticky bits too) and come around the content: a directory that
    ends up read-only is made so after what is inside it is in place (deepest first), one that

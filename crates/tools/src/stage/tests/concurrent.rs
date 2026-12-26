@@ -322,10 +322,13 @@ fn undoing_the_commit_does_not_bring_back_what_somebody_else_removed() {
 
 #[test]
 fn a_directory_can_only_get_one_mode() {
-    for (theirs, conflict) in [(0o700, false), (0o750, true)] {
+    // The one from before and somebody else's, and whether the program's 700 is in conflict with it.
+    for (first, theirs, conflict) in
+        [(0o755, 0o700, false), (0o755, 0o750, true), (0o755, 0o2755, true), (0o2755, 0o2755, false)]
+    {
         let p = old(&["dir/x"]);
         let (live, upper) = (p.root.join("dir"), p.upper.join("dir"));
-        chmod(&live, 0o755);
+        chmod(&live, first);
         let before = now(&p);
         fs::create_dir(&upper).unwrap();
         chmod(&upper, 0o700);
@@ -333,19 +336,39 @@ fn a_directory_can_only_get_one_mode() {
         chmod(&live, theirs);
         let done = apply(&found, &p.homes(), &before, &alive);
         assert_eq!(done.is_err_and(|e| e.theirs == [(live.clone(), "changed".to_owned())]), conflict);
-        assert_eq!(mode_of(&live), theirs);
+        assert_eq!(mode_of(&live), if conflict { theirs } else { 0o700 });
     }
+}
+
+#[test]
+fn the_set_group_id_bit_of_somebody_else_is_not_lost() {
+    // The program wrote the same text, and left the directory as it was.
+    let p = old(&["dir/file"]);
+    let (dir, file) = (p.root.join("dir"), p.root.join("dir/file"));
+    chmod(&file, 0o755);
+    chmod(&dir, 0o2755);
+    put(&p.upper.join("dir/file"), "old");
+    chmod(&p.upper.join("dir/file"), 0o755);
+    chmod(&p.upper.join("dir"), 0o2755);
+    let before = now(&p);
+    chmod(&dir, 0o750);
+    assert_eq!(apply(&changes(&p, &before), &p.homes(), &before, &alive).unwrap().count, 1);
+    assert_eq!(mode_of(&dir), 0o750);
+
+    let before = now(&p);
+    chmod(&file, 0o2755);
+    let error = apply(&changes(&p, &before), &p.homes(), &before, &alive).unwrap_err();
+    assert_eq!((error.theirs, mode_of(&file)), (vec![(file, "changed".to_owned())], 0o2755));
 }
 
 #[test]
 fn a_mode_set_by_somebody_else_during_the_commit_stays() {
     // What the program did to a directory, whose mode somebody else sets after the first file is in place, and
     // whether that is in the way of the program.
-    for (new, mode, conflict) in [(false, 0o777, false), (false, 0o555, true), (true, 0o755, true)] {
+    for (mode, conflict) in [(0o777, false), (0o555, true)] {
         let p = old(&["a/x", "dir/file", "z/end"]);
-        let dir = p.root.join(if new { "a/new" } else { "dir" });
-        let upper = p.upper.join(if new { "a/new" } else { "dir" });
-        fs::create_dir_all(&upper).unwrap();
+        let (dir, upper) = (p.root.join("dir"), p.upper.join("dir"));
+        fs::create_dir(&upper).unwrap();
         chmod(&upper, mode);
         let error = during_the_commit(&p, || {
             chmod(&dir, 0o750);
@@ -358,9 +381,30 @@ fn a_mode_set_by_somebody_else_during_the_commit_stays() {
         assert!(error.restored && error.began, "{error:?}");
         let place = if conflict { dir.clone() } else { p.root.join("z/end") };
         assert_eq!(error.theirs, [(place, "changed".to_owned())]);
-        // The new directory went away with the changes of the program.
-        assert_eq!(fs::metadata(&dir).ok().map(|_| mode_of(&dir)), (!new).then_some(0o750));
+        assert_eq!(mode_of(&dir), 0o750);
     }
+}
+
+#[test]
+fn what_somebody_else_does_with_a_new_directory_during_the_commit_stays() {
+    let p = old(&["a/x", "a/swapped/file", "z/end"]);
+    let made = ["a/closed", "a/gone", "a/kept", "a/swapped"];
+    made.iter().for_each(|dir| put(&p.upper.join(dir).join("file"), "program"));
+    if !mark(&p.upper.join("a/swapped"), "opaque", b"y") {
+        return eprintln!("SKIPPED: no user xattrs here");
+    }
+    let at = |path: &str| p.root.join(path);
+    let done = during_the_commit(&p, || {
+        chmod(&at("a/closed"), 0o750);
+        fs::remove_dir_all(at("a/gone")).unwrap();
+        fs::rename(at("a/swapped"), at("a/moved")).unwrap();
+        fs::create_dir(at("a/swapped")).unwrap();
+    });
+    assert_eq!(done.unwrap().count, 6);
+    assert_eq!(mode_of(&at("a/closed")), 0o750);
+    assert_eq!(mode_of(&at("a/kept")), mode_of(&p.upper.join("a/kept")));
+    assert_eq!(["a/closed", "a/kept", "a/moved"].map(|dir| read(&at(dir).join("file"))), ["program"; 3]);
+    assert!(!at("a/gone").exists() && count_files(&at("a/swapped")) == 0);
 }
 
 #[test]
