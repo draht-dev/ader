@@ -11,10 +11,11 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+ader-credentials.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml_edit = "0.25.21"
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 unicode-normalization = "0.1"
 
 [dev-dependencies]

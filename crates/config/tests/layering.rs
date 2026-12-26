@@ -207,7 +207,7 @@ const FREE: &[(&str, &str, &str)] = &[
 ];
 
 /// Keys no project file may set; they have their own tests below.
-const GLOBAL_ONLY: &[&str] = &["sandbox.bwrap_path"];
+const GLOBAL_ONLY: &[&str] = &["sandbox.bwrap_path", "sandbox.env", "sandbox.read"];
 
 /// Lists a project can only add to, so nothing it sets is an error; tested in tests/deny.rs.
 const UNION: &[&str] = &["hooks.deny"];
