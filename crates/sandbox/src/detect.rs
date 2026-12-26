@@ -26,12 +26,15 @@ const BWRAP_LOCATIONS: &[&str] = &[
 pub fn confine(spec: &Spec) -> Result<(), String> {
     set_no_new_privs(true).map_err(|e| format!("cannot set no_new_privs: {e}"))?;
     let unix = if spec.backend == Backend::Landlock {
+        if spec.net != Net::None {
+            return Err("Landlock cannot limit the hosts a program connects to".into());
+        }
         native::unix_sockets(native::restrict(spec)?)
     } else {
         // Inside bubblewrap only what is mounted can be reached.
         UnixSockets::Allowed
     };
-    seccomp::apply(spec.net, unix)
+    seccomp::apply(&spec.net, unix)
 }
 
 /// The probe roles: what the process can do to itself on this machine.
@@ -40,11 +43,11 @@ pub fn probe(kind: &str) -> Result<(), String> {
         "landlock" => {
             native::supported()?;
             set_no_new_privs(true).map_err(|e| e.to_string())?;
-            seccomp::apply(Net::None, UnixSockets::Allowed)
+            seccomp::apply(&Net::None, UnixSockets::Allowed)
         }
         "seccomp" => {
             set_no_new_privs(true).map_err(|e| e.to_string())?;
-            seccomp::apply(Net::None, UnixSockets::Allowed)
+            seccomp::apply(&Net::None, UnixSockets::Allowed)
         }
         other => Err(format!("unknown probe `{other}`")),
     }

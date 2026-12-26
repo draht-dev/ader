@@ -23,6 +23,8 @@ mod detect;
 #[cfg(target_os = "linux")]
 mod native;
 #[cfg(target_os = "linux")]
+mod net;
+#[cfg(target_os = "linux")]
 mod procs;
 #[cfg(target_os = "linux")]
 mod seccomp;
@@ -32,12 +34,14 @@ mod supervisor;
 
 #[cfg(target_os = "linux")]
 pub use detect::{detect_bwrap, detect_landlock, find_bwrap, validate_bwrap};
+#[cfg(target_os = "linux")]
+pub use net::Handoff;
 pub use spec::{Backend, Net, Os, Overlay, Spec};
 
 #[cfg(not(target_os = "linux"))]
 mod unsupported;
 #[cfg(not(target_os = "linux"))]
-pub use unsupported::{detect_bwrap, detect_landlock, find_bwrap, validate_bwrap};
+pub use unsupported::{detect_bwrap, detect_landlock, find_bwrap, validate_bwrap, Handoff};
 
 use std::process::ExitCode;
 
@@ -56,6 +60,9 @@ const PROBE_OK: &str = "ader-sandbox-probe: ok";
 /// [`SETUP_EXIT`] and starts its stderr like this into an error, not a program result.
 pub const SETUP_FAILED: &str = "ader-sandbox:";
 pub const SETUP_EXIT: u8 = 125;
+/// Where a program with [`Net::Proxy`] finds ader's proxy. The port can be fixed: the program's network
+/// namespace is its own.
+pub const PROXY_ADDR: &str = "127.0.0.1:3128";
 /// File next to the job description in which the supervisor records why a call failed, apart
 /// from the program's own stderr: after the program wrote to stderr, a marker there proves nothing.
 pub const STATUS_FILE: &str = "status";
@@ -142,6 +149,11 @@ where
                 Ok(spec) => spec,
                 Err(e) => return Some(fail(&e)),
             };
+            if let Net::Proxy { .. } = spec.net {
+                if let Err(e) = net::hand_over() {
+                    return Some(fail(&e));
+                }
+            }
             if let Err(e) = detect::confine(&spec) {
                 return Some(fail(&e));
             }
