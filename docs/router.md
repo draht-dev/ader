@@ -171,10 +171,12 @@ not have the whole request.
 
 It never holds text of the task, a file, an answer or an error, and credentials are masked as everywhere.
 
-The file is kept across runs and ader never shortens it. One run writes at most 1 MiB; after that comes a line with
-`"type":"log_full"` and a warning. It is written with the care of the audit log: a regular file, made with mode 0600, on
-the project's own file system, never through a link. It is best effort: if it cannot be written, one warning says so and
-the task goes on. `--no-session` writes none.
+The file is kept across runs and ader never shortens it. One run writes at most 1 MiB, ending with a
+`"type":"log_full"` line and a warning if it reaches the limit. `--no-session` writes none.
+
+The cost log gets the same [checks as the audit log](security.md#local-files) before each line. A second hard link
+stops cost logging for the task. If group or other permissions are set and ader cannot reset the file
+to mode `0600`, logging continues. In either case ader warns once and the task goes on.
 
 ## Limits
 

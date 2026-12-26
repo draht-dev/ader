@@ -171,6 +171,17 @@ Files inside readable roots can be read by tools.
 | `.ader/code-seen.json` | Names, hashes and times of the sources that `tools.code.*` read. Only in projects with a [code graph](code.md). |
 | `.ader/tmp/` | Temporary output too large to return inline and staging work files. Scripts can read regular, single-link spill files even with restricted `allow.read`. Task output cleanup can leave files after a crash or a reported cleanup failure. |
 
-Session and audit logging are best effort. A warning about a failed log does not
-stop a task. Disabling either log leaves the other independent. Hosts that capture
+Before each line in `.ader/audit.jsonl` or `.ader/costs.jsonl`, ader checks the open file.
+It must be a regular file on the project's file system. ader refuses symlinks. If the file
+has more than one hard link, ader leaves its contents and permissions alone, warns once
+and turns off that log for the rest of the task.
+
+ader creates both logs with mode `0600`. If group or other permissions are set, ader tries
+to set mode `0600` and checks the result before writing. If the change fails or has no
+effect, ader warns once per log per task and keeps writing. Other users may then have
+access to the log. These checks do not lock the file against a concurrent change between
+the check and the write.
+
+Logging is best effort. A warning about a failed log does not
+stop a task. The audit log is independent of session logging. Hosts that capture
 [JSON or RPC events](events.md) also control their own copies.
