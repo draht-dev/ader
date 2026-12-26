@@ -32,7 +32,6 @@ pub fn global_config_file(var: impl Fn(&str) -> Option<OsString>) -> Result<Opti
                         .to_owned(),
                 loosens: false,
                 global_lookup: false,
-                pattern: false,
             });
         }
         return Ok(Some(dir.join(FILE_NAME)));
@@ -56,7 +55,6 @@ pub(crate) fn check_project(project: &Layer, project_path: &Path) -> Result<(), 
                 .to_owned(),
             loosens: true,
             global_lookup: false,
-            pattern: false,
         }),
     }
 }
@@ -179,7 +177,6 @@ impl Merge<'_> {
                         ),
                         loosens: true,
                         global_lookup: false,
-                        pattern: false,
                     })
                 }
             },
@@ -260,7 +257,6 @@ pub(crate) fn check_lookup(file: &Path) -> Result<(), ConfigError> {
         message,
         loosens: false,
         global_lookup: true,
-        pattern: false,
     };
     let names = |path: &Path, from_link: bool| -> VecDeque<(OsString, bool)> {
         path.components()

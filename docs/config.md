@@ -40,7 +40,7 @@ file, and one that neither file sets keeps its default. Defaults are not rules.
 
 | Field | Rule | Project may |
 |---|---|---|
-| `allow.read` | allowlist | list only paths inside one of the global entries (`.` covers all; `src` covers `src` and `src/a`, not `src2`); `[]` is always allowed. In both files an entry is a path, not a pattern: a `*` in it is an error (exit 2) |
+| `allow.read` | allowlist | list only paths inside one of the global entries (`.` covers all; `src` covers `src` and `src/a`, not `src2`); `[]` is always allowed. In both files an entry is a path, not a pattern: a `*` in it is an error |
 | `allow.write` | allowlist | same as `allow.read` |
 | `allow.exec` | allowlist | list only programs the global list has; `[]` is always allowed |
 | `budget.max_file_kb` | limit | set a value at most the global one (the minimum wins) |
