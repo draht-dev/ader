@@ -172,4 +172,5 @@ you trust, since that source also supplies the manifest.
 - `ADER_INSTALL_DIR` defaults to `$HOME/.local/bin`. No sudo is used.
 - `ADER_RELEASE_BASE_URL` overrides the download directory. It must start with
   `https://` (redirects must stay on HTTPS) or `file://`. See the
-  [download example](../README.md#install) for authenticated access.
+  [local installation steps](../README.md#install) and the
+  [GitHub CLI download example](#rehearse-and-publish-a-prerelease) for authenticated access.
