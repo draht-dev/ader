@@ -157,7 +157,9 @@ fn run(
         // The terminal left the cursor behind its `^C`.
         say("");
     } else if cut {
-        say("ader: the answer was complete, but Ctrl+C came before stdout had taken all of it");
+        say(
+            "ader: the answer was complete, but its output was interrupted before stdout had taken all of it",
+        );
     }
     if let Some(error) = &report.error {
         say(format_args!("ader: {error}"));
