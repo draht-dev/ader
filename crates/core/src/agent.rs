@@ -260,6 +260,17 @@ impl Agent {
         self
     }
 
+    // A citation's readable fields can be masked. Only its encrypted index must survive replay unchanged.
+    fn citation_indices(block: &Value) -> impl Iterator<Item = &Value> {
+        block
+            .get("citations")
+            .filter(|_| block["type"] == "text")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|citation| citation.get("encrypted_index"))
+    }
+
     /// Whether a block that the provider sent opaque (thinking, reasoning, extra content, also on a call) holds a
     /// configured credential.
     fn opaque_secret(&self, blocks: &[Value]) -> bool {
@@ -283,6 +294,7 @@ impl Agent {
                 )
             ) && holds(block)
                 || (kind == Some("tool_use") && block.get("extra_content").is_some_and(holds))
+                || Self::citation_indices(block).any(holds)
         })
     }
 
@@ -349,6 +361,8 @@ impl Agent {
                                 signed_secret |= value(block) != *block;
                                 return block.clone();
                             }
+                            signed_secret |=
+                                Self::citation_indices(block).any(|index| value(index) != *index);
                             let mut masked = value(block);
                             if kind == Some("tool_use") {
                                 // A provider's opaque companion of a call (a signature) goes back verbatim.
