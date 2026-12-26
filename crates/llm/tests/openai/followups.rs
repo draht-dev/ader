@@ -39,3 +39,17 @@ fn an_indexed_call_can_stream_the_offered_name_in_pieces() {
         assert!(run(&one_stream(events).client(), &request()).0.is_err());
     }
 }
+
+#[test]
+fn a_whole_scalar_does_not_absorb_the_next_keyless_call() {
+    for scalar in ["true", "false", "null", "-3.1e+2", "0"] {
+        let events = vec![
+            fragment_of(None, Some("codemode"), scalar),
+            fragment_of(None, Some("codemode"), r#"{"code":"42"}"#),
+            chunk(json!({}), Some("stop")),
+        ];
+        let r = run(&one_stream(events).client(), &request()).0.unwrap();
+        assert_eq!(r.tool_uses.len(), 2, "{scalar}");
+        assert!(r.tool_uses.iter().all(|call| call.invalid.is_some()));
+    }
+}
