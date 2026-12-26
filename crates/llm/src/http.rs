@@ -518,7 +518,7 @@ pub(crate) fn with_retries(
                     (None, _) => true,
                 };
                 if !affordable {
-                    return Err(f.error.with_earlier(earlier));
+                    return Err(f.error.after(tries + 1).with_earlier(earlier));
                 }
                 let wait = match f.retry_after {
                     Some(d) => d.min(MAX_RETRY_WAIT),
@@ -530,7 +530,7 @@ pub(crate) fn with_retries(
                 earlier.extend(own);
                 sleep(wait, cancel).map_err(|e| e.with_earlier(std::mem::take(&mut earlier)))?;
             }
-            Err(f) => return Err(f.error.with_earlier(earlier)),
+            Err(f) => return Err(f.error.after(tries + 1).with_earlier(earlier)),
         }
     }
 }
@@ -609,6 +609,15 @@ pub(crate) fn redact_secrets(text: &str, secrets: &[String]) -> String {
     }
     out.push_str(&text[pos..]);
     out
+}
+
+/// The path of a base URL can be a credential, and a server can name the path of the request in an error: the whole
+/// path, and each part that looks like one. `v1` and the like stay.
+pub(crate) fn path_forms(base: &str) -> Vec<String> {
+    let path = base.split_once("://").and_then(|(_, rest)| rest.split_once('/')).map_or("", |(_, path)| path);
+    let path = path.trim_matches('/');
+    let parts = path.split('/').filter(|part| part.bytes().any(|b| b.is_ascii_digit()));
+    parts.chain([path]).filter(|part| part.len() >= 8).map(str::to_owned).collect()
 }
 
 /// The values to remove from errors for a credential as the environment held it.

@@ -302,7 +302,7 @@ mod tests {
         let yes = [
             LlmError::Network("n".into()),
             LlmError::Overloaded { status: 529 },
-            LlmError::RateLimited { retry_after: None },
+            LlmError::RateLimited { retry_after: None, message: "m".into() },
             LlmError::MissingCredentials,
             LlmError::NotConfigured("n".into()),
             api(404),

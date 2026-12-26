@@ -82,7 +82,7 @@ pub(crate) fn select(
         }
         other => {
             return Err(LlmError::NotConfigured(format!(
-                "unknown provider `{other}` in `{model_use}`; available: anthropic, openai, openrouter, openai-compat"
+                "unknown provider `{other}`; available: anthropic, openai, openrouter, openai-compat"
             )))
         }
     })

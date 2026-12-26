@@ -567,7 +567,7 @@ fn max_tokens_without_tools_is_a_normal_response() {
 fn unauthorized_is_not_retried() {
     let mock = Mock::start(vec![Reply::error(401, "authentication_error", "invalid x-api-key")]);
     let r = run(&mock.client(api_key()), &request()).0;
-    assert_eq!(r, Err(LlmError::Auth("invalid x-api-key".into())));
+    assert_eq!(r, Err(LlmError::Auth("invalid x-api-key; check the key in ANTHROPIC_API_KEY".into())));
     assert_eq!(mock.requests(), 1);
 }
 
@@ -591,7 +591,8 @@ fn rate_limit_gives_up_after_two_retries() {
         (0..3).map(|_| Reply::error(429, "rate_limit_error", "no").with_header("retry-after", "0")).collect();
     let mock = Mock::start(replies);
     let r = run(&mock.client(api_key()), &request()).0;
-    assert_eq!(r, Err(LlmError::RateLimited { retry_after: Some(Duration::ZERO) }));
+    let message = "no (3 attempts)".to_owned();
+    assert_eq!(r, Err(LlmError::RateLimited { retry_after: Some(Duration::ZERO), message }));
     assert_eq!(mock.requests(), 3);
 }
 

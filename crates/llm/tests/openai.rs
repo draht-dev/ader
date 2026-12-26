@@ -539,8 +539,8 @@ fn http_errors_are_typed() {
             e
         })
         .collect();
-    assert_eq!(got[0], LlmError::Auth("bad key".into()));
-    assert_eq!(got[1], LlmError::Auth("no".into()));
+    assert!(matches!(&got[0], LlmError::Auth(m) if m.starts_with("bad key")));
+    assert!(matches!(&got[1], LlmError::Auth(m) if m.starts_with("no")));
     assert_eq!(got[2], LlmError::InvalidRequest("bad".into()));
     assert_eq!(got[3], LlmError::InvalidRequest("bad".into()));
     assert!(matches!(&got[4], LlmError::Api { status: 404, message, .. } if message == "no such model"));
@@ -635,7 +635,8 @@ fn rate_limit_gives_up_after_two_retries() {
         .collect();
     let mock = Mock::start(replies);
     let r = run(&mock.client(), &request()).0;
-    assert_eq!(r, Err(LlmError::RateLimited { retry_after: Some(Duration::ZERO) }));
+    let message = "no (3 attempts)".to_owned();
+    assert_eq!(r, Err(LlmError::RateLimited { retry_after: Some(Duration::ZERO), message }));
     assert_eq!(mock.requests(), 3);
 }
 
@@ -1994,7 +1995,8 @@ fn a_plain_text_error_body_of_exactly_the_capture_limit_is_whole() {
 #[test]
 fn overload_and_rate_limit_diagnostics_keep_their_status() {
     assert_eq!(LlmError::Overloaded { status: 503 }.to_string(), "API overloaded (HTTP 503)");
-    assert!(LlmError::RateLimited { retry_after: None }.to_string().contains("HTTP 429"));
+    let limited = LlmError::RateLimited { retry_after: None, message: "slow down".into() };
+    assert!(limited.to_string().contains("HTTP 429"));
 }
 
 #[test]
