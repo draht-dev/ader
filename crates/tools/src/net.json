@@ -1,6 +1,6 @@
 {
   "net.fetch": [{
-    "description": "HTTP(S) request to a host in allow.net, redirects followed (at most 10, each checked). Text bodies only; any HTTP status is a result, not an error. headers: lower-case names, repeated ones joined by \", \". Throws Violation (allow.net, credential, net.body), and an error for a failed connection or a body that is incomplete, compressed or not UTF-8. If truncated, omitted_bytes and full_output give the cut size and project-relative path to read with tools.fs.read({ path, offset, length }). length_unknown: the server did not say how long the body is, so a cut-off one cannot be told.",
+    "description": "HTTP(S) request to a host in allow.net, redirects followed (at most 10, each checked; url: where they led). Text bodies only; any HTTP status is a result, not an error. headers: lower-case names, repeated ones joined by \", \". Throws Violation (allow.net, credential, net.body, net.full_output), and an error for a failed connection or a body that is incomplete, compressed or not UTF-8. If truncated, omitted_bytes and full_output give the cut size and project-relative path to read with tools.fs.read({ path, offset, length }). length_unknown: the server did not say how long the body is, so a cut-off one cannot be told.",
     "inputSchema": {
       "properties": {
         "url": { "type": "string" },

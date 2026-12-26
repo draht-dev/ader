@@ -50,6 +50,7 @@ use crate::discovery::fit_answer;
 use crate::exec::{ExecEnv, Program};
 use crate::fs::FileLimit;
 use crate::net::{Net, Record};
+use crate::net_fetch::Keep;
 use crate::paths::Sandbox;
 use crate::sandbox::SandboxRuntime;
 
@@ -133,7 +134,6 @@ const MAX_LISTED: usize = 20;
 /// `stdout` and `stderr` are cut separately; stderr's keys carry a `stderr_` prefix.
 const EXEC_TRUNCATE: [TruncateField<'static>; 2] =
     [TruncateField { field: "stdout", prefix: "" }, TruncateField { field: "stderr", prefix: "stderr_" }];
-const FETCH_TRUNCATE: [TruncateField<'static>; 1] = [TruncateField { field: "body", prefix: "" }];
 
 pub struct ToolHost {
     sandbox: Sandbox,
@@ -660,10 +660,14 @@ impl ToolHost {
             "net.fetch" => self.run(
                 ctx,
                 function,
-                &Call { function, log_args: net_fetch::log_args(&args), truncate: &FETCH_TRUNCATE },
+                // The function cuts its result itself: a body that cannot be kept whole is an error.
+                &Call { function, log_args: net_fetch::log_args(&args), truncate: &[] },
                 || net_fetch::policy(&self.net, &args),
                 |_| Ok(()),
-                |r| net_fetch::body(r, &self.net, &record, ctx),
+                |r| {
+                    let keep = Keep { max_bytes: self.pipeline.truncate_bytes(), files: self.spills() };
+                    net_fetch::body(r, &self.net, &keep, &record, ctx)
+                },
             ),
             "exec" => {
                 let env = ExecEnv {

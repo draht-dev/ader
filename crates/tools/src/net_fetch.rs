@@ -1,12 +1,12 @@
 //! `net.fetch`: one HTTP request to a host in `allow.net`.
 
-use std::io::Read;
+use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
 use ader_engine::{CallContext, HostError};
-use ader_hooks::{Violation, ViolationKind};
+use ader_hooks::{truncate_field_until, TaskSpills, Violation, ViolationKind};
 use serde_json::{json, Map, Value};
 use ureq::config::Config;
 use ureq::http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, Uri};
@@ -59,6 +59,13 @@ pub fn log_args(args: &Value) -> Value {
         out.insert("port".into(), target.port.into());
     }
     Value::Object(out)
+}
+
+/// Where a body goes that is too long for the result.
+pub struct Keep<'a> {
+    /// `hooks.truncate_kb` in bytes.
+    pub max_bytes: usize,
+    pub files: &'a TaskSpills,
 }
 
 pub struct FetchReq {
@@ -134,6 +141,7 @@ fn check(net: &Net, req: &FetchReq) -> Result<(), Violation> {
 pub fn body(
     mut req: FetchReq,
     net: &Net,
+    keep: &Keep<'_>,
     record: &dyn Fn(Record),
     ctx: &CallContext<'_>,
 ) -> Result<Value, HostError> {
@@ -149,11 +157,24 @@ pub fn body(
         record(line);
         let answer = answer?;
         match answer.location {
-            None => return result(&req, answer),
+            None => return result(&req, answer, net, keep, ctx),
             Some(location) => redirect(&mut req, answer.status, &location)?,
         }
     }
     Err(HostError::new(format!("net.fetch: more than {MAX_REDIRECTS} redirects")))
+}
+
+fn is_over(ctx: &CallContext<'_>) -> bool {
+    ctx.is_cancelled() || Instant::now() >= ctx.deadline
+}
+
+/// The error of a call that ended first.
+fn over(ctx: &CallContext<'_>, at: &str) -> HostError {
+    HostError::new(if ctx.is_cancelled() {
+        "net.fetch: cancelled".to_owned()
+    } else {
+        format!("net.fetch: the script's time limit passed at `{at}`")
+    })
 }
 
 struct Answer {
@@ -167,12 +188,11 @@ struct Answer {
 fn send(req: &FetchReq, net: &Net, ctx: &CallContext<'_>, line: &mut Record) -> Result<Answer, HostError> {
     let Target { host, port, .. } = &req.target;
     let at = authority(host, *port);
-    let stopped = || ctx.is_cancelled() || Instant::now() >= ctx.deadline;
+    let stopped = || is_over(ctx);
     let failed = |e: NetError| match e {
         NetError::Refused(violation) => violation.into(),
         NetError::Failed(why) => HostError::new(format!("net.fetch: {why}")),
-        NetError::Stopped if ctx.is_cancelled() => HostError::new("net.fetch: cancelled"),
-        NetError::Stopped => HostError::new(format!("net.fetch: the script's time limit passed at `{at}`")),
+        NetError::Stopped => over(ctx, &at),
     };
     check(net, req)?;
     let (resolver, name) = (net.clone(), host.clone());
@@ -317,15 +337,21 @@ fn redirect(req: &mut FetchReq, status: u16, location: &[u8]) -> Result<(), Host
     Ok(())
 }
 
-fn result(req: &FetchReq, answer: Answer) -> Result<Value, HostError> {
+fn result(
+    req: &FetchReq,
+    answer: Answer,
+    net: &Net,
+    keep: &Keep<'_>,
+    ctx: &CallContext<'_>,
+) -> Result<Value, HostError> {
     let Answer { status, headers, body, .. } = answer;
-    let unreadable = |what: String| {
-        let mut e = HostError::new(format!(
-            "net.fetch: `{}` answered {status} with a body that {what}",
-            authority(&req.target.host, req.target.port)
-        ));
+    let at = authority(&req.target.host, req.target.port);
+    let with_status = |mut e: HostError| {
         e.fields.insert("status".into(), status.into());
         e
+    };
+    let unreadable = |what: String| {
+        with_status(HostError::new(format!("net.fetch: `{at}` answered {status} with a body that {what}")))
     };
     let encodings = headers.get_all(header::CONTENT_ENCODING);
     if !body.is_empty() && encodings.iter().any(|e| !e.as_bytes().eq_ignore_ascii_case(b"identity")) {
@@ -352,10 +378,40 @@ fn result(req: &FetchReq, answer: Answer) -> Result<Value, HostError> {
         shown.insert(name.as_str().to_owned(), values.collect::<Vec<_>>().join(", ").into());
     }
     out.insert("status".into(), json!(status));
+    // Of the last request: where the redirects led.
+    out.insert("url".into(), req.target.to_string().into());
     out.insert("headers".into(), Value::Object(shown));
+    // Masked before it is cut, so that no part of a secret stays at the cut.
+    let body = net.redactor().redact_str(&body).into_owned();
+    let size = body.len();
     out.insert("body".into(), body.into());
     out.insert("truncated".into(), false.into());
-    Ok(Value::Object(out))
+    let mut out = Value::Object(out);
+    truncate_field_until(&mut out, "body", "", keep.max_bytes, keep.files, &|| is_over(ctx)).map_err(
+        |e| {
+            with_status(match e.kind() {
+                io::ErrorKind::Interrupted => over(ctx, &at),
+                _ => HostError::new(format!("net.fetch: could not save the full body: {e}")),
+            })
+        },
+    )?;
+    if out["truncated"] == true && out.get("full_output").is_none() {
+        let refused = Violation {
+            kind: ViolationKind::Budget,
+            rule: "net.full_output".into(),
+            limit: Some(keep.max_bytes as u64),
+            used: Some(size as u64),
+            message: format!(
+                "`{at}` answered {status} with a body of {size} bytes, which is too long for a result, and this \
+                 task's space for full results is used up"
+            ),
+            hint: "Fetch less: a `range` header, a page or a filter, if the server has one. The user can raise \
+                   `truncate_kb` under [hooks], so that longer bodies fit in a result."
+                .into(),
+        };
+        return Err(with_status(refused.into()));
+    }
+    Ok(out)
 }
 
 /// The addresses that were checked, whatever the name stands for by now.

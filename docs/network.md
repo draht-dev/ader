@@ -40,7 +40,7 @@ const r = await tools.net.fetch({ url: "https://docs.rs/ureq/latest/ureq/" });
 return [r.status, r.headers["content-type"], r.body.length];
 ```
 
-`{ url, method?, headers?, body? }` returns `{ status, headers, body, truncated }`. The function is
+`{ url, method?, headers?, body? }` returns `{ status, url, headers, body, truncated }`. The function is
 declared to the model only when `allow.net` has an entry.
 
 * `http` and `https` URLs. Methods `GET` (default), `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`.
@@ -51,7 +51,10 @@ declared to the model only when `allow.net` has an entry.
   told: a server that announces no length ends its body by closing the connection, so a cut-off body
   looks like a whole one. The result then has `length_unknown: true`.
 * A body above `hooks.truncate_kb` is cut as the output of `exec` is: `truncated: true`, `omitted_bytes`
-  and `full_output`, the project-relative path of the whole text.
+  and `full_output`, the project-relative path of the whole text. All results of a task that are kept this way
+  share 256 MiB. When a body no longer fits there, the call fails (`net.full_output`) instead of
+  returning only its start.
+* `url` is the address that answered: the one that was asked for, or where the redirects led.
 * At most 10 redirects are followed. Each hop is a new request with all the checks below. `authorization` and
   `cookie` are not sent on to another scheme, host or port.
 * Headers that belong to the connection (`host`, `content-length`, `connection`, `accept-encoding`, `proxy-*`
@@ -68,6 +71,7 @@ A refusal is a `Violation` that names the rule and the host:
 | `allow.net` | The name is listed but resolves to an address that is not public (loopback, private, link-local, shared, multicast, documentation, also when wrapped in IPv6) and that address is not itself listed for the port. One such address among several is enough. The connection is made to the addresses that were checked, never to the name again. |
 | `credential` | The URL (host included), a header or the body contains one of ader's credentials (every value it masks in its output), as it is, percent-encoded or in a Base64 `Basic` header. Nothing is sent. |
 | `net.body` (kind `budget`) | The body is larger than 32 MiB. |
+| `net.full_output` (kind `budget`) | The body is too long for a result and the task's space for full results is used up. The request was made: `status` is that of the answer. A larger `hooks.truncate_kb` lets longer bodies fit in a result. |
 
 To reach a development server by name, list both: `net = ["localhost:3000", "127.0.0.1:3000", "[::1]:3000"]`.
 

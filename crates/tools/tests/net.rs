@@ -149,6 +149,7 @@ fn a_request_reaches_listed_hosts_only() {
         "{r}"
     );
     assert_eq!(r["headers"]["content-length"], "5");
+    assert_eq!(r["url"], listed.url("/a?b=c"));
     assert!(listed.seen()[0].starts_with("GET /a?b=c HTTP/1.1\r\n"), "{:?}", listed.seen());
 
     assert_refused(&p.get(&other.url("/")).unwrap_err(), "allow.net", &other.rule());
@@ -220,13 +221,13 @@ fn every_redirect_is_checked_again() {
     // Same host: relative, and the credentials of the script go along. Another host: they do not.
     let headers = json!({"authorization": "Bearer mine", "cookie": "a=b", "x-other": "1"});
     let r = p.fetch(json!({"url": first.url("/here"), "headers": headers})).unwrap();
-    assert_eq!(r["body"], "there");
+    assert_eq!((&r["body"], &r["url"]), (&json!("there"), &json!(first.url("/there?q"))));
     let last = first.seen().pop().unwrap();
     assert!(last.starts_with("GET /there?q ") && last.contains("Bearer mine"), "{last}");
     let r = p
         .fetch(json!({"url": first.url("/goal"), "method": "POST", "body": "data", "headers": headers}))
         .unwrap();
-    assert_eq!(r["body"], "goal");
+    assert_eq!((&r["body"], &r["url"]), (&json!("goal"), &json!(goal.url("/y"))));
     let last = goal.seen().pop().unwrap();
     assert!(
         last.starts_with("POST /y ") && last.ends_with("\r\n\r\ndata") && last.contains("x-other: 1"),
@@ -306,6 +307,46 @@ fn a_large_body_is_cut_like_the_output_of_exec() {
     assert_eq!(kept.len() + r["omitted_bytes"].as_u64().unwrap() as usize, text.len());
     let full = fs::read_to_string(p.dir.path().join(r["full_output"].as_str().unwrap())).unwrap();
     assert!(full == text && text.starts_with(kept));
+}
+
+/// The files for whole results share a limit. A body that has no room there and is too long for the result is
+/// not handed over as if it could still be read.
+#[test]
+fn a_body_that_can_be_kept_nowhere_is_an_error() {
+    let text: &'static str = Box::leak("0123456789abcdef\n".repeat(65_536).into_boxed_str());
+    let server =
+        Server::start(move |request| ok(if request.starts_with("GET /small") { "small" } else { text }));
+    let mut p = project(&[server.rule()]);
+    p.host = p.host.with_spill_budget(text.len() as u64 + 1000);
+    let r = p.get(&server.url("/")).unwrap();
+    assert!(r["truncated"] == true && r["full_output"].is_string(), "{r}");
+    let e = p.get(&server.url("/")).unwrap_err();
+    assert_eq!(
+        (e.name.as_str(), &e.fields["kind"], &e.fields["used"], &e.fields["status"]),
+        ("Violation", &json!("budget"), &json!(text.len()), &json!(200)),
+        "{e:?}"
+    );
+    assert!(e.fields["hint"].as_str().unwrap().contains("truncate_kb"), "{e:?}");
+    // What fits in the result needs no file.
+    assert_eq!(p.get(&server.url("/small")).unwrap()["body"], "small");
+    let calls: Vec<_> = p.audit().into_iter().filter(|l| l["function"] == "net.fetch").collect();
+    let outcomes: Vec<_> = calls.iter().map(|l| l["outcome"].as_str().unwrap()).collect();
+    assert_eq!(outcomes, ["ok", "violation", "ok"]);
+}
+
+/// A part of a secret must not stay behind where the body is cut.
+#[test]
+fn a_body_is_masked_before_it_is_cut() {
+    let key = "sk-test-0123456789abcdef";
+    let limit = 256 * 1024;
+    let text = format!("{}{key}{}", "x".repeat(limit - 10), "y".repeat(100));
+    let server = Server::start(move |_| ok(&text));
+    let p = project_with(&[server.rule()], Redactor::new([key.to_owned()]));
+    let r = p.get(&server.url("/")).unwrap();
+    let full = fs::read_to_string(p.dir.path().join(r["full_output"].as_str().unwrap())).unwrap();
+    for text in [r["body"].as_str().unwrap(), &full] {
+        assert!(text.contains("x[redacted") && !text.contains("sk-test"), "{}", &text[limit - 20..]);
+    }
 }
 
 #[test]
