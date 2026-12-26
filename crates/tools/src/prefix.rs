@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::catalog::ToolCatalog;
+use crate::catalog::{Source, ToolCatalog};
 use crate::render::{signature, Detail};
 
 const CHARS_PER_TOKEN: usize = 4;
@@ -38,7 +38,9 @@ impl Node<'_> {
 impl ToolCatalog {
     /// Runtime types, an index of the tools without a declaration, and the declarations that
     /// fit `budget` (estimated tokens), like draht's codemodeSection: whole declarations,
-    /// cheapest per namespace first, rotating among the namespaces. A declaration is charged
+    /// cheapest per namespace first, rotating among the namespaces. The built-in tools come before
+    /// those of other sources: nearly every task needs them, and a long text elsewhere must not push
+    /// `fs.read` out of the prompt. A declaration is charged
     /// as it is printed: its indentation, the `ns: {` and `};` lines of namespaces it opens, and
     /// the `declare const tools` wrapper, each rounded up to whole tokens. The index and the
     /// runtime types are outside the budget. The text depends only on the catalog's content.
@@ -72,10 +74,12 @@ impl ToolCatalog {
             let indent = INDENT * (segments[index].len() + 1);
             members[index].lines().map(|l| indent + l.encode_utf16().count() + 1).sum()
         };
-        let mut groups: BTreeMap<&str, Vec<(usize, usize)>> = BTreeMap::new();
+        // The key starts with "not built in", so the built-in namespaces come first.
+        let mut groups: BTreeMap<(bool, &str), Vec<(usize, usize)>> = BTreeMap::new();
         if budget > 0 {
             for (index, entry) in entries.iter().enumerate() {
-                groups.entry(entry.namespace_id()).or_default().push((printed(index), index));
+                let group = (entry.source != Source::Builtin, entry.namespace_id());
+                groups.entry(group).or_default().push((printed(index), index));
             }
         }
         for queue in groups.values_mut() {
@@ -83,43 +87,46 @@ impl ToolCatalog {
         }
         let mut shown = BTreeSet::new();
         let mut opened: BTreeSet<String> = BTreeSet::new();
-        // Only queues that still hold a declaration are visited, so the work is linear in the
-        // number of tools however they are spread over namespaces.
-        let mut active: Vec<&Vec<(usize, usize)>> = groups.values().collect();
-        let mut round = 0;
-        while !active.is_empty() {
-            work += active.len();
-            // Each queue is sorted by cost, so no remaining declaration costs less than the
-            // cheapest head (its own lines only; wrappers and indentation add to it).
-            let cheapest = active.iter().map(|q| q[round].0).min().unwrap_or(0);
-            if budget < cheapest.div_ceil(CHARS_PER_TOKEN) {
-                break;
-            }
-            for queue in &active {
-                let (own, index) = queue[round];
-                let mut chars = own + if shown.is_empty() { WRAPPER_CHARS } else { 0 };
-                let mut path = String::new();
-                let mut closing = Vec::new();
-                for (depth, name) in segments[index].iter().enumerate() {
-                    if !path.is_empty() {
-                        path.push('.');
+        for other in [false, true] {
+            // Only queues that still hold a declaration are visited, so the work is linear in the
+            // number of tools however they are spread over namespaces.
+            let mut active: Vec<&Vec<(usize, usize)>> =
+                groups.iter().filter(|((o, _), _)| *o == other).map(|(_, queue)| queue).collect();
+            let mut round = 0;
+            while !active.is_empty() {
+                work += active.len();
+                // Each queue is sorted by cost, so no remaining declaration costs less than the
+                // cheapest head (its own lines only; wrappers and indentation add to it).
+                let cheapest = active.iter().map(|q| q[round].0).min().unwrap_or(0);
+                if budget < cheapest.div_ceil(CHARS_PER_TOKEN) {
+                    break;
+                }
+                for queue in &active {
+                    let (own, index) = queue[round];
+                    let mut chars = own + if shown.is_empty() { WRAPPER_CHARS } else { 0 };
+                    let mut path = String::new();
+                    let mut closing = Vec::new();
+                    for (depth, name) in segments[index].iter().enumerate() {
+                        if !path.is_empty() {
+                            path.push('.');
+                        }
+                        path.push_str(name);
+                        if !opened.contains(&path) {
+                            // `<indent>name: {` and `<indent>};`, each with its newline.
+                            chars += 2 * INDENT * (depth + 1) + name.len() + 3 + 1 + 2 + 1;
+                            closing.push(path.clone());
+                        }
                     }
-                    path.push_str(name);
-                    if !opened.contains(&path) {
-                        // `<indent>name: {` and `<indent>};`, each with its newline.
-                        chars += 2 * INDENT * (depth + 1) + name.len() + 3 + 1 + 2 + 1;
-                        closing.push(path.clone());
+                    let cost = chars.div_ceil(CHARS_PER_TOKEN);
+                    if cost <= budget {
+                        budget -= cost;
+                        shown.insert(index);
+                        opened.extend(closing);
                     }
                 }
-                let cost = chars.div_ceil(CHARS_PER_TOKEN);
-                if cost <= budget {
-                    budget -= cost;
-                    shown.insert(index);
-                    opened.extend(closing);
-                }
+                round += 1;
+                active.retain(|q| q.len() > round);
             }
-            round += 1;
-            active.retain(|q| q.len() > round);
         }
 
         let mut lines = vec![include_str!("declarations.d.ts").to_owned()];

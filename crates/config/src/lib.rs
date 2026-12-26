@@ -223,7 +223,7 @@ impl Default for Config {
                 max_file_kb: 1024,
                 script_s: 60,
                 tokens: 200_000,
-                declaration_tokens: 1200,
+                declaration_tokens: 2000,
                 read_mb: task_budget::READ_MB,
                 write_mb: task_budget::WRITE_MB,
                 exec_max: task_budget::EXEC_MAX,

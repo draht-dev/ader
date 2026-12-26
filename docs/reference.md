@@ -78,7 +78,7 @@ Program names may contain neither path separators nor `..` nor NUL. See the
 | `budget.write_mb` | integer | `10` | `2` | Bytes that `fs.write` may write in one task, 1–1,048,576 MiB. What programs write does not count. |
 | `budget.exec_max` | integer | `200` | `20` | Programs that `tools.exec` may start in one task, 1–1,000,000. |
 | `budget.task_min` | integer | unset | `30` | Time limit of a task in whole minutes, 1–10,080, model requests and scripts together. Unset means no limit. |
-| `budget.declaration_tokens` | integer | `1200` | `0` | Nonnegative estimate for tool signatures in the prompt, at four characters per token. Zero keeps just the index and runtime types. |
+| `budget.declaration_tokens` | integer | `2000` | `0` | Nonnegative estimate for tool signatures in the prompt, at four characters per token. Zero keeps just the index and runtime types. |
 
 The declaration estimate excludes the index and runtime types. It changes what the
 model sees up front. It does not change permissions. A project may lower this limit

@@ -58,8 +58,11 @@ positive numeric limit rounds up and tops out at 50.
 
 ### Which declarations enter the prompt
 
-[Declaration selection](../crates/tools/src/prefix.rs) rotates among
-namespaces, considering the smallest signatures in each first. The estimate
+[Declaration selection](../crates/tools/src/prefix.rs) takes the built-in
+functions first (`exec`, `fs.*`, `net.fetch`), then those of other sources. In
+both groups it rotates among namespaces, considering the smallest signatures in
+each first. The default budget has room for all functions of ader itself, the
+code graph included. The estimate
 charges whole declarations, indentation and wrappers at four UTF-16 code
 units per token, rounded up. Runtime types and an index of omitted tools sit
 outside this estimate. More than twelve omitted tools in a named namespace

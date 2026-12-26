@@ -129,6 +129,22 @@ fn discovery_lists_the_config_limit_code_and_the_default_prefix_keeps_the_verifi
     assert!(exports.contains("fs.read") && exports.contains("exec"), "{exports}");
 }
 
+#[test]
+fn the_default_prompt_declares_every_function_with_a_code_graph_and_with_listed_hosts() {
+    let dir = project(&owned(&[("a.ts", TARGET)]));
+    let mut config = Config::default();
+    config.allow.net = vec![ader_config::NetRule::parse("docs.rs").unwrap()];
+    let catalog = catalog_with_code(dir.path(), &config).unwrap().for_config(&config).unwrap();
+    let declarations = catalog.declarations(config.budget.declaration_tokens);
+    for entry in catalog.entries() {
+        assert!(
+            declarations.contains(&format!(" {}(args", entry.member())),
+            "{} is not declared",
+            entry.id()
+        );
+    }
+}
+
 fn git(root: &Path, args: &[&str]) {
     let output = std::process::Command::new("git")
         .args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgSign=false"])
