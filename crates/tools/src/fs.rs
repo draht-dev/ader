@@ -373,7 +373,7 @@ fn write_counted(file: &mut fs::File, content: &[u8], done: &mut usize) -> io::R
 pub fn write_body(req: WriteReq, mut held: Reservation<'_>) -> Result<Value, HostError> {
     let unchanged = |e| req.unchanged(e);
     if let Some(parent) = req.path.parent() {
-        fs::create_dir_all(parent).map_err(unchanged)?;
+        fs::create_dir_all(parent).map_err(|e| req.not_created(e))?;
     }
     // For a clear message: a FIFO without a reader would only fail to open with ENXIO.
     if let Ok(meta) = fs::symlink_metadata(&req.path) {
@@ -411,13 +411,7 @@ pub fn write_body(req: WriteReq, mut held: Reservation<'_>) -> Result<Value, Hos
             result?;
         }
         (Err(ReplaceError::Unavailable(e) | ReplaceError::Failed(e)), old) => {
-            if old.is_none() {
-                return Err(HostError::new(format!(
-                    "fs.write: cannot write `{}`: {e}. No destination file was created.",
-                    req.shown
-                )));
-            }
-            return Err(unchanged(e));
+            return Err(if old.is_none() { req.not_created(e) } else { unchanged(e) });
         }
     }
     Ok(json!({ "bytes": req.content.len() }))
@@ -426,6 +420,11 @@ pub fn write_body(req: WriteReq, mut held: Reservation<'_>) -> Result<Value, Hos
 impl WriteReq {
     fn unchanged(&self, error: io::Error) -> HostError {
         HostError::new(format!("fs.write: cannot write `{}`: {error}. The file is unchanged.", self.shown))
+    }
+
+    fn not_created(&self, error: io::Error) -> HostError {
+        let shown = &self.shown;
+        HostError::new(format!("fs.write: cannot write `{shown}`: {error}. No destination file was created."))
     }
 }
 

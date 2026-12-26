@@ -221,3 +221,16 @@ fn a_directory_as_a_file_points_to_the_listing_tool() {
         assert!(error.message.contains("tools.fs.list"), "{error:?}");
     }
 }
+
+#[test]
+fn a_folder_that_cannot_be_created_is_not_reported_as_an_unchanged_file() {
+    if process::geteuid().is_root() {
+        return eprintln!("SKIPPED: root ignores directory permissions");
+    }
+    let (dir, host) = fixture();
+    let out = dir.path().join("out");
+    chmod(&out, 0o555);
+    let error = write(&host, "out/sub/new", "text").unwrap_err();
+    chmod(&out, 0o755);
+    assert!(error.message.ends_with("No destination file was created."), "{error:?}");
+}
