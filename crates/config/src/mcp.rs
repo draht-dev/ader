@@ -426,7 +426,7 @@ impl Source<'_> {
             if text.contains('\0') {
                 return Err(fail("the value holds NUL".to_owned()));
             }
-            let parts = Template::parse(text).map_err(&fail)?;
+            let parts = Template::parse(text).map_err(fail)?;
             if let Some(why) = problem(name, &parts) {
                 return Err(fail(format!("`{name}` {why}")));
             }
