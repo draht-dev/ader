@@ -239,7 +239,8 @@ impl Input<'_> {
                 Line::Discarded => return Entered::Nothing,
                 Line::End => return Entered::End,
             };
-            if line.trim_ascii_end() == end.as_bytes() {
+            // A line that may have lost its end is not the end word, even if the rest looks like it.
+            if line.len() < MAX_LINE_BYTES && line.trim_ascii_end() == end.as_bytes() {
                 break;
             }
             match text(line) {

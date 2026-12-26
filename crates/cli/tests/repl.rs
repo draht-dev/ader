@@ -544,6 +544,19 @@ fn blocks_commands_and_what_is_not_sent() {
 }
 
 #[test]
+fn a_line_that_may_have_lost_its_end_does_not_end_a_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut t = Terminal::start(dir.path(), vec![answer("one"), answer("two"), answer("three")]);
+    t.enter("<<END");
+    // The terminal passes on the end word and blanks only.
+    t.press(&format!("first\nEND{}not the end\nnext\nEND\n", " ".repeat(5000)));
+    t.enter("/exit");
+    assert_eq!(t.exit_code(), Some(0));
+    let sent: Vec<String> = t.requests().iter().map(last_text).collect();
+    assert!(sent.is_empty(), "{sent:?}");
+}
+
+#[test]
 fn a_task_that_fails_or_runs_out_of_budget_returns_to_the_prompt() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("ader.toml"), "[budget]\ntokens = 150\n").unwrap();
