@@ -165,7 +165,7 @@ impl Provider for OpenAi {
                 }
             }
         }
-        let mut sink = Sink { f: on_event, on_attempt, count: 0 };
+        let mut sink = Sink { f: on_event, on_attempt, count: 0, answer_began: false };
         // A server can echo the request headers in an error body or an error event.
         with_retries(self.backoff, cancel, &mut sink, req.token_allowance, |sink| {
             self.attempt(&body, cancel, sink)
@@ -559,6 +559,7 @@ impl Accumulator {
         // Everything the chunk shows (output, finish_reason, usage) is booked before an error in it is
         // classified: an error in the event of the finish_reason is not a call that can be repeated.
         let _ = self.take_choice(&chunk, sink);
+        sink.answer_began |= self.has_output();
         if let Some(why) = &self.malformed {
             return Err(LlmError::Stream(format!("malformed stream chunk: {why}")));
         }

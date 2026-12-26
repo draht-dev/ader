@@ -67,13 +67,13 @@ impl Provider for Scripted {
         let mut earlier = Vec::new();
         if let Reply::Retry(failures, last) = reply {
             for e in failures {
-                on_attempt(Attempt::Started);
+                on_attempt(Attempt::Sent { answer_began: false });
                 on_attempt(Attempt::Failed { outcome: e.code(), billing: e.billing() });
                 earlier.extend(e.billing());
             }
             reply = *last;
         }
-        on_attempt(Attempt::Started);
+        on_attempt(Attempt::Sent { answer_began: false });
         match reply {
             Reply::Answer(mut r) => {
                 r.earlier_attempts = earlier;

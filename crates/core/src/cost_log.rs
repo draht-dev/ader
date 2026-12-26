@@ -34,12 +34,17 @@ pub(crate) struct Ended {
 pub(crate) struct Requests {
     ended: Vec<Ended>,
     open: bool,
+    /// Content of an answer arrived for one of them.
+    pub(crate) answer_began: bool,
 }
 
 impl Requests {
     pub(crate) fn note(&mut self, attempt: Attempt) {
         match attempt {
-            Attempt::Started => self.open = true,
+            Attempt::Sent { answer_began } => {
+                self.open = true;
+                self.answer_began |= answer_began;
+            }
             Attempt::Failed { outcome, billing } => self.end(outcome, billing),
         }
     }
@@ -188,7 +193,7 @@ mod tests {
 
     fn call() -> Vec<Ended> {
         let mut requests = Requests::default();
-        requests.note(Attempt::Started);
+        requests.note(Attempt::Sent { answer_began: false });
         requests.finish(&Err(LlmError::Network("down".into())))
     }
 

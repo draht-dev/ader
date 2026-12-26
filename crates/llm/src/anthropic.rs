@@ -155,7 +155,7 @@ impl Provider for Anthropic {
         validate(req)?;
         let body = serde_json::to_vec(&build_body(req, self.eager))
             .map_err(|e| LlmError::InvalidRequest(e.to_string()))?;
-        let mut sink = Sink { f: on_event, on_attempt, count: 0 };
+        let mut sink = Sink { f: on_event, on_attempt, count: 0, answer_began: false };
         let secrets = self.secrets();
         with_retries(self.backoff, cancel, &mut sink, req.token_allowance, |sink| {
             self.attempt(&body, cancel, sink)
@@ -449,6 +449,7 @@ impl Accumulator {
                 self.model = s("model");
             }
             "content_block_start" => {
+                sink.answer_began = true;
                 let Some(block) = ev.get("content_block").cloned() else {
                     return Err(self.bad("content_block_start without block"));
                 };
@@ -499,6 +500,7 @@ impl Accumulator {
                     Some(_) => return Err(self.bad("a stop reason that is not a string")),
                 }
                 if let Some(r) = ev.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                    sink.answer_began = true;
                     match &self.stop_reason {
                         Some(first) if first != r => self.refuse("two different stop reasons in one message"),
                         _ => self.stop_reason = Some(r.to_owned()),

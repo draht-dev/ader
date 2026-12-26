@@ -18,8 +18,9 @@ const MAX_CALL_ID_BYTES: usize = 40;
 /// before anything was sent, or cancelled while it waited to send again) no request is behind the result.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Attempt {
-    /// A request goes out.
-    Started,
+    /// A request went out and has ended. `answer_began`: content of an answer arrived for it, whether or not an event
+    /// told of it. A request that a cancel stopped before it left is not reported.
+    Sent { answer_began: bool },
     /// That request failed and is sent again. `billing` is `None` when the provider reported no bill for it.
     Failed { outcome: &'static str, billing: Option<Billing> },
 }

@@ -273,7 +273,7 @@ pub trait Provider: Send + Sync {
         on_event: &mut dyn FnMut(StreamEvent<'_>),
         on_attempt: &mut dyn FnMut(Attempt),
     ) -> Result<Response, LlmError> {
-        on_attempt(Attempt::Started);
+        on_attempt(Attempt::Sent { answer_began: false });
         self.send(req, cancel, on_event)
     }
 

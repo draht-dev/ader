@@ -11,6 +11,8 @@ use ader_llm::{Anthropic, Attempt, Auth, LlmError, Message, OpenAi, OpenAiFlavor
 use serde_json::json;
 
 const KEY: &str = "sk-test-key-123456";
+/// A request that brought no content.
+const SENT: Attempt = Attempt::Sent { answer_began: false };
 
 /// Answers one request per reply (status, content type, body); returns the URL and the number of requests seen.
 fn mock(replies: Vec<(u16, &'static str, String)>) -> (String, Arc<AtomicUsize>) {
@@ -117,7 +119,7 @@ fn run(
 
 fn failed(attempt: &Attempt) -> Option<(&'static str, Option<u64>)> {
     match attempt {
-        Attempt::Started => None,
+        Attempt::Sent { .. } => None,
         Attempt::Failed { outcome, billing } => Some((outcome, billing.and_then(|b| b.budget_tokens()))),
     }
 }
@@ -141,9 +143,9 @@ fn every_request_of_a_call_is_reported_with_what_it_billed() {
 #[test]
 fn a_failure_that_ends_the_call_is_the_result_and_not_reported_twice() {
     let (error, attempts, seen) = run(false, vec![failure(404, None)], "hi", usize::MAX);
-    assert_eq!((error, attempts, seen), (Some("not_found"), vec![Attempt::Started], 1));
+    assert_eq!((error, attempts, seen), (Some("not_found"), vec![SENT], 1));
     let (error, attempts, seen) = run(true, (0..3).map(|_| failure(503, None)).collect(), "hi", usize::MAX);
-    let started = attempts.iter().filter(|a| **a == Attempt::Started).count();
+    let started = attempts.iter().filter(|a| **a == SENT).count();
     assert_eq!((error, started, attempts.len(), seen), (Some("overloaded"), 3, 5, 3));
 }
 
@@ -156,4 +158,93 @@ fn a_call_that_sends_nothing_more_leaves_no_request_open() {
     let (error, attempts, seen) = run(false, vec![failure(529, None)], "hi", 1);
     assert_eq!((error, seen), (Some("cancelled"), 1));
     assert_eq!(attempts.iter().map(failed).collect::<Vec<_>>(), [None, Some(("overloaded", None))]);
+}
+
+/// Runs a call against a server that reads `until` ends what it got and then sets the cancel flag, answering nothing.
+/// Returns what it read, the error and what was reported.
+fn cancelled_when(scheme: &str, until: &'static [u8]) -> (Vec<u8>, LlmError, Vec<Attempt>) {
+    std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client =
+        Anthropic::new(format!("{scheme}://{}", listener.local_addr().unwrap()), Auth::ApiKey(KEY.into()));
+    let cancel = AtomicBool::new(false);
+    let mut attempts = Vec::new();
+    thread::scope(|s| {
+        let server = s.spawn(|| {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0; 4096];
+            while !got.ends_with(until) || got.is_empty() {
+                match conn.read(&mut buf).unwrap() {
+                    0 => break,
+                    n => got.extend_from_slice(&buf[..n]),
+                }
+            }
+            cancel.store(true, Ordering::SeqCst);
+            // The connection stays open until the client has given up.
+            let _ = conn.set_read_timeout(Some(Duration::from_millis(300)));
+            let _ = conn.read_to_end(&mut got);
+            got
+        });
+        let e = client.send_reporting(&request("PROMPT"), &cancel, &mut |_| {}, &mut |a| attempts.push(a));
+        (server.join().unwrap(), e.unwrap_err(), attempts)
+    })
+}
+
+#[test]
+fn a_cancel_before_the_request_left_reports_none_and_bills_nothing() {
+    // The connection is there, but the server never answers the TLS handshake, so nothing of the request can go out.
+    let (got, e, attempts) = cancelled_when("https", b"");
+    assert!(!got.is_empty(), "the handshake began");
+    assert_eq!((e, attempts), (LlmError::Cancelled, vec![]));
+}
+
+#[test]
+fn a_cancel_after_the_request_left_keeps_it_with_an_unknown_bill() {
+    let (got, e, attempts) = cancelled_when("http", b"}");
+    assert!(String::from_utf8_lossy(&got).contains("PROMPT"), "the whole request arrived");
+    assert_eq!((e.kind(), &attempts[..]), (&LlmError::Cancelled, &[SENT][..]));
+    let billing = e.billing().expect("a bill nobody knows");
+    assert_eq!((billing.budget_tokens(), billing.reported_cost_usd), (None, None));
+}
+
+/// A stream that brings `events` and then an overload.
+fn cut_short(openai: bool, events: &[serde_json::Value]) -> (u16, &'static str, String) {
+    let start = json!({"type": "message_start", "message": {"id": "m", "model": "x",
+        "usage": {"input_tokens": 5, "output_tokens": 1}}});
+    let error =
+        json!({"type": "error", "error": {"type": "overloaded_error", "code": 529, "message": "busy"}});
+    let body: String = (!openai)
+        .then_some(&start)
+        .into_iter()
+        .chain(events)
+        .chain([&error])
+        .map(|e| format!("data: {e}\n\n"))
+        .collect();
+    (200, "text/event-stream", body)
+}
+
+#[test]
+fn content_that_arrived_before_an_overload_is_reported_and_the_retries_stay() {
+    let block = |b: serde_json::Value| json!({"type": "content_block_start", "index": 0, "content_block": b});
+    let stop = json!({"type": "content_block_stop", "index": 0});
+    let thinking = json!({"type": "thinking", "thinking": "hm", "signature": "s"});
+    let stopped = json!({"type": "message_delta", "delta": {"stop_reason": "refusal"}});
+    for (events, answer_began) in [
+        (vec![], false),
+        (vec![json!({"type": "ping"})], false),
+        (vec![block(thinking), stop.clone()], true),
+        (vec![block(json!({"type": "text", "text": "begun"})), stop], true),
+        (vec![stopped], true),
+    ] {
+        // No event told of the content, so the same model is asked again as before.
+        let replies = (0..3).map(|_| cut_short(false, &events)).collect();
+        let (error, attempts, seen) = run(false, replies, "hi", usize::MAX);
+        assert_eq!((error, seen), (Some("overloaded"), 3), "{events:?}");
+        let sent: Vec<_> = attempts.iter().filter(|a| matches!(a, Attempt::Sent { .. })).collect();
+        assert_eq!(sent, vec![&Attempt::Sent { answer_began }; 3], "{events:?}");
+    }
+    let reasoning = json!({"id": "c", "choices": [{"index": 0, "delta": {"reasoning": "hm"}}]});
+    let (error, attempts, _) = run(true, vec![cut_short(true, &[reasoning])], "hi", usize::MAX);
+    assert_eq!((error, attempts), (Some("stream_error"), vec![Attempt::Sent { answer_began: true }]));
 }

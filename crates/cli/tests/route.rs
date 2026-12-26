@@ -356,3 +356,26 @@ fn rpc_shows_the_role_and_starts_every_task_at_the_front_of_the_chain() {
     assert!(child.wait().unwrap().success());
     assert_eq!(answered, ["openrouter/vendor/other", "anthropic/claude-haiku-5-5"]);
 }
+
+#[test]
+fn no_other_model_takes_over_once_part_of_an_answer_arrived() {
+    let thinking = json!({"type": "thinking", "thinking": "hm", "signature": "s"});
+    for block in [thinking, json!({"type": "text", "text": "begun"})] {
+        let events = [
+            json!({"type": "message_start", "message": {"id": "m", "model": "m",
+                "usage": {"input_tokens": 41, "output_tokens": 1}}}),
+            json!({"type": "content_block_start", "index": 0, "content_block": block}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "error", "error": {"type": "overloaded_error", "message": "busy"}}),
+        ];
+        let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+        let dir = project(Some(ROUTER));
+        // Asked three times like without a role; the last failure is a plain one.
+        let (a, b) =
+            (mock(vec![(200, body.clone()), (200, body), failed(529, "overloaded_error")]), mock(vec![]));
+        let out = ader(dir.path(), &a, &b).args(["--model", "implement", "-p", "go"]).output().unwrap();
+        let err = stderr(&out);
+        assert_eq!((out.status.code(), a.count(), b.count()), (Some(1), 3, 0), "{err}");
+        assert!(err.contains("part of an answer had arrived"), "{err}");
+    }
+}

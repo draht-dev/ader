@@ -86,6 +86,9 @@ impl Fallback {
 pub(crate) enum NoFallback {
     /// The failure is not one another model can help with, or there is no role.
     NotEligible,
+    /// Content of an answer arrived before the failure: it is not another model's turn any more, and its bill was not
+    /// final.
+    AnswerBegan { role: String },
     /// The failed call billed an amount nobody knows, so what the next model may spend is unknown too.
     UnknownBill { role: String },
     /// The failed calls left nothing of the token budget.
@@ -105,6 +108,9 @@ impl fmt::Display for NoFallback {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotEligible => f.write_str("another model would not help"),
+            Self::AnswerBegan { role } => {
+                write!(f, "the next model of role `{role}` was not asked: part of an answer had arrived")
+            }
             Self::UnknownBill { role } => write!(
                 f,
                 "the next model of role `{role}` was not asked: the provider reported no token counts for the failed \
@@ -229,12 +235,14 @@ impl<'a> Route<'a> {
         }
     }
 
-    /// Moves to the next model that can answer `turn` after `error`, or says why the task ends. `history` has no
-    /// part of the failed turn, and `budget` holds what the failed call billed.
+    /// Moves to the next model that can answer `turn` after `error`, or says why the task ends. `answer_began`: content
+    /// of an answer arrived in the failed call. `history` has no part of the failed turn, and `budget` holds
+    /// what the failed call billed.
     pub(crate) fn fall_back(
         &mut self,
         turn: u32,
         error: &LlmError,
+        answer_began: bool,
         history: &[Message],
         budget: &TokenBudget,
     ) -> Result<Fallback, NoFallback> {
@@ -261,6 +269,9 @@ impl<'a> Route<'a> {
             skipped.push(Skipped { model: (*name).to_owned(), reason, error: why });
         }
         let Some((at, to)) = next else { return Err(NoFallback::ChainEnd { role, skipped }) };
+        if answer_began {
+            return Err(NoFallback::AnswerBegan { role });
+        }
         if error.billings().iter().any(|b| b.budget_tokens().is_none()) {
             return Err(NoFallback::UnknownBill { role });
         }
