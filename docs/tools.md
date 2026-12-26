@@ -24,10 +24,15 @@ the rule and a hint. [Budgets and deny patterns](budgets.md) also apply.
 | `load(key)` | String key | Saved value or `undefined` if absent. | A non-string key fails. |
 | `// @options:` | First line only, for example `// @options: {"timeout_ms": 30000, "max_output_tokens": 2000}` | Can lower either or both limits for this script. | Unknown fields or invalid JSON fail. Use integer milliseconds from 1 to 2,147,483,647 and a nonnegative safe integer token count. |
 
-`api()` tells you what is available here. The network tool needs at least one
-host in `allow.net`. The graph tools need a readable graph when the task starts.
+`api()` tells you what is available here. If a call such as `tools.fs.readFile`
+fails, use `await api("fs")` to find the name and arguments. The network tool
+needs at least one host in `allow.net`. The graph tools need a readable graph
+when the task starts.
 
-The [catalog](../crates/tools/src/catalog.rs) is fixed for one task. It drives
+If a script times out early, check its first line. A `timeout_ms` of 300
+stops it after 0.3 seconds even if `budget.script_s` allows 60 seconds.
+
+The [catalog](https://github.com/draht-dev/ader/blob/main/crates/tools/src/catalog.rs) is fixed for one task. It drives
 the prompt's TypeScript declarations, discovery and host dispatch. The
 sanitized catalog is sorted by identifier. Registering the same tools in a
 different order leaves the declarations unchanged. Looking up a function
@@ -54,7 +59,7 @@ const matches = await api({ query: "list files", limit: 3 })
 return { names, docs, files, matches }
 ```
 
-| Request | [Discovery](../crates/tools/src/discovery.rs) behavior |
+| Request | [Discovery](https://github.com/draht-dev/ader/blob/main/crates/tools/src/discovery.rs) behavior |
 | --- | --- |
 | `api("fs.read")` | Show signatures and full documentation for a named tool. Exact identifiers win. |
 | `api("read")` | Show up to five matching tools. An unmatched string starts a search. |
@@ -66,7 +71,7 @@ A leading `tools.` is optional. Loose matching accepts case changes, `/` or
 identifiers starting with `mcp.`, it also tries the name without that prefix.
 Invoke the identifier from the catalog, even if a different spelling found it.
 
-[Search](../crates/tools/src/ranking.rs) uses BM25 and up to 32 distinct
+[Search](https://github.com/draht-dev/ader/blob/main/crates/tools/src/ranking.rs) uses BM25 and up to 32 distinct
 query terms. A namespace filter excludes its shared text from ranking.
 If the requested namespaces fit in full, the answer shows their documentation
 instead of ranking, even for a small `limit`. Otherwise the best two hits get
@@ -86,7 +91,7 @@ positive numeric limit rounds up and tops out at 50.
 
 ### Which declarations enter the prompt
 
-[Declaration selection](../crates/tools/src/prefix.rs) takes the built-in
+[Declaration selection](https://github.com/draht-dev/ader/blob/main/crates/tools/src/prefix.rs) takes the built-in
 functions first (`exec`, `fs.*`, `net.fetch`), then those of other sources. In
 both groups it rotates among namespaces, considering the smallest signatures in
 each first. The default budget has room for all functions of ader itself, the
@@ -162,7 +167,7 @@ the empty directories it created.
 
 ## Large results and output files
 
-The [engine](../crates/engine/src/lib.rs) limits one serialized host reply
+The [engine](https://github.com/draht-dev/ader/blob/main/crates/engine/src/lib.rs) limits one serialized host reply
 to 32 MiB including the JSON envelope. A larger reply becomes a call error
 even if each field is within its own limit. Workers pause before starting
 more calls when queued replies reach 64 MiB. Calls already running can
@@ -178,8 +183,8 @@ describe which files remain readable under restricted permissions.
 | Source | Inline result | Output file and limits |
 | --- | --- | --- |
 | Tool provider | Each declared string field is masked, then cut at `hooks.truncate_kb` on a character boundary. | Save the entire masked field if it fits the remaining allowance. If space runs out, return the cut field without a path. A write failure is an error. |
-| [`exec`](../crates/tools/src/exec.rs) | Separate stdout and stderr limits. The raw cut accounts for a secret spanning the boundary. Omitted bytes refer to raw output. | Stream a masked copy. Reaching 64 MiB per stream or exhausting the shared allowance stops the program and sets `output_cap_hit`. The file can only cover output captured before the stop. |
-| [Script output](../crates/engine/src/output.rs) | The script's combined output uses the [engine's inline limit](security.md#script-boundary). | A separate 256 MiB per task, at most 64 MiB per script file including error text. Printing beyond 64 MiB fails the script. The result distinguishes full, partial and unavailable copies. |
+| [`exec`](https://github.com/draht-dev/ader/blob/main/crates/tools/src/exec.rs) | Separate stdout and stderr limits. The raw cut accounts for a secret spanning the boundary. Omitted bytes refer to raw output. | Stream a masked copy. Reaching 64 MiB per stream or exhausting the shared allowance stops the program and sets `output_cap_hit`. The file can only cover output captured before the stop. |
+| [Script output](https://github.com/draht-dev/ader/blob/main/crates/engine/src/output.rs) | The script's combined output uses the [engine's inline limit](security.md#script-boundary). | A separate 256 MiB per task, at most 64 MiB per script file including error text. Printing beyond 64 MiB fails the script. The result distinguishes full, partial and unavailable copies. |
 
 Provider fields and `exec` share a **256 MiB task allowance**. A cut
 result carries `truncated: true`, `omitted_bytes` and, when retained,
@@ -191,7 +196,7 @@ field. Numeric values that spell a registered secret in JSON or JavaScript
 are masked, including generated omission counts and audit timing and size
 fields.
 
-The [pipeline](../crates/hooks/src/pipeline.rs) drops a result on timeout or
+The [pipeline](https://github.com/draht-dev/ader/blob/main/crates/hooks/src/pipeline.rs) drops a result on timeout or
 cancellation. An interrupted provider write triggers removal of the partial
 file. To refund reserved space after a failed write, the host checks the
 name against the still-open file's device and inode, unlinks it and checks
@@ -201,13 +206,13 @@ deletes the file later.
 
 ## Cleanup guarantees and limits
 
-[Task storage](../crates/hooks/src/state.rs) holds the project root open.
+[Task storage](https://github.com/draht-dev/ader/blob/main/crates/hooks/src/state.rs) holds the project root open.
 It creates private task directories and output files relative to directory
 descriptors. If the root cannot be opened, there is no fallback to creating
 files by path. Audit logging also needs a held root. An unusable log is
 reported without stopping the task.
 
-[Cleanup](../crates/hooks/src/teardown.rs) runs when the host is dropped.
+[Cleanup](https://github.com/draht-dev/ader/blob/main/crates/hooks/src/teardown.rs) runs when the host is dropped.
 It tries to remove **everything inside the task directory**, including
 entries a command added. A crash can leave the directory behind.
 
@@ -237,7 +242,7 @@ entries a command added. A crash can leave the directory behind.
 
 Each cleanup problem gets one redacted `@cleanup` audit entry, or a stderr
 diagnostic if logging is off, full, unsafe, unavailable or the entry is too
-large. The [audit writer](../crates/hooks/src/audit.rs) checks the state
+large. The [audit writer](https://github.com/draht-dev/ader/blob/main/crates/hooks/src/audit.rs) checks the state
 directory and log against the held root's device and mount. Deep subtrees
 are reported once at the cutoff. Long paths show the first and last
 components and the count between them. Names over 80 bytes are represented
@@ -246,9 +251,9 @@ and reported once.
 
 ## Implementing a tool provider
 
-Register a [`ToolProvider`](../crates/tools/src/lib.rs) for the source of its
+Register a [`ToolProvider`](https://github.com/draht-dev/ader/blob/main/crates/tools/src/lib.rs) for the source of its
 catalog entries. It is trusted Rust code. Its `project_access` declaration
-determines which [project lock](../crates/tools/src/lock.rs) surrounds the
+determines which [project lock](https://github.com/draht-dev/ader/blob/main/crates/tools/src/lock.rs) surrounds the
 call.
 
 | Access | When to use it | Lock |
@@ -271,10 +276,10 @@ deadline. A failed script signals those calls to stop. A running provider
 must cooperate with cancellation.
 
 A namespace whose tools are known only at run time is registered with
-[`with_late_namespaces`](../crates/tools/src/late.rs). The prompt names it, and
+[`with_late_namespaces`](https://github.com/draht-dev/ader/blob/main/crates/tools/src/late.rs). The prompt names it, and
 the provider's `list` runs when a script first asks for it. A provider that needs
 a program to stay up between calls starts it with a
-[`Launcher`](../crates/tools/src/service.rs), which applies the rules of `exec`.
+[`Launcher`](https://github.com/draht-dev/ader/blob/main/crates/tools/src/service.rs), which applies the rules of `exec`.
 
 Hosts in one process share a lock for the same canonical project root.
 Understating access can permit races. Another process, including another
@@ -284,7 +289,7 @@ fail with `ProviderDisabled`. Rust panic diagnostics can still reach stderr.
 
 ## Diagnosing script memory errors
 
-[QuickJS](../crates/engine/src/quickjs.rs) allocation failures normally
+[QuickJS](https://github.com/draht-dev/ader/blob/main/crates/engine/src/quickjs.rs) allocation failures normally
 surface as `Memory` (`MemoryLimit`). In a promise job, QuickJS can instead
 throw null and leave a promise pending. While that exception is pending,
 ader probes with one 64 KiB allocation. A failed probe stops further probes

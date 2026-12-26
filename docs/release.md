@@ -1,6 +1,6 @@
 # Releases
 
-[The workflow](../.github/workflows/release.yml) runs on manual dispatch and
+[The workflow](https://github.com/draht-dev/ader/blob/main/.github/workflows/release.yml) runs on manual dispatch and
 pushes of `v*` tags. **Only a tag push publishes.** The version of the `ader`
 package in locked Cargo metadata selects the build path. A tag must match
 `v<version>` exactly. Build metadata (`+...`) is rejected.
@@ -43,8 +43,8 @@ and fix the new lints in the same change.
 - `file` checks each architecture. Linux binaries must be stripped, static
   musl ELF executables. Native Linux checks also inspect `ldd` output.
 - The Apple silicon binary requires **macOS 11.0 or later**. Both builds
-  set `MACOSX_DEPLOYMENT_TARGET` from [the shared target](../scripts/macos-target).
-  The [Mach-O check](../scripts/verify-macho.py) rejects a missing or higher
+  set `MACOSX_DEPLOYMENT_TARGET` from [the shared target](https://github.com/draht-dev/ader/blob/main/scripts/macos-target).
+  The [Mach-O check](https://github.com/draht-dev/ader/blob/main/scripts/verify-macho.py) rejects a missing or higher
   `minos` in `LC_BUILD_VERSION` and requires an embedded signature. Only
   libraries under `/usr/lib` or `/System` are allowed. Linux checks them with
   `llvm-objdump` from rustup's `llvm-tools-preview`, macOS with `otool`.
@@ -126,7 +126,7 @@ scripts/test-install.sh
 The installer suite uses local fixtures including the prerelease plan, archive,
 checksum and a binary stub that reports `ader 0.1.0-alpha.1`. No tag is needed.
 
-[CI](../.github/workflows/ci.yml) also type-checks the workspace, including tests,
+[CI](https://github.com/draht-dev/ader/blob/main/.github/workflows/ci.yml) also type-checks the workspace, including tests,
 for both arm64 targets from x86_64 Linux. QuickJS and ring include C code, so
 these checks use Zig. With Rust installed via rustup and a Python virtual
 environment active, the equivalent commands are below.
@@ -172,4 +172,5 @@ you trust, since that source also supplies the manifest.
 - `ADER_INSTALL_DIR` defaults to `$HOME/.local/bin`. No sudo is used.
 - `ADER_RELEASE_BASE_URL` overrides the download directory. It must start with
   `https://` (redirects must stay on HTTPS) or `file://`. See the
-  [download example](../README.md#install) for authenticated access.
+  [local installation steps](../README.md#install) and the
+  [GitHub CLI download example](#rehearse-and-publish-a-prerelease) for authenticated access.

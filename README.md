@@ -1,110 +1,61 @@
 # ader
 
-ader is a command-line coding agent written in Rust. Give it a task and a project
-directory. The model gets one tool, **`codemode`**, and writes JavaScript that runs
-in QuickJS. A script can read several files, compare them and return just the
-relevant lines in one turn. Rust checks each file operation and command against
-your `ader.toml` rules.
-
-**No telemetry.** ader itself sends only model requests, and requests to the
-[MCP servers](docs/mcp.md) you configure. Model requests can contain your prompt,
-source code and command output. Choose a provider you trust with that data.
-
-## Quickstart from source
-
-Use a recent stable Rust toolchain with Cargo, a C compiler and Git. QuickJS and
-ring include C code. With Nix and flakes enabled, `nix develop` in the checkout
-provides the build tools.
-
-```sh
-git clone https://github.com/draht-dev/ader.git
-cd ader
-cargo build --release --locked -p ader
-./target/release/ader --version
-./target/release/ader --help
-```
-
-These checks work without an API key. To try a task, set `ANTHROPIC_API_KEY` in
-your environment and `MODEL_ID` to an Anthropic model ID your account can use.
-The example uses a temporary project containing one document and gives the model
-read access to that file only.
-
-```sh
-demo=$(mktemp -d)
-cp README.md "$demo/"
-cat > "$demo/ader.toml" <<'EOF'
-[allow]
-read = ["README.md"]
-write = []
-exec = []
-EOF
-./target/release/ader -C "$demo" --model "anthropic/${MODEL_ID:?Set MODEL_ID first}" \
-  -p "Read README.md and explain how to run a task from stdin."
-```
-
-For another provider, use the matching `--model` and environment variables below.
-Model calls may incur charges.
+ader is a command-line coding agent. Give it a project and a task. The model
+writes JavaScript to read files, make edits and run commands under your rules.
 
 ## Install
 
-From the checkout, install into Cargo's bin directory (usually `~/.cargo/bin`).
+Download your [release](https://github.com/draht-dev/ader/releases) archive,
+`SHA256SUMS` and `install.sh` into a directory with no spaces in its path.
+Run these commands there to verify and install the binary.
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+ADER_RELEASE_BASE_URL="file://$PWD" sh install.sh
+ader --version
+```
+
+Already unpacked a verified archive? Copy `ader` to a directory on your `PATH`.
+Keep `README.md` beside `docs/` for offline reading. If there is no
+[build for your system](docs/release.md), [build from source](#build-from-source).
+
+## Quickstart
+
+Set `ANTHROPIC_API_KEY` in your environment for the default model, or
+[choose another provider](#providers). Model calls may incur charges.
+Try a task in a temporary project.
+
+```sh
+demo=$(mktemp -d)
+printf '%s\n' 'We release on Fridays.' > "$demo/notes.txt"
+ader -C "$demo" -p "Read notes.txt. When do we release?"
+```
+
+**No telemetry.** ader itself sends only model requests and requests to
+[MCP servers](docs/mcp.md) you configure. Model requests can include your
+prompt, code and command output. Choose a provider you trust with that data.
+
+## Build from source
+
+From a [source checkout](https://github.com/draht-dev/ader), use recent stable
+Rust, Cargo and a C compiler. Put Cargo's bin directory (usually `~/.cargo/bin`)
+on your `PATH`.
 
 ```sh
 cargo install --locked --path crates/cli
 ader --version
 ```
 
-On Linux, `nix build .#ader-static` also builds a static musl binary at
-`result/bin/ader` for the host architecture (x86_64 or arm64).
-
-The macOS release binary requires Apple silicon and macOS 11.0 or later.
-
-Use the source instructions until a [release](https://github.com/draht-dev/ader/releases)
-exists for your platform. For a published tag, set `TAG` to its full name, including
-the leading `v`. From the checkout, use the GitHub CLI to download the assets.
-Authenticate `gh` first if the repository requires it.
-
-```sh
-download=$(mktemp -d)
-gh release download "${TAG:?Set TAG first}" -R draht-dev/ader \
-  -p 'ader-*.tar.gz' -p SHA256SUMS -D "$download" &&
-  ADER_RELEASE_BASE_URL="file://$download" sh install.sh "$TAG"
-```
-
-The installer verifies SHA-256 and runs the binary's `--version` before replacing
-`~/.local/bin/ader`. Set `ADER_INSTALL_DIR` to change the destination. Put that
-directory on your `PATH`. To read the guides offline, unpack the archive and
-open its `README.md`. See [releases](docs/release.md) for targets and prerequisites.
-
-### Running commands on Linux
-
-Install **bubblewrap** with your distribution's package manager if you want
-ader to run builds or tests. Use a current version. ader needs `--overlay` and
-`--overlay-src`, added in [0.11.0](https://github.com/containers/bubblewrap/releases/tag/v0.11.0).
-It also needs unprivileged user namespaces and overlayfs. Setuid builds are refused.
-
-ader checks [fixed locations](docs/sandbox.md#where-bubblewrap-comes-from) for
-`bwrap` and ignores `PATH`. For another location, set `bwrap_path` under
-`[sandbox]` in your **global** `~/.config/ader/ader.toml` to the absolute path
-of the executable.
-
-If bubblewrap is missing or unusable, the default `auto` setting tries Landlock.
-Under Landlock a program cannot create, rename or remove entries directly in the
-project root. A build that creates `dist/` there can fail. If neither sandbox
-can enforce your rules, ader refuses to run the command.
-
-Programs do not see your home directory, so `cargo` does not find its downloaded
-packages and `npx` from nvm does not start. List the toolchains and package
-caches they may read in the global file. [The sandbox guide](docs/sandbox.md#toolchains-and-package-caches-in-the-home-directory)
-has lines to copy for Rust, Node, Go and Python.
+With Nix and flakes, `nix develop` provides the build tools.
+See [local verification](docs/release.md#local-verification) for a static Linux build.
 
 ## Providers
 
 Select a model with `--model provider/id` or `model.use`. The default is
-`anthropic/claude-haiku-5-5`. Set credentials and endpoints outside the project,
-in the environment. Every configured provider key must be at least 16 bytes
-and cannot be all or part of a [reserved protocol word](docs/protocol-words.md).
-Unset unused credentials. See [credential handling](docs/security.md#credentials-and-redaction)
+`anthropic/claude-haiku-5-5`, the cheapest of the [Claude models](docs/providers.md#claude-models).
+Set credentials and endpoints outside the project, in the environment. Every
+configured provider key must be at least 16 bytes and cannot be all or part of a
+[reserved protocol word](docs/protocol-words.md). Unset unused credentials. See [credential handling](docs/security.md#credentials-and-redaction)
 for redaction limits and the Linux pipe option.
 
 | Model | Credential | Base URL variable and default |
@@ -163,35 +114,50 @@ its `ader.toml` and set your own limits in the global file (usually
 - [Budgets and deny patterns](docs/budgets.md) limit the bytes read and written, the
   programs started and the time of a task, and refuse paths and commands by pattern.
   Exit code 3 means that the token or time budget is used up.
-- [Network access](docs/network.md): with the sandbox on, scripts and the programs they
-  run have no network by default. `[allow] net` in the global file lists the hosts that
-  `tools.net.fetch` and, through a local proxy, programs may reach.
 - [Security model](docs/security.md) explains what the model can see, where data
   stays on disk and how to restrict access.
 - [Linux sandbox](docs/sandbox.md) covers bubblewrap, Landlock and seccomp. On macOS
   the default sandbox refuses commands. File tools still work.
 
-**You commit the changes.** ader leaves edits in the working tree. Even when
-you allow `git`, the sandbox makes all of `.git/` read-only. Git can show
-history and differences, but cannot stage, commit or merge. Scripts also cannot
-change Git hooks or included Git configuration files.
+**You commit the changes.** ader leaves edits in the working tree. Avoid running two
+tasks that edit the same files at once. One can overwrite the other's work.
+
+When you allow `git`, start ader at the repository root for history and diffs.
+In a [subfolder or linked worktree](docs/sandbox.md#git-in-subfolders-and-linked-worktrees)
+you may need to grant access to the main repository's `.git` directory.
+That exposes the whole history to sandboxed programs. They cannot stage, commit
+or merge because `.git` is read-only. Git hooks and included Git configuration
+files are also protected from changes.
+
+### Running commands on Linux
+
+**Programs have no network by default.** Run `npm install`, `cargo fetch` or
+`pip install` outside ader, or use bubblewrap and list trusted hosts in
+[`allow.net`](docs/network.md#allownet) in your global file. Scripts can also
+reach these hosts through `tools.net.fetch`. Programs get a private home
+directory. See [toolchains and caches](docs/sandbox.md#toolchains-and-package-caches-in-the-home-directory)
+to share installed packages or let Cargo download new ones.
+
+Install **bubblewrap** with your distribution's package manager. Use a current
+version with the overlay options added in [0.11.0](https://github.com/containers/bubblewrap/releases/tag/v0.11.0).
+It needs unprivileged user namespaces and overlayfs. Setuid builds are refused.
+
+ader checks [fixed locations](docs/sandbox.md#where-bubblewrap-comes-from) for `bwrap`
+and ignores `PATH`. If it misses yours, set or correct `bwrap_path` under `[sandbox]`
+in your [global file](docs/config.md) with the absolute path to the executable.
+
+If bubblewrap is unavailable, `auto` tries Landlock. Programs then cannot create,
+rename or remove entries directly in the project root. If neither sandbox can
+enforce your rules, ader refuses the command.
 
 ## Inside codemode
 
-The built-in host functions are `tools.fs.read`, `tools.fs.list`, `tools.fs.write`,
-`tools.fs.rename`, `tools.fs.remove` and `tools.exec`. `tools.net.fetch` exists when
-`allow.net` lists a host. In a project with a code graph from `draht-tools kg build`,
-`tools.code.exports`, `tools.code.references` and `tools.code.importers` answer which
-exports nothing uses, where a symbol is used and which files import a file
-([code graph](docs/code.md)). MCP servers from `[mcp.<name>]` in `ader.toml` (stdio or
-Streamable HTTP) are available as `tools.<name>.<tool>(...)`
-([MCP servers](docs/mcp.md)). Scripts can call `api()` to list
-names, `await api("fs.read", "exec")` for signatures or
-`await api({ query: "list files" })` to search. Looking up a function grants no
-permissions. The tool declarations and system prompt stay stable during a task so
-providers can reuse their cached prefix.
-The [tool guide](docs/tools.md) covers discovery, result limits, temporary
-output files and the contract for tool providers.
+The model gets one tool, `codemode`. Its scripts run in QuickJS. Rust checks
+each file operation and command against `ader.toml`. Scripts can call `api()`
+to list functions and `await api("fs.read", "exec")` for their signatures.
+See the [tool guide](docs/tools.md) for the full list, including
+[network access](docs/network.md) and [code graph queries](docs/code.md).
+[MCP servers](docs/mcp.md) add functions under their own names.
 
 ## Development
 

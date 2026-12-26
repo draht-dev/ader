@@ -152,7 +152,7 @@ prevents argument errors from quoting the command line. `--help` and
 
 On Linux, ader tries to make itself non-dumpable at startup to restrict
 access to its environment via `/proc`. Child programs receive no credential
-pipe. The [environment filter](../crates/hooks/src/redact.rs) removes
+pipe. The [environment filter](https://github.com/draht-dev/ader/blob/main/crates/hooks/src/redact.rs) removes
 `ADER_CREDENTIALS_FD`, the `ANTHROPIC_`, `OPENAI_` and `OPENROUTER_`
 families, secret-looking variable names and the HTTP, HTTPS, ALL and NO
 proxy variables, regardless of case.

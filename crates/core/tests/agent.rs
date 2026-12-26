@@ -617,7 +617,23 @@ fn refusal_max_tokens_provider_error_and_cut_off_script() {
     let r = h.run(vec![ok(response("partial", vec![], StopReason::MaxTokens, usage(1, 1)))]);
     assert_eq!(r.report.exit, Exit::Error);
     assert_eq!(r.report.final_text, "partial");
-    assert!(r.report.error.unwrap().contains("model.max_tokens"));
+    assert_eq!(
+        r.report.error.as_deref(),
+        Some(
+            "the model's answer was cut off at model.max_tokens (32000); raise it in ader.toml or use a \
+             lower --effort"
+        )
+    );
+    // Thinking alone can use up the limit; then there is no partial answer to speak of.
+    let r = h.run(vec![ok(response("", vec![], StopReason::MaxTokens, usage(1, 1)))]);
+    let message = r.report.error.unwrap();
+    assert!(message.starts_with("the model used up model.max_tokens (32000) before"), "{message}");
+
+    let full = StopReason::Other("model_context_window_exceeded".into());
+    let r = h.run(vec![ok(response("partial", vec![], full, usage(1, 1)))]);
+    assert_eq!((r.report.exit, r.report.final_text.as_str()), (Exit::Error, "partial"));
+    let message = r.report.error.unwrap();
+    assert!(message.contains("fills the model's context window"), "{message}");
 
     let r = h.run(vec![Err(LlmError::Overloaded { status: 529 })]);
     assert_eq!((r.report.exit, r.report.error.as_deref()), (Exit::Error, Some("API overloaded (HTTP 529)")));
