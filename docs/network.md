@@ -1,7 +1,7 @@
 # Network access of scripts and programs
 
-By default neither the model's scripts nor the programs they start have a network. `allow.net` lists
-the hosts they may reach, and the same list holds for both:
+By default neither the model's scripts nor the programs they start have a network (programs, as long as the
+sandbox is on). `allow.net` lists the hosts they may reach, and the same list holds for both:
 
 * scripts call `tools.net.fetch`, a host function of ader;
 * programs started by `tools.exec` get a proxy that ader runs for the call, and nothing else.
@@ -29,9 +29,11 @@ net = ["docs.rs", "*.crates.io", "registry.example.com:8443", "127.0.0.1:8080"]
   address, such as `0x7f.1`) is a configuration error with its line.
 * **The global file decides.** A project's `ader.toml` may list only hosts and ports inside the
   global list, and it cannot open the network when the global file has no list: a cloned repository
-  could otherwise have data sent to a host of its choice. With `net = []` in a project nothing can be
-  reached from there. That needs the sandbox for programs: with `backend = "off"` an empty list does not take a
-  program offline, so `exec` stays refused as with the global list (see [Backends](#backends)).
+  could otherwise have data sent to a host of its choice.
+* `net = []` in a project closes the network for its scripts, and for programs only where a sandbox confines
+  them. With `[sandbox] backend = "off"` nothing does: `exec` is then refused only when the global list names hosts.
+  With an empty or missing global list, programs reach the whole network, whatever the project's list says
+  (see [Backends](#backends)).
 
 ## `tools.net.fetch`
 
@@ -78,7 +80,9 @@ To reach a development server by name, list both: `net = ["localhost:3000", "127
 
 ## Programs started by `tools.exec`
 
-With an empty `allow.net` a program has no network at all, as described in [sandbox.md](sandbox.md).
+With an empty `allow.net` a program in the sandbox has no network at all, as described in [sandbox.md](sandbox.md).
+With `[sandbox] backend = "off"` it is not confined and has the whole network, unless the global list names
+hosts: then `exec` is refused.
 
 With entries, the program runs in a network namespace of its own in which there is only a loopback
 interface with ader's proxy on it, `http://127.0.0.1:3128`. `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy` and
