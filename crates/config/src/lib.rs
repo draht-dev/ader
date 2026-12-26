@@ -1,6 +1,7 @@
 //! `ader.toml`. Every key has a default, so ader runs without a file. See draht-dev/ader#1.
 
 mod layer;
+mod net;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -15,6 +16,7 @@ use rustix::io::Errno;
 use toml_edit::{Document, Item, TableLike};
 
 pub use layer::global_config_file;
+pub use net::{parse_port, NetHost, NetRule, DEFAULT_PORTS};
 
 /// Name of the config file inside the project root.
 const FILE_NAME: &str = "ader.toml";
@@ -23,7 +25,7 @@ const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
 const SECTIONS: &[&str] = &["model", "allow", "budget", "hooks", "sandbox"];
 const MODEL_KEYS: &[&str] = &["use", "effort", "max_tokens"];
-const ALLOW_KEYS: &[&str] = &["read", "write", "exec"];
+const ALLOW_KEYS: &[&str] = &["read", "write", "exec", "net"];
 const BUDGET_KEYS: &[&str] = &["max_file_kb", "script_s", "tokens", "declaration_tokens"];
 const HOOKS_KEYS: &[&str] = &["log", "truncate_kb", "hint"];
 const SANDBOX_KEYS: &[&str] = &["backend", "bwrap_path"];
@@ -39,7 +41,6 @@ const TRUNCATE_KB_LIMIT: u64 = 65_536;
 /// Keys that are on the roadmap. Rejected with a dedicated message so that a user who copies
 /// them from the plan is not told they are misspelled.
 const PLANNED_KEYS: &[&str] = &[
-    "allow.net",
     "budget.read_mb",
     "budget.write_mb",
     "budget.exec_max",
@@ -125,6 +126,9 @@ pub struct Allow {
     pub write: Vec<String>,
     /// Program names `exec` may start. Empty: no program may run.
     pub exec: Vec<String>,
+    /// Hosts `net.fetch` and the programs of `exec` may reach. Empty: no network. The model provider's
+    /// own traffic is not bound by it.
+    pub net: Vec<NetRule>,
 }
 
 /// Budgets of one task (one `ader -p` run).
@@ -176,7 +180,12 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             model: Model { use_: "anthropic/claude-haiku-5-5".into(), effort: None, max_tokens: 32_000 },
-            allow: Allow { read: vec![".".into()], write: vec![".".into()], exec: Vec::new() },
+            allow: Allow {
+                read: vec![".".into()],
+                write: vec![".".into()],
+                exec: Vec::new(),
+                net: Vec::new(),
+            },
             budget: Budget { max_file_kb: 1024, script_s: 60, tokens: 200_000, declaration_tokens: 1200 },
             hooks: Hooks { log: true, truncate_kb: 256, hint: true },
             sandbox: Sandbox { backend: SandboxBackend::Auto, bwrap_path: None },
@@ -257,6 +266,7 @@ impl Config {
              - readable paths: {}\n\
              - writable paths: {}\n\
              - programs exec may start: {}\n\
+             - network hosts{}: {}\n\
              - max file size per read or write: {} KB\n\
              - max script run time: {} s\n\
              - token budget per task: {}\n\
@@ -264,6 +274,8 @@ impl Config {
             list(&self.allow.read),
             list(&self.allow.write),
             list(&self.allow.exec),
+            if self.allow.net.is_empty() { "" } else { " (tools.net.fetch; programs through HTTP_PROXY)" },
+            list(&self.allow.net.iter().map(NetRule::to_string).collect::<Vec<_>>()),
             self.budget.max_file_kb,
             self.budget.script_s,
             self.budget.tokens,
@@ -477,6 +489,9 @@ impl Source<'_> {
         }
         if let Some(item) = table.get("exec") {
             out.exec = self.programs(item, "allow.exec")?;
+        }
+        if let Some(item) = table.get("net") {
+            out.net = self.hosts(item, "allow.net")?;
         }
         Ok(())
     }

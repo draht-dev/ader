@@ -185,7 +185,6 @@ fn unknown_section_lists_the_valid_sections() {
 #[test]
 fn planned_keys_say_they_are_not_built_yet() {
     let cases = [
-        ("allow", "net", "net = [\"example.com\"]"),
         ("budget", "read_mb", "read_mb = 1"),
         ("budget", "write_mb", "write_mb = 1"),
         ("budget", "exec_max", "exec_max = 1"),

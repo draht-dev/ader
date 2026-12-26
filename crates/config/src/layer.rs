@@ -10,6 +10,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
+use crate::net::hosts_within;
 use crate::{Config, ConfigError, Floor, Layer, SandboxBackend};
 
 const FILE_NAME: &str = "ader.toml";
@@ -86,6 +87,9 @@ pub(crate) fn narrow(
     }
     if let Some(v) = m.pick("allow.exec", |c| &c.allow.exec, |g, p| programs_within(g, p))? {
         out.allow.exec = v;
+    }
+    if let Some(v) = m.pick("allow.net", |c| &c.allow.net, |g, p| hosts_within(g, p))? {
+        out.allow.net = v;
     }
     if let Some(v) = m.pick("budget.max_file_kb", |c| &c.budget.max_file_kb, at_most)? {
         out.budget.max_file_kb = v;

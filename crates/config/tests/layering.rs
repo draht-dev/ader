@@ -83,6 +83,20 @@ const CASES: &[Case] = &[
         check: |c| assert!(c.allow.exec.is_empty()),
     },
     Case {
+        field: "allow.net",
+        global: "[allow]\nnet = [\"*.example.com\", \"docs.rs:443\"]\n",
+        loosening: "[allow]\nnet = [\"docs.rs\"]\n",
+        narrowing: "[allow]\nnet = [\"api.example.com:443\"]\n",
+        check: |c| assert_eq!(c.allow.net[0].to_string(), "api.example.com:443"),
+    },
+    Case {
+        field: "allow.net",
+        global: "[allow]\nnet = []\n",
+        loosening: "[allow]\nnet = [\"example.com\"]\n",
+        narrowing: "[allow]\nnet = []\n",
+        check: |c| assert!(c.allow.net.is_empty()),
+    },
+    Case {
         field: "budget.max_file_kb",
         global: "[budget]\nmax_file_kb = 100\n",
         loosening: "[budget]\nmax_file_kb = 101\n",
