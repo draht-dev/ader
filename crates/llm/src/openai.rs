@@ -1245,10 +1245,11 @@ pub(crate) enum Charge {
 /// charged its `cost`.
 pub(crate) fn reported_charge(u: &Value) -> Charge {
     let money = |v: Option<&Value>| v.and_then(Value::as_f64).filter(|c| c.is_finite() && *c >= 0.0);
-    let Some(fee) = money(u.get("cost")) else { return Charge::Unreported };
+    let fee = money(u.get("cost"));
     if u.get("is_byok").and_then(Value::as_bool) != Some(true) {
-        return Charge::Known(fee);
+        return fee.map_or(Charge::Unreported, Charge::Known);
     }
+    let Some(fee) = fee else { return Charge::Unknown };
     let Some(details) = u.get("cost_details").filter(|d| d.is_object()) else { return Charge::Unknown };
     let parts = || {
         Some(

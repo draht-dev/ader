@@ -3605,3 +3605,6 @@ fn reasoning_beside_reasoning_details_is_assembled_for_the_credential_scan_but_n
         "{assistant}"
     );
 }
+
+#[path = "openai/followups.rs"]
+mod followups;
