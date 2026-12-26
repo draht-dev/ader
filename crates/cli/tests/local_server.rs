@@ -83,8 +83,9 @@ fn a_server_of_a_program_cannot_be_reached_from_outside() {
         return;
     }
     let f = Fixture::new();
-    // A free port of this machine, and most likely still free in a second.
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    // A free port that stays free: below the range from which Linux gives ports to the servers of other tests.
+    let first = 20_000 + (std::process::id() % 10_000) as u16;
+    let port = (first..).find(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok()).unwrap();
     for net in [&[][..], &["example.com"]] {
         let h = with_net(&f, SandboxBackend::Bwrap, net);
         let script = format!(

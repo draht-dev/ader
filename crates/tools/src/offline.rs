@@ -46,13 +46,8 @@ const SOCKET_HINT: &str = "Under the native sandbox programs get no network sock
 
 /// The same when nobody listens where they connect to. Bun and curl say it of every connection that failed, so the
 /// address counts: Bun has it in the next line.
-const NOBODY_LISTENS: [&str; 5] = [
-    "econnrefused",
-    "connection refused",
-    "connectionrefused",
-    "unable to connect. is the computer able",
-    "connect to server",
-];
+const NOBODY_LISTENS: [&str; 4] =
+    ["econnrefused", "connection refused", "unable to connect. is the computer able", "connect to server"];
 /// Python and Rust name no address, but the number of the error. In a network of its own a program only gets it from
 /// itself.
 const REFUSED: [&str; 3] = [
