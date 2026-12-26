@@ -1436,20 +1436,25 @@ struct ToolRun {
     cancelled: bool,
 }
 
-/// The engine reports a timeout as a plain error; the model should see it as the violation
-/// of `budget.script_s` it is, with a way out.
+/// The engine reports a timeout as a plain error, with the rule only if it is the script's own limit; the model should
+/// see it as the violation of that or of `budget.script_s` it is, with a way out.
 fn name_time_limit(outcome: &mut Outcome, script_s: u64) {
     let Some(error) = outcome.error.as_mut().filter(|e| e.kind == ErrorKind::Timeout) else { return };
     error.fields.insert("kind".into(), json!("budget"));
-    error.fields.insert("rule".into(), json!("budget.script_s"));
-    error.fields.insert("limit".into(), json!(script_s));
-    error.fields.insert(
-        "hint".into(),
-        json!(format!(
+    let hint = if error.fields.contains_key("rule") {
+        format!(
+            "The script set this limit itself, with `timeout_ms` in its @options line. Set a longer one or none; a \
+             script may run at most {script_s} s."
+        )
+    } else {
+        error.fields.insert("rule".into(), json!("budget.script_s"));
+        error.fields.insert("limit".into(), json!(script_s));
+        format!(
             "A script may run at most {script_s} s. Split the work into several scripts, or handle fewer \
              items per script; keep state between scripts with store()/load()."
-        )),
-    );
+        )
+    };
+    error.fields.insert("hint".into(), hint.into());
 }
 
 fn error_text(outcome: &Outcome) -> String {

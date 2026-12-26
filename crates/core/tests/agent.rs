@@ -442,6 +442,20 @@ fn endless_script_fails_naming_the_budget_and_the_loop_continues() {
     assert!(run.events.iter().any(|e| matches!(e, Event::ScriptFinished { ok: false, .. })));
 }
 
+/// The limit it set itself is the one to raise; the budget says how far.
+#[test]
+fn a_script_that_ran_out_of_its_own_time_is_told_about_that_limit() {
+    let mut h = Harness::new();
+    h.config.budget.script_s = 60;
+    let own = "// @options: {\"timeout_ms\": 100}\nwhile (true) {}";
+    let run = h.run(vec![ok(script("t1", own)), ok(done("gave up"))]);
+    let result = last_tool_results(&run.requests[1])[0].1.to_string();
+    for needle in ["\"rule\":\"timeout_ms\"", "\"limit\":100", "@options", "60 s"] {
+        assert!(result.contains(needle), "missing {needle}: {result}");
+    }
+    assert!(!result.contains("Split the work"), "{result}");
+}
+
 #[test]
 fn write_outside_the_allowed_paths_reaches_the_model_as_a_violation() {
     let mut h = Harness::new();
