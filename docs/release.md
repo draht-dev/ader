@@ -1,57 +1,60 @@
 # Releases
 
-[The release workflow](../.github/workflows/release.yml) builds on a manual
-dispatch or a push of a `v*` tag. **Only a tag push publishes.** Dispatching
-manually on a tag still stops at Actions artifacts.
+[The workflow](../.github/workflows/release.yml) runs on manual dispatch and
+pushes of `v*` tags. **Only a tag push publishes.** The version of the `ader`
+package in locked Cargo metadata selects the build path. A tag must match
+`v<version>` exactly. Build metadata (`+...`) is rejected.
 
-| Target | Build | Native verification |
+| Target | Prerelease (version contains `-`) | Stable |
 | --- | --- | --- |
-| `x86_64-unknown-linux-musl` | Static, stripped, Zig on self-hosted x86_64 Linux | Same runner |
-| `aarch64-unknown-linux-musl` | Static, stripped, Zig on self-hosted x86_64 Linux | Packaged binary on `ubuntu-24.04-arm` |
-| `aarch64-apple-darwin` | Apple silicon, dynamically linked on `macos-15` | Same runner, system libraries only |
+| `x86_64-unknown-linux-musl` | Build and run on self-hosted Linux | Same |
+| `aarch64-unknown-linux-musl` | Cross-build and inspect on Linux. Run `--version` under `qemu-aarch64` only if already installed | Cross-build on Linux, run the packaged binary on `ubuntu-24.04-arm` |
+| `aarch64-apple-darwin` | Cross-build and inspect on Linux, no execution | Build and run on `macos-15` |
 
-Every build checks the architecture with `file`. Linux checks static linkage
-and stripping, with `ldd` on native runs. On macOS, `otool -L` must list only
-libraries under `/usr/lib` or `/System`. Each native check runs `ader --version`
-ten times to warm up, then measures 200 runs. The mean must be under 20 ms.
+**Prereleases** use a single self-hosted x86_64 Linux job. It builds all three
+targets with Zig, checks the binaries, packs the archives and verifies their
+checksums. A manual run prints the checks and `SHA256SUMS` in the job summary.
+On a tag push the job attaches the files directly to a GitHub prerelease and
+keeps it out of Latest. Neither path uses hosted runners or Actions artifacts.
 
-Each `ader-<version>-<target>.tar.gz` contains a directory of the same name
-without the suffix, holding `ader`, `LICENSE` and `README.md`. The checksums job
-requires exactly the planned archives, generates and verifies `SHA256SUMS`, and
-uploads them together as `release-files`. Actions artifacts expire after three
-days. A published GitHub Release also includes `install.sh`.
+**Stable releases** require all three native checks. The build jobs upload
+the archives to Actions, then a checksums job combines them into `release-files`.
+Manual runs stop there. Download the artifact within three days. A tag run
+checks the manifest again before publishing.
 
-## Prerequisites and failure diagnosis
+Every release includes the three archives, `SHA256SUMS` and `install.sh`. The
+notes describe which binaries ran. An archive named
+`ader-<version>-<target>.tar.gz` contains a directory with the same name minus
+`.tar.gz` and three files, `ader`, `LICENSE` and `README.md`. A missing target,
+extra archive or failed check blocks publication.
 
-The `plesk-freye` Linux runners need Python 3 with pip, `file`, `ldd`, GNU
-tar and checksum tools, and the GitHub CLI for publishing. GitHub-hosted arm64
-Linux verification is required even for Linux-only releases. Check that the
-account can start the required hosted runners and has free Actions artifact
-storage before tagging. Short retention reduces future usage. It cannot clear a
-full quota immediately.
+## Checks and prerequisites
 
-The December 2026 manual runs separated a compiler error from two account issues.
+The `plesk-freye` runner needs Rust via rustup, Python 3 with pip, `file`,
+`ldd`, GNU tar and checksum tools, and the GitHub CLI for publishing.
 
-| Run (UTC) | What happened |
-| --- | --- |
-| [Dec 15, 12:20](https://github.com/draht-dev/ader/actions/runs/49538561988) | Both Linux packages built and passed their build-runner checks. Both uploads hit the artifact storage quota. |
-| [Dec 15, 23:57](https://github.com/draht-dev/ader/actions/runs/49678802018) | x86_64 hit the quota. arm64 musl failed to compile because libc lacked `SYS_kexec_file_load`. Fixed on main in [dde7ed0](https://github.com/draht-dev/ader/commit/dde7ed0fa981431269ba6b5170f88b2c3e4a3fd3). |
-| [Dec 16, 00:03](https://github.com/draht-dev/ader/actions/runs/49679732289) | Both Linux targets built and packaged after that fix. Both uploads still hit the quota. |
+- `file` checks each architecture. Linux binaries must be stripped, static
+  musl ELF executables. Native Linux checks also inspect `ldd` output.
+- The Apple silicon binary must be arm64 Mach-O, list only libraries under
+  `/usr/lib` or `/System`, and have a nonempty code signature. Linux uses
+  `llvm-objdump` from rustup's `llvm-tools-preview`. macOS uses `otool`.
+  The Linux check detects presence of Zig's ad hoc signature. It cannot
+  validate a launch on macOS, signing identity or notarization.
+- Native runs warm up with ten `ader --version` calls, then require a mean
+  below 20 ms over 200 runs. Emulated checks skip timing.
 
-In **all three runs** GitHub declined to start macOS, citing failed payments or
-the spending limit. There is no macOS compiler log for these runs. A separate
-[Darwin portability fix](https://github.com/draht-dev/ader/commit/709127b42cfe5b4a1c98290fd5745c80134a34d3)
-is already on main. The owner needs to resolve billing or spending limits and
-free artifact storage or increase its allowance. None of the runs reached native
-arm64 verification or publication.
+The [first](https://github.com/draht-dev/ader/actions/runs/49538561988),
+[second](https://github.com/draht-dev/ader/actions/runs/49678802018) and
+[third](https://github.com/draht-dev/ader/actions/runs/49679732289) December 2026
+rehearsals hit macOS billing limits and the Actions artifact quota, which the
+owner must address for stable releases. The second also hit a missing arm64 musl
+syscall constant, [fixed before the third](https://github.com/draht-dev/ader/commit/dde7ed0fa981431269ba6b5170f88b2c3e4a3fd3).
 
 ## Rehearse and publish a prerelease
 
-For `v0.1.0-alpha.1`, start from updated main with the release workflow merged.
-
-1. In a release branch, set `version = "0.1.0-alpha.1"` under `[workspace.package]`
-   in the root `Cargo.toml`. Update and check the lockfile, then commit and merge
-   both files through normal review. Require green CI.
+1. On a release branch from updated main, set `version = "0.1.0-alpha.1"`
+   under `[workspace.package]` in the root `Cargo.toml`. Update the lockfile,
+   review the diff and merge both files through normal review with green CI.
 
    ```sh
    cargo update --workspace
@@ -62,38 +65,19 @@ For `v0.1.0-alpha.1`, start from updated main with the release workflow merged.
    git commit -m "Set the workspace version to 0.1.0-alpha.1"
    ```
 
-2. Decide the target set **before** the rehearsal. The default requires all three.
-   If macOS is unavailable and the owner explicitly chooses a Linux-only
-   prerelease, set the Actions repository variable for just this tag.
-
-   ```sh
-   gh variable set ADER_LINUX_ONLY_TAG --body v0.1.0-alpha.1 -R draht-dev/ader
-   ```
-
-   Only an exact match to the crate's `v<version>` selects both Linux targets
-   without macOS. The plan emits a warning. Publication forces a prerelease,
-   excludes it from Latest and labels the title and notes **Linux only**.
-   A failed required job always blocks publication. If the hosted arm64 Linux
-   runner or artifact storage is also unavailable, resolve that first.
-
-3. Rehearse the merged version. Record the SHA shown by the successful run.
-   Inspect its plan and download the `release-files` artifact. On Linux, replace
-   `RUN_ID` with that run's number.
+2. Rehearse the merged version. Replace `RUN_ID` with the manual run's ID.
 
    ```sh
    gh workflow run release.yml --ref main -R draht-dev/ader
    gh run list --workflow release.yml -R draht-dev/ader
    gh run view RUN_ID --json headSha,conclusion -R draht-dev/ader
-   rehearsal=$(mktemp -d)
-   gh run download RUN_ID -n release-files -D "$rehearsal" -R draht-dev/ader
-   (cd "$rehearsal" && sha256sum --check SHA256SUMS)
-   ADER_RELEASE_BASE_URL="file://$rehearsal" ADER_INSTALL_DIR="$rehearsal/bin" \
-     sh install.sh v0.1.0-alpha.1
-   "$rehearsal/bin/ader" --version
+   gh run view RUN_ID --web -R draht-dev/ader
    ```
 
-4. Leave the target selection unchanged. Fetch the reviewed commit and tag the
-   exact SHA from step 3. Replace `VERIFIED_SHA` with that SHA.
+   Require success and check that the job summary lists all three binaries
+   and their checksums for `0.1.0-alpha.1`. Record the run's `headSha`.
+
+3. Tag exactly the reviewed commit. Replace `VERIFIED_SHA` with that SHA.
 
    ```sh
    git fetch origin main
@@ -101,17 +85,19 @@ For `v0.1.0-alpha.1`, start from updated main with the release workflow merged.
    git push origin refs/tags/v0.1.0-alpha.1
    ```
 
-   The workflow checks the lockfile, requires the tag to match Cargo's version,
-   and rejects `+build` metadata. A version containing `-` becomes a prerelease.
-   After the tag run succeeds, check the prerelease flag, title and assets.
+4. Once the tag run succeeds, check the prerelease flag, notes and assets.
+   Test the published installer in an empty directory on Linux.
 
    ```sh
-   gh release view v0.1.0-alpha.1 --json name,isPrerelease,assets -R draht-dev/ader
+   tag=v0.1.0-alpha.1
+   gh release view "$tag" --json isPrerelease,body,assets -R draht-dev/ader
+   download=$(mktemp -d)
+   gh release download "$tag" -R draht-dev/ader -D "$download"
+   (cd "$download" && sha256sum --check SHA256SUMS)
+   ADER_RELEASE_BASE_URL="file://$download" ADER_INSTALL_DIR="$download/bin" \
+     sh "$download/install.sh" "$tag"
+   "$download/bin/ader" --version
    ```
-
-   If you set the Linux-only variable, remove it after publication with
-   `gh variable delete ADER_LINUX_ONLY_TAG -R draht-dev/ader`. Other tags ignore
-   the old value.
 
 ## Local verification
 
@@ -139,8 +125,25 @@ cargo-zigbuild check --locked --workspace --all-targets --target aarch64-unknown
 cargo-zigbuild check --locked --workspace --all-targets --target aarch64-apple-darwin
 ```
 
-This catches target-specific compile errors. Linking, system library checks and
-execution still require the release jobs.
+To rehearse the full prerelease job from a clean checkout whose version
+already contains a hyphen, continue on x86_64 Linux with Bash. The summary
+and archives stay in `dist/`.
+
+```bash
+set -eo pipefail
+rustup target add x86_64-unknown-linux-musl
+rustup component add llvm-tools-preview
+mkdir -p dist
+cargo metadata --locked --format-version 1 | GITHUB_REF_TYPE=branch GITHUB_REF_NAME=main \
+  python3 scripts/release-plan.py > dist/plan
+grep -qx 'prerelease=true' dist/plan
+VERSION=$(sed -n 's/^version=//p' dist/plan)
+TARGETS=$(sed -n 's/^targets=//p' dist/plan | python3 -c 'import json,sys; print(" ".join(json.load(sys.stdin)))')
+export VERSION TARGETS GITHUB_STEP_SUMMARY="$PWD/dist/summary.md"
+scripts/prerelease.sh
+ADER_RELEASE_BASE_URL="file://$PWD/dist" ADER_INSTALL_DIR="$PWD/dist/bin" sh install.sh "v$VERSION"
+dist/bin/ader --version
+```
 
 ## Installer
 

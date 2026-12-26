@@ -9,11 +9,14 @@ permissions:
 
 jobs:
   plan:
+    name: Plan release and build prereleases
     runs-on: [self-hosted, linux, plesk-freye]
+    permissions:
+      contents: write
     outputs:
       version: ${{ steps.plan.outputs.version }}
       targets: ${{ steps.plan.outputs.targets }}
-      linux_only: ${{ steps.plan.outputs.linux_only }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -24,14 +27,39 @@ jobs:
       - name: Determine version and required targets
         id: plan
         shell: bash
-        env:
-          ADER_LINUX_ONLY_TAG: ${{ vars.ADER_LINUX_ONLY_TAG }}
         run: cargo metadata --locked --format-version 1 | python3 scripts/release-plan.py | tee -a "$GITHUB_OUTPUT"
-      - if: steps.plan.outputs.linux_only == 'true'
-        run: echo "::warning::Linux-only prerelease requested for this version. No macOS build."
+
+      # Keep prereleases on this runner, with no transfer through Actions storage.
+      - name: Install cross toolchain
+        if: steps.plan.outputs.prerelease == 'true'
+        env:
+          TARGETS: ${{ join(fromJSON(steps.plan.outputs.targets), ' ') }}
+        shell: bash
+        run: |
+          read -ra targets <<< "$TARGETS"
+          rustup target add "${targets[@]}"
+          rustup component add llvm-tools-preview
+          scripts/setup-zig.sh
+
+      - name: Build, check and package prerelease
+        if: steps.plan.outputs.prerelease == 'true'
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+          TARGETS: ${{ join(fromJSON(steps.plan.outputs.targets), ' ') }}
+        run: scripts/prerelease.sh
+
+      - name: Publish prerelease
+        if: steps.plan.outputs.prerelease == 'true' && github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false \
+            --generate-notes --notes-file dist/notes.md dist/*.tar.gz dist/SHA256SUMS install.sh
 
   build:
     needs: plan
+    if: needs.plan.outputs.prerelease == 'false'
     name: build ${{ matrix.target }}
     runs-on: ${{ matrix.target == 'aarch64-apple-darwin' && 'macos-15' || fromJSON('["self-hosted", "linux", "plesk-freye"]') }}
     strategy:
@@ -100,6 +128,10 @@ jobs:
     needs: [plan, build, verify-arm64]
     runs-on: [self-hosted, linux, plesk-freye]
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: ader-*
@@ -112,15 +144,7 @@ jobs:
         env:
           VERSION: ${{ needs.plan.outputs.version }}
           TARGETS: ${{ join(fromJSON(needs.plan.outputs.targets), ' ') }}
-        run: |
-          read -ra targets <<< "$TARGETS"
-          archives=(*.tar.gz)
-          (( ${#archives[@]} == ${#targets[@]} )) || { echo "unexpected archive count" >&2; exit 1; }
-          for target in "${targets[@]}"; do
-            sha256sum "ader-$VERSION-$target.tar.gz"
-          done > SHA256SUMS
-          cat SHA256SUMS
-          sha256sum --check SHA256SUMS
+        run: '"$GITHUB_WORKSPACE/scripts/checksums.sh"'
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -130,8 +154,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    # Only tag pushes publish; workflow_dispatch runs stop at the artifacts.
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: needs.plan.outputs.prerelease == 'false' && github.event_name == 'push' && github.ref_type == 'tag'
     needs: [plan, checksums]
     runs-on: [self-hosted, linux, plesk-freye]
     permissions:
@@ -150,15 +173,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-          LINUX_ONLY: ${{ needs.plan.outputs.linux_only }}
         shell: bash
         run: |
           (cd dist && sha256sum --check SHA256SUMS)
-          flags=()
-          if [[ "$LINUX_ONLY" == true ]]; then
-            flags=(--prerelease --latest=false --title "$TAG (Linux only)" --notes "Linux only. No macOS build for this prerelease.")
-          elif [[ "$TAG" == *-* ]]; then
-            flags=(--prerelease)
-          fi
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${flags[@]}" \
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            --notes "All binaries ran natively with startup checks on x86_64 Linux, arm64 Linux and Apple silicon macOS." \
             dist/*.tar.gz dist/SHA256SUMS install.sh

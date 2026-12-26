@@ -243,17 +243,40 @@ expect_verify fail "unstripped binary rejected" x86_64-unknown-linux-musl
 fake_tool file "x: ELF 64-bit LSB executable, ARM aarch64, statically linked, stripped" 0
 expect_verify ok "aarch64 static stripped" aarch64-unknown-linux-musl
 fake_tool file "x: Mach-O 64-bit executable arm64" 0
-fake_tool otool "ignored header
+fake_tool uname Darwin 0
+cat > "$vfake/otool" <<'EOF'
+#!/bin/sh
+case "$*" in
+    -l\ *|--macho\ --private-headers\ *) exec headers ;;
+    -L\ *|--macho\ --dylibs-used\ *) exec deps ;;
+    *) exit 1 ;;
+esac
+EOF
+chmod +x "$vfake/otool"
+fake_tool headers "    cmd LC_CODE_SIGNATURE
+ datasize 13992" 0
+fake_tool deps "ignored header
 	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)
 	/System/Library/Frameworks/Security.framework/Security (compatibility version 1.0.0)" 0
 expect_verify ok "macOS system libraries only" aarch64-apple-darwin
-fake_tool otool "ignored header
+fake_tool uname Linux 0
+export LLVM_OBJDUMP="$vfake/otool"
+expect_verify ok "cross-built signed Mach-O with system libraries" aarch64-apple-darwin
+fake_tool deps "ignored header
 	/opt/homebrew/lib/libfoo.dylib (compatibility version 1.0.0)" 0
 expect_verify fail "macOS non-system library rejected" aarch64-apple-darwin
-fake_tool otool "" 1
-expect_verify fail "failing otool rejected" aarch64-apple-darwin
-fake_tool otool "ignored header" 0
-expect_verify fail "empty otool listing rejected" aarch64-apple-darwin
+fake_tool deps "" 1
+expect_verify fail "failing library inspection rejected" aarch64-apple-darwin
+fake_tool deps "ignored header" 0
+expect_verify fail "empty library listing rejected" aarch64-apple-darwin
+fake_tool deps "ignored header
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)" 0
+fake_tool headers "    cmd LC_FUNCTION_STARTS
+ datasize 321" 0
+expect_verify fail "unsigned Mach-O rejected" aarch64-apple-darwin
+fake_tool headers "    cmd LC_CODE_SIGNATURE
+ datasize 0" 0
+expect_verify fail "empty code signature rejected" aarch64-apple-darwin
 
 # 16. Version syntax follows SemVer 2.0.0; a pin never degrades to "latest".
 for v in 01.0.0 1.02.3 1.2.3-. 1.2.3-x..y 1.2.3-01 1.2.3-rc. 1.2.3-.rc v '1.2.3
@@ -353,13 +376,13 @@ if cmp -s "$work/tz1/ader-1.0.0-t.tar.gz" "$work/tz2/ader-1.0.0-t.tar.gz"; then 
 # the resulting prerelease through the same file:// path as a downloaded GitHub release.
 plan() {
     printf '{"packages":[{"name":"ader","version":"%s"}]}\n' "$1" |
-        GITHUB_REF_TYPE=tag GITHUB_REF_NAME="$2" ADER_LINUX_ONLY_TAG="${3:-}" python3 "$root/scripts/release-plan.py"
+        GITHUB_REF_TYPE="${3:-tag}" GITHUB_REF_NAME="$2" python3 "$root/scripts/release-plan.py"
 }
 alpha=0.1.0-alpha.1
 plan "$alpha" "v$alpha" > "$work/plan"
 version=$(sed -n 's/^version=//p' "$work/plan")
-if [ "$version" = "$alpha" ] && grep -q 'aarch64-apple-darwin' "$work/plan"; then
-    pass "matching prerelease tag plans all platforms"
+if [ "$version" = "$alpha" ] && grep -qx 'prerelease=true' "$work/plan"; then
+    pass "matching prerelease tag selects the self-hosted build"
 else bad "wrong prerelease plan"; fi
 make_release "$work/alpha" "$version" '#!/bin/sh
 echo "ader 0.1.0-alpha.1"
@@ -371,15 +394,17 @@ else bad "prerelease install: $out"; fi
 if plan "$alpha" v0.1.0 >/dev/null 2>&1 || plan 1.0.0+build v1.0.0+build >/dev/null 2>&1; then
     bad "release accepted mismatched tag or build metadata"
 else pass "release rejects mismatched tag and build metadata"; fi
-plan "$alpha" "v$alpha" "v$alpha" > "$work/plan"
-if grep -qx 'linux_only=true' "$work/plan" && ! grep -q 'apple-darwin' "$work/plan" &&
+plan "$alpha" main branch > "$work/dispatch"
+if cmp -s "$work/plan" "$work/dispatch"; then
+    pass "branch rehearsals select the same prerelease build as tag pushes"
+else bad "prerelease plan differs for dispatch"; fi
+plan 0.1.0 v0.1.0 > "$work/plan"
+if grep -qx 'prerelease=false' "$work/plan" &&
+    [ "$(grep '^targets=' "$work/plan")" = "$(grep '^targets=' "$work/dispatch")" ] &&
+    grep -q 'aarch64-apple-darwin' "$work/plan" &&
     grep -q x86_64-unknown-linux-musl "$work/plan" && grep -q aarch64-unknown-linux-musl "$work/plan"; then
-    pass "explicit Linux-only tag keeps both Linux builds"
-else bad "wrong Linux-only plan"; fi
-plan "$alpha" "v$alpha" v0.1.0-alpha.0 > "$work/plan"
-if grep -qx 'linux_only=false' "$work/plan" && grep -q 'aarch64-apple-darwin' "$work/plan"; then
-    pass "a previous Linux-only choice never affects another tag"
-else bad "Linux-only choice leaked across tags"; fi
+    pass "both paths require the same three targets, stable selects native checks"
+else bad "wrong stable plan"; fi
 
 # 21. The suite itself ignores a real installation's environment (nested run with hostile values).
 if [ -z "${ADER_TEST_NESTED:-}" ]; then
