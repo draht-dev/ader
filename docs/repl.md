@@ -81,6 +81,9 @@ The prompts of a session share one conversation. Each request holds the same pre
 messages unchanged, so the provider's prompt cache keeps working from prompt to prompt. Values that
 scripts keep with `store()` stay until `/new`.
 
+With a role (`--model implement`) every prompt starts at the first model of its chain again, unless that model
+cannot continue the conversation: [router.md](router.md).
+
 Budgets count per prompt, as if each were an `ader -p` run. A long conversation is sent again
 with every request and counts against `budget.tokens` each time, also when it comes from the cache: when
 prompts start to run out of budget, use `/new`.

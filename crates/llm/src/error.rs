@@ -8,9 +8,12 @@ use crate::{Billing, Usage};
 pub enum LlmError {
     /// Neither `ANTHROPIC_API_KEY` nor `ANTHROPIC_AUTH_TOKEN` is set.
     MissingCredentials,
-    /// A provider cannot be set up from the model string and the environment: unknown
-    /// provider, missing key or base URL variable, malformed base URL. Never carries a key.
+    /// A provider cannot be set up from the environment: a malformed base URL, a key that is too short. Never
+    /// carries a key.
     Setup(String),
+    /// This environment does not have the provider: no such provider, or its key or base URL variable is not set.
+    /// A role's chain passes such a model over; every other [`LlmError::Setup`] is a mistake to correct.
+    NotConfigured(String),
     /// HTTP 401 or 403.
     Auth(String),
     /// HTTP 429 that a later attempt can succeed. `retry_after` is capped at one day.
@@ -54,7 +57,7 @@ impl fmt::Display for LlmError {
             Self::MissingCredentials => {
                 f.write_str("no credentials: set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN")
             }
-            Self::Setup(m) => f.write_str(m),
+            Self::Setup(m) | Self::NotConfigured(m) => f.write_str(m),
             Self::Auth(m) => write!(f, "authentication failed: {m}"),
             Self::RateLimited { retry_after: Some(d) } => {
                 write!(f, "rate limited (HTTP 429), retry after {}s", d.as_secs())
@@ -143,6 +146,7 @@ impl LlmError {
             Self::Stream(m) => Self::Stream(f(&m)),
             Self::ToolInput(m) => Self::ToolInput(f(&m)),
             Self::Setup(m) => Self::Setup(f(&m)),
+            Self::NotConfigured(m) => Self::NotConfigured(f(&m)),
             Self::WithUsage { error, usage } => Self::WithUsage { error: Box::new(error.redact(f)), usage },
             Self::Billed { error, billing } => Self::Billed { error: Box::new(error.redact(f)), billing },
             Self::Retried { error, earlier } => Self::Retried { error: Box::new(error.redact(f)), earlier },

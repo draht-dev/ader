@@ -202,6 +202,7 @@ pub fn serve(settings: &Settings<'_>) -> ExitCode {
                     "get_state",
                     json!({
                         "model": settings.config.model.use_,
+                        "role": settings.agent.role(),
                         "effort": settings.config.model.effort,
                         "isStreaming": streaming,
                         "promptId": prompt_id,
@@ -299,6 +300,9 @@ fn lost_task_end() -> Value {
             "cache_hit_rate": null,
             "session": null,
             "error": "internal error",
+            "role": null,
+            "models": null,
+            "fallbacks": null,
         }),
     )
 }

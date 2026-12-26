@@ -12,8 +12,6 @@ use std::sync::Arc;
 
 use ader_config::Config;
 use ader_core::{Agent, Conversation, Event, Exit, ProjectContext, Task};
-use ader_engine::QuickJs;
-use ader_llm::Provider;
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::io::{read, Errno};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
@@ -86,17 +84,13 @@ impl Signals {
 
 /// Runs the session to its end. The exit code is 0 however the last task ended, unless a signal
 /// ended ader.
-pub fn start(
-    client: Box<dyn Provider>,
-    config: &Config,
-    root: &Path,
-    session: bool,
-    project: ProjectContext,
-) -> ExitCode {
+pub fn start(agent: Agent, config: &Config, root: &Path, session: bool, project: ProjectContext) -> ExitCode {
     let Ok(signals) = Signals::install() else {
         return fail(Mode::Repl, "cannot install the signal handler");
     };
-    say(format_args!("ader {}, {}, {}", env!("CARGO_PKG_VERSION"), config.model.use_, root.display()));
+    let role = agent.role().map(|role| format!(" (role {role})")).unwrap_or_default();
+    let model = &config.model.use_;
+    say(format_args!("ader {}, {model}{role}, {}", env!("CARGO_PKG_VERSION"), root.display()));
     if let Some(bytes) = project.instructions_bytes() {
         say(format_args!("AGENTS.md is part of the prompt ({bytes} bytes)"));
     }
@@ -106,7 +100,7 @@ pub fn start(
     }
     say("/help lists the commands, Ctrl+D ends ader");
 
-    let agent = Agent::new(client, Box::new(QuickJs)).with_project(project).with_own_sessions();
+    let agent = agent.with_project(project).with_own_sessions();
     let mut conversation = Conversation::new();
     let mut input = Input { signals: &signals, pending: Vec::new() };
     let mut answer = AnswerStream::new(&signals.cancel);

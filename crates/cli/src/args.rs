@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use ader_config::EFFORT_LEVELS;
+use ader_config::{ModelChoice, EFFORT_LEVELS};
 use lexopt::prelude::*;
 
 pub const USAGE: &str = "\
@@ -20,13 +20,14 @@ Options:
   -C <dir>               Project root (default: current directory)
       --model <p/id>     Model as provider/id, overrides model.use (anthropic/claude-haiku-5-5, openai/<model>,
                          openrouter/<vendor>/<model>, openai-compat/<model>); keys and base URLs
-                         come from the environment (README: Providers)
+                         come from the environment (README: Providers). A name without a slash is a
+                         role of .draht/router.json: a chain of models with fallback (docs/router.md)
       --effort <level>   Effort: low, medium, high, xhigh or max
-      --no-session       Do not write a session log to .ader/sessions/
+      --no-session       Do not write a session log or a cost log to .ader/
   -V, --version          Print the version
   -h, --help             Print this help
 
-Exit codes: 0 done, 1 error, 2 usage, 3 token budget exceeded, 130 cancelled.";
+Exit codes: 0 done, 1 error, 2 usage, 3 token or time budget exceeded, 130 cancelled.";
 
 /// What ader writes to stdout and where the task comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,8 +113,8 @@ pub fn parse(args: impl IntoIterator<Item = std::ffi::OsString>, terminal: bool)
         (_, None) => return Err("missing task: use -p \"<task>\"".into()),
     };
     if let Some(m) = &model {
-        if !m.split_once('/').is_some_and(|(p, id)| !p.is_empty() && !id.is_empty()) {
-            return Err(format!("--model expects provider/model, got `{m}`"));
+        if ModelChoice::parse(m).is_none() {
+            return Err(format!("--model expects provider/model or a role name, got `{m}`"));
         }
     }
     Ok(Command::Run(Options { mode, task, root, model, effort, session }))
@@ -198,7 +199,8 @@ mod tests {
             &["-p"][..],
             &["-p", "t", "extra"][..],
             &["-p", "t", "--effort", "wild"][..],
-            &["-p", "t", "--model", "nomodel"][..],
+            &["-p", "t", "--model", "openai/"][..],
+            &["-p", "t", "--model", "no model"][..],
         ] {
             assert!(parse_str(args).is_err(), "{args:?}");
         }

@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use ader_engine::{CallContext, HostError};
 use ader_hooks::{
-    is_private_env_name, ByteMasker, Redactor, SpillBudget, TaskSpills, Violation, ViolationKind,
+    is_private_env_name, ByteMasker, Meter, Redactor, Reservation, SpillBudget, TaskSpills, Violation,
+    ViolationKind,
 };
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
@@ -71,9 +72,9 @@ pub fn resolve_programs(names: &[String], dirs: &[PathBuf], project_root: &Path)
 }
 
 pub struct ExecReq {
-    cmd: String,
+    pub cmd: String,
     program: PathBuf,
-    args: Vec<String>,
+    pub args: Vec<String>,
     cwd: PathBuf,
     stdin: Option<String>,
     timeout: Duration,
@@ -151,6 +152,19 @@ pub fn policy(
     })
 }
 
+/// Holds one program start.
+pub fn budget<'m>(task: &'m Meter, req: &ExecReq) -> Result<Reservation<'m>, HostError> {
+    task.reserve(1).map_err(|full| {
+        full.violation(
+            format!("`{}` was not started: the task may start {} programs", req.cmd, full.limit),
+            "No more programs can be started in this task. Finish with what you have and say what is still to be \
+             run."
+                .into(),
+        )
+        .into()
+    })
+}
+
 /// What the body needs from the host besides the request.
 pub struct ExecEnv<'a> {
     pub files: &'a TaskSpills,
@@ -167,8 +181,14 @@ pub struct ExecEnv<'a> {
 /// `ctx.deadline` (the group is killed, `timed_out: true`), when a stream hits the hard cap or
 /// the task's spill budget is used up (killed, `output_cap_hit: true`) or when `ctx.is_cancelled()` is
 /// set (killed, an error). Every kill also kills the child by pid: a program that left its
-/// process group is out of the group's reach.
-pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Value, HostError> {
+/// process group is out of the group's reach. `held` is charged once a process was started, also
+/// when the sandbox then reports that it could not start the program: a program can print the same.
+pub fn body(
+    req: ExecReq,
+    env: &ExecEnv<'_>,
+    ctx: &CallContext<'_>,
+    mut held: Reservation<'_>,
+) -> Result<Value, HostError> {
     let start = Instant::now();
     let command_deadline = start + req.timeout;
     let deadline = command_deadline.min(ctx.deadline);
@@ -214,6 +234,7 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
     let sandboxed = job.is_some();
     let mut child =
         command.spawn().map_err(|e| HostError::new(format!("exec: cannot start `{}`: {e}", req.cmd)))?;
+    held.spend(1);
 
     let setup = |what: &str, e: io::Error| HostError::new(format!("exec: cannot set up {what}: {e}"));
     let mut stdin = match (req.stdin, child.stdin.take()) {
