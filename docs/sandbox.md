@@ -227,7 +227,9 @@ CARGO_HOME = "~/.cargo"
 RUSTUP_HOME = "~/.rustup"
 ```
 
-Add `"~/.cargo/config.toml"` if your builds need its settings and it holds no token.
+Add `"~/.cargo/config.toml"` if your builds need its settings and it holds no token. Under Landlock a new
+project needs `Cargo.lock` and `target/` before its first build in ader
+([why](#native-split-grants-with-fail-closed-scan-and-detection-afterwards)).
 
 **Node** (nvm, and global packages in `~/.npm-global`; the `bin` directories have to be on `PATH`):
 
