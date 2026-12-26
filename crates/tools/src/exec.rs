@@ -181,7 +181,8 @@ pub struct ExecEnv<'a> {
 /// `ctx.deadline` (the group is killed, `timed_out: true`), when a stream hits the hard cap or
 /// the task's spill budget is used up (killed, `output_cap_hit: true`) or when `ctx.is_cancelled()` is
 /// set (killed, an error). Every kill also kills the child by pid: a program that left its
-/// process group is out of the group's reach. `held` is charged once the program was started.
+/// process group is out of the group's reach. `held` is charged once a process was started, also
+/// when the sandbox then reports that it could not start the program: a program can print the same.
 pub fn body(
     req: ExecReq,
     env: &ExecEnv<'_>,
@@ -298,7 +299,6 @@ pub fn body(
             )));
         }
         if let Some(why) = sandbox::setup_failure(status.code(), &err.head) {
-            held.spend(0);
             return Err(HostError::new(format!("exec: the sandbox could not start `{}`: {why}", req.cmd)));
         }
     }

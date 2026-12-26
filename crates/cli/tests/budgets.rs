@@ -1,6 +1,8 @@
 //! Budgets and deny patterns of the real binary: the global file, the project file, the event
 //! stream. The provider is a local mock.
 
+mod common;
+
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -84,6 +86,19 @@ fn project(config: &str) -> (tempfile::TempDir, tempfile::TempDir) {
     let (dir, global) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     fs::write(dir.path().join("ader.toml"), config).unwrap();
     (dir, global)
+}
+
+/// A program can print what the sandbox prints when it cannot start one. It must not get its
+/// start back for that.
+#[test]
+fn a_program_that_looks_like_a_failed_sandbox_still_counts() {
+    common::each_backend(|backend| {
+        let dir = tempfile::tempdir().unwrap();
+        let h = common::host(dir.path(), backend, |c| c.budget.exec_max = 1);
+        let first = common::sh(&h, "echo 'ader-sandbox: no such thing' >&2; exit 125");
+        assert!(first["violation"].as_str().unwrap().contains("could not start"), "{first}");
+        assert_eq!(common::sh(&h, "exit 0")["rule"], "budget.exec_max");
+    });
 }
 
 #[test]
