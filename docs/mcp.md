@@ -4,8 +4,6 @@ ader is an MCP client. A server configured in `ader.toml` is a namespace for the
 `tools.<name>.<tool>({ ... })`. Tools only: no resources, prompts, sampling, elicitation or OAuth.
 
 ```toml
-allow.exec = ["docs-server"]
-
 [mcp.docs]                         # a program, spoken to on stdin and stdout
 command = ["docs-server", "--stdio"]
 env = { DOCS_TOKEN = "$DOCS_TOKEN" }
@@ -17,13 +15,18 @@ headers = { Authorization = "Bearer $TRACKER_LOGIN" }
 
 | Key | Meaning |
 |---|---|
-| `command` | program and arguments. The program is a bare name that must be in the effective `allow.exec` |
+| `command` | program and arguments. The program is a bare name, looked up where `exec` looks |
 | `env` | variables for the program, on top of what `exec` gives a program |
 | `url` | `https://` or `http://`, without user name, password or fragment |
 | `headers` | sent with every request. `Authorization`, `Proxy-Authorization` and `Cookie` must hold a reference |
 | `enabled` | `false` switches the server off; its variables are then not looked up |
+| `sandbox` | `false` runs the program [outside the sandbox](#outside-the-sandbox). Global file only, and only with `command` |
 
-A server has either `command` or `url`. Unknown keys and wrong types are errors with line and field.
+A server has either `command` or `url`, and a name of at most 64 characters. Unknown keys and wrong types are
+errors with line and field.
+
+A server in your [global file](config.md) needs no entry in `allow.exec`: that list says what scripts may start,
+and naming the command there is permission enough. So the server also works in a project with a list of its own.
 
 ## Secrets
 
@@ -58,12 +61,16 @@ project_hosts = ["docs.example", "127.0.0.1:8080"]   # hosts they may use
 ```
 
 - Without these keys a project's servers get no variable and no connection, loopback included. A host without a
-  port stands for the scheme's default port.
+  port stands for the scheme's default port, one with a port for that port only.
 - ader's own variables (`ANTHROPIC_API_KEY`, proxies and so on) can never be referred to from a project file.
 - A reference is sent over `https://` only, except to loopback.
 - A program runs only if it is in the effective `allow.exec` and the OS sandbox is on.
-- A server of the global file cannot be redefined, also not by a name that gives the same identifier; `enabled =
-  false` switches it off.
+- `sandbox` is refused, whatever its value.
+- A server of the global file cannot be redefined; `enabled = false` under its name switches it off. Its name in
+  scripts is safe too: the global file's servers are named first, and a project's server whose identifier is taken
+  gets the next free number.
+- `sandbox.backend = "off"` is refused while a program of the global file relies on the sandbox, unless the global
+  file sets `backend` to `off` itself.
 
 ## In a script
 
@@ -73,7 +80,8 @@ answers. No server is started or contacted until a script asks: `api("docs")`, a
 
 Names that are no JavaScript identifiers follow the catalog's rules: `dev-docs` is `tools.dev_docs`, and
 a clash gets `_2`. A server called `fs`, `exec`, `net` or `code` is always `tools.fs_2` and so on, because ader has
-functions of these names.
+functions of these names. So do tools called `then` or `toJSON` (`then_2`), which JavaScript would call by itself.
+A server that offers no tools has an empty namespace, and `api()` says so.
 
 A call returns `{ text, structured?, other? }`: all text blocks joined by a line end, the structured content
 (typed by the tool's output schema), and every other content block as it came. A long `text` is cut like the output
@@ -83,19 +91,27 @@ of `exec`; `omitted_bytes` and `full_output` then say what is missing and where 
 |---|---|---|
 | `McpToolError` | the tool reports a failure (`isError`); the message is its text | `server`, `tool`, `structured?`, `other?` |
 | `McpError` | the server gave no usable answer | `server`, `kind`, `code?`, `data?`, `status?` |
-| `Violation` | the program is not in `allow.exec`, or it changed something it must not | as for `exec` |
+| `Violation` | the program may not be started, or it changed something it must not | as for `exec` |
 
 `kind` is `timeout`, `cancelled`, `crashed`, `network`, `http`, `protocol` or `rpc` (the server answered with a
-JSON-RPC error). A failed call is not repeated by ader, because it may have had an effect.
+JSON-RPC error). A failed call is not repeated by ader, because it may have had an effect. If `data` is too large
+for a script, the other fields of that error are lost with it: a cut text of all of them is left in
+`truncated_fields`.
 
-A call may take as long as its script (`budget.script_s`). Starting a server and listing its tools may
-take 20 seconds each. A message may have 16 MiB, a server 2000 tools.
+A call may take as long as its script (`budget.script_s`). Starting a server may take 30 seconds and listing its
+tools another 20, both within the time of the script. A message may have 16 MiB, a server 2000 tools.
+
+A call that is cancelled or runs out of time is stopped at the server too. A program is ended. Behind a URL
+the connection is closed, which other calls do not notice; a server that began with `initialize` also gets
+`notifications/cancelled`. ader does not wait for that message, so it is lost when ader itself ends right after, as
+with Ctrl+C in a run with `-p`: such a server goes on until it is done.
 
 ## Servers that are programs
 
 They run like a program of `tools.exec`: in the same OS sandbox ([sandbox.md](sandbox.md)), in the project root,
-with the same environment plus `env`. In particular they have **no network and a private home directory**, so
-`npx -y some-server` cannot download anything: install the server first and name its program. The hosts in
+with the same environment plus `env`. In particular they have **no network and a private home directory**. So
+`npx -y some-server` cannot download anything there, and what is installed in your home directory does not
+run there: install the server for the whole system, or [take it out of the sandbox](#outside-the-sandbox). The hosts in
 `allow.net` are for `exec` and `tools.net.fetch`, not for servers. The command patterns of
 [`hooks.deny`](budgets.md#commands) apply to `command`, and every start counts for `budget.exec_max`.
 
@@ -106,15 +122,47 @@ end, so:
 - with bubblewrap a server runs on until a call changes the project; then it is ended and started again
   for the next call. It is also started again after ader changed the project, because it would see old files;
 - with Landlock it is ended after every call, because changes can be checked only then;
-- without a sandbox it runs on.
+- with `sandbox.backend = "off"` it runs on.
 
 What a server keeps only in memory is lost when it is started again. Files edited outside of ader during a task
 may not be seen by a server that runs on under bubblewrap. After a timeout, a cancel or a crash the
 program is ended, its changes of that call are dropped (bubblewrap), and the next call starts it again.
 
 All servers end with the task, together with the programs they started. In the [line mode](repl.md) and in rpc mode
-every prompt is a task, so the next one starts them again. With the sandbox `off`, other programs of the same user
-can read a server's environment, as they can that of any other process.
+every prompt is a task, so the next one starts them again. The line mode names the configured servers when it starts,
+and marks programs that no sandbox holds.
+
+### Outside the sandbox
+
+A program that needs the network or your home directory, such as one that `npx` or `uvx` installs on first use, can be
+taken out of the sandbox, alone and without switching the sandbox off for anything else:
+
+```toml
+# ~/.config/ader/ader.toml
+[mcp.docs]
+command = ["npx", "-y", "some-docs-server"]
+sandbox = false
+```
+
+**Such a server runs with your rights.** It can read and change every file you can, and use the network. Nothing it
+does is checked, staged or undone by ader, and `allow` does not apply to it. Only use it for a server you would
+start yourself. `hooks.deny` and `budget.exec_max` still apply to its start, and it works on machines without a
+working sandbox.
+
+- It gets ader's environment without the variables that look private, plus `env`. Entries of `PATH` that lie in the
+  project are left out.
+- It does **not** start in the project but in an empty directory of its own, which is deleted at the end. Programs
+  like `npx`, `uvx` and `python -m` take code and settings from the directory they start in, and a cloned
+  repository could have put some there. A server that is to work on files needs their absolute path in `command`.
+- It keeps running for the whole task, and its calls do not wait for `fs` and `exec`.
+
+It is ended in steps, so that it can clean up what it started (a browser, for example): its stdin is closed, after
+250 ms its process group gets `SIGTERM`, and after another 200 ms `SIGKILL`. A program under
+`sandbox.backend = "off"` is ended the same way, but starts in the project.
+
+Without a sandbox, in either way, ader reaches only the process group of the server: a child that moves to a group of
+its own can outlive it. Other programs of the same user can read the server's environment, as they can that of any
+other process.
 
 ## Protocol
 
@@ -125,7 +173,8 @@ Arguments marked with `x-mcp-header` are repeated in headers. A tool whose defin
 and the namespace says so.
 
 Not supported: the HTTP+SSE transport of 2024-11-05, resuming an event stream that broke off, answering requests of a
-server over HTTP (over stdio, `ping` is answered and everything else declined), and listing the tools
-again after `HeaderMismatch` or `tools/list_changed`; tools are listed once per task.
+server over HTTP (over stdio, `ping` is answered, one that comes between two calls with the next call, and
+everything else declined), and listing the tools again
+after `HeaderMismatch` or `tools/list_changed`; tools are listed once per task.
 
 Whatever a server says about its tools (`readOnlyHint` and other annotations) is not relied on.

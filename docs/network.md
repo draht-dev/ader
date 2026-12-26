@@ -8,7 +8,7 @@ sandbox is on). `allow.net` lists the hosts they may reach, and the same list ho
 
 ader's own traffic is separate and not affected by any of this: requests to the model provider and to
 [MCP servers](mcp.md) with a `url`. An MCP server that is a program has no network in the sandbox, whatever is
-listed here.
+listed here. One with `sandbox = false` has your network, and this list does not hold for it.
 
 ## `allow.net`
 

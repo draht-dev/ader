@@ -113,11 +113,12 @@ secrets and for servers that a project defines.
 
 | Key | Type | Meaning |
 | --- | --- | --- |
-| `command` | array of strings | Program and arguments of a server that is a program. The program must be in `allow.exec`. |
+| `command` | array of strings | Program and arguments of a server that is a program. In a project file the program must be in `allow.exec`. |
 | `env` | table of strings | Variables for that program. `$NAME` refers to an environment variable of ader. |
 | `url` | string | Address of a server that speaks Streamable HTTP. A server has either `url` or `command`. |
 | `headers` | table of strings | Headers of every request to that address, with references as in `env`. |
 | `enabled` | boolean | `false` switches the server off. The default is `true`. |
+| `sandbox` | boolean | Global file only, with `command`. `false` runs the program [outside the sandbox](mcp.md#outside-the-sandbox), with your rights. The default is `true`. |
 
 ## Sandbox
 

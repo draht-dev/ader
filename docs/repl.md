@@ -12,6 +12,8 @@ AGENTS.md is part of the prompt (812 bytes)
 > why does the parser test fail?
 ```
 
+With [MCP servers](mcp.md) a line such as `MCP servers: docs, files (no sandbox)` names them.
+
 `-C`, `--model`, `--effort` and `--no-session` work as with `-p`. Whether it starts depends on stdin
 alone: if that is no terminal, `ader` without `-p` is a usage error (exit 2), as before. There is no
 full-screen interface in v0.1.

@@ -73,7 +73,10 @@ that refused the call. Earlier writes can persist even if a later call fails.
   whatever a script sends to it. See [network access](network.md).
 - `[mcp.<name>]` adds the tools of an [MCP server](mcp.md). A server behind a `url` is
   trusted with whatever a script sends to it, and `allow.net` does not apply to it. One
-  that is a program follows the rules of `exec`, without a network in the sandbox.
+  that is a program runs in the sandbox like a program of `exec`, without a network. If your
+  global file defines it, it needs no entry in `allow.exec`. With `sandbox = false` there, it
+  runs [outside the sandbox](mcp.md#outside-the-sandbox) with your account's access. A project
+  cannot set that.
 - `allow.exec` names programs that `tools.exec` may start directly. The host resolves
   bare names on a search path excluding empty, relative and project entries. It
   passes arguments directly, without a shell. An allowed interpreter, build tool
@@ -96,7 +99,8 @@ does not block ader's own model requests.
 **`off` runs commands with your user account's access.** ader warns when such a
 task can run programs. It still filters private environment variables. A program
 can otherwise access your files, credentials, processes and network directly.
-Do not enable it for untrusted code.
+Do not enable it for untrusted code. If only one MCP server needs it, take
+[that server](mcp.md#outside-the-sandbox) out of the sandbox and leave it on for the rest.
 
 ### Important limits
 

@@ -55,14 +55,15 @@ stricter: `allow.net` and `sandbox.bwrap_path` cannot be opened by a project at 
 | `hooks.truncate_kb` | limit | at most the global value |
 | `hooks.deny` | deny list | add patterns, never remove one: both lists apply, so `deny = []` changes nothing. No value is an error for loosening |
 | `hooks.log` | safeguard (audit log) | not turn it off when the global file turns it on; may turn it on |
-| `sandbox.backend` | safeguard (OS sandbox for `exec`) | not use `off` when the global value is `auto`, `landlock` or `bwrap`; may narrow a global `auto` to `landlock` or `bwrap`; may not switch a global `landlock` or `bwrap` to another value |
+| `sandbox.backend` | safeguard (OS sandbox for `exec`) | not use `off` when the global value is `auto`, `landlock` or `bwrap`, or when the global file has none and defines an MCP server that runs in the sandbox; may narrow a global `auto` to `landlock` or `bwrap`; may not switch a global `landlock` or `bwrap` to another value |
 | `sandbox.bwrap_path` | global only | not set it at all, whether or not the global file does (a bwrap binary named by a project would run unconfined and defeat the sandbox); the error is exit 2 and names the project file and line |
 | `model.use` | free | any model as `provider/model`, or a role: a name without a slash, whose chain of models is read from the project's `.draht/router.json` ([router.md](router.md)). Not a security setting; ader's provider check still applies, and keys and base URLs come from the environment |
 | `model.effort` | free | any level |
 | `hooks.hint` | free | either (it only changes the prompt text) |
 | `code.graph` | free | name another graph file; the project value wins over the global one. It names a file, not a permission: reading it is checked against the layered `allow.read` |
 | `mcp.<name>` of the global file | fixed | not change it; may write `enabled = false` to switch the server off ([mcp.md](mcp.md)) |
-| `mcp.<name>` of the project | permitted by the global file | define a server; a stdio server only while the sandbox is on, `env` and `headers` only with variables in `mcp.project_env`, `url` only with a host in `mcp.project_hosts` |
+| `mcp.<name>` of the project | permitted by the global file | define a server; a stdio server only while the sandbox is on and with its program in the effective `allow.exec`, `env` and `headers` only with variables in `mcp.project_env`, `url` only with a host in `mcp.project_hosts` |
+| `mcp.<name>.sandbox` | global only | not set it at all, also not to `true` or on an entry that only switches the server off: `false` runs the server [with the user's rights](mcp.md#outside-the-sandbox) |
 | `mcp.project_env`, `mcp.project_hosts` | global only | not set them at all; without them no server of a project file gets a variable or a connection |
 
 The effective value of a field both files set is the project's, which is known to be at least as
