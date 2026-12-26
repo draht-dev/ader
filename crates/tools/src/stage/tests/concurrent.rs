@@ -494,6 +494,30 @@ fn what_somebody_else_does_with_a_new_directory_during_the_commit_stays() {
 }
 
 #[test]
+fn undoing_the_commit_brings_nothing_back_into_a_directory_with_the_number_of_the_old_one() {
+    let same_number = (0..10).any(|_| {
+        let p = old(&["a/gone", "a/x", "z/end"]);
+        put(&p.upper.join("a/gone"), "");
+        if !mark(&p.upper.join("a/gone"), "whiteout", b"y") {
+            return true;
+        }
+        let dir = p.root.join("a");
+        let number = fs::metadata(&dir).unwrap().ino();
+        let error = during_the_commit(&p, || {
+            fs::remove_dir_all(&dir).unwrap();
+            fs::create_dir(&dir).unwrap();
+            fs::write(p.root.join("z/end"), "edit").unwrap();
+        })
+        .unwrap_err();
+        assert_eq!((count_files(&dir), error.restored), (0, false), "{error:?}");
+        fs::metadata(&dir).unwrap().ino() == number
+    });
+    if !same_number {
+        eprintln!("SKIPPED: this file system gave no number to two directories");
+    }
+}
+
+#[test]
 fn undoing_the_commit_leaves_what_somebody_else_wrote_over_its_files() {
     let p = old(&["a/x", "a/removed", "a/other", "z/end"]);
     for file in ["a/new", "a/dir/deep/file", "a/other"] {

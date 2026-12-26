@@ -6,16 +6,16 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use super::conflict::{id, is_gone, rename_new, which, Check, Dir, Id, Place, Theirs};
+use super::conflict::{is_gone, rename_new, which, Check, Dir, Place, Theirs};
 use super::{Change, ALL_MODE};
 use crate::seen::{lock, open_parent};
 
 /// One step. `dir` is the directory it was made in, whatever its path leads to later.
 enum Undo {
     /// `path` was moved to `aside`.
-    Moved { path: PathBuf, dir: Option<Id>, aside: PathBuf },
+    Moved { path: PathBuf, dir: Option<Dir>, aside: PathBuf },
     /// `placed` was put at `path`.
-    Placed { path: PathBuf, dir: Option<Id>, trash: PathBuf, placed: Metadata },
+    Placed { path: PathBuf, dir: Option<Dir>, trash: PathBuf, placed: Metadata },
     /// The mode of the directory at `path`, `dir` itself, was changed.
     Chmod { path: PathBuf, dir: Dir, from: u32, to: u32 },
 }
@@ -27,7 +27,7 @@ struct Folder {
     path: PathBuf,
     /// Its entries are reached through the open directory, wherever somebody moves it now.
     open: Option<File>,
-    id: Option<Id>,
+    id: Option<Dir>,
 }
 
 impl Folder {
@@ -43,14 +43,14 @@ impl Folder {
             lock(dir);
         }
         let meta = self.open.as_ref().map_or_else(|| fs::symlink_metadata(dir), File::metadata);
-        self.id = meta.ok().as_ref().map(id);
+        self.id = meta.ok().map(|meta| which(dir, &meta));
         self.path = dir.to_owned();
         true
     }
 
     /// Whether its path leads to another one by now.
     fn is_elsewhere(&self) -> bool {
-        fs::symlink_metadata(&self.path).ok().as_ref().map(id) != self.id
+        fs::symlink_metadata(&self.path).ok().map(|meta| which(&self.path, &meta)) != self.id
     }
 
     fn at(&self, path: &Path) -> PathBuf {
