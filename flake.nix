@@ -11,7 +11,8 @@
     in {
       devShells = forAll (pkgs: {
         default = pkgs.mkShell ({
-          packages = with pkgs; [ cargo rustc clippy rustfmt rust-analyzer ]
+          # Release planning, installer tests and binary verification use Python and file(1).
+          packages = with pkgs; [ cargo rustc clippy rustfmt rust-analyzer python3 file ]
             # bubblewrap is Linux-only; the sandbox crate reports "unsupported" elsewhere.
             ++ lib.optionals stdenv.hostPlatform.isLinux [ bubblewrap ];
         } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {

@@ -349,7 +349,39 @@ TZ=America/Los_Angeles DIST_DIR="$work/tz1" "$root/scripts/package.sh" t 1.0.0 "
 TZ=Asia/Tokyo DIST_DIR="$work/tz2" "$root/scripts/package.sh" t 1.0.0 "$stub" >/dev/null
 if cmp -s "$work/tz1/ader-1.0.0-t.tar.gz" "$work/tz2/ader-1.0.0-t.tar.gz"; then pass "archive independent of TZ"; else bad "archive depends on TZ"; fi
 
-# 20. The suite itself ignores a real installation's environment (nested run with hostile values).
+# 20. Feed the workflow's version step the relevant part of cargo metadata, then install
+# the resulting prerelease through the same file:// path as a downloaded GitHub release.
+plan() {
+    printf '{"packages":[{"name":"ader","version":"%s"}]}\n' "$1" |
+        GITHUB_REF_TYPE=tag GITHUB_REF_NAME="$2" ADER_LINUX_ONLY_TAG="${3:-}" python3 "$root/scripts/release-plan.py"
+}
+alpha=0.1.0-alpha.1
+plan "$alpha" "v$alpha" > "$work/plan"
+version=$(sed -n 's/^version=//p' "$work/plan")
+if [ "$version" = "$alpha" ] && grep -q 'aarch64-apple-darwin' "$work/plan"; then
+    pass "matching prerelease tag plans all platforms"
+else bad "wrong prerelease plan"; fi
+make_release "$work/alpha" "$version" '#!/bin/sh
+echo "ader 0.1.0-alpha.1"
+'
+if out=$(PATH="$fake:$PATH" ADER_INSTALL_DIR="$work/alpha-bin" ADER_RELEASE_BASE_URL="file://$work/alpha" \
+    sh "$root/install.sh" "v$alpha" 2>&1) && [ "$("$work/alpha-bin/ader" --version)" = "ader $alpha" ]; then
+    pass "packaged prerelease installs by tag"
+else bad "prerelease install: $out"; fi
+if plan "$alpha" v0.1.0 >/dev/null 2>&1 || plan 1.0.0+build v1.0.0+build >/dev/null 2>&1; then
+    bad "release accepted mismatched tag or build metadata"
+else pass "release rejects mismatched tag and build metadata"; fi
+plan "$alpha" "v$alpha" "v$alpha" > "$work/plan"
+if grep -qx 'linux_only=true' "$work/plan" && ! grep -q 'apple-darwin' "$work/plan" &&
+    grep -q x86_64-unknown-linux-musl "$work/plan" && grep -q aarch64-unknown-linux-musl "$work/plan"; then
+    pass "explicit Linux-only tag keeps both Linux builds"
+else bad "wrong Linux-only plan"; fi
+plan "$alpha" "v$alpha" v0.1.0-alpha.0 > "$work/plan"
+if grep -qx 'linux_only=false' "$work/plan" && grep -q 'aarch64-apple-darwin' "$work/plan"; then
+    pass "a previous Linux-only choice never affects another tag"
+else bad "Linux-only choice leaked across tags"; fi
+
+# 21. The suite itself ignores a real installation's environment (nested run with hostile values).
 if [ -z "${ADER_TEST_NESTED:-}" ]; then
     sentinel="$work/sentinel"
     mkdir -p "$sentinel"
