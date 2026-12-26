@@ -75,7 +75,7 @@ pub fn resolve_programs(names: &[String], dirs: &[PathBuf], project_root: &Path)
 
 pub struct ExecReq {
     pub cmd: String,
-    program: PathBuf,
+    pub program: PathBuf,
     pub args: Vec<String>,
     cwd: PathBuf,
     stdin: Option<String>,

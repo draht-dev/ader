@@ -98,6 +98,8 @@ impl Launcher {
         }
         let mut held = exec::budget(&self.budgets.exec, &req)?;
         self.deny.command(&req.cmd, &req.args)?;
+        let backend = req.confinement.as_ref().map(|chosen| chosen.backend);
+        let unseen = self.confinement.toolchains.out_of_reach(&self.sb, backend, &req.program);
         // Read before the mount: a change after it must not be missed.
         let seen = self.changes.load(Ordering::SeqCst);
         let (mut command, job) = command_for(&req, &self.sb, &self.confinement, env, false)?;
@@ -123,6 +125,7 @@ impl Launcher {
             pid,
             helped: job.is_some() || self.confinement.starter().is_some(),
             job,
+            unseen,
             stdin: None,
             stdout: None,
             stderr: None,
@@ -213,6 +216,8 @@ pub struct Service {
     job: Option<Job>,
     /// A helper started it, and says so in its own way when it could not.
     helped: bool,
+    /// What it needs and the sandbox does not show, in words: the reason if it cannot be started.
+    unseen: Option<String>,
     stdin: Option<File>,
     stdout: Option<File>,
     stderr: Option<File>,
@@ -410,7 +415,8 @@ impl Service {
         if let Some(why) = sandbox::setup_failure(code, &self.err_head).filter(|_| self.helped) {
             let what =
                 if self.job.is_some() { "the sandbox could not start it" } else { "it cannot be started" };
-            return ServiceError::Ended(format!("{what}: {why}"));
+            let cause = self.unseen.as_ref().map_or(String::new(), |cause| format!("; {cause}"));
+            return ServiceError::Ended(format!("{what}: {why}{cause}"));
         }
         let how = match code {
             Some(code) if by_itself => format!("it exited with code {code}"),

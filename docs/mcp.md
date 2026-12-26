@@ -118,10 +118,12 @@ ader itself ends right after, as with Ctrl+C in a run with `-p`. Either way the 
 
 They run like a program of `tools.exec`: in the same OS sandbox ([sandbox.md](sandbox.md)), in the project root,
 with the same environment plus `env`. In particular they have **no network and a private home directory**. So
-`npx -y some-server` cannot download anything there, and what is installed in your home directory does not
-run there: install the server for the whole system, or [take it out of the sandbox](#outside-the-sandbox). The hosts in
-`allow.net` are for `exec` and `tools.net.fetch`, not for servers. The command patterns of
-[`hooks.deny`](budgets.md#commands) apply to `command`, and every start counts for `budget.exec_max`.
+`npx -y some-server` cannot download anything there. A server that is installed in your home directory runs there
+once the global file [lists the place](sandbox.md#toolchains-and-package-caches-in-the-home-directory) in
+`sandbox.read`; the error says which one is missing. If that is not enough,
+[take the server out of the sandbox](#outside-the-sandbox). The hosts in `allow.net` are for `exec` and
+`tools.net.fetch`, not for servers. The command patterns of [`hooks.deny`](budgets.md#commands) apply to `command`,
+and every start counts for `budget.exec_max`.
 
 They may change the project where `exec` may, so their calls hold the project lock for writing and take turns
 with `fs` and `exec`. Changes are applied or refused as a whole after each call. For that the program has to
@@ -157,8 +159,8 @@ does is checked, staged or undone by ader, and `allow` does not apply to it. Onl
 start yourself. `hooks.deny` and `budget.exec_max` still apply to its start, and it works on machines without a
 working sandbox.
 
-- It gets ader's environment without the variables that look private, plus `env`. Entries of `PATH` that lie in the
-  project are left out.
+- It gets ader's environment without the variables that look private, plus `[sandbox.env]` and `env`. Entries of
+  `PATH` that lie in the project are left out.
 - It does **not** start in the project but in an empty directory of its own, which is deleted at the end. Programs
   like `npx`, `uvx` and `python -m` take code and settings from the directory they start in, and a cloned
   repository could have put some there. A server that is to work on files needs their absolute path in `command`.

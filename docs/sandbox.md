@@ -217,8 +217,9 @@ host, so `exec` is a `Violation` there. [network.md](network.md) describes the p
 
 Programs do not see the home directory: `HOME` is an empty directory for each call. So `cargo` does not find
 its downloaded packages, and a program that is only a link into the home directory (`npx` of nvm, a global npm
-package, a tool of uv or pipx) cannot start. Two keys of the **global** `ader.toml` change that, for `exec`
-only. `tools.fs.*` does not see the entries, and programs cannot write there.
+package, a tool of uv or pipx) cannot start. Two keys of the **global** `ader.toml` change that, for the
+programs of `exec` and of [MCP servers](mcp.md#servers-that-are-programs) only. `tools.fs.*` does not see the
+entries, and programs cannot write there.
 
 * `sandbox.read` lists what programs may read and execute: absolute paths or `~/…`, directories or files.
 * `[sandbox.env]` sets variables, because a program looks for its files below `HOME` unless it is told
