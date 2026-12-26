@@ -2,11 +2,12 @@
 
 mod args;
 mod events;
+mod repl;
 mod rpc;
 mod sanitize;
 mod sink;
 
-use std::io::{self, Read};
+use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,7 +49,7 @@ fn main() -> ExitCode {
     // never touch config, TLS, the script engine or the credential handover (they print ader's own
     // static text and would otherwise wait for the launcher to close its end of the pipe). The
     // startup rule for the handover covers every command that runs a task.
-    let parsed = args::parse(std::env::args_os().skip(1));
+    let parsed = args::parse(std::env::args_os().skip(1), io::stdin().is_terminal());
     if matches!(parsed, Ok(Command::Version | Command::Help)) {
         sink::install(Redactor::with_credentials(env_secrets(), env_credentials()));
         sink::print_static(&match parsed {
@@ -114,7 +115,7 @@ fn die(mode: Mode, code: u8, line: impl std::fmt::Display, message: impl std::fm
     // The eval kit reads this line: a run without a session log is a known zero cost only if it can
     // show that no request was sent.
     say(NO_REQUEST_LINE);
-    if mode != Mode::Text {
+    if matches!(mode, Mode::Json | Mode::Rpc) {
         events::write_line(&events::error(&sanitize(&message.to_string()), i32::from(code)));
     }
     ExitCode::from(code)
@@ -128,7 +129,7 @@ fn run(options: Options) -> ExitCode {
     let mode = options.mode;
     let prompt = match options.task {
         Some(task) => task,
-        None if mode == Mode::Rpc => String::new(),
+        None if matches!(mode, Mode::Rpc | Mode::Repl) => String::new(),
         None => {
             let mut text = String::new();
             if let Err(e) = io::stdin().read_to_string(&mut text) {
@@ -137,7 +138,7 @@ fn run(options: Options) -> ExitCode {
             text
         }
     };
-    if prompt.trim().is_empty() && mode != Mode::Rpc {
+    if prompt.trim().is_empty() && matches!(mode, Mode::Text | Mode::Json) {
         let message = "missing task: the task is empty";
         if mode == Mode::Json {
             events::write_line(&events::error(message, i32::from(USAGE_ERROR)));
@@ -178,6 +179,9 @@ fn run(options: Options) -> ExitCode {
     };
     for notice in notices {
         say(format_args!("ader: {notice}"));
+    }
+    if mode == Mode::Repl {
+        return repl::start(client, &config, &root, options.session, project);
     }
 
     // The first signal asks the run to stop (children killed, temp files removed, summary

@@ -8,10 +8,10 @@ use std::borrow::Cow;
 use std::io::{self, IsTerminal, Write};
 use std::sync::OnceLock;
 
-use ader_hooks::Redactor;
+use ader_hooks::{Redactor, StreamMasker};
 use serde_json::Value;
 
-use crate::sanitize::sanitize;
+use crate::sanitize::{self, sanitize};
 
 static REDACTOR: OnceLock<Redactor> = OnceLock::new();
 
@@ -56,6 +56,67 @@ pub fn answer(text: &str) {
     let _ =
         if stdout.is_terminal() { writeln!(stdout, "{}", clean(&text)) } else { writeln!(stdout, "{text}") };
     let _ = stdout.flush();
+}
+
+/// The answer on stdout while it streams in, by the rules of [`answer`]. The filter for a terminal
+/// can join the two halves of a credential that a control character separated, also over two
+/// pieces, so the masking comes after it and holds the end of the text back while it could be one.
+pub struct AnswerStream {
+    /// `None` when stdout is no terminal: it gets the bytes as they are.
+    filter: Option<sanitize::Stream>,
+    masker: StreamMasker,
+    /// Text was written since the last line end.
+    open_line: bool,
+}
+
+impl AnswerStream {
+    pub fn new() -> Self {
+        Self {
+            filter: io::stdout().is_terminal().then(sanitize::Stream::default),
+            masker: Self::masker(),
+            open_line: false,
+        }
+    }
+
+    fn masker() -> StreamMasker {
+        REDACTOR.get().map_or_else(|| StreamMasker::new(&Redactor::default()), StreamMasker::new)
+    }
+
+    pub fn push(&mut self, text: &str) {
+        let text = match &mut self.filter {
+            Some(filter) => filter.push(text),
+            None => text.to_owned(),
+        };
+        let text = self.masker.push(&text);
+        self.write(&text);
+    }
+
+    /// Writes what is held back and ends the line. The next [`AnswerStream::push`] starts a new text.
+    pub fn end(&mut self) {
+        let rest = self.filter.as_mut().map(sanitize::Stream::finish).unwrap_or_default();
+        let mut text = self.masker.push(&rest);
+        text.push_str(&self.masker.finish());
+        self.masker = Self::masker();
+        self.write(&text);
+        if std::mem::take(&mut self.open_line) {
+            self.write("\n");
+        }
+    }
+
+    fn write(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let mut stdout = io::stdout().lock();
+        let _ = stdout.write_all(text.as_bytes()).and_then(|()| stdout.flush());
+        self.open_line = !text.ends_with('\n');
+    }
+}
+
+/// The REPL's prompt on stderr: ader's own fixed text, without a line end.
+pub fn prompt(text: &str) {
+    let mut stderr = io::stderr().lock();
+    let _ = write!(stderr, "{text}").and_then(|()| stderr.flush());
 }
 
 /// One JSON record on stdout, whole: a line is never interleaved with another. Every string, key

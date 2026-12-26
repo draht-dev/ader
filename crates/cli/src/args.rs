@@ -8,6 +8,7 @@ use lexopt::prelude::*;
 pub const USAGE: &str = "\
 Usage: ader -p <task> [options]
        ader --mode rpc [options]
+       ader [options]                 (on a terminal: one prompt after the other, see docs/repl.md)
 
 ader runs a coding agent with exactly one tool, `codemode`, in a project directory.
 
@@ -33,6 +34,8 @@ pub enum Mode {
     Text,
     Json,
     Rpc,
+    /// Text mode without a task, on a terminal: prompts are read line by line.
+    Repl,
 }
 
 #[derive(Debug, PartialEq)]
@@ -45,7 +48,7 @@ pub enum Command {
 #[derive(Debug, PartialEq)]
 pub struct Options {
     pub mode: Mode,
-    /// `None` when the task is read from stdin, and always in rpc mode.
+    /// `None` when the task is read from stdin, and always in rpc mode and in the REPL.
     pub task: Option<String>,
     pub root: Option<PathBuf>,
     pub model: Option<String>,
@@ -53,8 +56,9 @@ pub struct Options {
     pub session: bool,
 }
 
-/// Returns a one-line message for a usage error.
-pub fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, String> {
+/// Returns a one-line message for a usage error. `terminal` says whether stdin is one: only then a
+/// command line without a task starts the REPL.
+pub fn parse(args: impl IntoIterator<Item = std::ffi::OsString>, terminal: bool) -> Result<Command, String> {
     let mut parser = lexopt::Parser::from_args(args);
     let mut task: Option<Option<String>> = None;
     let mut mode = Mode::Text;
@@ -101,6 +105,10 @@ pub fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Comma
         (Mode::Rpc, Some(_)) => return Err("--mode rpc takes its tasks as prompt commands, not -p".into()),
         (Mode::Rpc, None) => None,
         (_, Some(task)) => task,
+        (Mode::Text, None) if terminal => {
+            mode = Mode::Repl;
+            None
+        }
         (_, None) => return Err("missing task: use -p \"<task>\"".into()),
     };
     if let Some(m) = &model {
@@ -116,7 +124,21 @@ mod tests {
     use super::*;
 
     fn parse_str(args: &[&str]) -> Result<Command, String> {
-        parse(args.iter().map(std::ffi::OsString::from))
+        parse(args.iter().map(std::ffi::OsString::from), false)
+    }
+
+    #[test]
+    fn only_text_mode_without_a_task_on_a_terminal_is_the_repl() {
+        let mode = |args: &[&str], terminal| match parse(args.iter().map(std::ffi::OsString::from), terminal)
+        {
+            Ok(Command::Run(o)) => Some((o.mode, o.task)),
+            _ => None,
+        };
+        assert_eq!(mode(&["--model", "a/b"], true), Some((Mode::Repl, None)));
+        assert_eq!(mode(&["--model", "a/b"], false), None);
+        assert_eq!(mode(&["--mode", "json"], true), None);
+        assert_eq!(mode(&["-p", "-"], true), Some((Mode::Text, None)));
+        assert_eq!(mode(&["--mode", "rpc"], true), Some((Mode::Rpc, None)));
     }
 
     #[test]

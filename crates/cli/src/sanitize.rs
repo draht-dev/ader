@@ -98,6 +98,33 @@ fn skip_short_escape(chars: &mut Chars) {
     }
 }
 
+/// [`sanitize`] for text that arrives in pieces, so that a sequence split over two of them goes
+/// whole too. Every sequence ends at a newline at the latest: from the first character of a line
+/// that can start one, the line is held back until it is complete.
+#[derive(Default)]
+pub struct Stream {
+    held: String,
+}
+
+impl Stream {
+    pub fn push(&mut self, text: &str) -> String {
+        self.held.push_str(text);
+        let line = self.held.rfind('\n').map_or(0, |at| at + 1);
+        let safe = self.held[line..].find(starts_sequence).map_or(self.held.len(), |at| line + at);
+        let rest = self.held.split_off(safe);
+        sanitize(&std::mem::replace(&mut self.held, rest))
+    }
+
+    /// What is still held back. The text is over.
+    pub fn finish(&mut self) -> String {
+        sanitize(&std::mem::take(&mut self.held))
+    }
+}
+
+fn starts_sequence(c: char) -> bool {
+    matches!(c, '\u{1b}' | '\u{9b}' | '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}')
+}
+
 /// One line, sanitised and at most `max` characters; a cut ends in `…`.
 pub fn one_line(text: &str, max: usize) -> String {
     let clean = sanitize(text).replace(['\n', '\t'], " ");
@@ -167,6 +194,27 @@ mod tests {
     #[test]
     fn short_escapes_and_a_dangling_escape_go() {
         assert_eq!(sanitize("a\u{1b}cb\u{1b}(Bc\u{1b}7d\u{1b}"), "abcd");
+    }
+
+    #[test]
+    fn a_stream_cut_anywhere_gives_the_text_the_whole_filter_gives() {
+        let text = "a\u{1b}[31mred\u{1b}[0m\nx\u{1b}]52;c;aGVsbG8=\u{7}y\u{9d}0;t\u{9c}z\n\u{1b}]8;;open\nnext\u{1b}";
+        let chars: Vec<char> = text.chars().collect();
+        for size in 1..chars.len() {
+            let mut stream = Stream::default();
+            let mut out = String::new();
+            for piece in chars.chunks(size) {
+                out.push_str(&stream.push(&piece.iter().collect::<String>()));
+            }
+            out.push_str(&stream.finish());
+            assert_eq!(out, sanitize(text), "pieces of {size}");
+        }
+    }
+
+    #[test]
+    fn a_stream_passes_plain_text_on_at_once() {
+        let mut stream = Stream::default();
+        assert_eq!((stream.push("no newline"), stream.push(" yet")), ("no newline".into(), " yet".into()));
     }
 
     #[test]
