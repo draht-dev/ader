@@ -266,7 +266,7 @@ fn a_wrong_bwrap_path_is_to_be_corrected_in_the_file_that_sets_it() {
         let (message, hint) = refused.split_once('\n').unwrap();
         assert!(message.contains(&configured), "{message}");
         let correct = hint.find("correct `bwrap_path`").unwrap_or_else(|| panic!("{hint}"));
-        assert!(correct < hint.find("\"off\"").unwrap(), "{hint}");
+        assert!(correct < hint.find("backend = \"auto\"").unwrap(), "{hint}");
         assert!(hint.contains(&file) && hint.contains(&line), "no {file} or no {line} in {hint}");
         if landlock_problem().is_none() {
             let warning = run(place, "auto", bwrap);
@@ -277,6 +277,6 @@ fn a_wrong_bwrap_path_is_to_be_corrected_in_the_file_that_sets_it() {
     }
     // Where the line has been followed, there is nothing more to correct.
     let refused = run(&other, "bwrap", &on_path);
-    assert!(refused.contains("\"off\"") && !refused.contains("bwrap_path"), "{refused}");
+    assert!(refused.contains("backend = \"auto\"") && !refused.contains("bwrap_path"), "{refused}");
     assert!(!working_backends().is_empty() || landlock_problem().is_some());
 }

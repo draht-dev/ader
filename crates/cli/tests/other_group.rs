@@ -89,6 +89,7 @@ fn programs_change_a_project_of_another_group_and_the_user_learns_once_why_and_w
     let hint = e.fields["hint"].as_str().unwrap();
     assert!(e.message.contains(&g.main) && e.message.contains(&g.other), "{e:?}");
     assert!(hint.contains(&format!("sg {} ", g.other)) && hint.contains("chgrp -hR"), "{e:?}");
+    assert!(hint.contains("backend = \"auto\"") && !hint.contains("off"), "{e:?}");
     assert!(!f.root().join("src/ran").exists());
 
     // The folder is named if it is not the project.

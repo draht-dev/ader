@@ -417,12 +417,17 @@ impl SandboxRuntime {
             }
         }
         let first = advice.map_or(String::new(), |advice| format!("{advice}. Otherwise "));
+        // No sandbox is the last resort, not the first.
+        let (value, effect) = match want {
+            Want::Auto => ("off", "runs programs without confinement"),
+            Want::Landlock | Want::Bwrap => ("auto", "tries the other one, too"),
+        };
         Err(violation(
             format!("exec is refused: no OS sandbox can be used here ({})", reasons.join("; ")),
             format!(
                 "Programs run only inside an OS sandbox: bubblewrap with user namespaces, or Linux 6.2 or newer with \
-                 Landlock. Only the user can change this: {first}`backend = \"off\"` under [sandbox] in {} runs \
-                 programs without confinement.",
+                 Landlock. Only the user can change this: {first}`backend = \"{value}\"` under [sandbox] in {} \
+                 {effect}.",
                 self.advice.file
             ),
         ))

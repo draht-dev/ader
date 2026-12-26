@@ -689,6 +689,8 @@ body, so a host-side edit cannot interleave with staging and its apply step. The
   Save the file again or `touch` it, and the next build includes it (#80).
 * The check for [files of another group](#files-of-another-group) sees only the direct entries of a folder. A project
   whose files belong to another group only further down keeps bubblewrap, and programs that change those fail with a hint.
+* Under bubblewrap files of other users appear as files of `nobody` (65534), also those of root such as `/nix/store`. Programs
+  that check who owns a file, as some test suites do, can fail there.
 * A program gets no UDP, netlink, raw or other sockets, with bubblewrap neither. So `os.networkInterfaces()` throws in
   Node.js, and so do tools that call it, for example to print the address of a development server.
 * The network proxy needs bubblewrap: with entries in `allow.net`, `exec` is refused under the native backend and
