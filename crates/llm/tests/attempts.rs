@@ -1,0 +1,159 @@
+//! `Provider::send_reporting` names every request a call makes, against a local mock. No network.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use ader_llm::{Anthropic, Attempt, Auth, LlmError, Message, OpenAi, OpenAiFlavor, Provider, Request, Tool};
+use serde_json::json;
+
+const KEY: &str = "sk-test-key-123456";
+
+/// Answers one request per reply (status, content type, body); returns the URL and the number of requests seen.
+fn mock(replies: Vec<(u16, &'static str, String)>) -> (String, Arc<AtomicUsize>) {
+    std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(AtomicUsize::new(0));
+    let count = seen.clone();
+    thread::spawn(move || {
+        for (status, kind, body) in replies {
+            let Ok((mut conn, _)) = listener.accept() else { return };
+            let mut reader = BufReader::new(conn.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            count.fetch_add(1, Ordering::SeqCst);
+            let head = format!("HTTP/1.1 {status} X\r\nconnection: close\r\ncontent-type: {kind}\r\n\r\n");
+            let _ = conn.write_all(head.as_bytes()).and_then(|()| conn.write_all(body.as_bytes()));
+        }
+    });
+    (url, seen)
+}
+
+fn failure(status: u16, usage: Option<(u64, u64)>) -> (u16, &'static str, String) {
+    let mut body = json!({"error": {"type": "e", "message": "m"}});
+    if let Some((input, output)) = usage {
+        body["usage"] = json!({"input_tokens": input, "output_tokens": output,
+                               "prompt_tokens": input, "completion_tokens": output});
+    }
+    (status, "application/json", body.to_string())
+}
+
+fn anthropic_answer() -> (u16, &'static str, String) {
+    let events = [
+        json!({"type": "message_start", "message": {"id": "m", "model": "x",
+               "usage": {"input_tokens": 5, "output_tokens": 1}}}),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "ok"}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}}),
+        json!({"type": "message_stop"}),
+    ];
+    let body = events.iter().map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()));
+    (200, "text/event-stream", body.collect())
+}
+
+fn openai_answer() -> (u16, &'static str, String) {
+    let body = [
+        json!({"id": "c", "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": null}]}),
+        json!({"id": "c", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+        json!({"id": "c", "choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 2}}),
+    ];
+    let body: String = body.iter().map(|e| format!("data: {e}\n\n")).collect();
+    (200, "text/event-stream", body + "data: [DONE]\n\n")
+}
+
+fn request(text: &str) -> Request {
+    Request {
+        model: "m".into(),
+        system: vec![],
+        tool: Tool { name: "t".into(), description: "d".into(), input_schema: json!({"type": "object"}) },
+        messages: vec![Message::User { text: text.into(), cache: false }],
+        max_tokens: 10,
+        effort: None,
+        token_allowance: None,
+    }
+}
+
+/// The error code of the call (`None`: answered), what it reported, and how many requests the server saw.
+fn run(
+    openai: bool,
+    replies: Vec<(u16, &'static str, String)>,
+    text: &str,
+    cancel_after_failures: usize,
+) -> (Option<&'static str>, Vec<Attempt>, usize) {
+    let (url, seen) = mock(replies);
+    // A cancel is set while the client waits to send again: the pause has to outlast a poll of the flag.
+    let pause = Duration::from_millis(if cancel_after_failures == usize::MAX { 1 } else { 200 });
+    let client: Box<dyn Provider> = if openai {
+        let client = OpenAi::new(OpenAiFlavor::Compatible, url, Some(KEY.into()));
+        Box::new(client.with_retry_backoff(pause))
+    } else {
+        Box::new(Anthropic::new(url, Auth::ApiKey(KEY.into())).with_retry_backoff(pause))
+    };
+    let cancel = AtomicBool::new(false);
+    let mut attempts = Vec::new();
+    let mut failures = 0;
+    let result = client.send_reporting(&request(text), &cancel, &mut |_| {}, &mut |attempt| {
+        attempts.push(attempt);
+        if matches!(attempt, Attempt::Failed { .. }) {
+            failures += 1;
+            cancel.store(failures == cancel_after_failures, Ordering::SeqCst);
+        }
+    });
+    (result.err().as_ref().map(LlmError::code), attempts, seen.load(Ordering::SeqCst))
+}
+
+fn failed(attempt: &Attempt) -> Option<(&'static str, Option<u64>)> {
+    match attempt {
+        Attempt::Started => None,
+        Attempt::Failed { outcome, billing } => Some((outcome, billing.and_then(|b| b.budget_tokens()))),
+    }
+}
+
+#[test]
+fn every_request_of_a_call_is_reported_with_what_it_billed() {
+    for openai in [false, true] {
+        let answer = if openai { openai_answer() } else { anthropic_answer() };
+        let replies = vec![failure(429, None), failure(529, Some((30, 4))), answer];
+        let (error, attempts, seen) = run(openai, replies, "hi", usize::MAX);
+        assert_eq!((error, seen), (None, 3), "openai: {openai}");
+        let shape: Vec<_> = attempts.iter().map(failed).collect();
+        assert_eq!(
+            shape,
+            [None, Some(("rate_limited", None)), None, Some(("overloaded", Some(34))), None],
+            "openai: {openai}"
+        );
+    }
+}
+
+#[test]
+fn a_failure_that_ends_the_call_is_the_result_and_not_reported_twice() {
+    let (error, attempts, seen) = run(false, vec![failure(404, None)], "hi", usize::MAX);
+    assert_eq!((error, attempts, seen), (Some("not_found"), vec![Attempt::Started], 1));
+    let (error, attempts, seen) = run(true, (0..3).map(|_| failure(503, None)).collect(), "hi", usize::MAX);
+    let started = attempts.iter().filter(|a| **a == Attempt::Started).count();
+    assert_eq!((error, started, attempts.len(), seen), (Some("overloaded"), 3, 5, 3));
+}
+
+#[test]
+fn a_call_that_sends_nothing_more_leaves_no_request_open() {
+    // Refused by the client itself: the text is blank.
+    let (error, attempts, seen) = run(false, vec![], " ", usize::MAX);
+    assert_eq!((error, attempts, seen), (Some("invalid_request"), vec![], 0));
+    // Cancelled while it waits to send again: the one request made is the one reported as failed.
+    let (error, attempts, seen) = run(false, vec![failure(529, None)], "hi", 1);
+    assert_eq!((error, seen), (Some("cancelled"), 1));
+    assert_eq!(attempts.iter().map(failed).collect::<Vec<_>>(), [None, Some(("overloaded", None))]);
+}

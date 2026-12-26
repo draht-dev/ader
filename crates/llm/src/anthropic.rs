@@ -16,7 +16,8 @@ use crate::http::{parse_retry_after, MAX_RETRY_AFTER_SECS};
 use crate::sse::SseParser;
 use crate::strict;
 use crate::{
-    Billing, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage, UsageKnown,
+    Attempt, Billing, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage,
+    UsageKnown,
 };
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
@@ -138,13 +139,23 @@ impl Provider for Anthropic {
         cancel: &AtomicBool,
         on_event: &mut dyn FnMut(StreamEvent<'_>),
     ) -> Result<Response, LlmError> {
+        self.send_reporting(req, cancel, on_event, &mut |_| {})
+    }
+
+    fn send_reporting(
+        &self,
+        req: &Request,
+        cancel: &AtomicBool,
+        on_event: &mut dyn FnMut(StreamEvent<'_>),
+        on_attempt: &mut dyn FnMut(Attempt),
+    ) -> Result<Response, LlmError> {
         if let Some(why) = &self.refused {
             return Err(LlmError::Setup(why.clone()));
         }
         validate(req)?;
         let body = serde_json::to_vec(&build_body(req, self.eager))
             .map_err(|e| LlmError::InvalidRequest(e.to_string()))?;
-        let mut sink = Sink { f: on_event, count: 0 };
+        let mut sink = Sink { f: on_event, on_attempt, count: 0 };
         let secrets = self.secrets();
         with_retries(self.backoff, cancel, &mut sink, req.token_allowance, |sink| {
             self.attempt(&body, cancel, sink)

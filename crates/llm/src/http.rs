@@ -13,7 +13,7 @@ use ureq::Proxy;
 
 use crate::error::LlmError;
 use crate::sse::SseParser;
-use crate::{Billing, Response, StreamEvent};
+use crate::{Attempt, Billing, Response, StreamEvent};
 
 pub(crate) const MAX_RETRIES: u32 = 2;
 pub(crate) const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
@@ -372,6 +372,7 @@ pub(crate) fn with_retries(
         if cancel.load(Ordering::Relaxed) {
             return Err(LlmError::Cancelled.with_earlier(earlier));
         }
+        (sink.on_attempt)(Attempt::Started);
         match attempt(sink) {
             Ok(mut r) => {
                 r.earlier_attempts = earlier;
@@ -398,6 +399,7 @@ pub(crate) fn with_retries(
                 if !affordable {
                     return Err(f.error.with_earlier(earlier));
                 }
+                (sink.on_attempt)(Attempt::Failed { outcome: f.error.code(), billing: own });
                 earlier.extend(own);
                 let wait = match f.retry_after {
                     Some(d) => d.min(MAX_RETRY_WAIT),
@@ -434,6 +436,7 @@ pub(crate) fn parse_retry_after(v: &str) -> Option<Duration> {
 /// Counts events handed to the caller so retries know whether output was already seen.
 pub(crate) struct Sink<'a> {
     pub(crate) f: &'a mut dyn FnMut(StreamEvent<'_>),
+    pub(crate) on_attempt: &'a mut dyn FnMut(Attempt),
     pub(crate) count: usize,
 }
 

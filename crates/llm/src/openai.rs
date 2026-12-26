@@ -26,7 +26,8 @@ use crate::http::{
 use crate::sse::SseParser;
 use crate::strict;
 use crate::{
-    Billing, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage, UsageKnown,
+    Attempt, Billing, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage,
+    UsageKnown,
 };
 
 pub(crate) const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
@@ -143,6 +144,16 @@ impl Provider for OpenAi {
         cancel: &AtomicBool,
         on_event: &mut dyn FnMut(StreamEvent<'_>),
     ) -> Result<Response, LlmError> {
+        self.send_reporting(req, cancel, on_event, &mut |_| {})
+    }
+
+    fn send_reporting(
+        &self,
+        req: &Request,
+        cancel: &AtomicBool,
+        on_event: &mut dyn FnMut(StreamEvent<'_>),
+        on_attempt: &mut dyn FnMut(Attempt),
+    ) -> Result<Response, LlmError> {
         if let Some(why) = &self.refused {
             return Err(LlmError::Setup(why.clone()));
         }
@@ -154,7 +165,7 @@ impl Provider for OpenAi {
                 }
             }
         }
-        let mut sink = Sink { f: on_event, count: 0 };
+        let mut sink = Sink { f: on_event, on_attempt, count: 0 };
         // A server can echo the request headers in an error body or an error event.
         with_retries(self.backoff, cancel, &mut sink, req.token_allowance, |sink| {
             self.attempt(&body, cancel, sink)

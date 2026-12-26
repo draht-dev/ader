@@ -11,6 +11,7 @@ mod error;
 mod http;
 mod openai;
 mod provider;
+mod route;
 mod sse;
 mod strict;
 
@@ -22,6 +23,7 @@ pub use anthropic::{Anthropic, Auth};
 pub use error::LlmError;
 pub use openai::{openai_cost_usd, OpenAi, OpenAiFlavor};
 pub use provider::from_env as provider_from_env;
+pub use route::{check_replay, Attempt, Chain, ChainModel, NotReplayable};
 
 /// A system prompt block; `cache` puts a 5-minute ephemeral cache breakpoint on it.
 #[derive(Debug, Clone, PartialEq)]
@@ -261,6 +263,19 @@ pub trait Provider: Send + Sync {
         cancel: &AtomicBool,
         on_event: &mut dyn FnMut(StreamEvent<'_>),
     ) -> Result<Response, LlmError>;
+
+    /// [`Provider::send`] that also reports every request it makes for the call, retried ones included (see
+    /// [`Attempt`]). The default is for a provider that makes one request per call.
+    fn send_reporting(
+        &self,
+        req: &Request,
+        cancel: &AtomicBool,
+        on_event: &mut dyn FnMut(StreamEvent<'_>),
+        on_attempt: &mut dyn FnMut(Attempt),
+    ) -> Result<Response, LlmError> {
+        on_attempt(Attempt::Started);
+        self.send(req, cancel, on_event)
+    }
 
     /// The counts [`Provider::price`] cannot do without: a call that did not report one of them has
     /// no price from the table. The default is input and output. An absent cache count does not
