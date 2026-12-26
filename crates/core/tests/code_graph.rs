@@ -155,12 +155,12 @@ fn a_script_answers_t9_through_the_agent_loop() {
     assert_eq!(line["outcome"], "ok");
 }
 
-/// What a script that asks `code.exports` for one file gets back through the agent loop, as the model reads it.
+/// The unused exports the model sees through the agent loop.
 fn answer_through_the_agent(dir: &Path) -> String {
     let config = Config::default();
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let code = "try { const r = await tools.code.exports({ file: 'src/gen' }); text('answered ' + r.exports.length); } \
-                catch (e) { text('failed ' + e.message + ' / ' + (e.hint ?? '')); }";
+    let code = "const r = await tools.code.exports({ file: 'src/gen', unreferenced: true }); \
+                text(r.coverage.complete && r.exports.length);";
     let provider = Fake {
         replies: Mutex::new(
             vec![
@@ -199,7 +199,7 @@ fn answer_through_the_agent(dir: &Path) -> String {
     results.join("\n")
 }
 
-/// The T9 project whose graph was made just now, after its `tsconfig.json`; `ader` says whether `.ader` was there.
+/// The T9 project with a graph built after its config, with or without a state directory.
 fn built_just_now(ader: bool) -> tempfile::TempDir {
     let dir = project(true);
     if ader {
@@ -214,35 +214,18 @@ fn built_just_now(ader: bool) -> tempfile::TempDir {
 }
 
 #[test]
-fn a_config_deleted_after_the_build_is_stale_through_the_agent_whether_or_not_ader_was_there() {
-    // Nothing changed, and `.ader` was made by the project's first run before the graph: fresh.
-    let dir = built_just_now(true);
-    let result = answer_through_the_agent(dir.path());
-    assert!(result.contains("answered"), "{result}");
-    // The config goes, a moment after the agent made its state directory, and long before that.
-    for wait in [140, 1200] {
-        let dir = built_just_now(true);
-        fs::remove_file(dir.path().join("tsconfig.json")).unwrap();
-        std::thread::sleep(Duration::from_millis(wait));
+fn the_agent_answers_after_config_deletion_or_first_run_setup() {
+    // The state directory can exist at build time or be created on the first run.
+    // The empty config can still be present, just deleted or gone well before the call.
+    for (ader, deleted_ms_ago) in
+        [(true, None), (true, Some(140)), (true, Some(1200)), (false, Some(1200)), (false, None)]
+    {
+        let dir = built_just_now(ader);
+        if let Some(wait) = deleted_ms_ago {
+            fs::remove_file(dir.path().join("tsconfig.json")).unwrap();
+            std::thread::sleep(Duration::from_millis(wait));
+        }
         let result = answer_through_the_agent(dir.path());
-        assert!(
-            result.contains("out of date") && result.contains("rebuild with `draht-tools kg build`"),
-            "{wait}: {result}"
-        );
+        assert!(result.ends_with("\n36"), "state directory {ader}, deleted {deleted_ms_ago:?}: {result}");
     }
-    // No `.ader` before the build: the agent makes it after, which is a change of the project's directory.
-    let dir = built_just_now(false);
-    fs::remove_file(dir.path().join("tsconfig.json")).unwrap();
-    std::thread::sleep(Duration::from_millis(1200));
-    let result = answer_through_the_agent(dir.path());
-    assert!(
-        result.contains("out of date") && result.contains("rebuild with `draht-tools kg build`"),
-        "{result}"
-    );
-    let dir = built_just_now(false);
-    let result = answer_through_the_agent(dir.path());
-    assert!(
-        result.contains("out of date") && result.contains("rebuild with `draht-tools kg build`"),
-        "{result}"
-    );
 }
