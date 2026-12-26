@@ -1,6 +1,7 @@
 //! `ader.toml`. Every key has a default, so ader runs without a file. See draht-dev/ader#1.
 
 mod layer;
+mod roles;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -15,6 +16,7 @@ use rustix::io::Errno;
 use toml_edit::{Document, Item, TableLike};
 
 pub use layer::global_config_file;
+pub use roles::{load_role, ModelChoice, RoleChain, ROUTER_FILE};
 
 /// Name of the config file inside the project root.
 const FILE_NAME: &str = "ader.toml";
@@ -110,7 +112,8 @@ pub struct Floor {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Model {
-    /// `provider/model-id`, e.g. `"anthropic/claude-haiku-5-5"`.
+    /// `provider/model-id`, e.g. `"anthropic/claude-haiku-5-5"`, or a role of `.draht/router.json` (see
+    /// [`ModelChoice`]).
     pub use_: String,
     /// Provider effort level (`low` to `max`). `None` leaves the provider default.
     pub effort: Option<String>,
@@ -437,14 +440,12 @@ impl Source<'_> {
     fn model(&self, table: &dyn TableLike, out: &mut Model) -> Result<(), ConfigError> {
         if let Some(item) = table.get("use") {
             let value = self.string(item, "model.use")?;
-            let valid = value
-                .split_once('/')
-                .is_some_and(|(p, m)| !p.is_empty() && !m.is_empty() && !value.contains(char::is_whitespace));
+            let valid = ModelChoice::parse(&value).is_some() && !value.contains(char::is_whitespace);
             if !valid {
                 return Err(self.error(
                     item.span(),
                     Some("model.use"),
-                    format!("expected \"provider/model\", got {}", describe(item)),
+                    format!("expected \"provider/model\" or a role name, got {}", describe(item)),
                 ));
             }
             out.use_ = value;
