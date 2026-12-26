@@ -222,7 +222,8 @@ fn a_link_that_scripts_can_change_is_not_followed() {
         // One came with the repository, the other one is a directory until a program replaces it.
         fs::create_dir_all(m.at("project/sub/tools")).unwrap();
         symlink(m.at("home/.ssh"), m.at("project/sub/planted")).unwrap();
-        let entries = "read = [\"@/project/sub/planted\", \"@/project/sub/tools\"]";
+        let entries =
+            "read = [\"@/project/sub/planted\", \"@/project/sub/tools\", \"@/home/.cargo/registry\"]";
         let h = m.host(backend, entries);
         let r = m.sh(&h, "rm -r sub/tools && ln -s @/home/.ssh sub/tools; ls -l sub");
         assert_eq!(code(&r), 0, "{r}");
@@ -232,6 +233,8 @@ fn a_link_that_scripts_can_change_is_not_followed() {
                 let r = m.sh(host, &format!("cat {path}"));
                 assert!(code(&r) != 0 && !r.to_string().contains(SECRET), "{path}: {r}");
             }
+            // The other entries still hold.
+            assert_eq!(stdout(&m.sh(host, "cat @/home/.cargo/registry/package")), "a package\n");
         }
     });
 }
