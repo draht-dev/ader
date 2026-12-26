@@ -164,7 +164,8 @@ built for a real Darwin target.
 `/sbin`, `/lib*`, `/nix/store`, `/run/current-system/sw`; a list of files in `/etc` (`passwd`,
 `group`, `nsswitch.conf`, `ld.so.cache`, `ssl`, `localtime`, ...; `crates/sandbox/src/lib.rs`);
 the directories of `PATH`; `/sys/devices/system/cpu`; what `sandbox.read` lists. Not `/etc` as a whole, not
-`$HOME`.
+`$HOME`. A directory of this list that a program has replaced with a link since the task began is left out:
+a grant follows links.
 
 **Write** (read, write, execute): the `[allow] write` paths minus the protected paths, a private
 scratch directory per call (`HOME` and `TMPDIR`; deleted afterwards), and `/dev/null`,

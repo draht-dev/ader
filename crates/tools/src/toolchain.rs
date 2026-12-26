@@ -59,7 +59,7 @@ impl Toolchains {
 
     /// Everything programs may read besides the system files.
     pub fn read(&self, sb: &Sandbox) -> Vec<PathBuf> {
-        let resolved = sb.read_roots().iter().chain(&self.path_dirs).cloned();
+        let resolved = sb.read_roots().iter().chain(&self.path_dirs).filter(|dir| unmoved(dir, dir)).cloned();
         let grants = self.grants.iter().filter(|g| unmoved(&g.name, &g.target));
         resolved.chain(grants.flat_map(|g| [g.name.clone(), g.target.clone()])).collect()
     }
