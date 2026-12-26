@@ -205,21 +205,40 @@ gate saves `comparison.md` for `ader0` minus `ader` on T1–T13.
 
 ### Compare two variants
 
+From `evals/spike0` with the provider key set, compare an installed binary (A) with the
+local release build (B). Use fresh output directories and the same model and effort.
+Each live gate makes 90 runs and incurs API charges.
+
 ```sh
-# Two runs of the same model, defaulting to mode ader in each file
+model=anthropic/claude-haiku-5-5:low
+ADER="$HOME/.local/bin/ader" GATE_RESULTS="$PWD/results/a" ./gate.sh "$model" 3 30
+ADER="$PWD/../../target/release/ader" GATE_RESULTS="$PWD/results/b" ./gate.sh "$model" 3 30
 node lib/compare.mjs results/a/main/*/results.tsv results/b/main/*/results.tsv
-# Compare the two modes in one run
-node lib/compare.mjs results/a/main/*/results.tsv results/a/main/*/results.tsv ader ader0
 ```
 
-The last two arguments select modes A and B. Use matching models, efforts and task sets.
-The command pairs rows by task and repeat and rejects duplicate or unmatched repeats.
-For each task it reports mean B minus A for strict success (percentage points), Spike 0
-tokens, turns and failed scripts. All repeats count, including failures. Each 95% percentile
-interval resamples paired differences with replacement 10,000 times using a fixed seed.
-An interval containing zero gives “no difference shown”. A missing count gives `-` for that
-metric. A single pair gives a difference only. Three repeats give coarse intervals, so use
-more repeats before drawing conclusions about small differences.
+To compare two configurations of one binary, set `model`, run only the second gate and read
+`results/b/comparison.md`. It compares the default hint (A) with the hint disabled (B).
+The equivalent command is `node lib/compare.mjs results/b/main/*/results.tsv results/b/main/*/results.tsv ader ader0`.
+Both mode arguments default to `ader`.
+
+Read **all tasks** first. Higher strict success favors B. Lower tokens, turns and failed
+scripts favor B. The row gives each task equal weight. Success is B minus A in percentage
+points and failures are the change in failed scripts per run. Tokens and turns show
+`100 × (sum of B task means / sum of A task means − 1)` percent. Individual task rows
+show absolute mean differences for all four metrics.
+
+Start with **three repeats** per task. In the 13-task synthetic test, B saved 10%, 5% and
+0% across the three repeats. Every task's 95% interval included zero, but the overall
+token and turn intervals were −6.28% to −3.72% (2.56 percentage points wide). At nine
+runs per task with the same pattern, the width fell to 1.45 points. Increase repeats if the
+interval is too wide for the change you care about. Live results can vary more.
+
+The command pairs rows by task and repeat, includes failures and rejects duplicate or
+unmatched repeats. Each of 10,000 fixed-seed draws resamples pairs with replacement
+within each task, using the same pairs for all metrics. A 95% percentile interval
+containing zero gives “no difference shown”. With only one pair per task there is no
+interval. A missing count makes that metric `-`, as does a zero denominator in the
+estimate or any draw.
 
 ### Harder tasks
 
