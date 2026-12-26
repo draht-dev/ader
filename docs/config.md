@@ -54,6 +54,9 @@ file, and one that neither file sets keeps its default. Defaults are not rules.
 | `model.use` | free | any model (not a security setting; ader's provider check still applies) |
 | `model.effort` | free | any level |
 | `hooks.hint` | free | either (it only changes the prompt text) |
+| `mcp.<name>` of the global file | fixed | not change it; may write `enabled = false` to switch the server off ([mcp.md](mcp.md)) |
+| `mcp.<name>` of the project | permitted by the global file | define a server; a stdio server only while the sandbox is on, `env` and `headers` only with variables in `mcp.project_env`, `url` only with a host in `mcp.project_hosts` |
+| `mcp.project_env`, `mcp.project_hosts` | global only | not set them at all; without them no server of a project file gets a variable or a connection |
 
 The effective value of a field both files set is the project's, which is known to be at least as
 strict as the global one. For lists this is the intersection in effect: the project list is a
