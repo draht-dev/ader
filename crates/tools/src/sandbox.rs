@@ -1059,8 +1059,8 @@ fn finish_staged(
                 stage::list(sb, &refused)
             ),
             "A program may not change protected paths (`.git`, `.ader`, `ader.toml`, git hooks and included git \
-             config, `commondir`, `gitdir`, entries named `HEAD`) or anything outside allow.write. Run it again \
-             without touching them; change those by hand.",
+             config with the links and directories on the way to them, `commondir`, `gitdir`, entries named \
+             `HEAD`) or anything outside allow.write. Run it again without touching them; change those by hand.",
         ));
     }
     // New content and replaced originals go to a directory on the roots' own file system.

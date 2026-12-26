@@ -729,10 +729,14 @@ body, so a host-side edit cannot interleave with staging and its apply step. The
   root kept separately below one of those directories has its own walk. Discovery does not
   interpret bare repositories' settings.
   The parser follows one level of unconditional `include.path`. It does not interpret
-  `includeIf`, nested includes, system configuration, `GIT_CONFIG_COUNT`, `GIT_DIR`, `~user`
-  or multiline values. Only regular configuration files are read. The parser expects UTF-8
-  configuration text. The [project lock](#project-lock) does not prevent another process
-  from changing settings during a call.
+  `includeIf`, nested includes, system configuration, `GIT_CONFIG_COUNT`, `GIT_DIR`, `~user`,
+  the prefix `:(optional)`, values that span lines or have quotes in the middle, or a
+  `core.worktree` that names another directory. A hooks directory that only such a setting
+  names is not protected. Neither is a script that the configuration runs as a command, for
+  example with `hook.<name>.command`, `core.fsmonitor` or a filter. Only regular
+  configuration files are read. The parser expects UTF-8 configuration text. The
+  [project lock](#project-lock) does not prevent another process from changing settings
+  during a call.
 * Staging applies after the call: a program that needs to see its own outputs through another
   process of ader at the same time cannot. Changes are not visible to the project until the end.
 * Native cannot hide other processes: `/proc` is closed, but a program can signal a process of

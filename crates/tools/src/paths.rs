@@ -242,9 +242,9 @@ impl Sandbox {
                 used: None,
                 message: format!("`{raw}` is protected and cannot be written, removed or renamed"),
                 hint: "`.git/`, `.ader/` and `ader.toml` (at any depth), the global configuration directory (also through a symlink), files named `commondir` or `gitdir`, the git hooks \
-                       directory, config files that git includes and the project root itself are never writable \
-                       from a script; change them by hand. Files named `HEAD` and directories containing one are \
-                       reserved for git."
+                       directory, config files that git includes, the links and directories on the way to them \
+                       and the project root itself are never writable from a script; change them by hand. Files \
+                       named `HEAD` and directories containing one are reserved for git."
                     .into(),
             }
             .into());
