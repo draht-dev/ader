@@ -453,6 +453,11 @@ impl Accumulator {
                 {
                     return Err(self.bad("a text block whose text is not a string"));
                 }
+                if block.get("type").and_then(Value::as_str) == Some("thinking")
+                    && !block.get("thinking").is_some_and(Value::is_string)
+                {
+                    return Err(self.bad("a thinking block whose thinking is not a string"));
+                }
                 if block.get("type").and_then(Value::as_str) == Some("tool_use") {
                     let Some(id) = block.get("id").and_then(Value::as_str) else {
                         return Err(self.bad("a tool_use block whose id is not a string"));

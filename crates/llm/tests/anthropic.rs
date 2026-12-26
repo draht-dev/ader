@@ -3047,3 +3047,6 @@ fn a_gateways_reasoning_delta_is_thinking_text() {
     let e = run_events(ev).unwrap_err();
     assert!(bill_is_unknown(&e), "{e:?}");
 }
+
+#[path = "anthropic/followups.rs"]
+mod followups;
