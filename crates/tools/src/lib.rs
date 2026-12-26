@@ -68,9 +68,9 @@ use crate::sandbox::SandboxRuntime;
 pub use crate::lock::{ExclusiveGuard, LockError, ProjectLock, SharedGuard};
 
 pub use catalog::{
-    CatalogBuilder, CatalogError, Namespace, NamespaceInfo, SanitizedCatalog, Signature, Source, ToolCatalog,
-    ToolEntry, MAX_CATALOG_TEXT_BYTES, MAX_DESCRIPTION_BYTES, MAX_INSTRUCTIONS_BYTES, MAX_NAMESPACE_DEPTH,
-    MAX_SCHEMA_DEPTH, OWN_NAMESPACES,
+    CatalogBuilder, CatalogError, Names, Namespace, NamespaceInfo, SanitizedCatalog, Signature, Source,
+    ToolCatalog, ToolEntry, MAX_CATALOG_TEXT_BYTES, MAX_DESCRIPTION_BYTES, MAX_INSTRUCTIONS_BYTES,
+    MAX_NAMESPACE_DEPTH, MAX_SCHEMA_DEPTH, OWN_NAMESPACES,
 };
 pub use code::worker::{
     dispatch as code_parse_dispatch, dispatch_faulty as code_parse_faulty, HoldAt, ROLE as CODE_PARSE_ROLE,

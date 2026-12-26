@@ -22,6 +22,10 @@ const SECRET: &str = "sk-live-0123456789abcdef";
 struct Servers {
     tools: BTreeMap<&'static str, Vec<&'static str>>,
     listed: Mutex<Vec<String>>,
+    /// Listing takes a turn on the project, as with a server that is a program.
+    writes: bool,
+    /// Listing does not end before the script's time does.
+    hangs: bool,
 }
 
 impl ToolProvider for Servers {
@@ -40,8 +44,12 @@ impl ToolProvider for Servers {
     fn call(&self, tool: &ToolEntry, args: &Value, _: &CallContext<'_>) -> Result<Value, HostError> {
         Ok(json!({"tool": tool.key(), "args": args}))
     }
-    fn list(&self, namespace: &[String], _: &CallContext<'_>) -> Result<Listing, HostError> {
+    fn list(&self, namespace: &[String], ctx: &CallContext<'_>) -> Result<Listing, HostError> {
         self.listed.lock().unwrap().push(namespace.join("."));
+        if self.hangs {
+            std::thread::sleep(ctx.deadline.saturating_duration_since(Instant::now()));
+            return Err(HostError { name: "McpError".into(), ..HostError::new("no answer in time") });
+        }
         let Some(tools) = self.tools.get(namespace[0].as_str()) else {
             return Err(HostError::new(format!("connection refused with {SECRET}")));
         };
@@ -58,7 +66,11 @@ impl ToolProvider for Servers {
         })
     }
     fn list_access(&self, _: &[String]) -> ProjectAccess {
-        ProjectAccess::None
+        if self.writes {
+            ProjectAccess::Write
+        } else {
+            ProjectAccess::None
+        }
     }
 }
 
@@ -68,25 +80,29 @@ struct Setup {
     servers: Arc<Servers>,
 }
 
-fn catalog(redactor: &Redactor) -> Arc<SanitizedCatalog> {
+const NAMES: [&str; 3] = ["dev-docs", "broken", "github"];
+
+fn catalog(names: &[&str], redactor: &Redactor) -> Arc<SanitizedCatalog> {
     let mut builder = CatalogBuilder::with_builtins();
-    for name in ["dev-docs", "broken", "github"] {
+    for name in names {
         builder.add_namespace(NamespaceInfo::new(&[name]));
     }
     Arc::new(builder.build_with(redactor).unwrap())
 }
 
 fn setup(tools: &[(&'static str, &[&'static str])]) -> Setup {
+    setup_with(&NAMES, tools, Servers::default())
+}
+
+fn setup_with(names: &[&str], tools: &[(&'static str, &[&'static str])], servers: Servers) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let redactor = Redactor::new([SECRET.to_owned()]);
-    let servers = Arc::new(Servers {
-        tools: tools.iter().map(|(n, t)| (*n, t.to_vec())).collect(),
-        ..Servers::default()
-    });
-    let paths = ["dev-docs", "broken", "github"].map(|n| vec![n.to_owned()]);
+    let servers =
+        Arc::new(Servers { tools: tools.iter().map(|(n, t)| (*n, t.to_vec())).collect(), ..servers });
+    let paths: Vec<_> = names.iter().map(|n| vec![(*n).to_owned()]).collect();
     let host = ToolHost::new(dir.path().to_path_buf(), &Config::default(), redactor.clone())
         .unwrap()
-        .with_catalog(catalog(&redactor))
+        .with_catalog(catalog(names, &redactor))
         .unwrap()
         .with_provider(Source::Mcp, servers.clone())
         .with_late_namespaces(&Source::Mcp, &paths);
@@ -135,7 +151,7 @@ impl Setup {
 #[test]
 fn the_declarations_name_the_namespaces_without_asking_the_servers() {
     let s = setup(TOOLS);
-    let before = catalog(&Redactor::default()).declarations(1200);
+    let before = catalog(&NAMES, &Redactor::default()).declarations(1200);
     let line = before.lines().find(|l| l.contains("dev_docs")).unwrap();
     assert!(line.contains("broken") && line.contains("github"), "{line}");
     assert!(!before.contains("read_page") && !before.contains("How to use"), "{before}");
@@ -233,12 +249,92 @@ fn an_unknown_tool_of_a_listed_namespace_is_an_error_and_listings_are_audited() 
     assert_eq!(seen, [("github.*".into(), "ok".into()), ("broken.*".into(), "error".into())], "{log}");
 }
 
-/// The wait for the project lock before a listing ends with the script's deadline.
+/// The script's deadline ends the wait for the project lock before a listing, and the provider knows it.
 #[test]
 fn a_listing_respects_the_deadline() {
-    let s = setup(TOOLS);
     let cancel = AtomicBool::new(false);
-    let ctx = CallContext::new(Instant::now(), &cancel);
-    assert!(s.host.call("github.search", json!({}), &ctx).is_err());
+    let call = |s: &Setup| {
+        let started = Instant::now();
+        let ctx = CallContext::new(started + Duration::from_millis(300), &cancel);
+        let e = s.host.call("github.search", json!({}), &ctx).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}: {e:?}", started.elapsed());
+        e
+    };
+    let s = setup_with(&NAMES, TOOLS, Servers { writes: true, ..Servers::default() });
+    let soon = Instant::now() + Duration::from_secs(5);
+    let held = s.host.project_lock().shared_until_or(soon, &cancel, None).unwrap();
+    let e = call(&s);
+    assert!(e.message.contains("waited for other host calls"), "{e:?}");
     assert!(s.listed().is_empty());
+    drop(held);
+
+    let s = setup_with(&NAMES, TOOLS, Servers { hangs: true, ..Servers::default() });
+    let e = call(&s);
+    assert_eq!((e.name.as_str(), e.message.as_str()), ("McpError", "no answer in time"));
+    assert_eq!(s.listed(), ["github"]);
+}
+
+/// A name that is exactly a tool's or a namespace's is that one: no server is asked, let alone fails the
+/// lookup, because its name is spelled alike.
+#[test]
+fn an_exact_name_asks_no_other_server() {
+    let names = ["FS", "EXEC", "DOCS", "docs"];
+    let s = setup_with(&names, &[("docs", &["search"])], Servers::default());
+    for (name, shown) in [
+        ("fs.read", "tools.fs.read("),
+        ("tools.fs", "tools.fs.write("),
+        ("exec", "tools.exec("),
+        ("docs", "tools.docs.search("),
+        ("docs.search", "tools.docs.search("),
+    ] {
+        let text = s.text(&format!("return await api('{name}');"));
+        assert!(text.contains(shown), "{name}: {text}");
+    }
+    assert!(s.text("return await api({namespace: 'docs', query: 'x'});").contains("tools.docs.search("));
+    assert_eq!(s.listed(), ["docs"]);
+    // Any other spelling means each of them, and one that cannot be listed does not hide the other.
+    let text = s.text("return await api('Docs');");
+    assert!(text.contains("tools.docs.search(") && text.contains("// DOCS is missing here"), "{text}");
+}
+
+/// A question that has no answer starts nothing.
+#[test]
+fn an_api_call_without_a_question_asks_no_server() {
+    let s = setup(TOOLS);
+    for (args, says) in [
+        ("{}", "api() takes"),
+        ("{query: ' '}", "api() takes"),
+        ("{namespace: 'nowhere'}", "no namespace named"),
+        ("{query: 'pages', namespace: 'nowhere'}", ""),
+    ] {
+        let text = s.text(&format!("return await api({args});"));
+        assert!(text.contains(says), "{args}: {text}");
+    }
+    for args in [
+        "'github', ''",
+        "'github', 5",
+        "{query: 'x'.repeat(2000)}",
+        "{query: 'x', namespace: 'x'.repeat(2000)}",
+        "...Array(33).fill('github')",
+    ] {
+        let error = s.run(&format!("await api({args});")).error.unwrap_or_else(|| panic!("{args}")).message;
+        assert!(error.contains("api()"), "{args}: {error}");
+    }
+    assert!(s.listed().is_empty(), "{:?}", s.listed());
+}
+
+/// `then` and `toJSON` make a value special to promises and to JSON, so no tool can be reached by them.
+#[test]
+fn a_tool_with_a_name_javascript_reads_itself_gets_a_number() {
+    let s = setup(&[("github", &["then", "toJSON", "then_2"])]);
+    // In the script that lists them and in one that starts with them.
+    for _ in 0..2 {
+        let text = s.text("return await api('github');");
+        for name in ["then_3", "toJSON_2", "then_2"] {
+            assert!(text.contains(&format!("tools.github.{name}(")), "{text}");
+        }
+        let code = "const ns = await tools.github; JSON.stringify(ns);
+            return [await ns.then_2({}), await ns.then_3({}), await ns.toJSON_2({})].map((r) => r.tool);";
+        assert_eq!(s.value(code), json!(["github.then_2", "github.then", "github.toJSON"]));
+    }
 }

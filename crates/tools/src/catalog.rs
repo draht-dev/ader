@@ -595,26 +595,10 @@ impl Identifiers {
                 candidates.push((segment(raw), raw, true, *builtin));
             }
             work += candidates.len();
-            candidates.sort_by(|a, b| (!a.3, a.0 != a.1, a.2, a.1).cmp(&(!b.3, b.0 != b.1, b.2, b.1)));
-            let mut taken: BTreeSet<String> = BTreeSet::new();
-            let mut next: BTreeMap<String, usize> = BTreeMap::new();
+            candidates.sort_by_cached_key(|c| (!c.3, changes(c.1, &c.0), c.2, c.1));
+            let mut names = Names::default();
             for (base, raw, leaf, _) in candidates {
-                work += 1;
-                let mut ident = base.clone();
-                if !taken.insert(ident.clone()) {
-                    // Resume where the last clash of this base stopped: names that share a long
-                    // prefix would otherwise retry every number again and again.
-                    let n = next.entry(base.clone()).or_insert(2);
-                    loop {
-                        work += 1;
-                        ident = format!("{base}_{n}");
-                        *n += 1;
-                        if taken.insert(ident.clone()) {
-                            break;
-                        }
-                    }
-                }
-                let id = format!("{prefix}{ident}");
+                let id = format!("{prefix}{}", names.give(base));
                 let mut key = parent.clone();
                 if leaf {
                     out.leaf.insert((key, raw.to_owned()), id);
@@ -623,9 +607,63 @@ impl Identifiers {
                     out.namespace.insert(key, id);
                 }
             }
+            work += names.work;
         }
         out.work = work;
         out
+    }
+}
+
+/// Members that JavaScript reads by itself: `then` makes a value a promise, `toJSON` says how it is
+/// printed. A namespace with one of them could not be awaited or shown, so nothing is called that.
+const READ_BY_JAVASCRIPT: [&str; 2] = ["then", "toJSON"];
+
+/// Whether `raw`, whose segment is `base`, cannot be its own identifier.
+fn changes(raw: &str, base: &str) -> bool {
+    raw != base || READ_BY_JAVASCRIPT.contains(&base)
+}
+
+/// The identifiers given at one level, first come first served: a clash gets `_2`, `_3`, ...
+///
+/// The catalog names everything with it. Whoever needs an order of its own for some namespaces (those of the
+/// user before those of a project) names them here first and registers them under the identifiers.
+#[derive(Debug, Default)]
+pub struct Names {
+    taken: BTreeSet<String>,
+    next: BTreeMap<String, usize>,
+    work: usize,
+}
+
+impl Names {
+    /// Nothing named later gets `identifier`.
+    pub fn reserve(&mut self, identifier: &str) {
+        self.taken.insert(identifier.to_owned());
+    }
+
+    /// Names all of `raw`, by the rule of the catalog: those that are identifiers first, then the others,
+    /// each group in the order of the names.
+    pub fn assign<'a>(&mut self, raw: impl IntoIterator<Item = &'a str>) -> Vec<(&'a str, String)> {
+        let mut raw: Vec<_> = raw.into_iter().map(|name| (changes(name, &segment(name)), name)).collect();
+        raw.sort_unstable();
+        raw.into_iter().map(|(_, name)| (name, self.give(segment(name)))).collect()
+    }
+
+    fn give(&mut self, base: String) -> String {
+        self.work += 1;
+        if !READ_BY_JAVASCRIPT.contains(&base.as_str()) && self.taken.insert(base.clone()) {
+            return base;
+        }
+        // Resume where the last clash of this base stopped: names that share a long prefix would
+        // otherwise retry every number again and again.
+        let n = self.next.entry(base.clone()).or_insert(2);
+        loop {
+            self.work += 1;
+            let numbered = format!("{base}_{n}");
+            *n += 1;
+            if self.taken.insert(numbered.clone()) {
+                return numbered;
+            }
+        }
     }
 }
 
