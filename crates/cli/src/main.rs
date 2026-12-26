@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use ader_config::Config;
-use ader_core::{Agent, Event, Report, Task};
+use ader_core::{Agent, Event, ProjectContext, Report, Task};
 use ader_engine::QuickJs;
 use ader_hooks::{env_credentials, env_secrets, Redactor};
 use ader_llm::provider_from_env;
@@ -172,6 +172,14 @@ fn run(options: Options) -> ExitCode {
         Err(e) => return fail(mode, e),
     };
 
+    let (project, notices) = match ProjectContext::load(&root, &config) {
+        Ok(loaded) => loaded,
+        Err(message) => return fail(mode, message),
+    };
+    for notice in notices {
+        say(format_args!("ader: {notice}"));
+    }
+
     // The first signal asks the run to stop (children killed, temp files removed, summary
     // written); a second one ends the process at once. Ctrl-C and SIGTERM exit 130, a lost
     // terminal (SIGHUP) 129.
@@ -188,7 +196,7 @@ fn run(options: Options) -> ExitCode {
         return fail(mode, "cannot install the signal handler");
     }
 
-    let agent = Agent::new(client, Box::new(QuickJs));
+    let agent = Agent::new(client, Box::new(QuickJs)).with_project(project);
     if mode == Mode::Rpc {
         let settings = rpc::Settings {
             agent: &agent,

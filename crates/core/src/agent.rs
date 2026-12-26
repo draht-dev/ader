@@ -25,6 +25,7 @@ use ader_llm::{
 use ader_tools::{SanitizedCatalog, Source, ToolCatalog, ToolHost, ToolProvider};
 use serde_json::{json, Value};
 
+use crate::project::ProjectContext;
 use crate::prompt::{Prefix, TOOL_NAME};
 use crate::session::Session;
 
@@ -155,6 +156,7 @@ pub struct Agent {
     spill_allowance: u64,
     catalog: Arc<ToolCatalog>,
     providers: Vec<(Source, Arc<dyn ToolProvider>)>,
+    project: ProjectContext,
 }
 
 struct Stats {
@@ -231,7 +233,16 @@ impl Agent {
             spill_allowance: SPILL_ALLOWANCE,
             catalog: ToolCatalog::builtin(),
             providers: Vec::new(),
+            project: ProjectContext::default(),
         }
+    }
+
+    /// Puts the project's instructions and skills in the prompt prefix. They are read once, by the
+    /// caller, so the prefix stays the same for every task of this agent.
+    #[must_use]
+    pub fn with_project(mut self, project: ProjectContext) -> Self {
+        self.project = project;
+        self
     }
 
     /// The tools of this agent's tasks. One catalog renders the prompt prefix and decides what
@@ -498,7 +509,8 @@ impl Agent {
                 Err(e) => (SanitizedCatalog::builtin(), Some(e.to_string())),
             }
         };
-        let prefix = Prefix::with_catalog(task.config, &catalog);
+        let project = self.project.prompt_section();
+        let prefix = Prefix::with_project(task.config, &catalog, &self.redactor.redact_str(&project));
         let model = model_id(&task.config.model.use_).to_owned();
         on_event(Event::TaskStarted {
             model: model.clone(),
