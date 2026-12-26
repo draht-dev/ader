@@ -361,6 +361,19 @@ fn runs(mark: &str) -> bool {
     command_lines().iter().any(|(_, line)| line.contains(mark))
 }
 
+/// Whether a program with `mark` outlives its end. A sandbox is over only when every process in it is. Without one
+/// ader waits for the program alone; its children are killed with it and may need a moment to go.
+fn outlives(mark: &str, backend: &str) -> bool {
+    let started = Instant::now();
+    while runs(mark) {
+        if backend != "off" || started.elapsed() > Duration::from_secs(10) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
 /// A project whose scripts may start `sh` and `sleep`, and a mark for the command line of its programs.
 fn with_programs(sandbox: &str) -> (TempDir, String) {
     let dir = tempfile::tempdir().unwrap();
@@ -394,7 +407,7 @@ fn ctrl_c_ends_only_the_running_task() {
         t.ctrl_c();
         // The session goes on, and the program and its child are gone when it does.
         t.enter("second");
-        assert!(!runs(&mark), "the program outlived the cancel ({sandbox})");
+        assert!(!outlives(&mark, sandbox), "the program outlived the cancel ({sandbox})");
         t.ready();
         assert_eq!(t.stdout(), "Still here.\n");
 
@@ -791,9 +804,9 @@ fn a_closed_terminal_ends_ader_with_129_and_leaves_nothing() {
             Command::new("sh").args(["-c", &again]).stderr(Stdio::null()).status().unwrap();
             let code = t.exit_code();
             let stage = fs::read_dir(cache.path().join("ader/stage")).map_or(0, Iterator::count);
-            if (code, runs(&mark), stage) != (Some(129), false, 0) {
-                let programs = runs(&mark);
-                wrong.push(format!("{backend} {args:?}, program {program}: exit {code:?}, program left {programs}, {stage} staging directories left"));
+            let left = outlives(&mark, backend);
+            if (code, left, stage) != (Some(129), false, 0) {
+                wrong.push(format!("{backend} {args:?}, program {program}: exit {code:?}, program left {left}, {stage} staging directories left"));
             }
         }
     }
