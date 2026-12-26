@@ -176,9 +176,10 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
         return Err(HostError::new("exec: the script's time limit is already over"));
     }
     // A sandboxed call runs `helper supervise <job>`, which sandboxes the program and kills what
-    // it leaves behind; the job files live as long as `job`. Without a sandbox the program is
-    // started directly with ader's environment minus what looks like a secret.
+    // it leaves behind; the job files live as long as `job`. Without a sandbox the program gets ader's
+    // environment minus what looks like a secret, and a helper becomes it in a session of its own.
     let mut job = None;
+    let starter = env.sandbox.starter().filter(|_| req.confinement.is_none());
     let mut command = match &req.confinement {
         Some(available) => {
             let run = Run { program: &req.program, argv0: &req.cmd, args: &req.args, cwd: &req.cwd };
@@ -188,8 +189,15 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
             command
         }
         None => {
-            let mut command = Command::new(&req.program);
-            command.arg0(&req.cmd).args(&req.args).current_dir(&req.cwd);
+            let mut command = match starter {
+                Some(helper) => ader_sandbox::own_session(helper, &req.program, &req.cmd),
+                None => {
+                    let mut command = Command::new(&req.program);
+                    command.arg0(&req.cmd).process_group(0);
+                    command
+                }
+            };
+            command.args(&req.args).current_dir(&req.cwd);
             // Lossy: a name that is not UTF-8 (`OPENAI_\xff`) keeps its prefix and is still removed.
             for (name, _) in std::env::vars_os() {
                 if is_private_env_name(&name.to_string_lossy()) {
@@ -202,8 +210,7 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
     command
         .stdin(if req.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+        .stderr(Stdio::piped());
     let sandboxed = job.is_some();
     let mut child =
         command.spawn().map_err(|e| HostError::new(format!("exec: cannot start `{}`: {e}", req.cmd)))?;
@@ -280,6 +287,10 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
         if let Some(why) = sandbox::setup_failure(status.code(), &err.head) {
             return Err(HostError::new(format!("exec: the sandbox could not start `{}`: {why}", req.cmd)));
         }
+    } else if starter.is_some() {
+        if let Some(why) = sandbox::setup_failure(status.code(), &err.head) {
+            return Err(HostError::new(format!("exec: cannot start `{}`: {why}", req.cmd)));
+        }
     }
     let mut outcome = sandbox::Outcome::default();
     if let Some(job) = &mut job {
@@ -333,8 +344,13 @@ const SUPERVISOR_GRACE: Duration = Duration::from_secs(12);
 
 /// Ends the call. With `ask_supervisor` (a sandboxed call) the child is the supervisor, which
 /// kills every descendant, even those that left the process group with `setsid`; it is asked
-/// with SIGTERM first. Then, and without a supervisor at once, SIGKILL to the process group
-/// and to the child itself (the group kill alone misses a child that moved to another group).
+/// with SIGTERM first. Then, and without a supervisor at once, SIGKILL to the child itself and to
+/// its process group (the group kill alone misses a child that moved to another group).
+///
+/// A helper makes that group with `setsid`, its first step. Killed before it, the helper has started
+/// nothing and there is no group; no other process can have made one, because the child is not reaped
+/// and so its pid is still taken. The child has to go first: the other way round it could take that
+/// step, and start something, after the group kill found no group.
 fn kill_all(child: &mut Child, pid: Option<Pid>, ask_supervisor: bool) {
     if let (true, Some(pid)) = (ask_supervisor, pid) {
         let _ = kill_process(pid, Signal::TERM);
@@ -343,10 +359,10 @@ fn kill_all(child: &mut Child, pid: Option<Pid>, ask_supervisor: bool) {
             std::thread::sleep(Duration::from_millis(2));
         }
     }
+    let _ = child.kill();
     if let Some(pid) = pid {
         let _ = kill_process_group(pid, Signal::KILL);
     }
-    let _ = child.kill();
 }
 
 /// Waits for a killed child, but not for good: a process stuck in the kernel must not hang the call.

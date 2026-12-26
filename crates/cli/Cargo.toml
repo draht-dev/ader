@@ -33,5 +33,5 @@ rustix = { version = "1", features = ["event", "stdio"] }
 rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
-rustix = { version = "1", features = ["fs", "pty"] }
+rustix = { version = "1", features = ["fs", "pty", "termios"] }
 tempfile = "3"

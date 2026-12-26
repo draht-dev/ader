@@ -64,6 +64,8 @@ pub struct Chosen {
 pub struct SandboxRuntime {
     want: Option<Want>,
     helper: PathBuf,
+    /// Programs without a sandbox start through `helper`, in a session of their own.
+    own_sessions: bool,
     bwrap_path: Option<PathBuf>,
     stage_root: PathBuf,
     project_root: PathBuf,
@@ -151,6 +153,7 @@ impl SandboxRuntime {
         Self {
             want,
             helper,
+            own_sessions: false,
             bwrap_path,
             stage_root: default_stage_root(&project_root),
             project_root,
@@ -173,6 +176,15 @@ impl SandboxRuntime {
             self.landlock.take();
             self.bwrap.take();
         }
+    }
+
+    pub fn set_own_sessions(&mut self) {
+        self.own_sessions = true;
+    }
+
+    /// The helper that starts programs without a sandbox, if there is one.
+    pub fn starter(&self) -> Option<&Path> {
+        self.own_sessions.then_some(self.helper.as_path())
     }
 
     pub fn set_bwrap(&mut self, bwrap: PathBuf) {

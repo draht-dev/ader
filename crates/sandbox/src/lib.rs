@@ -7,12 +7,14 @@
 //! ader -> helper "supervise" -> [bwrap ->] helper "apply" -> program
 //! ```
 //!
-//! * `supervise` is a child subreaper and kills every descendant when the program ends.
+//! * `supervise` leaves the session of the user's terminal, is a child subreaper and kills every
+//!   descendant when the program ends.
 //! * `apply` restricts itself (Landlock, seccomp, `no_new_privs`) and replaces itself with the
 //!   program, with the environment and working directory of the job description.
 //!
 //! Only Linux has backends. On other systems every `detect_*` function returns an error, so
-//! callers refuse to run programs unless the user turned the sandbox off.
+//! callers refuse to run programs unless the user turned the sandbox off. Then [`own_session`] still
+//! keeps them from the terminal, on every system.
 
 #[cfg(target_os = "linux")]
 mod bwrap;
@@ -26,12 +28,14 @@ mod native;
 mod procs;
 #[cfg(target_os = "linux")]
 mod seccomp;
+mod session;
 mod spec;
 #[cfg(target_os = "linux")]
 mod supervisor;
 
 #[cfg(target_os = "linux")]
 pub use detect::{detect_bwrap, detect_landlock, find_bwrap, validate_bwrap};
+pub use session::own_session;
 pub use spec::{Backend, Net, Os, Overlay, Spec};
 
 #[cfg(not(target_os = "linux"))]
@@ -132,6 +136,7 @@ where
     let role = role.to_str()?;
     let spec_file = || rest.first().map(std::path::PathBuf::from);
     Some(match role {
+        session::START => session::start(rest.into_iter()),
         SUPERVISE => match spec_file() {
             Some(file) => supervisor::run(&file),
             None => fail("missing job description"),
@@ -170,9 +175,10 @@ where
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn dispatch<I>(_args: I) -> Option<ExitCode>
+pub fn dispatch<I>(args: I) -> Option<ExitCode>
 where
     I: IntoIterator<Item = std::ffi::OsString>,
 {
-    None
+    let mut args = args.into_iter().skip(1);
+    (args.next()? == session::START).then(|| session::start(args))
 }

@@ -200,7 +200,7 @@ fn run(options: Options) -> ExitCode {
         return fail(mode, "cannot install the signal handler");
     }
 
-    let agent = Agent::new(client, Box::new(QuickJs)).with_project(project);
+    let agent = Agent::new(client, Box::new(QuickJs)).with_project(project).with_own_sessions();
     if mode == Mode::Rpc {
         let settings = rpc::Settings {
             agent: &agent,

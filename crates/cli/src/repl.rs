@@ -100,7 +100,7 @@ pub fn start(
     }
     say("/help lists the commands, Ctrl+D ends ader");
 
-    let agent = Agent::new(client, Box::new(QuickJs)).with_project(project);
+    let agent = Agent::new(client, Box::new(QuickJs)).with_project(project).with_own_sessions();
     let mut conversation = Conversation::new();
     let mut input = Input { signals: &signals, pending: Vec::new() };
     loop {

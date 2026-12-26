@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
 
-use rustix::process::{getpid, set_child_subreaper, set_parent_process_death_signal, Signal};
+use rustix::process::{getpid, set_child_subreaper, set_parent_process_death_signal, setsid, Signal};
 use signal_hook::consts::SIGTERM;
 use signal_hook::iterator::Signals;
 
@@ -61,6 +61,11 @@ fn cleanup(cgroup: &Shared) -> Result<(), String> {
 pub fn run(spec_file: &Path) -> ExitCode {
     if let Some(dir) = spec_file.parent() {
         let _ = STATUS.set(dir.join(crate::STATUS_FILE));
+    }
+    // Before anything is started: from here on there is no terminal, and this process leads the group
+    // that ader kills as its last resort.
+    if let Err(e) = setsid() {
+        return fail(&format!("cannot leave the session of the terminal: {e}"));
     }
     let spec = match read_spec(spec_file) {
         Ok(spec) => spec,

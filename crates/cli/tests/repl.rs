@@ -1,6 +1,8 @@
 //! The line mode of the built binary on a pseudo-terminal, against a local mock of the Anthropic
 //! API, and what `AGENTS.md` and skills do in every mode. No network.
 
+mod common;
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -12,7 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ader_config::SandboxBackend;
 use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
+use rustix::termios::{tcgetattr, LocalModes};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
@@ -288,10 +292,24 @@ fn last_text(request: &Value) -> String {
     content.last().unwrap()["text"].as_str().unwrap_or_default().to_owned()
 }
 
+/// All processes with their command lines.
+fn command_lines() -> Vec<(u32, String)> {
+    let out = Command::new("ps").args(["-A", "-o", "pid=,args="]).output().expect("ps");
+    let line = |l: &str| {
+        let (pid, args) = l.trim_start().split_once(' ')?;
+        Some((pid.parse().ok()?, args.trim().to_owned()))
+    };
+    String::from_utf8_lossy(&out.stdout).lines().filter_map(line).collect()
+}
+
+fn parent(pid: u32) -> Option<u32> {
+    let out = Command::new("ps").args(["-o", "ppid=", "-p", &pid.to_string()]).output().expect("ps");
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
 /// Whether a process runs whose command line holds `mark`.
 fn runs(mark: &str) -> bool {
-    let out = Command::new("ps").args(["-A", "-o", "args"]).output().expect("ps");
-    String::from_utf8_lossy(&out.stdout).lines().any(|l| l.contains(mark) && !l.contains("ps -A"))
+    command_lines().iter().any(|(_, line)| line.contains(mark))
 }
 
 /// A project whose scripts may start `sh` and `sleep`, and a mark for the command line of its programs.
@@ -492,6 +510,117 @@ fn a_termination_signal_ends_the_session_and_its_task() {
         assert!(kill.success());
         assert_eq!(t.exit_code(), Some(code), "{}", t.stderr());
         assert!(!runs(&mark));
+    }
+}
+
+// ---- programs and the terminal ----
+
+/// A project and a mark for each way the ader binary can run programs here: its sandboxes, and `off`.
+fn backends() -> Vec<(&'static str, TempDir, String)> {
+    let mut names = vec!["off"];
+    for backend in common::working_backends() {
+        if backend == SandboxBackend::Landlock {
+            names.push("landlock");
+        } else if ader_sandbox::find_bwrap(None, Path::new("/nonexistent-project")).is_ok() {
+            names.push("bwrap");
+        } else {
+            eprintln!("SKIPPED bwrap backend: ader itself does not find a bubblewrap");
+        }
+    }
+    names.into_iter().map(|name| (name, with_programs(name))).map(|(n, (dir, mark))| (n, dir, mark)).collect()
+}
+
+#[test]
+fn a_program_reaches_neither_the_terminal_nor_its_settings() {
+    // With these signals ignored, a program in the background may write and change settings too.
+    let probe = "trap \"\" TTOU TTIN; if (exec 3<>/dev/tty) 2>/dev/null; then echo OPENED; fi; \
+                 (echo UNFILTERED > /dev/tty) 2>/dev/null; \
+                 if stty -echo < /dev/tty 2>/dev/null; then echo CHANGED; fi; echo done";
+    let script = format!("return await tools.exec({{ cmd: 'sh', args: ['-c', `{probe}`], timeout_s: 20 }})");
+    let mut reached = Vec::new();
+    for (backend, dir, _) in backends() {
+        let mut t = Terminal::start(dir.path(), vec![scripts(&[&script]), answer("ok")]);
+        if !t.controlling {
+            return eprintln!("SKIPPED: `setsid` is not on PATH, so ader has no controlling terminal");
+        }
+        t.enter("go");
+        t.ready();
+        let result = messages(&t.requests()[1])[2].to_string();
+        assert!(result.contains("done"), "{backend}: {result}");
+        let screen = t.screen.lock().unwrap().clone();
+        let echo = tcgetattr(&t.keyboard).unwrap().local_modes.contains(LocalModes::ECHO);
+        if ["OPENED", "CHANGED"].iter().any(|w| result.contains(w)) || screen.contains("UNFILTERED") || !echo
+        {
+            reached.push(format!("{backend}: echo {echo}, screen {screen:?}, result {result}"));
+        }
+    }
+    assert!(reached.is_empty(), "{reached:#?}");
+}
+
+#[test]
+fn a_program_that_wants_a_password_fails_at_once_and_what_is_typed_does_not_go_to_the_model() {
+    if !common::on_path("git") {
+        return eprintln!("SKIPPED: `git` is not on PATH");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("ader.toml"), "[allow]\nexec = [\"git\"]\n[sandbox]\nbackend = \"off\"\n")
+        .unwrap();
+    // What `git` over HTTPS does when it needs a login, without a network.
+    let script = "return await tools.exec({ cmd: 'git', args: ['-c', 'credential.helper=', 'credential', \
+                  'fill'], stdin: 'protocol=https\\nhost=example.invalid\\n\\n', timeout_s: 6 })";
+    let mut t = Terminal::start(dir.path(), vec![scripts(&[script]), answer("ok"), answer("ok")]);
+    if !t.controlling {
+        return eprintln!("SKIPPED: `setsid` is not on PATH, so ader has no controlling terminal");
+    }
+    t.enter("go");
+    // A user answers what the terminal asks, as long as the task runs.
+    let asked = |t: &Terminal| t.screen.lock().unwrap().contains("Username for");
+    t.until("end of the task or question", || prompts(&t.stderr()) > 1 || asked(&t));
+    if asked(&t) {
+        t.press("hunter2\n");
+        t.ready();
+    }
+    t.ready();
+    let sent: Vec<String> = t.requests().iter().map(last_text).collect();
+    assert!(!sent.contains(&"hunter2".to_owned()), "the answer went to the model: {sent:?}");
+    let result = messages(&t.requests()[1])[2].to_string();
+    assert!(result.contains("could not read Username"), "{result}");
+    assert!(result.contains("\\\"timed_out\\\": false"), "{result}");
+}
+
+#[test]
+fn a_timeout_ends_the_program_and_its_children() {
+    for (backend, dir, mark) in backends() {
+        let command = format!("trap \"\" INT TERM; sleep {mark}; sleep {mark}");
+        let script =
+            format!("return await tools.exec({{ cmd: 'sh', args: ['-c', '{command}'], timeout_s: 1 }})");
+        let mut t = Terminal::start(dir.path(), vec![scripts(&[&script]), answer("ok")]);
+        t.enter("go");
+        t.ready();
+        let result = messages(&t.requests()[1])[2].to_string();
+        assert!(result.contains("\\\"timed_out\\\": true"), "{backend}: {result}");
+        t.until(&format!("end of the programs ({backend})"), || !runs(&mark));
+    }
+}
+
+#[test]
+fn a_killed_supervisor_takes_the_program_and_its_children_along() {
+    for (backend, dir, mark) in backends() {
+        if backend == "off" {
+            continue;
+        }
+        let mut t = Terminal::start(dir.path(), vec![scripts(&[&stubborn(&mark)]), answer("ok")]);
+        t.enter("go");
+        t.until("program", || command_lines().iter().any(|(_, line)| *line == format!("sleep {mark}")));
+        let ader = t.child.id();
+        let supervisor = command_lines()
+            .into_iter()
+            .find(|(pid, line)| line.contains("__sandbox-run") && parent(*pid) == Some(ader))
+            .expect("the supervisor");
+        let kill = Command::new("kill").arg("-KILL").arg(supervisor.0.to_string()).status().unwrap();
+        assert!(kill.success());
+        t.ready();
+        t.until(&format!("end of the programs ({backend})"), || !runs(&mark));
     }
 }
 

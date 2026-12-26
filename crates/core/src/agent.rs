@@ -158,6 +158,7 @@ pub struct Agent {
     catalog: Arc<ToolCatalog>,
     providers: Vec<(Source, Arc<dyn ToolProvider>)>,
     project: ProjectContext,
+    own_sessions: bool,
 }
 
 struct Stats {
@@ -235,7 +236,16 @@ impl Agent {
             catalog: ToolCatalog::builtin(),
             providers: Vec::new(),
             project: ProjectContext::default(),
+            own_sessions: false,
         }
+    }
+
+    /// See [`ToolHost::with_own_sessions`]: only for an executable whose `main` calls
+    /// `ader_sandbox::dispatch`.
+    #[must_use]
+    pub fn with_own_sessions(mut self) -> Self {
+        self.own_sessions = true;
+        self
     }
 
     /// Puts the project's instructions and skills in the prompt prefix. They are read once, by the
@@ -654,6 +664,7 @@ impl Agent {
         let config = task.config;
         let host = match ToolHost::new(task.project_root.to_path_buf(), config, self.redactor.clone()) {
             Ok(host) => {
+                let host = if self.own_sessions { host.with_own_sessions() } else { host };
                 let host = match host.with_catalog(catalog.clone()) {
                     Ok(host) => host,
                     Err(e) => {

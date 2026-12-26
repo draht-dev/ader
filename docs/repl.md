@@ -49,7 +49,8 @@ not sent. Send such a text as a block. A path like `/etc/hosts` is no command.
 Editing is what the terminal itself offers in line mode: Backspace, Ctrl+W (word) and Ctrl+U (line).
 There are no arrow keys and no history; `rlwrap ader` adds both. A line with control characters is not
 sent. Neither is one of 4095 bytes or more (1023 on macOS), because a terminal silently drops the rest
-of a longer line. What you type while a task runs is taken as the next prompt, unless Ctrl+C discards it.
+of a longer line. What you type while a task runs is taken as the next prompt, and so is sent to the model,
+unless Ctrl+C discards it.
 
 ### Ctrl+C
 
@@ -57,6 +58,12 @@ Ctrl+C ends the running task and nothing else: the model call, the script, and e
 started. Then the prompt comes back. Ending programs can take some seconds. Pressing Ctrl+C again does not
 end ader in between, so no program is left behind. SIGTERM ends the task and then ader (exit 130),
 SIGHUP too (exit 129); a second one of these ends ader at once.
+
+Programs that scripts start do not have your terminal, in any backend. One that wants a password there, such as
+`git` over HTTPS, fails at once, and the model sees its message. With `sandbox.backend = "off"` there is one way
+around this: a program that is told the name of the terminal's device, such as the passphrase prompt of `gpg`
+through `GPG_TTY`, can still ask there. An answer typed after its timeout is taken as the next prompt; unset
+`GPG_TTY` before you start ader to rule that out.
 
 ### One conversation
 
