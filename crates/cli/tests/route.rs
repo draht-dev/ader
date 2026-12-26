@@ -360,7 +360,8 @@ fn rpc_shows_the_role_and_starts_every_task_at_the_front_of_the_chain() {
 #[test]
 fn no_other_model_takes_over_once_part_of_an_answer_arrived() {
     let thinking = json!({"type": "thinking", "thinking": "hm", "signature": "s"});
-    for block in [thinking, json!({"type": "text", "text": "begun"})] {
+    // Nothing of these is shown to the user; a text that is would not be asked for again.
+    for block in [thinking, json!({"type": "text", "text": ""})] {
         let events = [
             json!({"type": "message_start", "message": {"id": "m", "model": "m",
                 "usage": {"input_tokens": 41, "output_tokens": 1}}}),

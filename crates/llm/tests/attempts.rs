@@ -251,7 +251,7 @@ fn content_that_arrived_before_an_overload_is_reported_and_the_retries_stay() {
         (vec![], false),
         (vec![json!({"type": "ping"})], false),
         (vec![block(thinking), stop.clone()], true),
-        (vec![block(json!({"type": "text", "text": "begun"})), stop], true),
+        (vec![block(json!({"type": "text", "text": ""})), stop.clone()], true),
         (vec![stopped], true),
     ] {
         // No event told of the content, so the same model is asked again as before.
@@ -261,6 +261,13 @@ fn content_that_arrived_before_an_overload_is_reported_and_the_retries_stay() {
         let sent: Vec<_> = attempts.iter().filter(|a| matches!(a, Attempt::Sent { .. })).collect();
         assert_eq!(sent, vec![&Attempt::Sent { answer_began }; 3], "{events:?}");
     }
+    // Text was seen, and a second answer would repeat it.
+    let text = block(json!({"type": "text", "text": "begun"}));
+    let (error, attempts, seen) = run(false, vec![cut_short(false, &[text, stop])], "hi", usize::MAX);
+    assert_eq!(
+        (error, attempts, seen),
+        (Some("stream_error"), vec![Attempt::Sent { answer_began: true }], 1)
+    );
     // The same with a provider of the other format: a signature, or a reasoning that is still empty.
     let delta = |delta: serde_json::Value| json!({"id": "c", "choices": [{"index": 0, "delta": delta}]});
     for (event, answer_began) in [
