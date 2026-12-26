@@ -197,15 +197,20 @@ fn a_missing_key_names_the_model_its_variables_and_the_provider_that_has_one() {
 fn a_project_folder_that_cannot_be_used_is_a_usage_error() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("file.md"), "x").unwrap();
-    let shut = dir.path().join("shut");
-    fs::create_dir(&shut).unwrap();
-    fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
-    // Root opens it all the same.
-    let closed = fs::read_dir(&shut).is_err();
-    for (path, what) in
-        [("nope", "does not exist"), ("file.md", "not a directory"), ("shut", "cannot be opened")]
-    {
-        if path == "shut" && !closed {
+    // Neither can be entered; the second one can be listed.
+    for (name, mode) in [("shut", 0o000), ("listed", 0o400)] {
+        fs::create_dir(dir.path().join(name)).unwrap();
+        fs::set_permissions(dir.path().join(name), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    // Root enters them all the same.
+    let closed = fs::read_dir(dir.path().join("shut")).is_err();
+    for (path, what) in [
+        ("nope", "does not exist"),
+        ("file.md", "not a directory"),
+        ("shut", "cannot be opened"),
+        ("listed", "cannot be opened"),
+    ] {
+        if what == "cannot be opened" && !closed {
             continue;
         }
         let env = [("ANTHROPIC_API_KEY", KEY), ("ANTHROPIC_BASE_URL", "http://127.0.0.1:1")];
@@ -216,7 +221,26 @@ fn a_project_folder_that_cannot_be_used_is_a_usage_error() {
         assert_eq!((errors.len(), &errors[0]["exit_code"]), (1, &json!(2)), "{path}");
         assert_names(stderr(&out).lines().next().unwrap(), &[path, what]);
     }
-    fs::set_permissions(&shut, fs::Permissions::from_mode(0o700)).unwrap();
+    for name in ["shut", "listed"] {
+        fs::set_permissions(dir.path().join(name), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+#[test]
+fn a_project_folder_that_can_only_be_entered_is_used() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("p");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join("notes.txt"), "draft").unwrap();
+    fs::write(project.join("ader.toml"), "[allow]\nread = [\"notes.txt\"]\nwrite = []\n").unwrap();
+    fs::set_permissions(&project, fs::Permissions::from_mode(0o100)).unwrap();
+    let url = mock(vec![answer(&["return (await tools.fs.read({path: 'notes.txt'})).content"]), answer(&[])]);
+    let env = [("ANTHROPIC_API_KEY", KEY), ("ANTHROPIC_BASE_URL", url.as_str())];
+    let out = ader(&dir, &env, &["-C", "p", "--no-session", "--mode", "json", "-p", "t"]);
+    fs::set_permissions(&project, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let ends = events(&out, "script_end");
+    assert_eq!((ends.len(), &ends[0]["ok"]), (1, &json!(true)), "{ends:?}");
 }
 
 #[test]
@@ -227,6 +251,11 @@ fn a_model_without_a_provider_is_told_what_is_missing() {
     let first = without.lines().next().unwrap();
     assert_names(first, &["claude-x-9", "provider", "anthropic/claude-haiku-5-5", ".draht/router.json"]);
     assert!(first.starts_with("ader: "), "the file is not what is wrong: {first}");
+    // A link is refused as one, whether or not the file is there where it leads.
+    fs::create_dir(dir.path().join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink("elsewhere", dir.path().join(".draht")).unwrap();
+    assert_names(&error(), &["symbolic link"]);
+    fs::remove_file(dir.path().join(".draht")).unwrap();
     fs::create_dir(dir.path().join(".draht")).unwrap();
     let role = json!({"primary": {"provider": "anthropic", "model": "m"}});
     fs::write(dir.path().join(".draht/router.json"), json!({"plan": role, "implement": role}).to_string())

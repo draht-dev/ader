@@ -1,6 +1,5 @@
 //! The agent for the model or role that was chosen, and how the models of a run are shown.
 
-use std::io::ErrorKind;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -26,7 +25,7 @@ pub fn agent(mode: Mode, config: &mut Config, root: &Path) -> Result<Agent, Exit
             .map_err(|e| fail(mode, setup_error(&config.model.use_, &e)))?;
         return Ok(Agent::new(client, engine));
     };
-    if root.join(ROUTER_FILE).symlink_metadata().is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+    let Some(chain) = load_role(root, role).map_err(|e| die(mode, 1, &e, &e))? else {
         return Err(fail(
             mode,
             format!(
@@ -34,8 +33,7 @@ pub fn agent(mode: Mode, config: &mut Config, root: &Path) -> Result<Agent, Exit
                  anthropic/claude-haiku-5-5 (a name without `/` is a role of {ROUTER_FILE}, and there is no such file)"
             ),
         ));
-    }
-    let chain = load_role(root, role).map_err(|e| die(mode, 1, &e, &e))?;
+    };
     let clients = Chain::from_env(&chain.role, &chain.models).map_err(|e| fail(mode, e))?;
     if let Some(first) = chain.models.into_iter().next() {
         config.model.use_ = first;

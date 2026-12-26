@@ -15,7 +15,7 @@ fn project(router: &str) -> TempDir {
 }
 
 fn load(router: &str, role: &str) -> Result<RoleChain, ConfigError> {
-    load_role(project(router).path(), role)
+    load_role(project(router).path(), role).map(|chain| chain.expect("there is a router file"))
 }
 
 /// The error for `role`, which must name the router file and `field`.
@@ -118,12 +118,7 @@ fn a_file_that_cannot_be_read_is_an_error_and_a_link_is_not_followed() {
     refused("[]", "r", None);
 
     let missing = tempfile::tempdir().unwrap();
-    let e = load_role(missing.path(), "r").unwrap_err();
-    assert_eq!(e.field.as_deref(), Some("r"));
-    assert!(
-        e.to_string().starts_with(".draht/router.json: r: ") && e.message.contains("does not exist"),
-        "{e}"
-    );
+    assert_eq!(load_role(missing.path(), "r").unwrap(), None);
 
     let real = project(r#"{"r": {"primary": {"provider": "openai", "model": "m"}}}"#);
     let linked_dir = tempfile::tempdir().unwrap();
@@ -131,7 +126,10 @@ fn a_file_that_cannot_be_read_is_an_error_and_a_link_is_not_followed() {
     let linked_file = tempfile::tempdir().unwrap();
     fs::create_dir(linked_file.path().join(".draht")).unwrap();
     symlink(real.path().join(ROUTER_FILE), linked_file.path().join(ROUTER_FILE)).unwrap();
-    for dir in [linked_dir, linked_file] {
+    // Also when there is no such file where the link leads: that is not looked at.
+    let linked_empty = tempfile::tempdir().unwrap();
+    symlink(missing.path(), linked_empty.path().join(".draht")).unwrap();
+    for dir in [linked_dir, linked_file, linked_empty] {
         let e = load_role(dir.path(), "r").unwrap_err();
         assert!(e.message.contains("symbolic link"), "{e}");
     }

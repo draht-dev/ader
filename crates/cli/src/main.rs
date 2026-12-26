@@ -132,8 +132,8 @@ fn root_problem(root: &Path) -> Option<String> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => "does not exist".to_owned(),
         Err(e) => format!("cannot be opened: {e}"),
         Ok(meta) if !meta.is_dir() => "is not a directory".to_owned(),
-        // Opens the folder and looks something up in it.
-        Ok(_) => format!("cannot be opened: {}", std::fs::read_dir(root.join(".")).err()?),
+        // Looks something up in it. ader needs no more: a folder may be one that cannot be listed.
+        Ok(_) => format!("cannot be opened: {}", std::fs::metadata(root.join(".")).err()?),
     };
     Some(format!("the project folder `{}` {why}", root.display()))
 }
