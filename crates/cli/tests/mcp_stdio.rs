@@ -3,7 +3,9 @@
 
 mod common;
 
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -88,6 +90,17 @@ fn with_config(f: &Fixture, backend: SandboxBackend, top: &str, server: &str) ->
 
 /// A host with the servers of these two files.
 fn with_files(f: &Fixture, backend: SandboxBackend, global: &str, project: &str) -> ToolHost {
+    with_path(f, backend, global, project, None)
+}
+
+/// The same with another `PATH`.
+fn with_path(
+    f: &Fixture,
+    backend: SandboxBackend,
+    global: &str,
+    project: &str,
+    path: Option<&OsStr>,
+) -> ToolHost {
     let file = f.outside().join("global.toml");
     fs::write(&file, global).unwrap();
     fs::write(f.root().join("ader.toml"), project).unwrap();
@@ -98,7 +111,7 @@ fn with_files(f: &Fixture, backend: SandboxBackend, global: &str, project: &str)
     let redactor = Redactor::default().plus(servers.secrets());
     let catalog = servers.name_in(&ToolCatalog::builtin()).unwrap().sanitized(&redactor).unwrap();
     // Its own place, which the command lines of all its helpers name.
-    let host = tool_host(f.root(), &config, redactor, None).with_stage_root(stage(f)).with_own_sessions();
+    let host = tool_host(f.root(), &config, redactor, path).with_stage_root(stage(f)).with_own_sessions();
     servers.attach(host.with_catalog(Arc::new(catalog)).unwrap())
 }
 
@@ -300,6 +313,38 @@ fn only_what_may_have_changed_the_project_starts_a_server_again() {
         fresh.push((*tool, args, text(&h).as_deref() == Ok("1")));
     }
     assert!(fresh.iter().all(|(.., fresh)| *fresh), "saw old files after what is `false` here: {fresh:#?}");
+}
+
+/// An old server may end at the first request, so one that ends is started again for `initialize`. One that never ran
+/// is not: that would cost a second start, and with none left the script would read of the budget, not of the reason.
+#[test]
+fn a_server_that_could_not_be_started_costs_one_start_and_says_why() {
+    let f = Fixture::new();
+    let (bin, home) = (f.outside().join("bin"), f.outside().join("home/pkg"));
+    let program = |path: &Path, text: &str| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    program(&bin.join("no-interpreter"), "#!/no/such/interpreter\n");
+    program(&home.join("server"), &format!("#!/bin/sh\n{}", modern("text up")));
+    symlink(home.join("server"), bin.join("hidden")).unwrap();
+    let own = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths([bin].into_iter().chain(std::env::split_paths(&own))).unwrap();
+    let check = |backend, name: &str, more: &str, says: &str| {
+        let global = format!("budget.exec_max = 1\n[mcp.docs]\ncommand = [\"{name}\"]\n{more}");
+        let h = with_path(&f, backend, &global, "", Some(&path));
+        let e = text(&h).unwrap_err();
+        assert_eq!(kind(&e), "crashed", "{backend:?}, {name}: {e:?}");
+        assert!(e.message.contains(says), "{backend:?}, {name}: {e:?}");
+        assert_eq!(h.budget_usage()[2].used, 1, "{backend:?}, {name}");
+    };
+    each_backend(|backend| {
+        // Programs do not see the place it is in.
+        check(backend, "hidden", "", home.join("server").to_str().unwrap());
+        check(backend, "no-interpreter", "", "could not start it");
+    });
+    everywhere(|backend| check(backend, "no-interpreter", "sandbox = false\n", "cannot be started"));
 }
 
 /// The other half of the locking contract: a program may write, so its calls take turns with others.

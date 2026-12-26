@@ -31,7 +31,7 @@ impl Stdio {
         limit: Limit,
     ) -> Result<Self, Fail> {
         match Self::start(program, launcher, legacy, limit) {
-            // Some old servers end at a request that is not `initialize`.
+            // Some old servers end at a request that is not `initialize`. One that never ran is none of them.
             Err(Fail::Gone(_)) if !legacy => Self::start(program, launcher, true, limit),
             other => other,
         }
@@ -160,6 +160,7 @@ fn fail(error: ServiceError) -> Fail {
     match error {
         ServiceError::Cancelled => Fail::Cancelled,
         ServiceError::Deadline => Fail::Deadline,
+        ServiceError::NotStarted(why) => Fail::NotStarted(why),
         ServiceError::Ended(why) => Fail::Gone(why),
         ServiceError::TooLong => Fail::protocol("it wrote a message that is too long"),
     }

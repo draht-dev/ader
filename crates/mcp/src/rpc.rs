@@ -71,6 +71,8 @@ pub(crate) enum Reply {
 pub(crate) enum Fail {
     Cancelled,
     Deadline,
+    /// The program never ran.
+    NotStarted(String),
     /// The program ended.
     Gone(String),
     /// The other side does not keep to the protocol.
@@ -98,7 +100,7 @@ impl Fail {
             Self::Host(error) => return error,
             Self::Cancelled => ("cancelled", "the call was cancelled".to_owned()),
             Self::Deadline => ("timeout", "no answer within the time limit".to_owned()),
-            Self::Gone(why) => ("crashed", why),
+            Self::NotStarted(why) | Self::Gone(why) => ("crashed", why),
             Self::Protocol(why) => ("protocol", why),
             Self::Network(why) => ("network", why),
             Self::Rpc(error) | Self::Http { rpc: Some(error), .. } => {

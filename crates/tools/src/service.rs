@@ -200,6 +200,8 @@ pub enum ServiceError {
     Cancelled,
     /// The time given for the exchange, or the script's, is over.
     Deadline,
+    /// The helper that starts the program could not, so the program never ran; the text says why.
+    NotStarted(String),
     /// The program ended or closed its output; the text says how and quotes the end of its stderr,
     /// redacted.
     Ended(String),
@@ -419,7 +421,7 @@ impl Service {
             let what =
                 if self.job.is_some() { "the sandbox could not start it" } else { "it cannot be started" };
             let cause = self.unseen.as_ref().map_or(String::new(), |cause| format!("; {cause}"));
-            return ServiceError::Ended(format!("{what}: {why}{cause}"));
+            return ServiceError::NotStarted(format!("{what}: {why}{cause}"));
         }
         let how = match code {
             Some(code) if by_itself => format!("it exited with code {code}"),
