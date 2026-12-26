@@ -37,3 +37,45 @@ fn cache_writes_use_the_larger_count_per_iteration() {
     let r = run_events(usage_stream(start, both)).unwrap();
     assert_eq!((r.usage.cache_write, r.cache_write_5m), (1600, 300));
 }
+
+#[test]
+fn blank_text_of_an_answer_is_not_sent_back() {
+    let thinking = json!({"type": "thinking", "thinking": "hm", "signature": "SIG=="});
+    let call = json!({"type": "tool_use", "id": "t1", "name": "codemode", "input": {"code": "return 1"}});
+    let result = || Message::ToolResult {
+        tool_use_id: "t1".into(),
+        content: "1".into(),
+        is_error: false,
+        cache: false,
+    };
+    for (text, kept) in [("", false), (" \n", false), ("Looking.", true)] {
+        let block = json!({"type": "text", "text": text});
+        let mock = Mock::start(vec![Reply::sse(vec![sse(&text_stream(&["x"]))])]);
+        let mut req = request();
+        req.messages.push(Message::Assistant { blocks: vec![thinking.clone(), block.clone(), call.clone()] });
+        req.messages.push(result());
+        run(&mock.client(api_key()), &req).0.unwrap();
+        let sent = mock.seen.lock().unwrap()[0].body["messages"][1].clone();
+        let expected = if kept { json!([thinking, block, call]) } else { json!([thinking, call]) };
+        assert_eq!(sent, json!({"role": "assistant", "content": expected}), "{text:?}");
+    }
+    // An answer of nothing but blank text is left out, and the user messages around it become one.
+    let mock = Mock::start(vec![Reply::sse(vec![sse(&text_stream(&["x"]))])]);
+    let mut req = request();
+    req.messages.push(Message::Assistant { blocks: vec![json!({"type": "text", "text": ""})] });
+    req.messages.push(Message::User { text: "still there?".into(), cache: false });
+    run(&mock.client(api_key()), &req).0.unwrap();
+    let sent = mock.seen.lock().unwrap()[0].body["messages"].clone();
+    let text = |t: &str| json!({"type": "text", "text": t});
+    assert_eq!(sent, json!([{"role": "user", "content": [text("hi"), text("still there?")]}]));
+}
+
+#[test]
+fn text_in_the_start_of_a_block_is_streamed_too() {
+    let mut events = text_stream(&["world"]);
+    events[2]["content_block"]["text"] = json!("Hello ");
+    let mock = Mock::start(vec![Reply::sse(vec![sse(&events)])]);
+    let (r, seen) = run(&mock.client(api_key()), &request());
+    assert_eq!(r.unwrap().text, "Hello world");
+    assert_eq!(seen, ["text:Hello ", "text:world"]);
+}
