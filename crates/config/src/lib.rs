@@ -1,6 +1,7 @@
 //! `ader.toml`. Every key has a default, so ader runs without a file. See draht-dev/ader#1.
 
 mod layer;
+mod mcp;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -15,6 +16,7 @@ use rustix::io::Errno;
 use toml_edit::{Document, Item, TableLike};
 
 pub use layer::global_config_file;
+pub use mcp::{Mcp, McpServer, McpTransport, McpUrl, Part, Template};
 
 /// Name of the config file inside the project root.
 const FILE_NAME: &str = "ader.toml";
@@ -89,6 +91,7 @@ pub struct Config {
     pub budget: Budget,
     pub hooks: Hooks,
     pub sandbox: Sandbox,
+    pub mcp: Mcp,
     /// Set when a project file was layered over a global one that limits paths. The path check
     /// of the merge is lexical; whoever resolves paths (symlinks) must check the resolved
     /// `allow` roots against this again each time it builds its host.
@@ -180,6 +183,7 @@ impl Default for Config {
             budget: Budget { max_file_kb: 1024, script_s: 60, tokens: 200_000, declaration_tokens: 1200 },
             hooks: Hooks { log: true, truncate_kb: 256, hint: true },
             sandbox: Sandbox { backend: SandboxBackend::Auto, bwrap_path: None },
+            mcp: Mcp::default(),
             floor: None,
             global_file: None,
         }
@@ -196,7 +200,8 @@ impl Config {
             Some(text) => {
                 let layer = Layer::parse(&text, label)?;
                 layer::check_project(&layer, label)?;
-                Ok(layer.config)
+                let mcp = mcp::merge(None, Some(&layer), layer.config.sandbox.backend)?;
+                Ok(Config { mcp, ..layer.config })
             }
             None => Ok(Config::default()),
         }
@@ -226,14 +231,15 @@ impl Config {
             }
             None => None,
         };
-        let mut config = match (global, project) {
+        let mut config = match (&global, &project) {
             (Some(global), Some(project)) => {
                 let global_label = global_file.unwrap_or(project_label);
-                layer::narrow(&global, global_label, &project, project_label)?
+                layer::narrow(global, global_label, project, project_label)?
             }
-            (Some(only), None) | (None, Some(only)) => only.config,
+            (Some(only), None) | (None, Some(only)) => only.config.clone(),
             (None, None) => Config::default(),
         };
+        config.mcp = mcp::merge(global.as_ref(), project.as_ref(), config.sandbox.backend)?;
         config.global_file = global_file.map(Path::to_path_buf);
         Ok(config)
     }
@@ -339,13 +345,14 @@ impl Layer {
         for (name, item) in doc.as_table().iter() {
             let span = section_span(&doc, name, item);
             if name == "mcp" {
-                return Err(src.error(span, Some(name), "[mcp.*] is planned but not built yet; remove it"));
+                config.mcp = src.mcp(item, &mut set)?;
+                continue;
             }
             if !SECTIONS.contains(&name) {
                 return Err(src.error(
                     span,
                     Some(name),
-                    format!("unknown section; valid sections: {}", SECTIONS.join(", ")),
+                    format!("unknown section; valid sections: {}, mcp", SECTIONS.join(", ")),
                 ));
             }
             let Some(table) = item.as_table_like() else {
