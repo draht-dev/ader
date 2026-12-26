@@ -39,24 +39,18 @@ pub(super) struct Check {
 }
 
 impl Check {
+    /// Whether `live`, which is where `change` goes, is the work of somebody else and has to stay.
     pub fn keep(&mut self, home: &super::Home, change: &Change, live: &Metadata) -> bool {
-        let start = home.started;
-        // Moving one name aside changes ctime for its other hard links. Only
-        // discount our own rename of an inode that predated the program.
-        if !live.is_dir() && live.nlink() > 1 {
-            let id = (live.dev(), live.ino());
-            let data = (live.len(), live.mtime(), live.mtime_nsec());
-            if ctime(live) <= start {
-                self.links.insert(id, data);
-            } else if self.links.get(&id) == Some(&data) {
-                return false;
-            }
-        }
-        if ctime(live) <= start && !(live.is_dir() && newer_inside(&change.path, start).unwrap_or(true)) {
+        let newer = self.newer(live, home.started);
+        if !newer && !live.is_dir() {
             return false;
         }
+        // Before the look inside: an ignored directory can hold a hundred thousand files.
         let dir = if live.is_dir() { &change.path } else { change.path.parent().unwrap_or(&home.base) };
         if *self.ignored.entry(dir.to_owned()).or_insert_with(|| ignored(&home.base, dir)) {
+            return false;
+        }
+        if !newer && !self.newer_inside(&change.path, home.started).unwrap_or(true) {
             return false;
         }
         match &change.kind {
@@ -65,25 +59,40 @@ impl Check {
             _ => true,
         }
     }
-}
 
-// Removing a directory or installing a whole tree is one journal entry.
-// Keep the original as a unit if any descendant changed. Never follow links.
-fn newer_inside(dir: &Path, start: Start) -> io::Result<bool> {
-    let mut pending = vec![dir.to_owned()];
-    while let Some(dir) = pending.pop() {
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let meta = entry.metadata()?;
-            if ctime(&meta) > start {
-                return Ok(true);
-            }
-            if meta.is_dir() {
-                pending.push(entry.path());
+    // Moving one name aside changes ctime for its other hard links. Only
+    // discount our own rename of an inode that predated the program.
+    fn newer(&mut self, live: &Metadata, start: Start) -> bool {
+        let newer = ctime(live) > start;
+        if live.is_dir() || live.nlink() == 1 {
+            return newer;
+        }
+        let id = (live.dev(), live.ino());
+        let data = (live.len(), live.mtime(), live.mtime_nsec());
+        if !newer {
+            self.links.insert(id, data);
+        }
+        newer && self.links.get(&id) != Some(&data)
+    }
+
+    // Removing a directory or installing a whole tree is one journal entry.
+    // Keep the original as a unit if any descendant changed. Never follow links.
+    fn newer_inside(&mut self, dir: &Path, start: Start) -> io::Result<bool> {
+        let mut pending = vec![dir.to_owned()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let meta = entry.metadata()?;
+                if self.newer(&meta, start) {
+                    return Ok(true);
+                }
+                if meta.is_dir() {
+                    pending.push(entry.path());
+                }
             }
         }
+        Ok(false)
     }
-    Ok(false)
 }
 
 // Compare only a suspected conflict, in bounded space even for build output.

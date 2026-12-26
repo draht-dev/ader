@@ -109,7 +109,7 @@ fn removing_moving_and_creating_preserve_concurrent_edits() {
             assert_eq!(f.read(name), "user");
         }
         assert_eq!(f.read("src/moved"), "old");
-        check(&r, 1, &files);
+        check(&r, 1, &["`src/a.txt` (not removed)", "`src/b` (not removed)", "`src/c` (not written)"]);
     });
 }
 
@@ -180,10 +180,14 @@ fn staged_ignore_rules_cannot_discard_an_edit_in_the_same_batch() {
 #[test]
 fn moving_an_original_aside_does_not_invalidate_its_other_name() {
     staged(|f, h| {
-        fs::hard_link(f.root().join("src/a.txt"), f.root().join("src/b")).unwrap();
-        let r = sh(h, "echo one > src/a.txt; echo two > src/b");
+        fs::create_dir(f.root().join("src/old")).unwrap();
+        for other in ["src/b", "src/old/c"] {
+            fs::hard_link(f.root().join("src/a.txt"), f.root().join(other)).unwrap();
+        }
+        let r = sh(h, "echo one > src/a.txt; echo two > src/b; rm -r src/old");
         assert_eq!(code(&r), 0, "{r}");
-        assert_eq!(r["applied_changes"], 2, "{r}");
+        assert_eq!(r["applied_changes"], 3, "{r}");
+        assert!(!f.root().join("src/old").exists());
         assert_eq!(f.read("src/a.txt"), "one\n");
         assert_eq!(f.read("src/b"), "two\n");
         assert!(r.get("sandbox_hint").is_none(), "{r}");

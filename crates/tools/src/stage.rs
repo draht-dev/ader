@@ -939,7 +939,8 @@ fn apply_with_sync(
             match fs::symlink_metadata(&change.path) {
                 Ok(live) => {
                     if check.keep(origin, change, &live) {
-                        skipped.push((change.path.clone(), "kept".into()));
+                        let what = if change.kind == Kind::Whiteout { "not removed" } else { "not written" };
+                        skipped.push((change.path.clone(), what.into()));
                         continue;
                     }
                     let aside = home.join(format!("old-{i}"));

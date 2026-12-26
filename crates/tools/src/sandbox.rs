@@ -1048,8 +1048,8 @@ fn finish_staged(
         Ok(applied) => Ok(Outcome {
             applied: applied.count,
             conflict: (!applied.skipped.is_empty()).then(|| format!(
-                "Someone else changed these paths while the program was running. The project kept their version: {}. \
-                 Run the program again if you still need its changes.",
+                "Somebody else changed these paths while the program was running, and their version stays: {}. If \
+                 you still need the program's changes, look at the paths and run it again.",
                 stage::list(sb, &applied.skipped)
             )),
             hint: retained_hint(&applied.retained),

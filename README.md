@@ -121,7 +121,9 @@ its `ader.toml` and set your own limits in the global file (usually
 
 **You commit the changes.** ader leaves edits in the working tree. You can keep editing
 while a task runs. ader's own file tools do not overwrite a [file that changed](docs/tools.md#file-changes)
-since the model last read it. A command the model starts can, for example a formatter.
+since the model last read it. With bubblewrap a command the model starts leaves
+[what you changed meanwhile](docs/sandbox.md#bwrap-staging) alone too, except in folders Git
+ignores. With Landlock it writes to the files directly, so a formatter can overwrite an edit.
 
 When you allow `git`, start ader at the repository root for history and diffs.
 In a [subfolder or linked worktree](docs/sandbox.md#git-in-subfolders-and-linked-worktrees)
