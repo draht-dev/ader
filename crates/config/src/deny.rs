@@ -8,7 +8,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use toml_edit::Item;
+use toml_edit::{Item, Value};
 
 use crate::{ConfigError, Source};
 
@@ -83,14 +83,12 @@ impl FromStr for DenyRule {
                 (true, false) => DenyPattern::Path(PathPattern::parse(text)?),
                 (false, true) => DenyPattern::Command(CommandPattern::parse(text)?),
                 (true, true) => {
-                    return Err(format!(
-                        "could be a path or a command; write \"{PATH}{text}\" or \"{EXEC}{text}\""
-                    ))
+                    return Err(format!("could be a path or a command; put `{PATH}` or `{EXEC}` in front of it"))
                 }
                 (false, false) => {
                     return Err(format!(
-                        "could be a path or a command; write \"**/{text}\" for files and directories of that \
-                         name, \"./{text}\" for one in the project root, or \"{EXEC}{text}\" for a command"
+                        "could be a path or a command; put `**/` in front of it for files and directories of that \
+                         name, `./` for one in the project root, or `{EXEC}` for a command"
                     ))
                 }
             }
@@ -246,15 +244,16 @@ pub(crate) fn union(global: &[DenyRule], project: &[DenyRule]) -> Vec<DenyRule> 
 }
 
 impl Source<'_> {
+    /// Errors give the number of the entry, never its text: it can hold a credential, and the
+    /// redaction does not find one that was quoted or cut.
     pub(crate) fn deny(&self, item: &Item, field: &str) -> Result<Vec<DenyRule>, ConfigError> {
-        let array = item.as_array();
-        let entries = self.strings(item, field)?;
-        let parse = |(i, entry): (usize, &String)| {
-            entry.parse().map_err(|why| {
-                let span = array.and_then(|a| a.get(i)).and_then(|v| v.span());
-                self.error(span, Some(field), format!("pattern {entry:?}: {why}"))
-            })
+        let array = item
+            .as_array()
+            .ok_or_else(|| self.error(item.span(), Some(field), "expected an array of strings".to_owned()))?;
+        let parse = |(i, entry): (usize, &Value)| {
+            let rule = entry.as_str().ok_or_else(|| "must be a string".to_owned()).and_then(str::parse);
+            rule.map_err(|why| self.error(entry.span(), Some(field), format!("entry {}: {why}", i + 1)))
         };
-        entries.iter().enumerate().map(parse).collect()
+        array.iter().enumerate().map(parse).collect()
     }
 }

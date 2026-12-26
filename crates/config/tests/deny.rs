@@ -119,6 +119,24 @@ fn entries_that_are_ambiguous_or_can_never_match_are_errors_with_line_and_field(
     assert_eq!((e.line, e.field.as_deref()), (Some(2), Some("hooks.deny")), "{e}");
 }
 
+/// An entry can hold a credential, and quoting it would hide it from the redaction.
+#[test]
+fn an_error_names_the_entry_by_number_and_never_repeats_it() {
+    for bad in
+        ["to\"ken", "to\\ken", "to\"ken/a b", "to\"ken  x", "/to\"ken", "path:to\"ken/..", "exec:to\"ken/x a"]
+    {
+        let text = format!("[hooks]\ndeny = [\"**/ok\", {bad:?}]\n");
+        let e = Config::parse(&text, Path::new("ader.toml")).expect_err(bad).to_string();
+        assert!(e.contains("entry 2") && !e.contains("ken"), "{bad:?}: {e}");
+    }
+    for bad in ["\"to\\\"ken\"", "[[\"to\\\"ken\"]]", "[{ a = \"to\\\"ken\" }]"] {
+        let text = format!("[hooks]\ndeny = {bad}\n");
+        let e = Config::parse(&text, Path::new("ader.toml")).expect_err(bad);
+        assert_eq!((e.line, e.field.as_deref()), (Some(2), Some("hooks.deny")), "{e}");
+        assert!(!e.to_string().contains("ken"), "{bad}: {e}");
+    }
+}
+
 /// A pattern from a cloned repository must not make every file access slow.
 #[test]
 fn a_pattern_full_of_wildcards_is_matched_quickly() {
@@ -126,6 +144,10 @@ fn a_pattern_full_of_wildcards_is_matched_quickly() {
     assert!(!covers(&format!("**/{}b", "a*".repeat(100)), &"a".repeat(255)));
     assert!(!covers(&format!("{}b/x", "**/a*/".repeat(100)), &"a/".repeat(1000)));
     assert!(!matches(&format!("x {}b", "a*".repeat(100)), &format!("x {}", "a".repeat(100_000))));
+    // The same runs with an end that is found last.
+    assert!(covers(&format!("**/{}b", "a*".repeat(100)), &format!("{}b", "a".repeat(254))));
+    assert!(covers(&format!("{}b/x", "**/a*/".repeat(100)), &format!("{}b/x", "a/".repeat(1000))));
+    assert!(matches(&format!("x {}b", "a*".repeat(100)), &format!("x {}b", "a".repeat(100_000))));
     assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
 }
 
