@@ -136,7 +136,8 @@ its other changes stay. Changes can be checked only when the program has ended, 
   of `exec`, because Landlock cannot hold it to them: the call gets a `Violation` with the rule `sandbox`. It then needs
   bubblewrap or `sandbox = false`;
 - with `sandbox.backend = "off"` it runs on. No sandbox holds it then: it has your home directory and the network, and
-  its changes are not checked.
+  its changes are not checked. If the global file lists hosts in `allow.net`, it does not start, even when the
+  project's file empties the list: nothing here could hold it to that.
 
 What a server keeps only in memory is lost when it is started again. Files edited outside of ader during a task
 may not be seen by a server that runs on under bubblewrap. After a timeout, a cancel or a crash the

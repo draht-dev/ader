@@ -815,11 +815,7 @@ impl ToolHost {
                 || fs::write_policy(sb, &args),
                 |r| fs::write_budget(limit, &budgets.write, r),
                 |r| deny.path(sb, raw("path"), &r.path),
-                |r, held| {
-                    // Also one that fails: it may have made a directory, or written a part.
-                    changed.set(true);
-                    fs::write_body(&self.seen, r, held)
-                },
+                |r, held| fs::write_body(&self.seen, r, held, changed),
             ),
             "fs.remove" => self.run(
                 ctx,

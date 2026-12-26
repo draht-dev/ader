@@ -980,10 +980,10 @@ fn finish_staged(
         })
         .collect();
     let result = stage::apply(&changes, &homes, alive);
-    // A stop comes before the first change. Another failure can come after some, also if they were undone.
+    // Also changes that were undone: somebody may have seen them.
     *touched = match &result {
         Ok(applied) => applied.count > 0,
-        Err(e) => e.stopped.is_none(),
+        Err(e) => e.began,
     };
     match result {
         Ok(applied) => Ok(Outcome {
