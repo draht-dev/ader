@@ -123,6 +123,31 @@ if diff -r "$work/expected" "$work/unpacked"; then
     pass "archive layout"
 else bad "archive layout"; fi
 
+# Follow local Markdown links and reference definitions in the extracted copy.
+if python3 -I - "$work/unpacked/$n" <<'PY'
+from pathlib import Path
+import re
+import sys
+from urllib.parse import unquote, urlsplit
+
+root = Path(sys.argv[1]).resolve()
+links = re.compile(r'(?:\]\(|^ {0,3}\[[^\]]+\]:)\s*(?:<([^>]+)>|([^\s)]+))', re.M)
+broken = False
+for page in root.rglob("*.md"):
+    for quoted, plain in links.findall(page.read_text(encoding="utf-8")):
+        href = quoted or plain
+        url = urlsplit(href)
+        if url.scheme or url.netloc or not url.path:
+            continue
+        target = (page.parent / unquote(url.path)).resolve()
+        if root not in target.parents or not target.is_file():
+            print(f"{page.relative_to(root)} links outside the archive or to a missing file: {href}")
+            broken = True
+sys.exit(broken)
+PY
+then pass "offline guide links"
+else bad "offline guide links"; fi
+
 # Everything below runs as Linux x86_64.
 fake_uname Linux x86_64
 sums_name=ader-9.9.9-x86_64-unknown-linux-musl.tar.gz

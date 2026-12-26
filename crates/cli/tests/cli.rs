@@ -377,9 +377,10 @@ fn control_sequences_in_a_provider_error_are_stripped_from_stderr() {
 }
 
 /// Starts a run whose first script never ends and returns once the script is running.
-fn start_endless_script(dir: &Path, api: &Mock) -> std::process::Child {
+fn start_endless_script(dir: &Path, api: &Mock, args: &[&str]) -> std::process::Child {
     let child = with_mock(dir, api)
         .args(["-p", "task"])
+        .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -398,7 +399,7 @@ fn signal_run(signal: &str) -> (Output, std::path::PathBuf, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let code = "text('x'.repeat(200000)); while (true) {}";
     let api = mock(vec![script_reply(code, 50)]);
-    let child = start_endless_script(dir.path(), &api);
+    let child = start_endless_script(dir.path(), &api, &[]);
     let kill = Command::new("kill").arg(format!("-{signal}")).arg(child.id().to_string()).status().unwrap();
     assert!(kill.success());
     let began = std::time::Instant::now();
@@ -424,6 +425,27 @@ fn sighup_stops_the_run_cleanly_and_exits_129() {
     let (out, session, dir) = signal_run("HUP");
     assert_eq!(out.status.code(), Some(129), "{}", stderr(&out));
     assert_clean_shutdown(&out, &session, dir.path());
+}
+
+/// The last event and the session log say what the shell sees.
+#[test]
+fn the_exit_code_of_a_hangup_is_the_same_everywhere() {
+    for (signal, code) in [("HUP", 129), ("TERM", 130)] {
+        let dir = tempfile::tempdir().unwrap();
+        let api = mock(vec![script_reply("while (true) {}", 50)]);
+        let child = start_endless_script(dir.path(), &api, &["--mode", "json"]);
+        let kill =
+            Command::new("kill").arg(format!("-{signal}")).arg(child.id().to_string()).status().unwrap();
+        assert!(kill.success());
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(code), "{}", stderr(&out));
+        let session = fs::read_dir(dir.path().join(".ader/sessions")).unwrap().next().unwrap().unwrap();
+        let log = fs::read_to_string(session.path()).unwrap();
+        let summary: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        for last in [events(&out).last().unwrap(), &summary] {
+            assert_eq!((&last["exit"], &last["exit_code"]), (&json!("cancelled"), &json!(code)), "{last}");
+        }
+    }
 }
 
 #[test]

@@ -431,6 +431,8 @@ pub struct ApplyError {
     pub message: String,
     /// The project is as it was before the call (nothing was changed, or all was rolled back).
     pub restored: bool,
+    /// The commit had started, so the project was changed for a while at least.
+    pub began: bool,
     /// Directories that still hold moved-aside originals (only when `restored` is false).
     pub kept: Vec<PathBuf>,
     /// Set when the call was cancelled or ran out of time before the commit started.
@@ -439,7 +441,7 @@ pub struct ApplyError {
 
 impl ApplyError {
     fn clean(message: String) -> Self {
-        Self { message, restored: true, kept: Vec::new(), stopped: None }
+        Self { message, restored: true, began: false, kept: Vec::new(), stopped: None }
     }
 }
 
@@ -990,7 +992,8 @@ fn apply_with_sync(
             let failed = roll_back(journal);
             if failed.is_empty() {
                 finish(&stagings);
-                Err(ApplyError::clean(format!("{e}; the project was restored to its state before the call")))
+                let message = format!("{e}; the project was restored to its state before the call");
+                Err(ApplyError { began: true, ..ApplyError::clean(message) })
             } else {
                 Err(ApplyError {
                     message: format!(
@@ -998,6 +1001,7 @@ fn apply_with_sync(
                         failed.join("; ")
                     ),
                     restored: false,
+                    began: true,
                     kept: stagings.iter().map(|s| s.real.clone()).collect(),
                     stopped: None,
                 })

@@ -30,11 +30,18 @@ impl Stdio {
         legacy: bool,
         limit: Limit,
     ) -> Result<Self, Fail> {
-        match Self::start(program, launcher, legacy, limit) {
+        let ended = match Self::start(program, launcher, legacy, limit) {
             // Some old servers end at a request that is not `initialize`. One that never ran is none of them.
-            Err(Fail::Gone(_)) if !legacy => Self::start(program, launcher, true, limit),
-            other => other,
-        }
+            Err(Fail::Gone(why)) if !legacy => why,
+            other => return other,
+        };
+        let refused = match Self::start(program, launcher, true, limit) {
+            Err(Fail::Host(error)) => error.message,
+            Err(Fail::NotStarted(why)) => why,
+            other => return other,
+        };
+        // It did not run again, so what the first one wrote is all there is to say why.
+        Err(Fail::Gone(format!("{ended}; a second start, for the older protocol, was refused: {refused}")))
     }
 
     fn start(

@@ -1,8 +1,10 @@
 //! Prompts in one session share message history, the scripts' store and file versions.
 //!
 //! The history is append-only: a message that was part of an answered request is never changed,
-//! removed or reordered, so the provider's cache of it stays valid. A prompt that ends early (a
-//! cancel, an error, the budget) is closed so that the next request is one a provider accepts.
+//! removed or reordered. So the provider's cache of it stays valid, and so do its thinking blocks:
+//! Claude models since 5.5 refuse one if anything before it has changed. Only the thinking of the
+//! last answer may be dropped. A prompt that ends early (a cancel, an error, the budget) is closed so
+//! that the next request is one a provider accepts.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -76,7 +78,7 @@ impl Conversation {
         self.answer_open_calls(mark.len, exit);
         self.close_last_answer(exit);
         match exit {
-            Exit::Cancelled => {
+            Exit::Cancelled | Exit::HungUp => {
                 self.history.push(Message::User { text: CANCELLED_NOTE.to_owned(), cache: false });
             }
             Exit::Error | Exit::BudgetExceeded if self.history.len() == mark.len + 1 => {
@@ -104,7 +106,7 @@ impl Conversation {
             .map(str::to_owned)
             .collect();
         let why = match exit {
-            Exit::Cancelled => "the user cancelled the task",
+            Exit::Cancelled | Exit::HungUp => "the user cancelled the task",
             Exit::BudgetExceeded => "a budget of the task was used up",
             Exit::Ok | Exit::Error => "the task ended with an error",
         };

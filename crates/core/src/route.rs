@@ -188,6 +188,12 @@ impl<'a> Route<'a> {
         self.current().1
     }
 
+    /// The most tokens the current model writes in one answer, if that is less than `wanted`.
+    pub(crate) fn lower_limit(&self, wanted: u32) -> Option<u32> {
+        let limit = self.client().ok()?.answer_limit(self.model_id(), wanted);
+        (limit < wanted).then_some(limit)
+    }
+
     /// `provider/model-id` of the current model.
     pub(crate) fn name(&self) -> &'a str {
         self.current().0

@@ -11,7 +11,7 @@ mod sink;
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use ader_config::Config;
@@ -234,6 +234,10 @@ fn run(options: Options) -> ExitCode {
     // SIGTERM exit 130, a lost terminal (SIGHUP) 129.
     let cancel = Arc::new(AtomicBool::new(false));
     let hangup = Arc::new(AtomicBool::new(false));
+    // Before `cancel`: a task that sees that it is over has to know why.
+    if flag::register(SIGHUP, hangup.clone()).is_err() {
+        return fail(mode, "cannot install the signal handler");
+    }
     for signal in [SIGINT, SIGTERM, SIGHUP] {
         let at_once = signal != SIGHUP;
         if (at_once && flag::register_conditional_shutdown(signal, EXIT_CANCELLED, cancel.clone()).is_err())
@@ -242,11 +246,8 @@ fn run(options: Options) -> ExitCode {
             return fail(mode, "cannot install the signal handler");
         }
     }
-    if flag::register(SIGHUP, hangup.clone()).is_err() {
-        return fail(mode, "cannot install the signal handler");
-    }
 
-    let agent = agent.with_project(project).with_own_sessions();
+    let agent = agent.with_project(project).with_own_sessions().with_hangup(hangup.clone());
     if mode == Mode::Rpc {
         let settings = rpc::Settings {
             agent: &agent,
@@ -266,7 +267,7 @@ fn run(options: Options) -> ExitCode {
     } else {
         agent.run(&task, &cancel, &mut |event| progress(&event))
     };
-    finish(&report, hangup.load(Ordering::Relaxed), mode == Mode::Text)
+    finish(&report, mode == Mode::Text)
 }
 
 /// One line on stderr, through the sink.
@@ -310,7 +311,7 @@ fn progress(event: &Event) {
 }
 
 /// `print_answer`: text mode prints the final answer; in json mode it is a `final_answer` event.
-fn finish(report: &Report, hangup: bool, print_answer: bool) -> ExitCode {
+fn finish(report: &Report, print_answer: bool) -> ExitCode {
     if print_answer && !report.final_text.is_empty() {
         sink::answer(report.final_text.trim_end());
     }
@@ -318,11 +319,7 @@ fn finish(report: &Report, hangup: bool, print_answer: bool) -> ExitCode {
         say(format_args!("ader: {error}"));
     }
     say(summary(report));
-    let code = match (report.exit.code(), hangup) {
-        (EXIT_CANCELLED, true) => EXIT_HANGUP,
-        (code, _) => code,
-    };
-    ExitCode::from(u8::try_from(code).unwrap_or(1))
+    ExitCode::from(u8::try_from(report.exit.code()).unwrap_or(1))
 }
 
 fn summary(report: &Report) -> String {

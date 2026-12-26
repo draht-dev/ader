@@ -16,8 +16,9 @@ pub enum LlmError {
     NotConfigured(String),
     /// HTTP 401 or 403.
     Auth(String),
-    /// HTTP 429 that a later attempt can succeed. `retry_after` is capped at one day.
-    RateLimited { retry_after: Option<Duration> },
+    /// HTTP 429 that a later attempt can succeed. `retry_after` is capped at one day. `message`: what the provider
+    /// said, on one line, and after how many attempts ader gave up.
+    RateLimited { retry_after: Option<Duration>, message: String },
     /// HTTP 429 with `error.details.error_code == "enforced_spend_limit_reached"`: the
     /// account's spend cap, not a rate limit. Never retried; requests fail until access resumes.
     SpendLimitReached(String),
@@ -59,10 +60,13 @@ impl fmt::Display for LlmError {
             }
             Self::Setup(m) | Self::NotConfigured(m) => f.write_str(m),
             Self::Auth(m) => write!(f, "authentication failed: {m}"),
-            Self::RateLimited { retry_after: Some(d) } => {
-                write!(f, "rate limited (HTTP 429), retry after {}s", d.as_secs())
+            Self::RateLimited { retry_after, message } => {
+                f.write_str("rate limited (HTTP 429), try again ")?;
+                match retry_after {
+                    Some(d) if !d.is_zero() => write!(f, "in {} s: {message}", d.as_secs()),
+                    _ => write!(f, "later: {message}"),
+                }
             }
-            Self::RateLimited { retry_after: None } => f.write_str("rate limited (HTTP 429)"),
             Self::SpendLimitReached(m) => write!(f, "spend limit reached: {m}"),
             Self::Overloaded { status } => write!(f, "API overloaded (HTTP {status})"),
             Self::InvalidRequest(m) => write!(f, "invalid request: {m}"),
@@ -99,6 +103,38 @@ impl LlmError {
             }
             other => other,
         }
+    }
+
+    fn kind_mut(&mut self) -> &mut LlmError {
+        match self {
+            Self::WithUsage { error, .. } | Self::Billed { error, .. } | Self::Retried { error, .. } => {
+                error.kind_mut()
+            }
+            other => other,
+        }
+    }
+
+    /// Says after how many attempts a rate limit ended the call.
+    pub(crate) fn after(mut self, attempts: u32) -> Self {
+        if let Self::RateLimited { message, .. } = self.kind_mut() {
+            let plural = if attempts == 1 { "" } else { "s" };
+            *message = format!("{message} ({attempts} attempt{plural})");
+        }
+        self
+    }
+
+    /// Adds what the user has to look at: the variable `key` that the credential came from (`sent`: there is one), or
+    /// the option that names `model`. A 404 that speaks of no model is about the address.
+    pub(crate) fn with_advice(mut self, key: &str, sent: bool, model: &str) -> Self {
+        match self.kind_mut() {
+            Self::Auth(m) if sent => m.push_str(&format!("; check the key in {key}")),
+            Self::Auth(m) => m.push_str(&format!("; no key was sent, set {key}")),
+            Self::Api { status: 404, message, .. } if says(message, "model") || says(message, model) => {
+                message.push_str("; check `--model`, or `use` under [model] in ader.toml");
+            }
+            _ => {}
+        }
+        self
     }
 
     /// What the failed call billed, which counts were reported and its cost, if any of it is
@@ -139,6 +175,9 @@ impl LlmError {
     pub(crate) fn redact(self, f: &dyn Fn(&str) -> String) -> Self {
         match self {
             Self::Auth(m) => Self::Auth(f(&m)),
+            Self::RateLimited { retry_after, message } => {
+                Self::RateLimited { retry_after, message: f(&message) }
+            }
             Self::SpendLimitReached(m) => Self::SpendLimitReached(f(&m)),
             Self::InvalidRequest(m) => Self::InvalidRequest(f(&m)),
             Self::Api { status, kind, message } => Self::Api { status, kind: f(&kind), message: f(&message) },
@@ -176,12 +215,23 @@ impl LlmError {
         match status {
             401 | 403 => Self::Auth(message),
             429 if code == Some("enforced_spend_limit_reached") => Self::SpendLimitReached(message),
-            429 => Self::RateLimited { retry_after },
+            429 => {
+                let message = message.split_whitespace().collect::<Vec<_>>().join(" ");
+                Self::RateLimited { retry_after, message }
+            }
             529 => Self::Overloaded { status },
             400 => Self::InvalidRequest(message),
             _ => Self::Api { status, kind: kind.to_owned(), message },
         }
     }
+}
+
+/// Whether `text` has `word`, in either case, as a word of its own.
+fn says(text: &str, word: &str) -> bool {
+    let (text, word) = (text.to_lowercase(), word.to_lowercase());
+    let part = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
+    text.match_indices(&word)
+        .any(|(at, _)| !text[..at].ends_with(part) && !text[at + word.len()..].starts_with(part))
 }
 
 fn status_for_kind(kind: &str) -> u16 {

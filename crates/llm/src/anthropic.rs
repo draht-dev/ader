@@ -8,8 +8,9 @@ use serde_json::{json, Map, Value};
 
 use crate::error::LlmError;
 use crate::http::{
-    checked_base, cut_off_text, error_secrets, error_text, known_reason, new_agent, read_error_body,
-    redact_secrets, safe_url, secret_forms, with_retries, Call, Chunks, ErrorBody, Failure, Sink, Tail, Wait,
+    checked_base, cut_off_text, error_secrets, error_text, known_reason, new_agent, path_forms,
+    read_error_body, redact_secrets, safe_url, secret_forms, with_retries, Call, Chunks, ErrorBody, Failure,
+    Sink, Tail, Wait,
 };
 #[cfg(test)]
 use crate::http::{parse_retry_after, MAX_RETRY_AFTER_SECS};
@@ -113,7 +114,9 @@ impl Anthropic {
 
     fn secrets(&self) -> Vec<String> {
         match &self.auth {
-            Auth::ApiKey(k) | Auth::BearerToken(k) => error_secrets(&secret_forms(k)),
+            Auth::ApiKey(k) | Auth::BearerToken(k) => error_secrets(
+                &[secret_forms(k), path_forms(self.url.trim_end_matches("/v1/messages"))].concat(),
+            ),
         }
     }
 
@@ -172,7 +175,13 @@ impl Provider for Anthropic {
         with_retries(self.backoff, cancel, &mut sink, req.token_allowance, |sink| {
             self.attempt(&body, cancel, sink)
         })
-        .map_err(|e| e.redact(&|text| redact_secrets(text, &secrets)))
+        .map_err(|e| {
+            let key = match &self.auth {
+                Auth::ApiKey(_) => "ANTHROPIC_API_KEY",
+                Auth::BearerToken(_) => "ANTHROPIC_AUTH_TOKEN",
+            };
+            e.redact(&|text| redact_secrets(text, &secrets)).with_advice(key, true, &req.model)
+        })
     }
 
     /// One-hour cache writes cost twice the input price, 5-minute ones 1.25 times. A write count with no split by

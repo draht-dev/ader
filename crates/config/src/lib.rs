@@ -268,7 +268,7 @@ impl Config {
         match read_file(&project_root.join(FILE_NAME), label)? {
             Some(text) => {
                 let layer = Layer::parse(&text, label, None)?;
-                layer::check_project(&layer, label)?;
+                layer::check_project(&layer, label, None)?;
                 layer::check_net(None, None, &layer, label)?;
                 let mcp = mcp::merge(None, Some(&layer), layer.config.sandbox.backend)?;
                 Ok(Config { mcp, ..layer.config })
@@ -292,7 +292,7 @@ impl Config {
             .map(|text| Layer::parse(&text, project_label, None))
             .transpose()?;
         if let Some(project) = &project {
-            layer::check_project(project, project_label)?;
+            layer::check_project(project, project_label, global_file)?;
         }
         let global = match global_file {
             Some(file) => {

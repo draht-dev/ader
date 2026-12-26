@@ -35,7 +35,7 @@ const HELP: &str = "\
 Type a prompt and press Enter. All prompts share one conversation; budgets count per prompt.
   /new        start a fresh conversation
   /help       show this help
-  /exit       end ader (or Ctrl+D)
+  /exit       end ader (or /quit, or Ctrl+D)
   <<END       start a prompt of several lines; a line with only END sends it (any word will do)
 Ctrl+C stops the running task, or discards what you typed. Details: docs/repl.md";
 
@@ -104,7 +104,7 @@ pub fn start(agent: Agent, config: &Config, root: &Path, session: bool, project:
     }
     say("/help lists the commands, Ctrl+D ends ader");
 
-    let agent = agent.with_project(project).with_own_sessions();
+    let agent = agent.with_project(project).with_own_sessions().with_hangup(signals.hangup.clone());
     let mut conversation = Conversation::new();
     let mut input = Input { signals: &signals, pending: Vec::new() };
     let mut answer = AnswerStream::new(&signals.cancel);
@@ -162,7 +162,7 @@ fn run(
     });
     answer.end();
     let cut = answer.take_cut();
-    if report.exit == Exit::Cancelled {
+    if matches!(report.exit, Exit::Cancelled | Exit::HungUp) {
         // The terminal left the cursor behind its `^C`.
         say("");
     } else if cut {
@@ -242,7 +242,7 @@ impl Input<'_> {
                 Entered::Nothing
             }
             "/new" => Entered::New,
-            "/exit" => Entered::End,
+            "/exit" | "/quit" => Entered::End,
             _ => Entered::Refused(format!(
                 "unknown command `{line}`; /help lists them. A prompt that starts with `/` can be sent as a \
                  block (<<END)"

@@ -195,8 +195,7 @@ pub fn find_bwrap(configured: Option<&Path>, project_root: &Path) -> Result<Path
         }
     }
     if reasons.is_empty() {
-        reasons
-            .push(format!("`bwrap` is not in {} (set `[sandbox] bwrap_path`)", BWRAP_LOCATIONS.join(", ")));
+        reasons.push(format!("`bwrap` is not in {}", BWRAP_LOCATIONS.join(", ")));
     }
     Err(format!("bubblewrap: {}", reasons.join("; ")))
 }

@@ -293,10 +293,11 @@ fn the_time_budget_ends_a_running_script_and_the_ones_after_it() {
     assert!(!r.dir.path().join("late").exists());
     assert_eq!((r.requests.len(), r.report.scripts), (1, 1));
     assert!(
-        r.report.final_text.contains("1 script(s) the model asked for last were not run"),
+        r.report.final_text.contains("1 script the model asked for last was not run"),
         "{}",
         r.report.final_text
     );
+    assert!(r.report.final_text.contains("after 1 turn,"), "{}", r.report.final_text);
     assert!(r.report.final_text.contains("Working on it."), "{}", r.report.final_text);
     // The script that was stopped is in the log, with the rule that stopped it.
     let session = r.session();
@@ -335,7 +336,7 @@ fn the_time_budget_ends_a_running_model_request() {
     let r = run(vec![scripts(&["return 1"]), Step::Hang("I will now")], time(TIME_MS));
     r.assert_out_of_time();
     assert!(r.report.final_text.ends_with("I will now"), "{}", r.report.final_text);
-    assert!(r.report.final_text.contains("1 scripts ran"), "{}", r.report.final_text);
+    assert!(r.report.final_text.contains("1 script ran"), "{}", r.report.final_text);
     // The provider may bill what it streamed: the call is booked, at an unknown cost.
     let session = r.session();
     assert_eq!(session.iter().filter(|l| l["type"] == "assistant").count(), 1);

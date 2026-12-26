@@ -45,26 +45,31 @@ pub fn global_config_file(var: impl Fn(&str) -> Option<OsString>) -> Result<Opti
 
 /// Keys only the global file may set. Checked on every project file, also without a global one: a
 /// `bwrap` named by a project would run with the user's rights and defeat the sandbox.
-pub(crate) fn check_project(project: &Layer, project_path: &Path) -> Result<(), ConfigError> {
+pub(crate) fn check_project(
+    project: &Layer,
+    project_path: &Path,
+    global_path: Option<&Path>,
+) -> Result<(), ConfigError> {
     const KEYS: [(&str, &str); 3] = [
         ("sandbox.bwrap_path", "a bwrap binary named by a project file would defeat the sandbox"),
         ("sandbox.read", "a project file could show programs any directory of the user"),
         ("sandbox.env", "a project file could make programs load what it names"),
     ];
-    let refused = |line: Option<usize>, field: &str, message: String| ConfigError {
+    let global = global_path.map_or(String::new(), |path| format!(" {}", path.display()));
+    let refused = |line: Option<usize>, field: &str, why: &str| ConfigError {
         path: project_path.to_path_buf(),
         line,
         field: Some(field.to_owned()),
-        message,
+        message: format!("only the global file{global} may set this: {why}"),
         loosens: true,
         global_lookup: false,
     };
     if let Some((field, line, why)) = crate::mcp::check_project(project) {
-        return Err(refused(line, &field, why.to_owned()));
+        return Err(refused(line, &field, why));
     }
     for (key, why) in KEYS {
         if let Some(line) = project.set.get(key) {
-            return Err(refused(*line, key, format!("only the global file may set this: {why}")));
+            return Err(refused(*line, key, why));
         }
     }
     Ok(())

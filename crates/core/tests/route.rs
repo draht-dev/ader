@@ -261,7 +261,7 @@ fn a_provider_error_hands_the_turn_to_the_next_model() {
     for (error, reason) in [
         (overloaded(), "overloaded"),
         (LlmError::Network("refused".into()), "unreachable"),
-        (LlmError::RateLimited { retry_after: None }, "rate_limited"),
+        (LlmError::RateLimited { retry_after: None, message: "m".into() }, "rate_limited"),
         (LlmError::Api { status: 404, kind: "k".into(), message: "no such model".into() }, "not_found"),
         (LlmError::Api { status: 502, kind: "k".into(), message: "bad gateway".into() }, "server_error"),
     ] {
@@ -550,7 +550,7 @@ fn an_unknown_bill_is_reported_unknown_and_ends_the_chain() {
 fn every_request_has_one_cost_line_with_its_turn_attempt_and_price() {
     let retried = Reply::Retry(
         vec![
-            LlmError::RateLimited { retry_after: None },
+            LlmError::RateLimited { retry_after: None, message: "m".into() },
             billed(overloaded(), Billing::anthropic(tokens(30, 0))),
         ],
         Box::new(Reply::Fail(overloaded())),

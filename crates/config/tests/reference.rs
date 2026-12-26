@@ -17,13 +17,13 @@ fn every_config_key_has_a_reference_row_and_a_valid_example() {
     }
 }
 
-/// Both files the guide shows, the one with servers and the global one, are taken as they are written there.
+/// Parse each example as a separate file, including both ways to run an npm server.
 #[test]
 fn the_files_in_the_mcp_guide_are_valid() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/mcp.md");
     let guide = std::fs::read_to_string(&path).unwrap();
     let files: Vec<&str> = guide.split("```toml\n").skip(1).filter_map(|b| b.split("```").next()).collect();
-    assert_eq!(files.len(), 3);
+    assert_eq!(files.len(), 4);
     for file in files {
         ader_config::Config::parse(file, &path).unwrap_or_else(|e| panic!("{file}: {e}"));
     }

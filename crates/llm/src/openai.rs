@@ -20,8 +20,8 @@ use crate::assemble::merge_extra;
 use crate::assemble::{assemble, Fragment, Scan};
 use crate::error::LlmError;
 use crate::http::{
-    cut_off_text, error_secrets, error_text, known_reason, new_agent, read_error_body, redact_secrets,
-    safe_url, secret_forms, with_retries, Call, Chunks, ErrorBody, Failure, Sink, Tail, Wait,
+    cut_off_text, error_secrets, error_text, known_reason, new_agent, path_forms, read_error_body,
+    redact_secrets, safe_url, secret_forms, with_retries, Call, Chunks, ErrorBody, Failure, Sink, Tail, Wait,
 };
 use crate::sse::SseParser;
 use crate::strict;
@@ -116,7 +116,7 @@ impl OpenAi {
             agent,
             url: format!("{base}/chat/completions"),
             refused: key.as_deref().and_then(|k| ader_credentials::check_key("the API key", k).err()),
-            secrets: key.as_deref().map(secret_forms).unwrap_or_default(),
+            secrets: [key.as_deref().map(secret_forms).unwrap_or_default(), path_forms(base)].concat(),
             key: key.map(|k| k.trim().to_owned()),
             flavor,
             priced: flavor == OpenAiFlavor::OpenAi && base == OPENAI_BASE_URL,
@@ -197,7 +197,22 @@ impl Provider for OpenAi {
         with_retries(self.backoff, cancel, &mut sink, req.token_allowance, |sink| {
             self.attempt(&body, &req.tool.name, cancel, sink)
         })
-        .map_err(|e| e.redact(&|text| redact_secrets(text, &error_secrets(&self.secrets))))
+        .map_err(|e| {
+            let key = match self.flavor {
+                OpenAiFlavor::OpenAi => "OPENAI_API_KEY",
+                OpenAiFlavor::OpenRouter => "OPENROUTER_API_KEY",
+                OpenAiFlavor::Compatible => "OPENAI_COMPAT_API_KEY",
+            };
+            e.redact(&|text| redact_secrets(text, &error_secrets(&self.secrets))).with_advice(
+                key,
+                self.key.is_some(),
+                &req.model,
+            )
+        })
+    }
+
+    fn answer_limit(&self, model: &str, wanted: u32) -> u32 {
+        answer_limit(self.flavor, model, wanted)
     }
 
     fn price(&self, model: &str, usage: &Usage) -> Option<f64> {
@@ -231,6 +246,12 @@ fn openai_completion_cap(model: &str) -> Option<u32> {
     } else {
         None
     }
+}
+
+/// The configured limit is a default for Anthropic's models; OpenAI rejects more than a model allows.
+fn answer_limit(flavor: OpenAiFlavor, model: &str, wanted: u32) -> u32 {
+    let cap = (flavor == OpenAiFlavor::OpenAi).then(|| openai_completion_cap(model)).flatten();
+    cap.map_or(wanted, |cap| cap.min(wanted))
 }
 
 /// Models that take `reasoning_effort`; the others answer a 400 to it.
@@ -1459,11 +1480,7 @@ fn body_value(req: &Request, flavor: OpenAiFlavor) -> Vec<(&'static str, Value)>
             Message::Assistant { blocks } => assistant_message(blocks),
         });
     }
-    let mut max = req.max_tokens;
-    if flavor == OpenAiFlavor::OpenAi {
-        // The configured limit is a default for Anthropic's models; OpenAI rejects more than a model allows.
-        max = openai_completion_cap(&req.model).map_or(max, |cap| max.min(cap));
-    }
+    let max = answer_limit(flavor, &req.model, req.max_tokens);
     let mut body: Vec<(&'static str, Value)> = vec![
         ("model", json!(req.model)),
         ("stream", json!(true)),

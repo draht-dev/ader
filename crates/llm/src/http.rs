@@ -518,7 +518,7 @@ pub(crate) fn with_retries(
                     (None, _) => true,
                 };
                 if !affordable {
-                    return Err(f.error.with_earlier(earlier));
+                    return Err(f.error.after(tries + 1).with_earlier(earlier));
                 }
                 let wait = match f.retry_after {
                     Some(d) => d.min(MAX_RETRY_WAIT),
@@ -530,7 +530,7 @@ pub(crate) fn with_retries(
                 earlier.extend(own);
                 sleep(wait, cancel).map_err(|e| e.with_earlier(std::mem::take(&mut earlier)))?;
             }
-            Err(f) => return Err(f.error.with_earlier(earlier)),
+            Err(f) => return Err(f.error.after(tries + 1).with_earlier(earlier)),
         }
     }
 }
@@ -611,6 +611,22 @@ pub(crate) fn redact_secrets(text: &str, secrets: &[String]) -> String {
     out
 }
 
+/// The path of a base URL can be a credential, and a server can name the path of the request in an error. With its
+/// slash the whole path counts, however short, unless it is no more than the likes of `/api/v1`. Without it, and for
+/// each part, only what is no ordinary word: `anthropic` in a message is not the path.
+pub(crate) fn path_forms(base: &str) -> Vec<String> {
+    let path = base.split_once("://").and_then(|(_, rest)| rest.split_once('/')).map_or("", |(_, path)| path);
+    let path = path.trim_matches('/');
+    let is_word =
+        |part: &str| part.len() < 8 || (part.len() < 16 && part.bytes().all(|b| b.is_ascii_lowercase()));
+    let mut forms: Vec<String> =
+        path.split('/').chain([path]).filter(|part| !is_word(part)).map(str::to_owned).collect();
+    if path.split('/').any(|part| part.len() > 3) {
+        forms.push(format!("/{path}"));
+    }
+    forms
+}
+
 /// The values to remove from errors for a credential as the environment held it.
 pub(crate) fn secret_forms(raw: &str) -> Vec<String> {
     vec![raw.to_owned(), raw.trim().to_owned()]
@@ -670,7 +686,7 @@ pub(crate) fn safe_url(url: &str) -> String {
 /// document pass. Any other text is whatever the server chose to send, so it becomes
 /// `<unrecognized>`, never a part of it.
 pub(crate) fn known_reason(s: &str) -> String {
-    const KNOWN: [&str; 12] = [
+    const KNOWN: [&str; 13] = [
         "stop",
         "length",
         "tool_calls",
@@ -680,6 +696,7 @@ pub(crate) fn known_reason(s: &str) -> String {
         "end_turn",
         "tool_use",
         "max_tokens",
+        "model_context_window_exceeded",
         "refusal",
         "pause_turn",
         "stop_sequence",

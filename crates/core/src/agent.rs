@@ -142,6 +142,8 @@ pub enum Exit {
     Ok = 0,
     Error = 1,
     BudgetExceeded = 3,
+    /// Cancelled because the terminal is gone.
+    HungUp = 129,
     Cancelled = 130,
 }
 
@@ -156,7 +158,7 @@ impl Exit {
             Self::Ok => "ok",
             Self::Error => "error",
             Self::BudgetExceeded => "budget_exceeded",
-            Self::Cancelled => "cancelled",
+            Self::HungUp | Self::Cancelled => "cancelled",
         }
     }
 }
@@ -201,6 +203,7 @@ pub struct Agent {
     providers: Vec<(Source, Arc<dyn ToolProvider>)>,
     project: ProjectContext,
     own_sessions: bool,
+    hangup: Arc<AtomicBool>,
     /// The user was told that programs run under Landlock in place of bubblewrap: once per agent, not per task.
     fallback_told: AtomicBool,
     mcp: Servers,
@@ -224,6 +227,8 @@ struct Stats {
     scripts: u32,
     scripts_failed: u32,
     audit_warned: bool,
+    /// The user knows that `.ader` cannot be used.
+    no_state_dir: bool,
     /// The budget that ended the task.
     exceeded: Option<&'static str>,
 }
@@ -242,6 +247,7 @@ impl Stats {
             scripts: 0,
             scripts_failed: 0,
             audit_warned: false,
+            no_state_dir: false,
             exceeded: None,
         }
     }
@@ -309,6 +315,7 @@ impl Agent {
             providers: Vec::new(),
             project: ProjectContext::default(),
             own_sessions: false,
+            hangup: Arc::default(),
             fallback_told: AtomicBool::new(false),
             mcp: Servers::default(),
         }
@@ -319,6 +326,13 @@ impl Agent {
     #[must_use]
     pub fn with_own_sessions(mut self) -> Self {
         self.own_sessions = true;
+        self
+    }
+
+    /// `hangup`: set before the cancel flag of a task when the reason is a lost terminal.
+    #[must_use]
+    pub fn with_hangup(mut self, hangup: Arc<AtomicBool>) -> Self {
+        self.hangup = hangup;
         self
     }
 
@@ -700,10 +714,10 @@ impl Agent {
                 Err(e) => on_event(Event::SessionError(format!("cannot create the session log: {e}"))),
             },
             Ok(_) => {}
-            Err(e) if task.session => on_event(Event::SessionError(format!(
-                "cannot use the state directory, so no session log and no cost log is written: {e}"
+            Err(e) => on_event(Event::SessionError(format!(
+                "cannot use `.ader` in the project folder, so {}output that is too long is cut and not kept: {e}",
+                if task.session { "no session log and no cost log is written, and " } else { "" }
             ))),
-            Err(_) => {}
         }
         let mut costs = CostLog::disabled();
         if task.session && state.is_ok() {
@@ -749,6 +763,7 @@ impl Agent {
         }
 
         let mut stats = Stats::new();
+        stats.no_state_dir = state.is_err();
         let clock = TaskClock::new(started, task.config.budget.task_time);
         let finish = match catalog_error {
             Some(e) => Finish::error(String::new(), format!("cannot use the tool catalog: {e}")),
@@ -770,7 +785,10 @@ impl Agent {
         conversation.author = route.author().map(str::to_owned);
 
         let finish = Finish {
-            exit: finish.exit,
+            exit: match finish.exit {
+                Exit::Cancelled if self.hangup.load(Ordering::SeqCst) => Exit::HungUp,
+                exit => exit,
+            },
             final_text: self.redactor.redact_str(&finish.final_text).into_owned(),
             error: finish.error.map(|e| self.redactor.redact_str(&e).into_owned()),
         };
@@ -853,6 +871,9 @@ impl Agent {
                 };
                 let host =
                     self.providers.iter().fold(host, |h, (s, p)| h.with_provider(s.clone(), p.clone()));
+                if stats.no_state_dir {
+                    host.spills().refusal_is_told();
+                }
                 Arc::new(self.mcp.attach(host))
             }
             Err(e) => {
@@ -1023,14 +1044,12 @@ impl Agent {
                             return out_of_time(clock, stats, 0, text, on_event);
                         }
                         LlmError::Cancelled => return Finish::cancelled(),
-                        LlmError::ToolInput(detail) => Finish::error(
-                            String::new(),
-                            format!(
-                                "the model's script was cut off at model.max_tokens ({}); raise \
-                                 model.max_tokens in ader.toml or ask for smaller scripts ({detail})",
-                                config.model.max_tokens
-                            ),
-                        ),
+                        LlmError::ToolInput(detail) => {
+                            let (at, way) =
+                                cut_off(route, config.model.max_tokens, "ask for smaller scripts");
+                            let message = format!("the model's script was cut off at {at}; {way} ({detail})");
+                            Finish::error(String::new(), message)
+                        }
                         LlmError::SpendLimitReached(detail) => Finish::error(
                             String::new(),
                             format!(
@@ -1238,14 +1257,14 @@ impl Agent {
                     }
                 }
                 StopReason::MaxTokens => {
-                    return Finish::error(
-                        response.text,
-                        format!(
-                            "the model's response was cut off at model.max_tokens ({}) without a \
-                             script; the text is partial",
-                            config.model.max_tokens
-                        ),
-                    )
+                    let (at, way) = cut_off(route, config.model.max_tokens, "ask for less at once");
+                    // Thinking counts too, so the limit can be reached before the first word.
+                    let message = if response.text.trim().is_empty() {
+                        format!("the model used up {at} before it wrote an answer; {way}")
+                    } else {
+                        format!("the model's answer was cut off at {at}; {way}")
+                    };
+                    return Finish::error(response.text, message);
                 }
                 StopReason::Refusal => {
                     return Finish::error(
@@ -1257,6 +1276,12 @@ impl Agent {
                     return Finish::error(
                         response.text,
                         "the model stopped for a tool call but sent none (stop reason: tool_use)",
+                    )
+                }
+                StopReason::Other(other) if other == "model_context_window_exceeded" => {
+                    return Finish::error(
+                        response.text,
+                        "the conversation fills the model's context window, so its answer was cut off",
                     )
                 }
                 StopReason::Other(other) => {
@@ -1437,20 +1462,31 @@ struct ToolRun {
     cancelled: bool,
 }
 
-/// The engine reports a timeout as a plain error; the model should see it as the violation
-/// of `budget.script_s` it is, with a way out.
+/// The engine reports a timeout as a plain error, with the rule only if it is the script's own limit; the model should
+/// see it as the violation of that or of `budget.script_s` it is, with a way out.
 fn name_time_limit(outcome: &mut Outcome, script_s: u64) {
     let Some(error) = outcome.error.as_mut().filter(|e| e.kind == ErrorKind::Timeout) else { return };
     error.fields.insert("kind".into(), json!("budget"));
-    error.fields.insert("rule".into(), json!("budget.script_s"));
-    error.fields.insert("limit".into(), json!(script_s));
-    error.fields.insert(
-        "hint".into(),
-        json!(format!(
+    let hint = if error.fields.contains_key("rule") {
+        format!(
+            "The script set this limit itself, with `timeout_ms` in its @options line. Set a longer one or none; a \
+             script may run at most {script_s} s."
+        )
+    } else {
+        error.fields.insert("rule".into(), json!("budget.script_s"));
+        error.fields.insert("limit".into(), json!(script_s));
+        format!(
             "A script may run at most {script_s} s. Split the work into several scripts, or handle fewer \
              items per script; keep state between scripts with store()/load()."
-        )),
-    );
+        )
+    };
+    error.fields.insert("hint".into(), hint.into());
+}
+
+/// `2 turns`, but `1 turn`.
+fn count(n: impl Into<u64>, what: &str) -> String {
+    let n = n.into();
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
 fn error_text(outcome: &Outcome) -> String {
@@ -1485,16 +1521,16 @@ fn with_cache_flags(history: &[Message], previous_last: Option<usize>) -> Vec<Me
 fn budget_text(budget: &TokenBudget, stats: &Stats, last: &Response, metered: bool) -> String {
     let mut text = if metered {
         format!(
-            "The token budget of {} tokens was used up after {} turns ({} tokens used), so the task was stopped.",
+            "The token budget of {} tokens was used up after {} ({} tokens used), so the task was stopped.",
             budget.limit(),
-            stats.turns,
+            count(stats.turns, "turn"),
             budget.used()
         )
     } else {
         format!(
-            "The provider reported no token counts for the last call, so the token budget of {} tokens could not be enforced and the task was stopped after {} turns.",
+            "The provider reported no token counts for the last call, so the token budget of {} tokens could not be enforced and the task was stopped after {}.",
             budget.limit(),
-            stats.turns
+            count(stats.turns, "turn")
         )
     };
     add_state(&mut text, stats, last.tool_uses.len(), &last.text);
@@ -1510,6 +1546,17 @@ fn note_fallback(fallback: Fallback, session: &mut Session, on_event: &mut dyn F
     on_event(Event::ModelFallback(fallback));
 }
 
+/// Where the model was cut off, as a message says it, and what the user can do. `less`: how to ask for less.
+fn cut_off(route: &Route, wanted: u32, less: &str) -> (String, String) {
+    match route.lower_limit(wanted) {
+        Some(most) => (format!("{most} tokens, the most this model writes in one answer"), less.to_owned()),
+        None => (
+            format!("model.max_tokens ({wanted})"),
+            format!("raise it in ader.toml, use a lower --effort or {less}"),
+        ),
+    }
+}
+
 /// `budget.task_min` is used up: ends the task like the token budget does.
 fn out_of_time(
     clock: &TaskClock,
@@ -1521,8 +1568,8 @@ fn out_of_time(
     let (used, limit) = clock.minutes();
     stats.exceed(on_event, TASK_MIN, used, limit);
     let mut text = format!(
-        "The time budget of {limit} min was used up after {} turns, so the task was stopped.",
-        stats.turns
+        "The time budget of {limit} min was used up after {}, so the task was stopped.",
+        count(stats.turns, "turn")
     );
     add_state(&mut text, stats, not_run, last_text);
     Finish {
@@ -1538,12 +1585,15 @@ fn add_state(text: &mut String, stats: &Stats, not_run: usize, last_text: &str) 
         text.push_str(" No script had run yet, so the project is unchanged.");
     } else {
         text.push_str(&format!(
-            " {} scripts ran ({} failed); what they changed was not rolled back.",
-            stats.scripts, stats.scripts_failed
+            " {} ran ({} failed); what they changed was not rolled back.",
+            count(stats.scripts, "script"),
+            stats.scripts_failed
         ));
     }
     if not_run > 0 {
-        text.push_str(&format!(" {not_run} script(s) the model asked for last were not run."));
+        let were = if not_run == 1 { "was" } else { "were" };
+        let scripts = count(not_run as u64, "script");
+        text.push_str(&format!(" {scripts} the model asked for last {were} not run."));
     }
     text.push_str(" The work is probably unfinished; check the project before relying on it.");
     if !last_text.is_empty() {

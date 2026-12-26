@@ -119,6 +119,21 @@ Only bubblewrap can enforce this. **With a non-empty `allow.net`, `exec` is refu
 
 `net.fetch` works in all of these cases.
 
+### Cargo
+
+To download public crates during a build, use bubblewrap and add the registry hosts to your global file.
+
+```toml
+[allow]
+net = ["*.crates.io"]
+```
+
+Leave `CARGO_HOME` unset in `[sandbox.env]`. Cargo then writes to a temporary cache that lasts for
+one call. A later build may download the same packages again.
+
+If you [share your local Cargo cache](sandbox.md#cargo) instead, run `cargo fetch` outside ader.
+That cache is read-only in the sandbox. Allowing a registry does not let Cargo save new packages there.
+
 ## Audit log
 
 Every connection, of `net.fetch` (one per redirect hop) and of programs, is a line of its own in `.ader/audit.jsonl`
