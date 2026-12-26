@@ -369,7 +369,7 @@ impl SandboxRuntime {
             argv0: run.argv0.to_owned(),
             args: run.args.to_vec(),
             cwd: Os::new(run.cwd),
-            env: self.environment(&scratch),
+            env: self.environment(&scratch, run.env),
             read: read.iter().map(Os::new).collect(),
             write: Vec::new(),
             overlays: Vec::new(),
@@ -451,7 +451,7 @@ impl SandboxRuntime {
         Ok(job)
     }
 
-    fn environment(&self, scratch: &Path) -> Vec<(Os, Os)> {
+    fn environment(&self, scratch: &Path, extra: &[(String, String)]) -> Vec<(Os, Os)> {
         let mut vars: Vec<(OsString, OsString)> = Vec::new();
         if let Ok(path) = env::join_paths(&self.path_dirs) {
             vars.push(("PATH".into(), path));
@@ -465,6 +465,8 @@ impl SandboxRuntime {
                 vars.push(((*name).into(), value));
             }
         }
+        vars.retain(|(name, _)| !extra.iter().any(|(n, _)| name == n.as_str()));
+        vars.extend(extra.iter().map(|(name, value)| (name.into(), value.into())));
         vars.iter().map(|(k, v)| (Os::new(k), Os::new(v))).collect()
     }
 }
@@ -528,6 +530,8 @@ pub struct Run<'a> {
     pub argv0: &'a str,
     pub args: &'a [String],
     pub cwd: &'a Path,
+    /// Added to the environment every program gets; a name that is there already is replaced.
+    pub env: &'a [(String, String)],
 }
 
 enum Plan {
@@ -571,6 +575,24 @@ impl Job {
         let text = fs::read_to_string(self.dir.join(STATUS_FILE)).ok()?;
         let text = text.trim();
         (!text.is_empty()).then(|| text.to_owned())
+    }
+
+    /// Deletes the job description, which holds the program's environment. Only once the program runs: the
+    /// helper reads the file twice on the way there.
+    pub fn forget_description(&self) {
+        let _ = fs::remove_file(self.dir.join("job.json"));
+    }
+
+    /// Whether the running program may have changed something since the job was prepared. Staged: a
+    /// look at the upper directories, which hold an entry for every change. Native: always, as nothing
+    /// short of `finish` can tell.
+    pub fn touched(&self) -> bool {
+        let Plan::Staged { overlays, .. } = &self.plan else { return true };
+        let mode = |path: &Path| fs::symlink_metadata(path).map(|m| m.mode()).ok();
+        overlays.iter().any(|(live, upper)| {
+            mode(live) != mode(upper)
+                || fs::read_dir(upper).map_or(true, |mut entries| entries.next().is_some())
+        })
     }
 
     /// After the program is gone, whichever way the call ended. Staged: checks every change

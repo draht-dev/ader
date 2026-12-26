@@ -21,7 +21,7 @@ use serde_json::{json, Map, Value};
 
 use crate::args::{Args, Spec};
 use crate::paths::Sandbox;
-use crate::sandbox::{self, Chosen, Run, SandboxRuntime};
+use crate::sandbox::{self, Chosen, Job, Run, SandboxRuntime};
 use crate::stage::Stop;
 
 const DEFAULT_TIMEOUT_S: u64 = 120;
@@ -71,14 +71,14 @@ pub fn resolve_programs(names: &[String], dirs: &[PathBuf], project_root: &Path)
 }
 
 pub struct ExecReq {
-    cmd: String,
+    pub cmd: String,
     program: PathBuf,
     args: Vec<String>,
     cwd: PathBuf,
     stdin: Option<String>,
     timeout: Duration,
     /// `None` when `[sandbox] backend = "off"`.
-    confinement: Option<Chosen>,
+    pub confinement: Option<Chosen>,
 }
 
 pub fn policy(
@@ -151,6 +151,38 @@ pub fn policy(
     })
 }
 
+/// The process that runs `req`, with `extra` added to the environment. A sandboxed program is run by
+/// `helper supervise <job>`, which sandboxes it and kills what it leaves behind; the job files live as
+/// long as the job. Without a sandbox the program is started directly with ader's environment minus
+/// what looks like a secret.
+pub fn command_for(
+    req: &ExecReq,
+    sb: &Sandbox,
+    sandbox: &SandboxRuntime,
+    extra: &[(String, String)],
+) -> Result<(Command, Option<Job>), HostError> {
+    match &req.confinement {
+        Some(available) => {
+            let run =
+                Run { program: &req.program, argv0: &req.cmd, args: &req.args, cwd: &req.cwd, env: extra };
+            let mut prepared = sandbox.prepare(sb, available, &run)?;
+            Ok((prepared.command(), Some(prepared)))
+        }
+        None => {
+            let mut command = Command::new(&req.program);
+            command.arg0(&req.cmd).args(&req.args).current_dir(&req.cwd);
+            // Lossy: a name that is not UTF-8 (`OPENAI_\xff`) keeps its prefix and is still removed.
+            for (name, _) in std::env::vars_os() {
+                if is_private_env_name(&name.to_string_lossy()) {
+                    command.env_remove(name);
+                }
+            }
+            command.envs(extra.iter().map(|(name, value)| (name, value)));
+            Ok((command, None))
+        }
+    }
+}
+
 /// What the body needs from the host besides the request.
 pub struct ExecEnv<'a> {
     pub files: &'a TaskSpills,
@@ -175,30 +207,7 @@ pub fn body(req: ExecReq, env: &ExecEnv<'_>, ctx: &CallContext<'_>) -> Result<Va
     if start >= deadline {
         return Err(HostError::new("exec: the script's time limit is already over"));
     }
-    // A sandboxed call runs `helper supervise <job>`, which sandboxes the program and kills what
-    // it leaves behind; the job files live as long as `job`. Without a sandbox the program is
-    // started directly with ader's environment minus what looks like a secret.
-    let mut job = None;
-    let mut command = match &req.confinement {
-        Some(available) => {
-            let run = Run { program: &req.program, argv0: &req.cmd, args: &req.args, cwd: &req.cwd };
-            let mut prepared = env.sandbox.prepare(env.sb, available, &run)?;
-            let command = prepared.command();
-            job = Some(prepared);
-            command
-        }
-        None => {
-            let mut command = Command::new(&req.program);
-            command.arg0(&req.cmd).args(&req.args).current_dir(&req.cwd);
-            // Lossy: a name that is not UTF-8 (`OPENAI_\xff`) keeps its prefix and is still removed.
-            for (name, _) in std::env::vars_os() {
-                if is_private_env_name(&name.to_string_lossy()) {
-                    command.env_remove(name);
-                }
-            }
-            command
-        }
-    };
+    let (mut command, mut job) = command_for(&req, env.sb, env.sandbox, &[])?;
     command
         .stdin(if req.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
@@ -335,7 +344,7 @@ const SUPERVISOR_GRACE: Duration = Duration::from_secs(12);
 /// kills every descendant, even those that left the process group with `setsid`; it is asked
 /// with SIGTERM first. Then, and without a supervisor at once, SIGKILL to the process group
 /// and to the child itself (the group kill alone misses a child that moved to another group).
-fn kill_all(child: &mut Child, pid: Option<Pid>, ask_supervisor: bool) {
+pub fn kill_all(child: &mut Child, pid: Option<Pid>, ask_supervisor: bool) {
     if let (true, Some(pid)) = (ask_supervisor, pid) {
         let _ = kill_process(pid, Signal::TERM);
         let until = Instant::now() + SUPERVISOR_GRACE;
@@ -350,7 +359,7 @@ fn kill_all(child: &mut Child, pid: Option<Pid>, ask_supervisor: bool) {
 }
 
 /// Waits for a killed child, but not for good: a process stuck in the kernel must not hang the call.
-fn reap(child: &mut Child) -> Option<ExitStatus> {
+pub fn reap(child: &mut Child) -> Option<ExitStatus> {
     let until = Instant::now() + PIPE_GRACE;
     loop {
         match child.try_wait() {
@@ -391,13 +400,13 @@ fn wait_for_exit(
     }
 }
 
-fn nonblocking(fd: OwnedFd) -> io::Result<File> {
+pub fn nonblocking(fd: OwnedFd) -> io::Result<File> {
     fcntl_setfl(&fd, fcntl_getfl(&fd)? | OFlags::NONBLOCK)?;
     Ok(File::from(fd))
 }
 
 /// Whether the child has exited, without reaping it.
-fn exited(child: &mut Child, pid: Option<Pid>) -> bool {
+pub fn exited(child: &mut Child, pid: Option<Pid>) -> bool {
     match pid.map(|pid| {
         waitid(WaitId::Pid(pid), WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT)
     }) {

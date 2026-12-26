@@ -42,7 +42,7 @@ fn literal(name: &str) -> &str {
 
 /// A name as models write it: lowercase, `/` and `__` as `.`, characters invalid in
 /// identifiers as `_`, without a leading `tools.`. `GitHub/get_me` is `github.get_me`.
-fn loose(name: &str) -> String {
+pub(crate) fn loose(name: &str) -> String {
     let dotted = name.trim().replace('/', ".").replace("__", ".").to_lowercase();
     let cleaned: String = dotted
         .chars()
@@ -150,7 +150,7 @@ impl ToolCatalog {
     }
 
     /// The namespace whose identifier `name` is; else every namespace it names in any spelling.
-    fn find_namespaces(&self, name: &str) -> Vec<&Namespace> {
+    pub(crate) fn find_namespaces(&self, name: &str) -> Vec<&Namespace> {
         let exact: Vec<_> = self.namespaces().iter().filter(|n| n.id == literal(name)).collect();
         if !exact.is_empty() {
             return exact;
@@ -161,7 +161,7 @@ impl ToolCatalog {
 
     /// The tool `name` names by its full path; else every tool whose path ends in it
     /// (`list` for `notes.list`, `github.get_me` for `mcp.github.get_me`).
-    fn find_tools(&self, name: &str) -> Vec<&ToolEntry> {
+    pub(crate) fn find_tools(&self, name: &str) -> Vec<&ToolEntry> {
         if let Some(tool) = self.get(literal(name)) {
             return vec![tool];
         }

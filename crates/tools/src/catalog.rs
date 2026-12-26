@@ -440,6 +440,16 @@ impl CatalogBuilder {
     }
 }
 
+/// The tools and namespaces of a built catalog, to add more to them.
+impl From<&ToolCatalog> for CatalogBuilder {
+    fn from(catalog: &ToolCatalog) -> Self {
+        Self {
+            entries: catalog.entries.clone(),
+            namespaces: catalog.namespaces.iter().map(|n| n.info.clone()).collect(),
+        }
+    }
+}
+
 /// Raw names and aliases that contain a secret.
 fn check_names<'a>(
     entries: &[ToolEntry],
@@ -729,6 +739,18 @@ impl SanitizedCatalog {
     /// The built-in tools, for a task without secrets.
     pub fn builtin() -> Arc<Self> {
         Arc::clone(&BUILTIN_SANITIZED)
+    }
+
+    /// This catalog with `tools` under `info.path`, in place of what it had there; made for the same
+    /// secrets. The identifiers of all other tools stay, as long as the path is known already.
+    pub(crate) fn extended(&self, info: NamespaceInfo, tools: Vec<ToolEntry>) -> Result<Self, CatalogError> {
+        let mut builder = CatalogBuilder::from(&self.catalog);
+        builder.entries.retain(|e| e.namespace != info.path);
+        builder.add_namespace(info);
+        for tool in tools {
+            builder.add_tool(tool);
+        }
+        builder.build_with(&self.redactor)
     }
 
     /// Whether this catalog was sanitized for exactly `redactor`'s secrets.
