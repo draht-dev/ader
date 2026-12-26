@@ -306,7 +306,9 @@ spelling can change. Numbers outside the integer representation can lose
 precision when parsed as a 64-bit float. For example,
 `18446744073709551617` becomes `1.8446744073709552e+19`.
 
-- Messages preserves thinking, signatures and redacted thinking. A gateway's
+- Messages leaves blank text blocks out, because the API refuses them even
+  beside a tool call of its own answer. An answer of blank text alone is not
+  sent. It preserves thinking, signatures and redacted thinking. A gateway's
   `reasoning_delta` on a thinking block appends thinking text. Citations
   join the text block. Compaction deltas supply `content` and
   `encrypted_content` on the compaction block.
