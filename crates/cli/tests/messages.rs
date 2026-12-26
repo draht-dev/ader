@@ -10,7 +10,7 @@ use std::process::{Command, Output, Stdio};
 use std::thread;
 
 use ader_config::SandboxBackend;
-use common::{each_backend, host, landlock_problem, sh, Fixture};
+use common::{call, each_backend, host, landlock_problem, sh, working_backends, Fixture};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
@@ -152,5 +152,20 @@ fn a_refused_write_in_git_says_so_and_a_refused_removal_names_the_tool_that_remo
             assert_names(&hint("mkdir dist"), &["tools.fs.write"]);
         }
     });
+}
+
+#[test]
+fn a_program_that_ader_stopped_has_no_code_and_a_signal_counts_from_128() {
+    for backend in working_backends().into_iter().chain([SandboxBackend::Off]) {
+        let f = Fixture::new();
+        let h = host(f.root(), backend, |_| {});
+        let run = |script: &str, timeout_s: u64| {
+            call(&h, json!({"cmd": "sh", "args": ["-c", script], "timeout_s": timeout_s})).unwrap()
+        };
+        let stopped = run("sleep 20", 1);
+        assert_eq!((&stopped["timed_out"], &stopped["code"]), (&json!(true), &Value::Null), "{backend:?}");
+        let codes = ["kill -9 $$", "kill -TERM $$", "exit 3"].map(|s| run(s, 20)["code"].clone());
+        assert_eq!(codes, [json!(137), json!(143), json!(3)], "{backend:?}");
+    }
 }
 
