@@ -11,8 +11,8 @@ ader reads the graph and never builds it. Run `draht-tools kg build` in the proj
 
 | Call | Answer |
 | --- | --- |
-| `code.exports({ unreferenced?, file? })` | The exports of the TypeScript and JavaScript files, each with a `status`: `used`, `unreferenced` or `uncertain`. `unreferenced: true` keeps the unreferenced ones, `false` the used ones. `file` is one file or a directory. |
-| `code.references({ symbol })` | Every import, call, instantiation, subclass and re-export of one symbol, through barrel files. `incomplete: ["repeated_calls"]` means that a function may call it more often than listed: the graph keeps one call per calling function. |
+| `code.exports({ unreferenced?, file? })` | The exports of the TypeScript and JavaScript files, each with a `status`: `used`, `unreferenced` or `uncertain`. `unreferenced: true` keeps the unreferenced ones, `false` the used ones. `file` is one file or a directory. `.` and `./` select the whole project. |
+| `code.references({ symbol })` | Every import, call, instantiation, subclass and re-export of one symbol, through barrel files. `incomplete: ["repeated_calls"]` means the graph keeps one call per calling function. `incomplete: ["calls"]` means the declaration has no graph node, so calls cannot be listed. |
 | `code.importers({ file })` | The files that import, re-export or `import()` one file. |
 
 A symbol is always `file:name`, for example `src/a.ts:parse`. A bare name is an error whose hint lists the addresses of
@@ -41,12 +41,31 @@ with their reasons:
 | `importer_unparsed` | A file that may import this one could not be parsed. |
 | `graph_edge` | The graph links the two files, and no statement in the source explains why. |
 | `name_mentioned` | The name appears in a file that may reach this one. `at` is the first place. |
-| `coverage_incomplete` | Some script files were not read, see `coverage`. |
+| `coverage_incomplete` | The scan missed files or directories. See `coverage`. |
 | `parse_error`, `unparsed_exports` | This file cannot be parsed, or it has exports whose names cannot be told. |
 
-`coverage` is `{ complete: true }`, or it counts the script files that were not read: `unreadable_files` are outside
-`allow.read`, `unindexed_files` have more than 2,000,000 characters or come after the first 20,000 files.
+`coverage` is `{ complete: true }` or `{ complete: false, reasons: [{ reason, files }] }`.
+
+| Reason | What `files` counts |
+| --- | --- |
+| `unreadable_files` | Scripts and naming inputs outside `allow.read`. |
+| `unreadable_directories` | Directories the project walk could not read. Their names are omitted. |
+| `unindexed_files` | Skipped scripts over 2,000,000 UTF-16 units or missing from a project with more than 20,000 indexable files. All indexable paths count toward the file limit, including paths outside `allow.read`. |
+| `shared_id` | In `importers`, distinct importing files with an edge that could refer to several files. |
+
 `skipped` counts CommonJS files and other languages, for which there is no `status`.
+
+## When graph ids coincide
+
+The builder can give `foo-bar.ts` and `foo_bar.ts` the same id. Even a function such as `src/api.ts:users`
+can share an id with `src/api/users.ts`. ader reads each script it can identify. An import edge with just
+one possible file goes to that file. When several files share the id, the import statement in the source
+decides. If ader cannot place it, `importers` leaves it out and counts the gap under `shared_id`.
+The possible targets report `graph_edge` under `uncertain`.
+
+For a symbol affected by a shared id, a use from a different file needs an import path to the
+declaration, directly or through re-exports. A call has a `from` address only when the caller belongs to
+the file of the statement. A shared id can still hide which symbol was called if the caller imports both files.
 
 ## When the graph is out of date
 
@@ -57,6 +76,10 @@ it changed; then `touch` the graph file, as the hint says.
 Content decides, not the time alone. ader keeps a hash of each source it read in `.ader/code-seen.json`, so a `git
 commit`, `touch`, `chmod` or a switch to another branch and back is no change. A source that ader had not read before
 it was touched counts as changed.
+
+The check includes source paths recorded only on symbols or edges, even when the walk skips them.
+If a merge erased every mention of a path and ader has never seen it, the graph alone cannot reveal
+that the file was removed.
 
 Settings that decide how imports resolve (`package.json`, `tsconfig.json`, `jsconfig.json`, ignore files) are read on
 each call and need no new graph.

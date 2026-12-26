@@ -1,0 +1,98 @@
+{
+ "directed": true,
+ "multigraph": false,
+ "graph": {
+  "generated_by": "draht-tools kg build",
+  "schema": "graphify-node-link",
+  "communities": [
+   {
+    "id": 0,
+    "name": "client.ts",
+    "size": 3,
+    "cohesion": 1
+   }
+  ]
+ },
+ "nodes": [
+  {
+   "id": "client",
+   "label": "client.ts",
+   "file_type": "code",
+   "source_file": "client.ts",
+   "source_location": "L1",
+   "terms": "bar:1 from:1 import:1 src:1 foo:3",
+   "tokens": 7,
+   "community": 0,
+   "community_name": "client.ts",
+   "norm_label": "client ts"
+  },
+  {
+   "id": "src_foo_bar",
+   "label": "foo-bar.ts",
+   "file_type": "code",
+   "source_file": "src/foo-bar.ts",
+   "source_location": "L1",
+   "terms": "export:1 function:1 return:1 foo:1",
+   "tokens": 4,
+   "community": 0,
+   "community_name": "client.ts",
+   "norm_label": "foo bar ts"
+  },
+  {
+   "id": "src_foo_bar_foo",
+   "label": "foo()",
+   "file_type": "code",
+   "source_file": "src/foo-bar.ts",
+   "source_location": "L1",
+   "community": 0,
+   "community_name": "client.ts",
+   "norm_label": "foo"
+  }
+ ],
+ "edges": [
+  {
+   "source": "client",
+   "target": "src_foo_bar",
+   "relation": "imports_from",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "client.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "client",
+   "target": "src_foo_bar_foo",
+   "relation": "calls",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "call",
+   "source_file": "client.ts",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "client",
+   "target": "src_foo_bar_foo",
+   "relation": "imports",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "client.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "src_foo_bar",
+   "target": "src_foo_bar_foo",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "src/foo-bar.ts",
+   "source_location": "L1",
+   "weight": 1
+  }
+ ],
+ "hyperedges": []
+}

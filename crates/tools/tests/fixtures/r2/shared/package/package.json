@@ -1,0 +1,1 @@
+{ "name": "localpkg", "exports": "./src/foo_bar.ts" }

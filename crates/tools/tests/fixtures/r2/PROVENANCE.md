@@ -28,6 +28,14 @@ Some projects are completed by the test, as noted; the graph was built from the 
 | `f11` | 11 | a package import and a relative import in one file |
 | `guard` | B | a regular expression after `)` and `import{foo}from"./lib";`: neither kg nor the reader sees the import |
 | `one-id` | a real monorepo | `const worker` in `bench.ts` and the file `bench.worker.ts` have one id, so the graph lacks the file; the call of `make()` in `go.js` ends at the file `make.js` |
+| `shared/names` | integration | Two files and their identically named exports merge. Only the second is imported. |
+| `shared/api` | integration | The file `src/api/users.ts` has the id of `src/api.ts:users`. Its importers use a relative path and a package name. |
+| `shared/package` | integration | One package import with two possible files for the edge. |
+| `shared/merged` | integration | `a/b.ts:c_d` and `a/b_c.ts:d` share a symbol id. |
+| `shared/module` | integration | A CommonJS module call ends at the id of another file's function. |
+
+The `shared/` graphs were built with `DRAHT_GRAPH_ENGINE=js` after `git init -q`. The limit tests use
+`shared/names` with padding or extra files added by the test.
 
 The 2,000,054-byte file of `f8a` is `import { foo } from "./lib"\nexport const x = foo\n// ` followed by
 `x` up to the size and a newline; `f2`'s is built as in `code_deep.rs`.
