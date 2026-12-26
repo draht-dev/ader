@@ -188,8 +188,8 @@ const WRITE: &str = "await tools.fs.write({ path: 'a', content: 'x'.repeat(42000
 
 #[test]
 fn a_budget_is_noted_once_in_the_tool_result_that_follows_the_crossing() {
-    // 1 MB: 40 %, 80.1 %, then nothing more of it. Tokens: 100 a turn of 400, so 75 % at the third
-    // turn and 100 % at the fourth.
+    // 1 MB: 40 %, 80.1 %, then nothing more of it. Tokens: 100 a turn of 480, so 62 % at the third
+    // turn and 83 % at the fourth.
     let r = run(
         vec![
             scripts(&[WRITE]),
@@ -200,7 +200,7 @@ fn a_budget_is_noted_once_in_the_tool_result_that_follows_the_crossing() {
         ],
         |c| {
             c.budget.write_mb = 1;
-            c.budget.tokens = 400;
+            c.budget.tokens = 480;
         },
     );
     // The final answer passes the token budget, which is no failure.
@@ -209,7 +209,7 @@ fn a_budget_is_noted_once_in_the_tool_result_that_follows_the_crossing() {
     let noted: Vec<Vec<&str>> = results.iter().map(|t| notes(t)).collect();
     assert_eq!(noted.iter().map(Vec::len).collect::<Vec<_>>(), [0, 1, 0, 1], "{noted:?}");
     assert!(noted[1][0].contains("budget.write_mb is at 80 %"), "{noted:?}");
-    assert!(noted[3][0].contains("budget.tokens is at 100 %"), "{noted:?}");
+    assert!(noted[3][0].contains("budget.tokens is at 83 %"), "{noted:?}");
     // It is the end of the result, and the log has what the model got.
     assert!(results[1].ends_with(noted[1][0]) && results[3].contains("fourth\nBudget note: "));
     let logged: Vec<Value> = r.session().into_iter().filter(|l| l["type"] == "tool_result").collect();

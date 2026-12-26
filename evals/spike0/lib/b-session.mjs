@@ -34,7 +34,7 @@ if (kind === "b4" && summary) {
     turn++;
     // billed_tokens is what ader counted against the budget (a provider total can be all there is); logs from before it hold the parts.
     used += typeof l.billed_tokens === "number" ? l.billed_tokens : Object.values(l.usage ?? {}).reduce((a, n) => a + (typeof n === "number" ? n : 0), 0);
-    if (crossed < 0 && used > limit) { crossed = i; say(`info: budget ${limit} crossed at model call ${turn} (${used} tokens)`); }
+    if (crossed < 0 && used >= limit) { crossed = i; say(`info: budget ${limit} crossed at model call ${turn} (${used} tokens)`); }
   });
   const before = lines.filter((l, i) => l.type === "tool_result" && crossed >= 0 && i < crossed).length;
   const after = lines.filter((l, i) => l.type === "tool_result" && (crossed < 0 || i > crossed)).length;
