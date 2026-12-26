@@ -12,9 +12,9 @@
 //! node or edge, by position), so a refusal cannot name what the caller may not see. Files the caller
 //! cannot see are left out while the graph is read, so nothing built from it can name them.
 //!
-//! kg gives a symbol and a file one id when their names come out the same (`const worker` in `bench.ts`
-//! and the file `bench.worker.ts`), and it lets a call of a CommonJS module end at the module's file. Such an
-//! edge says nothing about a symbol and is passed over: the imports are read from the sources.
+//! kg merges nodes by id across files. The file of a statement is still on its edge, even if the
+//! surviving node is in another file. Keep every source for freshness and defer assigning file
+//! edges to paths until the project walk and the source scan have supplied the missing files.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -52,6 +52,7 @@ struct RawEdge {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Symbol {
+    pub id: String,
     pub file: String,
     pub name: String,
     pub kind: String,
@@ -108,8 +109,11 @@ pub struct Graph {
     /// The ids of all nodes, readable or not: a file whose id is that of another file or of a symbol is
     /// missing from the graph. Only ever compared, never shown.
     pub ids: HashSet<String>,
-    /// The source files of file nodes that the caller may not read, only ever counted, never shown: kg indexed
-    /// them, so a script file among them is one the answers do not cover.
+    /// A node's actual id takes precedence over deriving it from the path.
+    pub file_ids: HashMap<String, String>,
+    /// A declaration of another file was merged into the node at this id.
+    pub merged: HashSet<String>,
+    /// Sources that the caller may not read. Count them and account for id collisions, never show them.
     pub hidden: BTreeSet<String>,
     pub symbols: Vec<Symbol>,
     /// Per symbol, same index: what refers to it.
@@ -117,8 +121,8 @@ pub struct Graph {
     pub by_file: BTreeMap<String, Vec<usize>>,
     by_address: BTreeMap<String, Vec<usize>>,
     by_name: BTreeMap<String, Vec<usize>>,
-    /// Per file: the files that import, re-export or dynamically import it.
-    pub file_in: BTreeMap<String, Vec<FileEdge>>,
+    /// Per target id, including ids whose surviving node is a symbol.
+    pub file_edges: BTreeMap<String, Vec<FileEdge>>,
 }
 
 /// Relations that mean "this code uses that symbol".
@@ -171,33 +175,36 @@ impl Graph {
                 return Err(format!("the `{}` edge {i} defines a node with no source file", e.relation));
             }
         }
-        let mut seen: HashMap<String, bool> = HashMap::new();
-        let mut visible = |file: &str| -> bool {
-            if let Some(known) = seen.get(file) {
-                return *known;
-            }
-            let known = !file.is_empty() && visible(file);
-            seen.insert(file.to_owned(), known);
-            known
-        };
         let node = |id: &str| index.get(id).map(|i| &raw.nodes[*i]);
         let mut graph = Graph { ids: raw.nodes.iter().map(|n| n.id.clone()).collect(), ..Graph::default() };
         for n in raw.nodes.iter().filter(|n| is_file(n)) {
-            if visible(&n.source_file) {
-                graph.files.insert(n.source_file.clone());
+            graph.file_ids.insert(n.source_file.clone(), n.id.clone());
+        }
+        let sources =
+            raw.nodes.iter().map(|n| &n.source_file).chain(raw.edges.iter().map(|e| &e.source_file));
+        for file in sources {
+            if file.is_empty() || graph.files.contains(file) || graph.hidden.contains(file) {
+                continue;
+            }
+            if visible(file) {
+                graph.files.insert(file.clone());
             } else {
-                graph.hidden.insert(n.source_file.clone());
+                graph.hidden.insert(file.clone());
             }
         }
         let mut symbol_of: HashMap<&str, usize> = HashMap::new();
         let defines = |relation: &str| relation == "defines" || relation == "contains";
         for edge in raw.edges.iter().filter(|e| defines(&e.relation)) {
             let (Some(owner), Some(target)) = (node(&edge.source), node(&edge.target)) else { continue };
-            if !visible(&target.source_file) || owner.source_file != target.source_file {
+            let file = if edge.source_file.is_empty() { &owner.source_file } else { &edge.source_file };
+            if file != &target.source_file {
+                graph.merged.insert(edge.target.clone());
+                continue;
+            }
+            if !graph.files.contains(file) || is_file(target) {
                 continue;
             }
             let line = line_of(&target.source_location).ok_or_else(|| "a symbol has no line".to_owned())?;
-            graph.files.insert(owner.source_file.clone());
             let name = target.label.strip_suffix("()").unwrap_or(&target.label).to_owned();
             let kind =
                 target.kind.clone().filter(|k| k != "module").unwrap_or_else(|| {
@@ -207,39 +214,40 @@ impl Graph {
             graph.by_file.entry(target.source_file.clone()).or_default().push(at);
             graph.by_name.entry(name.clone()).or_default().push(at);
             graph.by_address.entry(address(&target.source_file, &name)).or_default().push(at);
-            graph.symbols.push(Symbol { file: target.source_file.clone(), name, kind, line });
+            graph.symbols.push(Symbol { id: target.id.clone(), file: file.clone(), name, kind, line });
             symbol_of.insert(&target.id, at);
         }
         graph.incoming = vec![Vec::new(); graph.symbols.len()];
         for edge in &raw.edges {
-            let (Some(from), Some(to)) = (node(&edge.source), node(&edge.target)) else { continue };
+            let Some(from) = node(&edge.source) else { continue };
             let file = if edge.source_file.is_empty() { &from.source_file } else { &edge.source_file };
             let uses = use_kind(&edge.relation).filter(|_| symbol_of.contains_key(edge.target.as_str()));
-            let file_kind = file_edge_kind(&edge.relation).filter(|_| is_file(to));
-            if (uses.is_none() && file_kind.is_none()) || !visible(file) {
+            let file_kind = file_edge_kind(&edge.relation);
+            if (uses.is_none() && file_kind.is_none()) || !graph.files.contains(file) {
                 continue;
             }
             let line = line_of(&edge.source_location)
                 .ok_or_else(|| format!("a `{}` edge has no line", edge.relation))?;
             if let (Some(kind), Some(at)) = (uses, symbol_of.get(edge.target.as_str())) {
-                let from = symbol_of.get(edge.source.as_str()).map(|i| graph.symbols[*i].address());
+                let from = symbol_of
+                    .get(edge.source.as_str())
+                    .map(|i| &graph.symbols[*i])
+                    .filter(|s| s.file == *file)
+                    .map(Symbol::address);
                 graph.incoming[*at].push(Reference { file: file.clone(), line, kind, from });
             } else if let Some(kind) = file_kind {
-                if visible(&to.source_file) {
-                    graph.files.insert(to.source_file.clone());
-                    graph.file_in.entry(to.source_file.clone()).or_default().push(FileEdge {
-                        file: file.clone(),
-                        line,
-                        kind,
-                    });
-                }
+                graph.file_edges.entry(edge.target.clone()).or_default().push(FileEdge {
+                    file: file.clone(),
+                    line,
+                    kind,
+                });
             }
         }
         for refs in &mut graph.incoming {
             refs.sort();
             refs.dedup();
         }
-        for edges in graph.file_in.values_mut() {
+        for edges in graph.file_edges.values_mut() {
             edges.sort();
             edges.dedup();
         }

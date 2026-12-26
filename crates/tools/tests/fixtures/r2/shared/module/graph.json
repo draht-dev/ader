@@ -1,0 +1,107 @@
+{
+ "directed": true,
+ "multigraph": false,
+ "graph": {
+  "generated_by": "draht-tools kg build",
+  "schema": "graphify-node-link",
+  "communities": [
+   {
+    "id": 0,
+    "name": "worker()",
+    "size": 4,
+    "cohesion": 0.6667
+   }
+  ]
+ },
+ "nodes": [
+  {
+   "id": "bench",
+   "label": "bench.ts",
+   "file_type": "code",
+   "source_file": "bench.ts",
+   "source_location": "L1",
+   "terms": "export:1 function:1 return:1 worker:1",
+   "tokens": 4,
+   "community": 0,
+   "community_name": "worker()",
+   "norm_label": "bench ts"
+  },
+  {
+   "id": "bench_worker",
+   "label": "worker()",
+   "file_type": "code",
+   "source_file": "bench.ts",
+   "source_location": "L1",
+   "community": 0,
+   "community_name": "worker()",
+   "norm_label": "worker"
+  },
+  {
+   "id": "client",
+   "label": "client.js",
+   "file_type": "code",
+   "source_file": "client.js",
+   "source_location": "L1",
+   "terms": "make:2 bench:1 const:1 exports:1 module:1 require:1 function:1 return:1 worker:1",
+   "tokens": 10,
+   "community": 0,
+   "community_name": "worker()",
+   "norm_label": "client js"
+  },
+  {
+   "id": "client_go",
+   "label": "go()",
+   "file_type": "code",
+   "source_file": "client.js",
+   "source_location": "L2",
+   "community": 0,
+   "community_name": "worker()",
+   "norm_label": "go"
+  }
+ ],
+ "edges": [
+  {
+   "source": "bench",
+   "target": "bench_worker",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "bench.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "client",
+   "target": "bench_worker",
+   "relation": "imports_from",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "client.js",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "client",
+   "target": "client_go",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "client.js",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "client_go",
+   "target": "bench_worker",
+   "relation": "calls",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "call",
+   "source_file": "client.js",
+   "source_location": "L3",
+   "weight": 1
+  }
+ ],
+ "hyperedges": []
+}

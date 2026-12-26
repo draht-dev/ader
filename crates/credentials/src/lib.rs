@@ -116,6 +116,7 @@ pub const PROTOCOL_WORDS: &[&str] = &[
     "source_unreadable",
     "truncated_fields",
     "unparsed_exports",
+    "unreadable_directories",
     "unreadable_files",
     "unresolved_import",
     "upstream_inference_completions_cost",

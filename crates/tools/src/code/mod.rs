@@ -37,6 +37,7 @@
 
 mod graph;
 mod script;
+mod shared;
 #[cfg(test)]
 mod tests;
 pub mod worker;
@@ -58,10 +59,11 @@ use ignore::WalkBuilder;
 use serde_json::{json, Map, Value};
 use unicode_normalization::UnicodeNormalization;
 
-use self::graph::{address, FileEdgeKind, Graph, Reference};
+use self::graph::{address, FileEdge, FileEdgeKind, Graph, Reference};
 use self::script::{
     fold, is_script, resolve_with, DeclaredExport, Import, Probe, Reexport, Resolution, Source as Script,
 };
+use self::shared::Beside;
 use self::worker::{Cache, HoldAt, Pool};
 use crate::args::{Args, Spec};
 use crate::fs::ignore_files_are_safe;
@@ -115,7 +117,7 @@ const MAX_CHAIN: usize = 4096;
 /// for it: more is a value that is not known.
 const MAX_STEPS: usize = 100_000;
 const MAX_DEPTH: usize = 256;
-/// `draht-tools kg build` leaves out, silently, a file of more characters than this.
+/// The JavaScript builder skips a file of more than this many UTF-16 code units.
 const KG_MAX_CHARS: u64 = 2_000_000;
 /// ader reads the sources and the graph for itself and shows none of their text, so what limits the reads of a
 /// script (`budget.max_file_kb`) does not hold here. A character has at most four bytes.
@@ -215,7 +217,7 @@ pub fn register(builder: &mut CatalogBuilder) {
                 "type": "array",
                 "items": {
                     "properties": {
-                        "reason": { "enum": ["unreadable_files", "unindexed_files"] },
+                        "reason": { "enum": ["unreadable_files", "unindexed_files", "unreadable_directories", "shared_id"] },
                         "files": { "type": "number" }
                     },
                     "required": ["reason", "files"]
@@ -234,14 +236,12 @@ pub fn register(builder: &mut CatalogBuilder) {
     builder.add_tool(
         ToolEntry::new(&["code"], "exports", Source::Code)
             .description(
-                "TS/JS exports. `unreferenced` means the graph found no reference. Treat it as evidence only. \
-                 Verify with `exec` (rg or grep if allowed) or `fs.read` before deleting. The scan can miss path \
-                 aliases, symlinked/workspace packages, package entry points (main/exports), non-literal specifiers, \
-                 Vue/Svelte/Astro, package or unreadable `extends`, `.d` specifiers with suffixed declarations, JSDoc \
-                 imports (multi-line `import(`, `@import`), files that Git ignores and code outside allow.read. \
-                 Set `unreferenced` to true for unreferenced exports or false for used ones. `uncertain` covers whole-module or unresolved \
-                 imports and unknown exports. When unread or unindexed scripts make `coverage.complete` false, \
-                 unreferenced exports are marked `uncertain`. `skipped` counts CommonJS and other languages.",
+                "TS/JS exports. `unreferenced` is evidence only. No reference was found. Verify with `exec` \
+                 (rg or grep) or `fs.read` before deleting. The scan can miss path aliases, symlinked/workspace \
+                 packages, main/exports, non-literal imports, Vue/Svelte/Astro, package or unreadable `extends`, \
+                 suffixed declarations, JSDoc, Git-ignored files and code outside allow.read. Filter with \
+                 `unreferenced` true for unreferenced or false for used. Gaps in coverage, imports or exports \
+                 can make the status `uncertain`. `skipped` counts CommonJS and other languages.",
             )
             .input_schema(json!({
                 "properties": {
@@ -285,10 +285,8 @@ pub fn register(builder: &mut CatalogBuilder) {
     builder.add_tool(
         ToolEntry::new(&["code"], "references", Source::Code)
             .description(
-                "Every use of one symbol: imports, calls, instantiations, subclasses, and re-exports \
-                 followed through barrels. `uncertain` lists files that import the symbol's file as a whole \
-                 module and so may use it unseen. `incomplete` is not empty when the graph keeps one call per \
-                 calling function, so `references` may lack further calls in the same function.",
+                "Uses of file:name through barrels. `uncertain` lists possible uses. In `incomplete`, `calls` \
+                 means the symbol has no graph node and `repeated_calls` means only one call per caller is kept.",
             )
             .input_schema(json!({
                 "properties": { "symbol": symbol },
@@ -304,7 +302,7 @@ pub fn register(builder: &mut CatalogBuilder) {
                     "incomplete": {
                         "type": "array",
                         "description": "why `references` may lack uses; empty when it is whole",
-                        "items": { "enum": ["repeated_calls"] }
+                        "items": { "enum": ["repeated_calls", "calls"] }
                     },
                     "uncertain": {
                         "type": "array",
@@ -321,7 +319,8 @@ pub fn register(builder: &mut CatalogBuilder) {
     builder.add_tool(
         ToolEntry::new(&["code"], "importers", Source::Code)
             .description(
-                "The files that import, re-export or dynamically import one file (aliases are not followed).",
+                "Imports, re-exports and dynamic imports of one file. Coverage counts importers with an \
+                 ambiguous target under `shared_id`.",
             )
             .input_schema(json!({
                 "properties": { "file": { "type": "string" } },
@@ -579,6 +578,12 @@ struct Index {
     /// The files that an import of a file may be meant for, by importer: a specifier that can resolve to several files
     /// (or to one in a directory with a `package.json`) is the use of none of them, and a possible use of each.
     ambiguous: BTreeMap<String, BTreeSet<(String, u32)>>,
+    /// File edges assigned to their targets after the source scan.
+    file_in: BTreeMap<String, Vec<FileEdge>>,
+    /// For each possible target, importers that may have meant a different file of its id.
+    shared_importers: BTreeMap<String, Arc<BTreeSet<String>>>,
+    /// Symbol nodes that need an import path from the caller to confirm a use.
+    guarded: HashSet<usize>,
     /// The statements that resolve to one file: `(target, importer, line)`.
     placed: BTreeSet<(String, String, u32)>,
     /// The importers of each file by an edge of the graph that no statement here explains: it says a statement at a
@@ -595,8 +600,7 @@ struct Index {
     unresolved_spelled: Vec<HashSet<String>>,
     /// What manifests and configs said about names when this index was built.
     aliases: Aliases,
-    /// The scripts it covers besides those of the graph (see `Observed::beside`).
-    beside: BTreeSet<String>,
+    beside: Beside,
     /// Statements of a package or alias that could be a file of the project: `(file, line)`.
     maybe_project: Vec<(String, u32)>,
     /// Statements of a package that no manifest or config here names a file of the project by: `(file, line)`.
@@ -879,25 +883,30 @@ struct Loaded {
 /// What is not covered by the answers of a call: script files it has not seen.
 #[derive(Default, Clone)]
 struct Coverage {
-    /// Script files kg would index that the caller may not read.
+    /// Scripts and naming inputs that the caller may not read.
     unreadable: usize,
-    /// Readable script files that neither the graph has nor ader reads: those over 2,000,000 characters, and
-    /// those past the most that kg indexes.
+    /// Readable scripts skipped by the builder's length or file limit.
     unindexed: usize,
+    unreadable_directories: usize,
+    shared_id: usize,
 }
 
 impl Coverage {
     fn complete(&self) -> bool {
-        self.unreadable == 0 && self.unindexed == 0
+        self.unreadable == 0 && self.unindexed == 0 && self.unreadable_directories == 0 && self.shared_id == 0
     }
 
     fn json(&self) -> Value {
         let mut reasons = Vec::new();
-        if self.unreadable > 0 {
-            reasons.push(json!({ "reason": "unreadable_files", "files": self.unreadable }));
-        }
-        if self.unindexed > 0 {
-            reasons.push(json!({ "reason": "unindexed_files", "files": self.unindexed }));
+        for (reason, files) in [
+            ("unreadable_files", self.unreadable),
+            ("unindexed_files", self.unindexed),
+            ("unreadable_directories", self.unreadable_directories),
+            ("shared_id", self.shared_id),
+        ] {
+            if files > 0 {
+                reasons.push(json!({ "reason": reason, "files": files }));
+            }
         }
         // The common answer stays short: reasons only say why it is not complete.
         if reasons.is_empty() {
@@ -912,8 +921,7 @@ impl Coverage {
 struct Observed {
     coverage: Coverage,
     aliases: Aliases,
-    /// Script files the graph lacks because another node has their id: ader reads what they import.
-    beside: BTreeSet<String>,
+    beside: Beside,
 }
 
 pub struct CodeProvider {
@@ -1189,8 +1197,25 @@ impl CodeProvider {
             )
         };
         let (bytes, modified) = self.read_bounded(&self.graph_path, GRAPH_MAX, &invalid)?;
-        let graph =
+        let mut graph =
             Graph::parse(&bytes, &mut |file| self.sandbox.check_read(file).is_ok()).map_err(invalid)?;
+        let seen = self.read_seen((bytes.len() as u64, modified));
+        // A collision can erase every mention of a path. A previous read with this graph
+        // still identifies the source if a later checkout or ignore rule hides it.
+        for file in seen.files.keys() {
+            if graph.files.contains(file)
+                || graph.hidden.contains(file)
+                || !is_script(file)
+                || !graph.ids.contains(&kg_id(file))
+            {
+                continue;
+            }
+            if self.sandbox.check_read(file).is_ok() {
+                graph.files.insert(file.clone());
+            } else {
+                graph.hidden.insert(file.clone());
+            }
+        }
         let loaded = Arc::new(Loaded {
             // The stamp of the bytes that were parsed, not of the earlier stat: the file may have changed between.
             stamp: (bytes.len() as u64, modified),
@@ -1199,7 +1224,7 @@ impl CodeProvider {
             sources: Mutex::default(),
             index: Mutex::new(None),
             baseline: Mutex::new(None),
-            seen: Mutex::new(self.read_seen((bytes.len() as u64, modified))),
+            seen: Mutex::new(seen),
         });
         *slot = Some(Arc::clone(&loaded));
         Ok(loaded)
@@ -1343,19 +1368,28 @@ impl CodeProvider {
             // The root's own ignore files cannot be applied safely, so none are: more files count as new.
             builder.git_ignore(false).git_exclude(false);
         }
-        let mut coverage = Coverage::default();
-        // Script files that kg indexed or would index and the caller may not read, by path and never shown: the
-        // walk and the graph each know some that the other does not.
-        let mut unreadable: BTreeSet<&str> =
-            loaded.graph.hidden.iter().map(String::as_str).filter(|f| is_script(f)).collect();
-        let mut walked_unreadable: Vec<String> = Vec::new();
-        let mut walked_inputs = 0usize;
+        // Count denied sources once, including those a walk will miss.
+        let mut coverage = Coverage {
+            unreadable: loaded.graph.hidden.iter().filter(|f| is_script(f)).count(),
+            ..Coverage::default()
+        };
         let mut aliases = Aliases::default();
         let mut walked: BTreeSet<String> = BTreeSet::new();
         let mut chain = Chain::new(ctx);
         let mut missing: Vec<(String, u64, SystemTime)> = Vec::new();
-        for (n, entry) in builder.build().flatten().enumerate() {
+        let mut indexed_files = 0;
+        let mut beside = Beside::default();
+        for (n, entry) in builder.build().enumerate() {
             alive(ctx, n)?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    if !err.io_error().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                        coverage.unreadable_directories += 1;
+                    }
+                    continue;
+                }
+            };
             let path = entry.path();
             if entry.file_type().is_some_and(|t| t.is_dir()) {
                 if let Ok(rel) = path.strip_prefix(root) {
@@ -1372,18 +1406,25 @@ impl CodeProvider {
             }
             let Ok(rel) = path.strip_prefix(root) else { continue };
             let rel = rel.to_string_lossy().into_owned();
-            if loaded.graph.files.contains(&rel) {
+            // Count paths before applying permissions or merging ids. Git also lists links to files.
+            let regular = entry.file_type().is_some_and(|t| t.is_file());
+            if !(regular || git && path.is_file()) {
+                continue;
+            }
+            indexed_files += 1;
+            if loaded.graph.files.contains(&rel) || loaded.graph.hidden.contains(&rel) {
                 continue; // Already checked above.
             }
-            // Git lists a link to a file as a file; the plain walk does not.
-            let metadata = if git { fs::metadata(path).ok() } else { entry.metadata().ok() };
-            let Some(metadata) = metadata.filter(|m| m.is_file()) else { continue };
             if self.sandbox.check_read(&rel).is_err() {
+                if loaded.graph.ids.contains(&kg_id(&rel)) {
+                    beside.others.insert(rel.clone());
+                }
                 if is_script(&rel) {
-                    walked_unreadable.push(rel);
+                    coverage.unreadable += 1;
                 }
                 continue;
             }
+            let Ok(metadata) = fs::metadata(path) else { continue };
             walked.insert(rel.clone());
             missing.push((rel, metadata.len(), metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH)));
         }
@@ -1399,7 +1440,7 @@ impl CodeProvider {
                     aliases.any = true;
                     aliases.unreadable = true;
                     // What it says about names is not covered by the answers, whichever way its path is told.
-                    walked_inputs += 1;
+                    coverage.unreadable += 1;
                     continue;
                 }
                 let mut learned = false;
@@ -1419,27 +1460,36 @@ impl CodeProvider {
                 }
             }
         }
-        unreadable.extend(walked_unreadable.iter().map(String::as_str));
-        coverage.unreadable = unreadable.len() + walked_inputs;
         let mut baseline = loaded.baseline.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut beside = BTreeSet::new();
-        for (rel, len, modified) in missing {
-            let too_much = len > KG_MAX_CHARS || loaded.graph.files.len() >= KG_MAX_FILES;
-            let left_out = !rel.is_ascii() || loaded.graph.ids.contains(&kg_id(&rel));
+        for (n, (rel, len, modified)) in missing.into_iter().enumerate() {
+            alive(ctx, n)?;
+            let left_out = loaded.graph.ids.contains(&kg_id(&rel));
             let new_to_the_call = baseline.as_ref().is_some_and(|b| !b.walked.contains(&rel));
+            let too_much = (!left_out && indexed_files > KG_MAX_FILES) || self.over_kg_limit(&rel, len)?;
             if left_out && !too_much && is_script(&rel) {
-                // Held to the graph's time like a file of the graph.
-                match self.stamp(&rel) {
-                    Ok(stamp) => drop(files.insert(rel.clone(), stamp)),
-                    Err(why) => stale.push(why),
-                }
-                beside.insert(rel);
+                beside.scripts.insert(rel);
             } else if modified > written || new_to_the_call {
                 stale.push(format!("`{rel}` was added"));
             } else if !left_out && !too_much {
                 stale.push(format!("`{rel}` is not in the graph"));
-            } else if is_script(&rel) {
-                coverage.unindexed += 1;
+            } else {
+                if is_script(&rel) {
+                    coverage.unindexed += 1;
+                }
+                if left_out {
+                    beside.others.insert(rel);
+                }
+            }
+        }
+        // A later walk can miss a source whose path occurred only in a previous walk. Check it
+        // directly, just as we do for sources named on a node or edge.
+        if let Some(before) = baseline.as_ref() {
+            beside.scripts.extend(before.files.keys().filter(|f| !loaded.graph.files.contains(*f)).cloned());
+        }
+        for file in &beside.scripts {
+            match self.stamp(file) {
+                Ok(stamp) => drop(files.insert(file.clone(), stamp)),
+                Err(why) => stale.push(why),
             }
         }
         for (n, (file, now)) in files.iter().enumerate() {
@@ -1463,6 +1513,12 @@ impl CodeProvider {
         }
         let skipped = unsafe_dirs.lock().map(|d| d.clone()).unwrap_or_default();
         for dir in skipped {
+            if let Err(e) = fs::read_dir(&dir) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    coverage.unreadable_directories += 1;
+                }
+                continue;
+            }
             if let Some(rel) = dir.strip_prefix(root).ok().map(|r| r.to_string_lossy().into_owned()) {
                 if self.sandbox.check_read(&rel).is_ok() {
                     stale.push(format!(
@@ -1481,6 +1537,22 @@ impl CodeProvider {
             return Ok(Observed { coverage, aliases, beside });
         }
         Err(self.stale(&stale))
+    }
+
+    /// kg checks JavaScript string length after decoding the file. Only a file between
+    /// the two byte bounds needs decoding to decide whether it could have been indexed.
+    fn over_kg_limit(&self, file: &str, len: u64) -> Result<bool, HostError> {
+        if len <= KG_MAX_CHARS || len > SOURCE_MAX {
+            return Ok(len > SOURCE_MAX);
+        }
+        let (bytes, _) = self.read_bounded(file, SOURCE_MAX, &|why| {
+            error(
+                "source_unreadable",
+                format!("cannot read `{file}`: {why}"),
+                "Check the source and rebuild the graph.",
+            )
+        })?;
+        Ok(String::from_utf8_lossy(&bytes).encode_utf16().count() > KG_MAX_CHARS as usize)
     }
 
     /// What `file` is now, or why the graph is stale about it.
@@ -1759,7 +1831,7 @@ impl CodeProvider {
         loaded: &Loaded,
         ctx: &CallContext<'_>,
         aliases: Aliases,
-        beside: BTreeSet<String>,
+        beside: Beside,
     ) -> Result<Arc<Index>, HostError> {
         let cached = loaded.index.lock().unwrap_or_else(PoisonError::into_inner).clone();
         if let Some(index) = cached {
@@ -1771,7 +1843,7 @@ impl CodeProvider {
         let mut probes = BTreeMap::new();
         let mut probe = |path: &str| *probes.entry(path.to_owned()).or_insert_with(|| self.probe(path));
         let mut dirs: HashMap<String, DirNames> = HashMap::new();
-        let scripts = || loaded.graph.files.iter().chain(&beside).filter(|f| is_script(f));
+        let scripts = || loaded.graph.files.iter().chain(&beside.scripts).filter(|f| is_script(f));
         for file in scripts() {
             let names: Vec<Vec<String>> =
                 file_names(file, &aliases.suffixes, false).into_iter().filter(|n| !n.is_empty()).collect();
@@ -1860,6 +1932,7 @@ impl CodeProvider {
         index.look_up();
         index.aliases = aliases;
         index.beside = beside;
+        index.assign_edges(&loaded.graph, ctx)?;
         index.unresolved_paths.sort();
         index.unresolved_paths.dedup();
         for (n, (_, spec, _)) in index.unresolved_paths.iter().enumerate() {
@@ -1897,7 +1970,7 @@ impl CodeProvider {
                 })
         };
         let mut edges: Vec<(String, String)> = Vec::new();
-        for (target, from) in &loaded.graph.file_in {
+        for (target, from) in &index.file_in {
             for edge in from.iter().filter(|e| {
                 e.file != *target
                     && index.external.contains(&(e.file.clone(), e.line))
@@ -1922,17 +1995,12 @@ impl CodeProvider {
 
     /// Importers of `file`, or of a barrel that re-exports it, that may use any of its exports without a
     /// trace in the graph, with why.
-    fn opaque_importers(
-        &self,
-        loaded: &Loaded,
-        index: &Index,
-        file: &str,
-    ) -> BTreeMap<String, BTreeSet<&'static str>> {
+    fn opaque_importers(index: &Index, file: &str) -> BTreeMap<String, BTreeSet<&'static str>> {
         let mut found: BTreeMap<String, BTreeSet<&'static str>> = BTreeMap::new();
         let mut targets = index.barrels(file);
         targets.insert(file.to_owned());
         for target in &targets {
-            let edges = loaded.graph.file_in.get(target).into_iter().flatten().filter(|e| e.file != *target);
+            let edges = index.file_in.get(target).into_iter().flatten().filter(|e| e.file != *target);
             // Each reason that holds is reported: a file may be unreadable and also import dynamically.
             for edge in edges {
                 if edge.kind == FileEdgeKind::DynamicImport {
@@ -2003,6 +2071,11 @@ impl CodeProvider {
             }
             for importer in index.graph_edges.get(target).into_iter().flatten() {
                 found.entry(importer.clone()).or_default().insert("graph_edge");
+            }
+            if let Some(importers) = index.shared_importers.get(target) {
+                for importer in importers.iter() {
+                    found.entry(importer.clone()).or_default().insert("graph_edge");
+                }
             }
             for (importer, usage) in index.uses_of(target) {
                 match usage {
@@ -2101,17 +2174,25 @@ impl CodeProvider {
         nodes: &[usize],
         names: &BTreeSet<String>,
         own_file: bool,
+        reach: &mut Option<Reach>,
     ) -> Vec<Reference> {
         let flowed = Self::flow(index, file, names);
         let parsed: BTreeSet<&str> =
             flowed.iter().filter(|r| r.kind == "import").map(|r| r.file.as_str()).collect();
         let mut found: Vec<Reference> = nodes
             .iter()
-            .flat_map(|n| loaded.graph.incoming[*n].iter())
-            .filter(|r| {
-                (own_file || r.file != file) && !(r.kind == "import" && parsed.contains(r.file.as_str()))
+            .flat_map(|n| loaded.graph.incoming[*n].iter().map(move |r| (*n, r)))
+            .filter(|(n, r)| {
+                if r.kind == "import" && parsed.contains(r.file.as_str()) {
+                    return false;
+                }
+                if r.file == file {
+                    return own_file;
+                }
+                !index.guarded.contains(n)
+                    || reach.get_or_insert_with(|| Self::reach(index, file)).importers.contains(&r.file)
             })
-            .cloned()
+            .map(|(_, r)| r.clone())
             .collect();
         found.extend(flowed);
         found.sort();
@@ -2121,12 +2202,11 @@ impl CodeProvider {
 
     /// Who may reach `file`: the files that import it or a barrel of it, by the graph or by the sources, and
     /// the words that name it or a barrel in a module specifier.
-    fn reach(loaded: &Loaded, index: &Index, file: &str) -> Reach {
+    fn reach(index: &Index, file: &str) -> Reach {
         let mut files = BTreeSet::from([file.to_owned()]);
         let mut work = vec![file.to_owned()];
         while let Some(current) = work.pop() {
-            let by_graph = loaded
-                .graph
+            let by_graph = index
                 .file_in
                 .get(&current)
                 .into_iter()
@@ -2146,7 +2226,7 @@ impl CodeProvider {
         let mut importers = BTreeSet::new();
         let mut stems = Vec::new();
         for target in &files {
-            let by_graph = loaded.graph.file_in.get(target).into_iter().flatten().map(|e| e.file.clone());
+            let by_graph = index.file_in.get(target).into_iter().flatten().map(|e| e.file.clone());
             importers.extend(by_graph.chain(index.uses_of(target).map(|(importer, _)| importer.clone())));
             stems.extend(stem_words(target));
         }
@@ -2180,7 +2260,7 @@ impl CodeProvider {
                 let mut uses = index.uses_of(file).filter(|(f, _)| f == importer).peekable();
                 uses.peek().is_some() && uses.all(|(_, usage)| matches!(usage, Use::Reexport(c) if c.star))
             };
-            let edges = graph
+            let edges = index
                 .file_in
                 .get(file)
                 .into_iter()
@@ -2255,8 +2335,8 @@ impl CodeProvider {
         file: Option<String>,
     ) -> Result<Value, HostError> {
         let graph = &loaded.graph;
-        let selected = self.select_files(graph, file.as_deref())?;
-        let single = file.is_some() && selected.len() == 1 && graph.files.contains(&selected[0]);
+        let selected = Self::select_files(graph, index, file.as_deref())?;
+        let single = file.as_deref().is_some_and(|f| f != "." && f != "./") && selected.len() == 1;
         let mut entries: Vec<(String, u32, Value)> = Vec::new();
         let mut uncertain: BTreeMap<String, (BTreeSet<&'static str>, usize)> = BTreeMap::new();
         let mut skipped: BTreeMap<&str, Vec<String>> = BTreeMap::new();
@@ -2326,11 +2406,12 @@ impl CodeProvider {
                     (None, None) => continue,
                 };
                 let mut why: Option<(&'static str, Option<String>)> = None;
-                let status = if !broken && !Self::uses(loaded, index, file, &nodes, &names, false).is_empty()
+                let status = if !broken
+                    && !Self::uses(loaded, index, file, &nodes, &names, false, &mut reach).is_empty()
                 {
                     "used"
                 } else {
-                    let opaque = opaque.get_or_insert_with(|| self.opaque_importers(loaded, index, file));
+                    let opaque = opaque.get_or_insert_with(|| Self::opaque_importers(index, file));
                     let reasons: BTreeSet<&'static str> = opaque.values().flatten().copied().collect();
                     // The exports of the file are not all known, so none of them is called unreferenced.
                     if broken {
@@ -2342,7 +2423,7 @@ impl CodeProvider {
                     } else if !coverage.complete() {
                         why = Some(("coverage_incomplete", None));
                     } else if let Some(at) = {
-                        let reach = reach.get_or_insert_with(|| Self::reach(loaded, index, file));
+                        let reach = reach.get_or_insert_with(|| Self::reach(index, file));
                         let export = Export { file, local: &name, declarations: nodes.len(), names: &names };
                         Self::spelled(loaded, index, ctx, reach, &export, &self.guard)?
                     } {
@@ -2400,14 +2481,17 @@ impl CodeProvider {
     }
 
     /// `file` as one file, or as a directory; all files when absent.
-    fn select_files(&self, graph: &Graph, file: Option<&str>) -> Result<Vec<String>, HostError> {
-        let Some(raw) = file else { return Ok(graph.files.iter().cloned().collect()) };
+    fn select_files(graph: &Graph, index: &Index, file: Option<&str>) -> Result<Vec<String>, HostError> {
+        let all = || graph.files.union(&index.beside.scripts);
+        let Some(raw) = file.filter(|f| !matches!(*f, "." | "./")) else {
+            return Ok(all().cloned().collect());
+        };
         let wanted = raw.trim_start_matches("./").trim_end_matches('/');
-        if graph.files.contains(wanted) {
+        if index.contains(graph, wanted) {
             return Ok(vec![wanted.to_owned()]);
         }
         let prefix = format!("{wanted}/");
-        let under: Vec<String> = graph.files.iter().filter(|f| f.starts_with(&prefix)).cloned().collect();
+        let under: Vec<String> = all().filter(|f| f.starts_with(&prefix)).cloned().collect();
         if under.is_empty() {
             Err(unknown_file(graph, raw))
         } else {
@@ -2446,7 +2530,7 @@ impl CodeProvider {
         let file = file.trim_start_matches("./");
         let nodes = graph.lookup(&address(file, name));
         // A declaration kg skipped (see `exports`) is still a symbol of the file.
-        let derived = if nodes.is_empty() && graph.files.contains(file) && is_script(file) {
+        let derived = if nodes.is_empty() && index.contains(graph, file) && is_script(file) {
             self.source(loaded, ctx, file)?.declared_exports().into_iter().find(|d| d.name == name)
         } else {
             None
@@ -2502,11 +2586,11 @@ impl CodeProvider {
                 kind = real.to_owned();
             }
         }
-        let references = Self::uses(loaded, index, file, nodes, &names, true);
+        let references = Self::uses(loaded, index, file, nodes, &names, true, &mut None);
         let mut uncertain: Vec<Value> = if exported == Some(false) {
             Vec::new()
         } else {
-            self.opaque_importers(loaded, index, file)
+            Self::opaque_importers(index, file)
                 .into_iter()
                 .flat_map(|(f, reasons)| reasons.into_iter().map(move |r| json!({ "file": f, "reason": r })))
                 .collect()
@@ -2515,7 +2599,9 @@ impl CodeProvider {
             uncertain.push(json!({ "file": file, "reason": reason }));
         }
         // The graph keeps one call, and one instantiation, per calling function.
-        let incomplete: &[&str] = if references.iter().any(|r| r.kind == "call" || r.kind == "instantiate") {
+        let incomplete: &[&str] = if nodes.is_empty() {
+            &["calls"]
+        } else if references.iter().any(|r| r.kind == "call" || r.kind == "instantiate") {
             &["repeated_calls"]
         } else {
             &[]
@@ -2555,7 +2641,7 @@ impl CodeProvider {
     ) -> Result<Value, HostError> {
         let graph = &loaded.graph;
         let file = raw.trim_start_matches("./");
-        if !graph.files.contains(file) {
+        if !index.contains(graph, file) {
             return Err(unknown_file(graph, raw));
         }
         let mut found: BTreeSet<(String, u32, FileEdgeKind)> = index
@@ -2569,12 +2655,16 @@ impl CodeProvider {
             })
             .collect();
         // A statement is its file, line and kind: the graph's edge for it and the source's are one.
-        let edges = graph.file_in.get(file).into_iter().flatten().filter(|e| e.file != file);
+        let edges = index.file_in.get(file).into_iter().flatten().filter(|e| e.file != file);
         found.extend(edges.map(|e| (e.file.clone(), e.line, e.kind)));
         let importers: Vec<Value> = found
             .into_iter()
             .map(|(importer, line, kind)| json!({ "file": importer, "line": line, "kind": kind.name() }))
             .collect();
+        let mut coverage = coverage.clone();
+        if let Some(uncertain) = index.shared_importers.get(file) {
+            coverage.shared_id = uncertain.len();
+        }
         Ok(json!({ "file": file, "importers": importers, "coverage": coverage.json() }))
     }
 }

@@ -413,7 +413,10 @@ fn r08_a_file_kg_left_out_for_its_size_is_disclosed() {
 fn r08_a_file_whose_node_id_collides_is_read_all_the_same() {
     let dir = project("f8b");
     let h = host(dir.path(), |_| {});
-    // `foo-bar.ts` and `foo_bar.ts` are one node id in kg; the second is not in the graph.
+    // The second file has a declaration and an edge in the graph, but no file node.
+    assert_eq!(symbols(&exports(&h, "foo_bar.ts")), ["foo_bar.ts:got"]);
+    assert_eq!(references(&h, "foo_bar.ts:got")["line"], 2);
+    assert_eq!(call(&h, "code.importers", json!({"file":"foo_bar.ts"})).unwrap()["importers"], json!([]));
     let result = exports(&h, "other.ts");
     assert_eq!(status_of(&result, "other.ts:make"), "used", "{result}");
     assert_complete(&result);
@@ -668,6 +671,9 @@ fn r3_the_description_says_evidence_and_names_the_blind_spots() {
         assert!(text.contains(needle), "{needle} is not in the declarations");
     }
     assert!(!text.contains("unused"), "{text}");
+    for value in ["unreadable_directories", "shared_id", "\"calls\"", "repeated_calls"] {
+        assert!(text.contains(value), "{value} is missing from the declarations");
+    }
 }
 
 #[test]
@@ -944,3 +950,8 @@ fn r4_a_package_of_the_project_beside_an_external_one_is_not_a_deleted_manifest(
     fs::write(&path, format!("{text}import vitest from \"vitest\"\n")).unwrap();
     assert!(call(&host(dir.path(), |_| {}), "code.exports", json!({ "file": "a.ts" })).is_ok());
 }
+
+#[path = "code_round2/graph_inputs.rs"]
+mod graph_inputs;
+#[path = "code_round2/shared_ids.rs"]
+mod shared_ids;
