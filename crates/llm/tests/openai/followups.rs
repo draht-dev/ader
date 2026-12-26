@@ -53,3 +53,25 @@ fn a_whole_scalar_does_not_absorb_the_next_keyless_call() {
         assert!(r.tool_uses.iter().all(|call| call.invalid.is_some()));
     }
 }
+
+#[test]
+fn stale_usage_parts_are_not_published_as_the_final_breakdown() {
+    let interim = usage_chunk(json!({"prompt_tokens": 100, "completion_tokens": 10}));
+    for last in [
+        json!({"prompt_tokens": 100, "total_tokens": 150}),
+        json!({"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 150}),
+        json!({"total_tokens": 150}),
+    ] {
+        let events = vec![chunk(json!({"content":"ok"}), Some("stop")), interim.clone(), usage_chunk(last)];
+        let r = run(&one_stream(events).client(), &request()).0.unwrap();
+        assert_eq!(r.billing().budget_tokens(), Some(150));
+        assert!(!r.known.input && !r.known.output, "{r:?}");
+    }
+    let deferred = usage_chunk(json!({"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110,
+        "deferred_tools_details": {"total_tokens": 150}}));
+    let events = vec![chunk(json!({"content":"ok"}), Some("stop")), deferred];
+    let r = run(&one_stream(events).client(), &request()).0.unwrap();
+    assert_eq!(r.billing().budget_tokens(), Some(150));
+    assert!(r.known.input && r.known.output);
+    assert_eq!((r.usage.input, r.usage.output), (100, 10));
+}

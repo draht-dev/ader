@@ -1312,7 +1312,13 @@ pub(crate) fn normalize_usage(u: &Value) -> Normalized {
         .into_iter()
         .flatten()
         .max();
-    let (prompt, completion) = derived_parts(u);
+    // Both parts can be interim snapshots. When the native total grew past them we
+    // cannot tell which side is stale. Keep the budget total, but publish neither part
+    // as final. A deferred-tools floor spans several turns and is not the native total.
+    let (prompt, completion) = match (derived_parts(u), num(u.get("total_tokens"))) {
+        ((Some(p), Some(c)), Some(t)) if p.saturating_add(c) < t => (None, None),
+        (parts, _) => parts,
+    };
     let read =
         num(details.and_then(|d| d.get("cached_tokens"))).or_else(|| num(u.get("prompt_cache_hit_tokens")));
     let write = num(details.and_then(|d| d.get("cache_write_tokens")))
