@@ -147,6 +147,8 @@ output files and the contract for tool providers.
 
 Run `cargo test --workspace` for the Rust suite and `scripts/test-install.sh` for the
 offline installer tests (Python 3, curl, tar, gzip and a SHA-256 tool). The
-[evaluation kit](evals/spike0) has small coding tasks with objective checks.
+[eval suite](evals/spike0) runs 13 coding tasks, four harness checks, cache
+measurements and benchmarks for startup and idle memory. It can compare two
+variants and says whether a difference is larger than chance.
 
 [MIT license](LICENSE)
