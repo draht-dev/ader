@@ -104,11 +104,35 @@ fn stdout(r: &Value) -> &str {
 }
 
 fn skip() -> bool {
-    let why = bwrap_problem().or_else(|| (!on_path("perl")).then_some("`perl` is not on PATH"));
-    if let Some(why) = why {
-        eprintln!("SKIPPED: {why}");
+    if let Some(why) = bwrap_problem() {
+        eprintln!("SKIPPED bwrap backend: {why}");
+        return true;
     }
-    why.is_some()
+    lacks("perl")
+}
+
+fn lacks(program: &str) -> bool {
+    if !on_path(program) {
+        eprintln!("SKIPPED: `{program}` is not on PATH");
+    }
+    !on_path(program)
+}
+
+/// The next connection, which must come soon.
+fn accept(listener: &TcpListener) -> TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let started = Instant::now();
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                return stream;
+            }
+            Err(e) => assert!(started.elapsed() < Duration::from_secs(5), "nobody connected: {e}"),
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn net_lines(root: &Path) -> Vec<Value> {
@@ -189,7 +213,7 @@ fn there_is_no_way_around_the_proxy() {
 
 #[test]
 fn programs_find_the_proxy_by_themselves() {
-    if skip() || !on_path("curl") {
+    if skip() || lacks("curl") {
         return;
     }
     let f = Fixture::new();
@@ -228,8 +252,7 @@ fn a_connection_carries_one_request() {
 
 #[test]
 fn a_backend_that_cannot_hold_a_program_to_the_list_refuses_to_run_it() {
-    if !on_path("perl") {
-        eprintln!("SKIPPED: `perl` is not on PATH");
+    if lacks("perl") {
         return;
     }
     let f = Fixture::new();
@@ -268,8 +291,7 @@ fn the_proxy_and_its_connections_end_with_the_call() {
     let r = call(&h, json!({"cmd": "perl", "args": ["-e", CLIENT, request], "timeout_s": 1})).unwrap();
     assert_eq!(r["timed_out"], true, "{r}");
     assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
-    let (mut stream, _) = silent.accept().unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut stream = accept(&silent);
     let mut got = String::new();
     stream.read_to_string(&mut got).expect("the connection was left open");
     assert_eq!(got, "hello");
