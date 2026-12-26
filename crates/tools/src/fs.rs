@@ -2,7 +2,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -350,16 +350,12 @@ pub fn write_budget<'m>(
     })
 }
 
-/// Writes all of `content`, charging what reached the file also when it fails half way.
-fn write_counted(file: &mut fs::File, content: &[u8], held: &mut Reservation<'_>) -> io::Result<()> {
-    let mut done = 0;
-    while done < content.len() {
-        match file.write(&content[done..]) {
+/// Count the bytes that reached the file, even on a short write, for the budget and rollback.
+fn write_counted(file: &mut fs::File, content: &[u8], done: &mut usize) -> io::Result<()> {
+    while *done < content.len() {
+        match file.write(&content[*done..]) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(n) => {
-                done += n;
-                held.spend(done as u64);
-            }
+            Ok(n) => *done += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
@@ -368,45 +364,149 @@ fn write_counted(file: &mut fs::File, content: &[u8], held: &mut Reservation<'_>
 }
 
 pub fn write_body(req: WriteReq, mut held: Reservation<'_>) -> Result<Value, HostError> {
-    let fail = |e| io_error("fs.write", &format!("cannot write `{}`", req.shown), e);
+    let unchanged = |e| req.unchanged(e);
     if let Some(parent) = req.path.parent() {
-        fs::create_dir_all(parent).map_err(fail)?;
+        fs::create_dir_all(parent).map_err(unchanged)?;
     }
     // For a clear message: a FIFO without a reader would only fail to open with ENXIO.
     if fs::symlink_metadata(&req.path).is_ok_and(|meta| is_special(&meta)) {
         return Err(not_regular("fs.write", &req.shown));
     }
-    // Not truncated on open: opening a FIFO for writing must not block, and the type is
-    // checked on the descriptor before anything is cut (this also covers a swap after the check).
-    let mut file = open_nonblocking(OpenOptions::new().write(true).create(true), &req.path).map_err(fail)?;
-    let meta = file.metadata().map_err(fail)?;
-    if !meta.is_file() {
-        return Err(not_regular("fs.write", &req.shown));
-    }
-    if meta.nlink() > 1 {
-        // Another name leads to this file (a hard link, possibly to one the path rules protect):
-        // writing through would change it too. A new file takes this name instead.
-        drop(file);
-        replace_file(&req.path, meta.mode() & 0o777, req.content.as_bytes(), &mut held).map_err(fail)?;
-    } else {
-        file.set_len(0).map_err(fail)?;
-        write_counted(&mut file, req.content.as_bytes(), &mut held).map_err(fail)?;
+    // A writable parent alone must not grant writes to a read-only file. Check the descriptor
+    // without truncating or creating the destination, even when we expect to replace it.
+    let original = match open_nonblocking(OpenOptions::new().write(true), &req.path) {
+        Ok(file) => {
+            let meta = file.metadata().map_err(unchanged)?;
+            if !meta.is_file() {
+                return Err(not_regular("fs.write", &req.shown));
+            }
+            Some((file, meta))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(unchanged(e)),
+    };
+    let mut written = 0;
+    let result = replace_file(&req, original.as_ref().map(|(_, meta)| meta), &mut written);
+    held.spend(written as u64);
+    match (result, original) {
+        (Ok(()), _) => {}
+        // A hard link can also name a protected file. Never write through it.
+        (Err(ReplaceError::Unavailable(_)), Some((mut file, meta))) if meta.nlink() == 1 => {
+            let mut retried = 0;
+            let result = write_in_place(&req, &mut file, &meta, &mut retried);
+            // A failed rename already charged the full content. Count a retry only once.
+            held.spend(written.max(retried) as u64);
+            result?;
+        }
+        (Err(ReplaceError::Unavailable(e) | ReplaceError::Failed(e)), old) => {
+            if old.is_none() {
+                return Err(HostError::new(format!(
+                    "fs.write: cannot write `{}`: {e}. No destination file was created.",
+                    req.shown
+                )));
+            }
+            return Err(unchanged(e));
+        }
     }
     Ok(json!({ "bytes": req.content.len() }))
 }
 
-/// Writes `content` to a new file next to `path` and renames it over `path`.
-fn replace_file(path: &Path, mode: u32, content: &[u8], held: &mut Reservation<'_>) -> io::Result<()> {
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let temp = path.with_file_name(format!(".{name}.ader-{}-{nanos}.tmp", std::process::id()));
-    // `create_new` never opens an existing path, so nothing planted there is written to.
-    let mut file = open_regular(OpenOptions::new().write(true).create_new(true).mode(mode), &temp)?;
-    let written = write_counted(&mut file, content, held).and_then(|()| fs::rename(&temp, path));
-    if written.is_err() {
-        let _ = fs::remove_file(&temp);
+impl WriteReq {
+    fn unchanged(&self, error: io::Error) -> HostError {
+        HostError::new(format!("fs.write: cannot write `{}`: {error}. The file is unchanged.", self.shown))
     }
-    written
+}
+
+enum ReplaceError {
+    Unavailable(io::Error),
+    Failed(io::Error),
+}
+
+impl From<io::Error> for ReplaceError {
+    fn from(e: io::Error) -> Self {
+        Self::Failed(e)
+    }
+}
+
+/// Only a failure to create or rename the sibling can justify trying in place. In
+/// particular a write error, including a full disk, must leave the original alone.
+fn sibling_error(e: io::Error) -> ReplaceError {
+    match e.kind() {
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem | io::ErrorKind::ResourceBusy => {
+            ReplaceError::Unavailable(e)
+        }
+        _ => ReplaceError::Failed(e),
+    }
+}
+
+fn replace_file(req: &WriteReq, old: Option<&fs::Metadata>, done: &mut usize) -> Result<(), ReplaceError> {
+    const KEEP_MODE: u32 = 0o1777; // Permissions and sticky bit, never set-id.
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let temp = req.path.with_file_name(format!(".ader-{}-{nanos}.tmp", std::process::id()));
+    // `create_new` never opens an existing path, so nothing planted there is written to.
+    let mode = if old.is_some() { 0o600 } else { 0o666 };
+    let mut file = open_nonblocking(OpenOptions::new().write(true).create_new(true).mode(mode), &temp)
+        .map_err(sibling_error)?;
+    let result = (|| {
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::other("temporary file is not a regular file").into());
+        }
+        if old.is_some_and(|m| (m.uid(), m.gid()) != (meta.uid(), meta.gid())) {
+            return Err(ReplaceError::Unavailable(io::Error::other(
+                "replacing this file would change its owner or group",
+            )));
+        }
+        write_counted(&mut file, req.content.as_bytes(), done)?;
+        if let Some(old) = old {
+            // Apply after creation so the umask cannot remove any of the original bits.
+            file.set_permissions(fs::Permissions::from_mode(old.mode() & KEEP_MODE))?;
+        }
+        fs::rename(&temp, &req.path).map_err(sibling_error)
+    })();
+    if result.is_err() {
+        fs::remove_file(&temp).map_err(|e| {
+            io::Error::other(format!("cannot remove temporary file `{}`: {e}", temp.display()))
+        })?;
+    }
+    result
+}
+
+/// Save only the bytes the write can overwrite. The tail remains intact until every byte
+/// has been written, so a failed write only needs the overwritten prefix and the old length.
+fn write_in_place(
+    req: &WriteReq,
+    file: &mut fs::File,
+    meta: &fs::Metadata,
+    done: &mut usize,
+) -> Result<(), HostError> {
+    let unchanged = |e| req.unchanged(e);
+    let len = req.content.len() as u64;
+    let mut saved = vec![0; meta.len().min(len) as usize];
+    if !saved.is_empty() {
+        let mut reader = open_regular(OpenOptions::new().read(true), &req.path).map_err(unchanged)?;
+        let current = reader.metadata().map_err(unchanged)?;
+        if (current.dev(), current.ino()) != (meta.dev(), meta.ino()) {
+            return Err(unchanged(io::Error::other("the file changed before writing")));
+        }
+        reader.read_exact(&mut saved).map_err(unchanged)?;
+    }
+    if file.metadata().map_err(unchanged)?.nlink() != 1 {
+        return Err(unchanged(io::Error::other("the file gained another link")));
+    }
+    let write = write_counted(file, req.content.as_bytes(), done).and_then(|()| file.set_len(len));
+    if let Err(e) = write {
+        let restore = file.write_all_at(&saved[..saved.len().min(*done)], 0);
+        let truncate = if *done as u64 > meta.len() { file.set_len(meta.len()) } else { Ok(()) };
+        if let Err(why) = restore.and(truncate) {
+            return Err(HostError::new(format!(
+                "fs.write: cannot write `{}`: {e}. Restoring it failed: {why}. The file may be damaged.",
+                req.shown
+            )));
+        }
+        return Err(unchanged(e));
+    }
+    Ok(())
 }
 
 // fs.remove

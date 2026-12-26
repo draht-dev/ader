@@ -1146,11 +1146,11 @@ fn writing_through_a_hard_link_does_not_change_the_other_link() {
     assert_eq!(fs::read_to_string(dir.path().join("innocent.txt")).unwrap(), "[core]\n\tpager = evil\n");
     let names: Vec<_> = fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
     assert_eq!(names.len(), 4, "{names:?}");
-    // A file with one link is still written in place.
+    // A file with one link is also replaced, so existing readers keep a complete version.
     write_ok(&h, "plain", "1").unwrap();
     let before = fs::metadata(dir.path().join("plain")).unwrap().ino();
     write_ok(&h, "plain", "2").unwrap();
-    assert_eq!(fs::metadata(dir.path().join("plain")).unwrap().ino(), before);
+    assert_ne!(fs::metadata(dir.path().join("plain")).unwrap().ino(), before);
 }
 
 #[test]
