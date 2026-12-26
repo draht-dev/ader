@@ -47,9 +47,10 @@ fn with_net(f: &Fixture, backend: SandboxBackend, net: &[&str]) -> ToolHost {
 
 /// Starts the server, waits for it and runs `client`, in one call.
 fn serve(h: &ToolHost, listen: &str, client: &str) -> Value {
+    // A log in the project could still be the one of the call before.
     let script = format!(
-        "perl -e \"$0\" {listen} > src/log & n=0; until grep -q listening src/log; do n=$((n+1)); \
-         [ $n -lt 100 ] || exit 9; sleep 0.05; done; {client}"
+        "log=$TMPDIR/log; perl -e \"$0\" {listen} > \"$log\" & n=0; until grep -qs listening \"$log\"; do \
+         n=$((n+1)); [ $n -lt 300 ] || exit 9; sleep 0.05; done; {client}"
     );
     call(h, json!({"cmd": "sh", "args": ["-c", script, SERVER, CLIENT], "timeout_s": 20})).unwrap()
 }
