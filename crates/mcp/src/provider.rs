@@ -48,6 +48,16 @@ pub(crate) struct Slot {
     legacy: bool,
 }
 
+/// What the catalog says of the namespace of server `name`. It can be looked up by that name too.
+pub(crate) fn info(name: &str, namespace: &str) -> NamespaceInfo {
+    let info = NamespaceInfo::new(&[namespace]);
+    if name == namespace {
+        info
+    } else {
+        info.alias(name)
+    }
+}
+
 impl Server {
     /// Runs `exchange` with the program, started if it does not run. After a failure it is ended: what it
     /// would still answer belongs to a request nobody waits for. What it changed in the project is
@@ -119,7 +129,7 @@ impl Server {
             instructions.push_str(&if more > 0 { format!(" and {more} more. ") } else { ". ".to_owned() });
         }
         instructions.push_str(&greeting.instructions);
-        Ok(Listing { info: NamespaceInfo::new(&[&self.namespace]).instructions(&instructions), tools: found })
+        Ok(Listing { info: info(&self.name, &self.namespace).instructions(&instructions), tools: found })
     }
 
     fn entry(&self, name: &str, tool: &Value) -> ToolEntry {

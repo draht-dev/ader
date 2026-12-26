@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use ader_config::{ConfigError, Mcp, McpServer, McpTransport, Part, Template};
 use ader_credentials::{is_protocol_text, MIN_CREDENTIAL_BYTES};
 use ader_tools::{
-    CatalogBuilder, CatalogError, NamespaceInfo, Source, ToolCatalog, ToolHost, OWN_NAMESPACES,
+    CatalogBuilder, CatalogError, Names, Source, ToolCatalog, ToolHost, OWN_NAMESPACES,
 };
 
 use crate::provider::{Connection, McpProvider, Server};
@@ -155,7 +155,7 @@ impl Servers {
         }
         let mut builder = CatalogBuilder::from(&**catalog);
         for server in &self.servers {
-            builder.add_namespace(NamespaceInfo::new(&[&server.namespace]));
+            builder.add_namespace(provider::info(&server.name, &server.namespace));
         }
         builder.build().map(Arc::new)
     }
@@ -187,21 +187,19 @@ impl Servers {
     }
 }
 
-/// The namespace of every server: its name. The catalog makes identifiers of the names and numbers
-/// those that clash, but two namespaces of the same name are one, so a server called `fs` is
-/// numbered here. One called `net` or `code` always is, whether the task has that namespace or not: its
-/// name must not depend on it.
+/// The namespace of every server, as an identifier that the catalog leaves as it is. The servers of the global
+/// file are named first, those that are switched off too, so that nothing in a project file moves or takes
+/// their names. The first names of ader itself count as taken, whether the task has that namespace or not.
 fn namespaces(config: &Mcp) -> BTreeMap<String, String> {
-    let mut taken: Vec<String> = config.enabled().map(|(name, ..)| name.to_owned()).collect();
+    let builtin = ToolCatalog::builtin();
+    let own = builtin.entries().iter().filter_map(|tool| tool.id().split('.').next());
+    let mut names = Names::default();
+    own.chain(OWN_NAMESPACES.iter().copied()).for_each(|name| names.reserve(name));
     let mut out = BTreeMap::new();
-    for (name, ..) in config.enabled() {
-        let mut namespace = name.to_owned();
-        if OWN_NAMESPACES.contains(&name) {
-            let free = (2..).map(|n| format!("{name}_{n}")).find(|free| !taken.contains(free));
-            namespace = free.unwrap_or(namespace);
-            taken.push(namespace.clone());
-        }
-        out.insert(name.to_owned(), namespace);
+    for global in [true, false] {
+        let of_file = config.servers.iter().filter(|(_, server)| server.global == global);
+        let named = names.assign(of_file.map(|(name, _)| name.as_str()));
+        out.extend(named.into_iter().map(|(name, identifier)| (name.to_owned(), identifier)));
     }
     out
 }

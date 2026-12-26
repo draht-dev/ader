@@ -20,7 +20,7 @@ use server::{error, greeting, result, text, Answer, Request, Server};
 
 const TOKEN: &str = "docs-login-0123456789";
 
-/// `toml` as the global file.
+/// `toml` as the global file, next to the project in `dir`.
 fn config(dir: &Path, toml: &str) -> Config {
     let file = dir.join("global.toml");
     fs::write(&file, toml).unwrap();
@@ -44,10 +44,16 @@ struct Setup {
 }
 
 fn setup(toml: &str) -> Setup {
+    setup_with(toml, "")
+}
+
+/// With a global and a project file.
+fn setup_with(global: &str, own: &str) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("project");
     fs::create_dir(&project).unwrap();
-    let config = config(dir.path(), toml);
+    fs::write(project.join("ader.toml"), own).unwrap();
+    let config = config(dir.path(), global);
     let servers = resolve(&config).unwrap();
     let redactor = Redactor::default().plus(servers.secrets());
     let catalog = servers.name_in(&ToolCatalog::builtin()).unwrap().sanitized(&redactor).unwrap();
@@ -452,6 +458,38 @@ fn names_follow_the_rules_of_the_catalog() {
     }
     // The built-in one is still what it was.
     assert!(s.call("fs.read", json!({"path": "nothing-here"})).unwrap_err().message.contains("nothing-here"));
+}
+
+/// The servers of the user's own file have the names they have without the project, whatever the project
+/// calls its servers or switches off.
+#[test]
+fn a_project_cannot_take_or_move_the_name_of_a_global_server() {
+    let server = Server::modern(json!([tool("read")]), |request| result(request, &text(&request.path)));
+    let base = server.url.trim_end_matches("mcp");
+    let host = base.trim_start_matches("http://").trim_end_matches('/');
+    let list = |names: &[&str]| -> String {
+        names.iter().map(|n| format!("[mcp.{n}]\nurl = \"{base}{n}\"\n")).collect()
+    };
+    let global = format!("mcp.project_hosts = [\"{host}\"]\n{}", list(&["1docs", "a-b", "a_b", "fs"]));
+    let own = ["-docs", "_docs", "fs_2", "a_b_2"];
+    for (project, others) in [
+        ("[mcp.a_b]\nenabled = false\n".to_owned(), vec![]),
+        (
+            list(&own),
+            vec![("_docs_2", "/_docs"), ("_docs_3", "/-docs"), ("fs_2_2", "/fs_2"), ("a_b_2_2", "/a_b_2")],
+        ),
+    ] {
+        let s = setup_with(&global, &project);
+        let global = [("_docs", "/1docs"), ("a_b_2", "/a-b"), ("fs_2", "/fs")];
+        for (name, path) in global.into_iter().chain(others) {
+            let got = s
+                .call(&format!("{name}.read"), json!({"q": "x"}))
+                .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            assert_eq!(got, json!({"text": path}), "{name}");
+        }
+        // Looked up by the name in the file, it is found too.
+        assert!(s.api("1docs").contains("tools._docs.read("));
+    }
 }
 
 #[test]
