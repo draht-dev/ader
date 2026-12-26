@@ -1,5 +1,6 @@
 //! The second phase of the apply. It only renames and sets modes, and every step can be undone. Each place is looked
 //! at once more, because somebody can come in between until the last rename.
+use std::collections::HashSet;
 use std::fs::{self, File, Metadata, Permissions};
 use std::io;
 use std::os::fd::AsRawFd;
@@ -65,13 +66,21 @@ pub(super) struct Commit<'a> {
     check: Check<'a>,
     folder: Folder,
     journal: Vec<Undo>,
+    /// Directories whose mode somebody else has set after the commit did.
+    set: HashSet<PathBuf>,
     /// What somebody else did, if that is why it ended.
     pub theirs: Vec<Theirs>,
 }
 
 impl<'a> Commit<'a> {
     pub fn new(check: Check<'a>) -> Self {
-        Self { check, folder: Folder::default(), journal: Vec::new(), theirs: Vec::new() }
+        Self {
+            check,
+            folder: Folder::default(),
+            journal: Vec::new(),
+            set: HashSet::new(),
+            theirs: Vec::new(),
+        }
     }
 
     fn taken(&mut self, found: Theirs) -> io::Error {
@@ -87,12 +96,20 @@ impl<'a> Commit<'a> {
             Ok(_) => {
                 fs::set_permissions(path, Permissions::from_mode(to))?;
                 self.journal.push(Undo::Chmod { path: path.to_owned(), dir, from, to });
+                let _ = self.check.know(path);
                 return Ok(());
             }
             Err(e) if is_gone(&e) => "removed",
             Err(e) => return Err(e),
         };
         Err(self.taken((path.to_owned(), what.into())))
+    }
+
+    /// Notes in `set` if somebody else set the mode of `dir`. Renames in it hide that, so this has to come first.
+    fn look_at_mode(&mut self, dir: &Path) {
+        if fs::symlink_metadata(dir).is_ok_and(|live| self.check.set_since(&live)) {
+            self.set.insert(dir.to_owned());
+        }
     }
 
     /// Makes `change`: what is there goes to `aside`, and what was prepared at `new` takes its place. Undone, it goes
@@ -107,6 +124,7 @@ impl<'a> Commit<'a> {
         let path = &change.path;
         if self.folder.enter(path) {
             let dir = self.folder.path.clone();
+            self.look_at_mode(&dir);
             let found = match self.check.way(&dir)? {
                 None if self.folder.is_elsewhere() => Some((dir, "replaced".into())),
                 found => found,
@@ -181,15 +199,28 @@ impl<'a> Commit<'a> {
     /// put there stays so, and the original stays aside.
     pub fn roll_back(&mut self) -> Vec<String> {
         let mut failed = Vec::new();
-        let (mut left, mut gone) = (PathBuf::new(), PathBuf::new());
+        let (mut left, mut gone, mut original) = (PathBuf::new(), PathBuf::new(), PathBuf::new());
         let theirs = || io::Error::other("somebody else changed it, and their version stays");
         let removed = || io::Error::other("somebody else removed it, and it stays so");
         let moved = || io::Error::other("somebody else moved the directory");
-        for undo in std::mem::take(&mut self.journal).into_iter().rev() {
+        let journal = std::mem::take(&mut self.journal);
+        for undo in &journal {
+            if let Undo::Chmod { path, .. } = undo {
+                self.look_at_mode(path);
+            }
+        }
+        for undo in journal.into_iter().rev() {
             let (Undo::Moved { path, .. } | Undo::Placed { path, .. } | Undo::Chmod { path, .. }) = &undo;
             let path = path.clone();
+            if let Undo::Moved { aside, .. } = &undo {
+                original.clone_from(aside);
+            }
             // One step for this place was not undone, so the ones before it cannot be either.
             if path == left {
+                if let Undo::Chmod { from, .. } = undo {
+                    // The original was opened up to be moved aside, and stays there.
+                    let _ = fs::set_permissions(&original, Permissions::from_mode(from));
+                }
                 continue;
             }
             self.folder.enter(&path);
@@ -197,11 +228,10 @@ impl<'a> Commit<'a> {
             let result = match undo {
                 Undo::Chmod { dir, from, to, .. } => match fs::symlink_metadata(&at) {
                     Ok(live) if which(&at, &live) != dir => Err(moved()),
-                    Ok(live) if live.mode() & ALL_MODE == to => {
-                        fs::set_permissions(&at, Permissions::from_mode(from))
-                    }
                     // Nothing of ours is left.
-                    Ok(_) => Ok(()),
+                    Ok(live) if live.mode() & ALL_MODE != to => Ok(()),
+                    Ok(_) if self.set.contains(&path) => Err(theirs()),
+                    Ok(_) => fs::set_permissions(&at, Permissions::from_mode(from)),
                     Err(e) if is_gone(&e) => Ok(()),
                     Err(e) => Err(e),
                 },
