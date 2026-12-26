@@ -628,7 +628,7 @@ impl SandboxRuntime {
                     });
                     staged.push((dest.clone(), upper));
                 }
-                let before = stage::Before::now(sb.root(), &job.dir, found.dirs, found.incomplete.is_none())
+                let before = stage::Before::now(sb.root(), &job.dir, found.listed)
                     .map_err(|e| fail("filesystem clock", &e))?;
                 job.plan = Plan::Staged(Staged { overlays: staged, protected: found.independent, before });
             }
@@ -777,8 +777,8 @@ pub struct Outcome {
     /// Staged changes thrown away because the call did not end normally, or somebody else changed the same
     /// places.
     pub discarded: usize,
-    /// What was not applied because of somebody else, and why. For a server this is an error, because its
-    /// answer has no `sandbox_hint`.
+    /// What somebody else changed, if that is why. For a server this is an error, because its answer has no
+    /// `sandbox_hint`.
     pub conflict: Option<String>,
     pub hint: Option<String>,
 }
@@ -1070,17 +1070,11 @@ fn finish_staged(
         Err(e) => e.began,
     };
     match result {
-        Ok(applied) => {
-            let conflict = (!applied.gone.is_empty()).then(|| {
-                format!(
-                    "Somebody else removed build output while this program was running. What the program changed \
-                     in it was left out: {}.",
-                    stage::list(sb, &applied.gone)
-                )
-            });
-            let hint = retained_hint(&applied.retained);
-            Ok(Outcome { applied: applied.count, conflict, hint, ..Outcome::default() })
-        }
+        Ok(applied) => Ok(Outcome {
+            applied: applied.count,
+            hint: retained_hint(&applied.retained),
+            ..Outcome::default()
+        }),
         Err(e) if e.restored && !e.theirs.is_empty() => Ok(Outcome {
             discarded: top,
             conflict: Some(format!(
@@ -1133,8 +1127,8 @@ pub struct Scan {
     pub names: BTreeSet<PathBuf>,
     /// Why the search is not complete; then `grants` must not be used.
     pub incomplete: Option<String>,
-    /// The directories that were searched, unless hard links are checked.
-    pub dirs: HashMap<PathBuf, stage::Id>,
+    /// What was there, unless hard links are checked.
+    pub listed: stage::Listed,
 }
 
 fn protected_name(name: &OsStr) -> bool {
@@ -1330,20 +1324,22 @@ impl Walk<'_> {
             }
             return vec![dir.to_owned()];
         }
-        if self.links.is_none() {
-            self.out.dirs.insert(dir.to_owned(), stage::id(&meta));
-        }
-        let entries = match fs::read_dir(dir).and_then(|e| e.take(self.budget).collect::<Result<Vec<_>, _>>())
-        {
+        // One more than allowed, to see that there are more.
+        let all = fs::read_dir(dir)
+            .and_then(|e| e.take(self.budget.saturating_add(1)).collect::<Result<Vec<_>, _>>());
+        let entries = match all {
             Ok(entries) => entries,
             Err(e) => return self.incomplete(format!("cannot list {}: {e}", dir.display())),
         };
-        if entries.len() + 1 > self.budget {
+        if entries.len() > self.budget {
             self.budget = 0;
             return self
                 .incomplete(format!("more than the limit of directory entries under {}", dir.display()));
         }
-        self.budget -= entries.len() + 1;
+        self.budget -= entries.len();
+        if self.links.is_none() {
+            self.out.listed.add(dir, &meta, &entries);
+        }
         if entries.iter().any(|e| e.file_name().eq_ignore_ascii_case(".git")) {
             self.git.extend(gitconfig::repository(self.sb, dir));
         }
@@ -1465,7 +1461,7 @@ mod tests {
         let sb = Sandbox::new(&root, &allow(&["."])).unwrap();
         let overlays = vec![(root.clone(), upper)];
         let mut applied = false;
-        let before = stage::Before { started: (i64::MAX, 0), dirs: HashMap::new(), complete: false };
+        let before = stage::Before::now(&root, &job, stage::Listed::default()).unwrap();
         let plan = Staged { overlays, protected: vec![], before };
         let mut finish = |stop| finish_staged(&sb, &plan, &job, true, &|| Err(stop), &mut applied);
         let outcome = finish(Stop::CommandTimeout).unwrap();
@@ -1637,8 +1633,12 @@ mod tests {
             fs::create_dir_all(root.join(format!("d{i}/sub"))).unwrap();
         }
         let sb = Sandbox::new(&root, &allow(&["."])).unwrap();
-        let found = scan(&sb, sb.write_roots(), 10, false);
-        assert!(found.incomplete.is_some_and(|w| w.contains("limit")));
+        // Every entry counts once, also a directory.
+        assert_eq!(scan(&sb, sb.write_roots(), 40, false).incomplete, None);
+        for budget in [39, 10, 0] {
+            let found = scan(&sb, sb.write_roots(), budget, false);
+            assert!(found.incomplete.is_some_and(|w| w.contains("limit")), "{budget}");
+        }
     }
 
     #[test]

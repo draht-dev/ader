@@ -123,8 +123,8 @@ its `ader.toml` and set your own limits in the global file (usually
 while a task runs. ader's own file tools do not overwrite a [file that changed](docs/tools.md#file-changes)
 since the model last read it. With bubblewrap the changes of a command arrive when it ends.
 If [you changed the same files meanwhile](docs/sandbox.md#bwrap-staging), none of them is
-applied, except in folders Git ignores. With Landlock a command writes to the files directly,
-so a formatter can overwrite an edit.
+applied. With Landlock a command writes to the files directly, so a formatter can overwrite
+an edit.
 
 When you allow `git`, start ader at the repository root for history and diffs.
 In a [subfolder or linked worktree](docs/sandbox.md#git-in-subfolders-and-linked-worktrees)
@@ -135,10 +135,11 @@ files are also protected from changes.
 
 ### Running commands on Linux
 
-**Programs have no network by default.** Run `npm install`, `cargo fetch` or
-`pip install` outside ader, or use bubblewrap and list trusted hosts in
-[`allow.net`](docs/network.md#allownet) in your global file. Scripts can also
-reach these hosts through `tools.net.fetch`. Programs get a private home
+**Programs have no network by default.** With bubblewrap, tests that start a server
+on `localhost` work all the same. With Landlock [they fail](docs/sandbox.md#tests-that-start-a-local-server).
+Run `npm install`, `cargo fetch` or `pip install` outside ader, or use bubblewrap and
+list trusted hosts in [`allow.net`](docs/network.md#allownet) in your global file.
+Scripts can also reach these hosts through `tools.net.fetch`. Programs get a private home
 directory. See [toolchains and caches](docs/sandbox.md#toolchains-and-package-caches-in-the-home-directory)
 to share installed packages or let Cargo download new ones.
 
@@ -150,9 +151,10 @@ ader checks [fixed locations](docs/sandbox.md#where-bubblewrap-comes-from) for `
 and ignores `PATH`. If it misses yours, set or correct `bwrap_path` under `[sandbox]`
 in your [global file](docs/config.md) with the absolute path to the executable.
 
-If bubblewrap is unavailable, `auto` tries Landlock. Programs then cannot create,
-rename or remove entries directly in the project root. If neither sandbox can
-enforce your rules, ader refuses the command.
+If bubblewrap is unavailable, or most of the project
+[belongs to another group](docs/sandbox.md#files-of-another-group), `auto` tries Landlock.
+Programs then cannot create, rename or remove entries directly in the project root.
+If neither sandbox can enforce your rules, ader refuses the command.
 
 ## Inside codemode
 
