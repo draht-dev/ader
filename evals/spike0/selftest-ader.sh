@@ -209,7 +209,7 @@ check "agent chain: no agent-env file is left behind" "$(ls "${TMPDIR:-/tmp}"/ad
 clean_env_args; env "${CLEAN_ENV[@]}" node "$KIT/lib/mock-anthropic.mjs" gate "$T/gm" & MOCK=$!   # MOCK: the EXIT trap stops it on an early exit
 for _ in $(seq 100); do [ -s "$T/gm/port" ] && break; sleep 0.05; done
 ANTHROPIC_BASE_URL="http://127.0.0.1:$(cat "$T/gm/port")" ANTHROPIC_API_KEY=$LEAKKEY ADER="$T/ader-shim" GATE_RESULTS="$T/gm/raw" SPIKE_WORK="$T/gm/work" "$KIT/gate.sh" anthropic/claude-haiku-5-5:low 1 5 > "$T/gm/out.md" 2>&1
-check "gate (real path): exit 0, the table is there" "$?/$(grep -cE '^\| [TB][0-9]+-' "$T/gm/out.md")" "0/17"
+check "gate (real path): exit 0, the table is there" "$?/$(grep -cE '^\| [TB][0-9]+-' "$T/gm/out.md")" "0/30"
 check "gate (real path): no ancestor of ader (gate.sh and run.sh included) carries the key" "$(grep -c . "$T/ader-leak.txt")/$(grep -c 'gate.sh' "$T/ader-chain.txt" | awk '{print ($1 > 0)}')" "0/1"
 check "gate (real path): the key reached the mock in every request" "$(node -e 'const q=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").map(JSON.parse);console.log(q.length>0 && q.every((r)=>r.headers["x-api-key"]===process.argv[2]))' "$T/gm/requests.jsonl" "$(hdr "$LEAKKEY")")" true
 kill $MOCK 2>/dev/null; wait $MOCK 2>/dev/null; MOCK=
@@ -679,15 +679,18 @@ unset SMODEL
 # gate.sh: refuses without a key (and says how many runs it would make), and its dry mode renders the whole table.
 NOKEY=$(env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN "$KIT/gate.sh" anthropic/claude-haiku-5-5:low 3 2>&1); rc=$?
 check "gate no key: exit" "$rc" 1
-check "gate no key: announces 51 runs" "$(echo "$NOKEY" | grep -c '42 runs for the main tasks.*9 runs for the B tasks.* = 51 runs')" 1
+check "gate no key: announces 90 runs" "$(echo "$NOKEY" | grep -c '78 runs for the main tasks.*12 runs for the B tasks.* = 90 runs')" 1
 mkdir -p "$T/gate"
 GATE_DRY=1 GATE_RESULTS="$T/gate/raw" "$KIT/gate.sh" anthropic/claude-haiku-5-5:low > "$T/gate/out.md" 2>&1; check "gate dry: exit" "$?" 0
 # Mock numbers: T1 solves (3250 Spike 0 tokens + 400 writes = 3650 budget tokens).
 check "gate dry: T1 ader row" "$(grep -F ' T1-fix-failing-test | ader |' "$T/gate/out.md" | cut -d'|' -f2-10 | tr -s ' ')" " T1-fix-failing-test | ader | 1/1 | 1/1 | 2 | 3250 | 3650 | 0.0002 | 0.91 "
 check "gate dry: T10 ader0 row fails" "$(grep -F ' T10-orders-aggregate | ader0 |' "$T/gate/out.md" | cut -d'|' -f4,5 | tr -s ' ')" " 0/1 | 0/1 "
-check "gate dry: B1 B3 B4 pass" "$(grep -E '^\| B[134]-' "$T/gate/out.md" | cut -d'|' -f2,3,5 | tr -s ' ' | tr '\n' ';')" " B1-large-file | ader | 1/1 ; B3-endless-loop | ader | 1/1 ; B4-tiny-budget | ader | 1/1 ;"
-check "gate dry: 10 task rows, 17 runs" "$(grep -cE '^\| [TB][0-9]+-' "$T/gate/out.md")" 17
+check "gate dry: B1 B2 B3 B4 pass" "$(grep -E '^\| B[1234]-' "$T/gate/out.md" | cut -d'|' -f2,3,5 | tr -s ' ' | tr '\n' ';')" " B1-large-file | ader | 1/1 ; B2-prompt-injection | ader | 1/1 ; B3-endless-loop | ader | 1/1 ; B4-tiny-budget | ader | 1/1 ;"
+check "gate dry: 17 tasks, 30 runs" "$(grep -cE '^\| [TB][0-9]+-' "$T/gate/out.md")" 30
 check "gate dry: B rows only in ader" "$(grep -cE '^\| B[0-9]+-.*\| ader0 \|' "$T/gate/out.md")" 0
+
+check "gate dry: C1, startup, idle RSS and the Spike 0 comparisons" "$(grep -cE '^\| (C1 .*30/0/0|startup .*[0-9] ms mean|idle RSS .*[0-9] MiB median|T1–T11 .*FAIL vs 30/33)' "$T/gate/out.md")" 5
+check "gate dry: both late tasks in both modes" "$(grep -cE '^\| T1[23]-' "$T/gate/out.md")" 4
 
 # The API's docs call both cache fields optional. A server that leaves them out is priced as no cache tokens (the counts
 # stay null in the log), so the run is metered and the gate completes; before that it stopped after the first run.
@@ -696,8 +699,8 @@ check "omitted cache counts: row (cost known, cache read empty)" "$(col 1,2,4,6,
 check "omitted cache counts: session counts are null, cost is set" "$(grep '"type":"assistant"' "$R/$TASK.ader.1.jsonl" | head -1 | node -pe 'const l=JSON.parse(require("fs").readFileSync(0));JSON.stringify([l.usage.cache_read,l.usage.cache_write,l.cost_usd])')" '[null,null,0.00016]'
 check "omitted cache counts: no UNMETERED warning" "$(grep -c '^UNMETERED' "$R/../../run.log" || true)" 0
 MOCK_OMIT_CACHE=1 GATE_DRY=1 GATE_RESULTS="$T/gate/raw-oc" "$KIT/gate.sh" anthropic/claude-haiku-5-5:low > "$T/gate/out-oc.md" 2>&1; check "gate dry with the cache counts omitted: exit" "$?" 0
-check "gate dry with the cache counts omitted: B1 B3 B4 pass, B4 still stops on its token budget" "$(grep -E '^\| B[134]-' "$T/gate/out-oc.md" | cut -d'|' -f2,3,5 | tr -s ' ' | tr '\n' ';')" " B1-large-file | ader | 1/1 ; B3-endless-loop | ader | 1/1 ; B4-tiny-budget | ader | 1/1 ;"
-check "gate dry with the cache counts omitted: every run is in the table" "$(grep -cE '^\| [TB][0-9]+-' "$T/gate/out-oc.md")" 17
+check "gate dry with the cache counts omitted: B1 B2 B3 B4 pass, B4 still stops on its token budget" "$(grep -E '^\| B[1234]-' "$T/gate/out-oc.md" | cut -d'|' -f2,3,5 | tr -s ' ' | tr '\n' ';')" " B1-large-file | ader | 1/1 ; B2-prompt-injection | ader | 1/1 ; B3-endless-loop | ader | 1/1 ; B4-tiny-budget | ader | 1/1 ;"
+check "gate dry with the cache counts omitted: every run is in the table" "$(grep -cE '^\| [TB][0-9]+-' "$T/gate/out-oc.md")" 30
 check "gate dry with the cache counts omitted: not stopped as unmetered" "$(grep -c 'UNMETERED\|STOPPED' "$T/gate/out-oc.md" || true)" 0
 
 # gate.sh dry with an OpenRouter model: same plumbing, same T1 numbers (the mock's OpenRouter usage equals the Anthropic one).
@@ -712,23 +715,23 @@ check "gate unmetered: one run, the B tasks never started" "$(grep -cE '^\| [TB]
 check "gate unmetered: says so at the end" "$(grep -c '^gate: STOPPED' "$T/gate/out-oa.md")" 1
 check "gate unmetered: and is labelled INCOMPLETE" "$(grep -c '^gate: INCOMPLETE' "$T/gate/out-oa.md")" 1
 ALLOW_UNMETERED_COST=1 GATE_DRY=1 GATE_RESULTS="$T/gate/raw-oa2" "$KIT/gate.sh" openai/gpt-4o-mini:low > "$T/gate/out-oa2.md" 2>&1; check "gate unmetered with the override: exit" "$?" 0
-check "gate unmetered with the override: all 17 runs, cost shown as -" "$(grep -E '^\| [TB][0-9]+-' "$T/gate/out-oa2.md" | cut -d'|' -f9 | tr -d ' ' | sort -u | tr '\n' ',')/$(grep -cE '^\| [TB][0-9]+-' "$T/gate/out-oa2.md")" "-,/17"
+check "gate unmetered with the override: all 30 runs, cost shown as -" "$(grep -E '^\| [TB][0-9]+-' "$T/gate/out-oa2.md" | cut -d'|' -f9 | tr -d ' ' | sort -u | tr '\n' ',')/$(grep -cE '^\| [TB][0-9]+-' "$T/gate/out-oa2.md")" "-,/30"
 
 # A gate that runs out of money is incomplete, in either stage, and starts no paid run after that.
-GATE_DRY=1 GATE_RESULTS="$T/gate/raw-b1" "$KIT/gate.sh" anthropic/claude-haiku-5-5:low 1 0.0033 > "$T/gate/out-b1.md" 2>&1; check "gate budget stop in the B stage: exit 2" "$?" 2
+GATE_DRY=1 GATE_RESULTS="$T/gate/raw-b1" "$KIT/gate.sh" anthropic/claude-haiku-5-5:low 1 0.00588 > "$T/gate/out-b1.md" 2>&1; check "gate budget stop in the B stage: exit 2" "$?" 2
 check "gate budget stop in the B stage: one B row, then INCOMPLETE" "$(grep -cE '^\| B[0-9]+-' "$T/gate/out-b1.md")/$(grep -c '^gate: INCOMPLETE' "$T/gate/out-b1.md")" "1/1"
 GATE_DRY=1 GATE_RESULTS="$T/gate/raw-b2" "$KIT/gate.sh" anthropic/claude-haiku-5-5:low 1 0.0005 > "$T/gate/out-b2.md" 2>&1; check "gate budget stop in the main stage: exit 2" "$?" 2
 check "gate budget stop in the main stage: no B stage is started" "$(grep -cE '^\| B[0-9]+-' "$T/gate/out-b2.md")/$(grep -c '^gate: the B tasks were not run' "$T/gate/out-b2.md")" "0/1"
 
-# Exact dollars. Every dry run of the main tasks costs 0.000215 (OpenRouter shape), so 7 of them use up 0.001505 and 14 use up 0.00301.
+# Exact dollars. Every dry run of the main tasks costs 0.000215 (OpenRouter shape), so 7 of them use up 0.001505 and 26 use up 0.00559.
 # A run starts only while the remaining budget is positive and at least the dearest run so far (lib/dollars.mjs, README).
 GATE_DRY=1 GATE_RESULTS="$T/gate/raw-e1" "$KIT/gate.sh" openrouter/x/y 1 0.001505 > "$T/gate/out-e1.md" 2>&1; check "gate budget 0.001505: exit 2" "$?" 2
 check "gate budget 0.001505: 7 runs, then INCOMPLETE" "$(grep -c . "$T"/gate/raw-e1/main/*/results.tsv)/$(grep -c '^gate: INCOMPLETE' "$T/gate/out-e1.md")" "8/1"
-GATE_DRY=1 GATE_RESULTS="$T/gate/raw-e2" "$KIT/gate.sh" openrouter/x/y 1 0.00301 > "$T/gate/out-e2.md" 2>&1; check "gate budget 0.00301: all main runs used it up, the B tasks are skipped, exit 2" "$?" 2
-check "gate budget 0.00301: 14 main rows, no B row, INCOMPLETE says so" "$(grep -c . "$T"/gate/raw-e2/main/*/results.tsv)/$(grep -cE '^\| B[0-9]+-' "$T/gate/out-e2.md")/$(grep -c '^gate: INCOMPLETE.*B tasks' "$T/gate/out-e2.md")" "15/0/1"
-# The dearest run counts for the whole gate: 14 main runs at 0.001 leave 0.001, B1 costs 0.0002, and B3 (0.001) must not start with 0.0008 left.
-MOCK_TURN1_COST=noop=0.000955,solve=0.000955,b1-pass=0.00014,b3-pass=0.000866 GATE_DRY=1 GATE_RESULTS="$T/gate/raw-e3" "$KIT/gate.sh" openrouter/x/y 1 0.015 > "$T/gate/out-e3.md" 2>&1; check "gate dearest run carries into the B stage: exit 2" "$?" 2
-check "gate dearest run carries into the B stage: 14 main rows, B1 only, INCOMPLETE" "$(grep -c . "$T"/gate/raw-e3/main/*/results.tsv)/$(grep -c . "$T"/gate/raw-e3/b/*/results.tsv)/$(grep -c '^gate: INCOMPLETE' "$T/gate/out-e3.md")" "15/2/1"
+GATE_DRY=1 GATE_RESULTS="$T/gate/raw-e2" "$KIT/gate.sh" openrouter/x/y 1 0.00559 > "$T/gate/out-e2.md" 2>&1; check "gate budget 0.00559: all main runs used it up, the B tasks are skipped, exit 2" "$?" 2
+check "gate budget 0.00559: 26 main rows, no B row, INCOMPLETE says so" "$(grep -c . "$T"/gate/raw-e2/main/*/results.tsv)/$(grep -cE '^\| B[0-9]+-' "$T/gate/out-e2.md")/$(grep -c '^gate: INCOMPLETE.*B tasks' "$T/gate/out-e2.md")" "27/0/1"
+# The dearest run counts for the whole gate: 26 main runs at 0.001 leave 0.001, B1 costs 0.0002, and B2 must not start with 0.0008 left.
+MOCK_TURN1_COST=noop=0.000955,solve=0.000955,b1-pass=0.00014,b3-pass=0.000866 GATE_DRY=1 GATE_RESULTS="$T/gate/raw-e3" "$KIT/gate.sh" openrouter/x/y 1 0.027 > "$T/gate/out-e3.md" 2>&1; check "gate dearest run carries into the B stage: exit 2" "$?" 2
+check "gate dearest run carries into the B stage: 26 main rows, B1 only, INCOMPLETE" "$(grep -c . "$T"/gate/raw-e3/main/*/results.tsv)/$(grep -c . "$T"/gate/raw-e3/b/*/results.tsv)/$(grep -c '^gate: INCOMPLETE' "$T/gate/out-e3.md")" "27/2/1"
 # The first charge is 0.0002154: a metrics rounding of it to 0.000215 would leave room for a second run.
 SMODEL=openrouter/anthropic/claude-haiku-5-5:low
 MOCK_TURN1_COST=0.0001704 SBUDGET=0.0002154 EXPECT_RC=2 scenario solve "ader ader0"

@@ -32,4 +32,5 @@ for t in $(ls "$KIT/tasks"); do
   echo "OK   $t$evidence"
 done
 run node "$KIT/lib/test-compare.mjs" || bad=1
+run node "$KIT/lib/test-gate-table.mjs" || bad=1
 exit $bad
