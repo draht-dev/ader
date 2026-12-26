@@ -27,6 +27,7 @@ Some projects are completed by the test, as noted; the graph was built from the 
 | `f10/d` | 10 | `export *` and an explicit re-export of one name, re-exported again |
 | `f11` | 11 | a package import and a relative import in one file |
 | `guard` | B | a regular expression after `)` and `import{foo}from"./lib";`: neither kg nor the reader sees the import |
+| `one-id` | a real monorepo | `const worker` in `bench.ts` and the file `bench.worker.ts` have one id, so the graph lacks the file; the call of `make()` in `go.js` ends at the file `make.js` |
 
 The 2,000,054-byte file of `f8a` is `import { foo } from "./lib"\nexport const x = foo\n// ` followed by
 `x` up to the size and a newline; `f2`'s is built as in `code_deep.rs`.

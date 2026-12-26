@@ -295,9 +295,7 @@ fn kill_group(pid: u32) {
 }
 
 /// The longest answer taken at all, whatever the file: a worker that works does not come near it (the answer for
-/// a file of 8 MB of nothing but declarators is under 200 MB), and a configured `budget.max_file_kb` that allows
-/// far more text must not allow a frame of that size to be asked for. A file whose answer is longer is a parse
-/// error.
+/// a file of 8 MB of nothing but declarators is under 200 MB). A file whose answer is longer is a parse error.
 const MAX_ANSWER: u64 = 256 << 20;
 
 /// The longest answer taken for a file of `text` bytes. An answer lists names and lines: a binding takes at
@@ -994,10 +992,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_answer_is_never_taken_beyond_the_ceiling_whatever_the_file_budget_allows() {
+    fn an_answer_is_never_taken_beyond_the_ceiling_whatever_the_size_of_the_file() {
         assert_eq!(answer_limit(100), 32 * 100 + (1 << 20));
         assert_eq!(answer_limit(2 << 20), 32 * (2 << 20) + (1 << 20));
-        // A budget of tens of gigabytes of text does not allow a frame of that size to be asked for.
         assert_eq!(answer_limit(64 << 30), MAX_ANSWER);
         assert!(answer_limit(usize::MAX) <= MAX_ANSWER);
     }

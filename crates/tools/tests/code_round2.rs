@@ -399,7 +399,7 @@ fn r08_a_file_kg_left_out_for_its_size_is_disclosed() {
     let head = "import { foo } from \"./lib\"\nexport const x = foo\n// ";
     let body = "x".repeat(2_000_054 - head.len() - 1);
     fs::write(dir.path().join("use.ts"), format!("{head}{body}\n")).unwrap();
-    let h = host(dir.path(), |c| c.budget.max_file_kb = 4096);
+    let h = host(dir.path(), |_| {});
     let result = exports(&h, "lib.ts");
     assert_eq!(status_of(&result, "lib.ts:foo"), "uncertain", "{result}");
     assert_eq!(result["coverage"]["complete"], false);
@@ -410,13 +410,39 @@ fn r08_a_file_kg_left_out_for_its_size_is_disclosed() {
 }
 
 #[test]
-fn r08_a_file_whose_node_id_collides_is_disclosed() {
+fn r08_a_file_whose_node_id_collides_is_read_all_the_same() {
     let dir = project("f8b");
     let h = host(dir.path(), |_| {});
     // `foo-bar.ts` and `foo_bar.ts` are one node id in kg; the second is not in the graph.
     let result = exports(&h, "other.ts");
-    assert_eq!(status_of(&result, "other.ts:make"), "uncertain", "{result}");
-    assert_eq!(coverage_reasons(&result), ["unindexed_files"]);
+    assert_eq!(status_of(&result, "other.ts:make"), "used", "{result}");
+    assert_complete(&result);
+}
+
+/// `const worker` in `bench.ts` has the id of the file `bench.worker.ts`, and a call of a CommonJS module ends at
+/// its file: both are normal code, and kg writes edges for them that no symbol or file fits.
+#[test]
+fn a_symbol_with_the_id_of_a_file_hides_neither_the_file_nor_the_graph() {
+    let dir = project("one-id");
+    settle(&dir);
+    let h = host(dir.path(), |_| {});
+    let result = call(&h, "code.exports", json!({})).unwrap();
+    assert_complete(&result);
+    // Only the file that the graph lacks imports `work`.
+    assert_eq!(status_of(&result, "lib.ts:work"), "used", "{result}");
+    assert_eq!(status_of(&result, "lib.ts:run"), "used", "{result}");
+    assert_eq!(status_of(&result, "lib.ts:idle"), "unreferenced", "{result}");
+    let importers = call(&h, "code.importers", json!({ "file": "lib.ts" })).unwrap();
+    let files: Vec<_> = importers["importers"].as_array().unwrap().iter().map(|i| &i["file"]).collect();
+    assert_eq!(files, ["bench.ts", "bench.worker.ts"], "{importers}");
+    // It is held to the time of the graph like the others.
+    let worker = dir.path().join("bench.worker.ts");
+    let text = fs::read_to_string(&worker).unwrap();
+    fs::write(&worker, "export {}\n").unwrap();
+    let err = call(&h, "code.exports", json!({})).unwrap_err();
+    assert_eq!(code_of(&err), "graph_stale", "{err:?}");
+    fs::write(&worker, text).unwrap();
+    assert_eq!(call(&h, "code.exports", json!({})).unwrap(), result);
 }
 
 // Finding 9: exports belong to declared names, not to lines.
@@ -553,7 +579,7 @@ fn r12_diagnostics_do_not_name_denied_nodes() {
 }
 
 #[test]
-fn r12_an_edge_between_the_wrong_kinds_of_node_is_invalid() {
+fn r12_an_edge_between_the_wrong_kinds_of_node_changes_no_answer() {
     let wrong_target = edited(|g| {
         let nodes = g["nodes"].as_array().unwrap().clone();
         let edges = g["edges"].as_array_mut().unwrap();
@@ -582,9 +608,9 @@ fn r12_an_edge_between_the_wrong_kinds_of_node_is_invalid() {
             .unwrap();
         edge["target"] = symbol["id"].clone();
     });
+    let whole = call(&host(edited(|_| {}).path(), |_| {}), "code.exports", json!({})).unwrap();
     for dir in [&wrong_target, &wrong_file_edge] {
-        let err = call(&host(dir.path(), |_| {}), "code.exports", json!({})).unwrap_err();
-        assert_eq!(code_of(&err), "graph_invalid", "{err:?}");
+        assert_eq!(call(&host(dir.path(), |_| {}), "code.exports", json!({})).unwrap(), whole);
     }
 }
 

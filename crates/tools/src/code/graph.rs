@@ -6,11 +6,15 @@
 //! what a file node `defines` or `contains`.
 //!
 //! A graph that is not whole is refused, not answered from: a node without an id or a label, an id
-//! twice, an edge to a node that is not there, an edge between the wrong kinds of node, a definition
-//! without a source file, an edge the answers rest on without a line. These checks run over the whole
+//! twice, an edge to a node that is not there, a definition without a source file, an edge the answers
+//! rest on without a line. These checks run over the whole
 //! graph whatever the caller may read, and their messages never carry a node id or a path (they say which
 //! node or edge, by position), so a refusal cannot name what the caller may not see. Files the caller
 //! cannot see are left out while the graph is read, so nothing built from it can name them.
+//!
+//! kg gives a symbol and a file one id when their names come out the same (`const worker` in `bench.ts`
+//! and the file `bench.worker.ts`), and it lets a call of a CommonJS module end at the module's file. Such an
+//! edge says nothing about a symbol and is passed over: the imports are read from the sources.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -101,9 +105,9 @@ pub struct FileEdge {
 #[derive(Debug, Default)]
 pub struct Graph {
     pub files: BTreeSet<String>,
-    /// The ids of all file nodes, readable or not: kg gives two files of one normalized path one id, and
-    /// the second is then missing from the graph. Only ever compared, never shown.
-    pub file_ids: HashSet<String>,
+    /// The ids of all nodes, readable or not: a file whose id is that of another file or of a symbol is
+    /// missing from the graph. Only ever compared, never shown.
+    pub ids: HashSet<String>,
     /// The source files of file nodes that the caller may not read, only ever counted, never shown: kg indexed
     /// them, so a script file among them is one the answers do not cover.
     pub hidden: BTreeSet<String>,
@@ -159,25 +163,12 @@ impl Graph {
             !n.source_file.is_empty() && n.source_file.rsplit('/').next() == Some(n.label.as_str())
         };
         for (i, e) in raw.edges.iter().enumerate() {
-            let (Some(from), Some(to)) = (index.get(e.source.as_str()), index.get(e.target.as_str())) else {
+            let (Some(_), Some(to)) = (index.get(e.source.as_str()), index.get(e.target.as_str())) else {
                 return Err(format!("the `{}` edge {i} joins a node that is not there", e.relation));
             };
-            let (from, to) = (&raw.nodes[*from], &raw.nodes[*to]);
-            let wrong = if file_edge_kind(&e.relation).is_some() {
-                // A file edge runs between files; the end may also be a module outside the project.
-                !is_file(from) || !(is_file(to) || to.source_file.is_empty())
-            } else if use_kind(&e.relation).is_some() {
-                is_file(to)
-            } else if e.relation == "defines" || e.relation == "contains" {
-                if to.source_file.is_empty() {
-                    return Err(format!("the `{}` edge {i} defines a node with no source file", e.relation));
-                }
-                false
-            } else {
-                false
-            };
-            if wrong {
-                return Err(format!("the `{}` edge {i} joins the wrong kinds of node", e.relation));
+            if matches!(e.relation.as_str(), "defines" | "contains") && raw.nodes[*to].source_file.is_empty()
+            {
+                return Err(format!("the `{}` edge {i} defines a node with no source file", e.relation));
             }
         }
         let mut seen: HashMap<String, bool> = HashMap::new();
@@ -190,9 +181,8 @@ impl Graph {
             known
         };
         let node = |id: &str| index.get(id).map(|i| &raw.nodes[*i]);
-        let mut graph = Graph::default();
+        let mut graph = Graph { ids: raw.nodes.iter().map(|n| n.id.clone()).collect(), ..Graph::default() };
         for n in raw.nodes.iter().filter(|n| is_file(n)) {
-            graph.file_ids.insert(n.id.clone());
             if visible(&n.source_file) {
                 graph.files.insert(n.source_file.clone());
             } else {
@@ -225,7 +215,7 @@ impl Graph {
             let (Some(from), Some(to)) = (node(&edge.source), node(&edge.target)) else { continue };
             let file = if edge.source_file.is_empty() { &from.source_file } else { &edge.source_file };
             let uses = use_kind(&edge.relation).filter(|_| symbol_of.contains_key(edge.target.as_str()));
-            let file_kind = file_edge_kind(&edge.relation);
+            let file_kind = file_edge_kind(&edge.relation).filter(|_| is_file(to));
             if (uses.is_none() && file_kind.is_none()) || !visible(file) {
                 continue;
             }

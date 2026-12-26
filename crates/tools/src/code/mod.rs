@@ -12,7 +12,7 @@
 //! `unreferenced` is evidence, not proof: no reference to the export was found in the graph and the
 //! sources that were analysed. A static analysis of JavaScript and TypeScript cannot say more. It does not
 //! follow tsconfig `paths` aliases, symlinked or workspace packages, a `require` or `import()` whose
-//! specifier is not a literal, files that are not JavaScript or TypeScript (Vue, Svelte), escaped
+//! specifier is not a literal, files that are not JavaScript or TypeScript (Vue, Svelte, Astro), escaped
 //! identifiers, a package `main` or `exports`, files that Git ignores, or code outside `allow.read`. Other
 //! gaps include package or unreadable `extends` (`moduleSuffixes` unknown), a `.d` specifier with
 //! suffixed declarations, a JSDoc import (a multi-line `import(`, `@import`). The answer tells the
@@ -32,8 +32,8 @@
 //! Only files the project's `allow.read` covers exist here. The graph is cut down to them as it is
 //! read, so no result, hint or error can name another path, and a symbol of such a file is unknown.
 //! Files that are not readable are counted, never named, in `coverage`.
-//! The limits are those of the other host functions: `budget.max_file_kb` for every file read, and
-//! `hooks.truncate_kb` for the final, redacted result, which is refused, never cut.
+//! `hooks.truncate_kb` limits the final, redacted result, which is refused, never cut. What ader reads for itself
+//! has limits of its own ([`SOURCE_MAX`], [`GRAPH_MAX`]).
 
 mod graph;
 mod script;
@@ -64,7 +64,7 @@ use self::script::{
 };
 use self::worker::{Cache, HoldAt, Pool};
 use crate::args::{Args, Spec};
-use crate::fs::{ignore_files_are_safe, FileLimit};
+use crate::fs::ignore_files_are_safe;
 use crate::paths::Sandbox;
 use crate::{
     CatalogBuilder, CatalogError, NamespaceInfo, ProjectAccess, Source, ToolCatalog, ToolEntry, ToolProvider,
@@ -117,6 +117,11 @@ const MAX_STEPS: usize = 100_000;
 const MAX_DEPTH: usize = 256;
 /// `draht-tools kg build` leaves out, silently, a file of more characters than this.
 const KG_MAX_CHARS: u64 = 2_000_000;
+/// ader reads the sources and the graph for itself and shows none of their text, so what limits the reads of a
+/// script (`budget.max_file_kb`) does not hold here. A character has at most four bytes.
+const SOURCE_MAX: u64 = 4 * KG_MAX_CHARS;
+/// The graph of 4,400 sources has 80 MB.
+const GRAPH_MAX: u64 = 256 << 20;
 /// `draht-tools kg build` indexes at most this many files, the first in path order.
 const KG_MAX_FILES: usize = 20_000;
 /// The inputs that say what a bare module name stands for.
@@ -232,7 +237,7 @@ pub fn register(builder: &mut CatalogBuilder) {
                 "TS/JS exports. `unreferenced` means the graph found no reference. Treat it as evidence only. \
                  Verify with `exec` (rg or grep if allowed) or `fs.read` before deleting. The scan can miss path \
                  aliases, symlinked/workspace packages, package entry points (main/exports), non-literal specifiers, \
-                 Vue/Svelte, package or unreadable `extends`, `.d` specifiers with suffixed declarations, JSDoc \
+                 Vue/Svelte/Astro, package or unreadable `extends`, `.d` specifiers with suffixed declarations, JSDoc \
                  imports (multi-line `import(`, `@import`), files that Git ignores and code outside allow.read. \
                  Set `unreferenced` to true for unreferenced exports or false for used ones. `uncertain` covers whole-module or unresolved \
                  imports and unknown exports. When unread or unindexed scripts make `coverage.complete` false, \
@@ -590,6 +595,8 @@ struct Index {
     unresolved_spelled: Vec<HashSet<String>>,
     /// What manifests and configs said about names when this index was built.
     aliases: Aliases,
+    /// The scripts it covers besides those of the graph (see `Observed::beside`).
+    beside: BTreeSet<String>,
     /// Statements of a package or alias that could be a file of the project: `(file, line)`.
     maybe_project: Vec<(String, u32)>,
     /// Statements of a package that no manifest or config here names a file of the project by: `(file, line)`.
@@ -874,8 +881,8 @@ struct Loaded {
 struct Coverage {
     /// Script files kg would index that the caller may not read.
     unreadable: usize,
-    /// Readable script files kg would index that the graph lacks (it leaves out files over 2,000,000
-    /// characters and files whose normalized path is that of another).
+    /// Readable script files that neither the graph has nor ader reads: those over 2,000,000 characters, and
+    /// those past the most that kg indexes.
     unindexed: usize,
 }
 
@@ -905,12 +912,13 @@ impl Coverage {
 struct Observed {
     coverage: Coverage,
     aliases: Aliases,
+    /// Script files the graph lacks because another node has their id: ader reads what they import.
+    beside: BTreeSet<String>,
 }
 
 pub struct CodeProvider {
     sandbox: Sandbox,
     graph_path: String,
-    limit: FileLimit,
     loaded: Mutex<Option<Arc<Loaded>>>,
     parser: Pool,
     guard: Selection,
@@ -1047,7 +1055,6 @@ impl CodeProvider {
         Ok(Self {
             sandbox: Sandbox::new(project_root, &config.allow)?,
             graph_path: graph_path(config).to_owned(),
-            limit: FileLimit { kb: config.budget.max_file_kb },
             loaded: Mutex::new(None),
             parser: Pool::new(std::env::current_exe()?),
             guard: Selection::default(),
@@ -1128,35 +1135,28 @@ impl CodeProvider {
         self.parser.fail_next_thread();
     }
 
-    /// The same violation `fs.read` raises for a file over `budget.max_file_kb`.
-    fn too_big(&self, rel: &str, bytes: u64) -> HostError {
-        self.limit.violation(
-            bytes,
-            format!("`{rel}` is {bytes} bytes, over the limit of {} KB per read", self.limit.kb),
-            "Raise `budget.max_file_kb` in ader.toml, or read the file in parts with tools.fs.read."
-                .to_owned(),
-        )
-    }
-
-    /// The bytes and modification time of `rel`, which must be a readable regular file within the budget.
+    /// The bytes and modification time of `rel`, which must be a readable regular file of at most `max` bytes.
     /// `unreadable` makes the error for anything else.
     fn read_bounded(
         &self,
         rel: &str,
+        max: u64,
         unreadable: &dyn Fn(String) -> HostError,
     ) -> Result<(Vec<u8>, SystemTime), HostError> {
+        let too_big =
+            |bytes: u64| unreadable(format!("{bytes} bytes are more than the {max} that ader reads"));
         let path = self.sandbox.check_read(rel)?;
         let file =
             open_regular(OpenOptions::new().read(true), &path).map_err(|e| unreadable(e.to_string()))?;
         let meta = file.metadata().map_err(|e| unreadable(e.to_string()))?;
         let modified = meta.modified().map_err(|e| unreadable(e.to_string()))?;
-        if meta.len() > self.limit.bytes() {
-            return Err(self.too_big(rel, meta.len()));
+        if meta.len() > max {
+            return Err(too_big(meta.len()));
         }
         let mut bytes = Vec::new();
-        file.take(self.limit.bytes() + 1).read_to_end(&mut bytes).map_err(|e| unreadable(e.to_string()))?;
-        if bytes.len() as u64 > self.limit.bytes() {
-            return Err(self.too_big(rel, bytes.len() as u64));
+        file.take(max + 1).read_to_end(&mut bytes).map_err(|e| unreadable(e.to_string()))?;
+        if bytes.len() as u64 > max {
+            return Err(too_big(bytes.len() as u64));
         }
         Ok((bytes, modified))
     }
@@ -1188,7 +1188,7 @@ impl CodeProvider {
                 "Rebuild it with `draht-tools kg build`.",
             )
         };
-        let (bytes, modified) = self.read_bounded(&self.graph_path, &invalid)?;
+        let (bytes, modified) = self.read_bounded(&self.graph_path, GRAPH_MAX, &invalid)?;
         let graph =
             Graph::parse(&bytes, &mut |file| self.sandbox.check_read(file).is_ok()).map_err(invalid)?;
         let loaded = Arc::new(Loaded {
@@ -1310,26 +1310,10 @@ impl CodeProvider {
         for (n, file) in loaded.graph.files.iter().enumerate() {
             alive(ctx, n)?;
             dirs.insert(file.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned());
-            let Ok(path) = self.sandbox.check_read(file) else {
-                stale.push("a source is no longer readable".to_owned());
-                continue;
-            };
-            let Some(meta) = fs::metadata(&path).ok().filter(|m| m.is_file()) else {
-                stale.push(format!("`{file}` is gone"));
-                continue;
-            };
-            files.insert(
-                file.clone(),
-                Stamp {
-                    len: meta.len(),
-                    modified: meta
-                        .modified()
-                        .map_err(|_| self.stale(&[format!("`{file}` cannot be checked")]))?,
-                    changed: source_changed(root.join(file), &path, &meta),
-                    device: meta.dev(),
-                    inode: meta.ino(),
-                },
-            );
+            match self.stamp(file) {
+                Ok(stamp) => drop(files.insert(file.clone(), stamp)),
+                Err(why) => stale.push(why),
+            }
         }
         let (mut builder, git) = self.walker();
         let unsafe_dirs = Arc::new(Mutex::new(Vec::new()));
@@ -1419,8 +1403,8 @@ impl CodeProvider {
                     continue;
                 }
                 let mut learned = false;
-                if metadata.len() <= self.limit.bytes() {
-                    if let Ok((bytes, _)) = self.read_bounded(&rel, &|why| HostError::new(why)) {
+                if metadata.len() <= SOURCE_MAX {
+                    if let Ok((bytes, _)) = self.read_bounded(&rel, SOURCE_MAX, &|why| HostError::new(why)) {
                         Self::learn(&mut aliases, name, &bytes);
                         if matches!(name, "tsconfig.json" | "jsconfig.json") {
                             self.learn_suffixes(&rel, &bytes, &mut aliases, &mut chain)?;
@@ -1438,6 +1422,26 @@ impl CodeProvider {
         unreadable.extend(walked_unreadable.iter().map(String::as_str));
         coverage.unreadable = unreadable.len() + walked_inputs;
         let mut baseline = loaded.baseline.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut beside = BTreeSet::new();
+        for (rel, len, modified) in missing {
+            let too_much = len > KG_MAX_CHARS || loaded.graph.files.len() >= KG_MAX_FILES;
+            let left_out = !rel.is_ascii() || loaded.graph.ids.contains(&kg_id(&rel));
+            let new_to_the_call = baseline.as_ref().is_some_and(|b| !b.walked.contains(&rel));
+            if left_out && !too_much && is_script(&rel) {
+                // Held to the graph's time like a file of the graph.
+                match self.stamp(&rel) {
+                    Ok(stamp) => drop(files.insert(rel.clone(), stamp)),
+                    Err(why) => stale.push(why),
+                }
+                beside.insert(rel);
+            } else if modified > written || new_to_the_call {
+                stale.push(format!("`{rel}` was added"));
+            } else if !left_out && !too_much {
+                stale.push(format!("`{rel}` is not in the graph"));
+            } else if is_script(&rel) {
+                coverage.unindexed += 1;
+            }
+        }
         for (n, (file, now)) in files.iter().enumerate() {
             alive(ctx, n)?;
             let previous = baseline.as_ref().and_then(|b| b.files.get(file));
@@ -1449,28 +1453,12 @@ impl CodeProvider {
                 let same = seal.is_some_and(|seal| {
                     seal.len == now.len
                         && self
-                            .read_bounded(file, &|why| HostError::new(why))
+                            .read_bounded(file, SOURCE_MAX, &|why| HostError::new(why))
                             .is_ok_and(|(bytes, _)| seal.matches(&bytes))
                 });
                 if !same {
                     stale.push(format!("`{file}` changed"));
                 }
-            }
-        }
-        for (rel, len, modified) in missing {
-            let new_to_the_call = baseline.as_ref().is_some_and(|b| !b.walked.contains(&rel));
-            if modified > written || new_to_the_call {
-                stale.push(format!("`{rel}` was added"));
-            } else if len > KG_MAX_CHARS
-                || loaded.graph.files.len() >= KG_MAX_FILES
-                || !rel.is_ascii()
-                || loaded.graph.file_ids.contains(&kg_id(&rel))
-            {
-                if is_script(&rel) {
-                    coverage.unindexed += 1;
-                }
-            } else {
-                stale.push(format!("`{rel}` is not in the graph"));
             }
         }
         let skipped = unsafe_dirs.lock().map(|d| d.clone()).unwrap_or_default();
@@ -1490,9 +1478,23 @@ impl CodeProvider {
                 Some(before) => before.files = files,
                 None => *baseline = Some(Baseline { walked, files }),
             }
-            return Ok(Observed { coverage, aliases });
+            return Ok(Observed { coverage, aliases, beside });
         }
         Err(self.stale(&stale))
+    }
+
+    /// What `file` is now, or why the graph is stale about it.
+    fn stamp(&self, file: &str) -> Result<Stamp, String> {
+        let path = self.sandbox.check_read(file).map_err(|_| "a source is no longer readable".to_owned())?;
+        let meta = fs::metadata(&path).ok().filter(fs::Metadata::is_file);
+        let meta = meta.ok_or_else(|| format!("`{file}` is gone"))?;
+        Ok(Stamp {
+            len: meta.len(),
+            modified: meta.modified().map_err(|_| format!("`{file}` cannot be checked"))?,
+            changed: source_changed(self.sandbox.root().join(file), &path, &meta),
+            device: meta.dev(),
+            inode: meta.ino(),
+        })
     }
 
     /// What the call tells the model when the project is not what the graph was made from.
@@ -1567,7 +1569,9 @@ impl CodeProvider {
                     if !chain.looked.insert(candidate.clone()) {
                         continue;
                     }
-                    let Ok((bytes, _)) = self.read_bounded(&candidate, &|why| HostError::new(why)) else {
+                    let Ok((bytes, _)) =
+                        self.read_bounded(&candidate, SOURCE_MAX, &|why| HostError::new(why))
+                    else {
                         continue;
                     };
                     let parsed = serde_json::from_str::<Value>(&jsonc(&String::from_utf8_lossy(&bytes))).ok();
@@ -1710,7 +1714,7 @@ impl CodeProvider {
                 "Check that it exists and is readable, or rebuild the graph.",
             )
         };
-        let (bytes, modified) = self.read_bounded(file, &unreadable)?;
+        let (bytes, modified) = self.read_bounded(file, SOURCE_MAX, &unreadable)?;
         if !loaded.seen.lock().unwrap_or_else(PoisonError::into_inner).record(file, &bytes, modified) {
             return Err(self.stale(&[format!("`{file}` is not the file an earlier visit read")]));
         }
@@ -1755,10 +1759,11 @@ impl CodeProvider {
         loaded: &Loaded,
         ctx: &CallContext<'_>,
         aliases: Aliases,
+        beside: BTreeSet<String>,
     ) -> Result<Arc<Index>, HostError> {
         let cached = loaded.index.lock().unwrap_or_else(PoisonError::into_inner).clone();
         if let Some(index) = cached {
-            if index.aliases == aliases && self.probes_match(&index, ctx)? {
+            if index.aliases == aliases && index.beside == beside && self.probes_match(&index, ctx)? {
                 return Ok(index);
             }
         }
@@ -1766,7 +1771,8 @@ impl CodeProvider {
         let mut probes = BTreeMap::new();
         let mut probe = |path: &str| *probes.entry(path.to_owned()).or_insert_with(|| self.probe(path));
         let mut dirs: HashMap<String, DirNames> = HashMap::new();
-        for file in loaded.graph.files.iter().filter(|f| is_script(f)) {
+        let scripts = || loaded.graph.files.iter().chain(&beside).filter(|f| is_script(f));
+        for file in scripts() {
             let names: Vec<Vec<String>> =
                 file_names(file, &aliases.suffixes, false).into_iter().filter(|n| !n.is_empty()).collect();
             if !names.is_empty() {
@@ -1779,7 +1785,7 @@ impl CodeProvider {
         let mut resolved: HashMap<(String, String), Resolution> = HashMap::new();
         let mut index = Index::default();
         let mut transient = false;
-        for file in loaded.graph.files.iter().filter(|f| is_script(f)) {
+        for file in scripts() {
             due(ctx)?;
             let source = self.source(loaded, ctx, file)?;
             transient |= source.transient;
@@ -1853,6 +1859,7 @@ impl CodeProvider {
         index.resolved = resolved;
         index.look_up();
         index.aliases = aliases;
+        index.beside = beside;
         index.unresolved_paths.sort();
         index.unresolved_paths.dedup();
         for (n, (_, spec, _)) in index.unresolved_paths.iter().enumerate() {
@@ -2630,14 +2637,8 @@ impl ToolProvider for CodeProvider {
         Ok(())
     }
 
-    /// The graph is a file read like any other: over `budget.max_file_kb` it is refused.
     fn budget(&self, _tool: &ToolEntry, _args: &Value) -> Result<(), HostError> {
-        match fs::metadata(self.sandbox.root().join(&self.graph_path)) {
-            Ok(meta) if meta.is_file() && meta.len() > self.limit.bytes() => {
-                Err(self.too_big(&self.graph_path, meta.len()))
-            }
-            _ => Ok(()),
-        }
+        Ok(())
     }
 
     fn log_args(&self, tool: &ToolEntry, args: &Value) -> Value {
@@ -2682,8 +2683,8 @@ impl CodeProvider {
         loaded: &Arc<Loaded>,
         ctx: &CallContext<'_>,
     ) -> Result<Value, HostError> {
-        let Observed { coverage, aliases } = self.check_fresh(loaded, ctx)?;
-        let index = self.index(loaded, ctx, aliases)?;
+        let Observed { coverage, aliases, beside } = self.check_fresh(loaded, ctx)?;
+        let index = self.index(loaded, ctx, aliases, beside)?;
         match spec.function {
             "code.exports" => self.exports(
                 loaded,

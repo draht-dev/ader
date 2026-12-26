@@ -1,17 +1,80 @@
-# Code graph freshness
+# Code graph: `tools.code.*`
 
-Each `tools.code.*` call checks for added, missing or changed sources. A newer source still
-matches the graph if its contents match the hash saved in `.ader/code-seen.json`. On
-`graph_stale`, run `draht-tools kg build`. If it leaves the graph untouched, follow the hint
-to touch the graph file. Updating `KG_REPORT.md` alone has no effect.
+When a project has a code graph, scripts get three functions for questions that otherwise take a loop of text
+searches. Without a graph the functions do not exist, and the prompt is the same as without the feature.
 
-Ader reads current configs and ignore rules on each call. It rebuilds the import index when
-a setting affects resolution or a path the resolver checked appears, disappears or changes kind.
+ader reads the graph and never builds it. Run `draht-tools kg build` in the project root, or let a script do it with
+`exec` if `draht-tools` is in `allow.exec`. The graph is `.planning/codebase/graph.json`; `[code] graph = "path"` in
+`ader.toml` names another file ([config.md](config.md)). It has to be inside `allow.read`.
 
-`unreferenced` means the graph found no reference. Verify before deleting.
+## The functions
 
-- Ader may miss files that Git ignores, including importers added with `git add -f` until
-  the next build. A listed importer that Git starts ignoring can still count as a user.
-- Other gaps include path aliases, symlinked or workspace packages, package entry points,
-  unreadable or package `extends`, suffixed declarations with `.d` specifiers, nonliteral
-  imports, some JSDoc imports, Vue or Svelte files, and code outside `allow.read`.
+| Call | Answer |
+| --- | --- |
+| `code.exports({ unreferenced?, file? })` | The exports of the TypeScript and JavaScript files, each with a `status`: `used`, `unreferenced` or `uncertain`. `unreferenced: true` keeps the unreferenced ones, `false` the used ones. `file` is one file or a directory. |
+| `code.references({ symbol })` | Every import, call, instantiation, subclass and re-export of one symbol, through barrel files. `incomplete: ["repeated_calls"]` means that a function may call it more often than listed: the graph keeps one call per calling function. |
+| `code.importers({ file })` | The files that import, re-export or `import()` one file. |
+
+A symbol is always `file:name`, for example `src/a.ts:parse`. A bare name is an error whose hint lists the addresses of
+that name.
+
+Only files inside `allow.read` exist for these functions. No answer, hint or error names another one.
+
+## `unreferenced` is evidence, not proof
+
+It says that no reference was found in the graph and in the sources that ader parsed. Search for the name before you
+delete anything. These uses are not seen:
+
+- path aliases (`paths` in `tsconfig.json`), symlinked or workspace packages, a package's `main` or `exports`;
+- `require` and `import()` with an argument that is not a string literal, and some JSDoc imports;
+- Vue, Svelte and Astro files, and exports that a framework calls by their name;
+- files that Git ignores, including one added with `git add -f` until the next build, and files outside `allow.read`;
+- a `tsconfig.json` that extends a package or an unreadable file, and `.d` specifiers of declarations with a suffix.
+
+An export is `uncertain` instead when ader can tell that it does not know. `uncertain` in the answer lists the files
+with their reasons:
+
+| Reason | Meaning |
+| --- | --- |
+| `dynamic_import`, `namespace_import` | A file takes the module as a whole: `import()`, `require`, `import * as`. |
+| `unresolved_import`, `ambiguous_import` | A file imports a package, alias or path that may be this file. |
+| `importer_unparsed` | A file that may import this one could not be parsed. |
+| `graph_edge` | The graph links the two files, and no statement in the source explains why. |
+| `name_mentioned` | The name appears in a file that may reach this one. `at` is the first place. |
+| `coverage_incomplete` | Some script files were not read, see `coverage`. |
+| `parse_error`, `unparsed_exports` | This file cannot be parsed, or it has exports whose names cannot be told. |
+
+`coverage` is `{ complete: true }`, or it counts the script files that were not read: `unreadable_files` are outside
+`allow.read`, `unindexed_files` have more than 2,000,000 characters or come after the first 20,000 files.
+`skipped` counts CommonJS files and other languages, for which there is no `status`.
+
+## When the graph is out of date
+
+Every call checks the project against the graph. A source that was added, removed or changed since the build is a
+`graph_stale` error that names the files. Run `draht-tools kg build` again. It does not write the graph when nothing in
+it changed; then `touch` the graph file, as the hint says.
+
+Content decides, not the time alone. ader keeps a hash of each source it read in `.ader/code-seen.json`, so a `git
+commit`, `touch`, `chmod` or a switch to another branch and back is no change. A source that ader had not read before
+it was touched counts as changed.
+
+Settings that decide how imports resolve (`package.json`, `tsconfig.json`, `jsconfig.json`, ignore files) are read on
+each call and need no new graph.
+
+## Limits
+
+ader reads a graph of at most 256 MiB and sources of at most 8,000,000 bytes. `budget.max_file_kb` does not apply: it
+limits what a script may read, and these files go to ader alone. The first call of a task reads the whole project.
+Measured with 4,411 sources and a graph of 80 MB: 4 seconds and 224 MiB of memory for the first call, 0.1 seconds for the
+next.
+
+An answer is never cut. If it does not fit into `hooks.truncate_kb`, the call fails and the hint says how to ask for less.
+
+The parser runs in a process of its own, without environment variables. A file that crashes it is reported as
+`parse_error`, and the others are still answered. The process ends with the call, at the deadline and on Ctrl+C.
+
+## Errors
+
+A `CodeError` has a `code` and a `hint`: `graph_missing`, `graph_stale`, `graph_invalid`, `unknown_file`,
+`unknown_symbol`, `bad_symbol`, `ambiguous_symbol` (several declarations have that name), `unsupported` (not TypeScript or
+JavaScript), `source_unreadable`, `config_chain_too_large`, `parser_failed`, `parser_unavailable`.

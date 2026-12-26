@@ -615,35 +615,36 @@ fn f11_the_limit_applies_to_the_redacted_result() {
     assert!(!audit.contains(SECRET));
 }
 
+/// The graph of a middle-sized project is larger than what a script may read at once.
 #[test]
-fn f12_the_graph_read_is_held_to_max_file_kb() {
-    let dir = project("review");
-    let h = host(dir.path(), |c| c.budget.max_file_kb = 1);
-    let err = call(&h, "code.exports", json!({})).unwrap_err();
-    assert_eq!(err.name, "Violation", "{err:?}");
-    assert_eq!(err.fields["rule"], "budget.max_file_kb");
-    let err = call(&h, "code.importers", json!({ "file": "public/ok.ts" })).unwrap_err();
-    assert_eq!(err.fields["rule"], "budget.max_file_kb");
-    let audit = fs::read_to_string(dir.path().join(".ader/audit.jsonl")).unwrap();
-    assert!(audit.contains("\"outcome\":\"violation\""), "{audit}");
-}
-
-#[test]
-fn f12_an_oversized_source_is_a_budget_violation_not_source_unreadable() {
+fn f12_the_read_limit_of_scripts_does_not_hold_for_what_ader_reads_itself() {
     let dir = project("review");
     let source = dir.path().join("f3/lib.ts");
     let padding = format!("// {}\n", "x".repeat(60 * 1024));
-    fs::write(
-        &source,
-        format!("{padding}export function alpha() {{ return 1 }}\nexport function beta() {{ return 2 }}\n"),
-    )
-    .unwrap();
+    let text = fs::read_to_string(&source).unwrap();
+    fs::write(&source, format!("{text}{padding}")).unwrap();
     set_mtime(&source, SystemTime::now() - Duration::from_secs(60));
-    let graph_kb = fs::metadata(dir.path().join(DEFAULT_CODE_GRAPH)).unwrap().len().div_ceil(1024);
-    let h = host(dir.path(), |c| c.budget.max_file_kb = graph_kb + 1);
-    let err = call(&h, "code.exports", json!({ "file": "f3/lib.ts" })).unwrap_err();
-    assert_eq!(err.name, "Violation", "{err:?}");
+    let wide = call(&host(dir.path(), |_| {}), "code.exports", json!({})).unwrap();
+    let h = host(dir.path(), |c| c.budget.max_file_kb = 1);
+    assert_eq!(call(&h, "code.exports", json!({})).unwrap(), wide);
+    let err = call(&h, "fs.read", json!({ "path": "f3/lib.ts" })).unwrap_err();
     assert_eq!(err.fields["rule"], "budget.max_file_kb");
+}
+
+/// More than any file that kg indexes.
+#[test]
+fn f12_a_graph_or_source_over_its_own_limit_is_a_typed_error() {
+    let dir = project("review");
+    let source = File::options().append(true).open(dir.path().join("f3/lib.ts")).unwrap();
+    source.set_len(8_000_001).unwrap();
+    source.set_modified(SystemTime::now() - Duration::from_secs(60)).unwrap();
+    let h = host(dir.path(), |_| {});
+    let err = call(&h, "code.exports", json!({})).unwrap_err();
+    assert_eq!(code_of(&err), "source_unreadable", "{err:?}");
+    let graph = File::options().append(true).open(dir.path().join(DEFAULT_CODE_GRAPH)).unwrap();
+    graph.set_len((256 << 20) + 1).unwrap();
+    let err = call(&h, "code.exports", json!({})).unwrap_err();
+    assert_eq!(code_of(&err), "graph_invalid", "{err:?}");
 }
 
 // Non-blocking notes

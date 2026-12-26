@@ -2419,7 +2419,6 @@ fn code_project(dir: &Path, files: &[(&str, String)]) {
     fs::write(&graph, json!({ "nodes": nodes, "edges": edges }).to_string()).unwrap();
     let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
     fs::File::options().write(true).open(&graph).unwrap().set_modified(later).unwrap();
-    fs::write(dir.join("ader.toml"), "[budget]\nmax_file_kb = 16384\n").unwrap();
 }
 
 /// The `exports` of `tools.code.exports` as the binary's script sees them.
@@ -2444,7 +2443,7 @@ fn code_exports_run_the_parser_in_a_worker_of_the_binary() {
 #[test]
 fn a_file_no_stack_can_parse_is_a_parse_error_and_the_binary_goes_on() {
     let dir = tempfile::tempdir().unwrap();
-    let levels = 1_500_000;
+    let levels = 1_300_000;
     // Each `[` has a `)` in a string beside it, so the bytes show no nesting at all.
     let deep = format!("export const x = {}1{}\n", "[\")\",".repeat(levels), "]".repeat(levels));
     code_project(dir.path(), &[("a.ts", "export const value = 1\n".into()), ("deep.ts", deep)]);

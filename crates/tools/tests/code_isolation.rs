@@ -58,13 +58,7 @@ fn small_files(count: usize) -> Vec<(String, String)> {
 }
 
 fn host(dir: &Path, helper: &str) -> (Arc<ToolHost>, Arc<CodeProvider>) {
-    host_with_budget(dir, helper, 64 * 1024)
-}
-
-/// [`host`] with `budget.max_file_kb` of `kb`.
-fn host_with_budget(dir: &Path, helper: &str, kb: u64) -> (Arc<ToolHost>, Arc<CodeProvider>) {
     let mut config = Config::default();
-    config.budget.max_file_kb = kb;
     config.hooks.truncate_kb = 64 * 1024;
     let catalog = catalog_with_code(dir, &config).unwrap();
     let provider = Arc::new(CodeProvider::new(dir, &config).unwrap().with_parse_helper(helper.into()));
@@ -136,7 +130,7 @@ fn hidden_nesting(levels: usize) -> String {
 #[test]
 fn r6_a_file_nested_beyond_any_stack_is_a_parse_error_and_ader_survives() {
     let mut files = small_files(3);
-    files.push(("deep.ts".to_owned(), hidden_nesting(1_500_000)));
+    files.push(("deep.ts".to_owned(), hidden_nesting(1_300_000)));
     let dir = project(&files);
     let (host, _) = host(dir.path(), WORKER);
     let result = call_in(&host, 120).unwrap();
@@ -1488,12 +1482,12 @@ fn r15_a_package_name_that_cannot_be_read_or_spelled_is_any_name() {
     fs::write(dir.path().join("b.ts"), caller("import x from '@pkg/lib/feature'")).unwrap();
     let (host, _) = self::host(dir.path(), WORKER);
     assert_eq!(status_of(&call_in(&host, 60).unwrap(), "a.ts:value"), json!("uncertain"));
-    // A manifest of 8 KiB under a budget of 4 KiB cannot be read: it may name the project by anything.
+    // A manifest of more than ader reads: it may name the project by anything.
     let dir = named(&[("a.ts", "value"), ("b.ts", "other")]);
-    let manifest = format!("{{ \"name\": \"@pkg/lib\", \"pad\": \"{}\" }}", "x".repeat(8 * 1024));
+    let manifest = format!("{{ \"name\": \"@pkg/lib\", \"pad\": \"{}\" }}", "x".repeat(8_000_000));
     fs::write(dir.path().join("package.json"), manifest).unwrap();
     fs::write(dir.path().join("b.ts"), caller("import x from '@pkg/lib/feature'")).unwrap();
-    let (host, _) = host_with_budget(dir.path(), WORKER, 4);
+    let (host, _) = self::host(dir.path(), WORKER);
     let result = call_in(&host, 60).unwrap();
     assert_eq!(status_of(&result, "a.ts:value"), json!("uncertain"), "{result}");
     // A manifest that is readable and names nothing the failed file spells leaves the export alone.
