@@ -227,18 +227,29 @@ points and failures are the change in failed scripts per run. Tokens and turns s
 `100 × (sum of B task means / sum of A task means − 1)` percent. Individual task rows
 show absolute mean differences for all four metrics.
 
-Start with **three repeats** per task. In the 13-task synthetic test, B saved 10%, 5% and
-0% across the three repeats. Every task's 95% interval included zero, but the overall
-token and turn intervals were −6.28% to −3.72% (2.56 percentage points wide). At nine
-runs per task with the same pattern, the width fell to 1.45 points. Increase repeats if the
-interval is too wide for the change you care about. Live results can vary more.
+Start with **three repeats** per task and add more for small changes. In the archived M1 runs the
+tokens of a task varied by 24% between repeats with Haiku and by 16% to 18% with Sonnet. A simulation
+with 13 tasks at those spreads gives the share of comparisons whose overall token row shows a change
+that is really there:
 
-The command pairs rows by task and repeat, includes failures and rejects duplicate or
-unmatched repeats. Each of 10,000 fixed-seed draws resamples pairs with replacement
-within each task, using the same pairs for all metrics. A 95% percentile interval
-containing zero gives “no difference shown”. With only one pair per task there is no
-interval. A missing count makes that metric `-`, as does a zero denominator in the
-estimate or any draw.
+| spread between repeats | repeats | real change of 10% | real change of 20% |
+|---|---|---|---|
+| 24% (Haiku) | 3 | 33% | 90% |
+| 24% (Haiku) | 5 | 58% | 100% |
+| 24% (Haiku) | 9 | 85% | 100% |
+| 17% (Sonnet) | 3 | 57% | 100% |
+| 17% (Sonnet) | 5 | 86% | 100% |
+| 17% (Sonnet) | 9 | 99% | 100% |
+
+So "no difference shown" with three repeats does not mean that a change of 10% is ruled out. The
+interval says what is: compare its ends with the change you care about.
+
+The command pairs rows by task and repeat, includes failures and rejects duplicate or unmatched
+repeats. The interval is a 95% paired t interval. Only the spread between repeats of the same task
+counts as noise. Between two identical variants about one interval in twenty leaves out zero, in the
+overall row as in a task row (`lib/test-compare.mjs` checks this). Among 13 task rows one or two
+differences are therefore expected by chance. With only one pair per task there is no interval. A
+missing count makes that metric `-`, as does a relative change from zero.
 
 ### Harder tasks
 
