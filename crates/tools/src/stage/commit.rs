@@ -7,11 +7,8 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use super::conflict::{id, is_gone, rename_new, Check, Id, Place, Theirs};
-use super::Change;
+use super::{Change, ALL_MODE};
 use crate::seen::{lock, open_parent};
-
-/// Every mode bit, for what is put back after a failure: set-id and sticky bits included.
-const ALL_MODE: u32 = 0o7777;
 
 /// One step. `dir` is the directory it was made in, whatever its path leads to later.
 enum Undo {
@@ -97,6 +94,18 @@ impl<'a> Commit<'a> {
             Err(e) => return Err(e),
         };
         Err(self.taken((path.to_owned(), what.into())))
+    }
+
+    /// Sets the final mode of the directory that was `placed` at `path`. If somebody else has given it another one,
+    /// replaced or removed it by now, that is as good as a change after the commit.
+    pub fn finish(&mut self, path: &Path, placed: &Metadata, mode: u32) -> io::Result<()> {
+        match fs::symlink_metadata(path) {
+            Ok(live) if (id(&live), live.mode()) == (id(placed), placed.mode()) => {
+                self.chmod(path, placed, mode)
+            }
+            Err(e) if !is_gone(&e) => Err(e),
+            _ => Ok(()),
+        }
     }
 
     /// Makes `change`: what is there goes to `aside`, and what was prepared at `new` takes its place. Undone, it goes
