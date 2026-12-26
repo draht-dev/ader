@@ -196,7 +196,14 @@ fn send(req: &FetchReq, net: &Net, ctx: &CallContext<'_>, line: &mut Record) -> 
         NetError::Stopped => over(ctx, &at),
     };
     check(net, req)?;
-    let addresses = net.resolve(host, *port, &stopped).map_err(failed)?;
+    line.sent = req.body.as_ref().map_or(0, |b| b.len() as u64);
+    let addresses = net.resolve(host, *port, &stopped).map_err(|e| {
+        if matches!(e, NetError::Refused(_)) {
+            // Nothing was to go there.
+            line.sent = 0;
+        }
+        failed(e)
+    })?;
 
     let mut request = Request::builder().method(req.method.clone()).uri(req.target.to_string());
     if let Some(headers) = request.headers_mut() {
@@ -209,7 +216,6 @@ fn send(req: &FetchReq, net: &Net, ctx: &CallContext<'_>, line: &mut Record) -> 
         None if matches!(req.method, Method::POST | Method::PUT | Method::PATCH) => Some(String::new()),
         None => None,
     };
-    line.sent = body.as_ref().map_or(0, |b| b.len() as u64);
     let agent = agent(addresses, ctx.deadline);
     let worker = agent.clone();
     let seen = Arc::new(Seen::default());
@@ -444,4 +450,35 @@ fn agent(addresses: Vec<SocketAddr>, deadline: Instant) -> Agent {
         .build();
     let connector = ().chain(TcpConnector::default()).chain(RustlsConnector::default());
     Agent::with_parts(config, connector, Checked(addresses))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    use ader_config::NetRule;
+    use ader_hooks::Redactor;
+
+    use super::*;
+    use crate::net_lookup::Lookups;
+
+    /// The size of a body that did not get as far as a connection, and none for a host that is refused.
+    #[test]
+    fn a_failed_lookup_is_logged_with_the_size_of_the_body() {
+        static UNKNOWN: Lookups = Lookups::new(|_, _| Err(io::Error::other("no such name")));
+        static PRIVATE: Lookups = Lookups::new(|_, port| Ok(vec![SocketAddr::from(([10, 0, 0, 1], port))]));
+        for (lookups, name, sent) in [(&UNKNOWN, "Error", 5), (&PRIVATE, "Violation", 0)] {
+            let net = Net::new(&[NetRule::parse("api.example.com").unwrap()], Redactor::default())
+                .with_lookups(lookups);
+            let args = json!({ "url": "http://api.example.com/", "method": "POST", "body": "hello" });
+            let req = policy(&net, &args).unwrap();
+            let mut line = Record::new("net.fetch", "POST", &req.target.host, req.target.port);
+            let cancel = AtomicBool::new(false);
+            let ctx = CallContext::new(Instant::now() + Duration::from_secs(5), &cancel);
+            let e = send(&req, &net, &ctx, &mut line).err().unwrap();
+            assert_eq!((e.name.as_str(), line.sent), (name, sent), "{e:?}");
+        }
+    }
 }
