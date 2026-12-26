@@ -216,7 +216,7 @@ kill $MOCK 2>/dev/null; wait $MOCK 2>/dev/null; MOCK=
 
 # The credentials never touch the disk, whatever happens to the launcher: they travel through a pipe. A private TMPDIR and working
 # directory, and a key nothing else uses, so any file with it would be found.
-DISKKEY=sk-dummy-disk-0123456789
+DISKKEY="sk-dummy-$(node -p 'require("node:crypto").randomUUID()')" || exit 1
 mkdir -p "$T/disk/tmp" "$T/disk/cwd" "$T/disk/slow"
 printf '#!/bin/sh\necho $$ > "%s"\nexec sleep 30\n' "$T/disk/slow.pid" > "$T/disk/slow/timeout"; chmod +x "$T/disk/slow/timeout"
 disk_run() { # $1 case; runs agent_run with a private TMPDIR, prints the exit status
@@ -271,17 +271,31 @@ rm -f "$T/disk/started"
 check "disk: the launcher is killed before the helper started" "$(disk_run killed 2>/dev/null)" killed
 check "disk: no file anywhere under the private tmp and working directories" "$(find "$T/disk/tmp" "$T/disk/cwd" -type f | wc -l | tr -d ' ')" 0
 check "disk: the key is in no file of the selftest's directory outside the mock's request log" "$(grep -rlF "$DISKKEY" "$T" 2>/dev/null | wc -l | tr -d ' ')" 0
-# While the program runs, only the program itself has the key: no other process has it in argv or environ.
-printf '%s\n' "$DISKKEY" > "$T/disk/keyfile"
-( cd "$T/disk/cwd" && . "$KIT/lib/provider-env.sh" && KIT_SECRETS=("OPENAI_API_KEY=$DISKKEY"); clean_env_args; agent_env_args openai/x; agent_run_env 30 sh -c 'exec sleep 3' ) & HOLD=$!
-sleep 1
-check "disk: while a draht-style program runs the key is in the environ of exactly one process (the program) and in no argv" "$(grep -alF -f "$T/disk/keyfile" /proc/[0-9]*/environ 2>/dev/null | wc -l | tr -d ' ')/$(grep -alF -f "$T/disk/keyfile" /proc/[0-9]*/cmdline 2>/dev/null | wc -l | tr -d ' ')" "1/0"
-wait "$HOLD"
-# ader's own start (fd mode): the key is in no environ and no argv at all, only in the pipe the program reads.
-( cd "$T/disk/cwd" && . "$KIT/lib/provider-env.sh" && KIT_SECRETS=("OPENAI_API_KEY=$DISKKEY"); clean_env_args; agent_env_args openai/x; agent_run 30 sh -c 'exec sleep 3' ) & HOLD=$!
-sleep 1
-check "disk: while ader runs the key is in no environ and no argv of any process" "$(grep -alF -f "$T/disk/keyfile" /proc/[0-9]*/environ 2>/dev/null | wc -l | tr -d ' ')/$(grep -alF -f "$T/disk/keyfile" /proc/[0-9]*/cmdline 2>/dev/null | wc -l | tr -d ' ')" "0/0"
-wait "$HOLD"
+# The fixture reports its PID after exec and blocks until the scan releases it. Match that
+# exact process for draht, and no process for fd mode. Concurrent suites have distinct keys.
+check_process() {
+  local launcher=$1 expected=$2 key pid child seen args
+  key="sk-dummy-$(node -p 'require("node:crypto").randomUUID()')" || exit 1
+  coproc HOLD {
+    cd "$T/disk/cwd" || exit 1
+    KIT_SECRETS=("OPENAI_API_KEY=$key")
+    clean_env_args; agent_env_args openai/x
+    "$launcher" 60 bash -c 'echo "$$"; read -r release'
+  }
+  child=$HOLD_PID
+  if read -r -t 30 -u "${HOLD[0]}" pid && [[ $pid =~ ^[0-9]+$ ]]; then
+    [ "$expected" = program ] && expected="/proc/$pid/environ"
+    seen=$(grep -alF -f <(printf '%s\n' "$key") /proc/[0-9]*/environ 2>/dev/null)
+    args=$(grep -alF -f <(printf '%s\n' "$key") /proc/[0-9]*/cmdline 2>/dev/null)
+    check "disk: $launcher credential in the expected environment only, never in argv" "$seen/$args" "$expected/"
+    printf 'release\n' >&"${HOLD[1]}"
+  else
+    echo "BAD  $launcher fixture did not report readiness"; bad=1
+  fi
+  wait "$child"; check "disk: $launcher fixture stayed alive through the scan" "$?" 0
+}
+check_process agent_run_env program
+check_process agent_run ""
 
 # The global config reaches ader: ADER_CONFIG_HOME and XDG_CONFIG_HOME. A global file with allow.exec = [] and a small token budget
 # is looser in the project's ader.toml (run.sh writes allow.exec and budget.tokens there), so ader exits 2 and sends no request.
