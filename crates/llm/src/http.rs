@@ -91,6 +91,24 @@ pub(crate) struct Call {
     pub(crate) url: String,
     pub(crate) headers: Vec<(&'static str, String)>,
     pub(crate) body: Vec<u8>,
+    pub(crate) provider: &'static str,
+    /// The variable the base URL comes from, if it is not the provider's own.
+    pub(crate) base_var: Option<&'static str>,
+}
+
+impl Call {
+    /// Where the request goes, for error texts. Never a path, a query or user info: they can hold a credential.
+    fn place(&self) -> String {
+        let mut place = format!("{} at {}", self.provider, safe_url(&self.url));
+        if let Some(var) = self.base_var {
+            place.push_str(&format!(" ({var})"));
+        }
+        let direct = |proxy: &Proxy| self.url.parse().is_ok_and(|uri| proxy.is_no_proxy(&uri));
+        if let Some(proxy) = self.agent.config().proxy().filter(|proxy| !direct(proxy)) {
+            place.push_str(&format!(" through the proxy {}:{}", proxy.host(), proxy.port()));
+        }
+        place
+    }
 }
 
 pub(crate) struct Head {
@@ -98,6 +116,8 @@ pub(crate) struct Head {
     pub(crate) retry_after: Option<Duration>,
     /// The Content-Type is `application/json` or `+json`.
     pub(crate) json_type: bool,
+    /// The Content-Type as the server wrote it, if it is well formed and not `text/event-stream`.
+    pub(crate) other_type: Option<String>,
 }
 
 enum Item {
@@ -227,13 +247,17 @@ impl Read for ClaimedBody<'_> {
 pub(crate) struct Chunks {
     rx: Receiver<Item>,
     claim: Claim,
+    /// See [`Call::place`].
+    place: String,
+    /// See [`Head::other_type`].
+    other_type: Option<String>,
 }
 
 impl Chunks {
     /// Sends the request and returns the body of a successful response. An HTTP error status
     /// becomes a [`Failure`] through `classify` (status, raw body, retry-after).
     pub(crate) fn open(call: Call, cancel: &AtomicBool, classify: &Classify) -> Result<Self, Failure> {
-        let chunks = Self::spawn(call)?;
+        let mut chunks = Self::spawn(call)?;
         let head = match chunks.head(cancel) {
             Err(LlmError::Cancelled) if chunks.claim.take() => {
                 return Err(Failure { error: LlmError::Cancelled, retry_after: None, unsent: true });
@@ -245,6 +269,7 @@ impl Chunks {
             head => head?,
         };
         if head.status < 300 {
+            chunks.other_type = head.other_type;
             return Ok(chunks);
         }
         let mut raw = Vec::new();
@@ -279,6 +304,8 @@ impl Chunks {
         let (tx, rx) = mpsc::sync_channel(4);
         let claim = Claim::default();
         let claimed = claim.clone();
+        let place = call.place();
+        let to = place.clone();
         thread::Builder::new()
             .name("ader-llm-request".into())
             .spawn(move || {
@@ -292,7 +319,7 @@ impl Chunks {
                 let resp = match req.send(SendBody::from_reader(&mut body)) {
                     Ok(resp) => resp,
                     Err(e) => {
-                        let _ = tx.send(Item::Head(Err(LlmError::Network(e.to_string()))));
+                        let _ = tx.send(Item::Head(Err(LlmError::Network(format!("{to}: {e}")))));
                         return;
                     }
                 };
@@ -301,13 +328,23 @@ impl Chunks {
                     .get("retry-after")
                     .and_then(|v| v.to_str().ok())
                     .and_then(parse_retry_after);
-                let json_type = resp
+                let content_type = resp
                     .headers()
                     .get("content-type")
                     .and_then(|v| v.to_str().ok())
-                    .map(|v| v.split(';').next().unwrap_or_default().trim().to_ascii_lowercase())
+                    .map(|v| v.split(';').next().unwrap_or_default().trim().to_owned());
+                let json_type = content_type
+                    .as_ref()
+                    .map(|t| t.to_ascii_lowercase())
                     .is_some_and(|t| t == "application/json" || t.ends_with("+json"));
-                let head = Head { status: resp.status().as_u16(), retry_after, json_type };
+                // As it was written, so that a secret in it is still recognized and masked.
+                let other_type = content_type.filter(|t| {
+                    let plain = |c: char| c.is_ascii_alphanumeric() || "/+-._".contains(c);
+                    (1..=64).contains(&t.len())
+                        && t.chars().all(plain)
+                        && !t.eq_ignore_ascii_case("text/event-stream")
+                });
+                let head = Head { status: resp.status().as_u16(), retry_after, json_type, other_type };
                 if tx.send(Item::Head(Ok(head))).is_err() {
                     return;
                 }
@@ -328,7 +365,24 @@ impl Chunks {
                 }
             })
             .map_err(|e| LlmError::Network(format!("cannot start request thread: {e}")))?;
-        Ok(Self { rx, claim })
+        Ok(Self { rx, claim, place, other_type: None })
+    }
+
+    /// An answer that cannot be read as a stream and does not say it is one comes from something else than the API.
+    pub(crate) fn explain(&self, e: LlmError) -> LlmError {
+        match (&self.other_type, e.kind()) {
+            (Some(kind), LlmError::Stream(_)) => e.redact(&|m| {
+                format!(
+                    "{}: the answer is {kind} and no event stream, so this is probably not the address of the API ({m})",
+                    self.place
+                )
+            }),
+            _ => e,
+        }
+    }
+
+    fn broken(&self, e: &std::io::Error) -> LlmError {
+        LlmError::Stream(format!("{}: read failed: {e}", self.place))
     }
 
     fn recv(&self, cancel: &AtomicBool) -> Result<Item, LlmError> {
@@ -379,7 +433,7 @@ impl Chunks {
             match self.rx.recv_timeout(left.min(CANCEL_POLL)) {
                 Ok(Item::Chunk(Ok(c))) if c.is_empty() => return Ok(Wait::End),
                 Ok(Item::Chunk(Ok(c))) => return Ok(Wait::Bytes(c)),
-                Ok(Item::Chunk(Err(e))) => return Err(LlmError::Stream(format!("read failed: {e}"))),
+                Ok(Item::Chunk(Err(e))) => return Err(self.broken(&e)),
                 Ok(Item::Head(_)) => return Err(LlmError::Stream("a second response head".into())),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
@@ -402,7 +456,7 @@ impl Chunks {
         match self.recv(cancel)? {
             Item::Chunk(Ok(c)) if c.is_empty() => Ok(None),
             Item::Chunk(Ok(c)) => Ok(Some(c)),
-            Item::Chunk(Err(e)) => Err(LlmError::Stream(format!("read failed: {e}"))),
+            Item::Chunk(Err(e)) => Err(self.broken(&e)),
             Item::Head(_) => Err(LlmError::Stream("a second response head".into())),
         }
     }

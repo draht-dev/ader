@@ -6,6 +6,7 @@ mod common;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::thread;
 
@@ -15,6 +16,9 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 
 const KEY: &str = "sk-test-key-123456";
+/// Parts of a base URL and of a proxy URL that can be credentials.
+const PATH_SECRET: &str = "tenant-9f3a77c1e5";
+const PROXY_SECRET: &str = "hunter2-hunter2";
 
 /// Status, headers and body.
 type Reply = (u16, &'static str, String);
@@ -167,5 +171,48 @@ fn a_program_that_ader_stopped_has_no_code_and_a_signal_counts_from_128() {
         let codes = ["kill -9 $$", "kill -TERM $$", "exit 3"].map(|s| run(s, 20)["code"].clone());
         assert_eq!(codes, [json!(137), json!(143), json!(3)], "{backend:?}");
     }
+}
+
+/// Everything a run wrote: both streams and the session log.
+fn written(dir: &Path, out: &Output) -> String {
+    let mut all = stderr(out) + &String::from_utf8_lossy(&out.stdout);
+    for file in fs::read_dir(dir.join(".ader/sessions")).into_iter().flatten().flatten() {
+        all += &fs::read_to_string(file.path()).unwrap();
+    }
+    all
+}
+
+#[test]
+fn a_network_error_names_provider_address_variable_and_proxy_and_nothing_secret() {
+    let page = || (200, "content-type: text/html; charset=utf-8", "<p>please log in</p>".to_owned());
+    let run = |base: (&str, &str), model: &str, proxy: Option<&str>| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = vec![("ANTHROPIC_API_KEY", KEY), ("OPENROUTER_API_KEY", KEY), base];
+        env.extend(proxy.map(|url| ("HTTP_PROXY", url)));
+        let out = ader(&dir, &env, &["--mode", "json", "-p", "t", "--model", model]);
+        assert_eq!(out.status.code(), Some(1));
+        let all = written(dir.path(), &out);
+        for secret in [KEY, PATH_SECRET, PROXY_SECRET, "proxy-user"] {
+            assert!(!all.contains(secret), "{secret}: {all}");
+        }
+        events(&out, "error")[0]["message"].as_str().unwrap().to_owned()
+    };
+    for (var, model, provider) in [
+        ("ANTHROPIC_BASE_URL", "anthropic/m", "anthropic"),
+        ("OPENROUTER_BASE_URL", "openrouter/a/m", "openrouter"),
+        ("OPENAI_COMPAT_BASE_URL", "openai-compat/m", "openai-compat"),
+    ] {
+        let e = run((var, &format!("http://127.0.0.1:1/{PATH_SECRET}/v1")), model, None);
+        assert_names(&e, &[provider, "http://127.0.0.1:1", var]);
+        assert!(!e.contains("proxy"), "{e}");
+
+        let url = mock(vec![page()]);
+        let e = run((var, &format!("{url}/{PATH_SECRET}")), model, None);
+        assert_names(&e, &[provider, &url, var, "text/html"]);
+    }
+    let proxy = format!("http://proxy-user:{PROXY_SECRET}@127.0.0.1:2/{PATH_SECRET}");
+    let base = ("ANTHROPIC_BASE_URL", "http://127.0.0.1:1");
+    let e = run(base, "anthropic/m", Some(&proxy));
+    assert_names(&e, &["proxy", "127.0.0.1:2", "http://127.0.0.1:1"]);
 }
 

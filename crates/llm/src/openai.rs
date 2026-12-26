@@ -143,12 +143,24 @@ impl OpenAi {
         if let Some(key) = &self.key {
             headers.push(("authorization", format!("Bearer {key}")));
         }
-        let call = Call { agent: self.agent.clone(), url: self.url.clone(), headers, body: body.to_vec() };
+        let (provider, var, own) = match self.flavor {
+            OpenAiFlavor::OpenAi => ("openai", "OPENAI_BASE_URL", OPENAI_BASE_URL),
+            OpenAiFlavor::OpenRouter => ("openrouter", "OPENROUTER_BASE_URL", OPENROUTER_BASE_URL),
+            OpenAiFlavor::Compatible => ("openai-compat", "OPENAI_COMPAT_BASE_URL", ""),
+        };
+        let call = Call {
+            agent: self.agent.clone(),
+            url: self.url.clone(),
+            headers,
+            body: body.to_vec(),
+            provider,
+            base_var: (self.url.strip_suffix("/chat/completions") != Some(own)).then_some(var),
+        };
         let secrets = error_secrets(&self.secrets);
         let chunks = Chunks::open(call, cancel, &|status, raw, retry_after, complete, json_type| {
             http_error(status, raw, retry_after, complete, json_type, &secrets)
         })?;
-        read_stream(&chunks, cancel, sink, &self.ids, tool).map_err(Failure::from)
+        read_stream(&chunks, cancel, sink, &self.ids, tool).map_err(|e| chunks.explain(e).into())
     }
 }
 
