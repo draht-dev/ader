@@ -515,13 +515,14 @@ Links themselves are checked at apply. Mounting a link read-only would also cove
 
    | Word | What somebody else did where the program changed something |
    | --- | --- |
-   | `changed` | Wrote or replaced it, or something in a directory the program removed or replaced. |
+   | `changed` | Wrote or replaced it, or something in a directory the program removed or replaced. Or gave it other permissions. |
    | `removed` | Removed it or moved it away. |
    | `replaced` | Put another directory in the place of one above it. The files in it can be old. |
    | `new` | Created something of the same name, or moved it there. |
 
-   There is no conflict if both wrote the same bytes, both removed the same thing, or both put
-   different files into one directory, even a new one.
+   There is no conflict if both wrote the same bytes with the same permissions, both removed the
+   same thing, or both put different files into one directory, even a new one. Permissions of a
+   directory that only somebody else changed stay as they are.
 
    ader checks every place after preparing the new content, before it touches the project. It
    checks again right before each rename, and a conflict found then rolls everything back. For
@@ -529,22 +530,27 @@ Links themselves are checked at apply. Mounting a link read-only would also cove
    ader processes do not replace each other's version unseen. If the filesystem supports it, a
    rename never replaces a file that appears in the last moment.
 
+   ader is stricter with what happens after the program ended. Once the first change is in place
+   it cannot stop halfway, so it then compares only files of up to 1 MiB. And a directory that
+   appears while ader applies the changes is `new`, even if the program created one as well.
+
    `exec` still returns the program's exit code and output, with `discarded_changes`. A
    sandboxed MCP server uses its start time across exchanges. Its answer has no
    `sandbox_hint`, so the message is an error of the call.
 
    **Commit and rollback.** ader moves each original aside into the private directory and
-   records each step in a journal. Any error rolls everything back. What somebody else changed
-   after the program's version was in place stays. The error then names the directory that
-   keeps the original. Only after the whole batch succeeded are the moved-aside originals
-   deleted (failing to do that is reported, see the known limits, and never undoes the commit).
+   records each step in a journal. Any error rolls everything back. If somebody else changed or
+   removed the program's version after it was in place, it stays that way. The error then names
+   the directory that keeps the original. Only after the whole batch succeeded are the
+   moved-aside originals deleted (failing to do that is reported, see the known limits, and
+   never undoes the commit).
    Directory mode changes, including that of a write root itself, are journaled with the complete
    original mode (set-id and sticky bits too) and come around the content: a directory that
    ends up read-only is made so after what is inside it is in place (deepest first), one that
    becomes fully accessible before it. New directories get their mode last. If rolling back itself fails, the
    error says so and names the directory that still holds the originals, which is then kept.
 5. Cancel or a deadline before the commit starts: nothing was changed, the result says so. The
-   clock is looked at while reading the upper directory, while checking, and while preparing
+   clock is looked at while reading the upper directory, while checking and comparing, and while preparing
    (every 16 files, and every 16 MiB of a copied file, which is copied in 1 MiB chunks). Each
    worker checks for cancellation and both deadlines before every `fsync`. A stop leaves
    queued files unsynchronized. The host waits for calls already in progress before cleanup,

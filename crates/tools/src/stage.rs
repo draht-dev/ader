@@ -41,7 +41,7 @@ use rustix::io::Errno;
 use crate::gitconfig::{self, GitPaths};
 use crate::paths::Sandbox;
 use commit::Commit;
-use conflict::{Check, Id, Place, Theirs};
+use conflict::{Check, Place, Theirs};
 
 /// Mode bits that survive: permissions and sticky, never set-id.
 const KEEP_MODE: u32 = 0o1777;
@@ -196,6 +196,11 @@ impl<'a> Ticker<'a> {
         Self { alive, steps: Cell::new(0) }
     }
 
+    /// For the commit, which nothing stops.
+    fn never() -> Self {
+        Self::new(&|| Ok(()))
+    }
+
     fn check(&self) -> Result<(), Stop> {
         (self.alive)()
     }
@@ -211,28 +216,36 @@ impl<'a> Ticker<'a> {
 }
 
 /// Reads the upper directory `upper` of the overlay at `dest`. The overlay's own root is
-/// compared too: its upper directory starts with the mode of the live one, so a difference is
-/// something the program did.
+/// compared too: its upper directory starts with the mode of the live one.
 pub fn collect(
     dest: &Path,
     upper: &Path,
+    before: &Before,
     alive: &dyn Fn() -> Result<(), Stop>,
 ) -> Result<Collected, CollectError> {
     let mut out = Collected::default();
     let ticker = Ticker::new(alive);
-    let top = fs::symlink_metadata(upper)?.mode() & KEEP_MODE;
-    if fs::symlink_metadata(dest).is_ok_and(|m| m.is_dir() && m.mode() & KEEP_MODE != top) {
+    let top = fs::symlink_metadata(upper)?;
+    let live = fs::symlink_metadata(dest).ok().filter(fs::Metadata::is_dir);
+    if let Some(mode) = live.and_then(|live| new_mode(dest, &live, &top, before)) {
         out.changes.push(Change {
             path: dest.to_owned(),
             upper: upper.to_owned(),
-            kind: Kind::Mode(top),
+            kind: Kind::Mode(mode),
             replaces: false,
             inside: false,
         });
     }
-    walk(dest, upper, Path::new(""), false, &mut out, &ticker)?;
+    walk(dest, upper, Path::new(""), false, before, &mut out, &ticker)?;
     out.changes.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
+}
+
+/// The mode that the program gave the directory `dir` of the project. If it left the one from the start, a
+/// difference to the `live` one is somebody else's.
+fn new_mode(dir: &Path, live: &fs::Metadata, upper: &fs::Metadata, before: &Before) -> Option<u32> {
+    let mode = upper.mode() & KEEP_MODE;
+    (live.mode() & KEEP_MODE != mode && before.listed.mode(dir) != Some(mode)).then_some(mode)
 }
 
 fn walk(
@@ -240,6 +253,7 @@ fn walk(
     upper: &Path,
     rel: &Path,
     inside: bool,
+    before: &Before,
     out: &mut Collected,
     ticker: &Ticker<'_>,
 ) -> Result<(), CollectError> {
@@ -274,13 +288,10 @@ fn walk(
                 out.changes.push(change(Kind::Dir, replaces));
             } else if inside {
                 out.changes.push(change(Kind::Dir, false));
-            } else {
-                let mode = meta.mode() & KEEP_MODE;
-                if live.is_some_and(|m| m.mode() & KEEP_MODE != mode) {
-                    out.changes.push(change(Kind::Mode(mode), false));
-                }
+            } else if let Some(mode) = live.and_then(|live| new_mode(&path, &live, &meta, before)) {
+                out.changes.push(change(Kind::Mode(mode), false));
             }
-            walk(dest, upper, &rel, inside || new || replaces, out, ticker)?;
+            walk(dest, upper, &rel, inside || new || replaces, before, out, ticker)?;
         } else if kind.is_file() {
             out.changes.push(change(Kind::File, false));
         } else if kind.is_symlink() {
@@ -577,6 +588,15 @@ impl From<Stop> for PrepareError {
     }
 }
 
+impl From<PrepareError> for io::Error {
+    fn from(e: PrepareError) -> Self {
+        match e {
+            PrepareError::Io(e) | PrepareError::Sync(_, e) => e,
+            PrepareError::Stop(stop) => Self::other(stop.to_string()),
+        }
+    }
+}
+
 /// A write error that only shows up at fsync would otherwise be applied as a truncated file.
 /// Sync the original descriptors (reopening could miss an earlier writeback error) and join
 /// every worker before returning, even on failure. Only calls already in progress may finish
@@ -742,6 +762,11 @@ fn depth(path: &Path) -> usize {
     path.components().count()
 }
 
+/// Says in the error where it happened.
+fn at<T>(path: &Path, done: io::Result<T>) -> io::Result<T> {
+    done.map_err(|e| io::Error::other(format!("{}: {e}", path.display())))
+}
+
 /// What [`apply`] did.
 #[derive(Debug)]
 pub struct Applied {
@@ -781,6 +806,15 @@ fn apply_with_sync(
     alive: &(dyn Fn() -> Result<(), Stop> + Sync),
     sync: &(dyn Fn(&File) -> io::Result<()> + Sync),
 ) -> Result<Applied, ApplyError> {
+    let mut check = Check::new(before);
+    let taken =
+        |theirs| ApplyError { theirs, ..ApplyError::clean("somebody else changed the project".into()) };
+    for home in homes {
+        // In another place there may not even be room for the new content.
+        if let Ok(Some(found)) = check.way(&home.root) {
+            return Err(taken(vec![found]));
+        }
+    }
     let mut stagings: Vec<Staging> = Vec::new();
     let mut by_root = Vec::new();
     let finish = |stagings: &[Staging]| {
@@ -812,7 +846,7 @@ fn apply_with_sync(
     let ticker = Ticker::new(alive);
     let mut prepared: HashMap<usize, PathBuf> = HashMap::new();
     let mut links: HashMap<(u64, u64), PathBuf> = HashMap::new();
-    let mut check = Check::new(homes, before);
+    let mut modes: Vec<(&Path, fs::Metadata, u32)> = Vec::new();
     let mut theirs = Vec::new();
     let prepare = (|| -> Result<(), PrepareError> {
         if let Some(change) = changes.iter().find(|c| home_of(&c.path).is_none()) {
@@ -859,10 +893,10 @@ fn apply_with_sync(
                 }
                 way = dir.to_owned();
             }
-            if !matches!(change.kind, Kind::Mode(_)) {
-                if let Place::Taken(found) = check.look(change, &change.path, true)? {
-                    theirs.push(found);
-                }
+            match (check.look(change, &change.path, Some(&ticker))?, &change.kind) {
+                (Place::Taken(found), _) => theirs.push(found),
+                (Place::There(live), Kind::Mode(mode)) => modes.push((&change.path, live, *mode)),
+                _ => {}
             }
         }
         Ok(alive()?)
@@ -882,29 +916,21 @@ fn apply_with_sync(
     if !theirs.is_empty() {
         finish(&stagings);
         theirs.dedup();
-        return Err(ApplyError { theirs, ..ApplyError::clean("somebody else changed the project".into()) });
+        return Err(taken(theirs));
     }
 
     // Phase 2: commit, with a journal. Directory modes come around the content: a directory
     // that ends up read-only is made so after what is inside it is in place (deepest first), one
     // that gets more permissive before.
-    let mut modes: Vec<(&Change, u32)> = changes
-        .iter()
-        .filter(|c| !c.inside)
-        .filter_map(|c| match c.kind {
-            Kind::Mode(mode) => Some((c, mode)),
-            _ => None,
-        })
-        .collect();
-    modes.sort_by_key(|(c, _)| (std::cmp::Reverse(depth(&c.path)), c.path.clone()));
-    let (late, mut early): (Vec<_>, Vec<_>) = modes.into_iter().partition(|(_, mode)| mode & 0o700 != 0o700);
+    modes.sort_by_key(|(path, ..)| (std::cmp::Reverse(depth(path)), *path));
+    let (late, mut early): (Vec<_>, Vec<_>) = modes.into_iter().partition(|(.., mode)| mode & 0o700 != 0o700);
     early.reverse();
-    let mut final_modes: Vec<(&Path, Id, u32)> = Vec::new();
+    let mut final_modes: Vec<(&Path, fs::Metadata, u32)> = Vec::new();
     let mut count = 0;
     let mut commit = Commit::new(check);
     let done = (|| -> io::Result<()> {
-        for (change, mode) in &early {
-            commit.set_mode(&change.path, *mode)?;
+        for (path, seen, mode) in &early {
+            at(path, commit.chmod(path, seen, *mode))?;
             count += 1;
         }
         for (i, change) in changes.iter().enumerate().filter(|(_, c)| !c.inside) {
@@ -917,22 +943,22 @@ fn apply_with_sync(
                 return Err(io::Error::other("content was not prepared"));
             }
             let (aside, trash) = (home.join(format!("old-{i}")), home.join(format!("trash-{i}")));
-            let placed = commit.replace(change, new, aside, trash)?;
-            if let (Kind::Dir, Some(id)) = (&change.kind, placed) {
+            let placed = at(&change.path, commit.replace(change, new, aside, trash))?;
+            if let (Kind::Dir, Some(placed)) = (&change.kind, placed) {
                 let mode = fs::symlink_metadata(&change.upper)?.mode() & KEEP_MODE;
-                final_modes.push((&change.path, id, mode));
+                final_modes.push((&change.path, placed, mode));
             }
             count += 1;
         }
-        for (change, mode) in &late {
-            commit.set_mode(&change.path, *mode)?;
+        for (path, seen, mode) in &late {
+            at(path, commit.chmod(path, seen, *mode))?;
             count += 1;
         }
         // A new directory is writable-to-us while it is filled; its real mode comes last. That is undone first,
         // so that the directory can be moved out again.
         final_modes.sort_by_key(|(p, ..)| std::cmp::Reverse(depth(p)));
-        for (path, id, mode) in &final_modes {
-            commit.chmod(path, *id, *mode)?;
+        for (path, placed, mode) in &final_modes {
+            at(path, commit.chmod(path, placed, *mode))?;
         }
         Ok(())
     })();
@@ -1042,9 +1068,21 @@ mod tests {
         Before { started: (i64::MAX, 0), listed: Listed::default() }
     }
 
+    fn collect(
+        dest: &Path,
+        upper: &Path,
+        alive: &dyn Fn() -> Result<(), Stop>,
+    ) -> Result<Collected, CollectError> {
+        super::collect(dest, upper, &later(), alive)
+    }
+
     fn put(path: &Path, text: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
+    }
+
+    fn removal(path: PathBuf) -> Change {
+        Change { path, upper: PathBuf::new(), kind: Kind::Whiteout, replaces: false, inside: false }
     }
 
     fn apply_all(p: &Project) -> Result<Applied, ApplyError> {
@@ -1126,8 +1164,8 @@ mod tests {
         chmod(&p.root.join("a"), 0o2555);
         fs::create_dir_all(p.root.join("locked")).unwrap();
         chmod(&p.root.join("locked"), 0o555);
-        let (homes, before) = (p.homes(), later());
-        let mut commit = Commit::new(Check::new(&homes, &before));
+        let before = later();
+        let mut commit = Commit::new(Check::new(&before));
         let live = fs::symlink_metadata(p.root.join("a")).unwrap();
         let moved = commit.move_aside(&p.root.join("a"), p.root.join("locked/aside"), &live);
         // The directory was opened up for the retry; the journal is what puts it back.
@@ -1299,7 +1337,9 @@ mod tests {
         let error = apply_all(&p).unwrap_err();
         fs::set_permissions(p.root.join("ro"), fs::Permissions::from_mode(0o755)).unwrap();
         fs::set_permissions(p.upper.join("ro"), fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(error.restored, "{error:?}");
+        assert!(error.restored && error.theirs.is_empty(), "{error:?}");
+        let place = format!("{}: Permission denied", p.root.join("ro/y").display());
+        assert!(error.message.starts_with(&place), "{error:?}");
         assert_eq!(fs::read_to_string(p.root.join("a/x")).unwrap(), "x-old");
         assert_eq!(fs::read_to_string(p.root.join("ro/y")).unwrap(), "y-old");
         assert!(!p.apply.exists());
@@ -1327,10 +1367,13 @@ mod tests {
         put(&p.root.join("a"), "old");
         put(&p.upper.join("a"), "new");
         let found = collect(&p.root, &p.upper, &alive).unwrap();
-        let cancelled = || Err(Stop::Cancelled);
-        let error = apply(&found.changes, &p.homes(), &later(), &cancelled).unwrap_err();
-        assert!(error.restored && error.message.contains("cancelled"), "{error:?}");
-        assert_eq!(fs::read_to_string(p.root.join("a")).unwrap(), "old");
+        // Nothing has to be prepared for a removal.
+        for changes in [found.changes, vec![removal(p.root.join("a"))]] {
+            let cancelled = || Err(Stop::Cancelled);
+            let error = apply(&changes, &p.homes(), &later(), &cancelled).unwrap_err();
+            assert!(error.restored && error.message.contains("cancelled"), "{error:?}");
+            assert_eq!(fs::read_to_string(p.root.join("a")).unwrap(), "old");
+        }
     }
 
     #[test]
@@ -1501,7 +1544,7 @@ mod tests {
         let cancelled = || Err(Stop::Cancelled);
         let ticker = Ticker::new(&cancelled);
         let mut out = Collected::default();
-        let result = walk(&p.root, &p.upper, Path::new(""), false, &mut out, &ticker);
+        let result = walk(&p.root, &p.upper, Path::new(""), false, &later(), &mut out, &ticker);
         assert!(matches!(result, Err(CollectError::Stop(Stop::Cancelled))), "{result:?}");
         assert!(out.changes.is_empty(), "{} entries were handled after the whole scan", out.changes.len());
 
