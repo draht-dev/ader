@@ -115,6 +115,25 @@ fn the_event_names_the_budget_that_ended_the_task() {
 }
 
 #[test]
+fn a_star_in_an_allowed_path_is_a_usage_error_in_both_files() {
+    for key in ["read", "write"] {
+        let text = format!("[allow]\n{key} = [\"**\"]\n");
+        for in_project in [true, false] {
+            let (dir, global) = project(if in_project { &text } else { "" });
+            if !in_project {
+                fs::write(global.path().join("ader.toml"), &text).unwrap();
+            }
+            let out = run(dir.path(), global.path(), &[]);
+            assert_eq!(out.status.code(), Some(2), "{out:?}");
+            let error = events(&out, "error");
+            assert_eq!(error[0]["exit_code"], 2);
+            let message = error[0]["message"].as_str().unwrap();
+            assert!(message.contains(&format!("`allow.{key}` takes paths, not patterns")), "{message}");
+        }
+    }
+}
+
+#[test]
 fn a_project_cannot_lift_what_the_global_file_denies() {
     let (dir, global) = project("[hooks]\ndeny = []\n");
     fs::write(global.path().join("ader.toml"), "[hooks]\ndeny = [\"**/.env*\"]\n[budget]\nwrite_mb = 1\n")

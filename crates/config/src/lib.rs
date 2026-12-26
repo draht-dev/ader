@@ -69,6 +69,8 @@ pub struct ConfigError {
     /// The file is valid, but a project value loosens a global rule (see [`Config::load_layered`]). Callers
     /// report this with a different exit code than a file that cannot be parsed.
     pub loosens: bool,
+    /// An entry of `allow.read` or `allow.write` is a pattern. Reported with exit 2 as well.
+    pub pattern: bool,
 }
 
 impl fmt::Display for ConfigError {
@@ -307,6 +309,7 @@ fn read_file(path: &Path, label: &Path) -> Result<Option<String>, ConfigError> {
         message: format!("cannot read file: {message}"),
         loosens: false,
         global_lookup: false,
+        pattern: false,
     };
     // `O_NONBLOCK` keeps the open of a FIFO from waiting for a writer; the type is checked
     // on the descriptor, so nothing can change between the check and the read.
@@ -434,6 +437,7 @@ impl Source<'_> {
             message: message.into(),
             loosens: false,
             global_lookup: false,
+            pattern: false,
         }
     }
 
@@ -695,11 +699,8 @@ impl Source<'_> {
             }
             // Only the star: `[id]` and `(group)` are common folder names.
             if entry.contains('*') {
-                return Err(self.error(
-                    span,
-                    Some(field),
-                    format!("`{field}` takes paths, not patterns; `.` is the whole project"),
-                ));
+                let message = format!("`{field}` takes paths, not patterns; `.` is the whole project");
+                return Err(ConfigError { pattern: true, ..self.error(span, Some(field), message) });
             }
             let mut parts = Vec::new();
             for component in Path::new(entry).components() {
