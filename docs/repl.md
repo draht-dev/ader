@@ -56,7 +56,8 @@ unless Ctrl+C discards it.
 
 Ctrl+C ends the running task and nothing else: the model call, the script, and every program the script
 started. Then the prompt comes back. Ending programs can take some seconds. Pressing Ctrl+C again does not
-end ader in between, so no program is left behind.
+end ader in between, so no program is left behind. There is one exception: with `sandbox.backend = "off"` a
+program that moved itself into a session of its own (`setsid`) keeps running, in every mode.
 
 Ctrl+C also works while nobody reads the answer, for example when ader's stdout is a pipe to a program that
 has stopped reading. The rest of that answer is then not written.
@@ -92,10 +93,12 @@ A task that fails or runs out of budget does not end the session:
 
 ### Session logs
 
-Each prompt has a session log of its own, as each `-p` run has. From the second prompt on, the second
-line of the log is `{"type": "continues", "messages": <n>, "session": "<file>"}`: the conversation so far
-had `n` messages, and `file` is the log of the prompt before (`null` if it has none). The results and the
-note that ader adds after a cancel are not in the logs.
+Each prompt has a session log of its own, as each `-p` run has. If the conversation already has messages when
+the prompt starts, the second line of the log is
+`{"type": "continues", "messages": <n>, "session": "<file>"}`: the conversation so far had `n` messages, and
+`file` is the log of the prompt before (`null` if it has none). The line is missing while the conversation is
+empty: for the first prompt, after `/new`, and also for the next prompt when the first one got no answer.
+The results and the note that ader adds after a cancel are not in the logs.
 
 ## AGENTS.md
 
@@ -140,8 +143,10 @@ task matches, the model reads the file with `tools.fs.read`, like any other file
 - A skill that breaks these rules is left out, with a notice on stderr. So is one that scripts may not read
   (`allow.read`), and the second of two with the same name.
 - Links that lead out of the project are not followed (with a notice). Links inside it are.
-- The list may have at most 32 KiB. Skills that do not fit are left out from the end of the sorted list;
-  the prompt says how many, stderr says which.
+- The list may have at most 32 KiB. Skills that do not fit are left out from the end of the sorted list, and
+  the prompt says how many.
+- stderr shows the first 20 notices about skills and then only how many more there are. So it does not name
+  every skill that is left out when there are more.
 - The search goes 8 directories deep, looks at 10,000 directory entries at most, and says when it stops there.
   Directories that start with a dot and `node_modules` are skipped.
 
