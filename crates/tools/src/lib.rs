@@ -24,6 +24,7 @@ mod net;
 mod net_fetch;
 mod net_lookup;
 mod net_proxy;
+mod offline;
 mod paths;
 mod prefix;
 mod ranking;
@@ -83,6 +84,7 @@ pub use code::{
     register as register_code, CodeProvider, NameGuard, DEFAULT_GRAPH as DEFAULT_CODE_GRAPH,
 };
 pub use late::Listing;
+pub use offline::misses_network;
 pub use ranking::{rank_documents, tokenize, tool_search_text, SearchDocument};
 pub use schema::{schema_to_type, schema_work, schema_work_until};
 pub use service::{Launcher, Service, ServiceError, ServiceProgram, MAX_LINE_BYTES};

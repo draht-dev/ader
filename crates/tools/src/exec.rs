@@ -23,6 +23,7 @@ use serde_json::{json, Map, Value};
 use crate::args::{Args, Spec};
 use crate::net::{Net, Record};
 use crate::net_proxy::ExecNet;
+use crate::offline;
 use crate::paths::Sandbox;
 use crate::sandbox::{self, Chosen, Job, Run, SandboxRuntime};
 use crate::stage::Stop;
@@ -391,9 +392,15 @@ pub fn body(
         };
         outcome = job.finish(!stopped, code, &err.head, &alive)?;
         timed_out |= outcome.timed_out;
-        if status.code() != Some(0) && !timed_out {
-            let missing = env.sandbox.toolchains.missing_cache(env.sb, &req.cmd, [&out.head, &err.head]);
-            let hints: Vec<String> = outcome.hint.take().into_iter().chain(missing).collect();
+        if status.code() != Some(0) {
+            let (output, toolchains) = ([&out.head[..], &err.head], &env.sandbox.toolchains);
+            let mut hints: Vec<String> = outcome.hint.take().into_iter().collect();
+            if !env.sandbox.has_proxy() {
+                hints.extend(offline::hint(output));
+            }
+            if !timed_out {
+                hints.extend(toolchains.missing_cache(env.sb, &req.cmd, output));
+            }
             outcome.hint = (!hints.is_empty()).then(|| hints.join(" "));
         }
     }

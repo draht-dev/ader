@@ -24,6 +24,14 @@ fn a_search_shows_the_whole_description_of_every_function() {
     }
 }
 
+/// A model that does not know waits for `npm install`.
+#[test]
+fn the_description_of_exec_says_what_network_a_program_has() {
+    let catalog = ToolCatalog::builtin();
+    let exec = catalog.entries().iter().find(|entry| entry.key() == "exec").unwrap();
+    assert!(exec.description.contains("no network"), "{}", exec.description);
+}
+
 #[test]
 fn script_reference_covers_the_catalog_with_network_and_code_tools() {
     let catalog = all();

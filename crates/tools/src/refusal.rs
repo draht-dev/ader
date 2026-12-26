@@ -1,6 +1,8 @@
 //! What to tell the model when a program reported that something was refused. Only the program's error output says
 //! what it was, so a hint names a way out for the kind of path and action it reads there, line by line.
 
+use crate::offline::misses_network;
+
 /// Words, in lower case, that mean "the sandbox said no".
 const DENIAL_WORDS: [&str; 3] = ["permission denied", "operation not permitted", "read-only file system"];
 /// How words begin that say what was tried. The first such word of a line counts.
@@ -24,7 +26,9 @@ pub fn hint(native: bool, code: Option<i32>, stderr: &[u8]) -> Option<String> {
     }
     let text = String::from_utf8_lossy(stderr).to_lowercase();
     let mut hints: Vec<&str> = Vec::new();
-    for line in text.lines().filter(|line| DENIAL_WORDS.iter().any(|word| line.contains(word))) {
+    // Go reports a socket it does not get as "not permitted". That is about no change; `offline` speaks of it.
+    let denied = |line: &&str| DENIAL_WORDS.iter().any(|word| line.contains(word)) && !misses_network(line);
+    for line in text.lines().filter(denied) {
         let hint = if line.split(|c: char| "/'\"`‘’ :".contains(c)).any(|part| part == ".git") {
             GIT
         } else if !native {

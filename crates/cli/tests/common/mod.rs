@@ -93,7 +93,9 @@ use tempfile::TempDir;
 
 pub const SECRET: &str = "PRIVATE-KEY-DATA-0123456789";
 /// What the program may see: the sandbox's own variables and what a shell adds.
-pub const ALLOWED_ENV: [&str; 15] = [
+pub const ALLOWED_ENV: [&str; 17] = [
+    "npm_config_fetch_retries",
+    "pnpm_config_fetch_retries",
     "PATH",
     "HOME",
     "TMPDIR",

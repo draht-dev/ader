@@ -3,6 +3,7 @@
 use std::time::Instant;
 
 use ader_engine::{CallContext, HostError};
+use ader_tools::misses_network;
 use serde_json::{json, Map, Value};
 
 /// The stateless revision: no handshake, every request says who asks.
@@ -18,6 +19,11 @@ const UNKNOWN_METHOD: i64 = -32601;
 const HEADER_MISMATCH: i64 = -32020;
 const MISSING_CAPABILITY: i64 = -32021;
 const UNSUPPORTED_VERSION: i64 = -32022;
+
+/// For a program in the sandbox.
+const OFFLINE: &str = "in the sandbox it has no network. If it needs one (`npx -y` does), only the user can help, \
+                       in the global ader.toml: install the server and list its folder in `sandbox.read`, or set \
+                       `sandbox = false` for it (docs/mcp.md)";
 
 /// How the server wants to be spoken to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +77,8 @@ pub(crate) enum Reply {
 pub(crate) enum Fail {
     Cancelled,
     Deadline,
+    /// The deadline of a program that may have waited for a network it does not have.
+    Offline,
     /// The program ended.
     Gone(String),
     /// The other side does not keep to the protocol.
@@ -91,6 +99,15 @@ impl Fail {
         Self::Protocol(message.into())
     }
 
+    /// The same failure of a program without a network, with what to do if that is the reason.
+    pub fn without_network(self) -> Self {
+        match self {
+            Self::Deadline => Self::Offline,
+            Self::Gone(why) if misses_network(&why) => Self::Gone(format!("{why}; {OFFLINE}")),
+            other => other,
+        }
+    }
+
     /// The error a script gets. `kind` tells a server that is down from one that refused.
     pub fn into_host_error(self, server: &str) -> HostError {
         let mut fields = Map::new();
@@ -98,6 +115,7 @@ impl Fail {
             Self::Host(error) => return error,
             Self::Cancelled => ("cancelled", "the call was cancelled".to_owned()),
             Self::Deadline => ("timeout", "no answer within the time limit".to_owned()),
+            Self::Offline => ("timeout", format!("no answer within the time limit; {OFFLINE}")),
             Self::Gone(why) => ("crashed", why),
             Self::Protocol(why) => ("protocol", why),
             Self::Network(why) => ("network", why),

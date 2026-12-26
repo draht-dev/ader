@@ -1,0 +1,125 @@
+//! What a second newcomer stumbled over (draht-dev/ader#64): programs without a network.
+//! No network is needed: the programs here only say that there is none.
+
+mod common;
+
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+use ader_config::{Config, SandboxBackend};
+use ader_engine::CallContext;
+use ader_hooks::Redactor;
+use ader_tools::{ServiceProgram, ToolHost};
+use common::{call, each_backend, sh, tool_host, Fixture};
+use serde_json::{json, Value};
+
+/// A host for `project` whose global file, in `place`, has this text.
+fn with_global(project: &Path, place: &Path, backend: SandboxBackend, global: &str) -> ToolHost {
+    let file = place.join("global.toml");
+    fs::write(&file, global).unwrap();
+    let mut config = Config::load_layered(Some(&file), project).unwrap();
+    config.sandbox.backend = backend;
+    config.allow.exec = vec!["sh".into(), "git".into()];
+    tool_host(project, &config, Redactor::default(), None)
+}
+
+fn hint(result: &Value) -> &str {
+    result["sandbox_hint"].as_str().unwrap_or_default()
+}
+
+const NET: &str = "[allow]\nnet = [\"registry.npmjs.org\"]\n";
+
+#[test]
+fn npm_is_told_not_to_wait_for_a_network_that_is_not_there() {
+    let f = Fixture::new();
+    let shown = |backend, global: &str| {
+        let h = with_global(f.root(), f.outside(), backend, global);
+        sh(&h, "env | grep -i 'npm_config_fetch' | sort")["stdout"].as_str().unwrap().to_owned()
+    };
+    let none = "npm_config_fetch_retries=0\npnpm_config_fetch_retries=0\n";
+    each_backend(|backend| {
+        assert_eq!(shown(backend, ""), none, "{backend:?}");
+        // npm takes the name in either case, so the user's own entry is the only one.
+        for own in ["npm_config_fetch_retries", "NPM_CONFIG_FETCH_RETRIES"] {
+            let env = shown(backend, &format!("[sandbox.env]\n{own} = \"5\"\n"));
+            let mut lines: Vec<&str> = env.lines().collect();
+            lines.sort_unstable();
+            let mut expected = [&format!("{own}=5"), "pnpm_config_fetch_retries=0"];
+            expected.sort_unstable();
+            assert_eq!(lines, expected, "{backend:?}");
+        }
+        if backend == SandboxBackend::Bwrap {
+            assert_eq!(shown(backend, NET), "");
+        }
+
+        // An MCP server never has a network, and its own `env` counts most.
+        let server = |env: Vec<(String, String)>, global: &str| {
+            let script = "read -r line; echo \"got $npm_config_fetch_retries\"";
+            let args = vec!["-c".to_owned(), script.to_owned()];
+            let program = ServiceProgram { name: "sh".into(), args, env, global: true, sandbox: true };
+            let (cancel, until) = (AtomicBool::new(false), Instant::now() + Duration::from_secs(60));
+            let ctx = CallContext::new(until, &cancel);
+            let h = with_global(f.root(), f.outside(), backend, global);
+            let mut service = h.launcher().start(&program, &ctx).unwrap();
+            service.send(b"go", until, &ctx).unwrap();
+            String::from_utf8(service.receive(until, &ctx).unwrap()).unwrap()
+        };
+        assert_eq!(server(vec![], ""), "got 0", "{backend:?}");
+        let own = vec![("npm_config_fetch_retries".to_owned(), "2".to_owned())];
+        assert_eq!(server(own, ""), "got 2", "{backend:?}");
+        if backend == SandboxBackend::Bwrap {
+            assert_eq!(server(vec![], NET), "got 0");
+        }
+    });
+    assert_eq!(shown(SandboxBackend::Off, ""), "");
+}
+
+/// Seen in both sandboxes: npm 11, pnpm 11, curl 8, wget 1, git 2, cargo 1.99, go 1.27 and uv 0.13; the last one is
+/// what Python says of an address.
+const NO_NETWORK: [&str; 9] = [
+    "[ERR_PNPM_META_FETCH_FAIL] GET https://registry.npmjs.org/a: fetch failed",
+    "npm error request to https://registry.npmjs.org/a failed, reason: getaddrinfo EAI_AGAIN registry.npmjs.org",
+    "curl: (6) Could not resolve host: example.com",
+    "wget: unable to resolve host address ‘example.com’",
+    "fatal: unable to access 'https://github.com/a/b/': Could not resolve host: github.com",
+    "  [6] Could not resolve hostname (Could not resolve host: index.crates.io)",
+    "go: a.b/c@v1: Get \"https://p/a\": dial tcp: lookup p on [::1]:53: dial udp [::1]:53: socket: operation not permitted",
+    "  cause: failed to lookup address information: Temporary failure in name resolution",
+    "OSError: [Errno 101] Network is unreachable",
+];
+
+#[test]
+fn a_program_that_misses_the_network_is_told_that_there_is_none_and_who_can_open_it() {
+    let f = Fixture::new();
+    let run = |h: &ToolHost, line: &str, rest: &str, timeout_s: u64| {
+        // pnpm writes its errors to stdout.
+        let to = if line.contains("PNPM") { 1 } else { 2 };
+        let args = json!(["-c", format!("printf '%s\\n' \"$0\" >&{to}; {rest}"), line]);
+        call(h, json!({"cmd": "sh", "args": args, "timeout_s": timeout_s})).unwrap()
+    };
+    each_backend(|backend| {
+        let h = with_global(f.root(), f.outside(), backend, "");
+        for line in NO_NETWORK {
+            let r = run(&h, line, "exit 1", 60);
+            for part in ["no network", "`net`", "[allow]", "global ader.toml", "Only the user"] {
+                assert!(hint(&r).contains(part), "{backend:?}: {line}: no `{part}` in {r}");
+            }
+            // The refused socket of go is no refused file.
+            assert!(!hint(&r).contains("tools.fs"), "{backend:?}: {r}");
+        }
+        let stopped = run(&h, NO_NETWORK[0], "sleep 60", 1);
+        assert_eq!(stopped["timed_out"], true);
+        assert!(hint(&stopped).contains("no network"), "{backend:?}: {stopped}");
+        // It got over it, or failed for another reason.
+        assert_eq!(hint(&run(&h, NO_NETWORK[0], "exit 0", 60)), "", "{backend:?}");
+        assert_eq!(hint(&run(&h, "assertion failed: network", "exit 1", 60)), "", "{backend:?}");
+        if backend == SandboxBackend::Bwrap {
+            let open = with_global(f.root(), f.outside(), backend, NET);
+            assert_eq!(hint(&run(&open, NO_NETWORK[1], "exit 1", 60)), "");
+        }
+    });
+    let open = with_global(f.root(), f.outside(), SandboxBackend::Off, "");
+    assert_eq!(hint(&run(&open, NO_NETWORK[1], "exit 1", 60)), "");
+}

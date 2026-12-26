@@ -30,6 +30,7 @@ use ader_sandbox::{Backend, Handoff, Net, Os, Overlay, Spec, PROXY_ADDR, STATUS_
 use rustix::fs::{flock, FlockOperation};
 
 use crate::gitconfig::{self, GitPaths};
+use crate::offline::no_retries;
 use crate::paths::Sandbox;
 use crate::refusal;
 use crate::reopen;
@@ -276,6 +277,11 @@ impl SandboxRuntime {
         self.fallback.get().map(String::as_str)
     }
 
+    /// Whether programs of `exec` have the network that `allow.net` gives them, in a sandbox.
+    pub fn has_proxy(&self) -> bool {
+        self.proxy
+    }
+
     /// Whether `allow.net` says something about programs that only a sandbox can hold them to.
     pub fn is_net_limited(&self) -> bool {
         self.net_limited
@@ -483,7 +489,7 @@ impl SandboxRuntime {
             argv0: run.argv0.to_owned(),
             args: run.args.to_vec(),
             cwd: Os::new(run.cwd),
-            env: self.environment(&scratch, run.env),
+            env: self.environment(&scratch, run),
             read: self.toolchains.read(sb).iter().map(Os::new).collect(),
             links: self.toolchains.links().iter().map(|(link, to)| (Os::new(link), Os::new(to))).collect(),
             write: Vec::new(),
@@ -586,7 +592,7 @@ impl SandboxRuntime {
         Ok(job)
     }
 
-    fn environment(&self, scratch: &Path, extra: &[(String, String)]) -> Vec<(Os, Os)> {
+    fn environment(&self, scratch: &Path, run: &Run<'_>) -> Vec<(Os, Os)> {
         let mut vars: Vec<(OsString, OsString)> = Vec::new();
         if let Ok(path) = env::join_paths(&self.path_dirs) {
             vars.push(("PATH".into(), path));
@@ -601,8 +607,15 @@ impl SandboxRuntime {
             }
         }
         // Later ones win where the environment is set.
-        vars.extend(self.toolchains.env().iter().map(|(name, value)| (name.into(), value.into())));
-        vars.extend(extra.iter().map(|(name, value)| (name.into(), value.into())));
+        let given = || self.toolchains.env().iter().chain(run.env);
+        if !(self.proxy && run.proxy) {
+            // They take the names in either case.
+            let own = |name: &str| given().any(|(given, _)| given.eq_ignore_ascii_case(name));
+            vars.extend(
+                no_retries().into_iter().filter(|name| !own(name)).map(|name| (name.into(), "0".into())),
+            );
+        }
+        vars.extend(given().map(|(name, value)| (name.into(), value.into())));
         vars.iter().map(|(k, v)| (Os::new(k), Os::new(v))).collect()
     }
 }
