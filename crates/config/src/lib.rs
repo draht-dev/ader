@@ -2,6 +2,7 @@
 
 mod deny;
 mod layer;
+mod mcp;
 mod net;
 mod roles;
 mod task_budget;
@@ -27,6 +28,7 @@ use crate::toolchain::Places;
 
 pub use deny::{CommandPattern, DenyPattern, DenyRule, PathPattern};
 pub use layer::global_config_file;
+pub use mcp::{Mcp, McpHost, McpServer, McpTransport, McpUrl, Part, Template};
 pub use net::{parse_port, NetHost, NetRule, DEFAULT_PORTS};
 pub use roles::{load_role, ModelChoice, RoleChain, ROUTER_FILE};
 pub use toolchain::ReadGrant;
@@ -107,6 +109,7 @@ pub struct Config {
     pub hooks: Hooks,
     pub code: Code,
     pub sandbox: Sandbox,
+    pub mcp: Mcp,
     /// Set when a project file was layered over a global one that limits paths. The path check
     /// of the merge is lexical; whoever resolves paths (symlinks) must check the resolved
     /// `allow` roots against this again each time it builds its host.
@@ -248,6 +251,7 @@ impl Default for Config {
                 read: Vec::new(),
                 env: Vec::new(),
             },
+            mcp: Mcp::default(),
             floor: None,
             global_file: None,
             net_emptied: false,
@@ -266,7 +270,8 @@ impl Config {
                 let layer = Layer::parse(&text, label, None)?;
                 layer::check_project(&layer, label)?;
                 layer::check_net(None, None, &layer, label)?;
-                Ok(layer.config)
+                let mcp = mcp::merge(None, Some(&layer), layer.config.sandbox.backend)?;
+                Ok(Config { mcp, ..layer.config })
             }
             None => Ok(Config::default()),
         }
@@ -300,14 +305,15 @@ impl Config {
         if let Some(project) = &project {
             layer::check_net(global.as_ref(), global_file, project, project_label)?;
         }
-        let mut config = match (global, project) {
+        let mut config = match (&global, &project) {
             (Some(global), Some(project)) => {
                 let global_label = global_file.unwrap_or(project_label);
-                layer::narrow(&global, global_label, &project, project_label)?
+                layer::narrow(global, global_label, project, project_label)?
             }
-            (Some(only), None) | (None, Some(only)) => only.config,
+            (Some(only), None) | (None, Some(only)) => only.config.clone(),
             (None, None) => Config::default(),
         };
+        config.mcp = mcp::merge(global.as_ref(), project.as_ref(), config.sandbox.backend)?;
         config.global_file = global_file.map(Path::to_path_buf);
         Ok(config)
     }
@@ -424,13 +430,14 @@ impl Layer {
         for (name, item) in doc.as_table().iter() {
             let span = section_span(&doc, name, item);
             if name == "mcp" {
-                return Err(src.error(span, Some(name), "[mcp.*] is planned but not built yet; remove it"));
+                config.mcp = src.mcp(item, &mut set)?;
+                continue;
             }
             if !SECTIONS.contains(&name) {
                 return Err(src.error(
                     span,
                     Some(name),
-                    format!("unknown section; valid sections: {}", SECTIONS.join(", ")),
+                    format!("unknown section; valid sections: {}, mcp", SECTIONS.join(", ")),
                 ));
             }
             let Some(table) = item.as_table_like() else {
@@ -454,12 +461,14 @@ impl Layer {
     }
 }
 
-/// Every key the parser accepts, as `section.key`. The layering tests walk this list, so a key
-/// added to the parser cannot escape them.
+/// Every key the parser accepts, as `section.key`, except those of a server (`mcp.<name>.key`), whose name is
+/// free. The layering tests walk this list, so a key added to the parser cannot escape them.
 pub fn known_fields() -> Vec<String> {
+    let permissions = mcp::PERMISSIONS.iter().map(|key| format!("mcp.{key}"));
     SECTIONS
         .iter()
         .flat_map(|section| valid_keys(section).iter().map(move |key| format!("{section}.{key}")))
+        .chain(permissions)
         .collect()
 }
 

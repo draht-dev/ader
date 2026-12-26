@@ -51,16 +51,20 @@ pub(crate) fn check_project(project: &Layer, project_path: &Path) -> Result<(), 
         ("sandbox.read", "a project file could show programs any directory of the user"),
         ("sandbox.env", "a project file could make programs load what it names"),
     ];
+    let refused = |line: Option<usize>, field: &str, message: String| ConfigError {
+        path: project_path.to_path_buf(),
+        line,
+        field: Some(field.to_owned()),
+        message,
+        loosens: true,
+        global_lookup: false,
+    };
+    if let Some((field, line, why)) = crate::mcp::check_project(project) {
+        return Err(refused(line, &field, why.to_owned()));
+    }
     for (key, why) in KEYS {
         if let Some(line) = project.set.get(key) {
-            return Err(ConfigError {
-                path: project_path.to_path_buf(),
-                line: *line,
-                field: Some(key.to_owned()),
-                message: format!("only the global file may set this: {why}"),
-                loosens: true,
-                global_lookup: false,
-            });
+            return Err(refused(*line, key, format!("only the global file may set this: {why}")));
         }
     }
     Ok(())

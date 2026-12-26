@@ -12,6 +12,8 @@ AGENTS.md is part of the prompt (812 bytes)
 > why does the parser test fail?
 ```
 
+With [MCP servers](mcp.md) a line such as `MCP servers: docs, files (no sandbox)` names them.
+
 `-C`, `--model`, `--effort` and `--no-session` work as with `-p`. Whether it starts depends on stdin
 alone: if that is no terminal, `ader` without `-p` is a usage error (exit 2), as before. There is no
 full-screen interface in v0.1.
@@ -59,7 +61,7 @@ started. Then the prompt comes back. Ending programs can take some seconds. Pres
 end ader in between, so no program is left behind. There is one exception: with `sandbox.backend = "off"`
 ader reaches only the process group of the program it started. Everything that leaves this group keeps
 running, in every mode: what was started with `setsid`, but also the jobs of a shell with job control
-(`set -m`).
+(`set -m`). The same holds for an [MCP server with `sandbox = false`](mcp.md#outside-the-sandbox).
 
 Ctrl+C also works while nobody reads the answer, for example when ader's stdout is a pipe to a program that
 has stopped reading. The rest of that answer is then not written. Only the end of a character that is partly

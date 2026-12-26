@@ -33,6 +33,7 @@ Every key must also be at least 16 bytes after trimming. See
 - `coverage_incomplete`
 - `declaration_tokens`
 - `declarations.d.ts`
+- `dependentSchemas`
 - `discarded_changes`
 - `eager_input_streaming`
 - `encrypted_content`
@@ -57,6 +58,7 @@ Every key must also be at least 16 bytes after trimming. See
 - `output_tokens_details`
 - `overloaded_error`
 - `parser_unavailable`
+- `patternProperties`
 - `permission_error`
 - `prompt_cache_hit_tokens`
 - `prompt_cache_miss_tokens`
@@ -73,6 +75,8 @@ Every key must also be at least 16 bytes after trimming. See
 - `rejected_prediction_tokens`
 - `sandbox.bwrap_path`
 - `source_unreadable`
+- `structuredContent`
+- `supportedVersions`
 - `truncated_fields`
 - `unparsed_exports`
 - `unreadable_directories`

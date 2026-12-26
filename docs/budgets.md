@@ -27,7 +27,7 @@ with full budgets.
 |---|---|---|
 | `read_mb` | bytes that `fs.read` read from files. A part counts the bytes it covers in the file, not the size of the file. `fs.list` does not count | the call is refused |
 | `write_mb` | bytes that `fs.write` wrote. Every write counts in full, also over an existing file. `fs.rename` and `fs.remove` do not count | the call is refused |
-| `exec_max` | processes that `exec` started, whatever became of them | the call is refused |
+| `exec_max` | processes that `exec` started, whatever became of them, and every start of an [MCP server](mcp.md) that is a program | the call is refused |
 | `task_min` | minutes since the start of the task, model and scripts together | the task ends |
 | `tokens` | input and output tokens of all model calls | the task ends |
 
@@ -91,7 +91,7 @@ already sent is changed, so prompt caching is not affected.
 - **The network.** What `tools.net.fetch` sends and receives is not counted and not matched by deny
   patterns. It has [limits of its own](network.md).
 - **Tools that are not built in** (MCP, code graph) are not counted and not matched by deny
-  patterns.
+  patterns. Only the start of an MCP server that is a program is treated like one of `exec`.
 - **A stopped model request** may still be billed. Once ader has handed all of it to the connection,
   its cost is unknown, and so the task's. Stopped before that, it counts as nothing.
 
@@ -133,7 +133,8 @@ it left out in `denied`. A denied directory counts as one.
 
 A command pattern is compared with the program name and its arguments, joined by single spaces. It
 must match all of it: `git push` denies only the bare command, `git push*` also
-`git push origin main`. `*` matches spaces and slashes too. Case matters.
+`git push origin main`. `*` matches spaces and slashes too. Case matters. The `command` of an
+[MCP server](mcp.md) is checked the same way when the server is started.
 
 ### What deny patterns are not
 

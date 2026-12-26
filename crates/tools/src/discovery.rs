@@ -35,14 +35,14 @@ const TRUNCATED: &str = "// truncated: true - the answer reached its size limit;
 const HINT: &str = "// api() takes tool and namespace names, { query, namespace?, limit? } and { namespace }";
 
 /// `name` as written, without a leading `tools.`: what an identifier is compared with.
-fn literal(name: &str) -> &str {
+pub(crate) fn literal(name: &str) -> &str {
     let name = name.trim();
     name.strip_prefix("tools.").unwrap_or(name)
 }
 
 /// A name as models write it: lowercase, `/` and `__` as `.`, characters invalid in
 /// identifiers as `_`, without a leading `tools.`. `GitHub/get_me` is `github.get_me`.
-fn loose(name: &str) -> String {
+pub(crate) fn loose(name: &str) -> String {
     let dotted = name.trim().replace('/', ".").replace("__", ".").to_lowercase();
     let cleaned: String = dotted
         .chars()
@@ -78,6 +78,34 @@ fn namespace_spellings(namespace: &Namespace) -> Vec<String> {
     spellings(&paths)
 }
 
+/// The error `api()` gives for arguments it cannot answer, whatever the catalog holds.
+pub(crate) fn check_args(args: &[Value]) -> Result<(), HostError> {
+    if args.len() > MAX_ARGS {
+        return Err(HostError::new(format!("api() accepts at most {MAX_ARGS} arguments")));
+    }
+    args.iter().try_for_each(check_arg)
+}
+
+fn check_arg(arg: &Value) -> Result<(), HostError> {
+    match arg {
+        Value::Object(object) => {
+            let longer = |key: &str, most: usize| {
+                object.get(key).and_then(Value::as_str).is_some_and(|text| text.len() > most)
+            };
+            if longer("query", MAX_QUERY_BYTES) || longer("namespace", MAX_NAME_BYTES) {
+                return Err(HostError::new(format!(
+                    "api() query must be at most {MAX_QUERY_BYTES} bytes and namespace at most {MAX_NAME_BYTES}"
+                )));
+            }
+            Ok(())
+        }
+        Value::String(name) if !name.trim().is_empty() && name.len() <= MAX_NAME_BYTES => Ok(()),
+        _ => Err(HostError::new(format!(
+            "api() expects tool or namespace names (1–{MAX_NAME_BYTES} bytes) or {{ query, namespace?, limit? }}"
+        ))),
+    }
+}
+
 impl ToolCatalog {
     /// Answers one `api(...)` call. Looking things up does not run them or grant permission.
     pub fn api(&self, args: &[Value]) -> Result<String, HostError> {
@@ -107,18 +135,11 @@ impl ToolCatalog {
             if answer.truncated || stop() {
                 break;
             }
+            check_arg(arg)?;
             match arg {
                 Value::Object(object) => {
-                    let raw_query = object.get("query").and_then(Value::as_str).unwrap_or_default();
-                    let query = raw_query.trim();
+                    let query = object.get("query").and_then(Value::as_str).unwrap_or_default().trim();
                     let namespace = object.get("namespace").and_then(Value::as_str);
-                    if raw_query.len() > MAX_QUERY_BYTES
-                        || namespace.is_some_and(|n| n.len() > MAX_NAME_BYTES)
-                    {
-                        return Err(HostError::new(format!(
-                            "api() query must be at most {MAX_QUERY_BYTES} bytes and namespace at most {MAX_NAME_BYTES}"
-                        )));
-                    }
                     let limit = object
                         .get("limit")
                         .and_then(Value::as_f64)
@@ -130,15 +151,7 @@ impl ToolCatalog {
                         (query, namespace) => answer.search(query, namespace, limit),
                     }
                 }
-                Value::String(name) if !name.trim().is_empty() && name.len() <= MAX_NAME_BYTES => {
-                    answer.name(name);
-                }
-                _ => {
-                    return Err(HostError::new(format!(
-                        "api() expects tool or namespace names (1–{MAX_NAME_BYTES} bytes) or \
-                         {{ query, namespace?, limit? }}"
-                    )))
-                }
+                other => answer.name(other.as_str().unwrap_or_default()),
             }
         }
         if answer.stopped || stop() {
@@ -150,7 +163,7 @@ impl ToolCatalog {
     }
 
     /// The namespace whose identifier `name` is; else every namespace it names in any spelling.
-    fn find_namespaces(&self, name: &str) -> Vec<&Namespace> {
+    pub(crate) fn find_namespaces(&self, name: &str) -> Vec<&Namespace> {
         let exact: Vec<_> = self.namespaces().iter().filter(|n| n.id == literal(name)).collect();
         if !exact.is_empty() {
             return exact;
@@ -161,7 +174,7 @@ impl ToolCatalog {
 
     /// The tool `name` names by its full path; else every tool whose path ends in it
     /// (`list` for `notes.list`, `github.get_me` for `mcp.github.get_me`).
-    fn find_tools(&self, name: &str) -> Vec<&ToolEntry> {
+    pub(crate) fn find_tools(&self, name: &str) -> Vec<&ToolEntry> {
         if let Some(tool) = self.get(literal(name)) {
             return vec![tool];
         }

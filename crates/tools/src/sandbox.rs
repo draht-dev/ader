@@ -254,6 +254,11 @@ impl SandboxRuntime {
         self.landlock_abi_cap = Some(abi);
     }
 
+    /// The directories programs are looked up in.
+    pub fn path_dirs(&self) -> &[PathBuf] {
+        &self.path_dirs
+    }
+
     pub fn is_off(&self) -> bool {
         self.want.is_none()
     }
@@ -435,6 +440,22 @@ impl SandboxRuntime {
         }
     }
 
+    /// An empty directory for a program that must not start in the project.
+    pub fn own_dir(&self) -> Result<OwnDir, HostError> {
+        let (dir, lock) = self.call_dir()?;
+        let own = OwnDir { cwd: dir.join("cwd"), dir, _lock: lock };
+        let made = DirBuilder::new().mode(0o700).create(&own.cwd).and_then(|()| own.cwd.canonicalize());
+        let fail = |why: String| {
+            HostError::new(format!("exec: cannot give the program a directory of its own: {why}"))
+        };
+        let real = made.map_err(|e| fail(e.to_string()))?;
+        // The cache directory can be a link, and a project can hold everything.
+        if real.starts_with(&self.project_root) {
+            return Err(fail(format!("{} is inside the project", real.display())));
+        }
+        Ok(own)
+    }
+
     /// Creates the call's private directory, with the job description and the scratch
     /// directory in it, and the plan for what happens afterwards. All of it disappears with the
     /// returned [`Job`].
@@ -462,7 +483,7 @@ impl SandboxRuntime {
             argv0: run.argv0.to_owned(),
             args: run.args.to_vec(),
             cwd: Os::new(run.cwd),
-            env: self.environment(&scratch),
+            env: self.environment(&scratch, run.env),
             read: self.toolchains.read(sb).iter().map(Os::new).collect(),
             links: self.toolchains.links().iter().map(|(link, to)| (Os::new(link), Os::new(to))).collect(),
             write: Vec::new(),
@@ -541,7 +562,7 @@ impl SandboxRuntime {
                 job.plan = Plan::Staged { overlays: staged, protected: found.independent };
             }
         }
-        if self.proxy {
+        if self.proxy && run.proxy {
             let handoff = Handoff::bind(&job.dir).map_err(|e| fail("network proxy", &e))?;
             spec.net = Net::Proxy { handoff: Os::new(handoff.path()) };
             let proxy = format!("http://{PROXY_ADDR}");
@@ -565,7 +586,7 @@ impl SandboxRuntime {
         Ok(job)
     }
 
-    fn environment(&self, scratch: &Path) -> Vec<(Os, Os)> {
+    fn environment(&self, scratch: &Path, extra: &[(String, String)]) -> Vec<(Os, Os)> {
         let mut vars: Vec<(OsString, OsString)> = Vec::new();
         if let Ok(path) = env::join_paths(&self.path_dirs) {
             vars.push(("PATH".into(), path));
@@ -581,6 +602,7 @@ impl SandboxRuntime {
         }
         // Later ones win where the environment is set.
         vars.extend(self.toolchains.env().iter().map(|(name, value)| (name.into(), value.into())));
+        vars.extend(extra.iter().map(|(name, value)| (name.into(), value.into())));
         vars.iter().map(|(k, v)| (Os::new(k), Os::new(v))).collect()
     }
 }
@@ -650,6 +672,10 @@ pub struct Run<'a> {
     pub argv0: &'a str,
     pub args: &'a [String],
     pub cwd: &'a Path,
+    /// Added to the environment every program gets; a name that is there already is replaced.
+    pub env: &'a [(String, String)],
+    /// Whether somebody will run the proxy for it, see [`Job::take_handoff`]. If not, it has no network.
+    pub proxy: bool,
 }
 
 enum Plan {
@@ -671,6 +697,20 @@ pub struct Outcome {
 }
 
 /// One sandboxed call: its private directory (removed on drop) and what to do afterwards.
+/// See [`SandboxRuntime::own_dir`]. Removed when it is dropped.
+pub struct OwnDir {
+    pub cwd: PathBuf,
+    dir: PathBuf,
+    /// As in [`Job`].
+    _lock: File,
+}
+
+impl Drop for OwnDir {
+    fn drop(&mut self) {
+        let _ = remove_tree(&self.dir);
+    }
+}
+
 pub struct Job {
     dir: PathBuf,
     /// Held for the life of the call: a directory whose lock is free belongs to a dead ader
@@ -710,6 +750,24 @@ impl Job {
         let text = fs::read_to_string(self.dir.join(STATUS_FILE)).ok()?;
         let text = text.trim();
         (!text.is_empty()).then(|| text.to_owned())
+    }
+
+    /// Deletes the job description, which holds the program's environment. Only once the program runs: the
+    /// helper reads the file twice on the way there.
+    pub fn forget_description(&self) {
+        let _ = fs::remove_file(self.dir.join("job.json"));
+    }
+
+    /// Whether the running program may have changed something since the job was prepared. Staged: a
+    /// look at the upper directories, which hold an entry for every change. Native: always, as nothing
+    /// short of `finish` can tell.
+    pub fn touched(&self) -> bool {
+        let Plan::Staged { overlays, .. } = &self.plan else { return true };
+        let mode = |path: &Path| fs::symlink_metadata(path).map(|m| m.mode()).ok();
+        overlays.iter().any(|(live, upper)| {
+            mode(live) != mode(upper)
+                || fs::read_dir(upper).map_or(true, |mut entries| entries.next().is_some())
+        })
     }
 
     /// After the program is gone, whichever way the call ended. Staged: checks every change

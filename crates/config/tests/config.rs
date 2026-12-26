@@ -194,14 +194,6 @@ fn planned_keys_say_they_are_not_built_yet() {
 }
 
 #[test]
-fn mcp_sections_are_planned_not_unknown() {
-    for (text, line) in [("[model]\n\n[mcp.github]\ncommand = \"x\"\n", 3), ("\n[mcp]\n", 2)] {
-        let msg = assert_at(text, Some(line), Some("mcp"));
-        assert!(msg.contains("planned but not built yet"), "{msg}");
-    }
-}
-
-#[test]
 fn allow_paths_must_be_relative_and_stay_inside() {
     let abs = assert_at("[allow]\nread = [\"/etc\"]\n", Some(2), Some("allow.read"));
     assert!(abs.contains("relative"), "{abs}");

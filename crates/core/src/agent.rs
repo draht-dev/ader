@@ -23,6 +23,7 @@ use ader_llm::{
     Attempt, Billing, Chain, LlmError, Message, Provider, Request, Response, StopReason, StreamEvent,
     SystemBlock, Tool, ToolUse, Usage, UsageKnown,
 };
+use ader_mcp::Servers;
 use ader_tools::{SanitizedCatalog, Source, ToolCatalog, ToolHost, ToolProvider};
 use serde_json::{json, Value};
 
@@ -202,6 +203,7 @@ pub struct Agent {
     own_sessions: bool,
     /// The user was told that programs run under Landlock in place of bubblewrap: once per agent, not per task.
     fallback_told: AtomicBool,
+    mcp: Servers,
 }
 
 struct Stats {
@@ -308,6 +310,7 @@ impl Agent {
             project: ProjectContext::default(),
             own_sessions: false,
             fallback_told: AtomicBool::new(false),
+            mcp: Servers::default(),
         }
     }
 
@@ -324,6 +327,14 @@ impl Agent {
     #[must_use]
     pub fn with_project(mut self, project: ProjectContext) -> Self {
         self.project = project;
+        self
+    }
+
+    /// Gives every task the tools of these MCP servers and masks the secrets they are configured with.
+    #[must_use]
+    pub fn with_mcp(mut self, servers: Servers) -> Self {
+        self.redactor = self.redactor.plus(servers.secrets());
+        self.mcp = servers;
         self
     }
 
@@ -376,7 +387,7 @@ impl Agent {
     }
 
     pub fn with_redactor(mut self, redactor: Redactor) -> Self {
-        self.redactor = redactor;
+        self.redactor = redactor.plus(self.mcp.secrets());
         self
     }
 
@@ -650,7 +661,8 @@ impl Agent {
         let (catalog, catalog_error) = if cancel.load(Ordering::Relaxed) {
             (SanitizedCatalog::builtin(), None)
         } else {
-            match self.catalog.for_config(task.config).and_then(|c| c.sanitized(&self.redactor)) {
+            let catalog = self.catalog.for_config(task.config).and_then(|c| self.mcp.name_in(&c));
+            match catalog.and_then(|c| c.sanitized(&self.redactor)) {
                 Ok(catalog) => (Arc::new(catalog), None),
                 Err(e) => (SanitizedCatalog::builtin(), Some(e.to_string())),
             }
@@ -838,7 +850,9 @@ impl Agent {
                         return Finish::error(String::new(), format!("cannot use the tool catalog: {e}"))
                     }
                 };
-                Arc::new(self.providers.iter().fold(host, |h, (s, p)| h.with_provider(s.clone(), p.clone())))
+                let host =
+                    self.providers.iter().fold(host, |h, (s, p)| h.with_provider(s.clone(), p.clone()));
+                Arc::new(self.mcp.attach(host))
             }
             Err(e) => {
                 return Finish::error(

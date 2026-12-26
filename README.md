@@ -6,7 +6,8 @@ in QuickJS. A script can read several files, compare them and return just the
 relevant lines in one turn. Rust checks each file operation and command against
 your `ader.toml` rules.
 
-**No telemetry.** ader itself sends only model requests. These can contain your prompt,
+**No telemetry.** ader itself sends only model requests, and requests to the
+[MCP servers](docs/mcp.md) you configure. Model requests can contain your prompt,
 source code and command output. Choose a provider you trust with that data.
 
 ## Quickstart from source
@@ -182,7 +183,9 @@ The built-in host functions are `tools.fs.read`, `tools.fs.list`, `tools.fs.writ
 `allow.net` lists a host. In a project with a code graph from `draht-tools kg build`,
 `tools.code.exports`, `tools.code.references` and `tools.code.importers` answer which
 exports nothing uses, where a symbol is used and which files import a file
-([code graph](docs/code.md)). Scripts can call `api()` to list
+([code graph](docs/code.md)). MCP servers from `[mcp.<name>]` in `ader.toml` (stdio or
+Streamable HTTP) are available as `tools.<name>.<tool>(...)`
+([MCP servers](docs/mcp.md)). Scripts can call `api()` to list
 names, `await api("fs.read", "exec")` for signatures or
 `await api({ query: "list files" })` to search. Looking up a function grants no
 permissions. The tool declarations and system prompt stay stable during a task so
