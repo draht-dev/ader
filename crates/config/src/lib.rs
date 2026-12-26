@@ -22,7 +22,7 @@ use toml_edit::{Document, Item, TableLike};
 
 pub use deny::{CommandPattern, DenyPattern, DenyRule, PathPattern};
 pub use layer::global_config_file;
-pub use mcp::{Mcp, McpServer, McpTransport, McpUrl, Part, Template};
+pub use mcp::{Mcp, McpHost, McpServer, McpTransport, McpUrl, Part, Template};
 pub use net::{parse_port, NetHost, NetRule, DEFAULT_PORTS};
 pub use roles::{load_role, ModelChoice, RoleChain, ROUTER_FILE};
 

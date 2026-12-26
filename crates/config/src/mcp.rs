@@ -5,6 +5,7 @@
 //! only reads the names, whoever starts the servers looks the values up.
 
 use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 
 use ader_credentials::{CREDENTIAL_VARS, FD_VAR, HANDOVER_OTHER};
@@ -17,7 +18,9 @@ use crate::{describe, ConfigError, Layer, SandboxBackend, Source};
 const PROJECT_ENV: &str = "project_env";
 const PROJECT_HOSTS: &str = "project_hosts";
 pub(crate) const PERMISSIONS: [&str; 2] = [PROJECT_ENV, PROJECT_HOSTS];
-const SERVER_KEYS: &[&str] = &["command", "env", "url", "headers", "enabled"];
+const SERVER_KEYS: &[&str] = &["command", "env", "sandbox", "url", "headers", "enabled"];
+/// Longest name of a server. Its identifier in scripts is as long at most, and never cut.
+const MAX_SERVER_NAME_CHARS: usize = 64;
 /// Headers that carry a credential by definition, so their value must be a reference.
 const CREDENTIAL_HEADERS: &[&str] = &["authorization", "proxy-authorization", "cookie"];
 /// Headers the client writes itself.
@@ -41,8 +44,8 @@ pub struct Mcp {
     pub servers: BTreeMap<String, McpServer>,
     /// Variables a project file's servers may reference. Global file only.
     pub project_env: Vec<String>,
-    /// `host` or `host:port` a project file's servers may use. Global file only.
-    pub project_hosts: Vec<String>,
+    /// Addresses a project file's servers may use. Global file only.
+    pub project_hosts: Vec<McpHost>,
 }
 
 impl Mcp {
@@ -58,6 +61,12 @@ impl Mcp {
 #[derive(Debug, Clone, PartialEq)]
 pub struct McpServer {
     pub enabled: bool,
+    /// From the user's own file, not from the project's: its program need not be in `allow.exec`.
+    pub global: bool,
+    /// `false`: the program runs outside the OS sandbox. Only the global file can say so.
+    pub sandbox: bool,
+    /// The line of the key `sandbox`, if the file has it.
+    sandbox_set: Option<Option<usize>>,
     /// `None` only for an entry that just switches a server off.
     pub transport: Option<McpTransport>,
     /// The file and line the server is defined on, for messages.
@@ -67,7 +76,7 @@ pub struct McpServer {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum McpTransport {
-    /// A program of `allow.exec` that speaks MCP on stdin and stdout.
+    /// A program that speaks MCP on stdin and stdout.
     Stdio { program: String, args: Vec<String>, env: BTreeMap<String, Template> },
     /// A Streamable HTTP endpoint.
     Http { url: McpUrl, headers: BTreeMap<String, Template> },
@@ -147,7 +156,7 @@ impl Template {
 pub struct McpUrl {
     pub text: String,
     pub https: bool,
-    /// Lower case; an IPv6 address keeps its brackets.
+    /// As [`McpHost::host`].
     pub host: String,
     /// The port, also when it is the scheme's default.
     pub port: u16,
@@ -175,18 +184,34 @@ impl McpUrl {
     }
 
     fn is_loopback(&self) -> bool {
+        let v6 = self.host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
         self.host == "localhost"
-            || self.host == "[::1]"
-            || self.host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+            || self.host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+            || v6.is_some_and(|ip| ip.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback()))
     }
 
-    /// How [`Mcp::project_hosts`] lists this address.
+    /// How [`Mcp::project_hosts`] would list this address.
     fn address(&self) -> String {
         if self.port == default_port(self.https) {
             self.host.clone()
         } else {
             format!("{}:{}", self.host, self.port)
         }
+    }
+}
+
+/// An entry of [`Mcp::project_hosts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpHost {
+    /// A name in lower case or an address; one of IPv6 has brackets and its one short form.
+    pub host: String,
+    /// `None` is the default port of whatever scheme is used.
+    pub port: Option<u16>,
+}
+
+impl McpHost {
+    fn permits(&self, url: &McpUrl) -> bool {
+        self.host == url.host && self.port.unwrap_or(default_port(url.https)) == url.port
     }
 }
 
@@ -198,13 +223,13 @@ fn default_port(https: bool) -> u16 {
     }
 }
 
-/// `host` or `host:port`, the host in lower case. `None` unless it is a name or an address of plain
+/// `host` or `host:port`, the host as in [`McpHost`]. `None` unless it is a name or an address of plain
 /// characters.
 fn split_authority(text: &str) -> Option<(String, Option<u16>)> {
     let (host, port) = match text.strip_prefix('[') {
         Some(rest) => {
             let (address, after) = rest.split_once(']')?;
-            address.parse::<std::net::Ipv6Addr>().ok()?;
+            let address: Ipv6Addr = address.parse().ok()?;
             (format!("[{address}]"), if after.is_empty() { None } else { Some(after.strip_prefix(':')?) })
         }
         None => match text.split_once(':') {
@@ -248,12 +273,6 @@ fn is_reserved_var(name: &str) -> bool {
     CREDENTIAL_VARS.contains(&name) || HANDOVER_OTHER.contains(&name) || name == FD_VAR
 }
 
-/// The name as a script writes it, by the catalog's rule: two servers with one identifier would take
-/// each other's place there.
-fn identifier(name: &str) -> String {
-    name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '$' { c } else { '_' }).collect()
-}
-
 fn at(table: &dyn TableLike, key: &str, item: &Item) -> Option<std::ops::Range<usize>> {
     table.get_key_value(key).and_then(|(k, _)| k.span()).or_else(|| item.span())
 }
@@ -295,6 +314,10 @@ impl Source<'_> {
                     if name.trim().is_empty() || name.chars().any(char::is_control) {
                         return Err(self.error(span, Some("mcp"), format!("server name {name:?} is blank")));
                     }
+                    if name.chars().count() > MAX_SERVER_NAME_CHARS {
+                        let why = format!("a server name has at most {MAX_SERVER_NAME_CHARS} characters");
+                        return Err(self.error(span, Some(&field), why));
+                    }
                     // `tools` is the root of every name in a script, so nothing below it can be called that.
                     if name == "tools" {
                         return Err(self.error(span, Some(&field), "a server cannot be called `tools`"));
@@ -320,6 +343,8 @@ impl Source<'_> {
         self.check_keys(table, field, SERVER_KEYS)?;
         let sub = |key: &str| format!("{field}.{key}");
         let enabled = table.get("enabled").map_or(Ok(true), |i| self.boolean(i, &sub("enabled")))?;
+        // Whether it goes with the rest is `merge`'s to say: in a project file it is refused in any case.
+        let sandbox = table.get("sandbox").map_or(Ok(true), |i| self.boolean(i, &sub("sandbox")))?;
         // A key that belongs to the other transport would be ignored: an error instead.
         let misplaced = |key: &str, needs: &str| match table.get(key) {
             None => Ok(()),
@@ -338,9 +363,7 @@ impl Source<'_> {
             (Some(command), None) => {
                 misplaced("headers", "url")?;
                 let (program, args) = self.mcp_command(command, &sub("command"))?;
-                let env = self.templates(table.get("env"), &sub("env"), &|name, _| {
-                    (!is_env_name(name)).then(|| "is not a variable name".to_owned())
-                })?;
+                let env = self.templates(table.get("env"), &sub("env"), Values::Env)?;
                 Some(McpTransport::Stdio { program, args, env })
             }
             (None, Some(url)) => {
@@ -348,7 +371,7 @@ impl Source<'_> {
                 let text = self.string(url, &sub("url"))?;
                 let parsed = McpUrl::parse(&text)
                     .map_err(|why| self.error(url.span(), Some(&sub("url")), format!("the URL {why}")))?;
-                let headers = self.templates(table.get("headers"), &sub("headers"), &header_problem)?;
+                let headers = self.templates(table.get("headers"), &sub("headers"), Values::Headers)?;
                 Some(McpTransport::Http { url: parsed, headers })
             }
             (None, None) => {
@@ -363,7 +386,9 @@ impl Source<'_> {
                 None
             }
         };
-        Ok(McpServer { enabled, transport, file: self.path.to_path_buf(), line })
+        let sandbox_set = table.get("sandbox").map(|i| self.error(at(table, "sandbox", i), None, "").line);
+        let file = self.path.to_path_buf();
+        Ok(McpServer { enabled, global: false, sandbox, sandbox_set, transport, file, line })
     }
 
     /// A program name as in `allow.exec`, and its arguments, which are taken as they are.
@@ -398,7 +423,7 @@ impl Source<'_> {
             return Err(self.error(
                 array.get(0).and_then(|v| v.span()),
                 Some(field),
-                format!("program {program:?} must be a bare program name that allow.exec lists"),
+                format!("program {program:?} must be a bare program name, which is looked up on PATH"),
             ));
         }
         Ok((program, words))
@@ -408,7 +433,7 @@ impl Source<'_> {
         &self,
         item: Option<&Item>,
         field: &str,
-        problem: &dyn Fn(&str, &[Part]) -> Option<String>,
+        kind: Values,
     ) -> Result<BTreeMap<String, Template>, ConfigError> {
         let mut out: BTreeMap<String, Template> = BTreeMap::new();
         let Some(item) = item else { return Ok(out) };
@@ -428,10 +453,10 @@ impl Source<'_> {
                 return Err(fail("the value holds NUL".to_owned()));
             }
             let parts = Template::parse(text).map_err(fail)?;
-            if let Some(why) = problem(name, &parts) {
+            if let Some(why) = kind.problem(name, &parts) {
                 return Err(fail(format!("`{name}` {why}")));
             }
-            if field.contains(".headers.") && out.keys().any(|k| k.eq_ignore_ascii_case(name)) {
+            if kind == Values::Headers && out.keys().any(|k| k.eq_ignore_ascii_case(name)) {
                 return Err(fail(format!("header `{name}` is given twice")));
             }
             let line = self.error(at(table, name, item), None, "").line;
@@ -455,19 +480,30 @@ impl Source<'_> {
         Ok(names)
     }
 
-    fn project_hosts(&self, item: &Item, field: &str) -> Result<Vec<String>, ConfigError> {
-        self.strings(item, field)?
-            .into_iter()
-            .map(|entry| match split_authority(&entry) {
-                Some((host, None)) => Ok(host),
-                Some((host, Some(port))) => Ok(format!("{host}:{port}")),
-                None => Err(self.error(
-                    item.span(),
-                    Some(field),
-                    format!("{entry:?} is not a host or host:port (no scheme, path or wildcard)"),
-                )),
+    fn project_hosts(&self, item: &Item, field: &str) -> Result<Vec<McpHost>, ConfigError> {
+        let host = |entry: String| {
+            split_authority(&entry).map(|(host, port)| McpHost { host, port }).ok_or_else(|| {
+                let why = format!("{entry:?} is not a host or host:port (no scheme, path or wildcard)");
+                self.error(item.span(), Some(field), why)
             })
-            .collect()
+        };
+        self.strings(item, field)?.into_iter().map(host).collect()
+    }
+}
+
+/// What a table of [`Template`]s is for.
+#[derive(Clone, Copy, PartialEq)]
+enum Values {
+    Env,
+    Headers,
+}
+
+impl Values {
+    fn problem(self, name: &str, parts: &[Part]) -> Option<String> {
+        match self {
+            Self::Env => (!is_env_name(name)).then(|| "is not a variable name".to_owned()),
+            Self::Headers => header_problem(name, parts),
+        }
     }
 }
 
@@ -499,9 +535,21 @@ pub(crate) fn merge(
     backend: SandboxBackend,
 ) -> Result<Mcp, ConfigError> {
     let mut out = global.map(|g| g.config.mcp.clone()).unwrap_or_default();
+    for (name, server) in &mut out.servers {
+        server.global = true;
+        if let (Some(line), None | Some(McpTransport::Http { .. })) = (server.sandbox_set, &server.transport)
+        {
+            return Err(ConfigError {
+                path: server.file.clone(),
+                line,
+                field: Some(format!("mcp.{name}.sandbox")),
+                message: "only goes with `command`".to_owned(),
+                global_lookup: false,
+                loosens: false,
+            });
+        }
+    }
     let Some(project) = project else { return Ok(out) };
-    let known: BTreeMap<String, String> =
-        out.servers.keys().map(|name| (identifier(name), name.clone())).collect();
     for (name, server) in &project.config.mcp.servers {
         let refuse = |key: &str, line: Option<usize>, message: String| {
             let field = format!("mcp.{name}{key}");
@@ -514,22 +562,22 @@ pub(crate) fn merge(
                 global_lookup: false,
             }
         };
-        if let Some(existing) = known.get(&identifier(name)) {
-            let global = &out.servers[existing];
+        // The same name is the same server. Two names that scripts would write alike are two servers: the
+        // catalog numbers the project's.
+        if let Some(global) = out.servers.get_mut(name) {
             let at = format!(
                 "{}{}",
                 global.file.display(),
                 global.line.map_or(String::new(), |line| format!(":{line}"))
             );
-            if existing != name || server.transport.is_some() {
+            if server.transport.is_some() {
                 return Err(refuse(
                     "",
                     None,
-                    format!("the global file defines `{existing}` ({at}); a project file may only switch it off (enabled = false)"),
+                    format!("the global file defines `{name}` ({at}); a project file may only switch it off (enabled = false)"),
                 ));
             }
-            let enabled = global.enabled && server.enabled;
-            out.servers.entry(existing.clone()).and_modify(|s| s.enabled = enabled);
+            global.enabled &= server.enabled;
             continue;
         }
         if let (true, Some(transport)) = (server.enabled, &server.transport) {
@@ -549,8 +597,8 @@ pub(crate) fn merge(
             }
             match transport {
                 McpTransport::Http { url, headers } => {
-                    let address = url.address();
-                    if !out.project_hosts.contains(&address) {
+                    if !out.project_hosts.iter().any(|host| host.permits(url)) {
+                        let address = url.address();
                         return Err(refuse(
                             ".url",
                             None,
@@ -578,13 +626,47 @@ pub(crate) fn merge(
         }
         out.servers.insert(name.clone(), server.clone());
     }
+    // Such a server needs no entry in `allow.exec`, starts in the project and takes code from there (`npx`), and
+    // the sandbox is what holds it.
+    let own_choice = global.is_some_and(|g| g.set.contains_key("sandbox.backend"));
+    if backend == SandboxBackend::Off && !own_choice {
+        let relies = |(_, s): &(&String, &McpServer)| {
+            s.global && s.enabled && s.sandbox && matches!(s.transport, Some(McpTransport::Stdio { .. }))
+        };
+        if let Some((name, server)) = out.servers.iter().find(relies) {
+            let line = server.line.map_or(String::new(), |line| format!(":{line}"));
+            return Err(ConfigError {
+                path: PathBuf::from(crate::FILE_NAME),
+                line: project.set.get("sandbox.backend").copied().flatten(),
+                field: Some("sandbox.backend".to_owned()),
+                message: format!(
+                    "the MCP server `{name}` of the global file ({}{line}) runs in the sandbox; a project file may \
+                     switch that off only together with the server (`[mcp.{name}]` enabled = false)",
+                    server.file.display()
+                ),
+                global_lookup: false,
+                loosens: true,
+            });
+        }
+    }
     Ok(out)
 }
 
-/// The permissions are the global file's to give.
-pub(crate) fn check_project(project: &Layer) -> Option<(String, Option<usize>)> {
-    PERMISSIONS.iter().find_map(|key| {
+/// What only the global file may say: the field a project file sets all the same, its line and the reason.
+pub(crate) fn check_project(project: &Layer) -> Option<(String, Option<usize>, &'static str)> {
+    let permission = PERMISSIONS.iter().find_map(|key| {
         let field = format!("mcp.{key}");
-        project.set.get(&field).map(|line| (field, *line))
+        let line = *project.set.get(&field)?;
+        Some((
+            field,
+            line,
+            "only the global file may set this: it says what the servers of a project file may do",
+        ))
+    });
+    permission.or_else(|| {
+        project.config.mcp.servers.iter().find_map(|(name, server)| {
+            let why = "only the global file may set this: it says which server runs outside the sandbox";
+            Some((format!("mcp.{name}.sandbox"), server.sandbox_set?, why))
+        })
     })
 }

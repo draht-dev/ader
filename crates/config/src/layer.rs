@@ -46,13 +46,12 @@ pub fn global_config_file(var: impl Fn(&str) -> Option<OsString>) -> Result<Opti
 /// Keys only the global file may set. Checked on every project file, also without a global one: a
 /// `bwrap` named by a project would run with the user's rights and defeat the sandbox.
 pub(crate) fn check_project(project: &Layer, project_path: &Path) -> Result<(), ConfigError> {
-    if let Some((field, line)) = crate::mcp::check_project(project) {
+    if let Some((field, line, why)) = crate::mcp::check_project(project) {
         return Err(ConfigError {
             path: project_path.to_path_buf(),
             line,
             field: Some(field),
-            message: "only the global file may set this: it says what the servers of a project file may do"
-                .to_owned(),
+            message: why.to_owned(),
             loosens: true,
             global_lookup: false,
         });
