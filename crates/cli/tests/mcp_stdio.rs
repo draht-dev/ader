@@ -473,6 +473,33 @@ fn servers_that_do_not_want_to_end_do_not_add_up() {
     wait_until(file.to_str().unwrap(), false);
 }
 
+/// So a call that still waits for its turn must not end the server on its own: that would take its time
+/// before the others get theirs.
+#[test]
+fn a_waiting_call_leaves_the_end_of_a_cancelled_server_to_the_task() {
+    let f = Fixture::new();
+    let seen = f.outside().join("seen");
+    let on_call = format!("case \"$line\" in *hang*) echo hang >> {seen:?} ;; *) text up ;; esac");
+    let h = outside(&f, SandboxBackend::Off, "", &format!("{}\necho eof >> {seen:?}\n", modern(&on_call)));
+    assert_eq!(text(&h).as_deref(), Ok("up"));
+    let cancel = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let call = || {
+            let ctx = CallContext::new(Instant::now() + Duration::from_secs(60), &cancel);
+            let e = h.call("docs.do", json!({"how": "hang"}), &ctx).unwrap_err();
+            assert_eq!(kind(&e), "cancelled", "{e:?}");
+        };
+        let until = Instant::now() + Duration::from_secs(10);
+        (0..3).for_each(|_| drop(scope.spawn(call)));
+        while fs::read_to_string(&seen).unwrap_or_default() != "hang\n" && Instant::now() < until {
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(200));
+        cancel.store(true, Ordering::SeqCst);
+    });
+    assert_eq!(fs::read_to_string(&seen).unwrap(), "hang\n");
+}
+
 /// The host is what a task has; without it nothing of the server is left, children included.
 #[test]
 fn a_server_ends_with_the_host() {

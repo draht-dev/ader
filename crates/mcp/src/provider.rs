@@ -1,6 +1,7 @@
 //! The servers of one task as a [`ToolProvider`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -78,6 +79,8 @@ impl Server {
             return Err(Fail::protocol("it is no program"));
         };
         let mut slot = state.lock().unwrap_or_else(PoisonError::into_inner);
+        // It waited for its turn, and may be over by now. Then the server is not its business.
+        limit.check()?;
         drop(slot.cancelled.take());
         let running = slot.running.take().and_then(|s| s.if_usable());
         let mut server = match running {
@@ -91,8 +94,9 @@ impl Server {
         };
         let result = match exchange(&mut server) {
             // The task is over, and the user waits for all its servers to end. This one gets its time with
-            // the others. In a sandbox its changes have to go before anything else happens in the project.
-            Err(Fail::Cancelled) if !server.is_confined() => {
+            // the others. In a sandbox its changes have to go before anything else happens in the project. When
+            // only the script is over, the task goes on, and the server must not work on beside it.
+            Err(Fail::Cancelled) if !server.is_confined() && limit.ctx.cancel.load(Ordering::SeqCst) => {
                 slot.cancelled = Some(Box::new(server));
                 return Err(Fail::Cancelled);
             }

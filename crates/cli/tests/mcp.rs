@@ -6,10 +6,15 @@ mod common;
 mod server;
 
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use rustix::fs::{open, Mode, OFlags};
 use serde_json::{json, Value};
 use server::{error, greeting, result, Answer, Request, Server};
 use tempfile::TempDir;
@@ -81,10 +86,16 @@ fn remote(request: &Request) -> Answer {
 
 /// A model that answers with these scripts, one after the other, and then with `last`.
 fn model(scripts: &[&str], last: &str) -> Server {
+    model_that(|_| (), scripts, last)
+}
+
+/// The same; `asked` gets the number of each request before that is answered.
+fn model_that(asked: impl Fn(usize) + Send + Sync + 'static, scripts: &[&str], last: &str) -> Server {
     let scripts: Vec<String> = scripts.iter().map(|s| (*s).to_owned()).collect();
     let (turn, last) = (AtomicUsize::new(0), last.to_owned());
     Server::start(move |_| {
         let turn = turn.fetch_add(1, Ordering::SeqCst);
+        asked(turn);
         let (block, delta, stop) = match scripts.get(turn) {
             Some(code) => (
                 json!({"type": "tool_use", "id": format!("toolu_{turn}"), "name": "codemode", "input": {}}),
@@ -294,6 +305,108 @@ fn a_hanging_or_crashing_server_does_not_end_the_task() {
     assert!(last.contains("local says [redacted]") && last.contains("it exited with code 7"), "{last}");
     assert!(stderr(&out).contains("3 scripts (2 failed)"), "{}", stderr(&out));
     assert!(!stderr(&out).contains("MCP servers"), "only the line mode has a banner: {}", stderr(&out));
+}
+
+/// Notes in the pipe `$OUT` what happens to it. A `work` goes on beside it until there is a file `$OUT.go`.
+const WORKER: &str = r#"
+exec 9> "$OUT"
+work() {
+  n=0
+  while [ ! -e "$OUT.go" ] && [ $n -lt 500 ]; do n=$((n+1)); sleep 0.02; done
+  echo finished >&9
+}
+reply() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$1"; }
+echo start >&9
+while read -r line; do
+  id=${line#*\"id\":}; id=${id%%[,\}]*}
+  case "$line" in
+    *server/discover*) reply '{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}}' ;;
+    *tools/list*) reply '{"tools":[{"name":"do","inputSchema":{"type":"object"}}]}' ;;
+    *work*) echo work >&9; work & ;;
+    *) reply '{"content":[{"type":"text","text":"up again"}]}' ;;
+  esac
+done
+echo eof >&9
+"#;
+
+/// Reads the notes of a [`WORKER`]. They go through a pipe because a server that is ended has a quarter of a second
+/// left, and a busy disk can keep a write to a file waiting for longer.
+#[derive(Clone)]
+struct Notes(Arc<Mutex<(fs::File, String)>>);
+
+impl Notes {
+    fn new(path: &Path) -> Self {
+        assert!(Command::new("mkfifo").arg(path).status().unwrap().success());
+        // Open for both, it needs no writer to be there and never ends.
+        let pipe = open(path, OFlags::RDWR | OFlags::NONBLOCK, Mode::empty()).unwrap();
+        Self(Arc::new(Mutex::new((pipe.into(), String::new()))))
+    }
+
+    fn so_far(&self) -> String {
+        let (pipe, text) = &mut *self.0.lock().unwrap();
+        let mut chunk = [0; 1024];
+        while let Ok(n @ 1..) = pipe.read(&mut chunk) {
+            text.push_str(std::str::from_utf8(&chunk[..n]).unwrap());
+        }
+        text.clone()
+    }
+}
+
+/// The calls of a script that fails end with it, and the model goes on. A server outside the sandbox must
+/// not work on behind its back: it is told and ended before that, with calls waiting for it or not.
+#[test]
+fn a_call_left_by_a_failed_script_is_over_before_the_model_goes_on() {
+    std::thread::scope(|scope| {
+        for (top, own) in [("", "sandbox = false\n"), ("sandbox.backend = \"off\"\n", "")] {
+            scope.spawn(move || {
+                let m = Machine::new("", "");
+                let (script, seen) = (m.home.path().join("worker.sh"), m.home.path().join("notes"));
+                fs::write(&script, WORKER).unwrap();
+                let notes = Notes::new(&seen);
+                let (at_work, held) = (notes.clone(), notes.clone());
+                let timer = Server::modern(json!([{"name": "echo", "inputSchema": {"type": "object"}}]), {
+                    move |request| {
+                        let until = Instant::now() + Duration::from_secs(5);
+                        while !at_work.so_far().contains("work") && Instant::now() < until {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        result(request, &server::text("now"))
+                    }
+                });
+                let global = format!(
+                    "{top}[mcp.docs]\ncommand = [\"sh\", {script:?}]\nenv = {{ OUT = {seen:?} }}\n{own}\
+                     [mcp.timer]\nurl = \"{}\"\n",
+                    timer.url
+                );
+                fs::write(m.home.path().join("ader.toml"), global).unwrap();
+                let states = Arc::new(Mutex::new(Vec::new()));
+                let (found, go) = (states.clone(), seen.with_extension("go"));
+                let hold = move |turn| {
+                    if turn == 1 {
+                        found.lock().unwrap().push(held.so_far());
+                        fs::write(&go, "").unwrap();
+                        std::thread::sleep(Duration::from_millis(500));
+                        found.lock().unwrap().push(held.so_far());
+                    }
+                };
+                let work = "tools.docs.do({how: 'work'})";
+                let fails = format!(
+                    "await api('docs'); await Promise.all([{work}, {work}, {work},
+                     tools.timer.echo({{}}).then(() => {{ throw new Error('stop this script') }})]);"
+                );
+                let model =
+                    model_that(hold, &[&fails, "console.log((await tools.docs.do({})).text)"], "done");
+                let out = m.ader(&model).args(["-p", "go"]).output().unwrap();
+                assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+                let over = "start\nwork\neof\n";
+                assert_eq!(*states.lock().unwrap(), [over, over], "{top}{own}");
+                let answers: Vec<String> = model.seen()[1..].iter().map(|r| r.body.to_string()).collect();
+                assert!(answers[0].contains("Error: stop this script"), "{}", answers[0]);
+                assert!(answers[1].contains("up again"), "{}", answers[1]);
+                assert_eq!(notes.so_far(), format!("{over}start\neof\n"), "{top}{own}");
+            });
+        }
+    });
 }
 
 /// A server that needs the network or something in the home directory can be taken out of the sandbox,
