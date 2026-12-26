@@ -135,20 +135,26 @@ pub mod tests {
         }
         let lookups = all_in_use(silent);
         let started = Instant::now();
-        let in_time = || started.elapsed() > Duration::from_secs(5);
-        match lookups.ask("one-more.example.com", 443, &in_time) {
+        let too_late = || started.elapsed() > Duration::from_secs(5);
+        // A lookup is open before its thread has come to the resolver.
+        while ASKED.load(Ordering::SeqCst) < MAX_OPEN {
+            assert!(!too_late(), "only {ASKED:?} lookups came to the resolver");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let asked = Instant::now();
+        match lookups.ask("one-more.example.com", 443, &too_late) {
             Err(NetError::Refused(v)) => {
                 let e = ader_engine::HostError::from(v);
                 assert_eq!((&e.fields["kind"], &e.fields["limit"]), (&json!("budget"), &json!(16)), "{e:?}");
             }
             other => panic!("not refused: {other:?}"),
         }
-        assert!(started.elapsed() < Duration::from_secs(1), "not at once: {:?}", started.elapsed());
+        assert!(asked.elapsed() < Duration::from_secs(1), "not at once: {:?}", asked.elapsed());
 
         GIVES_UP.store(true, Ordering::SeqCst);
         let free = loop {
-            match lookups.ask("one-more.example.com", 443, &in_time) {
-                Err(NetError::Refused(_)) if !in_time() => thread::sleep(Duration::from_millis(5)),
+            match lookups.ask("one-more.example.com", 443, &too_late) {
+                Err(NetError::Refused(_)) if !too_late() => thread::sleep(Duration::from_millis(5)),
                 other => break other,
             }
         };
