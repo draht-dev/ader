@@ -369,6 +369,20 @@ fn signed_thinking_stops_the_chain_at_another_provider_with_a_clear_error() {
 }
 
 #[test]
+fn a_call_id_that_masking_makes_unusable_elsewhere_does_not_cross_providers() {
+    // The id is fine as the model wrote it; what goes out is `[redacted]`, which Anthropic refuses.
+    const ID: &str = "sk-model-credential-0123";
+    let (mut setup, scripts) = chain(vec![
+        ("openai/a", vec![script(ID, "return 1"), Reply::Fail(overloaded())]),
+        ("anthropic/b", vec![done("no")]),
+    ]);
+    setup.redactor = Redactor::with_credentials([], [ID.to_owned()]);
+    let run = setup.run();
+    assert_eq!((run.report.exit, scripts[1].requests().len()), (Exit::Error, 0), "{:?}", run.report);
+    assert!(run.error().contains("a tool call id that other providers do not accept"), "{}", run.error());
+}
+
+#[test]
 fn a_model_that_cannot_take_the_history_is_passed_over_for_one_that_can() {
     let (setup, scripts) = chain(vec![
         ("anthropic/a", vec![signed_turn(), Reply::Fail(overloaded())]),

@@ -236,8 +236,8 @@ impl<'a> Route<'a> {
     }
 
     /// Moves to the next model that can answer `turn` after `error`, or says why the task ends. `answer_began`: content
-    /// of an answer arrived in the failed call. `history` has no part of the failed turn, and `budget` holds
-    /// what the failed call billed.
+    /// of an answer arrived in the failed call. `history` is what the failed call sent, masked, and `budget` holds what
+    /// it billed.
     pub(crate) fn fall_back(
         &mut self,
         turn: u32,

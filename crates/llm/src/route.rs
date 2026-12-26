@@ -209,7 +209,7 @@ fn check_plain<'a>(blocks: &'a [Value], ids: &mut HashSet<&'a str>) -> Result<()
                 let portable = (1..=MAX_CALL_ID_BYTES).contains(&id.len())
                     && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
                 if !portable {
-                    return Err(Shape("a tool call id in one provider's own format"));
+                    return Err(Shape("a tool call id that other providers do not accept"));
                 }
                 if !ids.insert(id) {
                     return Err(Shape("a tool call id used twice"));

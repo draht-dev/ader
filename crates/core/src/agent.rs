@@ -817,7 +817,7 @@ impl Agent {
                     if route.role().is_some() && cancel.load(Ordering::SeqCst) {
                         return Finish::cancelled();
                     }
-                    let stay = match route.fall_back(turn, &e, answer_began, &history, &budget) {
+                    let stay = match route.fall_back(turn, &e, answer_began, &outbound.messages, &budget) {
                         Ok(fallback) => {
                             let mut line = json!({"type": "model_fallback", "time": now_rfc3339()});
                             if let (Some(line), Value::Object(fields)) =
