@@ -119,7 +119,7 @@ fn the_files_found_as_reaching_are_those_the_predicate_lets_through() {
 #[test]
 fn file_ids_are_those_of_the_builder() {
     for (file, id) in [
-        ("src/foo-bar.worker.ts", "src_foo_bar_worker"),
+        ("src/a-b.worker.ts", "src_a_b_worker"),
         ("src/__a..b__.ts", "src_a_b"),
         ("src/caf\u{e9}-x.ts", "src_caf\u{e9}_x"),
         ("src/cafe\u{301}_x.ts", "src_caf\u{e9}_x"),
