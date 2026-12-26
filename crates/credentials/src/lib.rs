@@ -183,13 +183,9 @@ impl Handover {
 
 /// Reads the descriptor `fd` to its end and holds what it carried for [`var`] and [`vars`].
 ///
-/// Only an anonymous pipe is accepted (`/proc/self/fd/N` reads `pipe:[inode]`): a regular file or
-/// memfd could be read again from its start by every program that inherits the descriptor, whereas
-/// a pipe that was read to its end holds nothing for them; and reopening a named FIFO through
-/// `/proc` waits for a writer, so one would hang the run. Closing a descriptor by number, or marking it close-on-exec, needs `unsafe`
-/// in every API available here (`rustix::io::close`, `BorrowedFd::borrow_raw`), which the
-/// workspace forbids; so the drained pipe stays open and, being empty with its writer gone,
-/// gives its heirs zero bytes. Reached through `/proc/self/fd`.
+/// Only an anonymous pipe is accepted (`/proc/self/fd/N` reads `pipe:[inode]`). A file or memfd
+/// can be read again from its start, and reopening a named FIFO through `/proc` waits for a writer.
+/// The caller closes the inherited descriptor on return, even if the handover failed.
 pub fn install_from_fd(fd: i32) -> Result<(), String> {
     let path = format!("/proc/self/fd/{fd}");
     let target = std::fs::read_link(&path)
