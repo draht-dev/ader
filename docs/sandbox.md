@@ -135,8 +135,11 @@ instead of the project.
 
 ### Where bubblewrap comes from
 
-Never from the `PATH` of the process or the project. The candidates are `[sandbox] bwrap_path`
-(absolute; the only one when set) and only the global `ader.toml` may set it; a project file that does is a configuration error, then `/usr/bin/bwrap`, `/usr/local/bin/bwrap`,
+If ader cannot find bubblewrap, check `bwrap_path` under `[sandbox]` in your
+[global file](config.md), usually `~/.config/ader/ader.toml`. Use the absolute path to the
+`bwrap` executable. When set, this is the only path ader tries. A project file cannot set it.
+
+ader ignores `PATH`. By default it checks `/usr/bin/bwrap`, `/usr/local/bin/bwrap`,
 `/run/current-system/sw/bin/bwrap`, `/nix/var/nix/profiles/default/bin/bwrap`, then the path
 compiled in through the `ADER_BWRAP_PATH` build variable (the Nix dev shell of `flake.nix` sets it on Linux, so `auto` picks staging in `nix develop`). A candidate is
 refused when it is relative, resolves into the project, is not a regular executable, is **setuid
@@ -202,16 +205,47 @@ number with bit 30 set (the x32 ABI, which shares the native architecture tag) i
 allowed, so Git, Cargo, rg and Bun can run.
 
 Even when `allow.exec` includes `git`, all of `.git/` is read-only for sandboxed
-programs. Git can show history and differences, but cannot stage, commit or merge.
-ader leaves the edits in the working tree for you to review and commit.
+programs. Git can show history and differences [when it can find the repository](#git-in-subfolders-and-linked-worktrees).
+It cannot stage, commit or merge. ader leaves the edits in the working tree for you to review and commit.
 
-**Network**: with an empty `allow.net` the job carries `net: "none"` and there is none. With entries it carries
+**Programs have no network by default.** Run `npm install`, `cargo fetch` or `pip install` yourself outside
+ader. To let a program download packages instead, use bubblewrap and list the registry hosts in
+[`allow.net`](network.md#allownet) in your global file. See the [two ways to use Cargo](#cargo).
+
+With an empty `allow.net` the job carries `net: "none"`. With entries it carries
 `net: { proxy: { handoff } }`, which only bubblewrap accepts. The helper inside the sandbox then listens on
 `127.0.0.1:3128` of the private network namespace and passes that socket to ader over the UNIX socket `handoff`
 (mounted for this alone, and closed by ader before the program starts); ader accepts connections on it from
 outside. seccomp then also lets `AF_INET` and `AF_INET6` sockets through, of type `SOCK_STREAM` with the
 protocol TCP only. The native backend refuses such a job: Landlock can limit the port of a connection, not the
 host, so `exec` is a `Violation` there. [network.md](network.md) describes the proxy.
+
+## Git in subfolders and linked worktrees
+
+Start ader at the repository root if you want Git to see the whole checkout. When the project is
+only a subfolder, Git may report “not a git repository” because it cannot find `.git` above the project.
+For history in that subfolder, add the following to your [global file](config.md). Replace the path
+with the absolute path to the repository's `.git` directory. If you already have a `read` list
+under `[sandbox]`, add the path to it.
+
+```toml
+[sandbox]
+read = ["/path/to/repository/.git"]
+
+[sandbox.env]
+GIT_DISCOVERY_ACROSS_FILESYSTEM = "1"
+```
+
+The variable lets Git look above the mount point of the project. Use `git diff -- .` or
+`git status --short -- .` to check only this subfolder. Without `-- .`, Git may report files
+outside it as deleted or modified, or fail with a permission error.
+
+At the root of a **linked worktree**, `.git` is a file. Use just the `[sandbox]` and `read` lines
+above, pointing to the **main repository's** `.git` directory.
+
+In either case, `sandbox.read` lets **every sandboxed program** read the whole Git history, including committed
+files outside the project. The permission applies across projects while it is in your global file.
+Remove it when you no longer need it.
 
 ## Toolchains and package caches in the home directory
 
@@ -225,9 +259,20 @@ entries, and programs cannot write there.
 * `[sandbox.env]` sets variables, because a program looks for its files below `HOME` unless it is told
   otherwise. It applies with `backend = "off"` too.
 
-Copy what you need.
+Combine the paths you need in one `read` list and the variables in one `[sandbox.env]` table.
 
-**Rust** (without rustup, leave out `"~/.rustup"` and `RUSTUP_HOME`):
+### Cargo
+
+Choose how Cargo gets its packages.
+
+* **Reuse your cache.** Run `cargo fetch` outside ader first. The settings below give Cargo read-only
+  access to your cached packages. You can build with `cargo build --offline`. Even with the registry
+  in `allow.net`, Cargo cannot save new packages to this `CARGO_HOME`.
+* **Download during a build.** Omit the `CARGO_HOME` setting and the `~/.cargo` paths below.
+  Use bubblewrap and [allow the registry hosts](network.md#cargo). Cargo gets a writable cache
+  for one call. A separate `cargo fetch` inside ader will not populate the next call's cache.
+
+For the first option, use these lines. Without rustup, leave out `"~/.rustup"` and `RUSTUP_HOME`.
 
 ```toml
 [sandbox]
@@ -241,6 +286,8 @@ RUSTUP_HOME = "~/.rustup"
 Add `"~/.cargo/config.toml"` if your builds need its settings and it holds no token. Under Landlock a new
 project needs `Cargo.lock` and `target/` before its first build in ader
 ([why](#native-split-grants-with-fail-closed-scan-and-detection-afterwards)).
+
+### Other package managers
 
 **Node** (nvm, and global packages in `~/.npm-global`; the `bin` directories have to be on `PATH`):
 
@@ -271,7 +318,7 @@ UV_PYTHON_INSTALL_DIR = "~/.local/share/uv/python"
 
 **Maven**: `read = ["~/.m2/repository"]` (not tried).
 
-Several of these go into one `read` list and one `[sandbox.env]` table.
+### What to share
 
 **List the directory with the packages, never its parent.** Only what is listed becomes visible. With the lines
 above these files stay out of reach: `~/.cargo/credentials.toml`, `~/.npmrc`,
@@ -279,11 +326,10 @@ above these files stay out of reach: `~/.cargo/credentials.toml`, `~/.npmrc`,
 `~/.local/share/uv` or `~/.npm` as a whole, programs can read the tokens and logs in there. They could print
 them, or send them to a host in `allow.net`.
 
-**What does not work**, because nothing can be written there:
+**Limits of read-only caches**
 
 * A crate that was downloaded but never unpacked: cargo fails with "failed to unpack package". Build once
   outside ader, or run `cargo fetch`.
-* New packages and private registries: get them outside ader first.
 * Go's build cache: it is in the empty `HOME`, so every call compiles from the start.
 * The package cache of uv: uv locks it for writing even to read it, so listing `~/.cache/uv` makes uv fail.
 
