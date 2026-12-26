@@ -119,8 +119,9 @@ its `ader.toml` and set your own limits in the global file (usually
 - [Linux sandbox](docs/sandbox.md) covers bubblewrap, Landlock and seccomp. On macOS
   the default sandbox refuses commands. File tools still work.
 
-**You commit the changes.** ader leaves edits in the working tree. Avoid running two
-tasks that edit the same files at once. One can overwrite the other's work.
+**You commit the changes.** ader leaves edits in the working tree. You can keep editing
+while a task runs. ader's own file tools do not overwrite a [file that changed](docs/tools.md#file-changes)
+since the model last read it. A command the model starts can, for example a formatter.
 
 When you allow `git`, start ader at the repository root for history and diffs.
 In a [subfolder or linked worktree](docs/sandbox.md#git-in-subfolders-and-linked-worktrees)

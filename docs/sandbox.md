@@ -211,6 +211,8 @@ It cannot stage, commit or merge. ader leaves the edits in the working tree for 
 **Programs have no network by default.** Run `npm install`, `cargo fetch` or `pip install` yourself outside
 ader. To let a program download packages instead, use bubblewrap and list the registry hosts in
 [`allow.net`](network.md#allownet) in your global file. See the [two ways to use Cargo](#cargo).
+Without a network npm and pnpm do not try again, so they fail at once. When a program failed because it missed
+the network, the result has a `sandbox_hint` that says so.
 
 With an empty `allow.net` the job carries `net: "none"`. With entries it carries
 `net: { proxy: { handoff } }`, which only bubblewrap accepts. The helper inside the sandbox then listens on
@@ -225,7 +227,8 @@ host, so `exec` is a `Violation` there. [network.md](network.md) describes the p
 Start ader at the repository root if you want Git to see the whole checkout. When the project is
 only a subfolder, Git may report “not a git repository” because it cannot find `.git` above the project.
 For history in that subfolder, add the following to your [global file](config.md). Replace the path
-with the absolute path to the repository's `.git` directory. If you already have a `read` list
+with the absolute path to the repository's `.git` directory. When Git fails for this reason, the `sandbox_hint`
+of the result shows these lines with your path. If you already have a `read` list
 under `[sandbox]`, add the path to it.
 
 ```toml
