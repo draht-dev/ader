@@ -115,6 +115,10 @@ An error during restoration warns that the file may be damaged. Other processes
 can see an in-place write in progress. Neither method calls `fsync` or guarantees
 recovery after a crash.
 
+`tools.fs.rename` replaces an existing target file. It checks the source before
+creating missing destination directories. If the move fails, the host removes
+the empty directories it created.
+
 ## Large results and output files
 
 The [engine](../crates/engine/src/lib.rs) limits one serialized host reply

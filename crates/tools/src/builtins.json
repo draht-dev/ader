@@ -47,7 +47,7 @@
     "outputSchema": { "properties": { "removed": { "type": "boolean" } }, "required": ["removed"] }
   }],
   "fs.rename": [{
-    "description": "Move a regular file, symlink or directory. Throws Violation (allow.write, protected) for either path.",
+    "description": "Move a regular file, symlink or directory. An existing target file is replaced. Throws Violation (allow.write, protected) for either path.",
     "inputSchema": { "properties": { "from": { "type": "string" }, "to": { "type": "string" } }, "required": ["from", "to"] },
     "outputSchema": { "properties": { "renamed": { "type": "boolean" } }, "required": ["renamed"] }
   }],

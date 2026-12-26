@@ -208,6 +208,9 @@ pub fn read_body(
     let mut file =
         open_nonblocking(OpenOptions::new().read(true), &req.path).map_err(|e| fail("cannot open", e))?;
     let meta = file.metadata().map_err(|e| fail("cannot stat", e))?;
+    if meta.is_dir() {
+        return Err(directory("fs.read", &req.shown));
+    }
     if !meta.is_file() {
         return Err(not_regular("fs.read", &req.shown));
     }
@@ -294,6 +297,10 @@ pub fn read_body(
     Ok(result)
 }
 
+fn directory(function: &str, shown: &str) -> HostError {
+    HostError::new(format!("{function}: `{shown}` is a directory. Use tools.fs.list to list its entries."))
+}
+
 fn not_regular(function: &str, shown: &str) -> HostError {
     HostError::new(format!(
         "{function}: `{shown}` is not a regular file (FIFO, socket or device); scripts may only use regular files and directories"
@@ -369,8 +376,13 @@ pub fn write_body(req: WriteReq, mut held: Reservation<'_>) -> Result<Value, Hos
         fs::create_dir_all(parent).map_err(unchanged)?;
     }
     // For a clear message: a FIFO without a reader would only fail to open with ENXIO.
-    if fs::symlink_metadata(&req.path).is_ok_and(|meta| is_special(&meta)) {
-        return Err(not_regular("fs.write", &req.shown));
+    if let Ok(meta) = fs::symlink_metadata(&req.path) {
+        if meta.is_dir() {
+            return Err(directory("fs.write", &req.shown));
+        }
+        if is_special(&meta) {
+            return Err(not_regular("fs.write", &req.shown));
+        }
     }
     // A writable parent alone must not grant writes to a read-only file. Check the descriptor
     // without truncating or creating the destination, even when we expect to replace it.
@@ -559,15 +571,42 @@ pub fn rename_policy(sb: &Sandbox, args: &Value) -> Result<RenameReq, HostError>
 
 pub fn rename_body(sb: &Sandbox, req: RenameReq) -> Result<Value, HostError> {
     let fail = |e| io_error("fs.rename", &format!("cannot rename {}", req.shown), e);
-    if fs::symlink_metadata(&req.from).is_ok_and(|meta| is_special(&meta)) {
+    let source = fs::symlink_metadata(&req.from).map_err(|e| {
+        io_error("fs.rename", &format!("cannot access source `{}`", sb.display(&req.from)), e)
+    })?;
+    if is_special(&source) {
         return Err(not_regular("fs.rename", &req.shown));
     }
-    if let Some(parent) = req.to.parent() {
-        fs::create_dir_all(parent).map_err(fail)?;
-    }
-    fs::rename(&req.from, &req.to).map_err(fail)?;
+    rename_with_parents(&req.from, &req.to).map_err(fail)?;
     sb.git.renamed(&req.from, &req.to);
     Ok(json!({ "renamed": true }))
+}
+
+/// On failure remove only empty directories that this call actually created.
+fn rename_with_parents(from: &Path, to: &Path) -> io::Result<()> {
+    let mut missing = Vec::new();
+    for dir in to.ancestors().skip(1) {
+        if dir.try_exists()? {
+            break;
+        }
+        missing.push(dir);
+    }
+    let mut created = Vec::new();
+    let result = (|| {
+        for dir in missing.into_iter().rev() {
+            fs::create_dir(dir)?;
+            created.push(dir);
+        }
+        fs::rename(from, to)
+    })();
+    if let Err(error) = &result {
+        for dir in created.into_iter().rev() {
+            fs::remove_dir(dir).map_err(|e| {
+                io::Error::other(format!("{error}. Cannot remove new directory `{}`: {e}", dir.display()))
+            })?;
+        }
+    }
+    result
 }
 
 // fs.list

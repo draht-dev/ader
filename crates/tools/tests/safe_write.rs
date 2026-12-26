@@ -195,3 +195,29 @@ fn a_different_group_keeps_its_file() {
     assert_eq!(file.metadata().unwrap().gid(), other.as_raw());
     assert_eq!(fs::read(&file).unwrap(), b"new");
 }
+
+#[test]
+fn a_missing_rename_source_does_not_create_target_directories() {
+    let (dir, host) = fixture();
+    let error = call(&host, "fs.rename", json!({"from":"missing", "to":"new/sub/file"})).unwrap_err();
+    assert!(!dir.path().join("new").exists());
+    assert!(error.message.contains("missing") && !error.message.contains("new/sub/file"), "{error:?}");
+}
+
+#[test]
+fn a_failed_move_into_a_subdirectory_leaves_no_new_directories() {
+    let (dir, host) = fixture();
+    call(&host, "fs.rename", json!({"from":"out", "to":"out/new/sub/moved"})).unwrap_err();
+    assert!(dir.path().join("out").is_dir());
+    assert!(!dir.path().join("out/new").exists());
+}
+
+#[test]
+fn a_directory_as_a_file_points_to_the_listing_tool() {
+    let (_dir, host) = fixture();
+    for error in
+        [call(&host, "fs.read", json!({"path":"out"})).unwrap_err(), write(&host, "out", "text").unwrap_err()]
+    {
+        assert!(error.message.contains("tools.fs.list"), "{error:?}");
+    }
+}
