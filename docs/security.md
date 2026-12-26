@@ -129,7 +129,7 @@ Do not enable it for untrusted code. If only one MCP server needs it, take
   fails or takes over 200 ms. An editor can still write between the check and the
   update. Changes that leave all checked metadata identical can also go unnoticed.
   After a bubblewrap run, ader [applies none of the program's changes](sandbox.md#bwrap-staging)
-  if somebody else changed the same files meanwhile, except in directories Git ignores.
+  if somebody else changed the same files meanwhile.
 - The sandbox does not prevent denial of service through CPU, memory, process count
   or disk use. It assumes a working kernel. Replacing the running ader executable
   can break command supervision. Native cleanup with delegated cgroups is unverified.

@@ -28,21 +28,11 @@ fn staged(test: impl FnOnce(&Fixture, &ToolHost)) {
 // Wait for the program's marker in its private overlay. The program waits for
 // the editor's signal in the read-only part of the project.
 fn during(f: &Fixture, h: &ToolHost, program: &str, edit: impl FnOnce()) -> Result<Value, HostError> {
-    between(f, h, program, edit, ":")
-}
-
-fn between(
-    f: &Fixture,
-    h: &ToolHost,
-    program: &str,
-    edit: impl FnOnce(),
-    rest: &str,
-) -> Result<Value, HostError> {
     let release = f.root().join("notes.txt");
     fs::write(&release, "").unwrap();
     let script = format!(
         "set -e; {program}; touch src/ready; while [ ! -s notes.txt ]; do sleep 0.02; done; \
-         rm src/ready; {rest}; printf 'tests passed'"
+         rm src/ready; printf 'tests passed'"
     );
     thread::scope(|scope| {
         let run = scope.spawn(|| call(h, json!({"cmd":"sh","args":["-c",script],"timeout_s":60})));
@@ -167,7 +157,7 @@ fn another_directory_in_the_same_place_or_none_is_a_conflict() {
     for (program, moves, what) in [
         (edit, &[("current", "previous"), ("next", "current")][..], "replaced"),
         (edit, &[("current", "previous")], "removed"),
-        ("mkdir -p src/made/deep; echo program > src/made/deep/a", &[("next", "made")], "new"),
+        ("mkdir -p src/made/deep; echo b > src/b; echo a > src/made/deep/a", &[("next", "made")], "new"),
     ] {
         staged(|f, h| {
             write(f, &["src/current/deep/a", "src/next/deep/a"], "old");
@@ -176,8 +166,8 @@ fn another_directory_in_the_same_place_or_none_is_a_conflict() {
                 moves.iter().for_each(|(from, to)| fs::rename(at(from), at(to)).unwrap());
             })
             .unwrap();
-            let name = if what == "new" { "made" } else { "current" };
-            check(&r, if what == "new" { 1 } else { 2 }, &[&format!("`src/{name}` ({what})")]);
+            let (name, taken) = if what == "new" { ("made", "made/deep/a") } else { ("current", "current") };
+            check(&r, 2, &[&format!("`src/{taken}` ({what})")]);
             assert_eq!(
                 fs::read_to_string(at(name).join("deep/a")).ok().as_deref(),
                 (what != "removed").then_some("old")
@@ -185,14 +175,46 @@ fn another_directory_in_the_same_place_or_none_is_a_conflict() {
             assert!(!at("b").exists());
         });
     }
-    // A new file changes the directory as well, but it is the same one.
+}
+
+#[test]
+fn a_directory_that_both_changed_or_created_holds_the_files_of_both() {
     staged(|f, h| {
-        write(f, &["src/current/a"], "old");
-        let program = "echo program > src/current/a";
-        let r = during(f, h, program, || write(f, &["src/current/b"], "user")).unwrap();
-        check(&r, 1, &[]);
-        assert_eq!((f.read("src/current/a"), f.read("src/current/b")), ("program\n".into(), "user".into()));
+        let theirs = ["src/there/b", "src/new/b"];
+        write(f, &["src/there/a"], "old");
+        let program = "mkdir src/new; echo program > src/new/a; echo program > src/there/a";
+        let r = during(f, h, program, || write(f, &theirs, "user")).unwrap();
+        check(&r, 2, &[]);
+        assert_eq!((f.read("src/new/a"), f.read("src/there/a")), ("program\n".into(), "program\n".into()));
+        theirs.iter().for_each(|name| assert_eq!(f.read(name), "user"));
     });
+}
+
+#[test]
+fn what_somebody_else_moved_away_does_not_come_back() {
+    // For the program it is still in the old place. If it removes it, both want the same.
+    for (program, name, conflict) in [
+        ("echo program > src/a.txt", "src/a.txt", true),
+        ("rm src/a.txt", "src/a.txt", false),
+        ("echo program > src/dir/new", "src/dir", true),
+        ("rm -r src/dir; mkdir src/dir", "src/dir", true),
+        ("rm -r src/dir; echo program > src/dir", "src/dir", true),
+        ("rm -r src/dir; ln -s a.txt src/dir", "src/dir", true),
+        ("rm -r src/dir", "src/dir", false),
+    ] {
+        staged(|f, h| {
+            write(f, &["src/a.txt", "src/dir/file"], "old");
+            let moved = f.root().join("src/moved");
+            let program = format!("echo program > src/b; {program}");
+            let r = during(f, h, &program, || fs::rename(f.root().join(name), &moved).unwrap()).unwrap();
+            let theirs = format!("`{name}` (removed)");
+            check(&r, 2, &[&*theirs][..usize::from(conflict)]);
+            assert!(!f.root().join(name).exists(), "{program}");
+            assert_eq!(f.root().join("src/b").exists(), !conflict, "{program}");
+            let file = if moved.is_dir() { moved.join("file") } else { moved };
+            assert_eq!(fs::read_to_string(file).unwrap(), "old", "{program}");
+        });
+    }
 }
 
 #[test]
@@ -213,92 +235,13 @@ fn a_link_that_leads_nowhere_does_not_replace_one_that_works() {
 #[test]
 fn identical_bytes_do_not_create_a_conflict() {
     staged(|f, h| {
-        let r = during(f, h, "printf same > src/a.txt; chmod 755 src/a.txt", || {
-            fs::write(f.root().join("src/a.txt"), "same").unwrap();
+        // In a file from before, and in one that both created.
+        let r = during(f, h, "printf same | tee src/a.txt > src/new; chmod 755 src/a.txt", || {
+            write(f, &["src/a.txt", "src/new"], "same");
         })
         .unwrap();
-        check(&r, 1, &[]);
-        assert_eq!(fs::metadata(f.root().join("src/a.txt")).unwrap().mode() & 0o777, 0o755);
-    });
-}
-
-#[test]
-fn the_program_wins_only_in_a_directory_that_git_ignores() {
-    let program = "echo build > target/sub/result; echo test > src/.env; echo test > target/tree/file";
-    // A single ignored file can be written by hand, and so can a repository in an ignored directory.
-    for (edited, theirs) in
-        [("target/sub/result", None), ("src/.env", Some(3)), ("target/tree/file", Some(3))]
-    {
-        staged(|f, h| {
-            fs::write(f.root().join(".gitignore"), "/target/\n.env\n").unwrap();
-            fs::create_dir_all(f.root().join("target/tree/.git")).unwrap();
-            fs::create_dir(f.root().join("target/sub")).unwrap();
-            let r = during(f, h, program, || write(f, &[edited], "mine")).unwrap();
-            check(&r, 3, theirs.map(|_| edited).as_slice());
-            assert_eq!(f.read(edited), if theirs.is_some() { "mine" } else { "build\n" });
-            assert_eq!(f.root().join("target/sub/result").exists(), theirs.is_none());
-        });
-    }
-}
-
-#[test]
-fn output_that_another_build_cleared_away_stays_away_unless_it_could_be_more_than_output() {
-    // As rustc does it with the directory of its last run. The link makes a copy of the original as well.
-    let program = "mkdir target/new; ln target/old/part target/new/part; echo more > target/last/deep/more";
-    for (rest, changed) in [(":", 0), ("mv src/a.txt target/old/", 2)] {
-        staged(|f, h| {
-            fs::write(f.root().join(".gitignore"), "/target/\n").unwrap();
-            write(f, &["target/old/part", "target/last/deep/part"], "old");
-            let r = during(f, h, &format!("{program}; {rest}"), || {
-                for dir in ["target/old", "target/last"] {
-                    fs::remove_dir_all(f.root().join(dir)).unwrap();
-                }
-            })
-            .unwrap();
-            assert!(["target/old", "target/last"].iter().all(|dir| !f.root().join(dir).exists()));
-            assert_eq!(f.read("src/a.txt"), "source\n");
-            if changed > 0 {
-                assert!(!f.root().join("target/new").exists());
-                return check(&r, 2 + changed, &["`target/last` (removed)", "`target/old` (removed)"]);
-            }
-            assert_eq!((code(&r), &r["applied_changes"]), (0, &1.into()), "{r}");
-            assert!(r.get("discarded_changes").is_none(), "{r}");
-            let hint = r["sandbox_hint"].as_str().unwrap();
-            assert!(hint.contains("left out: `target/last` (removed), `target/old` (removed)"), "{hint}");
-            assert_eq!(f.read("target/new/part"), "old");
-        });
-    }
-}
-
-#[test]
-fn a_build_tool_sees_an_edit_the_program_missed_and_a_change_that_arrived_late() {
-    staged(|f, h| {
-        fs::write(f.root().join(".gitignore"), "/target/\n").unwrap();
-        // The program has looked at the file, and goes on with the old one when an editor puts another in its place.
-        let program = "cat src/a.txt > /dev/null; echo late > src/late";
-        let edit = || {
-            write(f, &["src/temp"], "edit");
-            fs::rename(f.root().join("src/temp"), f.root().join("src/a.txt")).unwrap();
-            write(f, &["target/outside"], "built without src/late");
-        };
-        let r = between(f, h, program, edit, "cp src/a.txt target/inside").unwrap();
         check(&r, 2, &[]);
-        let time = |name: &str| fs::metadata(f.root().join(name)).unwrap().modified().unwrap();
-        assert!(time("target/inside") < time("src/a.txt"), "built from {:?}", f.read("target/inside"));
-        assert!(time("target/outside") < time("src/late"));
-    });
-}
-
-#[test]
-fn staged_ignore_rules_cannot_discard_an_edit_in_the_same_batch() {
-    staged(|f, h| {
-        fs::create_dir(f.root().join("src/sub")).unwrap();
-        let r = during(f, h, "echo sub/ > src/.gitignore; echo build > src/sub/file", || {
-            fs::write(f.root().join("src/sub/file"), "mine").unwrap();
-        })
-        .unwrap();
-        assert_eq!(f.read("src/sub/file"), "mine");
-        check(&r, 2, &["src/sub/file"]);
+        assert_eq!(fs::metadata(f.root().join("src/a.txt")).unwrap().mode() & 0o777, 0o755);
     });
 }
 
@@ -344,44 +287,31 @@ fn the_write_of_another_ader_process_survives() {
 
 #[test]
 fn a_server_reports_what_was_not_applied_since_its_start_even_after_an_earlier_exchange() {
-    type Case<'a> = (&'a str, &'a dyn Fn(&Fixture), &'a str);
-    let edit = |f: &Fixture| write(f, &["src/a.txt"], "mine");
-    let clear = |f: &Fixture| fs::remove_dir_all(f.root().join("target/old")).unwrap();
-    let cases: [Case<'_>; 2] = [
-        ("echo server > ../../src/a.txt", &edit, "`src/a.txt` (changed)"),
-        ("echo server > part", &clear, "left out: `target/old` (removed)"),
-    ];
-    for (changes, somebody, expected) in cases {
-        staged(|f, h| {
-            fs::write(f.root().join(".gitignore"), "/target/\n").unwrap();
-            write(f, &["target/old/part"], "old");
-            let program = ServiceProgram {
-                name: "sh".into(),
-                args: vec![
-                    "-c".into(),
-                    format!(
-                        "cd target/old; echo ready; read -r line; {changes}; echo ok > ../other; echo done"
-                    ),
-                ],
-                env: vec![],
-                global: false,
-                sandbox: true,
-            };
-            let stop = AtomicBool::new(false);
-            let until = Instant::now() + Duration::from_secs(60);
-            let ctx = CallContext::new(until, &stop);
-            let mut server = h.launcher().start(&program, &ctx).unwrap();
-            assert_eq!(server.receive(until, &ctx).unwrap(), b"ready");
-            let mut server = server.settle(&ctx).unwrap().unwrap();
-            somebody(f);
-            server.send(b"write", until, &ctx).unwrap();
-            assert_eq!(server.receive(until, &ctx).unwrap(), b"done");
-            let error = server.settle(&ctx).err().expect("the server silently lost something");
-            assert!(error.message.contains(expected), "{error:?}");
-            assert_eq!(f.read("src/a.txt"), if expected.contains("src") { "mine" } else { "source\n" });
-            assert_eq!(f.root().join("target/other").exists(), expected.contains("left out"));
-        });
-    }
+    staged(|f, h| {
+        let program = ServiceProgram {
+            name: "sh".into(),
+            args: vec![
+                "-c".into(),
+                "echo ready; read -r line; echo server | tee src/a.txt > src/other; echo done".into(),
+            ],
+            env: vec![],
+            global: false,
+            sandbox: true,
+        };
+        let stop = AtomicBool::new(false);
+        let until = Instant::now() + Duration::from_secs(60);
+        let ctx = CallContext::new(until, &stop);
+        let mut server = h.launcher().start(&program, &ctx).unwrap();
+        assert_eq!(server.receive(until, &ctx).unwrap(), b"ready");
+        let mut server = server.settle(&ctx).unwrap().unwrap();
+        write(f, &["src/a.txt"], "mine");
+        server.send(b"write", until, &ctx).unwrap();
+        assert_eq!(server.receive(until, &ctx).unwrap(), b"done");
+        let error = server.settle(&ctx).err().expect("the server silently lost something");
+        assert!(error.message.contains("`src/a.txt` (changed)"), "{error:?}");
+        assert_eq!(f.read("src/a.txt"), "mine");
+        assert!(!f.root().join("src/other").exists());
+    });
 }
 
 #[test]
