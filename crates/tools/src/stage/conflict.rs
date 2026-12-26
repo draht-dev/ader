@@ -12,7 +12,8 @@ use ader_hooks::open_regular;
 use rustix::fs::{futimens, renameat_with, OFlags, RenameFlags, Timespec, Timestamps, CWD, UTIME_NOW};
 use rustix::io::Errno;
 
-use super::{Change, Home, Kind};
+use super::{Change, Kind, PrepareError, Stop, Ticker, CHUNK, KEEP_MODE};
+use crate::seen::lock_parent;
 
 type Time = (i64, i64);
 /// Device and inode.
@@ -40,16 +41,18 @@ pub(super) fn is_gone(e: &io::Error) -> bool {
 /// What the scan before the program found in the write roots, as far as it got.
 #[derive(Debug, Default)]
 pub struct Listed {
-    /// The directories of which every entry is known.
-    dirs: HashMap<PathBuf, Id>,
+    /// The directories of which every entry is known, and their modes.
+    dirs: HashMap<PathBuf, (Id, u32)>,
     /// Hashes of the paths of these entries. The paths themselves would take ten times as much.
     entries: HashSet<u64>,
     hasher: RandomState,
+    /// The directories above the write roots.
+    above: HashMap<PathBuf, Id>,
 }
 
 impl Listed {
     pub fn add(&mut self, dir: &Path, meta: &Metadata, entries: &[DirEntry]) {
-        self.dirs.insert(dir.to_owned(), id(meta));
+        self.dirs.insert(dir.to_owned(), (id(meta), meta.mode() & KEEP_MODE));
         let hasher = &self.hasher;
         self.entries.extend(entries.iter().map(|entry| hasher.hash_one(entry.path().as_os_str())));
     }
@@ -61,6 +64,11 @@ impl Listed {
         }
         let dir = path.parent()?;
         (self.dirs.contains_key(dir) || self.had(dir) == Some(false)).then_some(false)
+    }
+
+    /// The mode of the directory `dir`, if that is known.
+    pub(super) fn mode(&self, dir: &Path) -> Option<u32> {
+        self.dirs.get(dir).map(|(_, mode)| *mode)
     }
 }
 
@@ -74,7 +82,12 @@ pub struct Before {
 impl Before {
     /// Asks the file system for the time, as its clock can differ from this machine's. A project without
     /// logs may have no `.ader`.
-    pub fn now(root: &Path, job: &Path, listed: Listed) -> io::Result<Self> {
+    pub fn now(root: &Path, job: &Path, write_roots: &[PathBuf], mut listed: Listed) -> io::Result<Self> {
+        for dir in write_roots.iter().flat_map(|root| root.ancestors().skip(1)) {
+            if let Ok(meta) = fs::symlink_metadata(dir) {
+                listed.above.insert(dir.to_owned(), id(&meta));
+            }
+        }
         let dir = OpenOptions::new()
             .read(true)
             .custom_flags((OFlags::DIRECTORY | OFlags::NOFOLLOW).bits() as i32)
@@ -99,15 +112,16 @@ pub(super) enum Place {
 /// Compares the project with [`Before`], and makes the renames of the commit so that they are not taken for
 /// somebody else's.
 pub(super) struct Check<'a> {
-    homes: &'a [Home],
     before: &'a Before,
     /// A rename gives a file a new time under all its names. This is the last one the commit caused.
     own: HashMap<Id, Time>,
+    /// Where somebody else made the same as the program, and when.
+    same: HashMap<PathBuf, Time>,
 }
 
 impl<'a> Check<'a> {
-    pub fn new(homes: &'a [Home], before: &'a Before) -> Self {
-        Self { homes, before, own: HashMap::new() }
+    pub fn new(before: &'a Before) -> Self {
+        Self { before, own: HashMap::new(), same: HashMap::new() }
     }
 
     fn newer(&self, live: &Metadata, since: Time) -> bool {
@@ -115,14 +129,16 @@ impl<'a> Check<'a> {
     }
 
     /// The first directory on the way to `dir` that somebody else removed or replaced. The files in another one can
-    /// be as old as the ones that were there.
+    /// be as old as the ones that were there. Or `dir` itself, if they closed it for writing.
     pub fn way(&self, dir: &Path) -> io::Result<Option<Theirs>> {
-        let root = self.homes.iter().map(|home| &home.root).find(|root| dir.starts_with(root));
+        let closed = |mode: u32| mode & 0o300 != 0o300;
+        let was_open = self.before.listed.mode(dir).is_some_and(|mode| !closed(mode));
         let mut found = None;
-        for at in dir.ancestors().take_while(|at| root.is_some_and(|root| at.starts_with(root))) {
+        for at in dir.ancestors() {
             let what = match fs::symlink_metadata(at) {
                 // Another number alone proves nothing: some network file systems give out new ones.
                 Ok(live) if self.is_other(at, &live) && self.newer(&live, self.before.started) => "replaced",
+                Ok(live) if at == dir && was_open && closed(live.mode()) => "changed",
                 Ok(_) => continue,
                 Err(e) if is_gone(&e) => "removed",
                 Err(e) => return Err(io::Error::other(format!("cannot look at {}: {e}", at.display()))),
@@ -133,55 +149,79 @@ impl<'a> Check<'a> {
     }
 
     fn is_other(&self, dir: &Path, live: &Metadata) -> bool {
-        self.before.listed.dirs.get(dir).is_some_and(|before| *before != id(live))
+        let Listed { dirs, above, .. } = &self.before.listed;
+        dirs.get(dir).map(|(id, _)| id).or_else(|| above.get(dir)).is_some_and(|before| *before != id(live))
     }
 
     /// What is where `change` goes, and whether somebody else was there. `at` is the same place, reached through
-    /// the open directory. `inside`: also look into a directory that goes away as a whole.
-    pub fn look(&self, change: &Change, at: &Path, inside: bool) -> io::Result<Place> {
+    /// the open directory. The `first` look, when nothing is touched yet, can take its time: it also goes into a
+    /// directory that goes away as a whole, and compares large files.
+    pub fn look(
+        &mut self,
+        change: &Change,
+        at: &Path,
+        first: Option<&Ticker<'_>>,
+    ) -> Result<Place, PrepareError> {
         let (path, since) = (&change.path, self.before.started);
         let taken = |path: PathBuf, what: &str| Ok(Place::Taken((path, what.to_owned())));
         let had = self.before.listed.had(path);
-        let live = match fs::symlink_metadata(at) {
+        // Two who removed the same thing are not in each other's way.
+        let expected = had == Some(true) && change.kind != Kind::Whiteout;
+        let mut live = fs::symlink_metadata(at);
+        if expected && first.is_some() && live.as_ref().is_err_and(is_gone) {
+            // Another run of ader may be replacing it just now. Then it holds the lock.
+            let _lock = lock_parent(at);
+            live = fs::symlink_metadata(at);
+        }
+        let live = match live {
             Ok(live) => live,
-            // Two who removed the same thing are not in each other's way.
-            Err(e) if is_gone(&e) && (had != Some(true) || change.kind == Kind::Whiteout) => {
-                return Ok(Place::Free)
-            }
+            Err(e) if is_gone(&e) && !expected => return Ok(Place::Free),
             Err(e) if is_gone(&e) => return taken(path.clone(), "removed"),
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         };
-        if had == Some(false) {
-            return if equal(change, at, &live) {
-                Ok(Place::There(live))
-            } else {
-                taken(path.clone(), "new")
-            };
+        let new = had == Some(false);
+        let theirs = match change.kind {
+            Kind::Mode(mode) => {
+                let now = live.mode() & KEEP_MODE;
+                let before = self.before.listed.mode(path);
+                now != mode && before.map_or_else(|| self.newer(&live, since), |before| before != now)
+            }
+            _ => {
+                if let (Some(ticker), false, true) = (first, new, live.is_dir()) {
+                    if let Some(found) = self.newer_inside(at, since, ticker)? {
+                        return taken(path.join(found), "changed");
+                    }
+                }
+                new || self.newer(&live, since)
+            }
+        };
+        if !theirs || self.same.get(path) == Some(&ctime(&live)) {
+            return Ok(Place::There(live));
         }
-        let newer = self.newer(&live, since);
-        if let Some(found) = (inside && live.is_dir()).then(|| self.newer_inside(at, since)).flatten() {
-            return taken(path.join(found), "changed");
+        if (first.is_some() || live.len() <= CHUNK as u64)
+            && equal(change, at, &live, first.unwrap_or(&Ticker::never()))?
+        {
+            self.same.insert(path.clone(), ctime(&live));
+            return Ok(Place::There(live));
         }
-        if newer && !equal(change, at, &live) {
-            return taken(path.clone(), "changed");
-        }
-        Ok(Place::There(live))
+        taken(path.clone(), if new { "new" } else { "changed" })
     }
 
     /// Something in `dir` that is newer than `since`, a file rather than the directory it is in. Links are
     /// not followed. What cannot be read counts as newer.
-    fn newer_inside(&self, dir: &Path, since: Time) -> Option<PathBuf> {
+    fn newer_inside(&self, dir: &Path, since: Time, ticker: &Ticker<'_>) -> Result<Option<PathBuf>, Stop> {
         let (mut pending, mut found) = (vec![PathBuf::new()], None);
         while let Some(rel) = pending.pop() {
-            let Ok(entries) = fs::read_dir(dir.join(&rel)) else { return Some(rel) };
+            let Ok(entries) = fs::read_dir(dir.join(&rel)) else { return Ok(Some(rel)) };
             for entry in entries {
+                ticker.tick()?;
                 let Some((name, meta)) = entry.ok().and_then(|e| Some((e.file_name(), e.metadata().ok()?)))
                 else {
-                    return Some(rel);
+                    return Ok(Some(rel));
                 };
                 let path = rel.join(name);
                 match (self.newer(&meta, since), meta.is_dir()) {
-                    (true, false) => return Some(path),
+                    (true, false) => return Ok(Some(path)),
                     (false, false) => {}
                     (newer, true) => {
                         if newer {
@@ -192,7 +232,7 @@ impl<'a> Check<'a> {
                 }
             }
         }
-        found
+        Ok(found)
     }
 
     /// The prepared file at `path` is not known to anybody else yet.
@@ -214,7 +254,8 @@ impl<'a> Check<'a> {
         let Ok(now) = fs::symlink_metadata(aside) else { return Ok(false) };
         if now.is_dir() {
             // By now nobody finds the way into it any more.
-            return Ok(id(&now) == id(seen) && self.newer_inside(aside, since).is_none());
+            let found = self.newer_inside(aside, since, &Ticker::never());
+            return Ok(id(&now) == id(seen) && matches!(found, Ok(None)));
         }
         let unchanged = written(&now) == written(seen);
         if now.nlink() > 1 && ours && unchanged {
@@ -223,25 +264,37 @@ impl<'a> Check<'a> {
         Ok(unchanged)
     }
 
-    /// Puts the prepared entry at `new` to `at`, unless there is something now. Returns how it is then.
-    pub fn put(&mut self, new: &Path, at: &Path) -> io::Result<Metadata> {
+    /// Puts the prepared entry at `new` to `at`, unless there is something now. Returns how it is then. `None` if
+    /// somebody has changed it: a prepared file can already have another name in the project.
+    pub fn put(&mut self, new: &Path, at: &Path) -> io::Result<Option<Metadata>> {
         let before = fs::symlink_metadata(new)?;
-        let ours = self.own.get(&id(&before)) == Some(&ctime(&before));
+        if self.changed_already(new, &before) {
+            return Ok(None);
+        }
         rename_new(new, at)?;
         let now = fs::symlink_metadata(at).ok();
-        // Somebody can have changed, replaced or removed it already.
-        let Some(now) = now.filter(|now| written(now) == written(&before)) else { return Ok(before) };
-        if ours {
-            self.own.insert(id(&now), ctime(&now));
+        // Somebody can have changed, replaced or removed it right away.
+        let Some(now) = now.filter(|now| written(now) == written(&before)) else { return Ok(Some(before)) };
+        if let Some(last) = self.own.get_mut(&id(&now)) {
+            *last = ctime(&now);
         }
-        Ok(now)
+        Ok(Some(now))
+    }
+
+    fn changed_already(&self, prepared: &Path, meta: &Metadata) -> bool {
+        if meta.is_dir() && !self.own.is_empty() {
+            let mut entries = fs::read_dir(prepared).into_iter().flatten().flatten();
+            return entries
+                .any(|entry| entry.metadata().is_ok_and(|meta| self.changed_already(&entry.path(), &meta)));
+        }
+        self.own.get(&id(meta)).is_some_and(|last| *last != ctime(meta))
     }
 
     /// Moves what [`Self::put`] left at `at` to `trash`. False if somebody else has changed it since: then it stays.
     pub fn take_back(&mut self, at: &Path, trash: &Path, placed: &Metadata) -> io::Result<bool> {
         let live = fs::symlink_metadata(at)?;
-        // Its own time says little about a directory: the commit sets its mode later.
-        if id(&live) != id(placed) || !live.is_dir() && self.newer(&live, ctime(placed)) {
+        // The `ctime` says little about a directory: the commit sets its mode later.
+        if written(&live) != written(placed) || !live.is_dir() && self.newer(&live, ctime(placed)) {
             return Ok(false);
         }
         let unchanged = self.take_since(at, trash, &live, ctime(placed))?;
@@ -260,27 +313,34 @@ pub(super) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-/// Whether the entry at `at` is what the program made as well.
-fn equal(change: &Change, at: &Path, live: &Metadata) -> bool {
-    match &change.kind {
-        Kind::File if live.is_file() => equal_bytes(&change.upper, at, live.len()).unwrap_or(false),
+/// Whether the entry at `at` is what the program made as well, and was not touched while it was compared.
+fn equal(change: &Change, at: &Path, live: &Metadata, ticker: &Ticker<'_>) -> Result<bool, Stop> {
+    let same = match &change.kind {
+        Kind::File if live.is_file() => match equal_files(&change.upper, at, live, ticker) {
+            Err(PrepareError::Stop(stop)) => return Err(stop),
+            same => same.unwrap_or(false),
+        },
         // As text: a path is equal to the one with a slash at its end, which only leads to a directory.
         Kind::Symlink(to) if live.is_symlink() => {
             fs::read_link(at).is_ok_and(|live| live.as_os_str() == to.as_os_str())
         }
         _ => false,
-    }
+    };
+    let untouched = |now: Metadata| (id(&now), ctime(&now)) == (id(live), ctime(live));
+    Ok(same && fs::symlink_metadata(at).is_ok_and(untouched))
 }
 
 // Compare only a suspected conflict, in bounded space even for build output.
-fn equal_bytes(upper: &Path, at: &Path, len: u64) -> io::Result<bool> {
+fn equal_files(upper: &Path, at: &Path, meta: &Metadata, ticker: &Ticker<'_>) -> Result<bool, PrepareError> {
     let mut source = open_regular(OpenOptions::new().read(true), upper)?;
-    if source.metadata()?.len() != len {
+    let made = source.metadata()?;
+    if made.len() != meta.len() || (made.mode() ^ meta.mode()) & KEEP_MODE != 0 {
         return Ok(false);
     }
     let mut live = open_regular(OpenOptions::new().read(true), at)?;
     let (mut a, mut b) = ([0; 8192], [0; 8192]);
     loop {
+        ticker.tick()?;
         let n = source.read(&mut a)?;
         if n == 0 {
             return Ok(live.read(&mut b[..1])? == 0);

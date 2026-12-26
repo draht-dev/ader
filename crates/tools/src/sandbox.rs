@@ -605,7 +605,7 @@ impl SandboxRuntime {
                     });
                     staged.push((dest.clone(), upper));
                 }
-                let before = stage::Before::now(sb.root(), &job.dir, found.listed)
+                let before = stage::Before::now(sb.root(), &job.dir, &roots, found.listed)
                     .map_err(|e| fail("filesystem clock", &e))?;
                 job.plan = Plan::Staged(Staged { overlays: staged, protected: found.independent, before });
             }
@@ -984,7 +984,7 @@ fn finish_staged(
     // A call that is discarded anyway has no use for the clock.
     let never = || Ok(());
     for (dest, upper) in overlays {
-        match stage::collect(dest, upper, if apply { alive } else { &never }) {
+        match stage::collect(dest, upper, before, if apply { alive } else { &never }) {
             Ok(found) => {
                 refused.extend(found.unsupported);
                 changes.extend(found.changes);
@@ -1439,7 +1439,7 @@ mod tests {
         let sb = Sandbox::new(&root, &allow(&["."])).unwrap();
         let overlays = vec![(root.clone(), upper)];
         let mut applied = false;
-        let before = stage::Before::now(&root, &job, stage::Listed::default()).unwrap();
+        let before = stage::Before::now(&root, &job, &[], stage::Listed::default()).unwrap();
         let plan = Staged { overlays, protected: vec![], before };
         let mut finish = |stop| finish_staged(&sb, &plan, &job, true, &|| Err(stop), &mut applied);
         let outcome = finish(Stop::CommandTimeout).unwrap();

@@ -15,12 +15,12 @@ const ALL_MODE: u32 = 0o7777;
 
 /// One step. `dir` is the directory it was made in, whatever its path leads to later.
 enum Undo {
-    /// `path` was moved to `aside`; `mode` is its permission to restore after moving it back.
-    Moved { path: PathBuf, dir: Option<Id>, aside: PathBuf, mode: Option<u32> },
+    /// `path` was moved to `aside`.
+    Moved { path: PathBuf, dir: Option<Id>, aside: PathBuf },
     /// `placed` was put at `path`.
     Placed { path: PathBuf, dir: Option<Id>, trash: PathBuf, placed: Metadata },
-    /// The directory at `path`, `dir` itself, had this `mode`.
-    Chmod { path: PathBuf, dir: Id, mode: u32 },
+    /// The mode of the directory at `path`, `dir` itself, was changed.
+    Chmod { path: PathBuf, dir: Id, from: u32, to: u32 },
 }
 
 /// The directory in which entries are being renamed, locked as `fs.write` does it: two runs of ader can
@@ -82,23 +82,21 @@ impl<'a> Commit<'a> {
         io::Error::other("somebody else changed the project at the same moment")
     }
 
-    /// Sets the mode of a directory of the project.
-    pub fn set_mode(&mut self, dir: &Path, mode: u32) -> io::Result<()> {
-        if let Some(found) = self.check.way(dir)? {
-            return Err(self.taken(found));
-        }
-        self.chmod(dir, id(&fs::symlink_metadata(dir)?), mode)
-    }
-
-    /// Sets the mode of the directory at `path`, if that is still `dir`.
-    pub fn chmod(&mut self, path: &Path, dir: Id, mode: u32) -> io::Result<()> {
-        let live = fs::symlink_metadata(path)?;
-        if id(&live) != dir {
-            return Err(self.taken((path.to_owned(), "replaced".into())));
-        }
-        fs::set_permissions(path, Permissions::from_mode(mode))?;
-        self.journal.push(Undo::Chmod { path: path.to_owned(), dir, mode: live.mode() & ALL_MODE });
-        Ok(())
+    /// Sets the mode of the directory at `path`, if it is still the one that was `seen` there, with the same mode.
+    pub fn chmod(&mut self, path: &Path, seen: &Metadata, mode: u32) -> io::Result<()> {
+        let what = match fs::symlink_metadata(path) {
+            Ok(live) if id(&live) != id(seen) => "replaced",
+            Ok(live) if live.mode() != seen.mode() => "changed",
+            Ok(live) => {
+                fs::set_permissions(path, Permissions::from_mode(mode))?;
+                let from = live.mode() & ALL_MODE;
+                self.journal.push(Undo::Chmod { path: path.to_owned(), dir: id(seen), from, to: mode });
+                return Ok(());
+            }
+            Err(e) if is_gone(&e) => "removed",
+            Err(e) => return Err(e),
+        };
+        Err(self.taken((path.to_owned(), what.into())))
     }
 
     /// Makes `change`: what is there goes to `aside`, and what was prepared at `new` takes its place. Undone, it goes
@@ -109,7 +107,7 @@ impl<'a> Commit<'a> {
         new: Option<PathBuf>,
         aside: PathBuf,
         trash: PathBuf,
-    ) -> io::Result<Option<Id>> {
+    ) -> io::Result<Option<Metadata>> {
         let path = &change.path;
         if self.folder.enter(path) {
             let dir = self.folder.path.clone();
@@ -121,7 +119,7 @@ impl<'a> Commit<'a> {
                 return Err(self.taken(found));
             }
         }
-        let seen = match self.check.look(change, &self.folder.at(path), false)? {
+        let seen = match self.check.look(change, &self.folder.at(path), None)? {
             Place::Free => None,
             Place::There(live) => Some(live),
             Place::Taken(found) => return Err(self.taken(found)),
@@ -137,7 +135,7 @@ impl<'a> Commit<'a> {
         new: Option<PathBuf>,
         aside: PathBuf,
         trash: PathBuf,
-    ) -> io::Result<Option<Id>> {
+    ) -> io::Result<Option<Metadata>> {
         if let Some(seen) = seen {
             match self.move_aside(path, aside, &seen) {
                 Ok(true) => {}
@@ -150,11 +148,12 @@ impl<'a> Commit<'a> {
         let Some(new) = new else { return Ok(None) };
         self.folder.enter(path);
         match self.check.put(&new, &self.folder.at(path)) {
-            Ok(placed) => {
-                let now = id(&placed);
-                self.journal.push(Undo::Placed { path: path.to_owned(), dir: self.folder.id, trash, placed });
-                Ok(Some(now))
+            Ok(Some(placed)) => {
+                let (path, dir) = (path.to_owned(), self.folder.id);
+                self.journal.push(Undo::Placed { path, dir, trash, placed: placed.clone() });
+                Ok(Some(placed))
             }
+            Ok(None) => Err(self.taken((path.to_owned(), "changed".into()))),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 Err(self.taken((path.to_owned(), "new".into())))
             }
@@ -169,27 +168,25 @@ impl<'a> Commit<'a> {
     pub fn move_aside(&mut self, path: &Path, aside: PathBuf, live: &Metadata) -> io::Result<bool> {
         self.folder.enter(path);
         let at = self.folder.at(path);
-        let mut mode = None;
         let unchanged = match self.check.take(&at, &aside, live) {
             // A directory without write permission cannot be moved to another parent.
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied && live.is_dir() => {
-                mode = Some(live.mode() & ALL_MODE);
-                self.chmod(path, id(live), live.mode() & ALL_MODE | 0o700)?;
+                self.chmod(path, live, live.mode() & ALL_MODE | 0o700)?;
                 self.check.take(&at, &aside, live)?
             }
             done => done?,
         };
-        self.journal.push(Undo::Moved { path: path.to_owned(), dir: self.folder.id, aside, mode });
+        self.journal.push(Undo::Moved { path: path.to_owned(), dir: self.folder.id, aside });
         Ok(unchanged)
     }
 
-    /// Puts everything back. Returns what could not be restored. What somebody else has changed since it was put there
-    /// stays as it is, and the original stays aside.
+    /// Puts everything back. Returns what could not be restored. What somebody else has changed or removed since it was
+    /// put there stays so, and the original stays aside.
     pub fn roll_back(&mut self) -> Vec<String> {
         let mut failed = Vec::new();
-        let mut left = PathBuf::new();
-        let set_mode = |path: &Path, mode| fs::set_permissions(path, Permissions::from_mode(mode));
+        let (mut left, mut gone) = (PathBuf::new(), PathBuf::new());
         let theirs = || io::Error::other("somebody else changed it, and their version stays");
+        let removed = || io::Error::other("somebody else removed it, and it stays so");
         let moved = || io::Error::other("somebody else moved the directory");
         for undo in std::mem::take(&mut self.journal).into_iter().rev() {
             let (Undo::Moved { path, .. } | Undo::Placed { path, .. } | Undo::Chmod { path, .. }) = &undo;
@@ -201,23 +198,31 @@ impl<'a> Commit<'a> {
             self.folder.enter(&path);
             let at = self.folder.at(&path);
             let result = match undo {
-                Undo::Chmod { dir, mode, .. } => match fs::symlink_metadata(&at) {
+                Undo::Chmod { dir, from, to, .. } => match fs::symlink_metadata(&at) {
                     Ok(live) if id(&live) != dir => Err(moved()),
-                    Ok(_) => set_mode(&at, mode),
+                    Ok(live) if live.mode() & ALL_MODE == to => {
+                        fs::set_permissions(&at, Permissions::from_mode(from))
+                    }
+                    // Nothing of ours is left.
+                    Ok(_) => Ok(()),
+                    Err(e) if is_gone(&e) => Ok(()),
                     Err(e) => Err(e),
                 },
                 Undo::Placed { dir, .. } | Undo::Moved { dir, .. } if self.folder.id != dir => Err(moved()),
                 Undo::Placed { trash, placed, .. } => match self.check.take_back(&at, &trash, &placed) {
                     Ok(true) => Ok(()),
                     Ok(false) => Err(theirs()),
-                    Err(e) if is_gone(&e) => Ok(()),
+                    Err(e) if is_gone(&e) => {
+                        gone = path.clone();
+                        Ok(())
+                    }
                     Err(e) => Err(e),
                 },
-                Undo::Moved { aside, mode, .. } => match rename_new(&aside, &at) {
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(theirs()),
-                    Err(e) => Err(e),
-                    Ok(()) => mode.map_or(Ok(()), |mode| set_mode(&at, mode)),
-                },
+                Undo::Moved { .. } if path == gone => Err(removed()),
+                Undo::Moved { aside, .. } => rename_new(&aside, &at).map_err(|e| match e.kind() {
+                    io::ErrorKind::AlreadyExists => theirs(),
+                    _ => e,
+                }),
             };
             if let Err(e) = result {
                 failed.push(format!("{}: {e}", path.display()));
