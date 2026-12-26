@@ -750,9 +750,12 @@ impl Source<'_> {
         let names = self.strings(item, field)?;
         for (i, name) in names.iter().enumerate() {
             let reason = if name.trim().is_empty() {
-                Some("must not be blank")
+                Some("must not be blank".to_owned())
+            } else if name.contains(char::is_whitespace) {
+                let program = name.split_whitespace().next().unwrap_or_default();
+                Some(format!("is no program name: list only the program, `{program}`, without its arguments"))
             } else if name.contains(['/', '\\', '\0']) || name.contains("..") {
-                Some("must be a bare program name without \"/\", \"\\\", NUL or \"..\"")
+                Some("must be a bare program name without \"/\", \"\\\", NUL or \"..\"".to_owned())
             } else {
                 None
             };
