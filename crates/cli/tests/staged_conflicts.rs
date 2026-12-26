@@ -1,9 +1,9 @@
 //! Edits made outside a running bubblewrap overlay must survive its commit.
 mod common;
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::Write;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::thread;
@@ -16,11 +16,15 @@ use common::*;
 use serde_json::{json, Value};
 
 fn staged(test: impl FnOnce(&Fixture, &ToolHost)) {
+    staged_in(&["src", "target"], test);
+}
+
+fn staged_in(write_roots: &[&str], test: impl FnOnce(&Fixture, &ToolHost)) {
     if let Some(why) = bwrap_problem() {
         return eprintln!("SKIPPED bwrap backend: {why}");
     }
     let f = Fixture::new();
-    let h = host(f.root(), Bwrap, |c| c.allow.write = vec!["src".into(), "target".into()])
+    let h = host(f.root(), Bwrap, |c| c.allow.write = write_roots.iter().map(ToString::to_string).collect())
         .with_stage_root(f.outside().join("stage"));
     test(&f, &h);
 }
@@ -28,11 +32,21 @@ fn staged(test: impl FnOnce(&Fixture, &ToolHost)) {
 // Wait for the program's marker in its private overlay. The program waits for
 // the editor's signal in the read-only part of the project.
 fn during(f: &Fixture, h: &ToolHost, program: &str, edit: impl FnOnce()) -> Result<Value, HostError> {
+    during_in("src", f, h, program, edit)
+}
+
+fn during_in(
+    write_root: &str,
+    f: &Fixture,
+    h: &ToolHost,
+    program: &str,
+    edit: impl FnOnce(),
+) -> Result<Value, HostError> {
     let release = f.root().join("notes.txt");
     fs::write(&release, "").unwrap();
     let script = format!(
-        "set -e; {program}; touch src/ready; while [ ! -s notes.txt ]; do sleep 0.02; done; \
-         rm src/ready; printf 'tests passed'"
+        "set -e; {program}; cd {write_root}; touch ready; while [ ! -s \"$OLDPWD/notes.txt\" ]; do sleep 0.02; done; \
+         rm ready; printf 'tests passed'"
     );
     thread::scope(|scope| {
         let run = scope.spawn(|| call(h, json!({"cmd":"sh","args":["-c",script],"timeout_s":60})));
@@ -178,6 +192,53 @@ fn another_directory_in_the_same_place_or_none_is_a_conflict() {
 }
 
 #[test]
+fn another_directory_above_the_write_root_is_a_conflict() {
+    // The write root in it has another number, but no newer time.
+    let root = "pkg/src";
+    staged_in(&[root], |f, h| {
+        write(f, &["pkg/src/a", "other/src/a"], "old");
+        let r = during_in(root, f, h, "echo program | tee pkg/src/a > pkg/src/b", || {
+            fs::rename(f.root().join("pkg"), f.root().join("was")).unwrap();
+            fs::rename(f.root().join("other"), f.root().join("pkg")).unwrap();
+        })
+        .unwrap();
+        check(&r, 2, &["`pkg` (replaced)"]);
+        assert_eq!((f.read("pkg/src/a"), f.read("was/src/a")), ("old".into(), "old".into()));
+        assert!(!f.root().join("pkg/src/b").exists());
+    });
+}
+
+#[test]
+fn permissions_that_somebody_else_set_stay() {
+    for (program, path, what) in [
+        // The program left them as they were.
+        ("echo program > src/b", "src", None),
+        ("echo program > src/dir/b", "src/dir", None),
+        ("chmod 775 src", "src", Some("changed")),
+        ("chmod 775 src/dir", "src/dir", Some("changed")),
+        ("chmod 775 src/a.txt", "src/a.txt", Some("changed")),
+        ("mkdir -m 755 src/made; echo program > src/made/b", "src/made", Some("new")),
+    ] {
+        staged(|f, h| {
+            write(f, &["src/dir/file"], "old");
+            let at = f.root().join(path);
+            let r = during(f, h, program, || {
+                if what == Some("new") {
+                    fs::create_dir(&at).unwrap();
+                }
+                fs::set_permissions(&at, Permissions::from_mode(0o700)).unwrap();
+            })
+            .unwrap();
+            let theirs = what.map(|what| format!("`{path}` ({what})"));
+            let theirs: Vec<&str> = theirs.iter().map(String::as_str).collect();
+            check(&r, if what == Some("new") { 2 } else { 1 }, &theirs);
+            assert_eq!(fs::metadata(&at).unwrap().mode() & 0o777, 0o700, "{program}");
+            fs::set_permissions(&at, Permissions::from_mode(0o755)).unwrap();
+        });
+    }
+}
+
+#[test]
 fn a_directory_that_both_changed_or_created_holds_the_files_of_both() {
     staged(|f, h| {
         let theirs = ["src/there/b", "src/new/b"];
@@ -233,14 +294,18 @@ fn a_link_that_leads_nowhere_does_not_replace_one_that_works() {
 }
 
 #[test]
-fn identical_bytes_do_not_create_a_conflict() {
+fn identical_bytes_and_permissions_do_not_create_a_conflict() {
     staged(|f, h| {
         // In a file from before, and in one that both created.
-        let r = during(f, h, "printf same | tee src/a.txt > src/new; chmod 755 src/a.txt", || {
+        let program = "printf same | tee src/a.txt > src/new; chmod 755 src/a.txt; ln -s a.txt src/link";
+        let r = during(f, h, program, || {
             write(f, &["src/a.txt", "src/new"], "same");
+            let file = f.root().join("src/a.txt");
+            fs::set_permissions(&file, Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink("a.txt", f.root().join("src/link")).unwrap();
         })
         .unwrap();
-        check(&r, 2, &[]);
+        check(&r, 3, &[]);
         assert_eq!(fs::metadata(f.root().join("src/a.txt")).unwrap().mode() & 0o777, 0o755);
     });
 }

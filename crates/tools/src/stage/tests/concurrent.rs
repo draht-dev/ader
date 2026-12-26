@@ -1,4 +1,5 @@
 //! Somebody else is at work while the changes are being put into the project.
+use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -10,15 +11,25 @@ fn read(path: &Path) -> String {
 
 /// The project as it is now. What the test does next gets a later time, also from a slow clock.
 fn now(p: &Project) -> Before {
-    let (mut listed, mut dirs) = (Listed::default(), vec![p.root.clone()]);
+    now_in(p, &p.root)
+}
+
+/// The same for a program that may only write in `root`.
+fn now_in(p: &Project, root: &Path) -> Before {
+    let (mut listed, mut dirs) = (Listed::default(), vec![root.to_owned()]);
     while let Some(dir) = dirs.pop() {
         let entries: Vec<_> = fs::read_dir(&dir).unwrap().map(Result::unwrap).collect();
         listed.add(&dir, &fs::symlink_metadata(&dir).unwrap(), &entries);
         dirs.extend(entries.iter().map(fs::DirEntry::path).filter(|path| path.is_dir()));
     }
-    let before = Before::now(&p.root, tempfile::tempdir().unwrap().path(), listed).unwrap();
+    let job = tempfile::tempdir().unwrap();
+    let before = Before::now(&p.root, job.path(), &[root.to_owned()], listed).unwrap();
     thread::sleep(Duration::from_millis(20));
     before
+}
+
+fn changes(p: &Project, before: &Before) -> Vec<Change> {
+    crate::stage::collect(&p.root, &p.upper, before, &alive).unwrap().changes
 }
 
 /// Applies what else is in `a`, then `a/x`, then `z/end`. The commit has to wait before `z`, because another run
@@ -30,10 +41,10 @@ fn during_the_commit(p: &Project, meanwhile: impl FnOnce()) -> Result<Applied, A
 fn since(p: &Project, before: &Before, meanwhile: impl FnOnce()) -> Result<Applied, ApplyError> {
     put(&p.upper.join("a/x"), "program");
     put(&p.upper.join("z/end"), "program");
-    let found = collect(&p.root, &p.upper, &alive).unwrap();
+    let found = changes(p, before);
     let held = lock_parent(&p.root.join("z/end")).unwrap();
     thread::scope(|scope| {
-        let commit = scope.spawn(|| apply(&found.changes, &p.homes(), before, &alive));
+        let commit = scope.spawn(|| apply(&found, &p.homes(), before, &alive));
         let start = Instant::now();
         while fs::read_to_string(p.root.join("a/x")).ok().as_deref() != Some("program") {
             assert!(start.elapsed() < Duration::from_secs(60) && !commit.is_finished());
@@ -55,13 +66,14 @@ fn old(files: &[&str]) -> Project {
 fn everything_that_happened_before_the_commit_is_named_and_nothing_is_touched() {
     let p = old(&["a/x", "b/x", "c/x", "d/x", "e/deep/x", "e/deep/y", "other/x"]);
     ["a/x", "b/x", "c/x", "d/x", "e"].iter().for_each(|file| put(&p.upper.join(file), "program"));
-    let (found, before) = (collect(&p.root, &p.upper, &alive).unwrap(), now(&p));
+    let before = now(&p);
+    let found = changes(&p, &before);
     fs::rename(p.root.join("a"), p.root.join("moved")).unwrap();
     fs::rename(p.root.join("b"), p.root.join("before")).unwrap();
     fs::rename(p.root.join("other"), p.root.join("b")).unwrap();
     fs::write(p.root.join("c/x"), "edit").unwrap();
     fs::remove_file(p.root.join("e/deep/x")).unwrap();
-    let error = apply(&found.changes, &p.homes(), &before, &alive).unwrap_err();
+    let error = apply(&found, &p.homes(), &before, &alive).unwrap_err();
     let expected = [("a", "removed"), ("b", "replaced"), ("c/x", "changed"), ("e/deep", "changed")];
     assert_eq!(error.theirs, expected.map(|(path, what)| (p.root.join(path), what.to_owned())));
     assert!(error.restored && !error.began, "{error:?}");
@@ -74,18 +86,281 @@ fn a_directory_with_another_number_but_the_old_time_is_the_same_one() {
     put(&p.upper.join("a/x"), "program");
     let mut before = now(&p);
     before.listed.add(&p.root.join("a"), &fs::metadata(p.root.join("other")).unwrap(), &[]);
-    let found = collect(&p.root, &p.upper, &alive).unwrap();
-    assert_eq!(apply(&found.changes, &p.homes(), &before, &alive).unwrap().count, 1);
+    assert_eq!(apply(&changes(&p, &before), &p.homes(), &before, &alive).unwrap().count, 1);
+}
+
+#[test]
+fn another_directory_above_a_write_root_is_a_conflict() {
+    for (what, outside) in [("replaced", false), ("removed", false), ("removed", true)] {
+        let p = old(&["pkg/src/a", "other/src/a"]);
+        let root = p.root.join("pkg/src");
+        put(&p.upper.join("a"), "program");
+        let before = now_in(&p, &root);
+        fs::rename(p.root.join("pkg"), p.root.join("was")).unwrap();
+        if what == "replaced" {
+            fs::rename(p.root.join("other"), p.root.join("pkg")).unwrap();
+        }
+        // What is prepared for a write root outside the project waits in that root.
+        let home = match outside {
+            true => Home { root: root.clone(), base: root.clone(), dir: root.join("apply") },
+            false => Home { root: root.clone(), ..p.homes().remove(0) },
+        };
+        let found = crate::stage::collect(&root, &p.upper, &before, &alive).unwrap().changes;
+        let error = apply(&found, &[home], &before, &alive).unwrap_err();
+        assert_eq!(error.theirs, [(p.root.join("pkg"), what.to_owned())]);
+        assert!(error.restored && !p.apply.exists(), "{error:?}");
+        let file = if what == "replaced" { "pkg/src/a" } else { "was/src/a" };
+        assert_eq!(read(&p.root.join(file)), "old");
+    }
+}
+
+/// Applies the same 4 MiB that somebody else wrote as well. `tenth` is called while the two are compared.
+fn both_the_same(p: &Project, tenth: &(dyn Fn() -> Result<(), Stop> + Sync)) -> Result<Applied, ApplyError> {
+    let (text, calls) = ("program ".repeat(1 << 19), AtomicUsize::new(0));
+    put(&p.upper.join("a"), &text);
+    let before = now(p);
+    put(&p.root.join("a"), &text);
+    let done = apply(&changes(p, &before), &p.homes(), &before, &|| {
+        // The first call is for the file that is ready.
+        let ready = fs::metadata(p.apply.join("new-0")).is_ok_and(|file| file.len() == text.len() as u64);
+        if ready && calls.fetch_add(1, Ordering::Relaxed) == 10 {
+            tenth()?;
+        }
+        Ok(())
+    });
+    assert!(calls.into_inner() > 10);
+    done
+}
+
+#[test]
+fn a_file_that_is_written_while_it_is_compared_is_a_conflict() {
+    let p = old(&["a"]);
+    let error = both_the_same(&p, &|| {
+        // The time from before, in a part that was read already.
+        let time = fs::metadata(p.root.join("a")).unwrap().modified().unwrap();
+        let mut file = File::options().write(true).open(p.root.join("a")).unwrap();
+        file.write_all(b"my edit").unwrap();
+        file.set_modified(time).unwrap();
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!((error.began, error.theirs), (false, vec![(p.root.join("a"), "changed".to_owned())]));
+    assert!(read(&p.root.join("a")).starts_with("my edit"));
+
+    let p = old(&["a"]);
+    assert_eq!(both_the_same(&p, &alive).unwrap().count, 1);
+}
+
+#[test]
+fn the_look_before_the_commit_ends_with_the_call() {
+    let p = old(&["a"]);
+    let error = both_the_same(&p, &|| Err(Stop::ScriptDeadline)).unwrap_err();
+    assert_eq!(error.stopped, Some(Stop::ScriptDeadline));
+
+    // In a directory that goes away, the clock is looked at as well.
+    let calls = |files: usize| {
+        let p = old(&["dir/file"]);
+        (0..files).for_each(|i| put(&p.root.join(format!("dir/deep/{i}")), "old"));
+        put(&p.upper.join("dir"), "program");
+        let (before, calls) = (now(&p), AtomicUsize::new(0));
+        let count = || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        };
+        apply(&changes(&p, &before), &p.homes(), &before, &count).unwrap();
+        calls.into_inner()
+    };
+    assert_eq!(calls(10 * TICK_EVERY), calls(0) + 10);
 }
 
 #[test]
 fn an_edit_during_the_commit_undoes_it_and_stays() {
-    let p = old(&["a/x", "z/end"]);
-    let error = during_the_commit(&p, || fs::write(p.root.join("z/end"), "edit").unwrap()).unwrap_err();
-    assert!(error.restored && error.began, "{error:?}");
-    assert_eq!(error.theirs, [(p.root.join("z/end"), "changed".to_owned())]);
-    assert_eq!((read(&p.root.join("a/x")), read(&p.root.join("z/end"))), ("old".into(), "edit".into()));
-    assert!(!p.apply.exists());
+    // Also if they had written the same as the program before.
+    for same in [false, true] {
+        let p = old(&["a/x", "z/end"]);
+        let before = now(&p);
+        if same {
+            put(&p.root.join("z/end"), "program");
+        }
+        let error = since(&p, &before, || fs::write(p.root.join("z/end"), "edit").unwrap()).unwrap_err();
+        assert!(error.restored && error.began, "{error:?}");
+        assert_eq!(error.theirs, [(p.root.join("z/end"), "changed".to_owned())]);
+        assert_eq!((read(&p.root.join("a/x")), read(&p.root.join("z/end"))), ("old".into(), "edit".into()));
+        assert!(!p.apply.exists());
+    }
+}
+
+#[test]
+fn the_same_text_during_the_commit_is_no_conflict_unless_comparing_it_takes_long() {
+    for (size, conflict) in [(CHUNK, false), (CHUNK + 1, true)] {
+        let p = old(&["a/x", "z/a", "z/end"]);
+        let text = "x".repeat(size);
+        put(&p.upper.join("z/a"), &text);
+        let done = during_the_commit(&p, || fs::write(p.root.join("z/a"), &text).unwrap());
+        assert_eq!(done.map_or_else(|e| e.theirs, |_| Vec::new()).len(), usize::from(conflict), "{size}");
+        assert_eq!(read(&p.root.join("a/x")), if conflict { "old" } else { "program" });
+    }
+}
+
+#[test]
+fn a_file_that_another_run_is_replacing_is_not_removed() {
+    let p = old(&["a/x"]);
+    put(&p.upper.join("a/x"), "program");
+    let (file, before) = (p.root.join("a/x"), now(&p));
+    let found = changes(&p, &before);
+    let held = lock_parent(&file).unwrap();
+    fs::rename(&file, p.root.join("aside")).unwrap();
+    let done = thread::scope(|scope| {
+        let apply = scope.spawn(|| apply(&found, &p.homes(), &before, &alive));
+        while !p.apply.join("new-0").exists() {
+            assert!(!apply.is_finished());
+        }
+        thread::sleep(Duration::from_millis(50));
+        fs::write(&file, "program").unwrap();
+        drop(held);
+        apply.join().unwrap()
+    });
+    assert_eq!(done.unwrap().count, 1);
+}
+
+#[test]
+fn a_directory_that_somebody_else_closed_is_a_conflict() {
+    for during in [false, true] {
+        let p = old(&["a/x", "z/end"]);
+        let (dir, before) = (p.root.join("z"), now(&p));
+        let close = || chmod(&dir, 0o555);
+        let error = if during {
+            since(&p, &before, close).unwrap_err()
+        } else {
+            put(&p.upper.join("z/end"), "program");
+            close();
+            apply(&changes(&p, &before), &p.homes(), &before, &alive).unwrap_err()
+        };
+        assert_eq!(mode_of(&dir), 0o555);
+        chmod(&dir, 0o755);
+        assert!(error.restored && error.began == during, "{error:?}");
+        assert_eq!(error.theirs, [(dir, "changed".to_owned())]);
+        assert_eq!(["a/x", "z/end"].map(|file| read(&p.root.join(file))), ["old"; 2]);
+    }
+}
+
+#[test]
+fn a_directory_that_nobody_can_look_into_does_not_go_away() {
+    let p = old(&["a/closed/x"]);
+    let closed = p.root.join("a/closed");
+    chmod(&closed, 0o000);
+    let done = apply(&[removal(p.root.join("a"))], &p.homes(), &later(), &alive);
+    chmod(&closed, 0o755);
+    assert_eq!(done.unwrap_err().theirs, [(closed.clone(), "changed".to_owned())]);
+    assert_eq!(read(&closed.join("x")), "old");
+}
+
+#[test]
+fn a_closed_directory_further_up_is_no_obstacle() {
+    let p = old(&["a/b/x"]);
+    let before = now(&p);
+    put(&p.upper.join("a/b/x"), "program");
+    chmod(&p.root.join("a"), 0o555);
+    let done = apply(&changes(&p, &before), &p.homes(), &before, &alive);
+    chmod(&p.root.join("a"), 0o755);
+    done.unwrap();
+    assert_eq!(read(&p.root.join("a/b/x")), "program");
+}
+
+#[test]
+fn an_edit_of_a_new_file_does_not_go_to_its_other_names() {
+    // The program made one file with two names. Somebody writes to the first one before the second one is there.
+    for (second, theirs) in [("z/b", None), ("z/b", Some("program")), ("z/dir/deep/b", None)] {
+        let p = old(&["a/x", "z/end"]);
+        put(&p.upper.join("a/x"), "program");
+        fs::create_dir_all(p.upper.join(second).parent().unwrap()).unwrap();
+        fs::hard_link(p.upper.join("a/x"), p.upper.join(second)).unwrap();
+        let error = during_the_commit(&p, || {
+            fs::write(p.root.join("a/x"), "my edit").unwrap();
+            theirs.iter().for_each(|text| fs::write(p.root.join(second), text).unwrap());
+        })
+        .unwrap_err();
+        assert!(!error.restored, "{error:?}");
+        assert_eq!(read(&p.root.join("a/x")), "my edit");
+        assert_eq!(fs::read_to_string(p.root.join(second)).ok().as_deref(), theirs);
+        assert_eq!(count_files(&error.kept[0]), 3, "the original, and what the program made: {error:?}");
+    }
+}
+
+#[test]
+fn undoing_the_commit_does_not_bring_back_what_somebody_else_removed() {
+    let p = old(&["a/removed", "a/moved", "a/dir/file", "a/x", "z/end"]);
+    ["a/removed", "a/moved", "a/new", "a/dir/file"]
+        .iter()
+        .for_each(|file| put(&p.upper.join(file), "program"));
+    if !mark(&p.upper.join("a/dir"), "opaque", b"y") {
+        return eprintln!("SKIPPED: no user xattrs here");
+    }
+    let at = |file: &str| p.root.join(file);
+    let error = during_the_commit(&p, || {
+        ["a/removed", "a/new"].iter().for_each(|file| fs::remove_file(at(file)).unwrap());
+        fs::rename(at("a/moved"), at("a/elsewhere")).unwrap();
+        fs::rename(at("a/dir/file"), at("a/saved")).unwrap();
+        fs::write(at("z/end"), "edit").unwrap();
+    })
+    .unwrap_err();
+    assert_eq!(error.theirs, [(at("z/end"), "changed".to_owned())]);
+    for (path, times) in [("a/removed", 1), ("a/moved", 1), ("a/dir", 1), ("a/new", 0), ("a/x", 0)] {
+        let said = error.message.matches(&format!("{}: somebody else ", at(path).display())).count();
+        assert_eq!(said, times, "{path}: {error:?}");
+    }
+    ["a/removed", "a/moved", "a/dir/file", "a/new"]
+        .iter()
+        .for_each(|file| assert!(!at(file).exists(), "{file}"));
+    assert_eq!(["a/elsewhere", "a/saved", "a/x"].map(|file| read(&at(file))), ["program", "program", "old"]);
+    // The three originals are not lost.
+    let kept = &error.kept[0];
+    let files = fs::read_dir(kept).unwrap().flatten().map(|e| e.path());
+    let old = files.map(|path| if path.is_dir() { path.join("file") } else { path });
+    assert_eq!(old.filter(|path| fs::read_to_string(path).is_ok_and(|text| text == "old")).count(), 3);
+}
+
+#[test]
+fn a_directory_can_only_get_one_mode() {
+    for (theirs, conflict) in [(0o700, false), (0o750, true)] {
+        let p = old(&["dir/x"]);
+        let (live, upper) = (p.root.join("dir"), p.upper.join("dir"));
+        chmod(&live, 0o755);
+        let before = now(&p);
+        fs::create_dir(&upper).unwrap();
+        chmod(&upper, 0o700);
+        let found = changes(&p, &before);
+        chmod(&live, theirs);
+        let done = apply(&found, &p.homes(), &before, &alive);
+        assert_eq!(done.is_err_and(|e| e.theirs == [(live.clone(), "changed".to_owned())]), conflict);
+        assert_eq!(mode_of(&live), theirs);
+    }
+}
+
+#[test]
+fn a_mode_set_by_somebody_else_during_the_commit_stays() {
+    // What the program did to a directory, whose mode somebody else sets after the first file is in place, and
+    // whether that is in the way of the program.
+    for (new, mode, conflict) in [(false, 0o777, false), (false, 0o555, true), (true, 0o755, true)] {
+        let p = old(&["a/x", "dir/file", "z/end"]);
+        let dir = p.root.join(if new { "a/new" } else { "dir" });
+        let upper = p.upper.join(if new { "a/new" } else { "dir" });
+        fs::create_dir_all(&upper).unwrap();
+        chmod(&upper, mode);
+        let error = during_the_commit(&p, || {
+            chmod(&dir, 0o750);
+            if !conflict {
+                fs::write(p.root.join("z/end"), "edit").unwrap();
+            }
+        })
+        .unwrap_err();
+        chmod(&upper, 0o755);
+        assert!(error.restored && error.began, "{error:?}");
+        let place = if conflict { dir.clone() } else { p.root.join("z/end") };
+        assert_eq!(error.theirs, [(place, "changed".to_owned())]);
+        // The new directory went away with the changes of the program.
+        assert_eq!(fs::metadata(&dir).ok().map(|_| mode_of(&dir)), (!new).then_some(0o750));
+    }
 }
 
 #[test]
@@ -254,7 +529,7 @@ impl Steps {
         Self { p, found }
     }
 
-    fn make(&self, commit: &mut Commit<'_>, i: usize) -> io::Result<Option<Id>> {
+    fn make(&self, commit: &mut Commit<'_>, i: usize) -> io::Result<Option<fs::Metadata>> {
         let at = |name: &str| self.p.apply.join(format!("{name}-{i}"));
         fs::write(at("new"), "program").unwrap();
         commit.replace(&self.found[i], Some(at("new")), at("old"), at("trash"))
@@ -272,8 +547,8 @@ impl Steps {
 fn a_directory_exchanged_between_two_changes_keeps_them_together() {
     for undo in [false, true] {
         let steps = Steps::new(&["z/a", "z/b", "next/b"], &["z/a", "z/b"]);
-        let (root, homes, before) = (&steps.p.root, steps.p.homes(), now(&steps.p));
-        let mut commit = Commit::new(Check::new(&homes, &before));
+        let (root, before) = (&steps.p.root, now(&steps.p));
+        let mut commit = Commit::new(Check::new(&before));
         steps.make(&mut commit, 0).unwrap();
         fs::rename(root.join("z"), root.join("moved")).unwrap();
         fs::rename(root.join("next"), root.join("z")).unwrap();
@@ -290,17 +565,22 @@ fn a_directory_exchanged_between_two_changes_keeps_them_together() {
 
 #[test]
 fn what_happens_right_before_or_after_a_rename_is_seen() {
-    let steps = Steps::new(&["a", "b", "dir/deep/file", "gone"], &["a"]);
-    let (root, homes, before) = (&steps.p.root, steps.p.homes(), now(&steps.p));
-    let commit = || Commit::new(Check::new(&homes, &before));
+    let steps = Steps::new(&["a", "b", "dir/deep/file", "swapped/x", "other/x", "gone"], &["a"]);
+    let (root, before) = (&steps.p.root, now(&steps.p));
+    let commit = || Commit::new(Check::new(&before));
     let aside = |name: &str| steps.p.apply.join(name);
-    let seen = ["b", "dir", "gone"].map(|path| Some(fs::symlink_metadata(root.join(path)).unwrap()));
+    let places = ["b", "dir", "swapped", "gone"];
+    let seen = places.map(|path| Some(fs::symlink_metadata(root.join(path)).unwrap()));
     fs::write(root.join("b"), "edit").unwrap();
     fs::write(root.join("dir/deep/file"), "edit").unwrap();
+    fs::rename(root.join("swapped"), root.join("before")).unwrap();
+    fs::rename(root.join("other"), root.join("swapped")).unwrap();
     fs::remove_file(root.join("gone")).unwrap();
+    // The program removed it as well.
+    commit().exchange(&root.join("gone"), seen[3].clone(), None, aside("old"), aside("trash")).unwrap();
     // `None`: nothing was there.
-    let last_moment = seen.into_iter().chain([None]).zip(["b", "dir", "gone", "b"]);
-    for ((seen, path), what) in last_moment.zip(["changed", "changed", "removed", "new"]) {
+    let last_moment = seen.into_iter().chain([None]).zip(places.into_iter().chain(["b"]));
+    for ((seen, path), what) in last_moment.zip(["changed", "changed", "changed", "removed", "new"]) {
         let mut commit = commit();
         fs::write(aside("new"), "program").unwrap();
         commit
@@ -313,9 +593,21 @@ fn what_happens_right_before_or_after_a_rename_is_seen() {
             ("edit".into(), "edit".into())
         );
     }
-    let mut other = commit();
-    other.chmod(&root.join("dir"), conflict::id(&fs::metadata(root).unwrap()), 0o700).unwrap_err();
-    assert_eq!(other.theirs, [(root.join("dir"), "replaced".to_owned())]);
+    // The whole directory went away.
+    let mut last = commit();
+    let place = root.join("away/x");
+    last.exchange(&place, None, Some(aside("new")), aside("old"), aside("trash")).unwrap_err();
+    assert_eq!(last.theirs, [(root.join("away"), "removed".to_owned())]);
+    for (path, seen, what) in [("dir", root.clone(), "replaced"), ("gone", root.join("dir"), "removed")] {
+        let mut commit = commit();
+        commit.chmod(&root.join(path), &fs::metadata(seen).unwrap(), 0o700).unwrap_err();
+        assert_eq!(commit.theirs, [(root.join(path), what.to_owned())]);
+    }
+    // In a directory that is gone, there is nothing to undo.
+    let (swapped, mut last) = (root.join("swapped"), commit());
+    last.chmod(&swapped, &fs::metadata(&swapped).unwrap(), 0o700).unwrap();
+    fs::remove_dir_all(&swapped).unwrap();
+    assert_eq!(last.roll_back(), [""; 0]);
     // Changed after it was put there.
     let mut commit = commit();
     steps.make(&mut commit, 0).unwrap();
@@ -329,14 +621,14 @@ fn what_happens_right_before_or_after_a_rename_is_seen() {
 fn undoing_the_commit_leaves_another_directory_in_the_same_place_alone() {
     let files = ["in/a", "in/gone", "mode/a", "next/in/a", "next/mode/a", "next/made/a"];
     let steps = Steps::new(&files, &["in/a"]);
-    let (root, homes, before) = (&steps.p.root, steps.p.homes(), now(&steps.p));
-    let mut commit = Commit::new(Check::new(&homes, &before));
+    let (root, before) = (&steps.p.root, now(&steps.p));
+    let mut commit = Commit::new(Check::new(&before));
     steps.make(&mut commit, 0).unwrap();
     // The program removed this one.
     let (gone, kept) = (root.join("in/gone"), steps.p.apply.join("kept"));
     let seen = fs::metadata(&gone).unwrap();
     commit.exchange(&gone, Some(seen), None, kept.clone(), steps.p.apply.join("unused")).unwrap();
-    commit.set_mode(&root.join("mode"), 0o700).unwrap();
+    commit.chmod(&root.join("mode"), &fs::metadata(root.join("mode")).unwrap(), 0o700).unwrap();
     fs::create_dir(steps.p.apply.join("empty")).unwrap();
     steps.place(&mut commit, "made", "empty");
     chmod(&root.join("next/mode"), 0o750);
@@ -355,28 +647,34 @@ fn undoing_the_commit_leaves_another_directory_in_the_same_place_alone() {
 fn the_commits_own_rename_does_not_hide_an_edit_under_another_name() {
     // In a file from before: under the first name the program wrote the same.
     let steps = Steps::new(&["a"], &["a", "b"]);
-    let (root, homes) = (&steps.p.root, steps.p.homes());
+    let root = &steps.p.root;
     fs::hard_link(root.join("a"), root.join("b")).unwrap();
     put(&steps.p.upper.join("b"), "other");
     let before = now(&steps.p);
-    let mut commit = Commit::new(Check::new(&homes, &before));
+    let mut check = Check::new(&before);
     fs::write(root.join("a"), "program").unwrap();
+    let first = &steps.found[0];
+    assert!(matches!(check.look(first, &first.path, Some(&Ticker::new(&alive))), Ok(Place::There(_))));
+    let mut commit = Commit::new(check);
     steps.make(&mut commit, 0).unwrap();
     steps.make(&mut commit, 1).unwrap_err();
     assert_eq!(commit.theirs, [(root.join("b"), "changed".to_owned())]);
 
     // In a file from the program: the edit comes before its second name is there.
     let steps = Steps::new(&[], &["a", "b"]);
-    let (root, homes, before) = (&steps.p.root, steps.p.homes(), now(&steps.p));
+    let (root, before) = (&steps.p.root, now(&steps.p));
     let [first, second] = ["first", "second"].map(|name| steps.p.apply.join(name));
     fs::write(&first, "program").unwrap();
-    fs::hard_link(&first, second).unwrap();
-    let mut check = Check::new(&homes, &before);
+    fs::hard_link(&first, &second).unwrap();
+    let mut check = Check::new(&before);
     check.know(&first).unwrap();
     let mut commit = Commit::new(check);
     steps.place(&mut commit, "a", "first");
     edit_unnoticed(&root.join("a"), "my edit");
-    steps.place(&mut commit, "b", "second");
+    let aside = ["aside", "trash"].map(|name| steps.p.apply.join(name));
+    let [aside, trash] = aside;
+    commit.exchange(&root.join("b"), None, Some(second), aside, trash).unwrap_err();
+    assert_eq!(commit.theirs, [(root.join("b"), "changed".to_owned())]);
     assert_eq!(commit.roll_back().len(), 1);
     assert_eq!(read(&root.join("a")), "my edit");
 }
