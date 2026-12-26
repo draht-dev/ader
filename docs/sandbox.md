@@ -286,10 +286,13 @@ How entries are read:
 * An entry around the project changes nothing about the project's own rules.
 * What an entry leads to is fixed when ader starts. After an update that moves a link, start it again.
 
-ader helps to find a missing entry. When a program cannot start because it is a link to a place that programs
-cannot read, or because its `#!` line names an interpreter there, the error says which path that is. When
-`cargo`, `go` or `mvn` ends with an error and `~/.cargo/registry`, `~/go/pkg/mod` or `~/.m2/repository` exists
-but is not listed, the result has a `sandbox_hint`. It says no more about the home directory than that.
+ader helps to find a missing entry. When a program cannot start because it, or the interpreter in its `#!`
+line, is where programs cannot read, the error says which path that is. Under bubblewrap the links on the way
+there have to be listed too, so the error names the first one that is missing.
+
+When `cargo`, `go` or `mvn` ends with an error and `~/.cargo/registry`, `~/go/pkg/mod` or
+`~/.m2/repository` exists but is not listed, the result has a `sandbox_hint`. It says no more about the home
+directory than that.
 
 Tried by hand on NixOS with both backends: cargo with the real package cache, cargo through rustup, npx, npm and
 a global npm package, a Python and a tool of uv, `go test` with a module cache.

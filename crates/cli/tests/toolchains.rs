@@ -291,6 +291,48 @@ fn a_program_that_leads_out_of_reach_is_named_with_the_key() {
     });
 }
 
+/// The place a program is in may be listed while a link on the way there is missing. The error names what
+/// to list, and with that the program starts.
+#[test]
+fn a_link_that_is_missing_on_the_way_to_a_program_is_named() {
+    each_backend(|backend| {
+        let m = Machine::new();
+        // As version managers lay it out.
+        m.script("versions/v1/tool", "#!/bin/sh\necho tool\n");
+        symlink("v1", m.at("versions/current")).unwrap();
+        symlink("../versions/current/tool", m.at("bin/tool")).unwrap();
+        fs::create_dir_all(m.at("runtime/v1")).unwrap();
+        symlink("/bin/sh", m.at("runtime/v1/sh")).unwrap();
+        symlink("v1", m.at("runtime/current")).unwrap();
+        m.script("bin/script", &format!("#!{}\necho script\n", m.at("runtime/current/sh").display()));
+
+        for (cmd, dir) in [("tool", "versions"), ("script", "runtime")] {
+            let run = |read: &str| {
+                let h = m.host_with(backend, read, |c| c.allow.exec = vec![cmd.into()]);
+                call(&h, json!({ "cmd": cmd }))
+            };
+            let started = |read: &str| {
+                let r = run(read).unwrap_or_else(|e| panic!("{read}: {}", e.message));
+                assert_eq!(stdout(&r), format!("{cmd}\n"), "{read}: {r}");
+            };
+            let only_the_end = format!("read = [\"@/{dir}/v1\"]");
+            // Landlock follows a link without asking about it.
+            if backend == SandboxBackend::Landlock {
+                started(&only_the_end);
+            } else {
+                let link = m.at(&format!("{dir}/current"));
+                for read in [&only_the_end, ""] {
+                    let message = run(read).unwrap_err().message;
+                    let named = message.split([' ', ',']).any(|word| Path::new(word) == link);
+                    assert!(named && message.contains("sandbox.read"), "{read}: {message}");
+                }
+            }
+            started(&format!("read = [\"@/{dir}/v1\", \"@/{dir}/current\"]"));
+            started(&format!("read = [\"@/{dir}/current\"]"));
+        }
+    });
+}
+
 /// The real binary, because it reads `HOME` from its environment.
 #[test]
 fn a_package_manager_that_fails_without_its_cache_gets_a_hint() {

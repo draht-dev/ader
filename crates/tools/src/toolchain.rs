@@ -8,7 +8,7 @@ use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use ader_sandbox::SYSTEM_READ;
+use ader_sandbox::{Backend, SYSTEM_READ};
 
 use crate::paths::{git_lookup, Sandbox};
 
@@ -79,22 +79,33 @@ impl Toolchains {
             || SYSTEM_READ.iter().any(|dir| path.starts_with(dir))
     }
 
-    /// Why `program` could not be started, if that is because it, or the interpreter in its first line,
-    /// lies where programs cannot read.
-    pub fn out_of_reach(&self, sb: &Sandbox, program: &Path) -> Option<String> {
-        let real = program.canonicalize().ok()?;
-        let (what, path) = if self.shows(sb, &real) {
-            let interpreter = interpreter(&real)?;
-            let leads_to = interpreter.canonicalize().ok()?;
-            let hidden = [interpreter, leads_to].into_iter().find(|p| !self.shows(sb, p))?;
-            ("its interpreter is", hidden)
-        } else {
-            ("it is a link to", real)
+    /// The first place on the way to `path` that programs cannot see, in words. Landlock asks only about
+    /// the end of the way; in bubblewrap's mount table a link has to be there, too.
+    fn hidden(&self, sb: &Sandbox, backend: Backend, path: &Path) -> Option<String> {
+        let (links, end) = way(path)?;
+        let missing = |link: &&PathBuf| {
+            backend == Backend::Bwrap
+                && !self.shows(sb, link)
+                && !self.links.contains_key(*link)
+                && !SYSTEM_READ.iter().any(|dir| Path::new(dir).starts_with(link))
         };
+        match links.iter().find(missing) {
+            Some(link) => Some(format!("{} (a link on the way to {})", link.display(), end.display())),
+            None => (!self.shows(sb, &end)).then(|| end.display().to_string()),
+        }
+    }
+
+    /// Why `program` could not be started, if that is because programs cannot see it, or the interpreter
+    /// in its first line, or a link on the way to one of them.
+    pub fn out_of_reach(&self, sb: &Sandbox, backend: Option<Backend>, program: &Path) -> Option<String> {
+        let (backend, real) = (backend?, program.canonicalize().ok()?);
+        let hidden = self.hidden(sb, backend, program).or_else(|| {
+            let interpreter = interpreter(&real).filter(|path| path.is_absolute() && path.exists())?;
+            self.hidden(sb, backend, &interpreter)
+        })?;
         Some(format!(
-            "{what} {}, which programs cannot read. Only the user can change this: list the directory it is \
-             installed in under `sandbox.read` in the global ader.toml (docs/sandbox.md)",
-            path.display()
+            "it needs {hidden}, which programs cannot see. Only the user can change this: list that, or the \
+             directory it is installed in, under `sandbox.read` in the global ader.toml (docs/sandbox.md)"
         ))
     }
 

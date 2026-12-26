@@ -334,7 +334,8 @@ pub fn body(
             )));
         }
         if let Some(why) = sandbox::setup_failure(status.code(), &err.head) {
-            let cause = env.sandbox.toolchains.out_of_reach(env.sb, &req.program);
+            let backend = req.confinement.as_ref().map(|chosen| chosen.backend);
+            let cause = env.sandbox.toolchains.out_of_reach(env.sb, backend, &req.program);
             let cause = cause.map_or(String::new(), |cause| format!("; {cause}"));
             return Err(HostError::new(format!(
                 "exec: the sandbox could not start `{}`: {why}{cause}",
