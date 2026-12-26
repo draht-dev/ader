@@ -820,9 +820,25 @@ impl Counts {
             };
             let mut sum = Map::new();
             for key in COUNT_FIELDS {
+                if key == "cache_creation_input_tokens" {
+                    continue;
+                }
                 if let Some(n) = total(&format!("/{key}")) {
                     sum.insert(key.to_owned(), json!(n));
                 }
+            }
+            // Take the larger of flat and split writes before summing. The next iteration
+            // may use only the other spelling. Keep the lifetimes below for pricing.
+            let mut writes = None;
+            for iteration in iterations {
+                let mut part = Self::default();
+                part.merge_counts(iteration);
+                if part.seen.cache_write || part.write_5m.is_some() || part.write_1h.is_some() {
+                    writes = Some(writes.unwrap_or(0u64).saturating_add(part.writes()));
+                }
+            }
+            if let Some(n) = writes {
+                sum.insert("cache_creation_input_tokens".to_owned(), json!(n));
             }
             let mut created = Map::new();
             for key in ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"] {

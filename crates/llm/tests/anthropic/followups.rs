@@ -14,3 +14,19 @@ fn a_thinking_block_must_start_with_string_content() {
         assert!(matches!(error.kind(), LlmError::Stream(_)) && bill_is_unknown(&error));
     }
 }
+
+#[test]
+fn cache_writes_use_the_larger_count_per_iteration() {
+    let end = json!({"output_tokens": 5, "iterations": [
+        {"cache_creation_input_tokens": 1000},
+        {"cache_creation": {"ephemeral_5m_input_tokens": 300, "ephemeral_1h_input_tokens": 200}}
+    ]});
+    let start = json!({"input_tokens": 10, "cache_creation_input_tokens": 1000});
+    let r = run_events(usage_stream(start.clone(), end.clone())).unwrap();
+    assert_eq!((r.usage.cache_write, r.cache_write_5m), (1500, 300));
+    assert_eq!(r.billing().budget_tokens(), Some(1515));
+    let mut both = end;
+    both["iterations"][1]["cache_creation_input_tokens"] = json!(600);
+    let r = run_events(usage_stream(start, both)).unwrap();
+    assert_eq!((r.usage.cache_write, r.cache_write_5m), (1600, 300));
+}
