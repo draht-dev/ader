@@ -873,3 +873,35 @@ fn a_skill_is_loaded_by_a_script_and_gains_no_rights() {
     let err = stderr(&out);
     assert!(err.lines().any(|l| l.contains(".agents/skills/broken/SKILL.md")), "{err}");
 }
+
+/// Who starts a session sees which servers scripts can reach, and which of them no sandbox holds.
+#[test]
+fn the_banner_names_the_mcp_servers() {
+    let (project, home) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let servers =
+        "[mcp.docs]\nurl = \"http://127.0.0.1:1/\"\n[mcp.files]\ncommand = [\"cat\"]\nsandbox = false\n\
+                   [mcp.old]\ncommand = [\"cat\"]\nenabled = false\n[mcp.tree]\ncommand = [\"cat\"]\n";
+    for (global, says) in [
+        (servers.to_owned(), Some("MCP servers: docs, files (no sandbox), tree\n")),
+        (
+            format!("sandbox.backend = \"off\"\n{servers}"),
+            Some("MCP servers: docs, files (no sandbox), tree (no sandbox)\n"),
+        ),
+        (String::new(), None),
+    ] {
+        fs::write(home.path().join("ader.toml"), global).unwrap();
+        let mut plain = ader(project.path(), "http://127.0.0.1:1");
+        plain.env("ADER_CONFIG_HOME", home.path());
+        let mut t = Terminal::attach(&plain, Arc::default(), Shows::Nothing, true);
+        t.ready();
+        let shown = t.stderr();
+        assert_eq!(
+            shown.lines().filter(|l| l.contains("MCP")).count(),
+            usize::from(says.is_some()),
+            "{shown}"
+        );
+        assert!(says.is_none_or(|says| shown.contains(says)), "{shown}");
+        t.press(CTRL_D);
+        assert_eq!(t.exit_code(), Some(0));
+    }
+}
