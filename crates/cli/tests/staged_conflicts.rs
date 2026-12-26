@@ -216,6 +216,7 @@ fn permissions_that_somebody_else_set_stay() {
         ("echo program > src/dir/b", "src/dir", None),
         ("chmod 775 src", "src", Some("changed")),
         ("chmod 775 src/dir", "src/dir", Some("changed")),
+        ("chmod 775 src/dir", "src/dir", Some("replaced")),
         ("chmod 775 src/a.txt", "src/a.txt", Some("changed")),
         ("mkdir -m 755 src/made; echo program > src/made/b", "src/made", Some("new")),
     ] {
@@ -223,7 +224,10 @@ fn permissions_that_somebody_else_set_stay() {
             write(f, &["src/dir/file"], "old");
             let at = f.root().join(path);
             let r = during(f, h, program, || {
-                if what == Some("new") {
+                if what == Some("replaced") {
+                    fs::remove_dir_all(&at).unwrap();
+                }
+                if matches!(what, Some("new" | "replaced")) {
                     fs::create_dir(&at).unwrap();
                 }
                 fs::set_permissions(&at, Permissions::from_mode(0o700)).unwrap();
