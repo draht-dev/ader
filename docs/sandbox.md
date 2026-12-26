@@ -16,9 +16,9 @@ to stop it from:
   `HEAD`, `commondir`, `gitdir`), also through hard links, symlinks and renames. The global
   configuration (the file named in [config.md](config.md) and the directory it lives in) is
   protected the same way wherever the project is and whatever `allow.write` says, also when the
-  project reaches it through a symlink. The git settings of repositories outside every write root
-  are not read (a sibling repository's `hooksPath` into a write root protects nothing; see
-  [Known limits](#known-limits));
+  project reaches it through a symlink. A repository elsewhere in the project or under
+  `allow.read` can also name a protected path inside a write root
+  (see [Git configuration](#git-configuration)).
 * reading anything but the `[allow] read` paths and the system files programs need to run
   (this includes other processes' `/proc/<pid>/environ` and `mem`, `~/.ssh`, `~/.config`);
 * seeing ader's environment (API key) or inheriting `PATH` with relative or project entries;
@@ -195,14 +195,40 @@ The protected set is the one `tools.fs.*` uses: the names `.git`, `.ader`, `ader
 contains an entry named `HEAD`, the hooks directories and included config files that the git
 configuration names (`gitconfig.rs`).
 
+### Git configuration
+
+Before `fs.write`, `fs.remove`, `fs.rename` or a sandboxed `exec` with write access, ader looks
+for repositories in the project and under the resolved `allow.read` and `allow.write` roots.
+For example, if only `area/transit/out` is writable and `area/vendor/.git/config` sets
+`core.hooksPath = ../transit/out`, the entire write root is protected. The host checks
+`area/vendor` even if the script cannot read it. This grants the program no additional access.
+
+The host reads Git configuration as text without running Git. A relative `core.hooksPath`
+starts at the worktree. A relative `include.path` starts at the including file's directory.
+The included file itself and the hooks directory it names are protected even when the file
+or directory does not yet exist. A `.git` file can point to a worktree or submodule's Git
+directory. The host also reads `commondir`, the common configuration and `config.worktree`.
+
+The search runs once per call, covering both ends of a rename. It includes ignored directories
+and does not follow directory symlinks during discovery. The `exec` search reuses the write-root
+walk and searches the remaining trees separately. Landlock omits the protected paths from
+its grants. Bubblewrap checks the same targets when validating the batch, so a change to
+one of them rejects the entire batch. The next call reads the settings again.
+
+Each walk has a limit of 1,000,000 entries. The write-root walk also counts each directory
+it opens. Git configuration files, including those reached by an include, are limited to
+1 MiB each. If a directory or a regular configuration file cannot be read, or either limit
+is exceeded, the call fails with a `Violation` (rule `sandbox`) before a write or the
+start of a program. No repository search runs at startup or for `fs.read` or `fs.list`.
+
 ### bwrap: staging
 
 1. Each write root is mounted as an overlay: lower = the project, upper and work directories in
    a private directory **outside** the project (below `$XDG_CACHE_HOME/ader/stage/`, or
    `~/.cache/ader/stage`, or `<temp>/ader-stage-<uid>`), mode 0700. For every backend the
    directory is created if missing, refused if it is a symbolic link or belongs to another
-   user, and only then set to 0700 through the checked descriptor. Existing protected paths inside the
-   write roots are bound read-only over the overlay, so `git status` and friends see them but
+   user, and only then set to 0700 through the checked descriptor. Existing protected paths found
+   by the write-root walk are bound read-only over the overlay, so `git status` and friends see them but
    cannot change them. Nothing outside the write roots is mounted again: staging shows no more
    than `allow.read` (a `.git/config` outside the read paths does not exist for the program). A
    write root that does not exist is not staged (the call is refused, `auto` falls back to
@@ -219,7 +245,8 @@ configuration names (`gitconfig.rs`).
    cancel and deadline checks running.
 3. **Every** change is checked against the whole policy: inside a write root, no protected
    name anywhere in the path (also inside a replaced subtree), no touch of git-config-named
-   paths, no symlinked parent. Anything an existing directory loses by a removal, a replacement
+   paths, no symlinked parent. A symlink cannot take the place of a missing parent of a
+   protected target either. Anything an existing directory loses by a removal, a replacement
    by a file or link, or an opaque replacement is searched for protected entries first; a
    directory that cannot be read counts as protected. Cancel and deadline are checked throughout.
 4. **Two-phase apply** (`crates/tools/src/stage.rs`). *Prepare*: all new content is built in a
@@ -271,10 +298,8 @@ of an original.
 
 Consequences: a program that creates `sub/.git` or `sub/HEAD` anywhere gets nothing applied;
 `git init` in a subdirectory is refused too; `mkdir .git2` (not protected) and `cargo build`
-into a missing `target/` work. The cost is proportional to what changed, not to project size
-(measured below). The read-only re-bind scan is bounded (100,000 entries); past it the walk of
-step 3 still validates every change, so that bound only affects what a program sees as
-read-only, not what it can persist.
+into a missing `target/` work. The cost of the initial search depends on tree size. The
+cost of applying the batch depends on what changed (measured below).
 
 ### native: split grants, with fail-closed scan and detection afterwards
 
@@ -346,11 +371,17 @@ body, so a host-side edit cannot interleave with staging and its apply step. The
 ## Known limits
 
 * Network is all-or-nothing until #14.
-* **Git settings of repositories outside every write root are not read.** The scan and the check of
-  staged changes use the git configuration of the repositories at or above a write root and inside
-  it. A sibling repository outside all write roots whose `core.hooksPath` points into a write root
-  (a repository `area/vendor` naming `area/transit/out` while only `area/transit/out` is granted) does
-  not protect that directory. Known limit, to be followed up.
+* **Git discovery** stops at the project and the configured roots. A repository elsewhere on
+  the machine can still point into a write root. Discovery looks for `.git` entries and skips
+  the contents of `.git` and `.ader`. Within write roots the sandbox walk also skips entries
+  reserved by name and directories set aside for the global configuration lookup. A write
+  root kept separately below one of those directories has its own walk. Discovery does not
+  interpret bare repositories' settings.
+  The parser follows one level of unconditional `include.path`. It does not interpret
+  `includeIf`, nested includes, system configuration, `GIT_CONFIG_COUNT`, `GIT_DIR`, `~user`
+  or multiline values. Only regular configuration files are read. The parser needs paths
+  it can resolve as UTF-8 and cannot follow a dangling link. The [project lock](#project-lock)
+  does not prevent another process from changing settings during a call.
 * Staging applies after the call: a program that needs to see its own outputs through another
   process of ader at the same time cannot. Changes are not visible to the project until the end.
 * Native cannot hide other processes: `/proc` is closed, but a program can signal a process of
@@ -396,6 +427,13 @@ Release binary: 6,010,088 bytes (before this work: 5,584,056); `ader --version`:
 (was about 1.13 ms). The same cargo, npm and bun runs also work under staging with no
 pre-created `target/` or `node_modules/`; the tests print the timings with `--nocapture`.
 
+The separate Git discovery measurement used a temporary project and a read-only checkout
+with 107,130 entries, including 11,355 directories. On a shared NixOS machine with other
+builds running, the optimized test binary took 0.50 ms to set up the host. The first
+`fs.write` took 3.83 s and the median of nine warm writes was 131 ms (91–163 ms). The
+first call used the filesystem cache as it was. No cache was flushed. Each call searched
+the whole checkout again.
+
 ## Tested on
 
 | host | kernel | Landlock ABI | bubblewrap | result |
@@ -409,8 +447,9 @@ The tests live in the `ader` crate because the helper is the `ader` binary
 ### Testing another kernel or machine
 
 ```sh
-cargo test -p ader --test sandbox --test sandbox_staging --test sandbox_apply -- --nocapture --test-threads=1
+cargo test -p ader --test sandbox --test sandbox_staging --test sandbox_apply --test sandbox_hookspath -- --nocapture --test-threads=1
 cargo test -p ader --test sandbox_staging -- --ignored --nocapture   # timings
+ADER_SCAN_TREE=/path/to/checkout cargo test --release -p ader --test sandbox_hookspath -- --ignored --nocapture
 ```
 
 Each test prints `backend Landlock` or `backend Bwrap` for the backends that work, and

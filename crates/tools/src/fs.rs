@@ -330,7 +330,7 @@ pub struct RenameReq {
 pub fn rename_policy(sb: &Sandbox, args: &Value) -> Result<RenameReq, HostError> {
     let a = Args::parse(&RENAME, args)?;
     let (raw_from, raw_to) = (a.string("from")?, a.string("to")?);
-    let (from, to) = (sb.check_write(&raw_from, false)?, sb.check_write(&raw_to, false)?);
+    let (from, to) = sb.check_rename(&raw_from, &raw_to)?;
     Ok(RenameReq { shown: format!("{} -> {}", sb.display(&from), sb.display(&to)), from, to })
 }
 

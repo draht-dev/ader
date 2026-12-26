@@ -205,11 +205,27 @@ impl Sandbox {
     }
 
     pub fn check_write(&self, raw: &str, follow_last: bool) -> Result<PathBuf, HostError> {
+        let git = gitconfig::discover(self, &[], gitconfig::SCAN_ENTRIES)?;
+        self.check_change(raw, follow_last, &git)
+    }
+
+    pub fn check_rename(&self, from: &str, to: &str) -> Result<(PathBuf, PathBuf), HostError> {
+        let git = gitconfig::discover(self, &[], gitconfig::SCAN_ENTRIES)?;
+        Ok((self.check_change(from, false, &git)?, self.check_change(to, false, &git)?))
+    }
+
+    fn check_change(
+        &self,
+        raw: &str,
+        follow_last: bool,
+        git: &gitconfig::Repositories,
+    ) -> Result<PathBuf, HostError> {
         let path = self.resolve(raw, follow_last)?;
         // A write follows a final symlink, but the name the script used still counts: a link
         // named `HEAD` or `.git` is refused whatever it points to.
         let link = if follow_last { self.resolve(raw, false).ok().filter(|l| *l != path) } else { None };
-        if self.is_protected(&path) || link.is_some_and(|l| self.is_protected(&l)) {
+        let protected = |p: &Path| self.protected_by_name(p) || git.touches(p);
+        if protected(&path) || link.as_deref().is_some_and(protected) {
             return Err(Violation {
                 kind: ViolationKind::Policy,
                 rule: "protected".into(),
@@ -229,10 +245,10 @@ impl Sandbox {
         }
         Err(outside("allow.write", "write to", raw, &self.write_names))
     }
-    /// What a script may never write, remove or rename (as source or target). Besides `.git`,
-    /// `.ader`, `ader.toml`, `commondir`, `gitdir` and what git's configuration names (hooks
-    /// directories, included config files), two rules keep a script from planting a git
-    /// directory, whose `config` runs programs for whoever runs `git` there:
+
+    /// What a script may never change by name, independently of Git configuration. Besides
+    /// `.git`, `.ader`, `ader.toml`, `commondir` and `gitdir`, two rules keep a script from
+    /// planting a git directory, whose `config` runs programs for whoever runs `git` there:
     ///
     /// * R1: an entry named `HEAD` (ASCII case ignored) is never created, overwritten, removed
     ///   or moved, and nothing is moved onto that name, whatever its type. Only the last
@@ -249,12 +265,6 @@ impl Sandbox {
     /// the `config` of one that exists; nothing depends on what git accepts for the other
     /// parts. The price: a project file literally named `HEAD` is read-only for scripts, and
     /// so is every directory that holds one.
-    pub(crate) fn is_protected(&self, path: &Path) -> bool {
-        self.protected_by_name(path)
-            || gitconfig::collect_for(self, path, &|name| std::env::var_os(name)).touches(path)
-    }
-
-    /// The part of [`Sandbox::is_protected`] that needs no git configuration: names, R1 and R2.
     pub(crate) fn protected_by_name(&self, path: &Path) -> bool {
         self.name_rules(path, true)
     }
