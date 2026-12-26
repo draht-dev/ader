@@ -33,6 +33,7 @@ use crate::bwrap_advice::BwrapAdvice;
 use crate::gitconfig::{self, GitPaths};
 use crate::net::Net as NetHosts;
 use crate::offline::no_retries;
+use crate::ownership;
 use crate::paths::Sandbox;
 use crate::refusal;
 use crate::reopen;
@@ -363,6 +364,20 @@ impl SandboxRuntime {
         Ok(())
     }
 
+    /// Whether bubblewrap can change what lies in the write roots. Only their direct entries are looked at: what is deeper
+    /// seldom has another owner, and a walk would take longer than many programs.
+    fn owners_fit(&self, sb: &Sandbox) -> Result<(), NoBwrap> {
+        for root in sb.write_roots() {
+            let entries = fs::read_dir(root).into_iter().flatten().flatten();
+            let entries = entries.filter(|entry| !protected_name(&entry.file_name()));
+            let found = entries.filter_map(|entry| entry.metadata().ok());
+            if let Some((why, advice)) = ownership::problem(found, &sb.display(root)) {
+                return Err(NoBwrap { why, advice });
+            }
+        }
+        Ok(())
+    }
+
     /// The backend for this call, `None` when the sandbox is switched off. The backends are
     /// checked once by running them; if none can be used the answer is a violation, so `exec`
     /// fails closed.
@@ -373,7 +388,8 @@ impl SandboxRuntime {
         let mut reasons = Vec::new();
         let mut advice = None;
         if matches!(want, Want::Auto | Want::Bwrap) {
-            match self.staging_fits(sb).map_err(NoBwrap::from).and_then(|()| self.bwrap_ready()) {
+            let fits = self.staging_fits(sb).map_err(NoBwrap::from).and_then(|()| self.owners_fit(sb));
+            match fits.and_then(|()| self.bwrap_ready()) {
                 Ok(path) => {
                     return Ok(Some(Chosen { backend: Backend::Bwrap, bwrap: Some(path), fallback: None }))
                 }

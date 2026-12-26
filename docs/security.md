@@ -109,7 +109,8 @@ Do not enable it for untrusted code. If only one MCP server needs it, take
 
 - **Bubblewrap** stages writes in an overlay until the command ends. ader checks
   the changes before applying them. Other processes cannot see the staged edits
-  in the project during the call. A rejected batch is discarded. Staging needs
+  in the project during the call. It cannot change
+  [files of another group](sandbox.md#files-of-another-group). A rejected batch is discarded. Staging needs
   disk space, existing directory roots and read access to them. A failed cleanup
   after a successful apply can leave originals behind. Check the reported path
   before removing anything.

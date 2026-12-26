@@ -107,8 +107,9 @@ not grant their parents, which has the costs listed below (no new entries in a d
 holds a protected entry, and names that can still be created). Staging has none of them: the
 program sees a writable copy-on-write view of the project, and ader validates the result.
 Native is used when bubblewrap does not work (for example Ubuntu 24.04 with AppArmor blocking
-unprivileged user namespaces, which is likely on GitHub's `ubuntu-latest`) or when the config
-needs something staging cannot do (write without read). ader then says so once, as a warning after the first
+unprivileged user namespaces, which is likely on GitHub's `ubuntu-latest`), when the config
+needs something staging cannot do (write without read), or when most of the project belongs to
+[another group](#files-of-another-group). ader then says so once, as a warning after the first
 script that ran a program, with the reason why it did not use bubblewrap. With `backend = "landlock"` it says nothing.
 
 A backend is chosen by *running it once* (a few milliseconds, cached): "works here" includes a
@@ -149,6 +150,33 @@ reason about; unprivileged user namespaces are required), is owned by somebody b
 user, is group/other-writable, or has an ancestor directory that others can write (a sticky
 root-owned directory such as `/nix/store` is fine). Tests: `a_bwrap_on_path_is_never_run` and
 the `validate_bwrap` unit tests.
+
+### Files of another group
+
+Bubblewrap can only change files that belong to you and your main group (`id -gn` shows it). Linux copies a file with
+its owner and group before the first change, and no other group exists inside. A program that tries it anyway fails with
+`Value too large for defined data type` or `EOVERFLOW`. You meet this in projects that belong to a team's group, or if a
+service with another main group works in the same folder. Landlock has no such limit.
+
+Before each program ader looks at what lies directly in the project, or in each folder of `allow.write`. If most of it
+belongs to another group or user, `auto` uses Landlock and `backend = "bwrap"` refuses to run the program. With hosts in
+`allow.net`, which only bubblewrap can enforce, `auto` refuses, too. The group of the folder itself does not matter.
+The message names both groups and what helps. For files of the group `team` and your main group `users`:
+
+```sh
+sg team -c ader          # start ader with the team's group as main group
+chgrp -hR users .        # or give the files to your own
+```
+
+If only some files belong to another group, ader stays with bubblewrap. When a program fails at one of them, the
+`sandbox_hint` says how to find and repair it:
+
+```sh
+find . ! -group users    # lists them
+chgrp -h users <file>    # repairs one
+```
+
+ader never changes a group itself.
 
 ### Minimum kernel and features
 
@@ -675,6 +703,8 @@ body, so a host-side edit cannot interleave with staging and its apply step. The
   inside and outside at the same time with the same `target/`, one build can use the other's
   output and run an older program once. A build that starts outside in the last milliseconds
   before the changes arrive can even count as up to date.
+* The check for [files of another group](#files-of-another-group) sees only the direct entries of a folder. A project
+  whose files belong to another group only further down keeps bubblewrap, and programs that change those fail with a hint.
 * A program gets no UDP, netlink, raw or other sockets, with bubblewrap neither. So `os.networkInterfaces()` throws in
   Node.js, and so do tools that call it, for example to print the address of a development server.
 * The network proxy needs bubblewrap: with entries in `allow.net`, `exec` is refused under the native backend and
