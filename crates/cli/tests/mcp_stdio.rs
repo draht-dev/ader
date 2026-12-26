@@ -815,6 +815,14 @@ fn a_server_that_misses_the_network_is_told_the_two_ways_out() {
         }
         let other = fetching(&docs(&f, backend, "echo 'TypeError: x' >&2; exit 1"), 60_000);
         assert!(!other.message.contains("network"), "{backend:?}: {other:?}");
+        // The start that would try the older protocol is one too many. That is not why it failed.
+        let once = "allow.exec = [\"sh\"]\nbudget.exec_max = 1\n";
+        fs::write(f.root().join("server.sh"), format!("{lookup}; exit 1")).unwrap();
+        let e = fetching(&with_config(&f, backend, once, "command = [\"sh\", \"server.sh\"]"), 60_000);
+        assert_eq!(kind(&e), "crashed", "{backend:?}: {e:?}");
+        for part in ["EAI_AGAIN", "may start 1 programs", "`sandbox = false`"] {
+            assert!(e.message.contains(part), "{backend:?}: no {part} in {}", e.message);
+        }
     });
     // Without a sandbox the network is the one of the user.
     let f = Fixture::new();

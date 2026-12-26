@@ -323,7 +323,10 @@ impl SandboxRuntime {
                 ensure_stage_root(&self.stage_root)
                     .map(drop)
                     .map_err(|e| format!("cannot use {} for staging: {e}", self.stage_root.display()))?;
-                ader_sandbox::detect_bwrap(&self.helper, &path, &self.stage_root)?;
+                ader_sandbox::detect_bwrap(&self.helper, &path, &self.stage_root).map_err(|why| NoBwrap {
+                    why,
+                    advice: self.advice.instead(configured, &path, &self.project_root),
+                })?;
                 Ok(path)
             })
             .clone()

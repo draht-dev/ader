@@ -4,8 +4,9 @@
 use crate::sandbox::SandboxRuntime;
 use crate::service::{Launcher, ServiceProgram};
 
-/// What programs print, in lower case, when a lookup fails or no network can be reached. "Failed to connect" is not
-/// among them: a program says that of a server on this machine, too.
+/// What programs print, in lower case, when a lookup fails or no network can be reached. They count as whole words, not
+/// as part of one like `FileNotFoundError`. "Failed to connect" is not among them: a program says that of a server on
+/// this machine, too.
 const SIGNS: [&str; 11] = [
     "eai_again",
     "enotfound",
@@ -34,7 +35,9 @@ pub fn no_retries() -> [String; 2] {
 /// Whether `text`, a line or more of a program's output, shows that it missed the network.
 pub fn misses_network(text: &str) -> bool {
     let text = text.to_lowercase();
-    SIGNS.iter().any(|sign| text.contains(sign))
+    let part = char::is_alphanumeric;
+    let alone = |at: usize, end: usize| !text[..at].ends_with(part) && !text[end..].starts_with(part);
+    SIGNS.iter().any(|sign| text.match_indices(sign).any(|(at, _)| alone(at, at + sign.len())))
 }
 
 /// For a program of `exec` that had no network and failed or was stopped, from what it printed.

@@ -628,10 +628,8 @@ fn bad_request_carries_the_api_message() {
 fn other_status_becomes_api_error() {
     let mock = Mock::start(vec![Reply::error(404, "not_found_error", "model: nope")]);
     let r = run(&mock.client(api_key()), &request()).0;
-    assert_eq!(
-        r,
-        Err(LlmError::Api { status: 404, kind: "not_found_error".into(), message: "model: nope".into() })
-    );
+    let message = "model: nope; check `--model`, or `use` under [model] in ader.toml".into();
+    assert_eq!(r, Err(LlmError::Api { status: 404, kind: "not_found_error".into(), message }));
 }
 
 #[test]

@@ -611,13 +611,20 @@ pub(crate) fn redact_secrets(text: &str, secrets: &[String]) -> String {
     out
 }
 
-/// The path of a base URL can be a credential, and a server can name the path of the request in an error: the whole
-/// path, and each part that looks like one. `v1` and the like stay.
+/// The path of a base URL can be a credential, and a server can name the path of the request in an error. With its
+/// slash the whole path counts, however short, unless it is no more than the likes of `/api/v1`. Without it, and for
+/// each part, only what is no ordinary word: `anthropic` in a message is not the path.
 pub(crate) fn path_forms(base: &str) -> Vec<String> {
     let path = base.split_once("://").and_then(|(_, rest)| rest.split_once('/')).map_or("", |(_, path)| path);
     let path = path.trim_matches('/');
-    let parts = path.split('/').filter(|part| part.bytes().any(|b| b.is_ascii_digit()));
-    parts.chain([path]).filter(|part| part.len() >= 8).map(str::to_owned).collect()
+    let is_word =
+        |part: &str| part.len() < 8 || (part.len() < 16 && part.bytes().all(|b| b.is_ascii_lowercase()));
+    let mut forms: Vec<String> =
+        path.split('/').chain([path]).filter(|part| !is_word(part)).map(str::to_owned).collect();
+    if path.split('/').any(|part| part.len() > 3) {
+        forms.push(format!("/{path}"));
+    }
+    forms
 }
 
 /// The values to remove from errors for a credential as the environment held it.

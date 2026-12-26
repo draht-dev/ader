@@ -1044,14 +1044,12 @@ impl Agent {
                             return out_of_time(clock, stats, 0, text, on_event);
                         }
                         LlmError::Cancelled => return Finish::cancelled(),
-                        LlmError::ToolInput(detail) => Finish::error(
-                            String::new(),
-                            format!(
-                                "the model's script was cut off at model.max_tokens ({}); raise \
-                                 model.max_tokens in ader.toml or ask for smaller scripts ({detail})",
-                                config.model.max_tokens
-                            ),
-                        ),
+                        LlmError::ToolInput(detail) => {
+                            let (at, way) =
+                                cut_off(route, config.model.max_tokens, "ask for smaller scripts");
+                            let message = format!("the model's script was cut off at {at}; {way} ({detail})");
+                            Finish::error(String::new(), message)
+                        }
                         LlmError::SpendLimitReached(detail) => Finish::error(
                             String::new(),
                             format!(
@@ -1259,17 +1257,14 @@ impl Agent {
                     }
                 }
                 StopReason::MaxTokens => {
-                    let limit = config.model.max_tokens;
+                    let (at, way) = cut_off(route, config.model.max_tokens, "ask for less at once");
                     // Thinking counts too, so the limit can be reached before the first word.
-                    let what = if response.text.trim().is_empty() {
-                        format!("the model used up model.max_tokens ({limit}) before it wrote an answer")
+                    let message = if response.text.trim().is_empty() {
+                        format!("the model used up {at} before it wrote an answer; {way}")
                     } else {
-                        format!("the model's answer was cut off at model.max_tokens ({limit})")
+                        format!("the model's answer was cut off at {at}; {way}")
                     };
-                    return Finish::error(
-                        response.text,
-                        what + "; raise it in ader.toml or use a lower --effort",
-                    );
+                    return Finish::error(response.text, message);
                 }
                 StopReason::Refusal => {
                     return Finish::error(
@@ -1549,6 +1544,17 @@ fn note_fallback(fallback: Fallback, session: &mut Session, on_event: &mut dyn F
     }
     log(session, on_event, line);
     on_event(Event::ModelFallback(fallback));
+}
+
+/// Where the model was cut off, as a message says it, and what the user can do. `less`: how to ask for less.
+fn cut_off(route: &Route, wanted: u32, less: &str) -> (String, String) {
+    match route.lower_limit(wanted) {
+        Some(most) => (format!("{most} tokens, the most this model writes in one answer"), less.to_owned()),
+        None => (
+            format!("model.max_tokens ({wanted})"),
+            format!("raise it in ader.toml, use a lower --effort or {less}"),
+        ),
+    }
 }
 
 /// `budget.task_min` is used up: ends the task like the token budget does.

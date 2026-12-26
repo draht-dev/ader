@@ -620,8 +620,8 @@ fn refusal_max_tokens_provider_error_and_cut_off_script() {
     assert_eq!(
         r.report.error.as_deref(),
         Some(
-            "the model's answer was cut off at model.max_tokens (32000); raise it in ader.toml or use a \
-             lower --effort"
+            "the model's answer was cut off at model.max_tokens (32000); raise it in ader.toml, use a lower \
+             --effort or ask for less at once"
         )
     );
     // Thinking alone can use up the limit; then there is no partial answer to speak of.
@@ -646,6 +646,16 @@ fn refusal_max_tokens_provider_error_and_cut_off_script() {
     let r = h.run(vec![ok(response("x", vec![], StopReason::Other("weird".into()), usage(1, 1)))]);
     assert_eq!(r.report.exit, Exit::Error);
     assert!(r.report.error.unwrap().contains("weird"));
+
+    // A model with a limit of its own is not helped by a higher setting.
+    for reply in [
+        ok(response("partial", vec![], StopReason::MaxTokens, usage(1, 1))),
+        Err(LlmError::ToolInput("cut".into())),
+    ] {
+        let message = run_priced(SHORT_MODEL, vec![reply]).0.error.unwrap();
+        assert!(message.contains("cut off at 16384 tokens, the most this model writes"), "{message}");
+        assert!(message.contains("ask for ") && !message.contains("max_tokens"), "{message}");
+    }
 }
 
 #[test]
@@ -1208,6 +1218,9 @@ fn scripts_of_one_task_share_a_spill_allowance_that_resets_per_task() {
     assert!(note(&run, 1).contains("Full output: .ader/tmp/"), "{}", note(&run, 1));
 }
 
+/// Writes at most 16384 tokens at once.
+const SHORT_MODEL: &str = "short-model";
+
 /// A provider with its own price table: only `priced-model` has a price.
 struct Priced(Fake);
 
@@ -1223,6 +1236,14 @@ impl Provider for Priced {
 
     fn price(&self, model: &str, usage: &Usage) -> Option<f64> {
         (model == "priced-model").then_some(usage.input as f64 * 0.001)
+    }
+
+    fn answer_limit(&self, model: &str, wanted: u32) -> u32 {
+        if model == SHORT_MODEL {
+            wanted.min(16_384)
+        } else {
+            wanted
+        }
     }
 }
 

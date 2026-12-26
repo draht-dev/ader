@@ -124,12 +124,12 @@ impl LlmError {
     }
 
     /// Adds what the user has to look at: the variable `key` that the credential came from (`sent`: there is one), or
-    /// the option that names `model`.
+    /// the option that names `model`. A 404 that speaks of no model is about the address.
     pub(crate) fn with_advice(mut self, key: &str, sent: bool, model: &str) -> Self {
         match self.kind_mut() {
             Self::Auth(m) if sent => m.push_str(&format!("; check the key in {key}")),
             Self::Auth(m) => m.push_str(&format!("; no key was sent, set {key}")),
-            Self::Api { status: 404, message, .. } if message.contains(model) => {
+            Self::Api { status: 404, message, .. } if says(message, "model") || says(message, model) => {
                 message.push_str("; check `--model`, or `use` under [model] in ader.toml");
             }
             _ => {}
@@ -224,6 +224,14 @@ impl LlmError {
             _ => Self::Api { status, kind: kind.to_owned(), message },
         }
     }
+}
+
+/// Whether `text` has `word`, in either case, as a word of its own.
+fn says(text: &str, word: &str) -> bool {
+    let (text, word) = (text.to_lowercase(), word.to_lowercase());
+    let part = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
+    text.match_indices(&word)
+        .any(|(at, _)| !text[..at].ends_with(part) && !text[at + word.len()..].starts_with(part))
 }
 
 fn status_for_kind(kind: &str) -> u16 {

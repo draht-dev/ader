@@ -13,13 +13,17 @@ use crate::paths::Sandbox;
 use crate::toolchain::Toolchains;
 
 const ACROSS: &str = "GIT_DISCOVERY_ACROSS_FILESYSTEM";
+/// How the lines begin in which git says that it found no repository or cannot read it. The second is of `git diff`.
+const SIGNS: [&str; 3] =
+    ["fatal: not a git repository", "warning: Not a git repository", "fatal: error opening '"];
 /// More than the longest path.
 const MAX_LINE_BYTES: u64 = 8192;
 
-/// For a program that failed. Looks around the project only when git says that it found no repository.
+/// For a program that failed. Looks around the project only when git was the one that found no repository: what
+/// others print about it is no reason to name the folders above the project.
 pub fn hint(sb: &Sandbox, toolchains: &Toolchains, stderr: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(stderr);
-    if !text.contains("not a git repository") && !text.contains("fatal: error opening '") {
+    if !text.lines().any(|line| SIGNS.iter().any(|sign| line.starts_with(sign))) {
         return None;
     }
     let (folders, above) = outside(sb.root())?;

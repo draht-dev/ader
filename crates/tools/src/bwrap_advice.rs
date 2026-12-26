@@ -4,6 +4,8 @@ use std::env;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+use serde_json::json;
+
 /// The user's own file, and where a `bwrap` may be that ader does not use by itself.
 #[derive(Debug)]
 pub struct BwrapAdvice {
@@ -29,13 +31,29 @@ impl BwrapAdvice {
         Self { file, search: env::split_paths(search_path).collect() }
     }
 
-    /// `configured`: what `bwrap_path` says now. A `bwrap` on `PATH` is only looked at, never run.
+    /// `configured`: what `bwrap_path` says now.
     pub fn text(&self, configured: Option<&Path>, project_root: &Path) -> String {
-        let usable = |path: &PathBuf| ader_sandbox::validate_bwrap(path, project_root).is_ok();
-        let found = self.search.iter().map(|dir| dir.join("bwrap")).find(usable);
-        let line = found.map_or(String::new(), |path| format!(": `bwrap_path = \"{}\"`", path.display()));
+        // Written as JSON does it, which TOML reads.
+        let line =
+            |(path, _): (PathBuf, PathBuf)| Some(format!(": `bwrap_path = {}`", json!(path.to_str()?)));
+        let line = self.on_path(project_root).and_then(line).unwrap_or_default();
         let what = if configured.is_some() { "correct" } else { "install bubblewrap, or set" };
         format!("{what} `bwrap_path` under [sandbox] in {}{line}", self.file)
+    }
+
+    /// The same when `configured`, which is the file `real`, did not work: it may be another program. Nothing unless
+    /// `PATH` leads to another file, because then bubblewrap itself does not work here.
+    pub fn instead(&self, configured: Option<&Path>, real: &Path, project_root: &Path) -> Option<String> {
+        let (_, other) = self.on_path(project_root).filter(|_| configured.is_some())?;
+        (other != real).then(|| self.text(configured, project_root))
+    }
+
+    /// The first usable `bwrap` on `PATH` and the file it leads to. It is only looked at, never run.
+    fn on_path(&self, project_root: &Path) -> Option<(PathBuf, PathBuf)> {
+        self.search.iter().map(|dir| dir.join("bwrap")).find_map(|path| {
+            let real = ader_sandbox::validate_bwrap(&path, project_root).ok()?;
+            Some((path, real))
+        })
     }
 }
 
@@ -60,5 +78,12 @@ mod tests {
         assert!(advice.text(None, project.path()).ends_with(&line), "{}", advice.text(None, project.path()));
         let none = BwrapAdvice::default().text(None, project.path());
         assert!(none.starts_with("install") && !none.contains('='), "{none}");
+
+        // The line can be copied, whatever the folder is called.
+        let quoted = other.path().join("a \"b\" \\c");
+        fs::create_dir(&quoted).unwrap();
+        fs::copy(other.path().join("bwrap"), quoted.join("bwrap")).unwrap();
+        let text = BwrapAdvice::new(None, quoted.as_os_str()).text(None, project.path());
+        assert!(text.ends_with("/a \\\"b\\\" \\\\c/bwrap\"`"), "{text}");
     }
 }

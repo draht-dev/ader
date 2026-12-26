@@ -279,6 +279,11 @@ pub trait Provider: Send + Sync {
         self.send(req, cancel, on_event)
     }
 
+    /// The most tokens an answer of `model` can have when a request asks for `wanted`.
+    fn answer_limit(&self, _model: &str, wanted: u32) -> u32 {
+        wanted
+    }
+
     /// The counts [`Provider::price`] cannot do without: a call that did not report one of them has
     /// no price from the table. The default is input and output. An absent cache count does not
     /// count: Anthropic's convention is that an absent cache field means no cache tokens were billed,

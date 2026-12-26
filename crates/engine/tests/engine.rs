@@ -277,6 +277,10 @@ fn a_call_of_a_function_that_does_not_exist_names_the_ones_there_are() {
         let expected = format!("not a function: `{name}` does not exist; there are tools.fs.read, tools.fs.write");
         assert_eq!(error.message, expected);
     }
+    // Which of two it was is not known. Both are named, also one that is only part of a text.
+    let error = failure("const s = 'tools.fs.stat()'; await tools.fs.glob('*'); await tools.fs.glob(s)");
+    let expected = "not a function: `tools.fs.glob`, `tools.fs.stat` do not exist; there are tools.fs.read, tools.fs.write";
+    assert_eq!(error.message, expected);
     // Something else on that line is no function, or it is not clear what.
     for source in [
         "await tools.fs.read({ path: 'a' }); const x = 1; x()",

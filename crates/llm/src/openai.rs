@@ -211,6 +211,10 @@ impl Provider for OpenAi {
         })
     }
 
+    fn answer_limit(&self, model: &str, wanted: u32) -> u32 {
+        answer_limit(self.flavor, model, wanted)
+    }
+
     fn price(&self, model: &str, usage: &Usage) -> Option<f64> {
         if self.priced {
             openai_cost_usd(model, usage)
@@ -242,6 +246,12 @@ fn openai_completion_cap(model: &str) -> Option<u32> {
     } else {
         None
     }
+}
+
+/// The configured limit is a default for Anthropic's models; OpenAI rejects more than a model allows.
+fn answer_limit(flavor: OpenAiFlavor, model: &str, wanted: u32) -> u32 {
+    let cap = (flavor == OpenAiFlavor::OpenAi).then(|| openai_completion_cap(model)).flatten();
+    cap.map_or(wanted, |cap| cap.min(wanted))
 }
 
 /// Models that take `reasoning_effort`; the others answer a 400 to it.
@@ -1470,11 +1480,7 @@ fn body_value(req: &Request, flavor: OpenAiFlavor) -> Vec<(&'static str, Value)>
             Message::Assistant { blocks } => assistant_message(blocks),
         });
     }
-    let mut max = req.max_tokens;
-    if flavor == OpenAiFlavor::OpenAi {
-        // The configured limit is a default for Anthropic's models; OpenAI rejects more than a model allows.
-        max = openai_completion_cap(&req.model).map_or(max, |cap| max.min(cap));
-    }
+    let max = answer_limit(flavor, &req.model, req.max_tokens);
     let mut body: Vec<(&'static str, Value)> = vec![
         ("model", json!(req.model)),
         ("stream", json!(true)),

@@ -4,6 +4,7 @@
 mod common;
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
@@ -116,9 +117,14 @@ fn a_program_that_misses_the_network_is_told_that_there_is_none_and_who_can_open
         let stopped = run(&h, NO_NETWORK[0], "sleep 60", 1);
         assert_eq!(stopped["timed_out"], true);
         assert!(hint(&stopped).contains("no network"), "{backend:?}: {stopped}");
-        // It got over it, or failed for another reason.
+        // It got over it, or failed for another reason. `enotfound` is in the names of two errors about files.
         assert_eq!(hint(&run(&h, NO_NETWORK[0], "exit 0", 60)), "", "{backend:?}");
-        assert_eq!(hint(&run(&h, "assertion failed: network", "exit 1", 60)), "", "{backend:?}");
+        for other in ["assertion failed: network", "FileNotFoundError: [Errno 2] No such file: 'x'"] {
+            assert_eq!(hint(&run(&h, other, "exit 1", 60)), "", "{backend:?}: {other}");
+        }
+        let refused = run(&h, "java.io.FileNotFoundException: a.yaml (Permission denied)", "exit 1", 60);
+        assert_eq!(hint(&refused).contains("tools.fs"), backend == SandboxBackend::Landlock, "{refused}");
+        assert!(!hint(&refused).contains("network"), "{backend:?}: {refused}");
         if backend == SandboxBackend::Bwrap {
             let open = with_global(f.root(), f.outside(), backend, NET);
             assert_eq!(hint(&run(&open, NO_NETWORK[1], "exit 1", 60)), "");
@@ -198,6 +204,12 @@ fn a_repository_that_git_cannot_see_is_named_with_the_lines_that_open_it() {
         }
         // There is no repository.
         assert_eq!(hint(&m.log("elsewhere/app", backend, "")), "", "{backend:?}");
+        // `git diff` says it in other words. What only speaks of it is no reason to name the folder above.
+        let h = with_global(&m.at("repo/packages/app"), &m.at("config"), backend, "");
+        let diff = call(&h, json!({"cmd": "git", "args": ["diff"]})).unwrap();
+        assert!(hint(&diff).contains("read = "), "{backend:?}: {diff}");
+        let spoken = sh(&h, "echo 'expected \"fatal: not a git repository\"' >&2; exit 1");
+        assert_eq!(hint(&spoken), "", "{backend:?}: {spoken}");
         // A project that only claims to be a worktree of it must not have its history opened.
         let claim = format!("gitdir: {}\n", m.at("repo/.git/worktrees/wt").display());
         fs::write(m.at("elsewhere/app/.git"), claim).unwrap();
@@ -215,15 +227,26 @@ fn a_wrong_bwrap_path_is_to_be_corrected_in_the_file_that_sets_it() {
     let (default, other) = (root.join("home/.config/ader"), root.join("other"));
     fs::create_dir_all(root.join("p")).unwrap();
     fs::write(root.join("p/ader.toml"), "[allow]\nexec = [\"true\"]\n").unwrap();
+    // One that is on `PATH`, and a program that is no bubblewrap. Neither has to work for the message.
+    let (on_path, wrong) = (root.join("bin/bwrap"), root.join("bin/other"));
+    fs::create_dir_all(root.join("bin")).unwrap();
+    for program in [&on_path, &wrong] {
+        fs::write(program, "#!/bin/sh\nexit 7\n").unwrap();
+        fs::set_permissions(program, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::join_paths(
+        std::iter::once(root.join("bin")).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
     // What the refused script saw, or the warning.
-    let run = |place: &Path, backend: &str| {
+    let run = |place: &Path, backend: &str, bwrap: &Path| {
         fs::create_dir_all(place).unwrap();
-        let global = format!("[sandbox]\nbackend = \"{backend}\"\nbwrap_path = \"/nonexistent/bwrap\"\n");
+        let global = format!("[sandbox]\nbackend = \"{backend}\"\nbwrap_path = {}\n", json!(bwrap));
         fs::write(place.join("ader.toml"), global).unwrap();
         let script = "try { await tools.exec({ cmd: 'true' }) } \
                       catch (e) { await tools.fs.write({ path: 'said', content: e.message + '\\n' + e.hint }) }";
         let out = task::run(&root.join("p"), place, &[script], |c| {
-            c.env("HOME", root.join("home"));
+            c.env("HOME", root.join("home")).env("PATH", &path);
             if place == default {
                 c.env_remove("ADER_CONFIG_HOME");
             }
@@ -233,22 +256,27 @@ fn a_wrong_bwrap_path_is_to_be_corrected_in_the_file_that_sets_it() {
             task::events(&out, "warning").first().map(|w| w["message"].as_str().unwrap().to_owned());
         warning.unwrap_or_else(|| fs::read_to_string(root.join("p/said")).unwrap())
     };
-    for (place, file) in [
-        (&default, "~/.config/ader/ader.toml".to_owned()),
-        (&other, format!("{}/ader.toml", other.display())),
+    let line = format!("`bwrap_path = {}`", json!(on_path));
+    for (place, file, bwrap) in [
+        (&default, "~/.config/ader/ader.toml".to_owned(), Path::new("/nonexistent/bwrap")),
+        (&other, format!("{}/ader.toml", other.display()), &wrong),
     ] {
-        let refused = run(place, "bwrap");
+        let configured = bwrap.display().to_string();
+        let refused = run(place, "bwrap", bwrap);
         let (message, hint) = refused.split_once('\n').unwrap();
-        assert!(message.contains("/nonexistent/bwrap"), "{message}");
-        let correct = hint.find("`bwrap_path`").unwrap_or_else(|| panic!("{hint}"));
+        assert!(message.contains(&configured), "{message}");
+        let correct = hint.find("correct `bwrap_path`").unwrap_or_else(|| panic!("{hint}"));
         assert!(correct < hint.find("\"off\"").unwrap(), "{hint}");
-        assert!(hint.contains(&file), "no {file} in {hint}");
+        assert!(hint.contains(&file) && hint.contains(&line), "no {file} or no {line} in {hint}");
         if landlock_problem().is_none() {
-            let warning = run(place, "auto");
-            for part in ["/nonexistent/bwrap", "`bwrap_path`", &file] {
+            let warning = run(place, "auto", bwrap);
+            for part in [&configured, "correct `bwrap_path`", &file, &line] {
                 assert!(warning.contains(part), "no {part} in {warning}");
             }
         }
     }
+    // Where the line has been followed, there is nothing more to correct.
+    let refused = run(&other, "bwrap", &on_path);
+    assert!(refused.contains("\"off\"") && !refused.contains("bwrap_path"), "{refused}");
     assert!(!working_backends().is_empty() || landlock_problem().is_some());
 }
