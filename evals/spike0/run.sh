@@ -109,12 +109,8 @@ for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
       node "$KIT/lib/merge-toml.mjs" "$W/ader.toml" "$KIT/tasks/$t/ader.toml" > "$W/ader.toml.merged" || { echo "cannot merge tasks/$t/ader.toml" >&2; exit 1; }
       mv "$W/ader.toml.merged" "$W/ader.toml"
     fi
-    # The graph is written after the start commit and excluded like ader.toml: not a change, not a stray file. It is built last,
-    # with `.ader` and `ader.toml` in place: ader calls a graph stale when anything in the project root or in a config's
-    # directory is newer than it, and ader makes `.ader` at its start.
     if [ "$m" = aderc ]; then
       printf '.planning/\n' >> "$W/.git/info/exclude"
-      mkdir -p "$W/.ader"
       (cd "$W" && "$DRAHT_TOOLS" kg build --quiet > "$OUT/$ID.kg.log" 2>&1) || { echo "draht-tools kg build failed, see $OUT/$ID.kg.log" >&2; exit 1; }
     fi
     (cd "$W" && agent_run 900 "$ADER" -p "$(cat "$KIT/tasks/$t/prompt.txt")" -C "$W" --model "$AMODEL" ${AEFFORT:+--effort "$AEFFORT"} > "$OUT/$ID.out" 2> "$OUT/$ID.err" < /dev/null); RC=$?
