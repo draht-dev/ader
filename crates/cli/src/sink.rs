@@ -7,7 +7,7 @@
 use std::borrow::Cow;
 use std::io::{self, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{PoisonError, RwLock};
 
 use ader_hooks::{Redactor, StreamMasker};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
@@ -18,17 +18,19 @@ use serde_json::Value;
 
 use crate::sanitize::{self, sanitize};
 
-static REDACTOR: OnceLock<Redactor> = OnceLock::new();
+static REDACTOR: RwLock<Option<Redactor>> = RwLock::new(None);
 
 /// Sets what is masked from now on. Before this, nothing is known to mask: only text that holds
-/// no credential (usage text, the refusal of a short key) may be written.
+/// no credential (usage text, the refusal of a short key) may be written. Called again once the
+/// configuration has named more secrets.
 pub fn install(redactor: Redactor) {
-    let _ = REDACTOR.set(redactor);
+    *REDACTOR.write().unwrap_or_else(PoisonError::into_inner) = Some(redactor);
 }
 
 /// `text` with every credential replaced.
 pub fn mask(text: &str) -> Cow<'_, str> {
-    REDACTOR.get().map_or(Cow::Borrowed(text), |r| r.redact_str(text))
+    let redactor = REDACTOR.read().unwrap_or_else(PoisonError::into_inner);
+    redactor.as_ref().map_or(Cow::Borrowed(text), |r| r.redact_str(text))
 }
 
 /// Terminal output without control sequences, masked. The filter can join the two halves of a
@@ -102,7 +104,8 @@ impl<'a> AnswerStream<'a> {
     }
 
     fn masker() -> StreamMasker {
-        REDACTOR.get().map_or_else(|| StreamMasker::new(&Redactor::default()), StreamMasker::new)
+        let redactor = REDACTOR.read().unwrap_or_else(PoisonError::into_inner);
+        redactor.as_ref().map_or_else(|| StreamMasker::new(&Redactor::default()), StreamMasker::new)
     }
 
     pub fn push(&mut self, text: &str) {
@@ -193,7 +196,7 @@ pub fn prompt(text: &str) {
 /// than a credential or listed as protocol words, so they stay). A closed stdout is ignored.
 pub fn json_line(record: &Value) {
     let mut record = record.clone();
-    if let Some(redactor) = REDACTOR.get() {
+    if let Some(redactor) = &*REDACTOR.read().unwrap_or_else(PoisonError::into_inner) {
         redactor.redact_value(&mut record);
     }
     let mut stdout = io::stdout().lock();

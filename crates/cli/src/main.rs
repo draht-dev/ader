@@ -17,6 +17,7 @@ use std::sync::Arc;
 use ader_config::Config;
 use ader_core::{Event, ProjectContext, Report, Task};
 use ader_hooks::{env_credentials, env_secrets, Redactor};
+use ader_mcp::Servers;
 use ader_tools::ToolHost;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::flag;
@@ -170,8 +171,14 @@ fn run(options: Options) -> ExitCode {
     if options.effort.is_some() {
         config.model.effort = options.effort;
     }
+    // Before anything runs or is sent: from here on the secrets of the MCP servers are masked too.
+    let servers = match Servers::resolve(&config.mcp, &ader_credentials::var) {
+        Ok(servers) => servers,
+        Err(e) => return die(mode, 1, &e, &e),
+    };
+    sink::install(Redactor::with_credentials(env_secrets(), env_credentials()).plus(servers.secrets()));
     let agent = match route::agent(mode, &mut config, &root) {
-        Ok(agent) => agent,
+        Ok(agent) => agent.with_mcp(servers),
         Err(code) => return code,
     };
     let agent = match agent.with_code_graph(&root, &config) {

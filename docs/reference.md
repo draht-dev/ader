@@ -76,7 +76,7 @@ Program names may contain neither path separators nor `..` nor NUL. See the
 | `budget.tokens` | integer | `200000` | `50000` | Positive token budget across model calls in one task, including input and output. Unknown usage stops further work. |
 | `budget.read_mb` | integer | `50` | `10` | Bytes that `fs.read` may read in one task, 1–1,048,576 MiB. Listings do not count. |
 | `budget.write_mb` | integer | `10` | `2` | Bytes that `fs.write` may write in one task, 1–1,048,576 MiB. What programs write does not count. |
-| `budget.exec_max` | integer | `200` | `20` | Programs that `tools.exec` may start in one task, 1–1,000,000. |
+| `budget.exec_max` | integer | `200` | `20` | Programs that `tools.exec` may start in one task, 1–1,000,000. Every start of an MCP server that is a program counts too. |
 | `budget.task_min` | integer | unset | `30` | Time limit of a task in whole minutes, 1–10,080, model requests and scripts together. Unset means no limit. |
 | `budget.declaration_tokens` | integer | `1200` | `0` | Nonnegative estimate for tool signatures in the prompt, at four characters per token. Zero keeps just the index and runtime types. |
 
@@ -100,6 +100,24 @@ describes what each budget counts and what happens at its limit.
 | Key | Type | Default | Example | Meaning |
 | --- | --- | --- | --- | --- |
 | `code.graph` | string | `".planning/codebase/graph.json"` | `"build/graph.json"` | Graph file that `draht-tools kg build` wrote, relative to the project and inside `allow.read`. `tools.code.*` exists only when it does. See [code graph](code.md). |
+
+## MCP servers
+
+| Key | Type | Default | Example | Meaning |
+| --- | --- | --- | --- | --- |
+| `mcp.project_env` | array of strings | `[]` | `["DOCS_TOKEN"]` | Global file only. Environment variables that servers defined in a project may refer to. |
+| `mcp.project_hosts` | array of strings | `[]` | `["docs.example", "127.0.0.1:8080"]` | Global file only. Hosts that servers defined in a project may use. |
+
+A server is a table `[mcp.<name>]` with these keys. [MCP servers](mcp.md) has examples and the rules for
+secrets and for servers that a project defines.
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `command` | array of strings | Program and arguments of a server that is a program. The program must be in `allow.exec`. |
+| `env` | table of strings | Variables for that program. `$NAME` refers to an environment variable of ader. |
+| `url` | string | Address of a server that speaks Streamable HTTP. A server has either `url` or `command`. |
+| `headers` | table of strings | Headers of every request to that address, with references as in `env`. |
+| `enabled` | boolean | `false` switches the server off. The default is `true`. |
 
 ## Sandbox
 

@@ -6,7 +6,9 @@ sandbox is on). `allow.net` lists the hosts they may reach, and the same list ho
 * scripts call `tools.net.fetch`, a host function of ader;
 * programs started by `tools.exec` get a proxy that ader runs for the call, and nothing else.
 
-ader's own traffic to the model provider is separate and not affected by any of this.
+ader's own traffic is separate and not affected by any of this: requests to the model provider and to
+[MCP servers](mcp.md) with a `url`. An MCP server that is a program has no network in the sandbox, whatever is
+listed here.
 
 ## `allow.net`
 

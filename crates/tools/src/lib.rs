@@ -17,6 +17,7 @@ mod exec;
 mod fs;
 mod gitconfig;
 mod gitindex;
+mod late;
 mod lock;
 mod names;
 mod net;
@@ -34,6 +35,7 @@ mod reopen;
 mod reopen;
 mod sandbox;
 mod schema;
+mod service;
 mod stage;
 
 use std::cell::{Cell, RefCell};
@@ -42,7 +44,8 @@ use std::ffi::OsStr;
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Instant;
 
 use ader_config::Config;
@@ -56,6 +59,7 @@ use crate::deny::Deny;
 use crate::discovery::fit_answer;
 use crate::exec::{ExecEnv, Program};
 use crate::fs::FileLimit;
+use crate::late::Late;
 use crate::net::{Net, Record};
 use crate::net_fetch::Keep;
 use crate::paths::Sandbox;
@@ -66,7 +70,7 @@ pub use crate::lock::{ExclusiveGuard, LockError, ProjectLock, SharedGuard};
 pub use catalog::{
     CatalogBuilder, CatalogError, Namespace, NamespaceInfo, SanitizedCatalog, Signature, Source, ToolCatalog,
     ToolEntry, MAX_CATALOG_TEXT_BYTES, MAX_DESCRIPTION_BYTES, MAX_INSTRUCTIONS_BYTES, MAX_NAMESPACE_DEPTH,
-    MAX_SCHEMA_DEPTH,
+    MAX_SCHEMA_DEPTH, OWN_NAMESPACES,
 };
 pub use code::worker::{
     dispatch as code_parse_dispatch, dispatch_faulty as code_parse_faulty, HoldAt, ROLE as CODE_PARSE_ROLE,
@@ -75,8 +79,10 @@ pub use code::{
     available as code_available, catalog as catalog_with_code, graph_path as code_graph_path,
     register as register_code, CodeProvider, NameGuard, DEFAULT_GRAPH as DEFAULT_CODE_GRAPH,
 };
+pub use late::Listing;
 pub use ranking::{rank_documents, tokenize, tool_search_text, SearchDocument};
 pub use schema::{schema_to_type, schema_work, schema_work_until};
+pub use service::{Launcher, Service, ServiceError, MAX_LINE_BYTES};
 
 /// How a provider's tool touches the project's files; see [`ToolProvider::project_access`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +150,18 @@ pub trait ToolProvider: Send + Sync {
     }
 
     fn call(&self, tool: &ToolEntry, args: &Value, ctx: &CallContext<'_>) -> Result<Value, HostError>;
+
+    /// The tools of one of the source's namespaces that was registered with
+    /// [`ToolHost::with_late_namespaces`]. Called when a script first asks for them, and again after a
+    /// failure. The host holds the project lock as [`ToolProvider::list_access`] says.
+    fn list(&self, namespace: &[String], _ctx: &CallContext<'_>) -> Result<Listing, HostError> {
+        Err(HostError::new(format!("the tools of `{}` cannot be listed", namespace.join("."))))
+    }
+
+    /// Like [`ToolProvider::project_access`], for [`ToolProvider::list`].
+    fn list_access(&self, _namespace: &[String]) -> ProjectAccess {
+        ProjectAccess::Write
+    }
 }
 
 /// The function name the engine's `api()` calls the host with. Not an identifier, so no tool has it. It is also
@@ -160,13 +178,17 @@ pub struct ToolHost {
     sandbox: Sandbox,
     pipeline: Pipeline,
     limit: FileLimit,
-    budgets: TaskBudgets,
-    deny: Deny,
+    budgets: Arc<TaskBudgets>,
+    deny: Arc<Deny>,
     programs: Vec<Program>,
-    confinement: SandboxRuntime,
+    confinement: Arc<SandboxRuntime>,
     net: Net,
     exec_allowed: bool,
-    catalog: Arc<SanitizedCatalog>,
+    /// Replaced as a whole when the tools of a late namespace become known.
+    catalog: RwLock<Arc<SanitizedCatalog>>,
+    late: Vec<Late>,
+    /// Counts the calls that changed the project; see [`Launcher`].
+    changes: Arc<AtomicU64>,
     /// Sources whose provider panicked; see [`ToolProvider`].
     disabled: Mutex<BTreeSet<Source>>,
     providers: BTreeMap<Source, Arc<dyn ToolProvider>>,
@@ -229,22 +251,26 @@ impl ToolHost {
             sandbox,
             pipeline,
             limit: FileLimit { kb: config.budget.max_file_kb },
-            budgets: TaskBudgets::new(&config.budget),
-            deny: Deny::new(&config.hooks.deny),
+            budgets: Arc::new(TaskBudgets::new(&config.budget)),
+            deny: Arc::new(Deny::new(&config.hooks.deny)),
             programs,
-            catalog,
+            catalog: RwLock::new(catalog),
+            late: Vec::new(),
+            changes: Arc::default(),
             disabled: Mutex::new(BTreeSet::new()),
             providers: BTreeMap::new(),
             // The root the sandbox resolved, so two hosts for one project cannot end up with two locks.
             lock: ProjectLock::for_root(&root),
-            confinement: SandboxRuntime::new(
-                config.sandbox.backend,
-                root,
-                helper,
-                config.sandbox.bwrap_path.clone(),
-                dirs,
-            )
-            .with_net(net.is_open(), config.net_emptied),
+            confinement: Arc::new(
+                SandboxRuntime::new(
+                    config.sandbox.backend,
+                    root,
+                    helper,
+                    config.sandbox.bwrap_path.clone(),
+                    dirs,
+                )
+                .with_net(net.is_open(), config.net_emptied),
+            ),
             net,
             exec_allowed: !config.allow.exec.is_empty(),
             #[cfg(test)]
@@ -254,11 +280,29 @@ impl ToolHost {
         })
     }
 
+    fn confinement_mut(&mut self) -> &mut SandboxRuntime {
+        Arc::get_mut(&mut self.confinement).expect("the sandbox is set up before a launcher is taken")
+    }
+
+    /// Starts programs that stay up between calls, by the rules of `exec`, for a provider. Take it after
+    /// the sandbox is set up.
+    pub fn launcher(&self) -> Launcher {
+        Launcher {
+            sb: self.sandbox.clone(),
+            programs: self.programs.clone(),
+            confinement: self.confinement.clone(),
+            budgets: self.budgets.clone(),
+            deny: self.deny.clone(),
+            redactor: self.pipeline.redactor().clone(),
+            changes: self.changes.clone(),
+        }
+    }
+
     /// Runs programs through `helper` instead of the current executable. `helper` must run
     /// [`ader_sandbox::dispatch`]; the `ader-sandbox-helper` binary of this crate does.
     #[must_use]
     pub fn with_sandbox_helper(mut self, helper: PathBuf) -> Self {
-        self.confinement.set_helper(helper);
+        self.confinement_mut().set_helper(helper);
         self
     }
 
@@ -268,7 +312,7 @@ impl ToolHost {
     /// started directly.
     #[must_use]
     pub fn with_own_sessions(mut self) -> Self {
-        self.confinement.set_own_sessions();
+        self.confinement_mut().set_own_sessions();
         self
     }
 
@@ -277,7 +321,7 @@ impl ToolHost {
     /// system one.
     #[must_use]
     pub fn with_bwrap(mut self, bwrap: PathBuf) -> Self {
-        self.confinement.set_bwrap(bwrap);
+        self.confinement_mut().set_bwrap(bwrap);
         self
     }
 
@@ -285,14 +329,14 @@ impl ToolHost {
     /// be outside the project.
     #[must_use]
     pub fn with_stage_root(mut self, root: PathBuf) -> Self {
-        self.confinement.set_stage_root(root);
+        self.confinement_mut().set_stage_root(root);
         self
     }
 
     /// Limits entries in the task's repository search and each native write-root scan.
     #[must_use]
     pub fn with_scan_entries(mut self, entries: usize) -> Self {
-        self.confinement.set_scan_entries(entries);
+        self.confinement_mut().set_scan_entries(entries);
         self.sandbox.index_limit = entries;
         self
     }
@@ -302,7 +346,7 @@ impl ToolHost {
     /// older kernels do; this one cannot be downgraded.
     #[must_use]
     pub fn with_landlock_abi_cap(mut self, abi: u8) -> Self {
-        self.confinement.set_landlock_abi_cap(abi);
+        self.confinement_mut().set_landlock_abi_cap(abi);
         self
     }
 
@@ -345,11 +389,11 @@ impl ToolHost {
     /// [`SanitizedCatalog`] is taken; one sanitized for other secrets than this host redacts is
     /// sanitized again for them, which fails like any sanitization.
     pub fn with_catalog(mut self, catalog: Arc<SanitizedCatalog>) -> Result<Self, CatalogError> {
-        self.catalog = if catalog.is_for(self.pipeline.redactor()) {
+        self.catalog = RwLock::new(if catalog.is_for(self.pipeline.redactor()) {
             catalog
         } else {
             Arc::new(catalog.sanitized(self.pipeline.redactor())?)
-        };
+        });
         Ok(self)
     }
 
@@ -360,8 +404,9 @@ impl ToolHost {
         self
     }
 
-    pub fn catalog(&self) -> &Arc<SanitizedCatalog> {
-        &self.catalog
+    /// The tools known now.
+    pub fn catalog(&self) -> Arc<SanitizedCatalog> {
+        self.catalog.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Why the audit log is off for this run, if it is. The caller can report it once.
@@ -428,7 +473,14 @@ impl ToolHost {
         if let Some(why) = lock_refusal(ctx) {
             return Err(refuse(why));
         }
-        run()
+        let result = run();
+        // An `exec` says how many staged changes it applied; without them the project is as it was.
+        let unchanged =
+            function == "exec" && result.as_ref().is_ok_and(|r| r.get("applied_changes").is_none());
+        if access == ProjectAccess::Write && !unchanged {
+            self.changes.fetch_add(1, Ordering::SeqCst);
+        }
+        result
     }
 
     /// Script output uses the same task directory as host output.
@@ -468,7 +520,7 @@ fn refusal(function: &str, why: LockError) -> HostError {
 
 impl Host for ToolHost {
     fn functions(&self) -> Vec<String> {
-        self.catalog.ids()
+        self.callable()
     }
 
     fn call_number(&self) -> Option<u64> {
@@ -477,7 +529,7 @@ impl Host for ToolHost {
 
     fn call_refused(&self, function: &str, seq: Option<u64>, reason: &str, _ctx: &CallContext<'_>) {
         // Only a name the host knows is written down: the engine passes what the script called.
-        if function != DISCOVERY && self.catalog.get(function).is_none() {
+        if function != DISCOVERY && self.catalog().get(function).is_none() {
             return;
         }
         let _ = self.pipeline.run_prepared_until(
@@ -521,7 +573,10 @@ impl Host for ToolHost {
                 |()| {
                     let names =
                         args["names"].as_array().ok_or_else(|| HostError::new("api() expects names"))?;
-                    let (body, cut) = self.catalog.api_parts_until(names, &stop)?;
+                    let mut parts = self.list_for_api(names, ctx)?;
+                    let (body, cut) = self.catalog().api_parts_until(names, &stop)?;
+                    parts.push(body);
+                    let body = parts.join("\n\n");
                     truncated.set(cut);
                     #[cfg(test)]
                     if let Some(hook) = &*self.after_discovery.lock().unwrap_or_else(|e| e.into_inner()) {
@@ -536,8 +591,10 @@ impl Host for ToolHost {
                 other => other,
             });
         }
-        let Some(entry) = self.catalog.get(function) else {
-            let ids = self.catalog.ids();
+        self.list_for_call(function, ctx)?;
+        let catalog = self.catalog();
+        let Some(entry) = catalog.get(function) else {
+            let ids = self.callable();
             let shown: Vec<_> = ids.iter().take(MAX_LISTED).map(String::as_str).collect();
             let more = if ids.len() > MAX_LISTED { ", ..." } else { "" };
             return Err(HostError::new(format!(

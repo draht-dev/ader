@@ -61,6 +61,9 @@ stricter: `allow.net` and `sandbox.bwrap_path` cannot be opened by a project at 
 | `model.effort` | free | any level |
 | `hooks.hint` | free | either (it only changes the prompt text) |
 | `code.graph` | free | name another graph file; the project value wins over the global one. It names a file, not a permission: reading it is checked against the layered `allow.read` |
+| `mcp.<name>` of the global file | fixed | not change it; may write `enabled = false` to switch the server off ([mcp.md](mcp.md)) |
+| `mcp.<name>` of the project | permitted by the global file | define a server; a stdio server only while the sandbox is on, `env` and `headers` only with variables in `mcp.project_env`, `url` only with a host in `mcp.project_hosts` |
+| `mcp.project_env`, `mcp.project_hosts` | global only | not set them at all; without them no server of a project file gets a variable or a connection |
 
 The effective value of a field both files set is the project's, which is known to be at least as
 strict as the global one (`hooks.deny` is the exception: the global patterns, then the project's). For lists this is the intersection in effect: the project list is a

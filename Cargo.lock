@@ -12,6 +12,7 @@ dependencies = [
  "ader-engine",
  "ader-hooks",
  "ader-llm",
+ "ader-mcp",
  "ader-sandbox",
  "ader-tools",
  "lexopt",
@@ -25,6 +26,7 @@ dependencies = [
 name = "ader-config"
 version = "0.0.1"
 dependencies = [
+ "ader-credentials",
  "rustix",
  "serde",
  "serde_json",
@@ -41,6 +43,7 @@ dependencies = [
  "ader-engine",
  "ader-hooks",
  "ader-llm",
+ "ader-mcp",
  "ader-tools",
  "rustix",
  "serde",
@@ -91,6 +94,22 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "ureq",
+]
+
+[[package]]
+name = "ader-mcp"
+version = "0.0.1"
+dependencies = [
+ "ader-config",
+ "ader-credentials",
+ "ader-engine",
+ "ader-hooks",
+ "ader-llm",
+ "ader-tools",
+ "base64",
+ "serde_json",
+ "tempfile",
  "ureq",
 ]
 

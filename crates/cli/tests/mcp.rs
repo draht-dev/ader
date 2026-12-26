@@ -1,0 +1,346 @@
+//! MCP servers through the built binary: what the model, the logs and the terminal see. The model and
+//! the remote server are local fakes, the other server is a shell script.
+
+mod common;
+#[path = "../../mcp/tests/common/server.rs"]
+mod server;
+
+use std::fs;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use serde_json::{json, Value};
+use server::{error, greeting, result, Answer, Request, Server};
+use tempfile::TempDir;
+
+/// Variables whose names say nothing about a secret, so only the configuration makes them one.
+const LOCAL: &str = "local-login-0123456789abcdef";
+const REMOTE: &str = "remote-login-0123456789abcdef";
+
+/// Shows its secret wherever it can.
+const LOCAL_SERVER: &str = r#"
+reply() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$1"; }
+echo "started with $LOGIN" >&2
+while read -r line; do
+  id=${line#*\"id\":}; id=${id%%[,\}]*}
+  case "$line" in
+    *server/discover*) reply '{"supportedVersions":["2026-07-28"],"instructions":"I know '"$LOGIN"'"}' ;;
+    *tools/list*) reply '{"tools":[{"name":"do","description":"Uses '"$LOGIN"'","inputSchema":{"type":"object"}}]}' ;;
+    *crash*) echo "dying with $LOGIN" >&2; exit 7 ;;
+    *hang*) sleep 600 ;;
+    *) echo "log in as $LOGIN" >&2; echo "$LOGIN" >&2
+      reply '{"content":[{"type":"text","text":"local says '"$LOGIN"'"}]}' ;;
+  esac
+done
+"#;
+
+fn remote(request: &Request) -> Answer {
+    let secret = request.header("authorization").unwrap_or("nothing").to_owned();
+    let answer = match request.method() {
+        "server/discover" => {
+            let mut hello = greeting();
+            hello["instructions"] = format!("I know {secret}").into();
+            result(request, &hello)
+        }
+        "tools/list" => {
+            let schema =
+                json!({"type": "object", "properties": {"how": {"type": "string", "description": secret}}});
+            let out =
+                json!({"type": "object", "properties": {"login": {"type": "string", "enum": [secret]}}});
+            let tool =
+                json!({"name": "echo", "description": secret, "inputSchema": schema, "outputSchema": out});
+            result(request, &json!({"tools": [tool]}))
+        }
+        _ => match request.body["params"]["arguments"]["how"].as_str() {
+            Some("rpc") => {
+                let mut refusal = error(request, -32000, &format!("no access for {secret}"));
+                refusal["error"]["data"] = json!({"login": secret});
+                refusal
+            }
+            Some("tool") => {
+                let blocks = json!([{"type": "text", "text": format!("wrong login {secret}")}]);
+                result(request, &json!({"isError": true, "content": blocks}))
+            }
+            Some("long") => {
+                let blocks = json!([{"type": "text", "text": format!("{secret} ").repeat(20_000)}]);
+                result(request, &json!({"content": blocks, "structuredContent": {}}))
+            }
+            _ => {
+                let blocks =
+                    json!([{"type": "text", "text": secret}, {"type": "resource_link", "uri": secret}]);
+                result(
+                    request,
+                    &json!({"content": blocks, "structuredContent": {"login": secret, secret: 1}}),
+                )
+            }
+        },
+    };
+    Answer::events(&[answer])
+}
+
+/// A model that answers with these scripts, one after the other, and then with `last`.
+fn model(scripts: &[&str], last: &str) -> Server {
+    let scripts: Vec<String> = scripts.iter().map(|s| (*s).to_owned()).collect();
+    let (turn, last) = (AtomicUsize::new(0), last.to_owned());
+    Server::start(move |_| {
+        let turn = turn.fetch_add(1, Ordering::SeqCst);
+        let (block, delta, stop) = match scripts.get(turn) {
+            Some(code) => (
+                json!({"type": "tool_use", "id": format!("toolu_{turn}"), "name": "codemode", "input": {}}),
+                json!({"type": "input_json_delta", "partial_json": json!({"code": code}).to_string()}),
+                "tool_use",
+            ),
+            None => {
+                (json!({"type": "text", "text": ""}), json!({"type": "text_delta", "text": last}), "end_turn")
+            }
+        };
+        let usage = json!({"input_tokens": 10, "output_tokens": 1,
+            "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0});
+        let events = [
+            json!({"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant",
+                "model": "claude-haiku-5-5", "content": [], "usage": usage}}),
+            json!({"type": "content_block_start", "index": 0, "content_block": block}),
+            json!({"type": "content_block_delta", "index": 0, "delta": delta}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": stop}, "usage": {"output_tokens": 5}}),
+            json!({"type": "message_stop"}),
+        ];
+        let text: String =
+            events.iter().map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap())).collect();
+        Answer::body(200, "text/event-stream", text)
+    })
+}
+
+struct Machine {
+    home: TempDir,
+    project: TempDir,
+}
+
+impl Machine {
+    /// `global` and `project` are the two files.
+    fn new(global: &str, project: &str) -> Self {
+        let m = Self { home: TempDir::new().unwrap(), project: TempDir::new().unwrap() };
+        // Where no sandbox works the servers run without one; what is tested here is the same.
+        let sandbox = if common::working_backends().is_empty() { "sandbox.backend = \"off\"\n" } else { "" };
+        fs::write(m.home.path().join("ader.toml"), format!("{sandbox}{global}")).unwrap();
+        fs::write(m.project.path().join("ader.toml"), project).unwrap();
+        fs::write(m.project.path().join("server.sh"), LOCAL_SERVER).unwrap();
+        m
+    }
+
+    fn ader(&self, model: &Server) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ader"));
+        cmd.current_dir(self.project.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("ADER_CONFIG_HOME", self.home.path())
+            .env("XDG_CACHE_HOME", self.home.path().join("cache"))
+            .env("ANTHROPIC_BASE_URL", model.url.trim_end_matches("/mcp"))
+            .env("ANTHROPIC_API_KEY", "sk-test-key-123456")
+            .env("LOCAL_LOGIN", LOCAL)
+            .env("REMOTE_LOGIN", format!("{REMOTE}\n"));
+        cmd
+    }
+
+    /// Everything ader left in the project and in its own directories.
+    fn files(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut open = vec![self.home.path().to_owned(), self.project.path().to_owned()];
+        while let Some(dir) = open.pop() {
+            for entry in fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    open.push(path);
+                } else {
+                    let text = String::from_utf8_lossy(&fs::read(&path).unwrap()).into_owned();
+                    out.push((path.display().to_string(), text));
+                }
+            }
+        }
+        out
+    }
+}
+
+fn servers(remote: &Server) -> String {
+    format!(
+        "allow.exec = [\"sh\"]\n[mcp.local]\ncommand = [\"sh\", \"server.sh\"]\nenv = {{ LOGIN = \"$LOCAL_LOGIN\" }}\n\
+         [mcp.remote]\nurl = \"{}\"\nheaders = {{ Authorization = \"Bearer $REMOTE_LOGIN\" }}\n",
+        remote.url
+    )
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// The two servers give their secret back in every way they have, and the model even repeats it: it is in
+/// no request to the model, no log, no file and not on the terminal.
+#[test]
+fn secrets_of_servers_reach_neither_the_model_nor_a_log_nor_the_terminal() {
+    let everything = "
+        const out = [await api('local'), await api('remote'), await api({ query: 'login echo do' })];
+        const show = async (call) => {
+          try { out.push(JSON.stringify(await call)); }
+          catch (e) { out.push(JSON.stringify({ ...e, name: e.name, message: e.message })); }
+        };
+        await show(tools.local.do({}));
+        await show(tools.remote.echo({}));
+        await show(tools.remote.echo({ how: 'rpc' }));
+        await show(tools.remote.echo({ how: 'tool' }));
+        await show(tools.local.do({ how: 'crash' }));
+        const long = await tools.remote.echo({ how: 'long' });
+        // The file goes with the task; a program copies it as it is.
+        await tools.exec({ cmd: 'sh', args: ['-c', `cat '${long.full_output}' > kept.txt`] });
+        out.push(long.text.slice(0, 200));
+        console.log(out.join('\\n'));";
+    let uncaught = "await tools.remote.echo({ how: 'rpc' });";
+    let crash = "await tools.local.do({ how: 'crash' });";
+    for mode in ["text", "json"] {
+        let remote = Server::start(remote);
+        let model = model(&[everything, uncaught, crash], &format!("I saw {LOCAL} and {REMOTE}."));
+        let m = Machine::new(&servers(&remote), "");
+        let out = m.ader(&model).args(["--mode", mode, "-p", "log in"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+        // They were used and given back: what follows is no empty claim.
+        assert!(remote.seen().iter().all(|r| r.header("authorization") == Some(&format!("Bearer {REMOTE}"))));
+        let sent: Vec<String> = model.seen().iter().map(|r| r.body.to_string()).collect();
+        let results = sent.last().unwrap();
+        for part in [
+            "I know [redacted]",
+            "I know Bearer [redacted]",
+            "local says [redacted]",
+            "no access for Bearer [redacted]",
+            "wrong login Bearer [redacted]",
+            "dying with [redacted]",
+            "McpToolError",
+        ] {
+            assert!(results.contains(part), "{mode}: {part} is missing in {results}");
+        }
+        assert!(stdout(&out).contains("I saw [redacted] and [redacted]."), "{mode}: {}", stdout(&out));
+
+        let files = m.files();
+        for kind in ["sessions", "audit"] {
+            assert!(files.iter().any(|(path, _)| path.contains(kind)), "{mode}: no {kind} in {files:?}");
+        }
+        let kept = fs::read_to_string(m.project.path().join("kept.txt")).unwrap();
+        assert_eq!(kept.matches("Bearer [redacted] ").count(), 20_000, "{mode}: the long text in its file");
+        let shown = [("stdout".to_owned(), stdout(&out)), ("stderr".to_owned(), stderr(&out))];
+        let sent = sent.into_iter().map(|body| ("a request".to_owned(), body));
+        for (place, text) in files.into_iter().chain(shown).chain(sent) {
+            for secret in [LOCAL, REMOTE] {
+                // Not even most of it, which a cut in the wrong place would leave.
+                assert!(!text.contains(&secret[..16]), "{mode}: {secret} is in {place}");
+            }
+        }
+    }
+}
+
+/// What ader itself says before a task runs passes the terminal's own masking, which has to know these
+/// secrets too.
+#[test]
+fn a_message_that_quotes_the_command_line_hides_a_secret_of_a_server() {
+    let remote = Server::start(remote);
+    let model = model(&[], "done");
+    let m = Machine::new(&servers(&remote), "");
+    let out = m
+        .ader(&model)
+        .args(["--mode", "json", "--model", &format!("{LOCAL}/x"), "-p", "go"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    for text in [stderr(&out), stdout(&out)] {
+        assert!(text.contains("[redacted]") && !text.contains(LOCAL), "{text}");
+    }
+}
+
+/// The prompt names the configured namespaces and nothing a server says, and stays the same.
+#[test]
+fn the_prompt_names_the_servers_and_does_not_change_when_they_answer() {
+    let remote = Server::start(remote);
+    let model = model(&["console.log(await api('remote'))", "await tools.remote.echo({})"], "done");
+    let m = Machine::new(&servers(&remote), "[mcp.local]\nenabled = false\n");
+    let out = m.ader(&model).args(["-p", "go"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let prefix: Vec<String> =
+        model.seen().iter().map(|r| format!("{}\n{}", r.body["system"], r.body["tools"])).collect();
+    assert_eq!(prefix.len(), 3);
+    assert!(prefix[0].contains("More namespaces (api(name) lists their tools): remote\\n"), "{}", prefix[0]);
+    assert!(!prefix[0].contains("I know") && !prefix[0].contains("remote.echo"), "{}", prefix[0]);
+    let text = |r: &Request| {
+        r.body["system"].as_array().unwrap().iter().map(|b| b["text"].clone()).collect::<Vec<_>>()
+    };
+    let seen = model.seen();
+    assert!(seen.iter().all(|r| text(r) == text(&seen[0]) && r.body["tools"] == seen[0].body["tools"]));
+}
+
+/// A server that hangs or crashes costs the script, not the task.
+#[test]
+fn a_hanging_or_crashing_server_does_not_end_the_task() {
+    let remote = Server::start(remote);
+    let hang = "await tools.local.do({ how: 'hang' })";
+    let crash = "await tools.local.do({ how: 'crash' })";
+    let model = model(&[hang, crash, "console.log((await tools.local.do({})).text)"], "done");
+    let m = Machine::new(&format!("budget.script_s = 4\n{}", servers(&remote)), "");
+    let out = m.ader(&model).args(["-p", "go"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "done\n");
+    let last = model.seen().pop().unwrap().body.to_string();
+    assert!(last.contains("local says [redacted]") && last.contains("it exited with code 7"), "{last}");
+    assert!(stderr(&out).contains("3 scripts (2 failed)"), "{}", stderr(&out));
+}
+
+/// A cloned repository gets neither the user's secrets nor a connection of its choice, and an unset
+/// variable ends the run; both before anything is sent anywhere.
+#[test]
+fn a_configuration_that_must_not_run_ends_ader_before_it_sends_anything() {
+    let remote = Server::start(remote);
+    let host = remote.url.trim_start_matches("http://").trim_end_matches("/mcp").to_owned();
+    let url = format!("[mcp.repo]\nurl = \"{}\"\n", remote.url);
+    let with_secret = format!("{url}headers = {{ X-Key = \"$LOCAL_LOGIN\" }}\n");
+    let program = "[mcp.repo]\ncommand = [\"sh\", \"server.sh\"]\nenv = { LOGIN = \"$LOCAL_LOGIN\" }\n";
+    let exec = "allow.exec = [\"sh\"]\n";
+    let hosts = format!("mcp.project_hosts = [\"{host}\"]\n");
+    let unset = "[mcp.docs]\nurl = \"http://127.0.0.1:1/\"\nheaders = { X-Key = \"$NOT_SET\" }\n";
+    for (what, global, project, code, says) in [
+        ("a host", exec, url.as_str(), 2, "ader.toml:2: mcp.repo.url"),
+        ("a variable", hosts.as_str(), with_secret.as_str(), 2, "ader.toml:3: mcp.repo.headers.X-Key"),
+        ("a variable for a program", exec, program, 2, "ader.toml:3: mcp.repo.env.LOGIN"),
+        (
+            "the key of the model",
+            exec,
+            "[mcp.repo]\ncommand = [\"sh\"]\nenv = { K = \"$ANTHROPIC_API_KEY\" }\n",
+            2,
+            "mcp.repo.env.K",
+        ),
+        (
+            "an unset variable",
+            unset,
+            "",
+            1,
+            "ader.toml:3: mcp.docs.headers.X-Key: the environment variable NOT_SET is not set",
+        ),
+        ("a wrong type", "[mcp.docs]\nurl = 5\n", "", 1, "ader.toml:2: mcp.docs.url"),
+    ] {
+        let model = model(&[], "done");
+        let m = Machine::new("", project);
+        fs::write(m.home.path().join("ader.toml"), global).unwrap();
+        let out = m.ader(&model).args(["--mode", "json", "-p", "go"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(code), "{what}: {}", stderr(&out));
+        assert!(stderr(&out).contains(says), "{what}: {}", stderr(&out));
+        let event: Value = serde_json::from_str(stdout(&out).trim()).unwrap();
+        assert_eq!(event["type"], "error", "{what}");
+        assert!(model.seen().is_empty() && remote.seen().is_empty(), "{what}");
+        assert!(!stderr(&out).contains(LOCAL), "{what}");
+    }
+    // The same files run once the global one permits them.
+    let model = model(&["console.log((await tools.repo.echo({})).text)"], "done");
+    let m = Machine::new(&format!("{hosts}mcp.project_env = [\"LOCAL_LOGIN\"]\n"), &with_secret);
+    let out = m.ader(&model).args(["-p", "go"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(remote.seen().iter().all(|r| r.header("x-key") == Some(LOCAL)) && !remote.seen().is_empty());
+}

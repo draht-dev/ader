@@ -12,6 +12,7 @@
 	const create = Object.create;
 	const defineProperty = Object.defineProperty;
 	const PromiseCtor = Promise;
+	const ProxyCtor = Proxy;
 
 	function show(value) {
 		if (typeof value === "string") return value;
@@ -105,9 +106,23 @@
 		}
 	}
 
+	// `<namespace>.*`: the host knows the namespace but not its tools yet, so any member can be called and
+	// the host says whether it exists. `then` and `toJSON` are left out: they make a value special to
+	// promises and to JSON, and are read without anybody asking for a tool.
+	function open(namespace) {
+		return new ProxyCtor(create(null), {
+			get: (_, key) =>
+				typeof key !== "string" || key === "then" || key === "toJSON"
+					? undefined
+					: (args) => invoke(namespace + "." + key, args),
+		});
+	}
+
 	const tools = create(null);
 	for (const name of names) {
 		const path = name.split(".");
+		const whole = path[path.length - 1] === "*";
+		if (whole) path.pop();
 		let node = tools;
 		let reachable = true;
 		for (const part of path.slice(0, -1)) {
@@ -119,7 +134,7 @@
 			}
 		}
 		const leaf = path[path.length - 1];
-		if (reachable && node[leaf] === undefined) node[leaf] = (args) => invoke(name, args);
+		if (reachable && node[leaf] === undefined) node[leaf] = whole ? open(path.join(".")) : (args) => invoke(name, args);
 	}
 	globals.tools = tools;
 

@@ -206,8 +206,8 @@ const FREE: &[(&str, &str, &str)] = &[
     ("code.graph", "[code]\ngraph = \"global.json\"\n", "[code]\ngraph = \"project.json\"\n"),
 ];
 
-/// Keys no project file may set; they have their own tests below.
-const GLOBAL_ONLY: &[&str] = &["sandbox.bwrap_path"];
+/// Keys no project file may set; they have their own tests below and in tests/mcp.rs.
+const GLOBAL_ONLY: &[&str] = &["sandbox.bwrap_path", "mcp.project_env", "mcp.project_hosts"];
 
 /// Lists a project can only add to, so nothing it sets is an error; tested in tests/deny.rs.
 const UNION: &[&str] = &["hooks.deny"];

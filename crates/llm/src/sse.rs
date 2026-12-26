@@ -3,7 +3,7 @@
 /// Longest line, and longest event data, accepted.
 const MAX_BUFFER: usize = 16 * 1024 * 1024;
 
-pub(crate) struct SseParser {
+pub struct SseParser {
     buf: Vec<u8>,
     /// `buf[..scanned]` holds no line terminator, so a rescan starts here.
     scanned: usize,
@@ -43,7 +43,7 @@ impl SseParser {
 
     /// Adds input. The size of a line is checked as the line is consumed (see [`SseParser::next_event`]), never on
     /// what a read happened to bring, so the outcome does not depend on where the reads were cut.
-    pub(crate) fn push(&mut self, bytes: &[u8]) {
+    pub fn push(&mut self, bytes: &[u8]) {
         self.buf.extend_from_slice(bytes);
     }
 
@@ -76,7 +76,7 @@ impl SseParser {
     /// Next complete event's `data` payload (multi-line data joined with `\n`).
     /// The `event:` name is ignored: the API repeats it as `type` inside the JSON.
     /// Lines end in `\n`, `\r\n` or a bare `\r`, as the SSE spec says.
-    pub(crate) fn next_event(&mut self) -> Result<Option<String>, String> {
+    pub fn next_event(&mut self) -> Result<Option<String>, String> {
         loop {
             if self.skip_lf && !self.buf.is_empty() {
                 if self.buf[0] == b'\n' {

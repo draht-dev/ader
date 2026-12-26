@@ -23,6 +23,8 @@ use crate::names::to_identifier;
 /// Most namespace segments above a tool. With [`MAX_SEGMENT_BYTES`] per identifier segment this keeps
 /// every identifier within what `api()` accepts as a name.
 pub const MAX_NAMESPACE_DEPTH: usize = 7;
+/// The first names of the namespaces ader has itself, also of those that not every task gets (`net`, `code`).
+pub const OWN_NAMESPACES: &[&str] = &["fs", "net", "code"];
 /// Identifier segments longer than this are cut (a clash is numbered like any other).
 const MAX_SEGMENT_BYTES: usize = 100;
 /// The longest identifier path the catalog can produce, and the longest name `api()` takes.
@@ -441,6 +443,16 @@ impl CatalogBuilder {
     }
 }
 
+/// The tools and namespaces of a built catalog, to add more to them.
+impl From<&ToolCatalog> for CatalogBuilder {
+    fn from(catalog: &ToolCatalog) -> Self {
+        Self {
+            entries: catalog.entries.clone(),
+            namespaces: catalog.namespaces.iter().map(|n| n.info.clone()).collect(),
+        }
+    }
+}
+
 /// Raw names and aliases that contain a secret.
 fn check_names<'a>(
     entries: &[ToolEntry],
@@ -762,6 +774,18 @@ impl SanitizedCatalog {
         let catalog =
             ToolCatalog::builtin().for_config(config).and_then(|c| c.sanitized(&Redactor::default()));
         Arc::new(catalog.expect("built-in tool names are unique"))
+    }
+
+    /// This catalog with `tools` under `info.path`, in place of what it had there; made for the same
+    /// secrets. The identifiers of all other tools stay, as long as the path is known already.
+    pub(crate) fn extended(&self, info: NamespaceInfo, tools: Vec<ToolEntry>) -> Result<Self, CatalogError> {
+        let mut builder = CatalogBuilder::from(&self.catalog);
+        builder.entries.retain(|e| e.namespace != info.path);
+        builder.add_namespace(info);
+        for tool in tools {
+            builder.add_tool(tool);
+        }
+        builder.build_with(&self.redactor)
     }
 
     /// Whether this catalog was sanitized for exactly `redactor`'s secrets.

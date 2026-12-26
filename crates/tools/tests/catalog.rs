@@ -1,5 +1,7 @@
 //! The task catalog: identifiers, the prefix declarations, and dispatch through the host.
 
+use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -313,4 +315,16 @@ fn unknown_tools_and_tools_without_a_provider_fail() {
     let (_dir, host) = host_with(CatalogBuilder::new().build().unwrap(), None);
     assert!(call(&host, "fs.list", json!({})).is_err());
     assert!(host.functions().is_empty());
+}
+
+/// An MCP server of a name that is missing there would share the namespace, and listing its tools would take
+/// ader's own functions away.
+#[test]
+fn every_namespace_ader_has_itself_is_reserved() {
+    let config = Config::parse("allow.net = [\"docs.example\"]", Path::new("ader.toml")).unwrap();
+    let mut builder = CatalogBuilder::from(&*ToolCatalog::builtin());
+    ader_tools::register_code(&mut builder);
+    let catalog = Arc::new(builder.build().unwrap()).for_config(&config).unwrap();
+    let own: BTreeSet<&str> = catalog.namespaces().iter().map(|n| n.info.path[0].as_str()).collect();
+    assert_eq!(own, BTreeSet::from_iter(ader_tools::OWN_NAMESPACES.iter().copied()));
 }
