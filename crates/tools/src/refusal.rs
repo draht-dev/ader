@@ -19,6 +19,48 @@ const CREATE: &str = "The program was refused somewhere. Under the native sandbo
                       nested repository): create the directory once with tools.fs.write (for example \
                       `target/.keep`) and run again, and remove entries with tools.fs.remove.";
 
+/// How much is kept of one line. No further line is kept once all together have as much.
+const KEPT_BYTES: usize = 2048;
+
+/// The lines a program that runs on wrote about something refused. It writes much else, which must not push them
+/// out, and what was refused during an earlier request is no reason for a later one to fail.
+#[derive(Debug, Default)]
+pub struct Refusals {
+    lines: Vec<u8>,
+    /// The line it is writing.
+    line: Vec<u8>,
+}
+
+impl Refusals {
+    pub fn read(&mut self, bytes: &[u8]) {
+        for part in bytes.split_inclusive(|b| *b == b'\n') {
+            let whole = part.strip_suffix(b"\n");
+            let text = whole.unwrap_or(part);
+            let room = KEPT_BYTES.saturating_sub(self.line.len()).min(text.len());
+            self.line.extend_from_slice(&text[..room]);
+            if whole.is_some() {
+                let line = std::mem::take(&mut self.line);
+                if self.lines.len() < KEPT_BYTES && denied(&String::from_utf8_lossy(&line).to_lowercase()) {
+                    self.lines.extend(line);
+                    self.lines.push(b'\n');
+                }
+            }
+        }
+    }
+
+    /// For [`hint`].
+    pub fn text(&self) -> Vec<u8> {
+        [&self.lines[..], &self.line].concat()
+    }
+}
+
+/// Whether `line`, in lower case, says that a change was refused. Go reports a socket it does not get as "not
+/// permitted", and git a `.git` it cannot read as "denied": `offline` and `outer_repository` speak of those.
+fn denied(line: &str) -> bool {
+    let other = || misses_network(line) || line.starts_with("fatal: error opening '");
+    DENIAL_WORDS.iter().any(|word| line.contains(word)) && !other()
+}
+
 /// `native`: the program wrote in place, under Landlock.
 pub fn hint(native: bool, code: Option<i32>, stderr: &[u8]) -> Option<String> {
     if code == Some(0) {
@@ -26,11 +68,7 @@ pub fn hint(native: bool, code: Option<i32>, stderr: &[u8]) -> Option<String> {
     }
     let text = String::from_utf8_lossy(stderr).to_lowercase();
     let mut hints: Vec<&str> = Vec::new();
-    // Go reports a socket it does not get as "not permitted", and git a `.git` it cannot read as "denied". Neither
-    // is about a change; `offline` and `outer_repository` speak of them.
-    let other = |line: &str| misses_network(line) || line.starts_with("fatal: error opening '");
-    let denied = |line: &&str| DENIAL_WORDS.iter().any(|word| line.contains(word)) && !other(line);
-    for line in text.lines().filter(denied) {
+    for line in text.lines().filter(|line| denied(line)) {
         let hint = if line.split(|c: char| "/'\"`‘’ :".contains(c)).any(|part| part == ".git") {
             GIT
         } else if !native {
@@ -78,4 +116,31 @@ fn is_removal(line: &str) -> bool {
         .filter(|word| word.chars().all(char::is_alphabetic))
         .find(|word| *word == "rm" || starts(word, &REMOVAL_WORDS) || starts(word, &CREATION_WORDS))
         .is_some_and(|word| !starts(word, &CREATION_WORDS))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_outlives_what_is_written_after_it_and_the_kept_text_stays_small() {
+        let refused = b"EACCES: Permission denied, mkdir '/home/x'\n";
+        let mut refusals = Refusals::default();
+        refusals.read(b"starting\nEACCES: Permission den");
+        refusals.read(b"ied, mkdir '/home/x'\n");
+        for _ in 0..1000 {
+            refusals.read(b"[info] still working\n");
+        }
+        assert_eq!(refusals.text(), refused);
+        refusals.read(b"no line end: operation not permitted");
+        assert_eq!(refusals.text(), [&refused[..], b"no line end: operation not permitted"].concat());
+
+        let mut long = Refusals::default();
+        for _ in 0..1000 {
+            long.read(b"permission denied");
+            long.read(&[b'x'; 5000]);
+            long.read(b"\n");
+        }
+        assert!(long.text().starts_with(b"permission denied") && long.text().len() <= 2 * KEPT_BYTES);
+    }
 }

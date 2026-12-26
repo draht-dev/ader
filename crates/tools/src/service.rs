@@ -40,6 +40,7 @@ use crate::exec::{
     self, command_for, exited, kill_all, nonblocking, reap, resolve_programs, ExecReq, Program,
 };
 use crate::paths::Sandbox;
+use crate::refusal::Refusals;
 use crate::sandbox::{self, Job, OwnDir, SandboxRuntime};
 use crate::stage::Stop;
 
@@ -134,6 +135,7 @@ impl Launcher {
             scanned: 0,
             err_head: Vec::new(),
             err_tail: Vec::new(),
+            refusals: Refusals::default(),
             answered: false,
             redactor: self.redactor.clone(),
             changes: self.changes.clone(),
@@ -200,6 +202,8 @@ pub enum ServiceError {
     Cancelled,
     /// The time given for the exchange, or the script's, is over.
     Deadline,
+    /// The helper that starts the program could not, so the program never ran; the text says why.
+    NotStarted(String),
     /// The program ended or closed its output; the text says how and quotes the end of its stderr,
     /// redacted.
     Ended(String),
@@ -227,6 +231,8 @@ pub struct Service {
     scanned: usize,
     err_head: Vec<u8>,
     err_tail: Vec<u8>,
+    /// What it wrote about refusals since the last exchange that ended well.
+    refusals: Refusals,
     answered: bool,
     redactor: Redactor,
     changes: Arc<AtomicU64>,
@@ -274,6 +280,9 @@ impl Service {
         loop {
             if let Some(at) = self.pending[self.scanned..].iter().position(|b| *b == b'\n') {
                 let end = self.scanned + at;
+                if end > MAX_LINE_BYTES {
+                    return Err(ServiceError::TooLong);
+                }
                 let mut line: Vec<u8> = self.pending.drain(..=end).collect();
                 line.pop();
                 self.scanned = 0;
@@ -333,6 +342,9 @@ impl Service {
     /// applied, all or none, as after an `exec`: a refused change is the error.
     pub fn settle(mut self, ctx: &CallContext<'_>) -> Result<Option<Self>, HostError> {
         if !self.job.as_ref().is_some_and(Job::touched) {
+            // What it wrote before its answer can still be in the pipe.
+            self.drain_stderr();
+            self.refusals = Refusals::default();
             return Ok(Some(self));
         }
         let status = self.end();
@@ -354,7 +366,9 @@ impl Service {
             }
         };
         let done = job.finish(true, status.and_then(|s| s.code()), &self.err_head, &alive);
-        self.changes.fetch_add(1, Ordering::SeqCst);
+        if job.changed_project() {
+            self.changes.fetch_add(1, Ordering::SeqCst);
+        }
         done.map(|_| None).map_err(label)
     }
 
@@ -417,7 +431,7 @@ impl Service {
             let what =
                 if self.job.is_some() { "the sandbox could not start it" } else { "it cannot be started" };
             let cause = self.unseen.as_ref().map_or(String::new(), |cause| format!("; {cause}"));
-            return ServiceError::Ended(format!("{what}: {why}{cause}"));
+            return ServiceError::NotStarted(format!("{what}: {why}{cause}"));
         }
         let how = match code {
             Some(code) if by_itself => format!("it exited with code {code}"),
@@ -425,7 +439,12 @@ impl Service {
             _ => "it closed its input or output".to_owned(),
         };
         let last = self.last_words();
-        ServiceError::Ended(if last.is_empty() { how } else { format!("{how}; stderr ends with: {last}") })
+        if last.is_empty() {
+            return ServiceError::Ended(how);
+        }
+        let hint = self.job.as_ref().and_then(|job| job.refusal_hint(code, &self.refusals.text()));
+        let hint = hint.map_or(String::new(), |hint| format!("\n{hint}"));
+        ServiceError::Ended(format!("{how}; stderr ends with: {last}{hint}"))
     }
 
     /// The end of stderr, redacted. The bytes before it are looked at as well, so that the rest of a
@@ -455,17 +474,23 @@ impl Service {
         let _ = poll(&mut fds, Some(&timeout));
     }
 
-    /// Reads what is there. Fails when the program writes on and on while nobody takes the lines.
-    fn drain(&mut self) -> Result<(), ServiceError> {
-        let mut chunk = [0u8; 64 * 1024];
+    fn drain_stderr(&mut self) {
+        let mut chunk = [0u8; 16 * 1024];
         while read_some(&mut self.stderr, &mut chunk, |bytes| {
             let room = STDERR_BYTES.saturating_sub(self.err_head.len()).min(bytes.len());
             self.err_head.extend_from_slice(&bytes[..room]);
+            self.refusals.read(bytes);
             self.err_tail.extend_from_slice(bytes);
             let keep = STDERR_BYTES + self.redactor.max_secret_len();
             let excess = self.err_tail.len().saturating_sub(keep);
             self.err_tail.drain(..excess);
         }) {}
+    }
+
+    /// Reads what is there. Fails when the program writes on and on while nobody takes the lines.
+    fn drain(&mut self) -> Result<(), ServiceError> {
+        self.drain_stderr();
+        let mut chunk = [0u8; 64 * 1024];
         while self.pending.len() <= 2 * MAX_LINE_BYTES
             && read_some(&mut self.stdout, &mut chunk, |bytes| self.pending.extend_from_slice(bytes))
         {

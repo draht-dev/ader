@@ -86,7 +86,7 @@ because ader has functions of these names: `fs` is `tools.fs_2`, or `tools.fs_3`
 server `fs_2`. So do tools called `then` or `toJSON`, which JavaScript would call by itself.
 
 A server that offers no tools has an empty namespace. `await api("docs")` says so. The overview that `api()` gives
-does not: it leaves the namespace out as soon as ader has asked the server.
+does not: it still lists the namespace in the script that asked the server, and leaves it out from the next one on.
 
 A call returns `{ text, structured?, other? }`: all text blocks joined by a line end, the structured content
 (typed by the tool's output schema), and every other content block as it came. A long `text` is cut like the output
@@ -126,17 +126,22 @@ once the global file [lists the place](sandbox.md#toolchains-and-package-caches-
 and every start counts for `budget.exec_max`.
 
 They may change the project where `exec` may, so their calls hold the project lock for writing and take turns
-with `fs` and `exec`. Changes are applied or refused as a whole after each call. For that the program has to
-end, so:
+with `fs` and `exec`. With bubblewrap the changes of a call are applied or refused as a whole. With Landlock the
+program works in the project itself: if a call creates a protected path, that path is removed and the call refused, but
+its other changes stay. Changes can be checked only when the program has ended, so:
 
 - with bubblewrap a server runs on until a call changes the project; then it is ended and started again
   for the next call. It is also started again after ader changed the project, because it would see old files;
-- with Landlock it is ended after every call, because changes can be checked only then;
-- with `sandbox.backend = "off"` it runs on.
+- with Landlock it is ended after every call. While `allow.net` lists hosts it does not start at all, like a program
+  of `exec`, because Landlock cannot hold it to them: the call gets a `Violation` with the rule `sandbox`. It then needs
+  bubblewrap or `sandbox = false`;
+- with `sandbox.backend = "off"` it runs on. No sandbox holds it then: it has your home directory and the network, and
+  its changes are not checked. If the global file lists hosts in `allow.net`, it does not start, even when the
+  project's file empties the list: nothing here could hold it to that.
 
 What a server keeps only in memory is lost when it is started again. Files edited outside of ader during a task
 may not be seen by a server that runs on under bubblewrap. After a timeout, a cancel or a crash the
-program is ended, its changes of that call are dropped (bubblewrap), and the next call starts it again.
+program is ended, and the next call starts it again. Bubblewrap drops its changes of that call; without it they stay.
 
 All servers end with the task, together with the programs they started. In the [line mode](repl.md) and in rpc mode
 every prompt is a task, so the next one starts them again. The line mode names the configured servers when it starts,

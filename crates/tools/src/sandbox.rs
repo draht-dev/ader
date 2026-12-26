@@ -83,7 +83,6 @@ pub struct SandboxRuntime {
     bwrap: OnceLock<Result<PathBuf, NoBwrap>>,
     /// Why `auto` took Landlock, once it did.
     fallback: OnceLock<String>,
-    seq: AtomicU64,
     reclaimed: Once,
 }
 
@@ -211,7 +210,6 @@ impl SandboxRuntime {
             landlock: OnceLock::new(),
             bwrap: OnceLock::new(),
             fallback: OnceLock::new(),
-            seq: AtomicU64::new(0),
             reclaimed: Once::new(),
         }
     }
@@ -448,7 +446,9 @@ impl SandboxRuntime {
         let root = ensure_stage_root(&self.stage_root).map_err(fail)?;
         self.reclaim_stale();
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
-        let n = self.seq.fetch_add(1, Ordering::Relaxed);
+        // One counter for the process: two runtimes can start a call in the same tick of the clock.
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        let n = CALLS.fetch_add(1, Ordering::Relaxed);
         let id = format!("{}-{n}-{nanos}", std::process::id());
         // Built under a name that `reclaim_stale` ignores and renamed once the lock is held: an
         // unlocked `lock` file in a `call-` directory would look dead to another ader.
@@ -510,6 +510,7 @@ impl SandboxRuntime {
             plan: Plan::Native { before: BTreeSet::new(), roots: Vec::new() },
             handoff: None,
             finished: false,
+            applied: false,
             sb: sb.clone(),
         };
         let fail = |what: &str, e: &dyn std::fmt::Display| {
@@ -770,6 +771,8 @@ pub struct Job {
     /// The program's network: where the sandbox passes the proxy's listener out.
     handoff: Option<Handoff>,
     finished: bool,
+    /// Whether staged changes were applied, or applying them failed.
+    applied: bool,
     sb: Sandbox,
 }
 
@@ -819,6 +822,17 @@ impl Job {
         })
     }
 
+    /// Whether the call may have changed the project so far. Staged: not before [`Job::finish`] applies something.
+    /// Native: always, as the program works in place.
+    pub fn changed_project(&self) -> bool {
+        self.applied || matches!(self.plan, Plan::Native { .. })
+    }
+
+    /// What to say of a refusal the program reported before it ended with `code`.
+    pub fn refusal_hint(&self, code: Option<i32>, stderr: &[u8]) -> Option<String> {
+        refusal::hint(matches!(self.plan, Plan::Native { .. }), code, stderr)
+    }
+
     /// After the program is gone, whichever way the call ended. Staged: checks every change
     /// against the protected-path policy and applies all or none (`apply` false: none, counted
     /// as discarded). Native: removes protected names that the program managed to create.
@@ -831,10 +845,12 @@ impl Job {
         alive: &(dyn Fn() -> Result<(), Stop> + Sync),
     ) -> Result<Outcome, HostError> {
         self.finished = true;
-        let hint = refusal::hint(matches!(self.plan, Plan::Native { .. }), code, stderr);
+        let hint = self.refusal_hint(code, stderr);
         match &self.plan {
             Plan::Staged { overlays, protected } => {
-                let mut outcome = finish_staged(&self.sb, overlays, protected, &self.dir, apply, alive)?;
+                let applied = &mut self.applied;
+                let mut outcome =
+                    finish_staged(&self.sb, overlays, protected, &self.dir, apply, alive, applied)?;
                 outcome.hint = [outcome.hint, hint].into_iter().flatten().reduce(|a, b| a + " " + &b);
                 Ok(outcome)
             }
@@ -937,6 +953,7 @@ fn finish_staged(
     job_dir: &Path,
     apply: bool,
     alive: &(dyn Fn() -> Result<(), Stop> + Sync),
+    touched: &mut bool,
 ) -> Result<Outcome, HostError> {
     let not_applied = |why: &str| {
         HostError::new(format!(
@@ -1011,7 +1028,13 @@ fn finish_staged(
             Home { root: root.clone(), base, dir }
         })
         .collect();
-    match stage::apply(&changes, &homes, alive) {
+    let result = stage::apply(&changes, &homes, alive);
+    // Also changes that were undone: somebody may have seen them.
+    *touched = match &result {
+        Ok(applied) => applied.count > 0,
+        Err(e) => e.began,
+    };
+    match result {
         Ok(applied) => Ok(Outcome {
             applied: applied.count,
             hint: retained_hint(&applied.retained),
@@ -1385,13 +1408,15 @@ mod tests {
         fs::write(upper.join("new"), "x").unwrap();
         let sb = Sandbox::new(&root, &allow(&["."])).unwrap();
         let overlays = vec![(root.clone(), upper)];
-        let outcome = finish_staged(&sb, &overlays, &[], &job, true, &|| Err(Stop::CommandTimeout)).unwrap();
+        let mut applied = false;
+        let mut finish = |stop| finish_staged(&sb, &overlays, &[], &job, true, &|| Err(stop), &mut applied);
+        let outcome = finish(Stop::CommandTimeout).unwrap();
         assert!(outcome.timed_out && outcome.applied == 0, "{outcome:?}");
         for stop in [Stop::Cancelled, Stop::ScriptDeadline] {
-            let e = finish_staged(&sb, &overlays, &[], &job, true, &|| Err(stop)).unwrap_err();
+            let e = finish(stop).unwrap_err();
             assert!(e.message.contains("NOT applied"), "{e:?}");
         }
-        assert!(!root.join("new").exists());
+        assert!(!applied && !root.join("new").exists());
     }
 
     #[test]
@@ -1461,6 +1486,23 @@ mod tests {
         let _ = r.bwrap_ready();
         r.set_helper(PathBuf::from("/nonexistent-other-helper"));
         assert_eq!(probed(&r), (false, false));
+    }
+
+    #[test]
+    fn two_runtimes_of_a_process_never_choose_the_same_call_directory() {
+        let stage = tempfile::tempdir().unwrap();
+        // The number in `call-<pid>-<number>-<nanos>`: the clock alone does not keep two names apart.
+        let number = || {
+            let project = stage.path().to_path_buf();
+            let helper = PathBuf::from("/nonexistent-helper");
+            let mut runtime =
+                SandboxRuntime::new(SandboxBackend::Landlock, project, helper, None, Vec::new());
+            runtime.set_stage_root(stage.path().join("stage"));
+            let (dir, _lock) = runtime.call_dir().unwrap();
+            let name = dir.file_name().unwrap().to_str().unwrap().to_owned();
+            name.split('-').nth(2).unwrap().to_owned()
+        };
+        assert_ne!(number(), number());
     }
 
     #[test]

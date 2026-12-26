@@ -79,6 +79,8 @@ pub(crate) enum Fail {
     Deadline,
     /// The deadline of a program that may have waited for a network it does not have.
     Offline,
+    /// The program never ran.
+    NotStarted(String),
     /// The program ended.
     Gone(String),
     /// The other side does not keep to the protocol.
@@ -116,7 +118,7 @@ impl Fail {
             Self::Cancelled => ("cancelled", "the call was cancelled".to_owned()),
             Self::Deadline => ("timeout", "no answer within the time limit".to_owned()),
             Self::Offline => ("timeout", format!("no answer within the time limit; {OFFLINE}")),
-            Self::Gone(why) => ("crashed", why),
+            Self::NotStarted(why) | Self::Gone(why) => ("crashed", why),
             Self::Protocol(why) => ("protocol", why),
             Self::Network(why) => ("network", why),
             Self::Rpc(error) | Self::Http { rpc: Some(error), .. } => {
