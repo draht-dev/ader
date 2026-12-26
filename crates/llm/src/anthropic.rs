@@ -457,10 +457,14 @@ impl Accumulator {
                     return Err(self.bad("a content block index that is out of order or used twice"));
                 }
                 // The deltas append to the text of the block: one that is not a string would drop them.
-                if block.get("type").and_then(Value::as_str) == Some("text")
-                    && !block.get("text").is_some_and(Value::is_string)
-                {
-                    return Err(self.bad("a text block whose text is not a string"));
+                if block.get("type").and_then(Value::as_str) == Some("text") {
+                    let Some(text) = block.get("text").and_then(Value::as_str) else {
+                        return Err(self.bad("a text block whose text is not a string"));
+                    };
+                    // Claude starts with an empty text, but other servers that speak this API may not.
+                    if !text.is_empty() {
+                        sink.emit(StreamEvent::TextDelta(text));
+                    }
                 }
                 if block.get("type").and_then(Value::as_str) == Some("thinking")
                     && !block.get("thinking").is_some_and(Value::is_string)
@@ -1000,6 +1004,11 @@ fn with_cache(mut block: Value, cache: bool) -> Value {
     block
 }
 
+fn is_blank_text(block: &Value) -> bool {
+    block.get("type").and_then(Value::as_str) == Some("text")
+        && block.get("text").and_then(Value::as_str).is_some_and(|t| t.trim().is_empty())
+}
+
 /// Request JSON. Deliberately absent: `temperature`/`top_p`/`top_k` (rejected by these
 /// models), `thinking` (adaptive by default) and `tool_choice` (auto by default).
 pub(crate) fn build_body(req: &Request, eager: bool) -> Value {
@@ -1037,9 +1046,14 @@ pub(crate) fn build_body(req: &Request, eager: bool) -> Value {
                 }
                 user_blocks.push(with_cache(b, *cache));
             }
+            // The API refuses blank text, even in an answer it gave itself: an empty text before a tool call would
+            // make the next request fail.
             Message::Assistant { blocks } => {
-                flush(&mut messages, &mut user_blocks);
-                messages.push(json!({"role": "assistant", "content": blocks}));
+                let sent: Vec<&Value> = blocks.iter().filter(|b| !is_blank_text(b)).collect();
+                if !sent.is_empty() {
+                    flush(&mut messages, &mut user_blocks);
+                    messages.push(json!({"role": "assistant", "content": sent}));
+                }
             }
         }
     }
