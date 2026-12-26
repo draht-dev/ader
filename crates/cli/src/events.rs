@@ -113,6 +113,17 @@ fn of_event(event: &Event) -> Value {
             }),
         ),
         Event::ModelFallback(fallback) => line("model_fallback", fallback.fields()),
+        Event::Retry { turn, model, reason, wait, attempt, attempts } => line(
+            "retry",
+            json!({
+                "turn": turn,
+                "model": model,
+                "reason": reason,
+                "wait_ms": u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                "attempt": attempt,
+                "attempts": attempts,
+            }),
+        ),
         Event::BudgetExceeded { rule, used, limit } => {
             line("budget_exceeded", json!({"rule": rule, "used": used, "limit": limit}))
         }

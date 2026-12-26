@@ -120,7 +120,7 @@ fn run(
 fn failed(attempt: &Attempt) -> Option<(&'static str, Option<u64>)> {
     match attempt {
         Attempt::Sent { .. } => None,
-        Attempt::Failed { outcome, billing } => Some((outcome, billing.and_then(|b| b.budget_tokens()))),
+        Attempt::Failed { outcome, billing, .. } => Some((outcome, billing.and_then(|b| b.budget_tokens()))),
     }
 }
 

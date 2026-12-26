@@ -514,13 +514,14 @@ pub(crate) fn with_retries(
                 if !affordable {
                     return Err(f.error.with_earlier(earlier));
                 }
-                (sink.on_attempt)(Attempt::Failed { outcome: f.error.code(), billing: own });
-                earlier.extend(own);
                 let wait = match f.retry_after {
                     Some(d) => d.min(MAX_RETRY_WAIT),
                     None => backoff.saturating_mul(1 << tries),
                 };
                 tries += 1;
+                let (outcome, next, of) = (f.error.code(), tries + 1, MAX_RETRIES + 1);
+                (sink.on_attempt)(Attempt::Failed { outcome, billing: own, wait, next, of });
+                earlier.extend(own);
                 sleep(wait, cancel).map_err(|e| e.with_earlier(std::mem::take(&mut earlier)))?;
             }
             Err(f) => return Err(f.error.with_earlier(earlier)),

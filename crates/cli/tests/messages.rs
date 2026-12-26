@@ -216,3 +216,31 @@ fn a_network_error_names_provider_address_variable_and_proxy_and_nothing_secret(
     assert_names(&e, &["proxy", "127.0.0.1:2", "http://127.0.0.1:1"]);
 }
 
+#[test]
+fn a_long_wait_for_another_attempt_is_said_with_its_reason_and_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let busy =
+        |headers| (429, headers, json!({"error": {"type": "rate_limit_error", "message": "m"}}).to_string());
+    // The second attempt waits ader's own short time and is not worth a line.
+    let url = mock(vec![
+        busy("content-type: application/json\r\nretry-after: 2"),
+        busy("content-type: application/json"),
+        answer(&[]),
+    ]);
+    let env = [("ANTHROPIC_API_KEY", KEY), ("ANTHROPIC_BASE_URL", url.as_str())];
+    let out = ader(&dir, &env, &["--mode", "json", "-p", "t"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let retries = events(&out, "retry");
+    assert_eq!(retries.len(), 1, "{retries:?}");
+    let field = |name: &str| retries[0][name].clone();
+    assert_eq!(
+        (field("turn"), field("reason"), field("wait_ms"), field("attempt"), field("attempts")),
+        (json!(1), json!("rate_limited"), json!(2000), json!(2), json!(3))
+    );
+    assert_eq!(field("model"), "anthropic/claude-haiku-5-5");
+    let lines: Vec<String> =
+        stderr(&out).lines().filter(|l| l.contains("attempt")).map(str::to_owned).collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_names(&lines[0], &["anthropic/claude-haiku-5-5", "rate limited", "2 s", "2 of 3"]);
+}
+

@@ -6,6 +6,7 @@ use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use ader_config::{Config, SandboxBackend};
 use ader_core::{Agent, Conversation, Event, Exit, Report, Task};
@@ -68,7 +69,8 @@ impl Provider for Scripted {
         if let Reply::Retry(failures, last) = reply {
             for e in failures {
                 on_attempt(Attempt::Sent { answer_began: false });
-                on_attempt(Attempt::Failed { outcome: e.code(), billing: e.billing() });
+                let (outcome, billing) = (e.code(), e.billing());
+                on_attempt(Attempt::Failed { outcome, billing, wait: Duration::ZERO, next: 2, of: 3 });
                 earlier.extend(e.billing());
             }
             reply = *last;

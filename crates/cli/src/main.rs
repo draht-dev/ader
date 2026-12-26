@@ -272,6 +272,11 @@ fn progress(event: &Event) {
         }
         Event::SessionError(message) => say(format_args!("ader: warning: {message}")),
         Event::ModelFallback(fallback) => say(route::fallback_line(fallback)),
+        Event::Retry { model, reason, wait, attempt, attempts, .. } => say(format_args!(
+            "ader: {model}: {}; waiting {:.0} s for attempt {attempt} of {attempts}",
+            reason.replace('_', " "),
+            wait.as_secs_f64()
+        )),
         Event::TaskStarted { .. }
         | Event::TextDelta(_)
         | Event::ScriptStarted { .. }
