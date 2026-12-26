@@ -17,7 +17,7 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 
 use crate::assemble::merge_extra;
-use crate::assemble::{assemble, Fragment, Scan};
+use crate::assemble::{assemble, Ambiguity, Fragment, Scan};
 use crate::error::LlmError;
 use crate::http::{
     cut_off_text, error_secrets, error_text, known_reason, new_agent, path_forms, read_error_body,
@@ -959,7 +959,16 @@ impl Accumulator {
         let Some(finish) = self.finish.clone() else {
             return Err(LlmError::Stream("stream ended without finish_reason".into()));
         };
-        let assembled = assemble(&self.fragments).map_err(|a| LlmError::Stream(a.to_string()))?;
+        let refused = finish == "content_filter" || !self.refusal.is_empty();
+        let cut_off = "max_tokens reached in a turn with a tool call; its input may be truncated";
+        let assembled = match assemble(&self.fragments) {
+            // The turn ended before a call had its name. No call of such a turn is run anyway.
+            Err(Ambiguity::Nameless) if refused => Vec::new(),
+            Err(Ambiguity::Nameless) if finish == "length" => {
+                return Err(LlmError::ToolInput(cut_off.into()))
+            }
+            calls => calls.map_err(|a| LlmError::Stream(a.to_string()))?,
+        };
         // Supplied ids first, so that a made-up id cannot repeat one that comes later.
         for id in assembled.iter().filter_map(|c| c.id.as_deref()) {
             ids.note(id);
@@ -987,8 +996,7 @@ impl Accumulator {
             }
             other => StopReason::Other(known_reason(other)),
         };
-        let stop_reason = if self.refusal.is_empty() { stop_reason } else { StopReason::Refusal };
-        let refused = stop_reason == StopReason::Refusal;
+        let stop_reason = if refused { StopReason::Refusal } else { stop_reason };
         self.text.push_str(&self.refusal);
         let mut blocks = Vec::new();
         if !self.reasoning_details.is_empty() {
@@ -1035,9 +1043,7 @@ impl Accumulator {
         }
         // Truncation can still yield valid-looking JSON, so a cut-off turn never yields tools.
         if stop_reason == StopReason::MaxTokens && !tool_uses.is_empty() {
-            return Err(LlmError::ToolInput(
-                "max_tokens reached in a turn with a tool call; its input may be truncated".into(),
-            ));
+            return Err(LlmError::ToolInput(cut_off.into()));
         }
         let billing = self.billing().unwrap_or(Billing {
             usage: Usage::default(),
