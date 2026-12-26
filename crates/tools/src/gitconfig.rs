@@ -92,10 +92,9 @@ fn repo_paths(
     let dot_git = repo.join(".git");
     let git_dir = match fs::metadata(&dot_git) {
         Ok(meta) if meta.is_dir() => Some(dot_git),
-        Ok(meta) if meta.is_file() => read_text(&dot_git)
-            .as_deref()
-            .and_then(gitdir_line)
-            .and_then(|line| resolve_in(sb, repo, &line, env)),
+        Ok(meta) if meta.is_file() => {
+            gitdir_from_file(&dot_git).and_then(|line| resolve_in(sb, repo, &line, env))
+        }
         Ok(_) => None,
         Err(_) if is_root => None,
         Err(_) => return,
@@ -174,6 +173,12 @@ fn read_text(path: &Path) -> Option<String> {
     let mut bytes = Vec::new();
     file.take(MAX_CONFIG_BYTES).read_to_end(&mut bytes).ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The per-worktree Git directory named by a `.git` file, relative to its containing directory
+/// unless absolute. The index lives here even when the worktree has a separate common directory.
+pub(crate) fn gitdir_from_file(path: &Path) -> Option<String> {
+    read_text(path).as_deref().and_then(gitdir_line)
 }
 
 fn gitdir_line(text: &str) -> Option<String> {

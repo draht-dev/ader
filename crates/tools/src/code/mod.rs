@@ -1315,7 +1315,7 @@ impl CodeProvider {
     /// `draht-kg.cjs`: in a git checkout (a `.git` in the root) git's own list decides, so hidden
     /// directories and `dist` count, `.gitignore` files apply and `.ignore` files do not; elsewhere a
     /// directory walk skips hidden directories and the names in [`KG_IGNORES`] and honours no ignore file.
-    /// Never `node_modules` or `.git`. A file tracked by git although it is ignored is not seen.
+    /// Never `node_modules` or `.git`. A force-added file can be invisible to this walk (see `git_inputs`).
     fn walker(&self) -> (WalkBuilder, bool) {
         let root = self.sandbox.root();
         let git = root.join(".git").exists();
@@ -1571,7 +1571,7 @@ impl CodeProvider {
             stale.push(format!("an input may have been removed from `{}`", self.shown(output)));
         }
         inputs.extend(chain.looked.iter().cloned());
-        inputs.extend(self.git_excludes());
+        inputs.extend(self.git_inputs());
         inputs.extend(dirs.iter().cloned());
         self.ctime_rule(written, &inputs, ctx, &mut stale)?;
         {
@@ -1743,15 +1743,22 @@ impl CodeProvider {
         )
     }
 
-    /// The paths that git's own rules for what it ignores come from, besides the `.gitignore` files of the
-    /// directories: the exclude file of the repository, and the file `core.excludesFile` names (the repository's
-    /// setting, else the user's, else git's default place).
-    fn git_excludes(&self) -> Vec<String> {
+    /// Inputs to the Git file list besides `.gitignore`. A force-add can put an ignored source in the
+    /// project without touching its directory, contents or ignore rules. A newer index invalidates
+    /// the graph conservatively, without running Git or decoding its index.
+    fn git_inputs(&self) -> Vec<String> {
         let root = self.sandbox.root();
-        if !root.join(".git").exists() {
+        let marker = root.join(".git");
+        if !marker.exists() {
             return Vec::new();
         }
-        let mut found = vec![".git/info/exclude".to_owned()];
+        let git_dir = if marker.is_file() {
+            crate::gitconfig::gitdir_from_file(&marker).map(PathBuf::from)
+        } else {
+            None
+        };
+        let index = git_dir.unwrap_or_else(|| PathBuf::from(".git")).join("index");
+        let mut found = vec![".git/info/exclude".to_owned(), index.to_string_lossy().into_owned()];
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let configs = [
             root.join(".git/config"),

@@ -80,3 +80,33 @@ fn the_walk_still_checks_sources_beside_the_graph() {
     fs::remove_file(root.join(".planning/codebase/old.ts")).unwrap();
     stale(call_in(&reader, 60), "missing source beside graph");
 }
+
+#[test]
+fn a_force_added_importer_is_missing_even_when_the_ignore_rule_still_matches() {
+    for separate in [false, true] {
+        let dir = project(&owned(&[("a.ts", TARGET)]));
+        let root = dir.path();
+        let git_dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git").args(args).current_dir(root).status();
+            assert!(status.unwrap().success());
+        };
+        if separate {
+            git(&["init", "-q", "--separate-git-dir", git_dir.path().to_str().unwrap()]);
+        } else {
+            git(&["init", "-q"]);
+        }
+        fs::write(root.join(".gitignore"), "use.ts\n").unwrap();
+        fs::write(root.join("use.ts"), importing("./a")).unwrap();
+        git(&["add", "a.ts"]);
+        settle_graph(root);
+        let (warm, _) = host(root, WORKER);
+        assert_eq!(status_of(&call_in(&warm, 60).unwrap(), "a.ts:value"), "unreferenced");
+        git(&["add", "-f", "use.ts"]);
+        let (cold, _) = host(root, WORKER);
+        for reader in [warm, cold] {
+            stale(call_in(&reader, 60), "newly tracked source");
+            stale(call_fn(&reader, "code.importers", json!({"file":"a.ts"})), "new importer");
+        }
+    }
+}

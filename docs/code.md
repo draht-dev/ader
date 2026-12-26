@@ -14,3 +14,6 @@ in the same directory can hide an earlier deletion.
 If Git starts ignoring an importer or stops tracking it while it remains on disk, the graph can
 still list that importer and report the symbol as `used` until the next build. Conversely, the
 file walk can flag a source excluded only by a custom Git excludes file as missing from the graph.
+
+`git add -f` can add an ignored importer without editing any source or ignore file. A newer Git
+index therefore triggers `graph_stale`, even when Git rewrote the index for an unrelated reason.
