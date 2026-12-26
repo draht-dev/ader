@@ -72,7 +72,7 @@ impl Conversation {
         self.answer_open_calls(mark.len, exit);
         self.close_last_answer(exit);
         match exit {
-            Exit::Cancelled => {
+            Exit::Cancelled | Exit::HungUp => {
                 self.history.push(Message::User { text: CANCELLED_NOTE.to_owned(), cache: false });
             }
             Exit::Error | Exit::BudgetExceeded if self.history.len() == mark.len + 1 => {
@@ -100,7 +100,7 @@ impl Conversation {
             .map(str::to_owned)
             .collect();
         let why = match exit {
-            Exit::Cancelled => "the user cancelled the task",
+            Exit::Cancelled | Exit::HungUp => "the user cancelled the task",
             Exit::BudgetExceeded => "a budget of the task was used up",
             Exit::Ok | Exit::Error => "the task ended with an error",
         };

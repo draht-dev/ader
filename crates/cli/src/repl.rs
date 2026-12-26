@@ -104,7 +104,7 @@ pub fn start(agent: Agent, config: &Config, root: &Path, session: bool, project:
     }
     say("/help lists the commands, Ctrl+D ends ader");
 
-    let agent = agent.with_project(project).with_own_sessions();
+    let agent = agent.with_project(project).with_own_sessions().with_hangup(signals.hangup.clone());
     let mut conversation = Conversation::new();
     let mut input = Input { signals: &signals, pending: Vec::new() };
     let mut answer = AnswerStream::new(&signals.cancel);
@@ -162,7 +162,7 @@ fn run(
     });
     answer.end();
     let cut = answer.take_cut();
-    if report.exit == Exit::Cancelled {
+    if matches!(report.exit, Exit::Cancelled | Exit::HungUp) {
         // The terminal left the cursor behind its `^C`.
         say("");
     } else if cut {

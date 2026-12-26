@@ -142,6 +142,8 @@ pub enum Exit {
     Ok = 0,
     Error = 1,
     BudgetExceeded = 3,
+    /// Cancelled because the terminal is gone.
+    HungUp = 129,
     Cancelled = 130,
 }
 
@@ -156,7 +158,7 @@ impl Exit {
             Self::Ok => "ok",
             Self::Error => "error",
             Self::BudgetExceeded => "budget_exceeded",
-            Self::Cancelled => "cancelled",
+            Self::HungUp | Self::Cancelled => "cancelled",
         }
     }
 }
@@ -201,6 +203,7 @@ pub struct Agent {
     providers: Vec<(Source, Arc<dyn ToolProvider>)>,
     project: ProjectContext,
     own_sessions: bool,
+    hangup: Arc<AtomicBool>,
     /// The user was told that programs run under Landlock in place of bubblewrap: once per agent, not per task.
     fallback_told: AtomicBool,
     mcp: Servers,
@@ -309,6 +312,7 @@ impl Agent {
             providers: Vec::new(),
             project: ProjectContext::default(),
             own_sessions: false,
+            hangup: Arc::default(),
             fallback_told: AtomicBool::new(false),
             mcp: Servers::default(),
         }
@@ -319,6 +323,13 @@ impl Agent {
     #[must_use]
     pub fn with_own_sessions(mut self) -> Self {
         self.own_sessions = true;
+        self
+    }
+
+    /// `hangup`: set before the cancel flag of a task when the reason is a lost terminal.
+    #[must_use]
+    pub fn with_hangup(mut self, hangup: Arc<AtomicBool>) -> Self {
+        self.hangup = hangup;
         self
     }
 
@@ -770,7 +781,10 @@ impl Agent {
         conversation.author = route.author().map(str::to_owned);
 
         let finish = Finish {
-            exit: finish.exit,
+            exit: match finish.exit {
+                Exit::Cancelled if self.hangup.load(Ordering::SeqCst) => Exit::HungUp,
+                exit => exit,
+            },
             final_text: self.redactor.redact_str(&finish.final_text).into_owned(),
             error: finish.error.map(|e| self.redactor.redact_str(&e).into_owned()),
         };
