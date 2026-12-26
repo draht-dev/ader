@@ -21,11 +21,10 @@ use std::sync::{Arc, Mutex};
 use ader_config::{ConfigError, Mcp, McpServer, McpTransport, Part, Template};
 use ader_credentials::{is_protocol_text, MIN_CREDENTIAL_BYTES};
 use ader_tools::{
-    CatalogBuilder, CatalogError, Names, Source, ToolCatalog, ToolHost, OWN_NAMESPACES,
+    CatalogBuilder, CatalogError, Names, ServiceProgram, Source, ToolCatalog, ToolHost, OWN_NAMESPACES,
 };
 
 use crate::provider::{Connection, McpProvider, Server};
-use crate::stdio::Program;
 
 /// The configured servers with their secrets filled in.
 #[derive(Clone, Default)]
@@ -50,7 +49,7 @@ struct Resolved {
 
 #[derive(Clone)]
 enum Transport {
-    Stdio { program: String, args: Vec<String>, env: Vec<(String, String)> },
+    Stdio(ServiceProgram),
     Http { url: String, headers: Vec<(String, String)> },
 }
 
@@ -61,11 +60,13 @@ impl Servers {
         let mut namespaces = namespaces(config);
         for (name, server, transport) in config.enabled() {
             let transport = match transport {
-                McpTransport::Stdio { program, args, env } => Transport::Stdio {
-                    program: program.clone(),
+                McpTransport::Stdio { program, args, env } => Transport::Stdio(ServiceProgram {
+                    name: program.clone(),
                     args: args.clone(),
                     env: out.fill(server, &format!("mcp.{name}.env"), env, false, lookup)?,
-                },
+                    global: server.global,
+                    sandbox: server.sandbox,
+                }),
                 McpTransport::Http { url, headers } => Transport::Http {
                     url: url.text.clone(),
                     headers: out.fill(server, &format!("mcp.{name}.headers"), headers, true, lookup)?,
@@ -170,11 +171,9 @@ impl Servers {
         let launcher = Arc::new(host.launcher());
         let connect = |s: &Resolved| {
             let connection = match s.transport.clone() {
-                Transport::Stdio { program, args, env } => Connection::Stdio {
-                    program: Program { name: program, args, env },
-                    launcher: launcher.clone(),
-                    state: Mutex::default(),
-                },
+                Transport::Stdio(program) => {
+                    Connection::Stdio { program, launcher: launcher.clone(), state: Mutex::default() }
+                }
                 Transport::Http { url, headers } => {
                     Connection::Http { http: http::Http::new(url, headers), mirrors: Mutex::default() }
                 }

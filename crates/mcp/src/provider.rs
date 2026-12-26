@@ -2,18 +2,20 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use ader_engine::{CallContext, HostError};
 use ader_tools::{
-    Launcher, Listing, NamespaceInfo, ProjectAccess, Source, ToolEntry, ToolProvider, TruncateField,
+    Launcher, Listing, NamespaceInfo, ProjectAccess, ServiceProgram, Source, ToolEntry, ToolProvider,
+    TruncateField,
 };
 use serde_json::{json, Map, Value};
 
 use crate::http::Http;
 use crate::params::{self, Mirror};
 use crate::rpc::{complete, list_tools, Fail, Limit, Reply};
-use crate::stdio::{Program, Stdio};
+use crate::stdio::Stdio;
 
 /// How long starting a server, or listing its tools, may take. A call of a tool has the time of its script.
 const SETUP_WAIT: Duration = Duration::from_secs(20);
@@ -30,7 +32,7 @@ pub(crate) struct Server {
 
 pub(crate) enum Connection {
     Stdio {
-        program: Program,
+        program: ServiceProgram,
         launcher: Arc<Launcher>,
         state: Mutex<Slot>,
     },
@@ -44,6 +46,8 @@ pub(crate) enum Connection {
 #[derive(Default)]
 pub(crate) struct Slot {
     running: Option<Box<Stdio>>,
+    /// Was still busy when the task was cancelled. It is of no use and only has to end.
+    cancelled: Option<Box<Stdio>>,
     /// The server was found to need `initialize`.
     legacy: bool,
 }
@@ -71,6 +75,7 @@ impl Server {
             return Err(Fail::protocol("it is no program"));
         };
         let mut slot = state.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(slot.cancelled.take());
         let running = slot.running.take().and_then(|s| s.if_usable());
         let mut server = match running {
             Some(server) => server,
@@ -81,7 +86,15 @@ impl Server {
                 server
             }
         };
-        let result = exchange(&mut server)?;
+        let result = match exchange(&mut server) {
+            // The task is over, and the user waits for all its servers to end. This one gets its time with
+            // the others. In a sandbox its changes have to go before anything else happens in the project.
+            Err(Fail::Cancelled) if !server.is_confined() => {
+                slot.cancelled = Some(Box::new(server));
+                return Err(Fail::Cancelled);
+            }
+            result => result?,
+        };
         slot.running = server.settle(limit.ctx)?.map(Box::new);
         Ok(result)
     }
@@ -268,13 +281,31 @@ impl McpProvider {
         })
     }
 
-    /// A program may write whatever `exec` may. What a server says about its tools (`readOnlyHint`) is
-    /// not relied on.
+    /// A program may write whatever `exec` may. One outside the sandbox does what it wants when it wants, like
+    /// a server behind a URL, so taking turns with it would hold up others for nothing. What a server says about
+    /// its tools (`readOnlyHint`) is not relied on.
     fn access(&self, namespace: &[String]) -> ProjectAccess {
         match self.server(namespace).map(|s| &s.connection) {
             Ok(Connection::Http { .. }) => ProjectAccess::None,
+            Ok(Connection::Stdio { program, .. }) if !program.sandbox => ProjectAccess::None,
             _ => ProjectAccess::Write,
         }
+    }
+}
+
+/// Each program is given a moment to end by itself. They get it at the same time.
+impl Drop for McpProvider {
+    fn drop(&mut self) {
+        thread::scope(|scope| {
+            for server in &self.servers {
+                let Connection::Stdio { state, .. } = &server.connection else { continue };
+                let mut slot = state.lock().unwrap_or_else(PoisonError::into_inner);
+                for server in [slot.running.take(), slot.cancelled.take()].into_iter().flatten() {
+                    // Without a thread it ends here and now.
+                    let _ = thread::Builder::new().spawn_scoped(scope, move || drop(server));
+                }
+            }
+        });
     }
 }
 
@@ -283,7 +314,7 @@ impl ToolProvider for McpProvider {
         self.access(&tool.namespace)
     }
 
-    /// The launcher checks `allow.exec` when it starts a server; a URL was checked with the configuration.
+    /// The launcher checks the program when it starts a server; a URL was checked with the configuration.
     fn policy(&self, _tool: &ToolEntry, _args: &Value) -> Result<(), HostError> {
         Ok(())
     }

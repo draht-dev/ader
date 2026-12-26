@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use ader_config::{Config, SandboxBackend};
 use ader_engine::{CallContext, HostError};
 use ader_hooks::Redactor;
-use ader_tools::{Launcher, Service, ServiceError, ToolHost};
+use ader_tools::{Launcher, Service, ServiceError, ServiceProgram, ToolHost};
 use common::*;
 use serde_json::json;
 
@@ -25,8 +25,9 @@ fn far() -> Instant {
 fn start(launcher: &Launcher, env: &[(&str, &str)]) -> Result<Service, HostError> {
     let args = ["-c".to_owned(), "while read -r line; do eval \"$line\"; done".to_owned()];
     let env: Vec<_> = env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+    let program = ServiceProgram { name: "sh".into(), args: args.into(), env, global: false, sandbox: true };
     let cancel = AtomicBool::new(false);
-    launcher.start("sh", &args, &env, &CallContext::new(far(), &cancel))
+    launcher.start(&program, &CallContext::new(far(), &cancel))
 }
 
 /// Sends a shell line and returns the line it prints.
@@ -230,4 +231,25 @@ fn only_allowed_programs_start() {
     let error = start(&h.launcher(), &[]).err().expect("a program outside allow.exec was started");
     assert_eq!(error.fields.get("rule"), Some(&json!("allow.exec")), "{error:?}");
     assert!(Path::new(HELPER).exists());
+}
+
+/// A program outside the sandbox must not start where a repository can have put something for it. If ader's
+/// own directory is there, it does not start at all.
+#[test]
+fn a_program_outside_the_sandbox_never_starts_in_the_project() {
+    let f = Fixture::new();
+    let program =
+        ServiceProgram { name: "sh".into(), args: Vec::new(), env: Vec::new(), global: true, sandbox: false };
+    let cancel = AtomicBool::new(false);
+    let start = |stage: &Path| {
+        let host = host(f.root(), SandboxBackend::Off, |_| ()).with_stage_root(stage.to_owned());
+        host.launcher().start(&program, &CallContext::new(far(), &cancel))
+    };
+    std::os::unix::fs::symlink(f.root(), f.outside().join("link")).unwrap();
+    for inside in [f.root().join("cache"), f.outside().join("link/cache")] {
+        let e = start(&inside).err().unwrap();
+        assert!(e.message.contains("inside the project"), "{e:?}");
+        assert_eq!(fs::read_dir(f.root().join("cache")).unwrap().count(), 0, "nothing is left there");
+    }
+    assert!(start(&f.outside().join("cache")).is_ok());
 }

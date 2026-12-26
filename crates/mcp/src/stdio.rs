@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use ader_engine::CallContext;
-use ader_tools::{Launcher, Service, ServiceError};
+use ader_tools::{Launcher, Service, ServiceError, ServiceProgram};
 use serde_json::{json, Map, Value};
 
 use crate::rpc::{
@@ -13,13 +13,6 @@ use crate::rpc::{
 /// How long a server gets to answer `server/discover`. One that says nothing is spoken to in the
 /// older protocol; an answer that comes late still counts.
 const DISCOVER_WAIT: Duration = Duration::from_secs(5);
-
-/// How to start the program.
-pub(crate) struct Program {
-    pub name: String,
-    pub args: Vec<String>,
-    pub env: Vec<(String, String)>,
-}
 
 /// A running server that has been greeted.
 pub(crate) struct Stdio {
@@ -31,7 +24,12 @@ pub(crate) struct Stdio {
 
 impl Stdio {
     /// Starts the server and settles the protocol. `legacy`: it is known to need `initialize`.
-    pub fn open(program: &Program, launcher: &Launcher, legacy: bool, limit: Limit) -> Result<Self, Fail> {
+    pub fn open(
+        program: &ServiceProgram,
+        launcher: &Launcher,
+        legacy: bool,
+        limit: Limit,
+    ) -> Result<Self, Fail> {
         match Self::start(program, launcher, legacy, limit) {
             // Some old servers end at a request that is not `initialize`.
             Err(Fail::Gone(_)) if !legacy => Self::start(program, launcher, true, limit),
@@ -39,10 +37,14 @@ impl Stdio {
         }
     }
 
-    fn start(program: &Program, launcher: &Launcher, legacy: bool, limit: Limit) -> Result<Self, Fail> {
+    fn start(
+        program: &ServiceProgram,
+        launcher: &Launcher,
+        legacy: bool,
+        limit: Limit,
+    ) -> Result<Self, Fail> {
         limit.check()?;
-        let service =
-            launcher.start(&program.name, &program.args, &program.env, limit.ctx).map_err(Fail::Host)?;
+        let service = launcher.start(program, limit.ctx).map_err(Fail::Host)?;
         let mut server = Self { service, era: Era::Modern, greeting: Greeting::default(), last_id: 0 };
         let mut probe = None;
         if !legacy {
@@ -86,6 +88,11 @@ impl Stdio {
     /// Whether the server had to be greeted with `initialize`.
     pub fn is_legacy(&self) -> bool {
         self.era != Era::Modern
+    }
+
+    /// See [`Service::is_confined`].
+    pub fn is_confined(&self) -> bool {
+        self.service.is_confined()
     }
 
     /// The server, unless it has ended or may see old files.

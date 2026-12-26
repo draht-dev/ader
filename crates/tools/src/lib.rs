@@ -82,7 +82,7 @@ pub use code::{
 pub use late::Listing;
 pub use ranking::{rank_documents, tokenize, tool_search_text, SearchDocument};
 pub use schema::{schema_to_type, schema_work, schema_work_until};
-pub use service::{Launcher, Service, ServiceError, MAX_LINE_BYTES};
+pub use service::{Launcher, Service, ServiceError, ServiceProgram, MAX_LINE_BYTES};
 
 /// How a provider's tool touches the project's files; see [`ToolProvider::project_access`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -241,6 +241,11 @@ impl SandboxRuntime {
         self.landlock_abi_cap = Some(abi);
     }
 
+    /// The directories programs are looked up in.
+    pub fn path_dirs(&self) -> &[PathBuf] {
+        &self.path_dirs
+    }
+
     pub fn is_off(&self) -> bool {
         self.want.is_none()
     }
@@ -400,6 +405,22 @@ impl SandboxRuntime {
                 Err(fail(e))
             }
         }
+    }
+
+    /// An empty directory for a program that must not start in the project.
+    pub fn own_dir(&self) -> Result<OwnDir, HostError> {
+        let (dir, lock) = self.call_dir()?;
+        let own = OwnDir { cwd: dir.join("cwd"), dir, _lock: lock };
+        let made = DirBuilder::new().mode(0o700).create(&own.cwd).and_then(|()| own.cwd.canonicalize());
+        let fail = |why: String| {
+            HostError::new(format!("exec: cannot give the program a directory of its own: {why}"))
+        };
+        let real = made.map_err(|e| fail(e.to_string()))?;
+        // The cache directory can be a link, and a project can hold everything.
+        if real.starts_with(&self.project_root) {
+            return Err(fail(format!("{} is inside the project", real.display())));
+        }
+        Ok(own)
     }
 
     /// Creates the call's private directory, with the job description and the scratch
@@ -643,6 +664,20 @@ pub struct Outcome {
 }
 
 /// One sandboxed call: its private directory (removed on drop) and what to do afterwards.
+/// See [`SandboxRuntime::own_dir`]. Removed when it is dropped.
+pub struct OwnDir {
+    pub cwd: PathBuf,
+    dir: PathBuf,
+    /// As in [`Job`].
+    _lock: File,
+}
+
+impl Drop for OwnDir {
+    fn drop(&mut self) {
+        let _ = remove_tree(&self.dir);
+    }
+}
+
 pub struct Job {
     dir: PathBuf,
     /// Held for the life of the call: a directory whose lock is free belongs to a dead ader

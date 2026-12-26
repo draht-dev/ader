@@ -120,11 +120,7 @@ pub fn policy(
         }
         .into());
     };
-    let Some(path) = &program.path else {
-        return Err(HostError::new(format!(
-            "exec: `{cmd}` was not found on PATH (project-local, relative and empty PATH entries are ignored)"
-        )));
-    };
+    let path = program.path.clone().ok_or_else(|| not_found(&cmd))?;
 
     let cwd = sb.resolve(&cwd_raw, true)?;
     if !cwd.starts_with(sb.root()) {
@@ -145,13 +141,32 @@ pub fn policy(
     let confinement = rt.choose(sb)?;
     Ok(ExecReq {
         cmd,
-        program: path.clone(),
+        program: path,
         args: cmd_args,
         cwd,
         stdin,
         timeout: Duration::from_secs(timeout_s),
         confinement,
     })
+}
+
+/// A request for a program that runs outside the sandbox in `cwd`, whatever `[sandbox]` says.
+pub fn outside(program: &Program, args: Vec<String>, cwd: PathBuf) -> Result<ExecReq, HostError> {
+    Ok(ExecReq {
+        cmd: program.name.clone(),
+        program: program.path.clone().ok_or_else(|| not_found(&program.name))?,
+        args,
+        cwd,
+        stdin: None,
+        timeout: Duration::from_secs(DEFAULT_TIMEOUT_S),
+        confinement: None,
+    })
+}
+
+fn not_found(cmd: &str) -> HostError {
+    HostError::new(format!(
+        "exec: `{cmd}` was not found on PATH (project-local, relative and empty PATH entries are ignored)"
+    ))
 }
 
 /// Holds one program start.

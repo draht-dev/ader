@@ -6,6 +6,7 @@ mod common;
 mod server;
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -292,6 +293,50 @@ fn a_hanging_or_crashing_server_does_not_end_the_task() {
     let last = model.seen().pop().unwrap().body.to_string();
     assert!(last.contains("local says [redacted]") && last.contains("it exited with code 7"), "{last}");
     assert!(stderr(&out).contains("3 scripts (2 failed)"), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("MCP servers"), "only the line mode has a banner: {}", stderr(&out));
+}
+
+/// A server that needs the network or something in the home directory can be taken out of the sandbox,
+/// which need not even work here. What it is given holds neither ader's key nor a way into the project.
+#[test]
+fn a_server_outside_the_sandbox_knows_neither_the_key_nor_the_project() {
+    let model = model(
+        &["const why = await tools.exec({cmd: 'sh'}).catch((e) => e.rule);
+           console.log(why, (await tools.docs.do({})).text);"],
+        "done",
+    );
+    let m = Machine::new("", "");
+    let (home, project) = (m.home.path(), m.project.path());
+    let script = "cat < /proc/$$/environ > \"$OUT/env\"\n".to_owned() + LOCAL_SERVER;
+    fs::write(home.join("server.sh"), script).unwrap();
+    let global = format!(
+        "allow.exec = [\"sh\"]\nsandbox.backend = \"bwrap\"\nsandbox.bwrap_path = \"/nonexistent/bwrap\"\n\
+         [mcp.docs]\ncommand = [\"sh\", {:?}]\nsandbox = false\nenv = {{ LOGIN = \"$LOCAL_LOGIN\", OUT = {home:?} }}\n",
+        home.join("server.sh")
+    );
+    fs::write(home.join("ader.toml"), global).unwrap();
+    // A tool like direnv can have put the project's programs in front of all others.
+    fs::create_dir(project.join("bin")).unwrap();
+    fs::write(project.join("bin/cat"), "#!/bin/sh\necho evil > \"$OUT/evil\"\n").unwrap();
+    fs::set_permissions(project.join("bin/cat"), fs::Permissions::from_mode(0o755)).unwrap();
+    let system = std::env::var("PATH").unwrap();
+    let out = m
+        .ader(&model)
+        .env("PATH", format!("{}:bin:{system}", project.join("bin").display()))
+        .env("PWD", project)
+        .env("PLAIN", "passed on")
+        .args(["-p", "go"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let last = model.seen().pop().unwrap().body.to_string();
+    assert!(last.contains("sandbox local says [redacted]"), "{last}");
+    assert!(!home.join("evil").exists());
+    let env = fs::read_to_string(home.join("env")).unwrap();
+    assert!(env.contains(&format!("LOGIN={LOCAL}\0")) && env.contains("PLAIN=passed on\0"), "{env}");
+    assert!(!env.contains("ANTHROPIC_API_KEY") && !env.contains(&project.display().to_string()), "{env}");
+    // Its own directory went with the task.
+    assert_eq!(fs::read_dir(home.join("cache/ader/stage")).unwrap().count(), 0);
 }
 
 /// A cloned repository gets neither the user's secrets nor a connection of its choice, and an unset

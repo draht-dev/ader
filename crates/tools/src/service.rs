@@ -1,8 +1,13 @@
 //! Programs that stay up between host calls and talk over stdin and stdout, one line per message
 //! (an MCP server). A [`Launcher`] starts them by the rules of `exec`: the program must be in
-//! `allow.exec`, no pattern of `hooks.deny` may match its command line, every start counts for
-//! `budget.exec_max`, and it runs in the same OS sandbox with the same environment. Only the network is
-//! another matter: there is no proxy for it, so in the sandbox it has none.
+//! `allow.exec` unless the user's own file names it ([`ServiceProgram::global`]), no pattern of `hooks.deny`
+//! may match its command line, every start counts for `budget.exec_max`, and it runs in the same OS sandbox
+//! with the same environment. Only the network is another matter: there is no proxy for it, so in the sandbox
+//! it has none.
+//!
+//! The user can take one out of the sandbox ([`ServiceProgram::sandbox`]). It then has the rights of the
+//! user, so nothing below applies to it, and it must not start in the project: programs take code and settings
+//! from the directory they start in.
 //!
 //! What such a program changes in the project is held to the rules of `exec` too, which are applied
 //! when a program has ended. So [`Service::settle`], called after every exchange, ends the program
@@ -17,6 +22,7 @@
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
@@ -26,22 +32,42 @@ use std::time::{Duration, Instant};
 use ader_engine::{CallContext, HostError};
 use ader_hooks::{Redactor, TaskBudgets};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
-use rustix::process::Pid;
+use rustix::process::{kill_process_group, Pid, Signal};
 use serde_json::json;
 
 use crate::deny::Deny;
-use crate::exec::{self, command_for, exited, kill_all, nonblocking, reap, Program};
+use crate::exec::{
+    self, command_for, exited, kill_all, nonblocking, reap, resolve_programs, ExecReq, Program,
+};
 use crate::paths::Sandbox;
-use crate::sandbox::{self, Job, SandboxRuntime};
+use crate::sandbox::{self, Job, OwnDir, SandboxRuntime};
 use crate::stage::Stop;
 
 /// Longest line a program may write.
 pub const MAX_LINE_BYTES: usize = 16 << 20;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
-/// How long a program may take to end by itself once its stdin is closed.
+/// How long a program in a sandbox may take to end by itself once its stdin is closed.
 const EXIT_GRACE: Duration = Duration::from_millis(500);
+/// The same without a sandbox, and how long it may then take to clean up after SIGTERM. Together no longer
+/// than the other: after a cancel the user waits for it.
+const OPEN_EXIT_GRACE: Duration = Duration::from_millis(250);
+const TERM_GRACE: Duration = Duration::from_millis(200);
 /// What is kept of the start and of the end of stderr, for messages.
 const STDERR_BYTES: usize = 2048;
+
+/// What to start.
+#[derive(Clone)]
+pub struct ServiceProgram {
+    /// A bare name, looked up where `exec` looks.
+    pub name: String,
+    pub args: Vec<String>,
+    /// Added to what `exec` gives a program.
+    pub env: Vec<(String, String)>,
+    /// The user's own file names the program, which is permission enough: `allow.exec` is for scripts.
+    pub global: bool,
+    /// `false`: outside the sandbox. Only for a program the user's own file says this of.
+    pub sandbox: bool,
+}
 
 /// Starts programs the way `exec` does, for a provider whose tools talk to a running program.
 /// From [`crate::ToolHost::launcher`].
@@ -58,28 +84,28 @@ pub struct Launcher {
 }
 
 impl Launcher {
-    /// Starts `program` in the project root. `env` is added to what `exec` gives a program. The error
-    /// is the one `exec` would give: a [`ader_hooks::Violation`] for a program that is not in
-    /// `allow.exec` or is denied, a used-up budget or a machine without a working sandbox.
-    pub fn start(
-        &self,
-        program: &str,
-        args: &[String],
-        env: &[(String, String)],
-        ctx: &CallContext<'_>,
-    ) -> Result<Service, HostError> {
-        let request = json!({"cmd": program, "args": args});
-        let req = exec::policy(&self.sb, &self.programs, &self.confinement, &request)?;
-        if !self.confinement.is_off() {
-            self.sb.git.ensure(&self.sb, ctx, program)?;
+    /// Starts `program` in the project root, or outside the sandbox in an empty directory. The error is the
+    /// one `exec` would give: a [`ader_hooks::Violation`] for a program that is not in `allow.exec` or is
+    /// denied, a used-up budget or a machine without a working sandbox.
+    pub fn start(&self, program: &ServiceProgram, ctx: &CallContext<'_>) -> Result<Service, HostError> {
+        let ServiceProgram { name, env, .. } = program;
+        let (req, own_dir) = self.request(program).map_err(|e| HostError {
+            message: e.message.strip_prefix("exec: ").unwrap_or(&e.message).to_owned(),
+            ..e
+        })?;
+        if req.confinement.is_some() {
+            self.sb.git.ensure(&self.sb, ctx, name)?;
         }
         let mut held = exec::budget(&self.budgets.exec, &req)?;
         self.deny.command(&req.cmd, &req.args)?;
         // Read before the mount: a change after it must not be missed.
         let seen = self.changes.load(Ordering::SeqCst);
         let (mut command, job) = command_for(&req, &self.sb, &self.confinement, env, false)?;
+        if let Some(own) = &own_dir {
+            self.hide_project(&mut command, &own.cwd, env);
+        }
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let failed = |e: io::Error| HostError::new(format!("cannot start `{program}`: {e}"));
+        let failed = |e: io::Error| HostError::new(format!("cannot start `{name}`: {e}"));
         let (mut child, keeper) = spawn_kept(command).map_err(failed)?;
         held.spend(1);
         let pid = i32::try_from(child.id()).ok().and_then(Pid::from_raw);
@@ -92,7 +118,7 @@ impl Launcher {
             ))
         })();
         let mut service = Service {
-            name: program.to_owned(),
+            name: name.clone(),
             child,
             pid,
             helped: job.is_some() || self.confinement.starter().is_some(),
@@ -110,9 +136,42 @@ impl Launcher {
             seen,
             over: None,
             _keeper: keeper,
+            _own_dir: own_dir,
         };
         (service.stdin, service.stdout, service.stderr) = pipes.map_err(failed)?;
         Ok(service)
+    }
+
+    fn request(&self, program: &ServiceProgram) -> Result<(ExecReq, Option<OwnDir>), HostError> {
+        let ServiceProgram { name, args, .. } = program;
+        let dirs = self.confinement.path_dirs();
+        let named =
+            program.global.then(|| resolve_programs(std::slice::from_ref(name), dirs, self.sb.root()));
+        if let (Some([found]), false) = (named.as_deref(), program.sandbox) {
+            let own = self.confinement.own_dir()?;
+            return Ok((exec::outside(found, args.clone(), own.cwd.clone())?, Some(own)));
+        }
+        let programs = named.as_deref().unwrap_or(&self.programs);
+        let request = json!({"cmd": name, "args": args});
+        Ok((exec::policy(&self.sb, programs, &self.confinement, &request)?, None))
+    }
+
+    /// Takes the ways into the project out of the environment of ader, which a shell can have set there:
+    /// what a repository holds must not be run outside the sandbox.
+    fn hide_project(&self, command: &mut Command, cwd: &Path, env: &[(String, String)]) {
+        let own = |name: &str| env.iter().any(|(set, _)| set == name);
+        if !own("PATH") {
+            match std::env::join_paths(self.confinement.path_dirs()) {
+                Ok(path) => command.env("PATH", path),
+                Err(_) => command.env_remove("PATH"),
+            };
+        }
+        if !own("PWD") {
+            command.env("PWD", cwd);
+        }
+        if !own("OLDPWD") {
+            command.env_remove("OLDPWD");
+        }
     }
 }
 
@@ -150,7 +209,7 @@ pub struct Service {
     name: String,
     child: Child,
     pid: Option<Pid>,
-    /// `None` when the sandbox is off.
+    /// `None` without a sandbox.
     job: Option<Job>,
     /// A helper started it, and says so in its own way when it could not.
     helped: bool,
@@ -169,6 +228,8 @@ pub struct Service {
     /// Set once the program was ended: its exit status, if there was one.
     over: Option<Option<ExitStatus>>,
     _keeper: mpsc::Sender<()>,
+    /// Goes after the program has ended.
+    _own_dir: Option<OwnDir>,
 }
 
 impl Service {
@@ -240,6 +301,11 @@ impl Service {
         }
     }
 
+    /// Whether a sandbox holds the program.
+    pub fn is_confined(&self) -> bool {
+        self.job.is_some()
+    }
+
     /// Whether the program has not ended by itself.
     pub fn is_running(&mut self) -> bool {
         self.over.is_none() && !self.gone()
@@ -287,22 +353,21 @@ impl Service {
     }
 
     /// Closes stdin, which asks the program to end, gives it a moment and then ends it with
-    /// everything it started. Its exit status, `None` when it could not be had. Done once: after the
-    /// program is reaped its process id can belong to another one.
+    /// everything it started. Without a sandbox it is asked once more, with SIGTERM: there it can have
+    /// something running that only it can end. Its exit status, `None` when it could not be had. Done once:
+    /// after the program is reaped its process id can belong to another one.
     fn end(&mut self) -> Option<ExitStatus> {
         if let Some(status) = self.over {
             return status;
         }
         self.stdin = None;
-        let until = Instant::now() + EXIT_GRACE;
-        while !self.gone() && Instant::now() < until {
-            self.wait(false, until);
-            // What it still says is of no use, and must not fill the memory.
-            if self.drain().is_err() {
-                break;
+        if self.job.is_some() {
+            self.ends_within(EXIT_GRACE);
+        } else if !self.ends_within(OPEN_EXIT_GRACE) {
+            if let Some(pid) = self.pid {
+                let _ = kill_process_group(pid, Signal::TERM);
             }
-            self.pending.clear();
-            self.scanned = 0;
+            self.ends_within(TERM_GRACE);
         }
         let there = !exited(&mut self.child, self.pid);
         kill_all(&mut self.child, self.pid, self.job.as_ref().filter(|_| there));
@@ -310,6 +375,27 @@ impl Service {
         let _ = self.drain();
         self.over = Some(status);
         status
+    }
+
+    /// Waits for the program to end by itself, at most `grace`. Without a sandbox its first process can be a
+    /// runner (`npx`) that goes before the server does, so there the end is when nobody holds its output any
+    /// more.
+    fn ends_within(&mut self, grace: Duration) -> bool {
+        let until = Instant::now() + grace;
+        loop {
+            // What it still says is of no use, and must not fill the memory.
+            let flooded = self.drain().is_err();
+            self.pending.clear();
+            self.scanned = 0;
+            let held = self.job.is_none() && (self.stdout.is_some() || self.stderr.is_some());
+            if self.gone() && !held {
+                return true;
+            }
+            if flooded || Instant::now() >= until {
+                return false;
+            }
+            self.wait(false, until);
+        }
     }
 
     /// Why nothing more comes, with the program's last words.
