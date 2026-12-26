@@ -232,6 +232,76 @@ fn a_server_works_on_the_project_by_the_rules_of_exec() {
     });
 }
 
+/// Under bubblewrap a server is started again once ader changed the project, because it would see old files. That costs
+/// it its state and the task a start, so a call that changed nothing must not do it.
+#[test]
+fn only_what_may_have_changed_the_project_starts_a_server_again() {
+    if !working_backends().contains(&SandboxBackend::Bwrap) {
+        return eprintln!("SKIPPED: only under bubblewrap does a server stay up between calls");
+    }
+    let f = Fixture::new();
+    fs::write(f.root().join("src/b.txt"), "b\n").unwrap();
+    // One forbidden change, and with it nothing of the call is applied.
+    let refused = "echo part > src/part.txt; echo evil > src/HEAD";
+    let on_call = format!(
+        "case \"$line\" in *refused*) {refused}; text tried ;; *change*) echo x >> src/a.txt; text x ;;
+         *) n=$((n+1)); text \"$n\" ;; esac"
+    );
+    fs::write(f.root().join("server.sh"), modern(&on_call)).unwrap();
+    let host = |more: &str| {
+        let servers =
+            "[mcp.docs]\ncommand = [\"sh\", \"server.sh\"]\n[mcp.other]\ncommand = [\"sh\", \"server.sh\"]\n";
+        let rules = "allow.exec = [\"sh\"]\nhooks.deny = [\"sh -c denied*\", \"**/.env*\"]\n";
+        with_files(&f, SandboxBackend::Bwrap, &format!("{rules}{more}{servers}"), "")
+    };
+    let sh = |script: &str| json!({"cmd": "sh", "args": ["-c", script]});
+
+    // Both servers, the refused program and the one that fails are all the starts there are.
+    let h = host("budget.exec_max = 4\n");
+    assert_eq!(text(&h).as_deref(), Ok("1"));
+    let nothing_changed = [
+        ("protected", "fs.write", json!({"path": ".git/config", "content": "x"})),
+        ("hooks.deny", "fs.write", json!({"path": "src/.env", "content": "x"})),
+        ("hooks.deny", "exec", sh("denied")),
+        ("allow.exec", "exec", json!({"cmd": "cat"})),
+        ("", "fs.remove", json!({"path": "src/missing"})),
+        ("", "fs.remove", json!({"path": "src"})),
+        ("", "fs.rename", json!({"from": "src/missing", "to": "src/new/name"})),
+        // Into itself: it fails after a directory was made for it, which is removed again.
+        ("", "fs.rename", json!({"from": "src", "to": "src/new/name"})),
+        ("protected", "exec", sh(refused)),
+        ("protected", "other.do", json!({"how": "refused"})),
+        ("exit", "exec", sh("exit 3")),
+        ("budget.exec_max", "exec", sh("exit 0")),
+    ];
+    let mut kept = Vec::new();
+    for (at, (why, tool, args)) in nothing_changed.iter().enumerate() {
+        match call_tool(&h, tool, args.clone()) {
+            Ok(result) => assert_eq!((*why, &result["code"]), ("exit", &json!(3)), "{tool} {args}"),
+            Err(e) => assert_eq!(rule(&e), *why, "{tool} {args}: {e:?}"),
+        }
+        kept.push((*tool, args, text(&h).as_ref() == Ok(&(at + 2).to_string())));
+    }
+    assert!(!f.root().join("src/part.txt").exists() && !f.root().join("src/new").exists());
+    assert!(kept.iter().all(|(.., kept)| *kept), "started again after what is `false` here: {kept:#?}");
+
+    let h = host("");
+    assert_eq!(text(&h).as_deref(), Ok("1"));
+    let changes = [
+        ("fs.write", json!({"path": "src/new.txt", "content": "x"})),
+        ("fs.rename", json!({"from": "src/new.txt", "to": "src/moved/new.txt"})),
+        ("fs.remove", json!({"path": "src/moved/new.txt"})),
+        ("exec", sh("echo x >> src/b.txt")),
+        ("other.do", json!({"how": "change"})),
+    ];
+    let mut fresh = Vec::new();
+    for (tool, args) in &changes {
+        call_tool(&h, tool, args.clone()).unwrap();
+        fresh.push((*tool, args, text(&h).as_deref() == Ok("1")));
+    }
+    assert!(fresh.iter().all(|(.., fresh)| *fresh), "saw old files after what is `false` here: {fresh:#?}");
+}
+
 /// The other half of the locking contract: a program may write, so its calls take turns with others.
 #[test]
 fn a_call_waits_for_the_project_lock() {

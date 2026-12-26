@@ -1,5 +1,6 @@
 //! `fs.*` host functions. Each is split into policy, budget and body for the pipeline.
 
+use std::cell::Cell;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -568,7 +569,8 @@ pub fn rename_policy(sb: &Sandbox, args: &Value) -> Result<RenameReq, HostError>
     Ok(RenameReq { shown: format!("{} -> {}", sb.display(&from), sb.display(&to)), from, to })
 }
 
-pub fn rename_body(sb: &Sandbox, req: RenameReq) -> Result<Value, HostError> {
+/// Sets `changed` unless it failed and left nothing behind.
+pub fn rename_body(sb: &Sandbox, req: RenameReq, changed: &Cell<bool>) -> Result<Value, HostError> {
     let fail = |e| io_error("fs.rename", &format!("cannot rename {}", req.shown), e);
     let source = fs::symlink_metadata(&req.from).map_err(|e| {
         io_error("fs.rename", &format!("cannot access source `{}`", sb.display(&req.from)), e)
@@ -576,13 +578,13 @@ pub fn rename_body(sb: &Sandbox, req: RenameReq) -> Result<Value, HostError> {
     if is_special(&source) {
         return Err(not_regular("fs.rename", &req.shown));
     }
-    rename_with_parents(&req.from, &req.to).map_err(fail)?;
+    rename_with_parents(&req.from, &req.to, changed).map_err(fail)?;
     sb.git.renamed(&req.from, &req.to);
     Ok(json!({ "renamed": true }))
 }
 
 /// On failure remove only empty directories that this call actually created.
-fn rename_with_parents(from: &Path, to: &Path) -> io::Result<()> {
+fn rename_with_parents(from: &Path, to: &Path, changed: &Cell<bool>) -> io::Result<()> {
     let mut missing = Vec::new();
     for dir in to.ancestors().skip(1) {
         if dir.try_exists()? {
@@ -591,6 +593,7 @@ fn rename_with_parents(from: &Path, to: &Path) -> io::Result<()> {
         missing.push(dir);
     }
     let mut created = Vec::new();
+    changed.set(true);
     let result = (|| {
         for dir in missing.into_iter().rev() {
             fs::create_dir(dir)?;
@@ -604,6 +607,7 @@ fn rename_with_parents(from: &Path, to: &Path) -> io::Result<()> {
                 io::Error::other(format!("{error}. Cannot remove new directory `{}`: {e}", dir.display()))
             })?;
         }
+        changed.set(false);
     }
     result
 }

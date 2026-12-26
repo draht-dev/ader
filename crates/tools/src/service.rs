@@ -354,7 +354,9 @@ impl Service {
             }
         };
         let done = job.finish(true, status.and_then(|s| s.code()), &self.err_head, &alive);
-        self.changes.fetch_add(1, Ordering::SeqCst);
+        if job.changed_project() {
+            self.changes.fetch_add(1, Ordering::SeqCst);
+        }
         done.map(|_| None).map_err(label)
     }
 
