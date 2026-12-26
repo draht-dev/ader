@@ -145,7 +145,7 @@ proxy variables, regardless of case.
 
 Every configured provider credential, including inactive keys, must be at least
 16 bytes after trimming. Blank values count as unset. A credential equal to all
-or part of a [reserved protocol word](../crates/credentials/src/lib.rs) is refused.
+or part of a [reserved protocol word](protocol-words.md) is refused.
 ader masks known values with `[redacted]` in model request bodies, tool results,
 session and audit data, temporary output spills, events and normal CLI output. This includes
 keys split across streaming text chunks. When signed or opaque response data

@@ -79,7 +79,7 @@ directory on your `PATH`. See [releases](docs/release.md) for targets and prereq
 Select a model with `--model provider/id` or `model.use`. The default is
 `anthropic/claude-haiku-5-5`. Set credentials and endpoints outside the project,
 in the environment. Every configured provider key must be at least 16 bytes
-and cannot be all or part of a [reserved protocol word](crates/credentials/src/lib.rs).
+and cannot be all or part of a [reserved protocol word](docs/protocol-words.md).
 Unset unused credentials. See [credential handling](docs/security.md#credentials-and-redaction)
 for redaction limits and the Linux pipe option.
 
@@ -91,8 +91,9 @@ for redaction limits and the Linux pipe option.
 | `openai-compat/<model>` | `OPENAI_COMPAT_API_KEY` (optional) | `OPENAI_COMPAT_BASE_URL` (required) |
 
 For a local Chat Completions server, use `openai-compat`. It never uses
-`OPENAI_API_KEY`. The server should support streaming, tool calls and usage
-reporting. Without usable token counts ader stops further work.
+`OPENAI_API_KEY`. If you use a proxy, add the local host to
+[`NO_PROXY`](docs/providers.md#proxies). The server should support streaming,
+tool calls and usage reporting. Without usable token counts ader stops further work.
 
 ```sh
 OPENAI_COMPAT_BASE_URL=http://127.0.0.1:8080/v1 \
@@ -104,7 +105,7 @@ costs and the checks before tool calls run.
 
 `model.use` and `--model` also take a role such as `implement`: a chain of models
 from `.draht/router.json`. If the first gives no answer, the next one takes over.
-Every request, with or without a role, is logged with its cost in `.ader/costs.jsonl`.
+By default, ader logs each request's cost in `.ader/costs.jsonl`, with or without a role.
 See [roles, fallback and the cost log](docs/router.md).
 
 ## Modes
@@ -117,7 +118,8 @@ See [roles, fallback and the cost log](docs/router.md).
 | `ader` | On a terminal: a line mode. The prompts share one conversation, and Ctrl+C stops only the running task. See [line mode](docs/repl.md). |
 
 Progress and diagnostics go to stderr. Use `-C <dir>` to choose a project,
-`--effort` for reasoning effort and `--no-session` to skip the conversation log.
+`--effort` for reasoning effort and `--no-session` to skip both the conversation
+and cost logs. The [tool audit log](docs/security.md#local-files) is separate.
 See the [event and RPC reference](docs/events.md) for schemas and exit codes.
 
 `AGENTS.md` in the project root and the project's skills (`.agents/skills`,
