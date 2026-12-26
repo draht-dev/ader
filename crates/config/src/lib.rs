@@ -693,6 +693,14 @@ impl Source<'_> {
                     format!("path {entry:?} must not be blank or contain \"\\\" or NUL"),
                 ));
             }
+            // Only the star: `[id]` and `(group)` are common folder names.
+            if entry.contains('*') {
+                return Err(self.error(
+                    span,
+                    Some(field),
+                    format!("`{field}` takes paths, not patterns; `.` is the whole project"),
+                ));
+            }
             let mut parts = Vec::new();
             for component in Path::new(entry).components() {
                 match component {
