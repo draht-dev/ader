@@ -107,8 +107,8 @@ fn of_event(event: &Event) -> Value {
                 "error": error,
             }),
         ),
-        Event::BudgetExceeded { used, limit } => {
-            line("budget_exceeded", json!({"used": used, "limit": limit}))
+        Event::BudgetExceeded { rule, used, limit } => {
+            line("budget_exceeded", json!({"rule": rule, "used": used, "limit": limit}))
         }
         Event::SessionError(message) => line("warning", json!({"message": message})),
     }

@@ -5,6 +5,7 @@
 mod agent;
 mod prompt;
 mod session;
+mod task_budget;
 
 pub use agent::{Agent, Event, Exit, Report, Task};
 pub use prompt::{tool_description, Prefix, CODEMODE, HINT, SYSTEM, TOOL_NAME};

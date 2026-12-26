@@ -15,8 +15,8 @@ use ader_engine::{
     DEFAULT_MAX_PENDING_REPLY_BYTES, DEFAULT_MAX_REPLY_BYTES,
 };
 use ader_hooks::{
-    env_credentials, env_secrets, now_rfc3339, state_dir, BudgetState, HostCall, Redactor, StreamMasker,
-    TokenBudget,
+    env_credentials, env_secrets, now_rfc3339, state_dir, BudgetState, BudgetUse, HostCall, Redactor,
+    StreamMasker, TokenBudget,
 };
 use ader_llm::{
     Billing, LlmError, Message, Provider, Request, Response, StopReason, StreamEvent, SystemBlock, Tool,
@@ -27,6 +27,7 @@ use serde_json::{json, Value};
 
 use crate::prompt::{Prefix, TOOL_NAME};
 use crate::session::Session;
+use crate::task_budget::{Hints, TaskClock, TASK_MIN, TOKENS};
 
 const SCRIPT_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 const SCRIPT_OUTPUT_BYTES: usize = 40 * 1024;
@@ -96,7 +97,10 @@ pub enum Event {
         cache_hit_rate: Option<f64>,
         cost_usd: Option<f64>,
     },
+    /// A budget of the whole task is used up and the task ends.
     BudgetExceeded {
+        /// `budget.tokens` (counted in tokens) or `budget.task_min` (in whole minutes).
+        rule: &'static str,
         used: u64,
         limit: u64,
     },
@@ -175,6 +179,8 @@ struct Stats {
     scripts: u32,
     scripts_failed: u32,
     audit_warned: bool,
+    /// The budget that ended the task.
+    exceeded: Option<&'static str>,
 }
 
 impl Stats {
@@ -191,7 +197,14 @@ impl Stats {
             scripts: 0,
             scripts_failed: 0,
             audit_warned: false,
+            exceeded: None,
         }
+    }
+
+    /// Reports the budget that ends the task.
+    fn exceed(&mut self, on_event: &mut dyn FnMut(Event), rule: &'static str, used: u64, limit: u64) {
+        self.exceeded = Some(rule);
+        on_event(Event::BudgetExceeded { rule, used, limit });
     }
 }
 
@@ -541,15 +554,31 @@ impl Agent {
                     "script_s": task.config.budget.script_s,
                     "tokens": task.config.budget.tokens,
                     "declaration_tokens": task.config.budget.declaration_tokens,
+                    "read_mb": task.config.budget.read_mb,
+                    "write_mb": task.config.budget.write_mb,
+                    "exec_max": task.config.budget.exec_max,
+                    "task_min": task.config.budget.task_time.map(|t| t.as_secs() / 60),
+                    "deny": task.config.hooks.deny.iter().map(ToString::to_string).collect::<Vec<_>>(),
                     "hint": task.config.hooks.hint,
                 },
             }),
         );
 
         let mut stats = Stats::new();
+        let clock = TaskClock::new(started, task.config.budget.task_time);
         let finish = match catalog_error {
             Some(e) => Finish::error(String::new(), format!("cannot use the tool catalog: {e}")),
-            None => self.drive(task, &prefix, &catalog, &model, cancel, on_event, &mut session, &mut stats),
+            None => self.drive(
+                task,
+                &prefix,
+                &catalog,
+                &model,
+                cancel,
+                &clock,
+                on_event,
+                &mut session,
+                &mut stats,
+            ),
         };
 
         let finish = Finish {
@@ -576,7 +605,8 @@ impl Agent {
                 "cost_unknown_calls": stats.cost_unknown_calls,
                 "unmetered_calls": stats.unmetered_calls,
                 "tokens_used": used,
-                "budget_exceeded": used > task.config.budget.tokens,
+                "budget_exceeded": used > task.config.budget.tokens || stats.exceeded.is_some(),
+                "budget_rule": stats.exceeded,
                 "scripts": stats.scripts,
                 "scripts_failed": stats.scripts_failed,
                 "cache_hit_rate": hit_rate,
@@ -606,6 +636,7 @@ impl Agent {
         catalog: &Arc<SanitizedCatalog>,
         model: &str,
         cancel: &AtomicBool,
+        clock: &TaskClock,
         on_event: &mut dyn FnMut(Event),
         session: &mut Session,
         stats: &mut Stats,
@@ -657,10 +688,15 @@ impl Agent {
         let mut history = vec![Message::User { text: task.prompt.to_owned(), cache: false }];
         log(session, on_event, json!({"type": "user", "time": now_rfc3339(), "text": task.prompt}));
         let mut previous_last: Option<usize> = None;
+        let mut hints = Hints::default();
+        let mut last_text = String::new();
 
         loop {
             if cancel.load(Ordering::Relaxed) {
                 return Finish::cancelled();
+            }
+            if clock.expired() {
+                return out_of_time(clock, stats, 0, &last_text, on_event);
             }
             let request = Request {
                 model: model.to_owned(),
@@ -680,16 +716,27 @@ impl Agent {
                 Ok(outbound) => outbound,
                 Err(message) => return Finish::error(String::new(), message),
             };
-            let sent = self.provider.send(&outbound, cancel, &mut |event| {
-                if let StreamEvent::TextDelta(text) = event {
-                    let safe = masker.push(text);
-                    if !safe.is_empty() {
-                        on_event(Event::TextDelta(safe));
+            let mut streamed = String::new();
+            let sent = clock.watch(cancel, |stop| {
+                self.provider.send(&outbound, stop, &mut |event| {
+                    if let StreamEvent::TextDelta(text) = event {
+                        let safe = masker.push(text);
+                        if !safe.is_empty() {
+                            streamed.push_str(&safe);
+                            on_event(Event::TextDelta(safe));
+                        }
                     }
-                }
+                })
             });
+            let sent = match sent {
+                Ok(sent) => sent,
+                Err(e) => {
+                    return Finish::error(last_text, format!("cannot watch the task's time limit: {e}"))
+                }
+            };
             let tail = masker.finish();
             if !tail.is_empty() {
+                streamed.push_str(&tail);
                 on_event(Event::TextDelta(tail));
             }
             let response = match sent {
@@ -708,7 +755,7 @@ impl Agent {
                     // A retryable failure that used up the budget was one attempt of several: the
                     // budget, not the error, is why the task stops.
                     if over_budget && e.is_retryable() {
-                        on_event(Event::BudgetExceeded { used: budget.used(), limit: budget.limit() });
+                        stats.exceed(on_event, TOKENS, budget.used(), budget.limit());
                         return Finish {
                             exit: Exit::BudgetExceeded,
                             final_text: format!(
@@ -720,6 +767,10 @@ impl Agent {
                         };
                     }
                     let mut finish = match e.kind() {
+                        LlmError::Cancelled if !cancel.load(Ordering::Relaxed) && clock.expired() => {
+                            let text = if streamed.is_empty() { &last_text } else { &streamed };
+                            return out_of_time(clock, stats, 0, text, on_event);
+                        }
                         LlmError::Cancelled => return Finish::cancelled(),
                         LlmError::ToolInput(detail) => Finish::error(
                             String::new(),
@@ -825,7 +876,7 @@ impl Agent {
                 return unknown_usage(&budget);
             }
             if exceeded && !final_answer {
-                on_event(Event::BudgetExceeded { used: budget.used(), limit: budget.limit() });
+                stats.exceed(on_event, TOKENS, budget.used(), budget.limit());
                 return Finish {
                     exit: Exit::BudgetExceeded,
                     final_text: budget_text(&budget, stats, &response, true),
@@ -843,11 +894,15 @@ impl Agent {
                 // another tool's name) may be what the others depend on, so they do not run either.
                 let schema = &prefix.tool.input_schema;
                 let sibling_refused = response.tool_uses.iter().any(|t| refusal_of(t, schema).is_some());
-                for tool_use in &response.tool_uses {
+                for (done, tool_use) in response.tool_uses.iter().enumerate() {
                     if cancel.load(Ordering::Relaxed) {
                         return Finish::cancelled();
                     }
-                    let result = self.run_tool_use(
+                    if clock.expired() {
+                        let not_run = response.tool_uses.len() - done;
+                        return out_of_time(clock, stats, not_run, &response.text, on_event);
+                    }
+                    let mut result = self.run_tool_use(
                         tool_use,
                         schema,
                         sibling_refused,
@@ -857,8 +912,11 @@ impl Agent {
                         &mut store,
                         stats,
                         cancel,
+                        clock,
                         on_event,
                     );
+                    let tokens = BudgetUse { rule: TOKENS, used: budget.used(), limit: budget.limit() };
+                    result.content.push_str(&hints.due(tokens, host.budget_usage(), clock));
                     // The log is opened on the first call, so this is the earliest point to know.
                     if !stats.audit_warned {
                         if let Some(reason) = host.audit_error() {
@@ -890,6 +948,7 @@ impl Agent {
                         cache: false,
                     });
                 }
+                last_text = response.text;
                 continue;
             }
 
@@ -950,6 +1009,7 @@ impl Agent {
         store: &mut Store,
         stats: &mut Stats,
         cancel: &AtomicBool,
+        clock: &TaskClock,
         on_event: &mut dyn FnMut(Event),
     ) -> ToolRun {
         stats.scripts += 1;
@@ -987,6 +1047,7 @@ impl Agent {
                 limits.spill_dir_fd = None;
             }
         }
+        limits.time = clock.script_time(Duration::from_secs(task.config.budget.script_s));
         let mut outcome = self.engine.run(code, host.clone(), limits, store, cancel);
         // The engine counts what it wrote; the file itself could have been changed by the script.
         if let Some(cut) = &mut outcome.truncated {
@@ -1002,7 +1063,9 @@ impl Agent {
             on_event(Event::EventsTruncated { index, last_seq: last_seq.unwrap_or(serde_json::Value::Null) });
             on_event(Event::HostCallsDropped { index, count: dropped });
         }
-        name_time_limit(&mut outcome, task.config.budget.script_s);
+        if !clock.name_limit(&mut outcome) {
+            name_time_limit(&mut outcome, task.config.budget.script_s);
+        }
         if !outcome.ok {
             stats.scripts_failed += 1;
         }
@@ -1168,6 +1231,34 @@ fn budget_text(budget: &TokenBudget, stats: &Stats, last: &Response, metered: bo
             stats.turns
         )
     };
+    add_state(&mut text, stats, last.tool_uses.len(), &last.text);
+    text
+}
+
+/// `budget.task_min` is used up: ends the task like the token budget does.
+fn out_of_time(
+    clock: &TaskClock,
+    stats: &mut Stats,
+    not_run: usize,
+    last_text: &str,
+    on_event: &mut dyn FnMut(Event),
+) -> Finish {
+    let (used, limit) = clock.minutes();
+    stats.exceed(on_event, TASK_MIN, used, limit);
+    let mut text = format!(
+        "The time budget of {limit} min was used up after {} turns, so the task was stopped.",
+        stats.turns
+    );
+    add_state(&mut text, stats, not_run, last_text);
+    Finish {
+        exit: Exit::BudgetExceeded,
+        final_text: text,
+        error: Some(format!("time budget of {limit} min used up ({TASK_MIN})")),
+    }
+}
+
+/// What a task that a budget stopped leaves behind, and the last the model said.
+fn add_state(text: &mut String, stats: &Stats, not_run: usize, last_text: &str) {
     if stats.scripts == 0 {
         text.push_str(" No script had run yet, so the project is unchanged.");
     } else {
@@ -1176,15 +1267,14 @@ fn budget_text(budget: &TokenBudget, stats: &Stats, last: &Response, metered: bo
             stats.scripts, stats.scripts_failed
         ));
     }
-    if !last.tool_uses.is_empty() {
-        text.push_str(&format!(" {} script(s) the model asked for last were not run.", last.tool_uses.len()));
+    if not_run > 0 {
+        text.push_str(&format!(" {not_run} script(s) the model asked for last were not run."));
     }
     text.push_str(" The work is probably unfinished; check the project before relying on it.");
-    if !last.text.is_empty() {
+    if !last_text.is_empty() {
         text.push_str("\n\nLast text from the model:\n");
-        text.push_str(&last.text);
+        text.push_str(last_text);
     }
-    text
 }
 
 fn add(total: &mut Usage, more: &Usage) {

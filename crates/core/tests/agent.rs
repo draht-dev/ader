@@ -563,7 +563,7 @@ fn token_budget_stops_the_task_without_further_calls_or_scripts() {
     assert_eq!(run.requests.len(), 2, "no model call after the budget is used up");
     assert_eq!(run.report.scripts, 1, "the second response's script must not run");
     assert!(!h.path().join("late.txt").exists());
-    assert!(run.events.contains(&Event::BudgetExceeded { used: 220, limit: 150 }));
+    assert!(run.events.contains(&Event::BudgetExceeded { rule: "budget.tokens", used: 220, limit: 150 }));
     let text = &run.report.final_text;
     assert!(text.contains("budget of 150 tokens") && text.contains("after 2 turns"), "{text}");
     assert!(text.contains("1 scripts ran"), "{text}");
