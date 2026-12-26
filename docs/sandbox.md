@@ -290,9 +290,10 @@ ader helps to find a missing entry. When a program cannot start because it, or t
 line, is where programs cannot read, the error says which path that is. Under bubblewrap the links on the way
 there have to be listed too, so the error names the first one that is missing.
 
-When `cargo`, `go` or `mvn` ends with an error and `~/.cargo/registry`, `~/go/pkg/mod` or
-`~/.m2/repository` exists but is not listed, the result has a `sandbox_hint`. It says no more about the home
-directory than that.
+When `cargo`, `go` or `mvn` ends with an error, its output says that it could not get a dependency, and
+`~/.cargo/registry`, `~/go/pkg/mod` or `~/.m2/repository` exists but is not listed, the result has a
+`sandbox_hint`. It says no more about the home directory than that. ader looks for a few phrases of these
+programs in the first `hooks.truncate_kb` of the output; those of Maven are from its documentation.
 
 Tried by hand on NixOS with both backends: cargo with the real package cache, cargo through rustup, npx, npm and
 a global npm package, a Python and a tool of uv, `go test` with a module cache.

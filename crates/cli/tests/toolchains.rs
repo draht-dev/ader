@@ -333,27 +333,58 @@ fn a_link_that_is_missing_on_the_way_to_a_program_is_named() {
     });
 }
 
+/// What a package manager prints when it cannot get a dependency, one line for each way it says so: the
+/// program, where it prints and the line. Those of cargo 1.99 and go 1.26 were seen, those of Maven are
+/// from its documentation.
+const NOT_FETCHED: [(&str, u8, &str); 11] = [
+    ("cargo", 2, "error: no matching package named `itoa` found"),
+    ("cargo", 2, "  unable to update registry `crates-io`"),
+    ("cargo", 2, "error: failed to download `itoa v1.0.0`"),
+    ("cargo", 2, "  network failure seems to have happened"),
+    ("cargo", 2, "  can't checkout from 'https://github.com/dtolnay/itoa': you are in the offline mode (--offline)"),
+    ("go", 2, "go: example.com/dep@v1.0.0: Get \"https://proxy.golang.org/example.com/dep/@v/v1.0.0.mod\": dial tcp"),
+    ("go", 2, "a_test.go:3:20: example.com/dep@v1.0.0: module lookup disabled by GOPROXY=off"),
+    ("go", 2, "unrecognized import path \"example.com/dep\": https fetch: Get \"https://example.com/dep?go-get=1\""),
+    ("mvn", 1, "[ERROR] Failed to execute goal on project app: Could not resolve dependencies for project a:app:jar:1"),
+    ("mvn", 1, "[ERROR] Plugin org.example:plugin:3.0 or one of its dependencies could not be resolved"),
+    ("mvn", 1, "[FATAL] Non-resolvable parent POM for a:app:1: Could not transfer artifact"),
+];
+
+/// What they print when something else went wrong.
+const OTHER_FAILURES: [(&str, u8, &str); 6] = [
+    ("cargo", 2, "warning: spurious network error (3 tries remaining): [6] Could not resolve hostname"),
+    ("cargo", 1, "test t ... FAILED\n\nassertion `left == right` failed\ntest result: FAILED. 0 passed; 1 failed"),
+    ("cargo", 2, "error[E0308]: mismatched types\nerror: could not compile `app` (lib) due to 1 previous error"),
+    ("go", 1, "--- FAIL: TestTwo (0.00s)\n    a_test.go:5: wrong\nFAIL\nFAIL\tapp\t0.006s"),
+    ("go", 2, "a_test.go:3:20: missing go.sum entry for module providing package example.com/dep"),
+    ("mvn", 1, "[ERROR] Failed to execute goal surefire:test (default-test) on project app: There are test failures."),
+];
+
 /// The real binary, because it reads `HOME` from its environment.
 #[test]
-fn a_package_manager_that_fails_without_its_cache_gets_a_hint() {
+fn a_package_manager_that_cannot_get_a_dependency_gets_a_hint() {
     each_backend(|backend| {
         let m = Machine::new();
         for tool in ["cargo", "go", "mvn", "npm"] {
-            m.script(&format!("bin/{tool}"), "#!/bin/sh\nexit \"$1\"\n");
+            m.script(&format!("bin/{tool}"), "#!/bin/sh\nprintf '%s\\n' \"$3\" >&\"$2\"\nexit \"$1\"\n");
         }
         fs::create_dir_all(m.at("home/go/pkg/mod")).unwrap();
         fs::write(m.at("project/ader.toml"), "[allow]\nexec = [\"cargo\", \"go\", \"mvn\", \"npm\"]\n")
             .unwrap();
-        let hints = |keys: &str| -> Value {
+        // The hint for each call, which prints one line and ends with `exit`.
+        let hints = |keys: &str, exit: u8, calls: &[(&str, u8, &str)]| -> Vec<Value> {
             let bwrap = common::bwrap_path().map_or(String::new(), |p| format!("bwrap_path = {p:?}\n"));
             let backend = format!("{backend:?}").to_lowercase();
             let global = format!("[sandbox]\nbackend = \"{backend}\"\n{bwrap}{keys}\n");
             fs::write(m.at("config/ader.toml"), global).unwrap();
-            let script = "const out = {}; \
-                 for (const [cmd, code] of [['cargo', '1'], ['cargo', '0'], ['go', '1'], ['mvn', '1'], ['npm', '1']]) \
-                 out[cmd + code] = (await tools.exec({ cmd, args: [code] })).sandbox_hint ?? null; \
-                 await tools.fs.write({ path: 'out.json', content: JSON.stringify(out) })";
-            let out = task::run(&m.at("project"), &m.at("config"), &[script], |c| {
+            let script = format!(
+                "const out = []; \
+                 for (const [cmd, to, line] of {}) \
+                 out.push((await tools.exec({{ cmd, args: ['{exit}', String(to), line] }})).sandbox_hint ?? null); \
+                 await tools.fs.write({{ path: 'out.json', content: JSON.stringify(out) }})",
+                json!(calls)
+            );
+            let out = task::run(&m.at("project"), &m.at("config"), &[&script], |c| {
                 c.env("HOME", m.at("home")).env("PATH", m.search());
             });
             assert_eq!(out.status.code(), Some(0), "{out:?}");
@@ -361,21 +392,29 @@ fn a_package_manager_that_fails_without_its_cache_gets_a_hint() {
                 fs::read_to_string(m.at("project/out.json")).unwrap_or_else(|e| panic!("{e}: {out:?}"));
             serde_json::from_str(&text).unwrap()
         };
+        let none = |calls: &[(&str, u8, &str)]| vec![Value::Null; calls.len()];
 
-        let found = hints("");
-        for (call, cache) in [("cargo1", "~/.cargo/registry"), ("go1", "~/go/pkg/mod")] {
-            let hint = found[call].as_str().unwrap_or_else(|| panic!("no hint for {call}: {found}"));
+        // There is no such cache.
+        assert_eq!(hints("", 1, &NOT_FETCHED[8..]), none(&NOT_FETCHED[8..]));
+        fs::create_dir_all(m.at("home/.m2/repository")).unwrap();
+        for ((cmd, _, line), hint) in NOT_FETCHED.iter().zip(hints("", 1, &NOT_FETCHED)) {
+            let hint = hint.as_str().unwrap_or_else(|| panic!("no hint for {line}"));
+            let cache = match *cmd {
+                "cargo" => "~/.cargo/registry",
+                "go" => "~/go/pkg/mod",
+                _ => "~/.m2/repository",
+            };
             for part in [cache, "sandbox.read", "sandbox.env"] {
                 assert!(hint.contains(part), "{hint}");
             }
             assert!(!hint.contains(m.at("home").to_str().unwrap()), "{hint}");
         }
-        // It worked; there is no such cache; there is no entry for this program.
-        for call in ["cargo0", "mvn1", "npm1"] {
-            assert_eq!(found[call], Value::Null, "{call}: {found}");
-        }
-        let granted = hints("read = [\"~/.cargo/registry\", \"~/go/pkg\"]");
-        assert_eq!((&granted["cargo1"], &granted["go1"]), (&Value::Null, &Value::Null), "{granted}");
+        // Everyday work; it worked in the end; there is no entry for this program; the cache is listed.
+        assert_eq!(hints("", 1, &OTHER_FAILURES), none(&OTHER_FAILURES));
+        assert_eq!(hints("", 0, &NOT_FETCHED), none(&NOT_FETCHED));
+        assert_eq!(hints("", 1, &[("npm", 2, NOT_FETCHED[0].2)]), [Value::Null]);
+        let listed = "read = [\"~/.cargo/registry\", \"~/go/pkg\", \"~/.m2/repository\"]";
+        assert_eq!(hints(listed, 1, &NOT_FETCHED), none(&NOT_FETCHED));
     });
 }
 

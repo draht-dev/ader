@@ -365,7 +365,7 @@ pub fn body(
         outcome = job.finish(ended_normally, status.code(), &err.head, &alive)?;
         timed_out |= outcome.timed_out;
         if status.code() != Some(0) && !timed_out {
-            let missing = env.sandbox.toolchains.missing_cache(env.sb, &req.cmd);
+            let missing = env.sandbox.toolchains.missing_cache(env.sb, &req.cmd, [&out.head, &err.head]);
             let hints: Vec<String> = outcome.hint.take().into_iter().chain(missing).collect();
             outcome.hint = (!hints.is_empty()).then(|| hints.join(" "));
         }

@@ -12,9 +12,31 @@ use ader_sandbox::{Backend, SYSTEM_READ};
 
 use crate::paths::{git_lookup, Sandbox};
 
-/// Package caches a program needs to work without a network, below the home directory.
-const CACHES: [(&str, &str); 3] =
-    [("cargo", ".cargo/registry"), ("go", "go/pkg/mod"), ("mvn", ".m2/repository")];
+/// Package managers that need their cache to work without a network: the cache below the home directory,
+/// and what they print when they cannot get a dependency.
+const CACHES: [(&str, &str, &[&str]); 3] = [
+    (
+        "cargo",
+        ".cargo/registry",
+        &[
+            "no matching package named",
+            "update registry `",
+            "error: failed to download",
+            "network failure seems to have happened",
+            "you are in the offline mode (--offline)",
+        ],
+    ),
+    ("go", "go/pkg/mod", &["/@v/", "module lookup disabled by GOPROXY=off", "unrecognized import path"]),
+    (
+        "mvn",
+        ".m2/repository",
+        &[
+            "Could not resolve dependencies for project",
+            "one of its dependencies could not be resolved",
+            "Non-resolvable parent POM",
+        ],
+    ),
+];
 
 /// The longest `#!` line Linux reads.
 const SHEBANG_BYTES: u64 = 256;
@@ -109,10 +131,13 @@ impl Toolchains {
         ))
     }
 
-    /// For a program that ended with an error: the package cache it could not see. Says no more about the
-    /// home directory than that this one path exists.
-    pub fn missing_cache(&self, sb: &Sandbox, cmd: &str) -> Option<String> {
-        let (_, cache) = CACHES.iter().find(|(name, _)| *name == cmd)?;
+    /// For a program that ended with an error: the package cache it could not see, if its output says that
+    /// it could not get a dependency. Says no more about the home directory than that this one path exists.
+    pub fn missing_cache(&self, sb: &Sandbox, cmd: &str, output: [&[u8]; 2]) -> Option<String> {
+        let (_, cache, says) = CACHES.iter().find(|(name, ..)| *name == cmd)?;
+        let says =
+            |text: &&[u8]| says.iter().any(|part| text.windows(part.len()).any(|w| w == part.as_bytes()));
+        output.iter().find(|text| says(text))?;
         let path = PathBuf::from(env::var_os("HOME")?).join(cache).canonicalize().ok()?;
         (!self.shows(sb, &path)).then(|| {
             format!(
