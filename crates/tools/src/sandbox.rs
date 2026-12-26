@@ -779,6 +779,11 @@ impl Job {
         self.applied || matches!(self.plan, Plan::Native { .. })
     }
 
+    /// What to say of a refusal the program reported before it ended with `code`.
+    pub fn refusal_hint(&self, code: Option<i32>, stderr: &[u8]) -> Option<String> {
+        refusal::hint(matches!(self.plan, Plan::Native { .. }), code, stderr)
+    }
+
     /// After the program is gone, whichever way the call ended. Staged: checks every change
     /// against the protected-path policy and applies all or none (`apply` false: none, counted
     /// as discarded). Native: removes protected names that the program managed to create.
@@ -791,7 +796,7 @@ impl Job {
         alive: &(dyn Fn() -> Result<(), Stop> + Sync),
     ) -> Result<Outcome, HostError> {
         self.finished = true;
-        let hint = refusal::hint(matches!(self.plan, Plan::Native { .. }), code, stderr);
+        let hint = self.refusal_hint(code, stderr);
         match &self.plan {
             Plan::Staged { overlays, protected } => {
                 let applied = &mut self.applied;

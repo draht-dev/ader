@@ -347,6 +347,34 @@ fn a_server_that_could_not_be_started_costs_one_start_and_says_why() {
     everywhere(|backend| check(backend, "no-interpreter", "sandbox = false\n", "cannot be started"));
 }
 
+/// `exec` explains what a sandbox refuses. A server that ends over the same refusal gets the same words.
+#[test]
+fn a_server_that_ends_over_a_refusal_is_told_what_exec_is_told() {
+    each_backend(|backend| {
+        for (action, explained) in [
+            ("echo x > .git/planted", true),
+            // Bubblewrap lets it.
+            ("echo x > created.txt", backend == SandboxBackend::Landlock),
+        ] {
+            let f = Fixture::new();
+            let h = docs(&f, backend, &modern(&format!("{action} || exit 4; text made")));
+            let told = sh(&h, &format!("{action} || exit 4"))["sandbox_hint"].clone();
+            assert_eq!(told.is_string(), explained, "{backend:?}, {action}: {told}");
+            match (text(&h), told.as_str()) {
+                (Err(e), Some(hint)) => {
+                    assert!(e.message.contains("code 4") && e.message.contains(hint), "{backend:?}: {e:?}");
+                }
+                (made, _) => assert_eq!(made.as_deref(), Ok("made"), "{backend:?}, {action}"),
+            }
+        }
+    });
+    // Where no sandbox refused it, the program's own words are all there is to say.
+    let f = Fixture::new();
+    let h = outside(&f, SandboxBackend::Off, "", &modern("echo '.git/x: Permission denied' >&2; exit 4"));
+    let e = text(&h).unwrap_err();
+    assert!(e.message.ends_with("Permission denied"), "{e:?}");
+}
+
 /// The other half of the locking contract: a program may write, so its calls take turns with others.
 #[test]
 fn a_call_waits_for_the_project_lock() {

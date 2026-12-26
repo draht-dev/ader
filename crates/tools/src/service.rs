@@ -429,7 +429,12 @@ impl Service {
             _ => "it closed its input or output".to_owned(),
         };
         let last = self.last_words();
-        ServiceError::Ended(if last.is_empty() { how } else { format!("{how}; stderr ends with: {last}") })
+        if last.is_empty() {
+            return ServiceError::Ended(how);
+        }
+        let hint = self.job.as_ref().and_then(|job| job.refusal_hint(code, last.as_bytes()));
+        let hint = hint.map_or(String::new(), |hint| format!("\n{hint}"));
+        ServiceError::Ended(format!("{how}; stderr ends with: {last}{hint}"))
     }
 
     /// The end of stderr, redacted. The bytes before it are looked at as well, so that the rest of a
