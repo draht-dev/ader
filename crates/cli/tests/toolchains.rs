@@ -137,6 +137,52 @@ fn a_linked_entry_is_found_under_its_name_and_where_it_leads() {
     });
 }
 
+/// A listed link stays a link: what a relative link behind it leads to depends on where that one lies.
+#[test]
+fn a_name_that_leads_over_two_links_is_found_with_and_without_the_first_one_listed() {
+    each_backend(|backend| {
+        let m = Machine::new();
+        for dir in ["disk/cache", "disk/versions/v2"] {
+            fs::create_dir_all(m.at(dir)).unwrap();
+        }
+        fs::write(m.at("disk/cache/plain"), "plain\n").unwrap();
+        fs::write(m.at("disk/versions/v2/item"), "v2\n").unwrap();
+        fs::write(m.at("disk/versions/other"), SECRET).unwrap();
+        symlink("../disk/cache", m.at("home/cache")).unwrap();
+        symlink("../versions/v2", m.at("disk/cache/current")).unwrap();
+        for entries in [
+            "\"@/home/cache\", \"@/home/cache/current\"",
+            "\"@/home/cache/current\", \"@/home/cache\"",
+            "\"@/home/cache/current\"",
+        ] {
+            let h = m.host(backend, &format!("read = [{entries}]"));
+            for path in ["home/cache/current/item", "disk/cache/current/item", "disk/versions/v2/item"] {
+                let r = m.sh(&h, &format!("cat @/{path}"));
+                assert_eq!(r["stdout"], "v2\n", "{entries}: {path}: {r}");
+            }
+            let r = m.sh(&h, "cat @/home/cache/plain");
+            assert_eq!(code(&r) == 0, entries.contains("cache\""), "{entries}: {r}");
+            let r = m.sh(&h, "cat @/disk/versions/other");
+            assert!(code(&r) != 0 && !r.to_string().contains(SECRET), "{entries}: {r}");
+        }
+    });
+}
+
+/// A home directory that is a link itself: the directory ader makes for each call lies behind it, too.
+#[test]
+fn an_entry_and_the_directory_of_the_call_can_lie_behind_the_same_link() {
+    each_backend(|backend| {
+        let m = Machine::new();
+        fs::rename(m.at("home"), m.at("disk")).unwrap();
+        symlink("disk", m.at("home")).unwrap();
+        let h = m
+            .host(backend, "read = [\"@/home/.cargo/registry\"]")
+            .with_stage_root(m.at("home/.cache/ader/stage"));
+        let r = m.sh(&h, "echo mine > \"$HOME/file\" && cat \"$HOME/file\" @/home/.cargo/registry/package");
+        assert_eq!(stdout(&r), "mine\na package\n", "{r}");
+    });
+}
+
 #[test]
 fn an_entry_around_the_project_leaves_the_projects_own_rules_alone() {
     each_backend(|backend| {

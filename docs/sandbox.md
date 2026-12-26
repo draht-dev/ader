@@ -280,7 +280,7 @@ How entries are read:
   configuration and cache directories, the temporary directory, `/proc` and `/dev` are errors
   ([config.md](config.md)). `..` and links are judged by where they lead.
 * An entry that is a link, or lies behind one, is found under the name you wrote and where it leads. One with
-  `..` is found only where it leads.
+  `..` is found only where it leads, and so is one in `/run/current-system` under bubblewrap.
 * An entry is not followed through a link inside the project or a write root: a cloned repository or a script
   could point that link anywhere. Such an entry is left out.
 * An entry around the project changes nothing about the project's own rules.

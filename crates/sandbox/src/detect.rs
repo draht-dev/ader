@@ -112,6 +112,7 @@ pub fn detect_bwrap(helper: &Path, bwrap_path: &Path, stage_root: &Path) -> Resu
             cwd: Os::new("/"),
             env: Vec::new(),
             read: Vec::new(),
+            links: Vec::new(),
             write: Vec::new(),
             overlays: vec![Overlay { dest: Os::new(&lower), upper: Os::new(&upper), work: Os::new(&work) }],
             read_only: Vec::new(),

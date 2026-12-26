@@ -1,13 +1,13 @@
 //! Toolchains and package caches outside the project (`sandbox.read`, `sandbox.env`), and what to say
 //! when a program misses one (draht-dev/ader#42).
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use ader_config::ReadGrant;
 use ader_sandbox::SYSTEM_READ;
 
 use crate::paths::{git_lookup, Sandbox};
@@ -22,34 +22,39 @@ const SHEBANG_BYTES: u64 = 256;
 /// What programs get besides the project.
 #[derive(Debug, Default)]
 pub struct Toolchains {
-    grants: Vec<ReadGrant>,
+    /// Where the entries of `sandbox.read` lead, links followed.
+    read: Vec<PathBuf>,
+    /// The links on the way there, each with where it leads.
+    links: BTreeMap<PathBuf, PathBuf>,
     env: Vec<(String, String)>,
     /// The directories of `PATH`, links followed.
     path_dirs: Vec<PathBuf>,
 }
 
-/// Whether `path` is still what it was when it was resolved, or nothing at all. A script can put a
-/// link in the place of a directory it may change, and a grant follows links.
-fn unmoved(path: &Path, resolved: &Path) -> bool {
-    path.canonicalize().map_or(true, |now| now == resolved)
-}
-
-/// Whether a link on the way to `path` lies where scripts, or the project's author, can change it.
-fn planted(sb: &Sandbox, path: &Path) -> bool {
+/// The symbolic links on the way to `path`, and its end.
+fn way(path: &Path) -> Option<(Vec<PathBuf>, PathBuf)> {
     let mut links = Vec::new();
-    let known = git_lookup(path, None, &mut links).is_ok();
-    let open =
-        |link: &PathBuf| link.starts_with(sb.root()) || sb.write_roots().iter().any(|w| link.starts_with(w));
-    !known || links.iter().any(open)
+    let end = git_lookup(path, None, &mut links).ok()?;
+    Some((links, end))
 }
 
 impl Toolchains {
     pub fn new(sb: &Sandbox, config: &ader_config::Sandbox, path_dirs: &[PathBuf]) -> Self {
-        Self {
-            grants: config.read.iter().filter(|g| !planted(sb, &g.name)).cloned().collect(),
-            env: config.env.clone(),
-            path_dirs: path_dirs.to_vec(),
+        let mut out = Self { env: config.env.clone(), path_dirs: path_dirs.to_vec(), ..Self::default() };
+        // Where scripts, or the project's author, can change a link.
+        let open = |link: &PathBuf| {
+            link.starts_with(sb.root()) || sb.write_roots().iter().any(|w| link.starts_with(w))
+        };
+        for grant in &config.read {
+            let Some((links, _)) = way(&grant.name) else { continue };
+            if !links.iter().any(open) {
+                out.read.push(grant.target.clone());
+                out.links.extend(
+                    links.into_iter().filter_map(|link| Some((link.clone(), link.canonicalize().ok()?))),
+                );
+            }
         }
+        out
     }
 
     /// The variables of `sandbox.env`.
@@ -57,11 +62,16 @@ impl Toolchains {
         &self.env
     }
 
+    /// The links programs find besides the ones in a directory of [`Toolchains::read`].
+    pub fn links(&self) -> &BTreeMap<PathBuf, PathBuf> {
+        &self.links
+    }
+
     /// Everything programs may read besides the system files.
     pub fn read(&self, sb: &Sandbox) -> Vec<PathBuf> {
-        let resolved = sb.read_roots().iter().chain(&self.path_dirs).filter(|dir| unmoved(dir, dir)).cloned();
-        let grants = self.grants.iter().filter(|g| unmoved(&g.name, &g.target));
-        resolved.chain(grants.flat_map(|g| [g.name.clone(), g.target.clone()])).collect()
+        // A script can put a link in the place of a directory it may change, and a grant follows links.
+        let unmoved = |dir: &&PathBuf| dir.canonicalize().map_or(true, |now| now == **dir);
+        sb.read_roots().iter().chain(&self.path_dirs).chain(&self.read).filter(unmoved).cloned().collect()
     }
 
     fn shows(&self, sb: &Sandbox, path: &Path) -> bool {

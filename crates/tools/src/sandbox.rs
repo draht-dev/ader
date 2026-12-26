@@ -401,7 +401,8 @@ impl SandboxRuntime {
             Ok(lock)
         })();
         match made {
-            Ok(lock) => Ok((dir, lock)),
+            // Without a link in its name: bubblewrap cannot mount behind one it makes for the program.
+            Ok(lock) => Ok((dir.canonicalize().unwrap_or(dir), lock)),
             Err(e) => {
                 // Only the directory just made, through the checked stage-root descriptor.
                 let _ = rustix::fs::unlinkat(&root, format!("new-{id}/lock"), rustix::fs::AtFlags::empty());
@@ -440,6 +441,7 @@ impl SandboxRuntime {
             cwd: Os::new(run.cwd),
             env: self.environment(&scratch),
             read: self.toolchains.read(sb).iter().map(Os::new).collect(),
+            links: self.toolchains.links().iter().map(|(link, to)| (Os::new(link), Os::new(to))).collect(),
             write: Vec::new(),
             overlays: Vec::new(),
             read_only: Vec::new(),

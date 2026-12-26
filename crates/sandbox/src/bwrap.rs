@@ -36,8 +36,9 @@ pub fn args(spec: &Spec, helper: &Path, spec_file: Option<&Path>) -> Vec<OsStrin
         ]
         .map(OsString::from),
     );
-    for path in read_mounts(spec) {
-        mount(&mut a, "--ro-bind-try", &path);
+    let reads = read_mounts(spec);
+    for path in &reads {
+        mount(&mut a, "--ro-bind-try", path);
     }
     let read_only: Vec<PathBuf> = spec.read_only.iter().map(|p| p.to_path()).collect();
     // A write root inside a read-only path (a directory the global lookup only walks through, with a
@@ -64,6 +65,13 @@ pub fn args(spec: &Spec, helper: &Path, spec_file: Option<&Path>) -> Vec<OsStrin
     }
     if let Net::Proxy { handoff } = &spec.net {
         a.extend(["--ro-bind".into(), handoff.to_os_string(), HANDOFF_INSIDE.into()]);
+    }
+    for (link, target) in &spec.links {
+        let path = link.to_path();
+        // One in a mounted directory is there already, and one above a mount is a directory here.
+        if !reads.iter().any(|dir| path.starts_with(dir) || dir.starts_with(&path)) {
+            a.extend(["--symlink".into(), target.to_os_string(), link.to_os_string()]);
+        }
     }
     // Last: what is not listed is read-only instead of a scratch file system that is lost at exit.
     a.extend(["--remount-ro", "/"].map(OsString::from));
@@ -123,6 +131,7 @@ mod tests {
             cwd: Os::new("/work/project"),
             env: Vec::new(),
             read: vec![Os::new("/work/project")],
+            links: Vec::new(),
             write: Vec::new(),
             overlays: vec![Overlay {
                 dest: Os::new("/work/project"),
@@ -159,6 +168,7 @@ mod tests {
             cwd: root("/p"),
             env: Vec::new(),
             read: vec![root("/p")],
+            links: Vec::new(),
             write: Vec::new(),
             overlays: ["/p/area", "/p/area/transit/out"]
                 .map(|d| Overlay {
@@ -177,6 +187,37 @@ mod tests {
             |dest: &str| a.windows(2).position(|w| w[0] == "--overlay-src" && w[1] == dest).unwrap();
         let read_only = position(&a, "--ro-bind-try", "/p/area/transit").unwrap();
         assert!(overlay_at("/p/area") < read_only && read_only < overlay_at("/p/area/transit/out"));
+    }
+
+    /// bubblewrap ends with an error when something is in the place of a link already.
+    #[test]
+    fn a_link_is_made_only_where_the_mounts_leave_room_for_it() {
+        let link = |from: &str, to: &str| (Os::new(from), Os::new(to));
+        let spec = Spec {
+            backend: Backend::Bwrap,
+            bwrap: None,
+            program: Os::new("/bin/true"),
+            argv0: "true".into(),
+            args: Vec::new(),
+            cwd: Os::new("/p"),
+            env: Vec::new(),
+            read: vec![Os::new("/p"), Os::new("/disk/cargo/registry")],
+            links: vec![
+                link("/disk/cargo/registry/current", "/versions/v2"),
+                link("/home/me/.cargo", "/disk/cargo"),
+                // A system directory is mounted below this one.
+                link("/run/current-system", "/nix/store/system"),
+            ],
+            write: Vec::new(),
+            overlays: Vec::new(),
+            read_only: Vec::new(),
+            scratch: Os::new("/c/scratch"),
+            net: Net::None,
+            landlock_abi_cap: None,
+        };
+        let a = args(&spec, Path::new("/opt/ader"), None);
+        let made: Vec<_> = a.windows(3).filter(|w| w[0] == "--symlink").collect();
+        assert_eq!(made, [["--symlink", "/disk/cargo", "/home/me/.cargo"]]);
     }
 
     #[test]

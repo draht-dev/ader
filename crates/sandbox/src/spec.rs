@@ -94,6 +94,9 @@ pub struct Spec {
     pub env: Vec<(Os, Os)>,
     /// Readable and executable, with everything below. Added to [`crate::SYSTEM_READ`].
     pub read: Vec<Os>,
+    /// Bubblewrap backend: links that lead to something in `read`, each with an absolute target.
+    #[serde(default)]
+    pub links: Vec<(Os, Os)>,
     /// Native backend: written to (create, change, remove) with everything below, but not
     /// readable unless also listed in `read`. Protected paths are simply not listed.
     pub write: Vec<Os>,
