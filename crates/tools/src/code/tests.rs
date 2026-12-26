@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 use ader_config::Config;
 use ader_engine::CallContext;
 
-use super::{stem_words, CodeProvider, Index, Reach, Script, DEFAULT_GRAPH};
+use super::{kg_id, stem_words, CodeProvider, Index, Reach, Script, DEFAULT_GRAPH};
 
 fn project(fixture: &str) -> tempfile::TempDir {
     let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/r2").join(fixture);
@@ -112,5 +112,24 @@ fn the_files_found_as_reaching_are_those_the_predicate_lets_through() {
                 .collect();
             assert_eq!(reach.reaching(&index), slow, "round {round}, {target}, stems {:?}", reach.stems);
         }
+    }
+}
+
+/// The expected ids are what `makeId` of `draht-kg.cjs` gives for these names.
+#[test]
+fn file_ids_are_those_of_the_builder() {
+    for (file, id) in [
+        ("src/foo-bar.worker.ts", "src_foo_bar_worker"),
+        ("src/__a..b__.ts", "src_a_b"),
+        ("src/caf\u{e9}-x.ts", "src_caf\u{e9}_x"),
+        ("src/cafe\u{301}_x.ts", "src_caf\u{e9}_x"),
+        ("src/\u{39f}\u{394}\u{39f}\u{3a3}-x.ts", "src_\u{3bf}\u{3b4}\u{3bf}\u{3c2}_x"),
+        // A vowel sign after its consonant, in Devanagari and Thai.
+        ("src/\u{915}\u{93f}.ts", "src_\u{915}"),
+        ("src/\u{e01}\u{e35}.ts", "src_\u{e01}"),
+        ("src/a\u{1f171}.ts", "src_a"),
+        ("src/\u{24b6}.ts", "src_a"),
+    ] {
+        assert_eq!(kg_id(file), id, "{file}");
     }
 }

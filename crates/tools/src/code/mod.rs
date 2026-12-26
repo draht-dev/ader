@@ -57,7 +57,7 @@ use ader_engine::{CallContext, HostError};
 use ader_hooks::{open_regular, state_dir, TruncateField};
 use ignore::WalkBuilder;
 use serde_json::{json, Map, Value};
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
 use self::graph::{address, FileEdge, FileEdgeKind, Graph, Reference};
 use self::script::{
@@ -974,9 +974,13 @@ fn kg_id(rel: &str) -> String {
         _ => rel,
     };
     let text: String = stem.trim_matches(|c| c == '_' || c == '.').nfkc().collect();
+    // The builder goes by category (`\p{L}`, `\p{N}`). To Rust, vowel signs and the circled and squared
+    // letters that NFKC leaves alone are alphabetic too.
+    let kept =
+        |c: char| c.is_alphanumeric() && !is_combining_mark(c) && !('\u{1F150}'..='\u{1F189}').contains(&c);
     let mut id = String::new();
     for c in text.chars() {
-        let c = if c.is_alphanumeric() || c == '_' { c } else { '_' };
+        let c = if kept(c) { c } else { '_' };
         if c != '_' || !id.ends_with('_') {
             id.push(c);
         }
