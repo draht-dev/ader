@@ -464,7 +464,7 @@ Links themselves are checked at apply. Mounting a link read-only would also cove
    | --- | --- |
    | `changed` | Wrote or replaced it, or something in a directory the program removed or replaced. Or gave it other permissions. |
    | `removed` | Removed it or moved it away. |
-   | `replaced` | Put another directory in the place of one above it. The files in it can be old. |
+   | `replaced` | Put another directory in the place of this one or of one above it. The files in it can be old. |
    | `new` | Created something of the same name, or moved it there. |
 
    There is no conflict if both wrote the same bytes with the same permissions, both removed the
@@ -496,8 +496,9 @@ Links themselves are checked at apply. Mounting a link read-only would also cove
    ends up read-only is made so after what is inside it is in place (deepest first), one that
    becomes fully accessible before it. A new directory has its mode from the start. Only one
    that its owner cannot read, write or enter gets it after the commit, because ader could not
-   move it otherwise. If rolling back itself fails, the
-   error says so and names the directory that still holds the originals, which is then kept.
+   move it otherwise. If somebody has changed that directory by then, it stays as it is. If
+   rolling back itself fails, the error says so and names the directory that still holds the
+   originals, which is then kept.
 5. Cancel or a deadline before the commit starts: nothing was changed, the result says so. The
    clock is looked at while reading the upper directory, while checking and comparing, and while preparing
    (every 16 files, and every 16 MiB of a copied file, which is copied in 1 MiB chunks). Each

@@ -140,7 +140,8 @@ pub(super) enum Place {
 /// somebody else's.
 pub(super) struct Check<'a> {
     before: &'a Before,
-    /// A rename gives a file a new time under all its names. This is the last one the commit caused.
+    /// A rename gives a file a new time under all its names. This is the last one the commit caused. Also for a
+    /// directory whose mode it changed.
     own: HashMap<Id, Time>,
     /// Where somebody else made the same as the program, and when.
     same: HashMap<PathBuf, Time>,
@@ -155,6 +156,12 @@ impl<'a> Check<'a> {
         ctime(live) > since && self.own.get(&id(live)) != Some(&ctime(live))
     }
 
+    /// Whether somebody else set the mode of the directory `live` after the commit did, even to the same one. What is
+    /// done to its entries gives it two equal times instead.
+    pub fn set_since(&self, live: &Metadata) -> bool {
+        self.own.contains_key(&id(live)) && self.newer(live, (live.mtime(), live.mtime_nsec()))
+    }
+
     /// The first directory on the way to `dir` that somebody else removed or replaced. The files in another one can
     /// be as old as the ones that were there. Or `dir` itself, if they closed it for writing.
     pub fn way(&self, dir: &Path) -> io::Result<Option<Theirs>> {
@@ -164,7 +171,7 @@ impl<'a> Check<'a> {
         for at in dir.ancestors() {
             let what = match fs::symlink_metadata(at) {
                 // Another number alone proves nothing: some network file systems give out new ones.
-                Ok(live) if self.is_other(at, &live) && self.newer(&live, self.before.started) => "replaced",
+                Ok(live) if self.newer(&live, self.before.started) && self.is_other(at, &live) => "replaced",
                 Ok(live) if at == dir && was_open && closed(live.mode()) => "changed",
                 Ok(_) => continue,
                 Err(e) if is_gone(&e) => "removed",
@@ -175,9 +182,11 @@ impl<'a> Check<'a> {
         Ok(found)
     }
 
+    /// Whether there was another directory at `dir`. One made since the start can have its number.
     fn is_other(&self, dir: &Path, live: &Metadata) -> bool {
         let Listed { dirs, above, .. } = &self.before.listed;
-        dirs.get(dir).map(|(id, _)| id).or_else(|| above.get(dir)).is_some_and(|before| *before != id(live))
+        let before = dirs.get(dir).map(|(id, _)| id).or_else(|| above.get(dir));
+        before.is_some_and(|before| *before != id(live) || born(dir) > Some(self.before.started))
     }
 
     /// What is where `change` goes, and whether somebody else was there. `at` is the same place, reached through
@@ -262,7 +271,7 @@ impl<'a> Check<'a> {
         Ok(found)
     }
 
-    /// The prepared file at `path` is not known to anybody else yet.
+    /// What is at `path` is as the commit made it.
     pub fn know(&mut self, path: &Path) -> io::Result<()> {
         let meta = fs::symlink_metadata(path)?;
         self.own.insert(id(&meta), ctime(&meta));

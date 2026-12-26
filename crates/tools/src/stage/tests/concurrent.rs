@@ -62,6 +62,23 @@ fn old(files: &[&str]) -> Project {
     p
 }
 
+/// Removes the directory `dir` and makes another one there. Whether that one got the number of the old one.
+fn make_anew(dir: &Path, mode: u32) -> bool {
+    let number = |dir: &Path| fs::metadata(dir).unwrap().ino();
+    let old = number(dir);
+    fs::remove_dir_all(dir).unwrap();
+    fs::create_dir(dir).unwrap();
+    chmod(dir, mode);
+    number(dir) == old
+}
+
+/// Repeats `once` until [`make_anew`] has made one with the old number.
+fn with_the_old_number(once: impl Fn() -> bool) {
+    if !(0..10).any(|_| once()) {
+        eprintln!("SKIPPED: this file system gave no number to two directories");
+    }
+}
+
 #[test]
 fn everything_that_happened_before_the_commit_is_named_and_nothing_is_touched() {
     let p = old(&["a/x", "b/x", "c/x", "d/x", "e/deep/x", "e/deep/y", "other/x"]);
@@ -387,16 +404,15 @@ fn a_directory_moved_to_where_the_program_made_one_keeps_its_modes() {
 fn a_directory_made_during_the_commit_keeps_its_mode_also_with_the_number_of_the_old_one() {
     // The program's mode is set before the files, and undone at the end, or it is set after them.
     for (program, theirs, what) in [(0o700, 0o700, "undone"), (0o555, 0o755, "late")] {
-        let same_number = (0..10).any(|_| {
+        with_the_old_number(|| {
             let p = old(&["a/x", "dir/file", "z/end"]);
             let (dir, upper) = (p.root.join("dir"), p.upper.join("dir"));
             chmod(&dir, 0o755);
             fs::create_dir(&upper).unwrap();
             chmod(&upper, program);
-            let number = fs::metadata(&dir).unwrap().ino();
+            let mut same_number = false;
             let done = during_the_commit(&p, || {
-                fs::remove_dir_all(&dir).unwrap();
-                DirBuilder::new().mode(theirs).create(&dir).unwrap();
+                same_number = make_anew(&dir, theirs);
                 if what == "undone" {
                     fs::write(p.root.join("z/end"), "edit").unwrap();
                 }
@@ -407,11 +423,33 @@ fn a_directory_made_during_the_commit_keeps_its_mode_also_with_the_number_of_the
             let place = if what == "undone" { "z/end".into() } else { dir.clone() };
             let word = if what == "undone" { "changed" } else { "replaced" };
             assert_eq!(done.unwrap_err().theirs, [(p.root.join(place), word.to_owned())]);
-            fs::metadata(&dir).unwrap().ino() == number
+            same_number
         });
-        if !same_number {
-            eprintln!("SKIPPED: this file system gave no number to two directories");
-        }
+    }
+}
+
+#[test]
+fn a_directory_made_anew_before_the_commit_is_another_one_also_with_the_number_of_the_old_one() {
+    // What the program did with the old one: it opened it for everybody, or made a file in it.
+    for mode in [0o755, 0o700] {
+        with_the_old_number(|| {
+            let p = old(&["dir/file", "else"]);
+            let (dir, upper) = (p.root.join("dir"), p.upper.join("dir"));
+            chmod(&dir, 0o700);
+            put(&p.upper.join("else"), "program");
+            fs::create_dir(&upper).unwrap();
+            chmod(&upper, mode);
+            if mode == 0o700 {
+                put(&upper.join("new"), "program");
+            }
+            let before = now(&p);
+            let same_number = make_anew(&dir, 0o700);
+            let error = apply(&changes(&p, &before), &p.homes(), &before, &alive).unwrap_err();
+            assert_eq!(error.theirs, [(dir.clone(), "replaced".to_owned())], "{mode:o}");
+            assert_eq!((mode_of(&dir), count_files(&dir)), (0o700, 0));
+            assert_eq!(read(&p.root.join("else")), "old");
+            same_number
+        });
     }
 }
 
@@ -461,6 +499,59 @@ fn a_mode_set_by_somebody_else_during_the_commit_stays() {
 }
 
 #[test]
+fn a_mode_change_is_undone_unless_somebody_else_set_the_mode_since() {
+    // Before or after the program's file is put into the directory that it closed for others.
+    for name in ["z", "a/dir"] {
+        for (theirs, mode) in [("nothing", 0o755), ("a file", 0o755), ("the same mode", 0o700)] {
+            let p = old(&["a/dir/end", "a/x", "z/end", "zz/file"]);
+            let dir = p.root.join(name);
+            chmod(&dir, 0o755);
+            ["a/dir/end", "zz/file"].iter().for_each(|file| put(&p.upper.join(file), "program"));
+            fs::create_dir_all(p.upper.join(name)).unwrap();
+            chmod(&p.upper.join(name), 0o700);
+            let error = during_the_commit(&p, || {
+                let done = if name == "z" { "old" } else { "program" };
+                assert_eq!((mode_of(&dir), read(&dir.join("end"))), (0o700, done.to_owned()));
+                thread::sleep(Duration::from_millis(20));
+                match theirs {
+                    "a file" => put(&dir.join("mine"), "mine"),
+                    "the same mode" => [0o750, 0o700].iter().for_each(|mode| chmod(&dir, *mode)),
+                    _ => {}
+                }
+                fs::write(p.root.join("zz/file"), "edit").unwrap();
+            })
+            .unwrap_err();
+            assert_eq!(error.theirs, [(p.root.join("zz/file"), "changed".to_owned())]);
+            assert_eq!((mode_of(&dir), error.restored), (mode, mode == 0o755), "{theirs}: {error:?}");
+            assert_eq!(read(&dir.join("end")), "old");
+            assert_eq!(count_files(&dir), if theirs == "a file" { 2 } else { 1 });
+        }
+    }
+}
+
+#[test]
+fn an_original_that_stays_aside_has_its_own_mode_there() {
+    // It is opened up to be moved.
+    let p = old(&["a/dir/file", "a/x", "z/end"]);
+    let dir = p.root.join("a/dir");
+    chmod(&dir, 0o1555);
+    put(&p.upper.join("a/dir/new"), "program");
+    if !mark(&p.upper.join("a/dir"), "opaque", b"y") {
+        return eprintln!("SKIPPED: no user xattrs here");
+    }
+    let error = during_the_commit(&p, || {
+        put(&dir.join("mine"), "mine");
+        fs::write(p.root.join("z/end"), "edit").unwrap();
+    })
+    .unwrap_err();
+    let original = error.kept[0].join("old-0");
+    let mode = mode_of(&original);
+    chmod(&original, 0o755);
+    assert_eq!((mode, read(&original.join("file"))), (0o1555, "old".into()), "{error:?}");
+    assert_eq!((read(&dir.join("mine")), read(&dir.join("new"))), ("mine".into(), "program".into()));
+}
+
+#[test]
 fn what_somebody_else_does_with_a_new_directory_during_the_commit_stays() {
     // A directory that its owner cannot write gets its mode after the commit, all others have it from the start.
     let p = old(&["a/x", "a/swapped/file", "z/end"]);
@@ -479,7 +570,8 @@ fn what_somebody_else_does_with_a_new_directory_during_the_commit_stays() {
         chmod(&at("a/closed"), 0o750);
         fs::remove_dir_all(at("a/gone")).unwrap();
         fs::rename(at("a/swapped"), at("a/moved")).unwrap();
-        DirBuilder::new().mode(0o755).create(at("a/swapped")).unwrap();
+        fs::create_dir(at("a/swapped")).unwrap();
+        chmod(&at("a/swapped"), 0o755);
         chmod(&at("a/touched"), 0o755);
         chmod(&at("a/open"), 0o700);
     });
@@ -495,26 +587,21 @@ fn what_somebody_else_does_with_a_new_directory_during_the_commit_stays() {
 
 #[test]
 fn undoing_the_commit_brings_nothing_back_into_a_directory_with_the_number_of_the_old_one() {
-    let same_number = (0..10).any(|_| {
+    with_the_old_number(|| {
         let p = old(&["a/gone", "a/x", "z/end"]);
         put(&p.upper.join("a/gone"), "");
         if !mark(&p.upper.join("a/gone"), "whiteout", b"y") {
             return true;
         }
-        let dir = p.root.join("a");
-        let number = fs::metadata(&dir).unwrap().ino();
+        let (dir, mut same_number) = (p.root.join("a"), false);
         let error = during_the_commit(&p, || {
-            fs::remove_dir_all(&dir).unwrap();
-            fs::create_dir(&dir).unwrap();
+            same_number = make_anew(&dir, 0o755);
             fs::write(p.root.join("z/end"), "edit").unwrap();
         })
         .unwrap_err();
         assert_eq!((count_files(&dir), error.restored), (0, false), "{error:?}");
-        fs::metadata(&dir).unwrap().ino() == number
+        same_number
     });
-    if !same_number {
-        eprintln!("SKIPPED: this file system gave no number to two directories");
-    }
 }
 
 #[test]
