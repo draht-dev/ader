@@ -166,11 +166,13 @@ fn without_listed_hosts_there_is_no_net_fetch() {
     let p = project(&[]);
     assert!(!p.host.functions().contains(&"net.fetch".to_owned()));
     assert!(p.get("https://example.com/").unwrap_err().message.contains("unknown host function"));
-    assert!(!p.host.catalog().declarations(100_000).contains("fetch"));
+    let declared = p.host.catalog().declarations(100_000);
+    assert!(!declared.contains("fetch") && !declared.contains("net_refused"), "{declared}");
 
     let p = project(&["example.com".to_owned()]);
     assert!(p.host.functions().contains(&"net.fetch".to_owned()));
-    assert!(p.host.catalog().declarations(100_000).contains("fetch"));
+    let declared = p.host.catalog().declarations(100_000);
+    assert!(declared.contains("fetch") && declared.contains("net_refused?: Array<string>"), "{declared}");
 }
 
 #[test]

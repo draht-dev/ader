@@ -15,7 +15,7 @@ use std::sync::{Arc, LazyLock};
 use ader_config::Config;
 use ader_hooks::Redactor;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::discovery::fit_answer;
 use crate::names::to_identifier;
@@ -704,7 +704,8 @@ impl ToolCatalog {
         Arc::clone(&BUILTIN)
     }
 
-    /// The tools of a task with this configuration: these, and `net.fetch` if `allow.net` lists a host.
+    /// The tools of a task with this configuration: these, and if `allow.net` lists a host, `net.fetch` and
+    /// what `exec` then reports of the network.
     /// A function of the catalog and the configuration alone, so the prompt prefix stays one.
     pub fn for_config(self: &Arc<Self>, config: &Config) -> Result<Arc<Self>, CatalogError> {
         if config.allow.net.is_empty() || self.get("net.fetch").is_some() {
@@ -712,6 +713,11 @@ impl ToolCatalog {
         }
         let mut entries = self.entries.clone();
         entries.extend(parse_builtins(include_str!("net.json")));
+        for exec in entries.iter_mut().filter(|e| e.source == Source::Builtin && e.key() == "exec") {
+            if let Some(properties) = exec.output_schema.as_mut().and_then(|s| s.get_mut("properties")) {
+                properties["net_refused"] = json!({ "type": "array", "items": { "type": "string" } });
+            }
+        }
         let namespaces = self.namespaces.iter().map(|n| n.info.clone()).collect();
         CatalogBuilder { entries, namespaces }.build().map(Arc::new)
     }
