@@ -395,8 +395,9 @@ After a program switched branches, files of Git LFS can be the small pointer fil
 
 - If a call meets a conflict at the last moment, new objects can stay in `.git/objects`. Nothing refers to them. `git gc`
   removes them later.
-- If ader is killed while it takes over a commit, `.git/index.lock` or the lock of a branch can stay behind. Git then names
-  the file to remove.
+- If ader is killed in the milliseconds in which it moves branches, a part of the moves can be missing, for example a new
+  branch without the switch to it. `.git/index.lock` or the lock of a branch can stay behind. Git then names the file to
+  remove.
 - In a sparse checkout, a merge or switch that changes files outside of it is refused.
 - A partial clone does not load missing objects. Objects in an `alternates` folder outside the project need an entry in
   [`sandbox.read`](#what-to-share).
