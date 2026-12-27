@@ -6,8 +6,7 @@ use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 
-use ader_config::{Config, GitAccess, ReadGrant, SandboxBackend};
-use ader_hooks::Redactor;
+use ader_config::{GitAccess, ReadGrant};
 use common::repo::{cannot_run, git_in, host, in_every_format, Repo};
 use common::*;
 use serde_json::json;
@@ -273,21 +272,8 @@ fn an_old_git_leaves_the_repository_read_only() {
     }
     let repo = Repo::new(&[]);
     let bin = tempfile::TempDir::new().unwrap();
-    let path = std::env::var_os("PATH").unwrap();
-    let real = std::env::split_paths(&path).map(|dir| dir.join("git")).find(|git| git.is_file()).unwrap();
-    let old = format!(
-        "#!/bin/sh\ncase \"$*\" in *version) echo 'git version 2.31.1';; *) exec {} \"$@\";; esac\n",
-        real.display()
-    );
-    fs::write(bin.path().join("git"), old).unwrap();
-    fs::set_permissions(bin.path().join("git"), fs::Permissions::from_mode(0o755)).unwrap();
-    let mut config = Config::default();
-    config.sandbox.backend = SandboxBackend::Bwrap;
-    config.sandbox.git = GitAccess::Commit;
-    config.allow.exec = vec!["sh".into()];
-    let dirs = std::iter::once(bin.path().to_owned()).chain(std::env::split_paths(&path));
-    let search = std::env::join_paths(dirs).unwrap();
-    let host = tool_host(&repo.root, &config, Redactor::default(), Some(&search));
+    let old = "case \"$*\" in *version) echo 'git version 2.31.1';; *) real \"$@\";; esac";
+    let host = repo.host_with_git(bin.path(), old);
     let before = repo.listing();
     let result = sh(&host, "echo n > n; git add n");
     assert!(code(&result) > 0, "{result}");

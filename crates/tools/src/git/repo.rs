@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::look::{ROOTS, STATE};
-use super::settings::{is_true, unquoted, Raw};
+use super::settings::{is_true, joined, unquoted, Raw};
 use crate::gitconfig::assignments;
 use crate::outer_repository;
 use crate::paths::Sandbox;
@@ -53,8 +53,7 @@ impl Repository {
     /// The files with its settings. Git reads the second one only if the first one says so.
     pub fn settings(&self) -> Vec<PathBuf> {
         let config = self.common.join("config");
-        let text = fs::read(&config).unwrap_or_default();
-        let text = String::from_utf8_lossy(&text);
+        let text = text(&config);
         let set =
             assignments(&text).filter(|(section, key, _)| section == "extensions" && key == "worktreeconfig");
         let own = set.last().is_some_and(|(.., value)| is_true(&unquoted(value)));
@@ -182,9 +181,7 @@ impl Repositories {
         if repo.own == self.all[0].own {
             return Some(self.project.clone());
         }
-        let text: Vec<u8> =
-            repo.settings().iter().flat_map(|file| fs::read(file).unwrap_or_default()).collect();
-        let text = String::from_utf8_lossy(&text);
+        let text: String = repo.settings().iter().map(|file| text(file)).collect();
         let named = assignments(&text).filter(|(section, key, _)| section == "core" && key == "worktree");
         let dir = repo.own.join(unquoted(named.last()?.2)).canonicalize().ok()?;
         dir.starts_with(&self.project).then_some(dir)
@@ -223,6 +220,11 @@ impl Repositories {
     pub fn holds_state(&self, path: &Path) -> bool {
         path.starts_with(&self.top) && self.all.iter().any(|repo| repo.own.starts_with(path))
     }
+}
+
+/// What a file with settings says, each value in one line.
+fn text(config: &Path) -> String {
+    joined(&String::from_utf8_lossy(&fs::read(config).unwrap_or_default()))
 }
 
 pub fn exists(path: &Path) -> bool {

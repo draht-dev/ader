@@ -166,6 +166,10 @@ fn content_that_a_filter_of_the_user_should_have_changed_is_refused() {
             ("echo '*.big filter=large' >> .gitattributes; echo raw > x.big; git add x.big", "x.big"),
         ],
     );
+    // A filter that the program has does not stand in for another one.
+    repo.git(&["config", "filter.own.clean", "cat"]);
+    let other = "echo raw > x.bin; git add x.bin; echo '*.bin filter=own' > .gitattributes";
+    refuses(&repo, &[(other, "x.bin")]);
     // The user is about to start with it.
     repo.write(".gitattributes", "*.bin filter=large\n*.big filter=large\n");
     let before = repo.listing();
@@ -179,6 +183,14 @@ fn content_that_a_filter_of_the_user_should_have_changed_is_refused() {
     let result = sh("echo raw > x.bin; git add x.bin; git reset -q x.bin");
     assert_eq!((code(&result), result.get("discarded_changes")), (0, None), "{result}");
     let result = sh("git add x.bin");
+    assert!(result["violation"].as_str().unwrap().contains("`large`"), "{result}");
+    // So it is when the call failed after that.
+    let bin = tempfile::TempDir::new().unwrap();
+    let git = "real \"$@\" || exit\ncase \"$*\" in *unpack-objects*) exit 1;; esac";
+    let host = repo.host_with_git(bin.path(), git);
+    let result = common::sh(&host, "echo raw2 > x.bin; git add x.bin; git reset -q x.bin");
+    assert!(result["violation"].as_str().unwrap().contains("git unpack-objects"), "{result}");
+    let result = common::sh(&host, "echo raw2 > x.bin; git add x.bin");
     assert!(result["violation"].as_str().unwrap().contains("`large`"), "{result}");
 }
 

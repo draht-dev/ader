@@ -409,6 +409,26 @@ fn what_the_user_did_in_the_last_moment_is_not_taken_back() {
     repo.is_sound();
 }
 
+/// Git can end badly after its work, for example when the system runs out of memory. The new branch goes again, and `HEAD`
+/// is not to lead to it then.
+#[test]
+fn a_head_on_a_new_branch_goes_back_when_the_branch_goes() {
+    if cannot_run() {
+        return;
+    }
+    in_every_format(|repo| {
+        let bin = tempfile::TempDir::new().unwrap();
+        let git = "real \"$@\" || exit\ncase \"$*\" in *symbolic-ref*refs/heads/new) exit 1;; esac";
+        let host = repo.host_with_git(bin.path(), git);
+        let result = sh(&host, "git switch -qc new; echo i > i; git add i; git commit -qm inside");
+        let said = result["violation"].as_str().unwrap();
+        assert!(said.contains("git symbolic-ref") && said.contains("nothing was changed"), "{result}");
+        assert_eq!(repo.git(&["symbolic-ref", "HEAD"]), "refs/heads/main");
+        assert_eq!((repo.git(&["branch", "--list", "new"]), repo.status()), (String::new(), String::new()));
+        repo.is_sound();
+    });
+}
+
 /// Whenever the user stops a call, it is taken over as a whole or not at all, and no lock stays.
 #[test]
 fn a_cancelled_call_leaves_no_lock_and_no_half_of_a_commit() {

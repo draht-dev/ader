@@ -2,7 +2,7 @@
 //! command is mostly in the user's own settings, which programs do not get. Git would then store the content as it is and
 //! say nothing.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::thread;
 
@@ -114,13 +114,14 @@ fn commits(git: &Git<'_>, repo: &Repository, plan: &Plan, new: &HashSet<&str>) -
     git.ask(&Ask::new(&repo.own, Sees::Changed, &args))
 }
 
-/// The filter of each path in `list` that has one, by what the program staged and by the files it left in the project.
+/// The filters of each path in `list`, by what the program staged and by the files it left in the project. Nobody knows
+/// which of the two counted when it stored the content.
 fn filters(
     git: &Git<'_>,
     repo: &Repository,
     project: &Path,
     list: &[u8],
-) -> Result<BTreeMap<Vec<u8>, String>, Halt> {
+) -> Result<BTreeSet<(Vec<u8>, String)>, Halt> {
     let ask = |args: &[&str], project| {
         git.ask(&Ask { input: Input::Text(list), project, ..Ask::new(&repo.own, Sees::Changed, args) })
     };
@@ -129,14 +130,14 @@ fn filters(
         let staged = ask(&["check-attr", "--cached", "--stdin", "-z", "filter"], None);
         (staged, left.join().unwrap_or_else(|_| Err(Halt::broken())))
     });
-    let mut found = BTreeMap::new();
+    let mut found = BTreeSet::new();
     for list in [staged?, left?] {
         // Path, name of the attribute, value.
         let mut words = list.split(|b| *b == 0);
         while let (Some(path), Some(_), Some(value)) = (words.next(), words.next(), words.next()) {
             let value = String::from_utf8_lossy(value);
             if !matches!(&*value, "unspecified" | "unset" | "set") {
-                found.insert(path.to_vec(), value.into_owned());
+                found.insert((path.to_vec(), value.into_owned()));
             }
         }
     }

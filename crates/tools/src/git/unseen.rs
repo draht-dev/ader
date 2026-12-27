@@ -67,9 +67,11 @@ impl Look<'_> {
                 (dir, why)
             }
         };
-        // Git runs no other files.
+        // Git runs no other files, and none of its names has a dot, unlike `pre-commit.sample`.
         let runs = |path: &Path| fs::metadata(path).is_ok_and(|to| to.is_file() && to.mode() & 0o111 != 0);
-        let entries = fs::read_dir(&dir).into_iter().flatten().flatten().map(|entry| entry.path());
+        let entries = fs::read_dir(&dir).into_iter().flatten().flatten();
+        let entries = entries.filter(|entry| !entry.file_name().as_encoded_bytes().contains(&b'.'));
+        let entries = entries.map(|entry| entry.path());
         // Each hook of husky is a script that runs the one with the same name in the folder above, if there is one.
         let husky = dir.parent().filter(|_| dir.ends_with("_"));
         let mut links = entries
@@ -186,9 +188,10 @@ mod tests {
     fn a_script_of_husky_that_programs_cannot_see_is_named() {
         let with = |hooks: &'static str, script: &'static str, to: &'static str| {
             check(move |top| {
-                for name in ["pre-commit", "commit-msg"] {
-                    fs::create_dir_all(top.join("p/.husky/_")).unwrap();
-                    fs::write(top.join("p/.husky/_").join(name), "").unwrap();
+                for hook in ["_/pre-commit", "_/commit-msg", "_/husky.sh", "own/commit-msg"] {
+                    let hook = top.join("p/.husky").join(hook);
+                    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+                    fs::write(hook, "").unwrap();
                 }
                 let config = format!("[core]\n\thooksPath = {hooks}\n");
                 fs::write(top.join("p/.git/config"), config).unwrap();
@@ -202,7 +205,9 @@ mod tests {
             (".husky/_", "commit-msg", "p/tools/check"),
             (".husky/_", "commit-msg", "nowhere"),
             (".husky/_", "notes", "other/check"),
+            (".husky/_", "husky.sh", "other/check"),
             (".husky", "commit-msg", "other/check"),
+            (".husky/own", "commit-msg", "other/check"),
         ] {
             assert_eq!(with(hooks, script, to), None, "{hooks} {script} {to}");
         }
@@ -301,6 +306,11 @@ mod tests {
             hidden(top, "p/.git/hooks/README");
         });
         assert_eq!(not_executable, None);
+        let switched_off = check(|top| {
+            hidden(top, "p/.git/hooks/pre-commit.sample");
+            hidden(top, "p/.git/hooks/commit-msg.off");
+        });
+        assert_eq!(switched_off, None);
 
         let worktree_settings = |on: &'static str| {
             check(move |top| {
@@ -310,7 +320,9 @@ mod tests {
             })
         };
         assert_eq!(worktree_settings("false"), None);
-        assert!(worktree_settings("true").is_some_and(|why| why.contains("config.worktree")));
+        for on in ["true", "tr\\\nue"] {
+            assert!(worktree_settings(on).is_some_and(|why| why.contains("config.worktree")), "{on}");
+        }
 
         // Git keeps the folder of a submodule when it removes the files.
         let submodule = |checked_out: bool| {
@@ -329,5 +341,15 @@ mod tests {
         };
         assert_eq!(submodule(false), None);
         assert!(submodule(true).is_some_and(|why| why.contains("modules/lib/hooks/pre-commit")));
+        // Where its files are can be in the second file, and the first one can end without a line end.
+        let in_two_files = check(|top| {
+            hidden(top, "p/.git/modules/lib/hooks/pre-commit");
+            let lib = top.join("p/.git/modules/lib");
+            fs::write(lib.join("config"), "[extensions]\n\tworktreeConfig = true").unwrap();
+            fs::write(lib.join("config.worktree"), "[core]\n\tworktree = ../../../lib\n").unwrap();
+            fs::create_dir(top.join("p/lib")).unwrap();
+            fs::write(top.join("p/lib/.git"), "gitdir: ../.git/modules/lib\n").unwrap();
+        });
+        assert!(in_two_files.is_some_and(|why| why.contains("modules/lib/hooks/pre-commit")));
     }
 }

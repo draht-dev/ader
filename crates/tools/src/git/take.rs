@@ -389,12 +389,13 @@ impl Take<'_> {
         } else {
             &["index-pack", "--strict", "--stdin"]
         };
-        let pack = self.pack_file(plan);
-        let ask = Ask { input: Input::File(&pack), ..Ask::new(&self.repo(plan).own, Sees::Writable, args) };
-        self.git.ask(&ask)?;
+        // Before that: some of them can be there after a failure.
         let mut stored = self.staged.seen.stored();
         stored.entry(self.repo(plan).common.clone()).or_default().extend(plan.objects.iter().cloned());
-        Ok(())
+        drop(stored);
+        let pack = self.pack_file(plan);
+        let ask = Ask { input: Input::File(&pack), ..Ask::new(&self.repo(plan).own, Sees::Writable, args) };
+        self.git.ask(&ask).map(drop)
     }
 
     /// Takes the locks of one repository, the one of the index first, as Git does. Under them nobody else changes it.
@@ -601,10 +602,14 @@ impl Take<'_> {
     }
 
     /// It asks Git how far the changes got. Somebody else can have moved `HEAD` to the same place just before, and then it
-    /// is not for ader to move it back.
+    /// is not for ader to move it back, unless it leads to a new branch, which goes now.
     fn undo_refs(&self, Part { plan, moved, .. }: &Part, own: &Path) -> Result<(), String> {
         let now = References::read(&self.git, own, Sees::Live).map_err(said)?;
-        let there = |(_, to): &&(Head, Head)| *moved && now.head.as_ref() == Some(to);
+        let goes = |to: &Head| {
+            let is = |change: &RefChange| matches!(to, Head::Branch(name) if *name == change.name);
+            plan.refs.iter().any(|change| change.old.is_none() && is(change))
+        };
+        let there = |(_, to): &&(Head, Head)| now.head.as_ref() == Some(to) && (*moved || goes(to));
         if let Some((from, to)) = plan.head.as_ref().filter(there) {
             move_head(&self.git, own, to, from)?;
         }

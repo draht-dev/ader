@@ -200,27 +200,12 @@ impl<'a> Raw<'a> {
 
     /// The hooks that the settings define themselves, as Git can since version 2.54. One can have several events.
     fn hooks(&self) -> impl Iterator<Item = &(String, String)> {
-        let first = |key: &str| key.split(|c: char| !c.is_ascii_alphanumeric()).next() == Some("hook");
-        self.found.iter().filter(move |(key, _)| first(key))
+        self.found.iter().filter(|(key, _)| hook_name(key).is_some())
     }
 
     /// Their names.
     pub fn hook_names(&self) -> BTreeSet<String> {
-        let name = |key: &str| {
-            let (section, _) = key.rsplit_once('.')?;
-            // `hook "name"`, or `hook.name` as it was written long ago.
-            let name = match section.split_once('"') {
-                Some((_, quoted)) => quoted.strip_suffix('"')?,
-                None => section.split_once('.')?.1,
-            };
-            let mut chars = name.chars();
-            let plain = std::iter::from_fn(|| match chars.next() {
-                Some('\\') => chars.next(),
-                other => other,
-            });
-            Some(plain.collect())
-        };
-        self.hooks().filter_map(|(key, _)| name(key)).collect()
+        self.found.iter().filter_map(|(key, _)| hook_name(key)).collect()
     }
 
     /// A file that is missing or cannot be read says nothing, as for Git.
@@ -285,6 +270,23 @@ impl<'a> Raw<'a> {
     }
 }
 
+/// The name of the hook that `key` says something about: `hook "name".event`, or `hook.name.event` as it was written long
+/// ago. Whatever else is in such a section, Git does not know it.
+fn hook_name(key: &str) -> Option<String> {
+    let (section, key) = key.rsplit_once('.')?;
+    let name = match section.split_once('"') {
+        Some((first, quoted)) if first.trim_end() == "hook" => quoted.strip_suffix('"')?,
+        Some(_) => return None,
+        None => section.strip_prefix("hook.")?,
+    };
+    let mut chars = name.chars();
+    let plain = std::iter::from_fn(|| match chars.next() {
+        Some('\\') => chars.next(),
+        other => other,
+    });
+    ["command", "enabled", "event"].contains(&key).then(|| plain.collect())
+}
+
 /// `**` stands for any number of folders.
 fn path_matches(pattern: &[String], path: &[String]) -> bool {
     match pattern.split_first() {
@@ -310,7 +312,7 @@ fn name_matches(pattern: &[u8], name: &[u8]) -> bool {
 }
 
 /// Every value in one line: a `\` at the end of a line, but not of a comment, goes on in the next one.
-fn joined(text: &str) -> String {
+pub(super) fn joined(text: &str) -> String {
     let (mut out, mut quoted) = (String::with_capacity(text.len()), false);
     for line in text.lines() {
         let mut chars = line.chars();
@@ -548,7 +550,9 @@ mod tests {
     #[test]
     fn hooks_that_the_settings_define_reach_a_program_in_their_order() {
         let config = "[hook \"a.b\"]\n event = pre-commit\n event = commit-msg\n command = check \\\n  \"--all\" # x\n\
-                      [Hook \"say \\\"hi\\\"\"] enabled = false\n[hook.old]\n event = pre-push\n[hooks] x = y\n";
+                      [Hook \"say \\\"hi\\\"\"] enabled = false\n[hook.old]\n event = pre-push\n[hooks] x = y\n\
+                      [hook] event = e\n[hook-helper] command = c\n[alias \"x\"] command = c\n\
+                      [hook \"a.b\"] token = secret\n";
         let home = Home::new(&[(".gitconfig", config)]);
         assert_eq!(
             home.read("p/.git").unwrap().file(),

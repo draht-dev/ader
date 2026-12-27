@@ -1,6 +1,7 @@
 //! A real repository as the project, for the tests of programs that commit.
 
 use std::collections::BTreeMap;
+use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
@@ -10,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ader_config::{Config, GitAccess, SandboxBackend};
+use ader_hooks::Redactor;
 use ader_tools::ToolHost;
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -120,6 +122,23 @@ impl Repo {
     /// Programs may commit.
     pub fn host(&self) -> ToolHost {
         host(&self.root, |_| {})
+    }
+
+    /// The same with a shell script in `dir` as `git`, for programs and for ader. It calls the installed one as `real`.
+    pub fn host_with_git(&self, dir: &Path, script: &str) -> ToolHost {
+        let path = env::var_os("PATH").unwrap();
+        let real = env::split_paths(&path).map(|dir| dir.join("git")).find(|git| git.is_file()).unwrap();
+        let script = format!("#!/bin/sh\nreal() {{ {} \"$@\"; }}\n{script}\n", real.display());
+        // Not written here: a program that another test starts at this moment would have it open, and then it cannot run.
+        let write = ["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh", &script];
+        assert!(Command::new("sh").args(write).arg(dir.join("git")).status().unwrap().success());
+        let search = env::join_paths([dir.to_owned()].into_iter().chain(env::split_paths(&path))).unwrap();
+        let mut config = Config::default();
+        config.sandbox.backend = SandboxBackend::Bwrap;
+        config.sandbox.git = GitAccess::Commit;
+        config.sandbox.env = identity();
+        config.allow.exec = vec!["sh".into()];
+        super::tool_host(&self.root, &config, Redactor::default(), Some(&search))
     }
 
     /// Runs `script` in a shell that may commit.

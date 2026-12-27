@@ -368,16 +368,17 @@ GIT_AUTHOR_EMAIL = "ader@example.org"
 From your global Git configuration programs also get `core.excludesFile`, `core.attributesFile`, `core.autocrlf`,
 `core.eol`, `core.hooksPath` and the hooks that it defines itself (`hook.<name>.command`, since Git 2.54). They get nothing
 else, because it can hold credentials. ader reads neither the system configuration nor an `includeIf` with another
-condition.
+condition. It compares a `gitdir:` with the project's repository only, and what comes from there holds for the submodules, too.
 
 **Commits are not signed**, because programs have no access to your keys. If your global configuration asks for signatures,
 the result says that they are missing. `git rebase -f -S <commit>` signs what came after `<commit>`. If the repository's own
 configuration has `commit.gpgSign`, `git commit` fails and needs `--no-gpg-sign`.
 
 **Hooks run inside the sandbox**: without a network, with an empty home directory, and with the programs they
-[find there](#toolchains-and-package-caches-in-the-home-directory). ader skips none and runs none outside. If a hook does not
-find a program that it needs, the commit fails as it would outside. A hook that is written to skip a check when a file or a
-program is missing skips it here, too. A hook can stash files and restore them, as `lint-staged` and `lefthook` do.
+[find there](#toolchains-and-package-caches-in-the-home-directory). ader skips none and runs none outside. A hook that does not
+find a program it needs fails as it would outside, and stops the commit if it runs before it. A hook that is written to skip
+a check when a file or a program is missing skips it here, too. A hook can stash files and restore them, as `lint-staged` and
+`lefthook` do.
 
 **Linked worktrees and submodules** work. For a linked worktree ader opens the main repository's `.git` to programs, so
 they can read its whole history. It needs no entry in `sandbox.read`. The main checkout and other worktrees keep their branch,
@@ -416,6 +417,8 @@ After a program switched branches, files of Git LFS can be the small pointer fil
 - If ader is killed in the milliseconds in which it moves branches, a part of the moves can be missing, for example a new
   branch without the switch to it. `.git/index.lock` or the lock of a branch can stay behind. Git then names the file to
   remove.
+- What you do in the last milliseconds of a call can be too late for it to notice. If you move a branch just when a program's
+  switch to it arrives, `HEAD` is on your commit and the files are those of the one before, as with two `git` commands at once.
 - With the `reftable` format and a disk that is full to the last few kilobytes, a new branch can stay after an error. The
   message says that the repository could not be put back, and your files are as before.
 - Two marks that a program sets in the index do not arrive in yours: `git update-index --assume-unchanged` and
