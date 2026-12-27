@@ -169,11 +169,17 @@ impl Repo {
 
     /// Runs `script`, and `edit` when it is done but before anything is taken over.
     pub fn during(&self, script: &str, edit: impl FnOnce()) -> Value {
+        self.during_in(&self.root.join(".git"), script, edit)
+    }
+
+    /// The same for a worktree. `common` is the folder of its repository.
+    pub fn during_in(&self, common: &Path, script: &str, edit: impl FnOnce()) -> Value {
         let stage = TempDir::new().unwrap();
         let host = self.host().with_stage_root(stage.path().to_owned());
         // Programs see this file as it is outside.
-        let release = self.root.join(".git/info/exclude");
-        let wait = "touch .git/ready.lock; until grep -q '# go' .git/info/exclude; do sleep 0.02; done";
+        let release = common.join("info/exclude");
+        let wait = "touch ready.lock; until grep -q '# go' info/exclude; do sleep 0.02; done";
+        let wait = format!("cd '{}'; {wait}", common.display());
         thread::scope(|scope| {
             let run = scope.spawn(|| super::sh(&host, &format!("{script}\n{wait}")));
             let start = Instant::now();

@@ -141,23 +141,15 @@ fn a_commit_in_the_main_checkout_is_no_conflict() {
         return;
     }
     let main = Repo::new(&[]);
-    let repo = worktree(&main);
-    // The signal to go on is in the common folder.
-    let link = Repo { base: repo.base, root: repo.root };
-    let release = main.root.join(".git/info/exclude");
-    let result = thread::scope(|scope| {
-        let run = scope.spawn(|| {
-            let wait = format!("until grep -q '# go' {}; do sleep 0.02; done", release.display());
-            link.sh(&format!("echo i > i; git add i; git commit -qm x; git reset -q --soft HEAD; git commit -q --amend -m inside; {wait}"))
-        });
-        thread::sleep(std::time::Duration::from_millis(300));
+    let link = worktree(&main);
+    let script =
+        "echo i > i; git add i; git commit -qm x; git reset -q --soft HEAD; git commit -q --amend -m inside";
+    let result = link.during_in(&main.root.join(".git"), script, || {
         main.write("m", "m\n");
         main.git(&["add", "m"]);
         main.git(&["commit", "-qm", "outside"]);
         // Each has an `ORIG_HEAD` of its own.
         main.git(&["reset", "-q", "--soft", "HEAD"]);
-        fs::write(&release, "# go\n").unwrap();
-        run.join().unwrap()
     });
     assert_eq!((code(&result), result.get("discarded_changes")), (0, None), "{result}");
     assert_eq!((main.log(), main.status()), ("outside first".into(), String::new()));
