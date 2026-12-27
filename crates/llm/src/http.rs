@@ -23,6 +23,12 @@ pub(crate) const MAX_RETRY_AFTER_SECS: f64 = 86_400.0;
 /// How often a blocked wait looks at the cancel flag.
 pub(crate) const CANCEL_POLL: Duration = Duration::from_millis(25);
 
+/// The HTTP client of the requests ader makes besides those to a model (the MCP client): TLS by rustls, no
+/// redirects, the proxy of the credential store, an error status is a response.
+pub fn http_agent() -> ureq::Agent {
+    new_agent(true)
+}
+
 pub(crate) fn new_agent(detect_proxy: bool) -> ureq::Agent {
     // rustls deprecates the ring provider only for lacking post-quantum key exchange;
     // classical X25519/P-256 is what we can offer without aws-lc.

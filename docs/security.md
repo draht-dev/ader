@@ -9,7 +9,9 @@ Review changes before running them outside ader.
 
 Without configuration, tools can read and write the project and cannot run programs
 or use the network. A project can change those defaults, including setting
-`sandbox.backend = "off"`, but only your global file can list hosts for the network.
+`sandbox.backend = "off"`, but only your global file can list hosts for the network. It
+can define [MCP servers](mcp.md#servers-of-a-project-file), but they get no variable and
+no connection that your global file does not permit.
 Read the project's `ader.toml` first. Its `AGENTS.md` and skills become part of the
 prompt: they [cannot change a setting](repl.md#what-project-text-can-do), but they can
 tell the model what to do. Put restrictions you need to keep in your
@@ -69,6 +71,12 @@ that refused the call. Earlier writes can persist even if a later call fails.
 - `allow.net` lists the hosts that `net.fetch` and, through ader's proxy, programs may
   reach. Without an entry there is no `net.fetch`. A listed host is trusted with
   whatever a script sends to it. See [network access](network.md).
+- `[mcp.<name>]` adds the tools of an [MCP server](mcp.md). A server behind a `url` is
+  trusted with whatever a script sends to it, and `allow.net` does not apply to it. One
+  that is a program runs in the sandbox like a program of `exec`, without a network. If your
+  global file defines it, it needs no entry in `allow.exec`. With `sandbox = false` there, it
+  runs [outside the sandbox](mcp.md#outside-the-sandbox) with your account's access. A project
+  cannot set that.
 - `allow.exec` names programs that `tools.exec` may start directly. The host resolves
   bare names on a search path excluding empty, relative and project entries. It
   passes arguments directly, without a shell. An allowed interpreter, build tool
@@ -89,9 +97,11 @@ except through ader's proxy to the hosts in `allow.net`, which needs bubblewrap.
 does not block ader's own model requests.
 
 **`off` runs commands with your user account's access.** ader warns when such a
-task can run programs. It still filters private environment variables. A program
+task can run programs, through `exec` or as [MCP servers](mcp.md). It still filters
+private environment variables. A program
 can otherwise access your files, credentials, processes and network directly.
-Do not enable it for untrusted code.
+Do not enable it for untrusted code. If only one MCP server needs it, take
+[that server](mcp.md#outside-the-sandbox) out of the sandbox and leave it on for the rest.
 
 ### Important limits
 
@@ -153,7 +163,7 @@ contains a credential and cannot be changed safely, ader stops the task.
 
 Redaction matches known text. It also checks environment variables whose names
 contain `KEY`, `TOKEN`, `SECRET` or `PASSWORD`, subject to the same length and
-protocol restrictions. It cannot recognize every secret in a file, an encoded
+protocol restrictions, and every variable that a configured MCP server refers to. It cannot recognize every secret in a file, an encoded
 value or output rearranged by a command. Panic diagnostics and the sandbox
 helper's own stderr bypass the normal output filter. Restrict reads first.
 

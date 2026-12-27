@@ -252,6 +252,11 @@ impl SandboxRuntime {
         self.landlock_abi_cap = Some(abi);
     }
 
+    /// The directories programs are looked up in.
+    pub fn path_dirs(&self) -> &[PathBuf] {
+        &self.path_dirs
+    }
+
     pub fn is_off(&self) -> bool {
         self.want.is_none()
     }
@@ -435,6 +440,22 @@ impl SandboxRuntime {
         }
     }
 
+    /// An empty directory for a program that must not start in the project.
+    pub fn own_dir(&self) -> Result<OwnDir, HostError> {
+        let (dir, lock) = self.call_dir()?;
+        let own = OwnDir { cwd: dir.join("cwd"), dir, _lock: lock };
+        let made = DirBuilder::new().mode(0o700).create(&own.cwd).and_then(|()| own.cwd.canonicalize());
+        let fail = |why: String| {
+            HostError::new(format!("exec: cannot give the program a directory of its own: {why}"))
+        };
+        let real = made.map_err(|e| fail(e.to_string()))?;
+        // The cache directory can be a link, and a project can hold everything.
+        if real.starts_with(&self.project_root) {
+            return Err(fail(format!("{} is inside the project", real.display())));
+        }
+        Ok(own)
+    }
+
     /// Creates the call's private directory, with the job description and the scratch
     /// directory in it, and the plan for what happens afterwards. All of it disappears with the
     /// returned [`Job`].
@@ -447,6 +468,7 @@ impl SandboxRuntime {
             plan: Plan::Native { before: BTreeSet::new(), roots: Vec::new() },
             handoff: None,
             finished: false,
+            applied: false,
             sb: sb.clone(),
         };
         let fail = |what: &str, e: &dyn std::fmt::Display| {
@@ -462,7 +484,7 @@ impl SandboxRuntime {
             argv0: run.argv0.to_owned(),
             args: run.args.to_vec(),
             cwd: Os::new(run.cwd),
-            env: self.environment(&scratch),
+            env: self.environment(&scratch, run.env),
             read: self.toolchains.read(sb).iter().map(Os::new).collect(),
             links: self.toolchains.links().iter().map(|(link, to)| (Os::new(link), Os::new(to))).collect(),
             write: Vec::new(),
@@ -541,7 +563,7 @@ impl SandboxRuntime {
                 job.plan = Plan::Staged { overlays: staged, protected: found.independent };
             }
         }
-        if self.proxy {
+        if self.proxy && run.proxy {
             let handoff = Handoff::bind(&job.dir).map_err(|e| fail("network proxy", &e))?;
             spec.net = Net::Proxy { handoff: Os::new(handoff.path()) };
             let proxy = format!("http://{PROXY_ADDR}");
@@ -565,7 +587,7 @@ impl SandboxRuntime {
         Ok(job)
     }
 
-    fn environment(&self, scratch: &Path) -> Vec<(Os, Os)> {
+    fn environment(&self, scratch: &Path, extra: &[(String, String)]) -> Vec<(Os, Os)> {
         let mut vars: Vec<(OsString, OsString)> = Vec::new();
         if let Ok(path) = env::join_paths(&self.path_dirs) {
             vars.push(("PATH".into(), path));
@@ -581,6 +603,7 @@ impl SandboxRuntime {
         }
         // Later ones win where the environment is set.
         vars.extend(self.toolchains.env().iter().map(|(name, value)| (name.into(), value.into())));
+        vars.extend(extra.iter().map(|(name, value)| (name.into(), value.into())));
         vars.iter().map(|(k, v)| (Os::new(k), Os::new(v))).collect()
     }
 }
@@ -650,6 +673,10 @@ pub struct Run<'a> {
     pub argv0: &'a str,
     pub args: &'a [String],
     pub cwd: &'a Path,
+    /// Added to the environment every program gets; a name that is there already is replaced.
+    pub env: &'a [(String, String)],
+    /// Whether somebody will run the proxy for it, see [`Job::take_handoff`]. If not, it has no network.
+    pub proxy: bool,
 }
 
 enum Plan {
@@ -671,6 +698,20 @@ pub struct Outcome {
 }
 
 /// One sandboxed call: its private directory (removed on drop) and what to do afterwards.
+/// See [`SandboxRuntime::own_dir`]. Removed when it is dropped.
+pub struct OwnDir {
+    pub cwd: PathBuf,
+    dir: PathBuf,
+    /// As in [`Job`].
+    _lock: File,
+}
+
+impl Drop for OwnDir {
+    fn drop(&mut self) {
+        let _ = remove_tree(&self.dir);
+    }
+}
+
 pub struct Job {
     dir: PathBuf,
     /// Held for the life of the call: a directory whose lock is free belongs to a dead ader
@@ -681,6 +722,8 @@ pub struct Job {
     /// The program's network: where the sandbox passes the proxy's listener out.
     handoff: Option<Handoff>,
     finished: bool,
+    /// Whether staged changes were applied, or applying them failed.
+    applied: bool,
     sb: Sandbox,
 }
 
@@ -712,6 +755,35 @@ impl Job {
         (!text.is_empty()).then(|| text.to_owned())
     }
 
+    /// Deletes the job description, which holds the program's environment. Only once the program runs: the
+    /// helper reads the file twice on the way there.
+    pub fn forget_description(&self) {
+        let _ = fs::remove_file(self.dir.join("job.json"));
+    }
+
+    /// Whether the running program may have changed something since the job was prepared. Staged: a
+    /// look at the upper directories, which hold an entry for every change. Native: always, as nothing
+    /// short of `finish` can tell.
+    pub fn touched(&self) -> bool {
+        let Plan::Staged { overlays, .. } = &self.plan else { return true };
+        let mode = |path: &Path| fs::symlink_metadata(path).map(|m| m.mode()).ok();
+        overlays.iter().any(|(live, upper)| {
+            mode(live) != mode(upper)
+                || fs::read_dir(upper).map_or(true, |mut entries| entries.next().is_some())
+        })
+    }
+
+    /// Whether the call may have changed the project so far. Staged: not before [`Job::finish`] applies something.
+    /// Native: always, as the program works in place.
+    pub fn changed_project(&self) -> bool {
+        self.applied || matches!(self.plan, Plan::Native { .. })
+    }
+
+    /// What to say of a refusal the program reported before it ended with `code`.
+    pub fn refusal_hint(&self, code: Option<i32>, stderr: &[u8]) -> Option<String> {
+        refusal::hint(matches!(self.plan, Plan::Native { .. }), code, stderr)
+    }
+
     /// After the program is gone, whichever way the call ended. Staged: checks every change
     /// against the protected-path policy and applies all or none (`apply` false: none, counted
     /// as discarded). Native: removes protected names that the program managed to create.
@@ -724,10 +796,12 @@ impl Job {
         alive: &(dyn Fn() -> Result<(), Stop> + Sync),
     ) -> Result<Outcome, HostError> {
         self.finished = true;
-        let hint = refusal::hint(matches!(self.plan, Plan::Native { .. }), code, stderr);
+        let hint = self.refusal_hint(code, stderr);
         match &self.plan {
             Plan::Staged { overlays, protected } => {
-                let mut outcome = finish_staged(&self.sb, overlays, protected, &self.dir, apply, alive)?;
+                let applied = &mut self.applied;
+                let mut outcome =
+                    finish_staged(&self.sb, overlays, protected, &self.dir, apply, alive, applied)?;
                 outcome.hint = [outcome.hint, hint].into_iter().flatten().reduce(|a, b| a + " " + &b);
                 Ok(outcome)
             }
@@ -830,6 +904,7 @@ fn finish_staged(
     job_dir: &Path,
     apply: bool,
     alive: &(dyn Fn() -> Result<(), Stop> + Sync),
+    touched: &mut bool,
 ) -> Result<Outcome, HostError> {
     let not_applied = |why: &str| {
         HostError::new(format!(
@@ -904,7 +979,13 @@ fn finish_staged(
             Home { root: root.clone(), base, dir }
         })
         .collect();
-    match stage::apply(&changes, &homes, alive) {
+    let result = stage::apply(&changes, &homes, alive);
+    // Also changes that were undone: somebody may have seen them.
+    *touched = match &result {
+        Ok(applied) => applied.count > 0,
+        Err(e) => e.began,
+    };
+    match result {
         Ok(applied) => Ok(Outcome {
             applied: applied.count,
             hint: retained_hint(&applied.retained),
@@ -1278,13 +1359,15 @@ mod tests {
         fs::write(upper.join("new"), "x").unwrap();
         let sb = Sandbox::new(&root, &allow(&["."])).unwrap();
         let overlays = vec![(root.clone(), upper)];
-        let outcome = finish_staged(&sb, &overlays, &[], &job, true, &|| Err(Stop::CommandTimeout)).unwrap();
+        let mut applied = false;
+        let mut finish = |stop| finish_staged(&sb, &overlays, &[], &job, true, &|| Err(stop), &mut applied);
+        let outcome = finish(Stop::CommandTimeout).unwrap();
         assert!(outcome.timed_out && outcome.applied == 0, "{outcome:?}");
         for stop in [Stop::Cancelled, Stop::ScriptDeadline] {
-            let e = finish_staged(&sb, &overlays, &[], &job, true, &|| Err(stop)).unwrap_err();
+            let e = finish(stop).unwrap_err();
             assert!(e.message.contains("NOT applied"), "{e:?}");
         }
-        assert!(!root.join("new").exists());
+        assert!(!applied && !root.join("new").exists());
     }
 
     #[test]

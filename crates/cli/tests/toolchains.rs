@@ -7,10 +7,13 @@ use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 use ader_config::{Config, SandboxBackend};
+use ader_engine::CallContext;
 use ader_hooks::Redactor;
-use ader_tools::ToolHost;
+use ader_tools::{ServiceError, ServiceProgram, ToolHost};
 use common::{call, call_tool, code, each_backend, on_path, sh, task, SECRET};
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -292,6 +295,44 @@ fn a_program_that_leads_out_of_reach_is_named_with_the_key() {
             assert_eq!(stdout(&r), says, "{r}");
         }
     });
+}
+
+/// The program of an MCP server gets the same directories and variables, its own `env` last, and the same
+/// explanation when it cannot start.
+#[test]
+fn the_program_of_a_server_is_treated_like_any_other() {
+    let ask = |m: &Machine, backend, sandbox: &str| {
+        let env = vec![("BOTH".to_owned(), "its own".to_owned())];
+        let program =
+            ServiceProgram { name: "server".into(), args: vec![], env, global: true, sandbox: true };
+        let (cancel, until) = (AtomicBool::new(false), Instant::now() + Duration::from_secs(30));
+        let ctx = CallContext::new(until, &cancel);
+        let h = m.host(backend, sandbox);
+        let mut service = h.launcher().start(&program, &ctx).unwrap_or_else(|e| panic!("{}", e.message));
+        let answer = service.send(b"hello", until, &ctx).and_then(|()| service.receive(until, &ctx));
+        answer.map(|line| String::from_utf8(line).unwrap())
+    };
+    let machine = || {
+        let m = Machine::new();
+        m.script("home/npm/lib/server.sh", "#!/bin/sh\nread -r line\necho \"$line, $LISTED, $BOTH\"\n");
+        symlink(m.at("home/npm/lib/server.sh"), m.at("bin/server")).unwrap();
+        m
+    };
+    let answers = |backend| {
+        let sandbox = "read = [\"@/home/npm\"]\nenv = { LISTED = \"listed\", BOTH = \"listed\" }";
+        assert_eq!(ask(&machine(), backend, sandbox).unwrap(), "hello, listed, its own", "{backend:?}");
+    };
+    each_backend(|backend| {
+        let m = machine();
+        let Err(ServiceError::NotStarted(message)) = ask(&m, backend, "") else {
+            panic!("{backend:?}: it started")
+        };
+        assert!(message.starts_with("the sandbox could not start it: "), "{message}");
+        assert!(message.contains(m.at("home/npm/lib/server.sh").to_str().unwrap()), "{message}");
+        assert!(message.contains("sandbox.read"), "{message}");
+        answers(backend);
+    });
+    answers(SandboxBackend::Off);
 }
 
 /// The place a program is in may be listed while a link on the way there is missing. The error names what

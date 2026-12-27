@@ -256,6 +256,12 @@ The host checks cancellation and the deadline again before entering
 deadline. A failed script signals those calls to stop. A running provider
 must cooperate with cancellation.
 
+A namespace whose tools are known only at run time is registered with
+[`with_late_namespaces`](../crates/tools/src/late.rs). The prompt names it, and
+the provider's `list` runs when a script first asks for it. A provider that needs
+a program to stay up between calls starts it with a
+[`Launcher`](../crates/tools/src/service.rs), which applies the rules of `exec`.
+
 Hosts in one process share a lock for the same canonical project root.
 Understating access can permit races. Another process, including another
 ader instance or an editor, is outside the lock. A provider panic becomes

@@ -1,5 +1,6 @@
 //! `exec`: run an allowed program without a shell.
 
+use std::cell::Cell;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -24,7 +25,7 @@ use crate::args::{Args, Spec};
 use crate::net::{Net, Record};
 use crate::net_proxy::ExecNet;
 use crate::paths::Sandbox;
-use crate::sandbox::{self, Chosen, Run, SandboxRuntime};
+use crate::sandbox::{self, Chosen, Job, Run, SandboxRuntime};
 use crate::stage::Stop;
 
 const DEFAULT_TIMEOUT_S: u64 = 120;
@@ -75,13 +76,13 @@ pub fn resolve_programs(names: &[String], dirs: &[PathBuf], project_root: &Path)
 
 pub struct ExecReq {
     pub cmd: String,
-    program: PathBuf,
+    pub program: PathBuf,
     pub args: Vec<String>,
     cwd: PathBuf,
     stdin: Option<String>,
     timeout: Duration,
     /// `None` when `[sandbox] backend = "off"`.
-    confinement: Option<Chosen>,
+    pub confinement: Option<Chosen>,
 }
 
 pub fn policy(
@@ -120,11 +121,7 @@ pub fn policy(
         }
         .into());
     };
-    let Some(path) = &program.path else {
-        return Err(HostError::new(format!(
-            "exec: `{cmd}` was not found on PATH (project-local, relative and empty PATH entries are ignored)"
-        )));
-    };
+    let path = program.path.clone().ok_or_else(|| not_found(&cmd))?;
 
     let cwd = sb.resolve(&cwd_raw, true)?;
     if !cwd.starts_with(sb.root()) {
@@ -145,13 +142,32 @@ pub fn policy(
     let confinement = rt.choose(sb)?;
     Ok(ExecReq {
         cmd,
-        program: path.clone(),
+        program: path,
         args: cmd_args,
         cwd,
         stdin,
         timeout: Duration::from_secs(timeout_s),
         confinement,
     })
+}
+
+/// A request for a program that runs outside the sandbox in `cwd`, whatever `[sandbox]` says.
+pub fn outside(program: &Program, args: Vec<String>, cwd: PathBuf) -> Result<ExecReq, HostError> {
+    Ok(ExecReq {
+        cmd: program.name.clone(),
+        program: program.path.clone().ok_or_else(|| not_found(&program.name))?,
+        args,
+        cwd,
+        stdin: None,
+        timeout: Duration::from_secs(DEFAULT_TIMEOUT_S),
+        confinement: None,
+    })
+}
+
+fn not_found(cmd: &str) -> HostError {
+    HostError::new(format!(
+        "exec: `{cmd}` was not found on PATH (project-local, relative and empty PATH entries are ignored)"
+    ))
 }
 
 /// Holds one program start.
@@ -167,6 +183,47 @@ pub fn budget<'m>(task: &'m Meter, req: &ExecReq) -> Result<Reservation<'m>, Hos
     })
 }
 
+/// The process that runs `req`, with `extra` added to the environment. A sandboxed program is run by
+/// `helper supervise <job>`, which sandboxes it and kills what it leaves behind; the job files live as
+/// long as the job. Without a sandbox the program gets ader's environment minus what looks like a secret,
+/// and a helper, if there is one, becomes it in a session of its own. Either way the process is, or makes
+/// itself, the leader of a process group.
+///
+/// `proxy`: the caller takes the job's handoff and runs the proxy to the hosts of `allow.net`. Without it
+/// a sandboxed program has no network, whatever is listed there.
+pub fn command_for(
+    req: &ExecReq,
+    sb: &Sandbox,
+    sandbox: &SandboxRuntime,
+    extra: &[(String, String)],
+    proxy: bool,
+) -> Result<(Command, Option<Job>), HostError> {
+    let Some(available) = &req.confinement else {
+        let mut command = match sandbox.starter() {
+            Some(helper) => ader_sandbox::own_session(helper, &req.program, &req.cmd),
+            None => {
+                let mut command = Command::new(&req.program);
+                command.arg0(&req.cmd).process_group(0);
+                command
+            }
+        };
+        command.args(&req.args).current_dir(&req.cwd);
+        // Lossy: a name that is not UTF-8 (`OPENAI_\xff`) keeps its prefix and is still removed.
+        for (name, _) in std::env::vars_os() {
+            if is_private_env_name(&name.to_string_lossy()) {
+                command.env_remove(name);
+            }
+        }
+        let listed = sandbox.toolchains.env().iter().chain(extra);
+        command.envs(listed.map(|(name, value)| (name, value)));
+        return Ok((command, None));
+    };
+    let run =
+        Run { program: &req.program, argv0: &req.cmd, args: &req.args, cwd: &req.cwd, env: extra, proxy };
+    let mut job = sandbox.prepare(sb, available, &run)?;
+    Ok((job.command(), Some(job)))
+}
+
 /// What the body needs from the host besides the request.
 pub struct ExecEnv<'a> {
     pub files: &'a TaskSpills,
@@ -179,6 +236,8 @@ pub struct ExecEnv<'a> {
     pub net: &'a Net,
     /// Takes every connection the program makes.
     pub record: &'a dyn Fn(Record),
+    /// Set when the call may have changed the project.
+    pub changed: &'a Cell<bool>,
 }
 
 /// Runs the program on this thread: one poll loop feeds stdin and drains both pipes. Only
@@ -200,39 +259,7 @@ pub fn body(
     if start >= deadline {
         return Err(HostError::new("exec: the script's time limit is already over"));
     }
-    // A sandboxed call runs `helper supervise <job>`, which sandboxes the program and kills what
-    // it leaves behind; the job files live as long as `job`. Without a sandbox the program gets ader's
-    // environment minus what looks like a secret, and a helper becomes it in a session of its own.
-    let mut job = None;
-    let starter = env.sandbox.starter().filter(|_| req.confinement.is_none());
-    let mut command = match &req.confinement {
-        Some(available) => {
-            let run = Run { program: &req.program, argv0: &req.cmd, args: &req.args, cwd: &req.cwd };
-            let mut prepared = env.sandbox.prepare(env.sb, available, &run)?;
-            let command = prepared.command();
-            job = Some(prepared);
-            command
-        }
-        None => {
-            let mut command = match starter {
-                Some(helper) => ader_sandbox::own_session(helper, &req.program, &req.cmd),
-                None => {
-                    let mut command = Command::new(&req.program);
-                    command.arg0(&req.cmd).process_group(0);
-                    command
-                }
-            };
-            command.args(&req.args).current_dir(&req.cwd);
-            // Lossy: a name that is not UTF-8 (`OPENAI_\xff`) keeps its prefix and is still removed.
-            for (name, _) in std::env::vars_os() {
-                if is_private_env_name(&name.to_string_lossy()) {
-                    command.env_remove(name);
-                }
-            }
-            command.envs(env.sandbox.toolchains.env().iter().map(|(name, value)| (name, value)));
-            command
-        }
-    };
+    let (mut command, mut job) = command_for(&req, env.sb, env.sandbox, &[], true)?;
     // Ends with the call, however that ends.
     let mut network =
         job.as_mut().and_then(|job| job.take_handoff()).map(|h| ExecNet::new(h, env.net, env.record));
@@ -244,6 +271,8 @@ pub fn body(
     let mut child =
         command.spawn().map_err(|e| HostError::new(format!("exec: cannot start `{}`: {e}", req.cmd)))?;
     held.spend(1);
+    // Without staging every start may.
+    env.changed.set(job.as_ref().is_none_or(Job::changed_project));
     env.sandbox.started(req.confinement.as_ref());
 
     let setup = |what: &str, e: io::Error| HostError::new(format!("exec: cannot set up {what}: {e}"));
@@ -343,7 +372,7 @@ pub fn body(
                 req.cmd
             )));
         }
-    } else if starter.is_some() {
+    } else if env.sandbox.starter().is_some() {
         if let Some(why) = sandbox::setup_failure(status.code(), &err.head) {
             return Err(HostError::new(format!("exec: cannot start `{}`: {why}", req.cmd)));
         }
@@ -365,7 +394,9 @@ pub fn body(
                 Ok(())
             }
         };
-        outcome = job.finish(!stopped, code, &err.head, &alive)?;
+        let finished = job.finish(!stopped, code, &err.head, &alive);
+        env.changed.set(job.changed_project());
+        outcome = finished?;
         timed_out |= outcome.timed_out;
         if status.code() != Some(0) && !timed_out {
             let missing = env.sandbox.toolchains.missing_cache(env.sb, &req.cmd, [&out.head, &err.head]);
@@ -430,7 +461,7 @@ const SUPERVISOR_GRACE: Duration = Duration::from_secs(12);
 /// nothing and there is no group; no other process can have made one, because the child is not reaped
 /// and so its pid is still taken. The child has to go first: the other way round it could take that
 /// step, and start something, after the group kill found no group.
-fn kill_all(child: &mut Child, pid: Option<Pid>, job: Option<&sandbox::Job>) {
+pub fn kill_all(child: &mut Child, pid: Option<Pid>, job: Option<&Job>) {
     if let (Some(job), Some(pid)) = (job, pid) {
         if job.reaped_code().is_some() {
             return;
@@ -451,7 +482,7 @@ fn kill_all(child: &mut Child, pid: Option<Pid>, job: Option<&sandbox::Job>) {
 }
 
 /// Waits for a killed child, but not for good: a process stuck in the kernel must not hang the call.
-fn reap(child: &mut Child, pid: Option<Pid>, job: Option<&sandbox::Job>) -> Option<ExitStatus> {
+pub fn reap(child: &mut Child, pid: Option<Pid>, job: Option<&Job>) -> Option<ExitStatus> {
     let until = Instant::now() + PIPE_GRACE;
     loop {
         match child.try_wait() {
@@ -501,13 +532,13 @@ fn wait_for_exit(
     }
 }
 
-fn nonblocking(fd: OwnedFd) -> io::Result<File> {
+pub fn nonblocking(fd: OwnedFd) -> io::Result<File> {
     fcntl_setfl(&fd, fcntl_getfl(&fd)? | OFlags::NONBLOCK)?;
     Ok(File::from(fd))
 }
 
 /// Whether the child has exited, without reaping it.
-fn exited(child: &mut Child, pid: Option<Pid>) -> bool {
+pub fn exited(child: &mut Child, pid: Option<Pid>) -> bool {
     match pid.map(|pid| {
         waitid(WaitId::Pid(pid), WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT)
     }) {

@@ -1,0 +1,26 @@
+[package]
+name = "ader-mcp"
+description = "MCP client: the tools of configured servers, over stdio and Streamable HTTP"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ader-config.workspace = true
+ader-credentials.workspace = true
+ader-engine.workspace = true
+ader-llm.workspace = true
+ader-tools.workspace = true
+serde_json.workspace = true
+base64 = "0.23"
+# The client of ader-llm, which chooses its features and the TLS provider.
+ureq = { version = "3", default-features = false }
+
+[dev-dependencies]
+ader-hooks.workspace = true
+tempfile = "3"

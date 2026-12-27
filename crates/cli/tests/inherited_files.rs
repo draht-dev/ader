@@ -92,6 +92,31 @@ fn the_handover_pipe_is_closed_even_when_the_sandbox_is_off() {
     program("off", true);
 }
 
+/// A server is started like any other program: it holds none of them, and the user hears that it runs under Landlock.
+#[test]
+fn a_server_program_under_landlock_in_place_of_bubblewrap() {
+    let _launch = LAUNCH.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(why) = common::landlock_problem() {
+        eprintln!("SKIPPED landlock: {why}");
+        return;
+    }
+    let project = tempfile::tempdir().unwrap();
+    let global = tempfile::tempdir().unwrap();
+    let config = "[sandbox]\nbwrap_path = '/nonexistent/bwrap'\n[mcp.demo]\ncommand = ['bash', 'look.sh']\n";
+    fs::write(global.path().join("ader.toml"), config).unwrap();
+    let file = inherit(File::open(global.path()).unwrap());
+    let look = format!("(: <&{}) 2>/dev/null && echo open >&2\necho looked >&2\n", file.as_raw_fd());
+    fs::write(project.path().join("look.sh"), look).unwrap();
+    // It ends without an answer, and the error shows what it wrote.
+    let script = "const said = await tools.demo.x({}).then(String, e => e.message);
+                  if (!said.includes('looked') || said.includes('open')) throw Error(said);";
+    let out = task::run(project.path(), global.path(), &[script], |_| {});
+    assert_eq!(task::events(&out, "script_end")[0]["ok"], true, "{out:?}");
+    let warnings = task::events(&out, "warning");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0]["message"].as_str().unwrap().contains("Landlock"), "{warnings:?}");
+}
+
 #[test]
 fn the_real_parser_worker_drops_inherited_files_before_serving() {
     let _launch = LAUNCH.lock().unwrap_or_else(|e| e.into_inner());

@@ -56,7 +56,7 @@ project at all (see the table).
 | `hooks.truncate_kb` | limit | at most the global value |
 | `hooks.deny` | deny list | add patterns, never remove one: both lists apply, so `deny = []` changes nothing. No value is an error for loosening |
 | `hooks.log` | safeguard (audit log) | not turn it off when the global file turns it on; may turn it on |
-| `sandbox.backend` | safeguard (OS sandbox for `exec`) | not use `off` when the global value is `auto`, `landlock` or `bwrap`; may narrow a global `auto` to `landlock` or `bwrap`; may not switch a global `landlock` or `bwrap` to another value |
+| `sandbox.backend` | safeguard (OS sandbox for `exec`) | not use `off` when the global value is `auto`, `landlock` or `bwrap`, or when the global file has none and defines an MCP server that runs in the sandbox; may narrow a global `auto` to `landlock` or `bwrap`; may not switch a global `landlock` or `bwrap` to another value |
 | `sandbox.bwrap_path` | global only | not set it at all, whether or not the global file does (a bwrap binary named by a project would run unconfined and defeat the sandbox); the error is exit 2 and names the project file and line |
 | `sandbox.read` | global only | not set it at all, as `sandbox.bwrap_path` (a cloned project could show programs any directory of the user). In the global file: absolute paths or `~/…`, for programs only ([sandbox.md](sandbox.md#toolchains-and-package-caches-in-the-home-directory)). An entry that does not exist is skipped, because a global file is often shared between machines. A relative path is an error, and so is one that leads (`..` and links followed) to the home directory or above it, to ader's configuration or cache directory or a directory that holds one, to the temporary directory, or into `/proc` or `/dev` |
 | `sandbox.env` | global only | not set it at all, as `sandbox.bwrap_path` (a cloned project could make programs load what it names). In the global file: names and fixed values; `~/` at the start of a value is the home directory, everything else stays as written (`$HOME` too). An error: a name that looks like a credential or belongs to a provider or a proxy, and `PATH`, `HOME`, `TMPDIR`, `TERM` |
@@ -64,6 +64,10 @@ project at all (see the table).
 | `model.effort` | free | any level |
 | `hooks.hint` | free | either (it only changes the prompt text) |
 | `code.graph` | free | name another graph file; the project value wins over the global one. It names a file, not a permission: reading it is checked against the layered `allow.read` |
+| `mcp.<name>` of the global file | fixed | not change it; may write `enabled = false` to switch the server off ([mcp.md](mcp.md)) |
+| `mcp.<name>` of the project | permitted by the global file | define a server; a stdio server only while the sandbox is on, `env` and `headers` only with variables in `mcp.project_env`, `url` only with a host in `mcp.project_hosts`. The program must also be in the effective `allow.exec`, but that is no error at the start: [the first use fails](mcp.md#servers-of-a-project-file) |
+| `mcp.<name>.sandbox` | global only | not set it at all, also not to `true` or on an entry that only switches the server off: `false` runs the server [with the user's rights](mcp.md#outside-the-sandbox) |
+| `mcp.project_env`, `mcp.project_hosts` | global only | not set them at all; without them no server of a project file gets a variable or a connection |
 
 The effective value of a field both files set is the project's, which is known to be at least as
 strict as the global one (`hooks.deny` is the exception: the global patterns, then the project's). For lists this is the intersection in effect: the project list is a

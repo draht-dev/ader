@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use ader_config::Config;
+use ader_config::{Config, McpServer, McpTransport, SandboxBackend};
 use ader_core::{Agent, Conversation, Event, Exit, ProjectContext, Task};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::io::{read, Errno};
@@ -98,6 +98,10 @@ pub fn start(agent: Agent, config: &Config, root: &Path, session: bool, project:
         let names: Vec<&str> = project.skills().iter().map(|s| s.name.as_str()).collect();
         say(format_args!("skills: {}", names.join(", ")));
     }
+    let servers: Vec<String> = config.mcp.enabled().map(|server| shown(server, config)).collect();
+    if !servers.is_empty() {
+        say(format_args!("MCP servers: {}", servers.join(", ")));
+    }
     say("/help lists the commands, Ctrl+D ends ader");
 
     let agent = agent.with_project(project).with_own_sessions();
@@ -127,6 +131,15 @@ pub fn start(agent: Agent, config: &Config, root: &Path, session: bool, project:
         if let Some(code) = signals.leaving() {
             return code;
         }
+    }
+}
+
+/// The name of a server, with a mark if it is a program that no sandbox holds.
+fn shown((name, server, transport): (&str, &McpServer, &McpTransport), config: &Config) -> String {
+    let confined = server.sandbox && config.sandbox.backend != SandboxBackend::Off;
+    match transport {
+        McpTransport::Stdio { .. } if !confined => format!("{name} (no sandbox)"),
+        _ => name.to_owned(),
     }
 }
 

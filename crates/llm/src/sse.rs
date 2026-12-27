@@ -2,19 +2,23 @@
 
 /// Longest line, and longest event data, accepted.
 const MAX_BUFFER: usize = 16 * 1024 * 1024;
+/// What a line has besides its data.
+const DATA_FIELD: &str = "data: ";
 
-pub(crate) struct SseParser {
+pub struct SseParser {
     buf: Vec<u8>,
     /// `buf[..scanned]` holds no line terminator, so a rescan starts here.
     scanned: usize,
     /// The previous line ended in a bare `\r` at the end of the buffer; a following `\n`
     /// belongs to that terminator.
     skip_lf: bool,
-    data: Vec<String>,
+    /// The data of the event so far, its lines joined with `\n`.
+    data: Option<String>,
     /// The `event:` name given since the last event was dispatched, and the one of the event dispatched last.
     name: Option<String>,
     last_name: Option<String>,
-    data_len: usize,
+    /// Longest line, and longest data as joined.
+    line_limit: usize,
     limit: usize,
     /// Whether a line was read yet: a byte order mark may only be where the stream begins, and is refused there.
     started: bool,
@@ -32,18 +36,23 @@ impl SseParser {
             buf: Vec::new(),
             scanned: 0,
             skip_lf: false,
-            data: Vec::new(),
+            data: None,
             name: None,
             last_name: None,
-            data_len: 0,
+            line_limit: limit,
             limit,
             started: false,
         }
     }
 
+    /// For events whose data is a message of at most `limit` bytes: the field name in front of it is not counted.
+    pub fn with_data_limit(limit: usize) -> Self {
+        Self { line_limit: limit.saturating_add(DATA_FIELD.len()), ..Self::with_limit(limit) }
+    }
+
     /// Adds input. The size of a line is checked as the line is consumed (see [`SseParser::next_event`]), never on
     /// what a read happened to bring, so the outcome does not depend on where the reads were cut.
-    pub(crate) fn push(&mut self, bytes: &[u8]) {
+    pub fn push(&mut self, bytes: &[u8]) {
         self.buf.extend_from_slice(bytes);
     }
 
@@ -70,13 +79,13 @@ impl SseParser {
     /// The input ended inside an event or inside a line (a field name cut off, a `data` line without its terminator):
     /// what is missing may have held the usage.
     pub(crate) fn unfinished(&self) -> bool {
-        !self.data.is_empty() || !self.buf.is_empty()
+        self.data.is_some() || !self.buf.is_empty()
     }
 
     /// Next complete event's `data` payload (multi-line data joined with `\n`).
     /// The `event:` name is ignored: the API repeats it as `type` inside the JSON.
     /// Lines end in `\n`, `\r\n` or a bare `\r`, as the SSE spec says.
-    pub(crate) fn next_event(&mut self) -> Result<Option<String>, String> {
+    pub fn next_event(&mut self) -> Result<Option<String>, String> {
         loop {
             if self.skip_lf && !self.buf.is_empty() {
                 if self.buf[0] == b'\n' {
@@ -87,13 +96,13 @@ impl SseParser {
             let Some(rel) = self.buf[self.scanned..].iter().position(|&b| b == b'\n' || b == b'\r') else {
                 self.scanned = self.buf.len();
                 // Whatever is left is the start of one line, and it is already too long.
-                if self.buf.len() > self.limit {
+                if self.buf.len() > self.line_limit {
                     return Err(format!("SSE line too large (over {} bytes)", self.limit));
                 }
                 return Ok(None);
             };
             let end = self.scanned + rel;
-            if end > self.limit {
+            if end > self.line_limit {
                 return Err(format!("SSE line too large (over {} bytes)", self.limit));
             }
             let cr = self.buf[end] == b'\r';
@@ -119,19 +128,25 @@ impl SseParser {
             self.scanned = 0;
             if line.is_empty() {
                 let name = self.name.take();
-                if !self.data.is_empty() {
-                    self.data_len = 0;
+                if let Some(data) = self.data.take() {
                     self.last_name = name;
-                    return Ok(Some(std::mem::take(&mut self.data).join("\n")));
+                    return Ok(Some(data));
                 }
             } else if let Some(rest) = line.strip_prefix("data:").or_else(|| (line == "data").then_some("")) {
                 // A line with the field name alone is a data field with an empty value (the SSE spec).
                 let rest = rest.strip_prefix(' ').unwrap_or(rest);
-                self.data_len = self.data_len.saturating_add(rest.len());
-                if self.data_len > self.limit {
+                // The line end that joins it to the line before counts too, or empty lines would never add up.
+                let joined = self.data.as_ref().map_or(0, |data| data.len() + 1) + rest.len();
+                if joined > self.limit {
                     return Err(format!("SSE event too large (over {} bytes)", self.limit));
                 }
-                self.data.push(rest.to_owned());
+                match &mut self.data {
+                    Some(data) => {
+                        data.push('\n');
+                        data.push_str(rest);
+                    }
+                    None => self.data = Some(rest.to_owned()),
+                }
             } else if let Some(rest) = line.strip_prefix("event:") {
                 self.name = Some(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
             }
@@ -267,6 +282,28 @@ mod tests {
             p.push(b"data: abcdefghij\n\n");
             assert_eq!(drain(&mut p), ["abcdefghij"]);
         }
+    }
+
+    /// The data as joined is what a reader has to hold, so its line ends count, and an event of nothing else too.
+    #[test]
+    fn the_line_ends_between_data_lines_count() {
+        let taken = |mut parser: SseParser, lines: &[String]| {
+            parser.push((lines.join("\n") + "\n\n").as_bytes());
+            parser.next_event().map(|event| event.map(|data| data.len()))
+        };
+        let empty = |count: usize| vec!["data:".to_owned(); count];
+        let halves = |second: usize| [32, second].map(|n| format!("data: {}", "x".repeat(n)));
+        for limited in [SseParser::with_limit, SseParser::with_data_limit] {
+            assert_eq!(taken(limited(64), &empty(65)), Ok(Some(64)));
+            assert!(taken(limited(64), &empty(66)).is_err());
+            assert_eq!(taken(limited(64), &halves(31)), Ok(Some(64)));
+            assert!(taken(limited(64), &halves(32)).is_err());
+        }
+        // The field name counts for a line, not for the data.
+        let line = |n: usize| [format!("data: {}", "x".repeat(n))];
+        assert!(taken(SseParser::with_limit(64), &line(59)).is_err());
+        assert_eq!(taken(SseParser::with_data_limit(64), &line(64)), Ok(Some(64)));
+        assert!(taken(SseParser::with_data_limit(64), &line(65)).is_err());
     }
 
     #[test]

@@ -151,6 +151,19 @@ impl ToolCatalog {
             }
             lines.push(format!("// More tools (use api for signatures): {}", names.join(", ")));
         }
+        // Namespaces that are only named: what is in them is listed when a script asks (an MCP server).
+        let unlisted: Vec<_> = self
+            .namespaces()
+            .iter()
+            .map(|n| n.id.as_str())
+            .filter(|id| {
+                let below = |other: &str| other.strip_prefix(id).is_some_and(|rest| rest.starts_with('.'));
+                !entries.iter().any(|e| below(e.id())) && !self.namespaces().iter().any(|n| below(&n.id))
+            })
+            .collect();
+        if !unlisted.is_empty() {
+            lines.push(format!("// More namespaces (api(name) lists their tools): {}", unlisted.join(", ")));
+        }
         if !shown.is_empty() {
             let mut root = Node::default();
             for &index in &shown {

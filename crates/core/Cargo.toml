@@ -16,6 +16,7 @@ ader-hooks.workspace = true
 ader-engine.workspace = true
 ader-tools.workspace = true
 ader-llm.workspace = true
+ader-mcp.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11.3"

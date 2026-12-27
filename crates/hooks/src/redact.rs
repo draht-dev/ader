@@ -69,6 +69,12 @@ impl Redactor {
         Self { secrets, numeric }
     }
 
+    /// This redactor with more secrets, by the same rule.
+    #[must_use]
+    pub fn plus(&self, secrets: &[String]) -> Self {
+        Self::new(self.secrets.iter().chain(secrets).cloned())
+    }
+
     /// Every secret occurrence replaced; occurrences that overlap or touch (two credentials that
     /// share bytes, a key twice in a row) become one [`MARKER`], so no fragment of either survives.
     pub fn redact_str<'a>(&self, text: &'a str) -> Cow<'a, str> {

@@ -121,12 +121,17 @@ files, seccomp, a cleaned environment. For native this means Landlock **ABI >= 3
 follows. ABI 4, 6 and 9 add network, signal and UNIX-socket scoping on top, best effort.
 
 **Fail closed.** If no backend works, `exec` is refused with a `Violation` (`rule: "sandbox"`)
-that says why each candidate failed. `backend = "off"` is the only way to run programs
+that says why each candidate failed. `backend = "off"` is the only way to run the programs of `exec`
 unconfined: it is a user decision in `ader.toml`, ader warns at the start of every task that can
-run programs (`SessionError` event), and everything in this document does not apply, except that programs
+run programs, through `exec` or as MCP servers (`SessionError` event), and everything in this
+document does not apply, except that programs
 have no terminal: the helper starts a session (`ader __start <program> ...`) and then becomes the program.
 Nothing stops an unconfined program from opening the terminal by its device name, if it knows it
 (see [repl.md](repl.md)).
+
+One [MCP server](mcp.md#outside-the-sandbox) can be taken out of the sandbox with `sandbox = false` in the global
+file. It is started the same way, on every backend and also when none works, but in an empty directory of its own
+instead of the project.
 
 ### Where bubblewrap comes from
 
@@ -212,8 +217,9 @@ host, so `exec` is a `Violation` there. [network.md](network.md) describes the p
 
 Programs do not see the home directory: `HOME` is an empty directory for each call. So `cargo` does not find
 its downloaded packages, and a program that is only a link into the home directory (`npx` of nvm, a global npm
-package, a tool of uv or pipx) cannot start. Two keys of the **global** `ader.toml` change that, for `exec`
-only. `tools.fs.*` does not see the entries, and programs cannot write there.
+package, a tool of uv or pipx) cannot start. Two keys of the **global** `ader.toml` change that, for the
+programs of `exec` and of [MCP servers](mcp.md#servers-that-are-programs) only. `tools.fs.*` does not see the
+entries, and programs cannot write there.
 
 * `sandbox.read` lists what programs may read and execute: absolute paths or `~/…`, directories or files.
 * `[sandbox.env]` sets variables, because a program looks for its files below `HOME` unless it is told
