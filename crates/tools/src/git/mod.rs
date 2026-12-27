@@ -4,6 +4,7 @@
 //! copied: a configuration, a hook or an index can make Git run something or hide a change outside the sandbox later.
 //! ader refuses what is not a commit, a branch, a new tag, the index or an open merge, and lets Git take over the rest.
 
+mod filters;
 mod index;
 mod look;
 mod process;

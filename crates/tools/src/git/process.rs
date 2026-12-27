@@ -31,7 +31,7 @@ const MAX_OUTPUT: usize = 1 << 30;
 const MAX_MESSAGE: usize = 600;
 
 /// Stronger than what the repository says.
-const OWN: [(&str, &str); 7] = [
+const OWN: [(&str, &str); 9] = [
     ("core.hooksPath", "/dev/null"),
     ("core.fsmonitor", "false"),
     ("core.splitIndex", "false"),
@@ -39,6 +39,8 @@ const OWN: [(&str, &str); 7] = [
     ("gc.auto", "0"),
     ("maintenance.auto", "false"),
     ("protocol.allow", "never"),
+    ("log.showRoot", "true"),
+    ("log.showSignature", "false"),
 ];
 
 /// The user's configuration, as these processes see it.
@@ -77,7 +79,7 @@ pub struct Runner {
     pub links: Vec<(PathBuf, PathBuf)>,
     /// `PATH`, and what the user says about the committer in `[sandbox.env]`.
     pub env: Vec<(OsString, OsString)>,
-    /// [`super::UserSettings::identity`], for the log of the references.
+    /// [`super::UserSettings::identity`].
     pub identity: String,
     /// A folder of the call. Every process gets one in it.
     pub dir: PathBuf,

@@ -749,7 +749,7 @@ impl SandboxRuntime {
             helper: self.helper.clone(),
             bwrap: chosen.bwrap.clone().ok_or("there is no bubblewrap")?,
             git: program.ok_or("`git` was not found on PATH")?,
-            read: self.toolchains.programs(),
+            read: self.toolchains.programs().into_iter().chain(settings.attributes()).collect(),
             links: self.toolchains.links().iter().map(|(link, to)| (link.clone(), to.clone())).collect(),
             env,
             identity: settings.identity(),

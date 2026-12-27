@@ -126,3 +126,95 @@ fn a_rebase_that_stops_is_refused_and_everything_is_as_before() {
         ],
     );
 }
+
+/// Git LFS and tools that encrypt are such filters. The user's own settings name the command, and Git adds the content as
+/// it is where it knows none.
+#[test]
+fn content_that_a_filter_of_the_user_should_have_changed_is_refused() {
+    if cannot_run() {
+        return;
+    }
+    let repo = repo(&[]);
+    repo.write(".gitattributes", "*.bin filter=large\n");
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-qm", "attributes"]);
+    refuses(
+        &repo,
+        &[
+            ("echo raw > x.bin; git add x.bin", "x.bin"),
+            ("mkdir d; echo raw > d/x.bin; git add .; git commit -qm x", "d/x.bin"),
+            (
+                "git switch -qc side; echo raw > x.bin; git add .; git commit -qm x; git switch -q main",
+                "x.bin",
+            ),
+            (
+                "git switch -q --detach; echo raw > x.bin; git add .; git commit -qm x; git rm -q x.bin",
+                "x.bin",
+            ),
+            ("echo '*.big filter=large' >> .gitattributes; echo raw > x.big; git add .", "x.big"),
+        ],
+    );
+    // The user is about to start with it.
+    repo.write(".gitattributes", "*.bin filter=large\n*.big filter=large\n");
+    let before = repo.listing();
+    let result = repo.sh("echo raw > x.big; git add x.big");
+    assert!(result["violation"].as_str().unwrap().contains("`large`"), "{result}");
+    assert!(repo.listing() == before);
+}
+
+/// What is stored already and only moves, and a filter that is in the repository's settings.
+#[test]
+fn files_with_a_filter_are_no_problem_when_nothing_is_missing() {
+    if cannot_run() {
+        return;
+    }
+    let repo = Repo::new(&[]);
+    repo.write(".gitattributes", "*.bin filter=large\n");
+    repo.write("x.bin", "stored\n");
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-qm", "files"]);
+    repo.works(
+        "git mv x.bin y.bin; echo x > text; git add .; git commit -qm moved; git switch -qc side HEAD~1",
+    );
+    repo.git(&["config", "filter.large.clean", "tr a-z A-Z"]);
+    repo.works("echo raw > z.bin; git add .; git commit -qm z");
+    assert_eq!(repo.git(&["show", "HEAD:z.bin"]), "RAW");
+}
+
+/// `nbstripout --install --global` and others put the names of the files there.
+#[test]
+fn a_filter_of_the_users_own_list_of_attributes_counts() {
+    if cannot_run() {
+        return;
+    }
+    let repo = Repo::with_identity();
+    let home = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(home.path().join(".config/git")).unwrap();
+    std::fs::write(home.path().join(".config/git/attributes"), "*.bin filter=large\n").unwrap();
+    let before = repo.listing();
+    let (result, _) = repo.binary_with("add", "sh", &["-c", "echo raw > x.bin; git add ."], "bwrap", |c| {
+        c.env("HOME", home.path()).env_remove("XDG_CONFIG_HOME");
+    });
+    assert!(result["violation"].as_str().unwrap().contains("`large`"), "{result}");
+    assert!(repo.listing() == before && !repo.root.join("x.bin").exists());
+}
+
+/// They would look removed, and the next `git commit -a` would remove them.
+#[test]
+fn files_that_a_sparse_checkout_leaves_out_do_not_change() {
+    if cannot_run() {
+        return;
+    }
+    let repo = Repo::new(&[]);
+    repo.git(&["switch", "-qc", "side"]);
+    repo.write("dir/b.txt", "side\n");
+    repo.write("out/new", "new\n");
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-qm", "side"]);
+    repo.git(&["switch", "-q", "main"]);
+    repo.git(&["sparse-checkout", "set", "in"]);
+    assert!(!repo.root.join("dir").exists());
+    refuses(&repo, &[("git merge -q side", "dir/b.txt"), ("git switch -q side", "dir/b.txt")]);
+    repo.works("echo x > a.txt; mkdir -p in; echo x > in/x; git add .; git commit -qm in");
+    assert_eq!((repo.status(), repo.git(&["ls-files", "-t", "dir"])), (String::new(), "S dir/b.txt".into()));
+}

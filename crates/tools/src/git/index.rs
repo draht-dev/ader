@@ -1,7 +1,7 @@
 //! The list of an index. The file itself is never taken from a program: an entry in it can lie below `.git`, where a later
 //! checkout would write it, and its bits and times can hide a change.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -17,17 +17,27 @@ const EMPTY: [&str; 2] = [
 ];
 /// Such an entry, in what `ls-files --debug` prints.
 const ANNOUNCED: u32 = 1 << 29;
+/// One whose file is not in the project, because it is outside of what a sparse checkout has.
+const OUTSIDE: u32 = 1 << 30;
 
 /// Mode, object and stage: more than one for a file with a conflict.
 pub type Entry = (String, String, String);
 /// By path.
 pub type Entries = BTreeMap<Vec<u8>, Vec<Entry>>;
 
-/// The entries of the index at `file`, or of the repository's own. `file` is also where to look for its version.
-pub fn entries(git: &Git<'_>, repo: &Path, sees: Sees, file: &Path, own: bool) -> Result<Entries, Halt> {
+/// What Git lists of an index.
+#[derive(Debug, Default)]
+pub struct List {
+    pub entries: Entries,
+    /// The paths that a sparse checkout leaves out.
+    pub outside: BTreeSet<Vec<u8>>,
+}
+
+/// The index at `file`, or of the repository's own. `file` is also where to look for its version.
+pub fn list(git: &Git<'_>, repo: &Path, sees: Sees, file: &Path, own: bool) -> Result<List, Halt> {
     let version =
         version(file).map_err(|e| Halt::Failed(format!("cannot read an index of the repository: {e}")))?;
-    let Some(version) = version else { return Ok(Entries::new()) };
+    let Some(version) = version else { return Ok(List::default()) };
     // The bits of an entry are only in later versions, and printing them all takes twice as long.
     let args: &[&str] =
         if version == 2 { &["ls-files", "-s", "-z"] } else { &["ls-files", "-s", "-z", "--debug"] };
@@ -46,8 +56,8 @@ fn version(file: &Path) -> io::Result<Option<u32>> {
     Ok(Some(u32::from_be_bytes([head[4], head[5], head[6], head[7]])))
 }
 
-fn parse(list: &[u8]) -> Option<Entries> {
-    let mut found = Entries::new();
+fn parse(list: &[u8]) -> Option<List> {
+    let (mut found, mut outside) = (Entries::new(), BTreeSet::new());
     let mut rest = list;
     while !rest.is_empty() {
         let end = rest.iter().position(|b| *b == 0)?;
@@ -63,6 +73,9 @@ fn parse(list: &[u8]) -> Option<Entries> {
             let line = after[end..].iter().position(|b| *b == b'\n')?;
             let flags = u32::from_str_radix(std::str::from_utf8(&after[end..end + line]).ok()?, 16).ok()?;
             announced = flags & ANNOUNCED != 0 && EMPTY.contains(&object.as_str());
+            if flags & OUTSIDE != 0 {
+                outside.insert(entry[tab + 1..].to_vec());
+            }
             rest = &after[end + line + 1..];
         }
         // Nothing is staged yet of an announced file. Taken over it would be staged as an empty one.
@@ -70,7 +83,7 @@ fn parse(list: &[u8]) -> Option<Entries> {
             found.entry(entry[tab + 1..].to_vec()).or_default().push((mode, object, stage));
         }
     }
-    Some(found)
+    Some(List { entries: found, outside })
 }
 
 /// The user's index as it is now, in a file of the call.
@@ -91,7 +104,7 @@ impl Snapshot {
         let bytes = live.as_ref().map(|(bytes, _)| bytes.as_slice());
         let file = git.scratch().join(name);
         put(&file, bytes).map_err(cannot)?;
-        let list = |file: &Path| entries(git, &repo.own, Sees::Live, file, false);
+        let list = |file: &Path| list(git, &repo.own, Sees::Live, file, false).map(|list| list.entries);
         let entries = list(&file)?;
         let kept = repo.kept.as_deref().map(fs::read).transpose().map_err(cannot)?;
         // `git status` writes the file again, too.
@@ -176,7 +189,8 @@ mod tests {
             "100644 {empty} 0\tempty\0  ctime: 1:2\n  size: 0\tflags: 0\n100644 {empty} 0\tnew\nline\0  ctime: 0:0\n  \
              size: 0\tflags: 20004000\n120000 {empty} 2\tb\tc\0  ctime: 1:2\n  size: 0\tflags: 2000\n"
         );
-        let found = parse(list.as_bytes()).unwrap();
+        let List { entries: found, outside } = parse(list.as_bytes()).unwrap();
+        assert!(outside.is_empty());
         assert_eq!(found.keys().map(|k| &k[..]).collect::<Vec<_>>(), [&b"b\tc"[..], b"empty"]);
         assert_eq!(found[&b"b\tc"[..]], [("120000".into(), empty.into(), "2".into())]);
         assert!(parse(b"100644 abc 0\tcut").is_none() && parse(b"100644\t\0").is_none());
@@ -184,7 +198,7 @@ mod tests {
 
     #[test]
     fn a_path_that_differs_is_replaced_with_all_its_stages() {
-        let entries = |list: &str| parse(list.replace('|', "\0").as_bytes()).unwrap();
+        let entries = |list: &str| parse(list.replace('|', "\0").as_bytes()).unwrap().entries;
         let before = entries("100644 aa 0\tsame|100644 bb 0\tclash|100644 cc 0\tgone|");
         let after = entries("100644 aa 0\tsame|100644 d1 1\tclash|100644 d2 2\tclash|160000 ee 0\tsub|");
         let Difference { text, objects, paths } = difference(&before, &after).unwrap();

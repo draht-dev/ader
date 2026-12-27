@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use ader_hooks::Redactor;
 
+use super::filters;
 use super::index::{self, Difference, Entries, Snapshot};
 use super::look::{merged, Head, Plan, RefChange, References, ROOTS, STATE};
 use super::process::{Alive, Ask, Git, Input, Sees, Transaction};
@@ -117,9 +118,11 @@ impl Take<'_> {
             thread::scope(|scope| {
                 let pack = (!part.plan.objects.is_empty()).then(|| scope.spawn(|| self.pack(&part.plan)));
                 let index = part.index.as_ref().map(|index| scope.spawn(|| self.update(&part.plan, index)));
+                let filtered = scope.spawn(|| self.filtered(part));
                 let known = self.known(part, Sees::Changed);
                 index.map_or(Ok(()), |index| index.join().map_err(|_| Halt::broken())?)?;
                 known?;
+                filtered.join().map_err(|_| Halt::broken())??;
                 pack.map_or(Ok(()), |pack| pack.join().map_err(|_| Halt::broken())?)
             })?;
         }
@@ -259,6 +262,17 @@ impl Take<'_> {
         } else {
             Err(Halt::Refused(refused))
         }
+    }
+
+    /// Whether a filter should have changed something that the program stored as it was.
+    fn filtered(&self, part: &Part) -> Result<(), Halt> {
+        let (repo, project) = (self.repo(&part.plan), &self.staged.repos.project);
+        // A submodule is mostly in the folder that it is named after.
+        let own = repo.own.strip_prefix(&self.staged.repos.top).unwrap_or(&repo.own);
+        let name = own.iter().skip_while(|part| *part != "modules").skip(1).collect::<PathBuf>();
+        let place = if part.plan.repo == 0 { project.clone() } else { project.join(name) };
+        let index = part.index.as_ref().map(|index| &index.difference);
+        filters::check(&self.git, repo, project, &place, &part.plan, index)
     }
 
     fn pack_file(&self, plan: &Plan) -> PathBuf {

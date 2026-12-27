@@ -1,5 +1,5 @@
 //! The environment of programs that may commit, and what they get of the user's own Git settings: who commits, what is
-//! ignored everywhere, how lines end and which hooks run. Never the whole file, as it can hold tokens
+//! ignored everywhere, which attributes files have, how lines end and which hooks run. Never the whole file, as it can hold tokens
 //! (`url.<base>.insteadOf`, `http.extraHeader`).
 
 use std::ffi::OsString;
@@ -12,6 +12,7 @@ use crate::gitconfig::{self, assignments};
 /// How deep Git follows files that include files.
 const MAX_INCLUDES: usize = 10;
 const MAX_CONFIG_BYTES: u64 = 1 << 20;
+const ATTRIBUTES: &str = "core.attributesFile";
 
 /// Stronger than what the repository says. Git would otherwise clean up while a program runs, write each file through
 /// to the disk although ader does that when it takes a commit over, start a daemon that ends with the call, keep a part
@@ -32,7 +33,7 @@ const PROGRAMS: [(&str, &str); 7] = [
 pub struct UserSettings {
     /// Key and value, as Git's configuration file for the program gets them.
     pub values: Vec<(&'static str, String)>,
-    /// The files outside the project they name: the ignore file and the hooks.
+    /// The files outside the project they name: the lists of ignored files and of attributes, and the hooks.
     pub files: Vec<PathBuf>,
     /// The user has commits signed. Programs do not get the keys.
     pub signs: bool,
@@ -59,14 +60,19 @@ impl UserSettings {
             out.values.extend(last(key).map(|value| (name, value.to_owned())));
         }
 
-        let default = || {
+        let default = |name: &str| {
             let set = env("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty()).map(PathBuf::from);
-            Some(set.or_else(|| Some(home.as_ref()?.join(".config")))?.join("git/ignore"))
+            Some(set.or_else(|| Some(home.as_ref()?.join(".config")))?.join(name))
         };
-        let ignore = last("core.excludesfile").map_or_else(default, |value| expand(value, home.as_deref()));
-        if let Some(file) = ignore.and_then(|file| file.canonicalize().ok()).filter(|file| file.is_file()) {
-            out.values.push(("core.excludesFile", text(&file)?));
-            out.files.push(file);
+        for (key, name, usual) in [
+            ("core.excludesfile", "core.excludesFile", "git/ignore"),
+            ("core.attributesfile", ATTRIBUTES, "git/attributes"),
+        ] {
+            let file = last(key).map_or_else(|| default(usual), |value| expand(value, home.as_deref()));
+            if let Some(file) = file.and_then(|file| file.canonicalize().ok()).filter(|file| file.is_file()) {
+                out.values.push((name, text(&file)?));
+                out.files.push(file);
+            }
         }
 
         if let Some(value) = last("core.hookspath").filter(|value| !value.is_empty()) {
@@ -91,17 +97,24 @@ impl UserSettings {
 
     /// As a configuration file.
     pub fn file(&self) -> String {
-        self.lines("")
+        self.lines(&[""])
     }
 
-    /// Who the user is, as a configuration file. What the repository says about that counts more, as always.
+    /// For ader's own processes, as a configuration file: who the user is, and which files have a filter. What the
+    /// repository says about that counts more, as always.
     pub fn identity(&self) -> String {
-        self.lines("user.")
+        self.lines(&["user.", ATTRIBUTES])
     }
 
-    fn lines(&self, start: &str) -> String {
+    /// The file that [`UserSettings::identity`] names.
+    pub fn attributes(&self) -> Option<PathBuf> {
+        self.values.iter().find(|(key, _)| *key == ATTRIBUTES).map(|(_, file)| file.into())
+    }
+
+    fn lines(&self, wanted: &[&str]) -> String {
         let mut file = String::new();
-        for (key, value) in self.values.iter().filter(|(key, _)| key.starts_with(start)) {
+        let wanted = |key: &str| wanted.iter().any(|start| key.starts_with(start));
+        for (key, value) in self.values.iter().filter(|(key, _)| wanted(key)) {
             let (section, name) = key.split_once('.').unwrap_or((key, ""));
             let value =
                 value.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\t', "\\t");

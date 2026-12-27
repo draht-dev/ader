@@ -31,6 +31,8 @@ const NAMES: &str =
 const SPELLING: &str = "In the name of a branch or tag use letters, digits and `. _ / - + @ = , #`.";
 const PACKS: &str =
     "Git writes files over 512 MB and imported commits as a pack, which only the user can add.";
+const SPARSE: &str =
+    "Programs can only change files that are in the project. The user has to make this merge or switch.";
 const REST: &str =
     "Programs can stage, commit, merge, tag and work on branches. The settings, hooks, remotes, notes \
                     and other worktrees stay as they are: say what the user should change there.";
@@ -189,7 +191,7 @@ impl Staged {
             thread::scope(|scope| -> Result<(), Halt> {
                 let list = parts.contains(&Part::Index).then(|| {
                     let changed = self.changed(&repo.own.join("index"));
-                    scope.spawn(move || index::entries(git, &repo.own, Sees::Changed, &changed, true))
+                    scope.spawn(move || index::list(git, &repo.own, Sees::Changed, &changed, true))
                 });
                 let place = plan.repo;
                 let now = parts
@@ -202,7 +204,18 @@ impl Staged {
                 }
                 if let (Some(now), Some(list)) = (now, list) {
                     let list = list.join().map_err(|_| Halt::broken())??;
-                    plan.index = Some((now.join().map_err(|_| Halt::broken())??, list));
+                    let now = now.join().map_err(|_| Halt::broken())??;
+                    // Taken over they would look like files that the user removed.
+                    let new = |path: &&Vec<u8>| now.entries.get(*path) != list.entries.get(*path);
+                    let missing = list.outside.iter().filter(new).map(|path| {
+                        let path = self.repos.project.join(&*String::from_utf8_lossy(path));
+                        Refusal::new(&path, "the sparse checkout leaves it out", SPARSE)
+                    });
+                    let missing: Vec<_> = missing.collect();
+                    if !missing.is_empty() {
+                        return Err(Halt::Refused(missing));
+                    }
+                    plan.index = Some((now, list.entries));
                 }
                 Ok(())
             })?;
