@@ -42,7 +42,7 @@ pub use inherited::{close_inherited, close_inherited_fd};
 #[cfg(target_os = "linux")]
 pub use net::Handoff;
 pub use session::own_session;
-pub use spec::{Backend, Net, Os, Overlay, Spec};
+pub use spec::{Backend, Net, Os, Overlay, Spec, View};
 
 #[cfg(not(target_os = "linux"))]
 mod unsupported;

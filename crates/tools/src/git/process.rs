@@ -1,0 +1,315 @@
+//! ader's own Git processes. They read what a program left behind and write to the user's repository, so they run in the
+//! same kind of sandbox as programs: without a network, with the system call filter, and with nothing of the project but
+//! the folder of the repository. The repository can say what it wants about hooks and helpers.
+
+use std::ffi::OsString;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use ader_sandbox::{Backend, Net, Os, Spec, View, SETUP_FAILED, SUPERVISE};
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use rustix::process::{kill_process, kill_process_group, Pid, Signal};
+
+use super::settings::numbered;
+use super::Halt;
+use crate::exec::nonblocking;
+use crate::stage::Stop;
+
+/// How often a waiting call looks whether it is to go on.
+const TICK: Timespec = Timespec { tv_sec: 0, tv_nsec: 20_000_000 };
+/// How long a process gets to end by itself.
+const GRACE: Duration = Duration::from_secs(10);
+/// More than any list of a repository needs. What a program left behind can be made to print anything.
+const MAX_OUTPUT: usize = 1 << 30;
+/// Of a message of Git, for the answer to the model.
+const MAX_MESSAGE: usize = 600;
+
+/// Stronger than what the repository says.
+const OWN: [(&str, &str); 7] = [
+    ("core.hooksPath", "/dev/null"),
+    ("core.fsmonitor", "false"),
+    ("core.splitIndex", "false"),
+    ("core.logAllRefUpdates", "true"),
+    ("gc.auto", "0"),
+    ("maintenance.auto", "false"),
+    ("protocol.allow", "never"),
+];
+
+/// The user's configuration, as these processes see it.
+const IDENTITY: &str = "user";
+
+/// Asked while a process runs: whether the call goes on.
+pub type Alive<'a> = &'a (dyn Fn() -> Result<(), Stop> + Sync);
+
+/// Which version of the repository's folder a process gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sees {
+    /// As it is.
+    Live,
+    /// As the program left it.
+    Changed,
+}
+
+/// How to start Git.
+#[derive(Debug, Clone)]
+pub struct Runner {
+    pub helper: PathBuf,
+    pub bwrap: PathBuf,
+    pub git: PathBuf,
+    /// What `git` needs to start: the folders of programs and the links to them.
+    pub read: Vec<PathBuf>,
+    pub links: Vec<(PathBuf, PathBuf)>,
+    /// `PATH`, and what the user says about the committer in `[sandbox.env]`.
+    pub env: Vec<(OsString, OsString)>,
+    /// [`super::UserSettings::identity`], for the log of the references.
+    pub identity: String,
+    /// A folder of the call. Every process gets one in it.
+    pub dir: PathBuf,
+}
+
+/// One process. Everything but the arguments has a common value.
+pub struct Ask<'a> {
+    /// The folder of the repository with the `HEAD`.
+    pub repo: &'a Path,
+    pub args: &'a [&'a str],
+    pub sees: Sees,
+    pub input: Option<&'a [u8]>,
+    /// Another index than the one of the repository.
+    pub index: Option<&'a Path>,
+}
+
+impl<'a> Ask<'a> {
+    pub fn new(repo: &'a Path, sees: Sees, args: &'a [&'a str]) -> Self {
+        Self { repo, args, sees, input: None, index: None }
+    }
+}
+
+pub struct Output {
+    pub ok: bool,
+    pub out: Vec<u8>,
+    pub err: Vec<u8>,
+}
+
+/// The runner together with the folder of the repository and the changes to it.
+pub struct Git<'a> {
+    runner: &'a Runner,
+    top: &'a Path,
+    upper: &'a Path,
+    alive: Alive<'a>,
+    started: AtomicUsize,
+}
+
+impl<'a> Git<'a> {
+    pub fn new(runner: &'a Runner, top: &'a Path, upper: &'a Path, alive: Alive<'a>) -> io::Result<Self> {
+        DirBuilder::new().mode(0o700).recursive(true).create(runner.dir.join("scratch"))?;
+        fs::write(runner.dir.join(IDENTITY), &runner.identity)?;
+        Ok(Self { runner, top, upper, alive, started: AtomicUsize::new(0) })
+    }
+
+    /// A place for files that these processes write.
+    pub fn scratch(&self) -> PathBuf {
+        self.runner.dir.join("scratch")
+    }
+
+    fn command(&self, ask: &Ask<'_>) -> io::Result<Command> {
+        let n = self.started.fetch_add(1, Ordering::Relaxed);
+        let (dir, scratch) = (self.runner.dir.join(n.to_string()), self.scratch());
+        DirBuilder::new().mode(0o700).create(&dir)?;
+        let fixed = [
+            ("HOME", scratch.as_os_str().to_owned()),
+            ("LC_ALL", "C".into()),
+            // A submodule's settings name a folder that is not there.
+            ("GIT_WORK_TREE", "/".into()),
+            ("GIT_CONFIG_GLOBAL", self.runner.dir.join(IDENTITY).into()),
+            ("GIT_CONFIG_NOSYSTEM", "1".into()),
+            ("GIT_OPTIONAL_LOCKS", "0".into()),
+            ("GIT_NO_LAZY_FETCH", "1".into()),
+            ("GIT_NO_REPLACE_OBJECTS", "1".into()),
+            ("GIT_TERMINAL_PROMPT", "0".into()),
+        ];
+        let mut env = self.runner.env.clone();
+        env.extend(fixed.into_iter().map(|(name, value)| (name.into(), value)));
+        env.extend(numbered(0, OWN));
+        env.extend(ask.index.map(|index| ("GIT_INDEX_FILE".into(), index.into())));
+        let mut read = self.runner.read.clone();
+        read.push(self.runner.dir.join(IDENTITY));
+        // One that a program had is not in the writable place.
+        read.extend(ask.index.filter(|index| !index.starts_with(&scratch)).map(Path::to_owned));
+        let mut views = Vec::new();
+        match ask.sees {
+            Sees::Live => read.push(self.top.to_owned()),
+            Sees::Changed => views.push(View { dest: Os::new(self.top), upper: Os::new(self.upper) }),
+        }
+        let mut args = vec![format!("--git-dir={}", text(ask.repo)?)];
+        args.extend(ask.args.iter().map(|arg| (*arg).to_owned()));
+        let spec = Spec {
+            backend: Backend::Bwrap,
+            bwrap: Some(Os::new(&self.runner.bwrap)),
+            program: Os::new(&self.runner.git),
+            argv0: "git".into(),
+            args,
+            cwd: Os::new("/"),
+            env: env.iter().map(|(name, value)| (Os::new(name), Os::new(value))).collect(),
+            read: read.iter().map(Os::new).collect(),
+            links: self.runner.links.iter().map(|(link, to)| (Os::new(link), Os::new(to))).collect(),
+            write: Vec::new(),
+            overlays: Vec::new(),
+            views,
+            read_only: Vec::new(),
+            scratch: Os::new(&scratch),
+            net: Net::None,
+            landlock_abi_cap: None,
+        };
+        let job = dir.join("job.json");
+        let description = serde_json::to_vec(&spec).map_err(io::Error::other)?;
+        private(&job)?.write_all(&description)?;
+        let mut command = Command::new(&self.runner.helper);
+        command.arg(SUPERVISE).arg(&job).env_clear().stdout(Stdio::piped()).stderr(Stdio::piped());
+        match ask.input {
+            Some(input) => {
+                // Not a pipe: nobody has to feed it while the output is read.
+                let path = dir.join("input");
+                private(&path)?.write_all(input)?;
+                command.stdin(File::open(path)?);
+            }
+            None => {
+                command.stdin(Stdio::null());
+            }
+        }
+        Ok(command)
+    }
+
+    /// Runs one process to its end. The thread that calls this has to live as long: the process ends with it.
+    pub fn run(&self, ask: &Ask<'_>) -> Result<Output, Halt> {
+        let cannot = |e: io::Error| Halt::Failed(format!("cannot run git: {e}"));
+        let mut command = self.command(ask).map_err(cannot)?;
+        let mut child = Running(Some(command.spawn().map_err(cannot)?));
+        let mut pipes = child.pipes().map_err(cannot)?;
+        while pipes.is_open() {
+            (self.alive)()?;
+            pipes.read().map_err(cannot)?;
+        }
+        let ok = child.wait().map_err(cannot)?;
+        let Pipes { read: [out, err], .. } = pipes;
+        Ok(Output { ok, out, err })
+    }
+
+    /// Its output, if it worked.
+    pub fn ask(&self, ask: &Ask<'_>) -> Result<Vec<u8>, Halt> {
+        let done = self.run(ask)?;
+        if done.ok {
+            return Ok(done.out);
+        }
+        Err(Halt::Failed(message(ask.args, &done.err)))
+    }
+}
+
+/// What to say of a process that failed.
+pub fn message(args: &[&str], err: &[u8]) -> String {
+    let said = String::from_utf8_lossy(err);
+    let said: String = said.trim().replace('\n', " ").chars().take(MAX_MESSAGE).collect();
+    let said = said.strip_prefix(SETUP_FAILED).map_or(said.as_str(), str::trim);
+    format!("git {}: {}", args.first().unwrap_or(&""), if said.is_empty() { "it failed" } else { said })
+}
+
+fn text(path: &Path) -> io::Result<&str> {
+    path.to_str().ok_or_else(|| io::Error::other(format!("{} is not text", path.display())))
+}
+
+fn private(path: &Path) -> io::Result<File> {
+    OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
+}
+
+/// A process that does not outlive this.
+struct Running(Option<Child>);
+
+impl Running {
+    fn pipes(&mut self) -> io::Result<Pipes> {
+        let gone = || io::Error::other("no pipe");
+        let child = self.0.as_mut().ok_or_else(gone)?;
+        let open = |pipe: Option<OwnedFd>| pipe.ok_or_else(gone).and_then(nonblocking).map(Some);
+        let out = open(child.stdout.take().map(Into::into))?;
+        Ok(Pipes { open: [out, open(child.stderr.take().map(Into::into))?], read: Default::default() })
+    }
+
+    fn wait(&mut self) -> io::Result<bool> {
+        let status = self.0.as_mut().map(Child::wait).transpose()?;
+        self.0 = None;
+        Ok(status.is_some_and(|status| status.success()))
+    }
+
+    /// Whether it ended by itself in time.
+    fn ended(&mut self, within: Duration) -> bool {
+        let until = Instant::now() + within;
+        while let Some(child) = &mut self.0 {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                self.0 = None;
+            } else if Instant::now() >= until {
+                return false;
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        true
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let Some(pid) = self.0.as_ref().and_then(|child| Pid::from_raw(i32::try_from(child.id()).ok()?))
+        else {
+            return;
+        };
+        // The supervisor ends everything below it first.
+        let _ = kill_process(pid, Signal::TERM);
+        if !self.ended(GRACE) {
+            let _ = kill_process_group(pid, Signal::KILL);
+            if let Some(child) = &mut self.0 {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+/// Standard output and error, and what came from them so far.
+struct Pipes {
+    open: [Option<File>; 2],
+    read: [Vec<u8>; 2],
+}
+
+impl Pipes {
+    fn is_open(&self) -> bool {
+        self.open.iter().any(Option::is_some)
+    }
+
+    /// Reads what is there, or waits for one [`TICK`].
+    fn read(&mut self) -> io::Result<()> {
+        let mut fds: Vec<PollFd<'_>> =
+            self.open.iter().flatten().map(|pipe| PollFd::new(pipe, PollFlags::IN)).collect();
+        // An error (EINTR) just means one more round.
+        let _ = poll(&mut fds, Some(&TICK));
+        let mut chunk = [0; 64 * 1024];
+        for (pipe, text) in self.open.iter_mut().zip(&mut self.read) {
+            while let Some(file) = pipe {
+                match file.read(&mut chunk) {
+                    Ok(0) => *pipe = None,
+                    Ok(n) if text.len() + n > MAX_OUTPUT => {
+                        return Err(io::Error::other("its output is too large"))
+                    }
+                    Ok(n) => text.extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(())
+    }
+}

@@ -53,6 +53,11 @@ pub struct Toolchains {
     path_dirs: Vec<PathBuf>,
 }
 
+/// A script can put a link in the place of a directory it may change, and a grant follows links.
+fn unmoved(dir: &&PathBuf) -> bool {
+    dir.canonicalize().map_or(true, |now| now == **dir)
+}
+
 /// The symbolic links on the way to `path`, and its end.
 fn way(path: &Path) -> Option<(Vec<PathBuf>, PathBuf)> {
     let mut links = Vec::new();
@@ -91,9 +96,12 @@ impl Toolchains {
 
     /// Everything programs may read besides the system files.
     pub fn read(&self, sb: &Sandbox) -> Vec<PathBuf> {
-        // A script can put a link in the place of a directory it may change, and a grant follows links.
-        let unmoved = |dir: &&PathBuf| dir.canonicalize().map_or(true, |now| now == **dir);
-        sb.read_roots().iter().chain(&self.path_dirs).chain(&self.read).filter(unmoved).cloned().collect()
+        sb.read_roots().iter().filter(unmoved).cloned().chain(self.programs()).collect()
+    }
+
+    /// The same without the project: where programs are, and what they need to start.
+    pub fn programs(&self) -> Vec<PathBuf> {
+        self.path_dirs.iter().chain(&self.read).filter(unmoved).cloned().collect()
     }
 
     pub(crate) fn shows(&self, sb: &Sandbox, path: &Path) -> bool {

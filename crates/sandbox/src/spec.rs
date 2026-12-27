@@ -84,6 +84,13 @@ pub struct Overlay {
     pub work: Os,
 }
 
+/// A directory together with what an [`Overlay`] left in `upper`, for reading only.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct View {
+    pub dest: Os,
+    pub upper: Os,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Spec {
     pub backend: Backend,
@@ -102,9 +109,13 @@ pub struct Spec {
     pub links: Vec<(Os, Os)>,
     /// Native backend: written to (create, change, remove) with everything below, but not
     /// readable unless also listed in `read`. Protected paths are simply not listed.
+    /// Bubblewrap backend: written to in place, but for what is in `read_only`. Only for ader's own programs.
     pub write: Vec<Os>,
     /// Bubblewrap backend: directories whose changes are staged.
     pub overlays: Vec<Overlay>,
+    /// Bubblewrap backend: directories shown as a program left them.
+    #[serde(default)]
+    pub views: Vec<View>,
     /// Bubblewrap backend: paths that stay read-only inside an overlay.
     pub read_only: Vec<Os>,
     /// Readable and writable private directory of this call, outside the project.

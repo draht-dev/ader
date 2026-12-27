@@ -30,7 +30,8 @@ use ader_sandbox::{Backend, Handoff, Net, Os, Overlay, Spec, PROXY_ADDR, STATUS_
 use rustix::fs::{flock, FlockOperation};
 
 use crate::bwrap_advice::BwrapAdvice;
-use crate::git;
+use crate::exec;
+use crate::git::{self, Halt};
 use crate::gitconfig::{self, GitPaths};
 use crate::net::Net as NetHosts;
 use crate::offline::no_retries;
@@ -578,6 +579,7 @@ impl SandboxRuntime {
             links: self.toolchains.links().iter().map(|(link, to)| (Os::new(link), Os::new(to))).collect(),
             write: Vec::new(),
             overlays: Vec::new(),
+            views: Vec::new(),
             read_only: Vec::new(),
             scratch: Os::new(&scratch),
             net: Net::None,
@@ -630,14 +632,14 @@ impl SandboxRuntime {
                 found.git.crossed.extend(indexed.crossed);
                 let mut repos = None;
                 if may_commit {
-                    match self.repositories(sb) {
-                        Ok((found, settings)) => {
+                    match self.repositories(sb, chosen, &job.dir) {
+                        Ok((found, settings, runner)) => {
                             let config = scratch.join(".gitconfig");
                             git::write(&config, &settings).map_err(|e| fail("Git settings", &e))?;
                             let vars = git::environment(&config, self.toolchains.env());
                             spec.env.extend(vars.iter().map(|(k, v)| (Os::new(k), Os::new(v))));
                             spec.read.extend(settings.files.iter().map(Os::new));
-                            repos = Some(found);
+                            repos = Some((found, runner));
                             job.commits = Commits::On;
                         }
                         Err(why) => job.commits = Commits::Impossible(why),
@@ -651,7 +653,7 @@ impl SandboxRuntime {
                     // A bind follows a symbolic link and would cover unrelated target files.
                     .filter(|p| roots.iter().any(|r| p.starts_with(r)) && !p.is_symlink());
                 spec.read_only = match &repos {
-                    Some(repos) => {
+                    Some((repos, _)) => {
                         git::read_only(repos, protected.map(PathBuf::as_path)).iter().map(Os::new).collect()
                     }
                     None => protected.map(Os::new).collect(),
@@ -679,17 +681,18 @@ impl SandboxRuntime {
                     staged.push((dest.clone(), stage(dest, &i.to_string())?));
                 }
                 let git = match repos {
-                    Some(mut repos) => {
+                    Some((mut repos, runner)) => {
                         let upper = stage(&repos.top, "git")?;
                         repos.keep(&job.dir).map_err(|e| fail("the index of the repository", &e))?;
-                        Some(git::Staged { repos, upper })
+                        Some(git::Staged { repos, upper, runner })
                     }
                     None => None,
                 };
                 let before = stage::Before::now(sb.root(), &job.dir, &roots, found.listed)
                     .map_err(|e| fail("filesystem clock", &e))?;
                 let (protected, crossed) = (found.independent, found.git.crossed);
-                job.plan = Plan::Staged(Staged { overlays: staged, protected, crossed, before, git });
+                let overlays = staged;
+                job.plan = Plan::Staged(Box::new(Staged { overlays, protected, crossed, before, git }));
             }
         }
         if self.proxy && run.proxy {
@@ -716,10 +719,30 @@ impl SandboxRuntime {
     }
 
     /// The repository programs may commit to, with what they get of the user's settings, or why they cannot.
-    fn repositories(&self, sb: &Sandbox) -> Result<(git::Repositories, git::UserSettings), String> {
+    fn repositories(
+        &self,
+        sb: &Sandbox,
+        chosen: &Chosen,
+        job: &Path,
+    ) -> Result<(git::Repositories, git::UserSettings, git::Runner), String> {
         let repos = git::Repositories::find(sb).map_err(|unusable| unusable.why().to_owned())?;
         let settings = git::UserSettings::read(&repos.all[0].own, &|name| env::var_os(name))?;
-        Ok((repos, settings))
+        let program = exec::resolve_programs(&["git".to_owned()], &self.path_dirs, sb.root()).remove(0).path;
+        let committer = |name: &str| name == "GIT_COMMITTER_NAME" || name == "GIT_COMMITTER_EMAIL";
+        let given = self.toolchains.env().iter().filter(|(name, _)| committer(name));
+        let mut env: Vec<(OsString, OsString)> = given.map(|(k, v)| (k.into(), v.into())).collect();
+        env.extend(env::join_paths(&self.path_dirs).map(|path| ("PATH".into(), path)));
+        let runner = git::Runner {
+            helper: self.helper.clone(),
+            bwrap: chosen.bwrap.clone().ok_or("there is no bubblewrap")?,
+            git: program.ok_or("`git` was not found on PATH")?,
+            read: self.toolchains.programs(),
+            links: self.toolchains.links().iter().map(|(link, to)| (link.clone(), to.clone())).collect(),
+            env,
+            identity: settings.identity(),
+            dir: job.join("git"),
+        };
+        Ok((repos, settings, runner))
     }
 
     fn environment(&self, scratch: &Path, run: &Run<'_>) -> Vec<(Os, Os)> {
@@ -841,7 +864,7 @@ enum Commits {
 }
 
 enum Plan {
-    Staged(Staged),
+    Staged(Box<Staged>),
     Native { before: BTreeSet<PathBuf>, roots: Vec<PathBuf> },
 }
 
@@ -931,7 +954,8 @@ impl Job {
     /// look at the upper directories, which hold an entry for every change. Native: always, as nothing
     /// short of `finish` can tell.
     pub fn touched(&self) -> bool {
-        let Plan::Staged(Staged { overlays, git, .. }) = &self.plan else { return true };
+        let Plan::Staged(staged) = &self.plan else { return true };
+        let Staged { overlays, git, .. } = &**staged;
         let mode = |path: &Path| fs::symlink_metadata(path).map(|m| m.mode()).ok();
         let changed = overlays.iter().any(|(live, upper)| {
             mode(live) != mode(upper)
@@ -1103,18 +1127,8 @@ fn finish_staged(
             }
         }
     }
-    if let Some(git) = git {
-        match git.refused(before, if apply { alive } else { &never }) {
-            Ok(found) => refused.extend(found),
-            Err(CollectError::Stop(stop)) => return stopped(stop, 0),
-            Err(CollectError::Io(e)) => {
-                return Err(HostError::new(format!(
-                    "exec: cannot read the staged changes of the repository: {e}"
-                )))
-            }
-        }
-    }
-    let top = changes.iter().filter(|c| !c.inside).count();
+    let in_git = usize::from(git.as_ref().is_some_and(git::Staged::touched));
+    let top = changes.iter().filter(|c| !c.inside).count() + in_git;
     if !apply {
         return Ok(Outcome { discarded: top + refused.len(), ..Outcome::default() });
     }
@@ -1135,6 +1149,30 @@ fn finish_staged(
             Err(stop) => return stopped(stop, top),
         }
     }
+    // The way out, as far as the rules for the project do not say it.
+    let mut instead: Vec<&str> = Vec::new();
+    if !refused.is_empty() {
+        instead.push(
+            "A program may not change protected paths (`.git`, `.ader`, `ader.toml`, git hooks and included git \
+             config with the links and directories on the way to them, `commondir`, `gitdir`, entries named \
+             `HEAD`) or anything outside allow.write. Run it again without touching them; change those by hand.",
+        );
+    }
+    if let Some(git) = git {
+        match git.check(before, alive) {
+            Ok(()) => {}
+            Err(Halt::Refused(found)) => {
+                for refusal in found {
+                    refused.push((refusal.path, refusal.why));
+                    if !instead.contains(&refusal.instead) {
+                        instead.push(refusal.instead);
+                    }
+                }
+            }
+            Err(Halt::Stop(stop)) => return stopped(stop, top),
+            Err(Halt::Failed(why)) => return Err(not_applied(&why)),
+        }
+    }
     if !refused.is_empty() {
         refused.sort();
         return Err(protected_violation(
@@ -1142,9 +1180,7 @@ fn finish_staged(
                 "the program's changes were NOT applied (nothing was changed in the project): {}",
                 stage::list(sb, &refused)
             ),
-            "A program may not change protected paths (`.git`, `.ader`, `ader.toml`, git hooks and included git \
-             config with the links and directories on the way to them, `commondir`, `gitdir`, entries named \
-             `HEAD`) or anything outside allow.write. Run it again without touching them; change those by hand.",
+            &instead.join(" "),
         ));
     }
     // New content and replaced originals go to a directory on the roots' own file system.

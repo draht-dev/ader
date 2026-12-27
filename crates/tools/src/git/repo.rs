@@ -31,6 +31,8 @@ const FIXED: [&str; 14] = [
 pub struct Repository {
     /// The folder with its `HEAD` and index.
     pub own: PathBuf,
+    /// The one with its objects and branches, which is another one for a linked worktree.
+    pub common: PathBuf,
     /// The index as it was before the program, `None` if there was none.
     pub kept: Option<PathBuf>,
 }
@@ -81,7 +83,7 @@ impl Repositories {
         fixed.extend(
             ["modules", "worktrees"].map(|name| git.join(name)).into_iter().filter(|path| exists(path)),
         );
-        let all = vec![Repository { own: git.clone(), kept: None }];
+        let all = vec![Repository { own: git.clone(), common: git.clone(), kept: None }];
         Ok(Self { top: git, all, fixed })
     }
 
@@ -100,6 +102,20 @@ impl Repositories {
             repo.kept = Some(kept);
         }
         Ok(())
+    }
+
+    /// The repository that `path` below `top` belongs to, by its place in `all`, whether it is in a folder that repository
+    /// shares with other worktrees, and the rest of the path.
+    pub fn owner(&self, path: &Path) -> (usize, bool, PathBuf) {
+        let folders = self
+            .all
+            .iter()
+            .enumerate()
+            .flat_map(|(i, repo)| [(i, false, &repo.own), (i, repo.own != repo.common, &repo.common)]);
+        let nearest = folders
+            .filter_map(|(i, shared, dir)| Some((i, shared, path.strip_prefix(dir).ok()?)))
+            .min_by_key(|(.., rest)| rest.components().count());
+        nearest.map_or((0, false, path.to_owned()), |(i, shared, rest)| (i, shared, rest.to_owned()))
     }
 
     /// Whether `path` is the folder of one of the repositories, or above it. The search for protected paths names those,

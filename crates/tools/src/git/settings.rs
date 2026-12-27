@@ -91,8 +91,17 @@ impl UserSettings {
 
     /// As a configuration file.
     pub fn file(&self) -> String {
+        self.lines("")
+    }
+
+    /// Who the user is, as a configuration file. What the repository says about that counts more, as always.
+    pub fn identity(&self) -> String {
+        self.lines("user.")
+    }
+
+    fn lines(&self, start: &str) -> String {
         let mut file = String::new();
-        for (key, value) in &self.values {
+        for (key, value) in self.values.iter().filter(|(key, _)| key.starts_with(start)) {
             let (section, name) = key.split_once('.').unwrap_or((key, ""));
             let value =
                 value.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\t', "\\t");
