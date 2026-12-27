@@ -158,7 +158,8 @@ fn late(repo: &Repo, how: &[&str], git: &[&str]) -> (Value, Output) {
     thread::scope(|scope| {
         let run = scope.spawn(|| sh(&host, &script));
         let start = Instant::now();
-        while repo.read("a.txt") != "side\n" {
+        // For a moment there is neither the old file nor the new one.
+        while !fs::read(repo.root.join("a.txt")).is_ok_and(|text| text == b"side\n") {
             assert!(!run.is_finished() && start.elapsed() < Duration::from_secs(60));
             thread::sleep(Duration::from_millis(2));
         }
