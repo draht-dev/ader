@@ -274,3 +274,31 @@ fn a_failure_in_a_submodule_takes_back_what_the_project_has() {
     assert_eq!(repo.status(), "");
     repo.is_sound();
 }
+
+/// Git then keeps most entries in another file, and marks that one as used whenever it reads it.
+#[test]
+fn an_index_in_two_files_is_read_as_one() {
+    if cannot_run() {
+        return;
+    }
+    let main = Repo::new(&[]);
+    main.git(&["config", "core.splitIndex", "true"]);
+    let work = worktree(&main);
+    for repo in [&main, &work] {
+        // Announced in the shared file, which has other bits than the one that names it.
+        repo.write("announced", "");
+        repo.git(&["add", "-N", "announced"]);
+        repo.git(&["update-index", "--split-index"]);
+        let before = repo.status();
+        repo.works("git status; git diff");
+        repo.works("echo one > one; git add one");
+        repo.git(&["update-index", "--split-index"]);
+        repo.works("echo x >> a.txt; git add a.txt; git commit -qm two");
+        assert_eq!((repo.status(), repo.log()), (before.clone(), "two first".into()));
+        assert_eq!(repo.git(&["show", "--name-only", "--format="]), "a.txt\none");
+        // And one that the program splits.
+        repo.works("git -c core.splitIndex=true update-index --split-index; echo three > three; git -c core.splitIndex=true add three");
+        repo.works("git commit -qm three");
+        assert_eq!((repo.status(), repo.log()), (before, "three two first".into()));
+    }
+}

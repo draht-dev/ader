@@ -94,6 +94,8 @@ fn part(path: &str, shared: bool) -> Part {
         ["refs", "stash"] | ["logs", "refs", "stash"] => Part::Stash,
         ["refs"] | ["refs", "heads" | "tags", ..] | ["packed-refs"] | ["reftable", ..] => Part::Refs,
         ["logs", ..] | ["COMMIT_EDITMSG" | "FETCH_HEAD" | "gc.log" | "gc.pid"] => Part::Nothing,
+        // The other half of an index in two files. The one that ader writes has everything in it.
+        [name] if name.strip_prefix("sharedindex.").is_some_and(|name| hex(name, &[40, 64])) => Part::Nothing,
         [_] if shared => Part::Other,
         ["index"] => Part::Index,
         ["HEAD"] => Part::Refs,

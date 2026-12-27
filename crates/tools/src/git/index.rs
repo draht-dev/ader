@@ -35,14 +35,27 @@ pub struct List {
 
 /// The index at `file`, or of the repository's own. `file` is also where to look for its version.
 pub fn list(git: &Git<'_>, repo: &Path, sees: Sees, file: &Path, own: bool) -> Result<List, Halt> {
-    let version =
-        version(file).map_err(|e| Halt::Failed(format!("cannot read an index of the repository: {e}")))?;
-    let Some(version) = version else { return Ok(List::default()) };
-    // The bits of an entry are only in later versions, and printing them all takes twice as long.
-    let args: &[&str] =
-        if version == 2 { &["ls-files", "-s", "-z"] } else { &["ls-files", "-s", "-z", "--debug"] };
+    let cannot = |e| Halt::Failed(format!("cannot read an index of the repository: {e}"));
+    let Some(version) = version(file).map_err(cannot)? else { return Ok(List::default()) };
+    // The bits of an entry are only in later versions, and printing them all takes twice as long. Of an index in two files
+    // each has a version. The other file is next to the repository's index, or next to the program's.
+    let mut folders = [Some(repo), file.parent()].into_iter().flatten();
+    let split =
+        folders.try_fold(false, |found, folder| Ok(found || may_be_split(folder)?)).map_err(cannot)?;
+    let plain = version == 2 && !split;
+    let args: &[&str] = if plain { &["ls-files", "-s", "-z"] } else { &["ls-files", "-s", "-z", "--debug"] };
     let list = git.ask(&Ask { index: (!own).then_some(file), ..Ask::new(repo, sees, args) })?;
     parse(&list).ok_or_else(|| Halt::Failed("git ls-files: its list cannot be read".into()))
+}
+
+/// Whether an index in `folder` can have most of its entries in another file, `sharedindex.<hex>`.
+fn may_be_split(folder: &Path) -> io::Result<bool> {
+    for entry in fs::read_dir(folder)? {
+        if entry?.file_name().as_encoded_bytes().starts_with(b"sharedindex.") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The version in the first bytes of an index, `None` if there is no file.
