@@ -99,8 +99,9 @@ Do not enable it for untrusted code.
 - Landlock does not give a private process namespace. Below ABI 6 a program may
   signal another process of the same user. Below ABI 9 native confinement blocks
   creation of UNIX sockets, which can break tools that rely on local daemons.
-- Git configuration in a sibling repository outside the write roots is not scanned.
-  Its hooks directory could point into a writable tree. The [project lock](tools.md#implementing-a-tool-provider)
+- ader reads the [Git configuration](sandbox.md#git-configuration) of repositories in the
+  project and under the allowed roots. A repository elsewhere on the machine can still name
+  a hooks directory inside a writable tree. The [project lock](tools.md#implementing-a-tool-provider)
   coordinates hosts using the same project root in one process. Avoid simultaneous
   edits by other processes.
 - The sandbox does not prevent denial of service through CPU, memory, process count
