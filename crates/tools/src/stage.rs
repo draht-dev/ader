@@ -17,7 +17,7 @@
 
 mod commit;
 mod conflict;
-pub use conflict::{Before, Listed};
+pub use conflict::{untouched, Before, Listed};
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -41,7 +41,7 @@ use rustix::io::Errno;
 use crate::gitconfig::{self, GitPaths};
 use crate::paths::Sandbox;
 use commit::Commit;
-use conflict::{untouched, which, Check, Dir, Place, Theirs};
+use conflict::{which, Check, Dir, Place, Theirs};
 
 /// Mode bits that survive: permissions and sticky, never set-id.
 const KEEP_MODE: u32 = 0o1777;
@@ -796,21 +796,46 @@ pub struct Applied {
 /// On an error the project is as before unless [`ApplyError::restored`] is false. A directory
 /// that cannot be removed after a successful commit is no error: it is reported in
 /// [`Applied::retained`].
-pub fn apply(
+///
+/// `last` runs once everything is in place and can still be put back. An error of it does that.
+pub fn apply_and(
+    changes: &[Change],
+    homes: &[Home],
+    before: &Before,
+    alive: &(dyn Fn() -> Result<(), Stop> + Sync),
+    last: &mut dyn FnMut() -> io::Result<()>,
+) -> Result<Applied, ApplyError> {
+    apply_with(changes, homes, before, alive, &File::sync_all, last)
+}
+
+#[cfg(test)]
+fn apply(
     changes: &[Change],
     homes: &[Home],
     before: &Before,
     alive: &(dyn Fn() -> Result<(), Stop> + Sync),
 ) -> Result<Applied, ApplyError> {
-    apply_with_sync(changes, homes, before, alive, &File::sync_all)
+    apply_and(changes, homes, before, alive, &mut || Ok(()))
 }
 
+#[cfg(test)]
 fn apply_with_sync(
     changes: &[Change],
     homes: &[Home],
     before: &Before,
     alive: &(dyn Fn() -> Result<(), Stop> + Sync),
     sync: &(dyn Fn(&File) -> io::Result<()> + Sync),
+) -> Result<Applied, ApplyError> {
+    apply_with(changes, homes, before, alive, sync, &mut || Ok(()))
+}
+
+fn apply_with(
+    changes: &[Change],
+    homes: &[Home],
+    before: &Before,
+    alive: &(dyn Fn() -> Result<(), Stop> + Sync),
+    sync: &(dyn Fn(&File) -> io::Result<()> + Sync),
+    last: &mut dyn FnMut() -> io::Result<()>,
 ) -> Result<Applied, ApplyError> {
     let mut check = Check::new(before);
     let taken =
@@ -966,7 +991,7 @@ fn apply_with_sync(
             at(path, commit.chmod(path, dir, from, to))?;
             count += 1;
         }
-        Ok(())
+        last()
     })();
     match done {
         Ok(()) => {

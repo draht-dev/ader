@@ -8,15 +8,15 @@ use std::thread;
 
 use ader_hooks::open_regular;
 
-use super::index::{self, Entries};
-use super::process::{Ask, Git, Sees};
+use super::index::{self, Entries, Snapshot};
+use super::process::{Ask, Git, Input, Sees};
 use super::{Halt, Refusal, Staged};
-use crate::stage::{Change, Collected, Kind};
+use crate::stage::{Before, Change, Collected, Kind};
 
 /// References of a checkout that are not below `refs/`. In a repository with the `reftable` format they are no files.
-const ROOTS: [&str; 4] = ["ORIG_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "AUTO_MERGE"];
+pub const ROOTS: [&str; 4] = ["ORIG_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "AUTO_MERGE"];
 /// The files of an open merge.
-const STATE: [&str; 4] = ["MERGE_HEAD", "MERGE_MODE", "MERGE_MSG", "SQUASH_MSG"];
+pub const STATE: [&str; 4] = ["MERGE_HEAD", "MERGE_MODE", "MERGE_MSG", "SQUASH_MSG"];
 /// One of these is text that somebody wrote.
 const MAX_STATE_BYTES: u64 = 1 << 20;
 
@@ -58,8 +58,8 @@ pub struct Plan {
     pub refs: Vec<RefChange>,
     /// Before and after.
     pub head: Option<(Head, Head)>,
-    /// The entries of the program's index, if it wrote one.
-    pub index: Option<Entries>,
+    /// The user's index and the entries of the program's, if it wrote one.
+    pub index: Option<(Snapshot, Entries)>,
     /// The files of a merge with their text, `None` for one that is gone.
     pub state: Vec<(&'static str, Option<Vec<u8>>)>,
     /// New objects. Nothing says yet that they are what their name says.
@@ -126,7 +126,8 @@ fn is_plain(name: &str) -> bool {
 
 impl Staged {
     /// Sorts what the program changed. An error if any of it cannot be taken over.
-    pub fn look(&self, found: &Collected, git: &Git<'_>) -> Result<Vec<Plan>, Halt> {
+    pub fn look(&self, found: &Collected, before: &Before, git: &Git<'_>) -> Result<Vec<Plan>, Halt> {
+        let mut theirs = Vec::new();
         let mut refused: Vec<Refusal> =
             found.unsupported.iter().map(|(path, why)| Refusal::new(path, why, REST)).collect();
         let mut plans: BTreeMap<usize, (Plan, BTreeSet<Part>)> = BTreeMap::new();
@@ -156,6 +157,14 @@ impl Staged {
             {
                 continue;
             }
+            // With what somebody else did there, the two versions would not say what the program did.
+            if what != Part::Index && change.kind != Kind::Dir && !matches!(what, Part::Object) {
+                match before.changed_since(&change.path) {
+                    Ok(false) => {}
+                    Ok(true) => theirs.push((change.path.clone(), "changed".to_owned())),
+                    Err(e) => return Err(Halt::Failed(e.to_string())),
+                }
+            }
             let (plan, parts) = plans.entry(repo).or_default();
             plan.repo = repo;
             parts.insert(what);
@@ -171,6 +180,9 @@ impl Staged {
         if !refused.is_empty() {
             return Err(Halt::Refused(refused));
         }
+        if !theirs.is_empty() {
+            return Err(Halt::Theirs(theirs));
+        }
         let mut wanted = Vec::new();
         for (mut plan, parts) in plans.into_values() {
             let repo = &self.repos.all[plan.repo];
@@ -179,12 +191,19 @@ impl Staged {
                     let changed = self.changed(&repo.own.join("index"));
                     scope.spawn(move || index::entries(git, &repo.own, Sees::Changed, &changed, true))
                 });
+                let place = plan.repo;
+                let now = parts
+                    .contains(&Part::Index)
+                    .then(|| scope.spawn(move || Snapshot::take(git, repo, &format!("index-{place}"))));
                 if parts.contains(&Part::Refs) {
                     let was = scope.spawn(|| References::read(git, &repo.own, Sees::Live));
                     let is = References::read(git, &repo.own, Sees::Changed)?;
                     compare(&was.join().map_err(|_| Halt::broken())??, &is, &mut plan)?;
                 }
-                plan.index = list.map(|list| list.join().map_err(|_| Halt::broken())?).transpose()?;
+                if let (Some(now), Some(list)) = (now, list) {
+                    let list = list.join().map_err(|_| Halt::broken())??;
+                    plan.index = Some((now.join().map_err(|_| Halt::broken())??, list));
+                }
                 Ok(())
             })?;
             // Without one of these nothing refers to a new object.
@@ -232,18 +251,36 @@ fn state(change: &Change, name: &str) -> Result<Vec<u8>, Halt> {
     Ok(text)
 }
 
+/// The objects that the file `MERGE_HEAD` names.
+pub fn merged(state: &[(&'static str, Option<Vec<u8>>)]) -> Vec<String> {
+    let text = state.iter().find(|(name, _)| *name == "MERGE_HEAD").and_then(|(_, text)| text.as_deref());
+    String::from_utf8_lossy(text.unwrap_or_default())
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Every reference of a repository in one of its versions.
-struct References {
+pub struct References {
     /// By name. What is behind it: the object, the reference it leads to, and whether a worktree has it checked out.
     all: BTreeMap<Vec<u8>, (String, String, bool)>,
     /// What Git said about broken ones.
     warnings: Vec<u8>,
-    head: Option<Head>,
+    pub head: Option<Head>,
     roots: Vec<Option<String>>,
 }
 
 impl References {
-    fn read(git: &Git<'_>, repo: &Path, sees: Sees) -> Result<Self, Halt> {
+    /// The object that the reference `name` leads to.
+    pub fn object(&self, name: &str) -> Option<&str> {
+        if let Some(i) = ROOTS.iter().position(|root| *root == name) {
+            return self.roots[i].as_deref();
+        }
+        self.all.get(name.as_bytes()).map(|(object, ..)| object.as_str())
+    }
+
+    pub fn read(git: &Git<'_>, repo: &Path, sees: Sees) -> Result<Self, Halt> {
         const LIST: &str =
             "--format=%(objectname) %(refname) %(symref)%(if)%(worktreepath)%(then) checked-out%(end)";
         thread::scope(|scope| {
@@ -251,7 +288,8 @@ impl References {
             let branch = scope.spawn(|| git.run(&Ask::new(repo, sees, &["symbolic-ref", "-q", "HEAD"])));
             let names = format!("HEAD\n{}\n", ROOTS.join("\n"));
             let args = ["cat-file", "--batch-check=%(objectname)"];
-            let roots = git.ask(&Ask { input: Some(names.as_bytes()), ..Ask::new(repo, sees, &args) })?;
+            let roots =
+                git.ask(&Ask { input: Input::Text(names.as_bytes()), ..Ask::new(repo, sees, &args) })?;
             let object =
                 |line: &str| Some(line.to_owned()).filter(|l| l.bytes().all(|b| b.is_ascii_hexdigit()));
             let mut roots: Vec<_> = String::from_utf8_lossy(&roots).lines().map(object).collect();

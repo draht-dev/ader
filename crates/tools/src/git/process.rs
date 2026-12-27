@@ -9,7 +9,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ader_sandbox::{Backend, Net, Os, Spec, View, SETUP_FAILED, SUPERVISE};
@@ -54,6 +54,16 @@ pub enum Sees {
     Live,
     /// As the program left it.
     Changed,
+    /// As it is, to write to. Settings and what belongs to others stay read-only.
+    Writable,
+}
+
+/// What a process reads.
+#[derive(Debug, Clone, Copy)]
+pub enum Input<'a> {
+    None,
+    Text(&'a [u8]),
+    File(&'a Path),
 }
 
 /// How to start Git.
@@ -79,14 +89,18 @@ pub struct Ask<'a> {
     pub repo: &'a Path,
     pub args: &'a [&'a str],
     pub sees: Sees,
-    pub input: Option<&'a [u8]>,
+    pub input: Input<'a>,
+    /// A file for its output, instead of [`Output::out`].
+    pub out: Option<&'a Path>,
     /// Another index than the one of the repository.
     pub index: Option<&'a Path>,
+    /// The project, for one that has to look at the files themselves. Nobody else sees them.
+    pub project: Option<&'a Path>,
 }
 
 impl<'a> Ask<'a> {
     pub fn new(repo: &'a Path, sees: Sees, args: &'a [&'a str]) -> Self {
-        Self { repo, args, sees, input: None, index: None }
+        Self { repo, args, sees, input: Input::None, out: None, index: None, project: None }
     }
 }
 
@@ -101,15 +115,40 @@ pub struct Git<'a> {
     runner: &'a Runner,
     top: &'a Path,
     upper: &'a Path,
+    /// What stays read-only for a process that writes.
+    fixed: Vec<PathBuf>,
     alive: Alive<'a>,
+    /// The call is past the point where it can be given up.
+    late: AtomicBool,
     started: AtomicUsize,
 }
 
 impl<'a> Git<'a> {
-    pub fn new(runner: &'a Runner, top: &'a Path, upper: &'a Path, alive: Alive<'a>) -> io::Result<Self> {
+    pub fn new(
+        runner: &'a Runner,
+        top: &'a Path,
+        upper: &'a Path,
+        fixed: Vec<PathBuf>,
+        alive: Alive<'a>,
+    ) -> io::Result<Self> {
         DirBuilder::new().mode(0o700).recursive(true).create(runner.dir.join("scratch"))?;
         fs::write(runner.dir.join(IDENTITY), &runner.identity)?;
-        Ok(Self { runner, top, upper, alive, started: AtomicUsize::new(0) })
+        let (late, started) = (AtomicBool::new(false), AtomicUsize::new(0));
+        Ok(Self { runner, top, upper, fixed, alive, late, started })
+    }
+
+    /// Whether the call goes on.
+    pub fn alive(&self) -> Result<(), Stop> {
+        if self.late.load(Ordering::Relaxed) {
+            Ok(())
+        } else {
+            (self.alive)()
+        }
+    }
+
+    /// From here on nothing stops the call.
+    pub fn finish(&self) {
+        self.late.store(true, Ordering::Relaxed);
     }
 
     /// A place for files that these processes write.
@@ -124,27 +163,33 @@ impl<'a> Git<'a> {
         let fixed = [
             ("HOME", scratch.as_os_str().to_owned()),
             ("LC_ALL", "C".into()),
-            // A submodule's settings name a folder that is not there.
-            ("GIT_WORK_TREE", "/".into()),
             ("GIT_CONFIG_GLOBAL", self.runner.dir.join(IDENTITY).into()),
             ("GIT_CONFIG_NOSYSTEM", "1".into()),
             ("GIT_OPTIONAL_LOCKS", "0".into()),
             ("GIT_NO_LAZY_FETCH", "1".into()),
             ("GIT_NO_REPLACE_OBJECTS", "1".into()),
             ("GIT_TERMINAL_PROMPT", "0".into()),
+            ("GIT_LITERAL_PATHSPECS", "1".into()),
         ];
         let mut env = self.runner.env.clone();
         env.extend(fixed.into_iter().map(|(name, value)| (name.into(), value)));
         env.extend(numbered(0, OWN));
         env.extend(ask.index.map(|index| ("GIT_INDEX_FILE".into(), index.into())));
+        // Without the files: a submodule's settings name a folder that is not there.
+        env.extend(ask.project.is_none().then(|| ("GIT_WORK_TREE".into(), "/".into())));
         let mut read = self.runner.read.clone();
         read.push(self.runner.dir.join(IDENTITY));
         // One that a program had is not in the writable place.
         read.extend(ask.index.filter(|index| !index.starts_with(&scratch)).map(Path::to_owned));
-        let mut views = Vec::new();
+        read.extend(ask.project.map(Path::to_owned));
+        let (mut views, mut write, mut read_only) = (Vec::new(), Vec::new(), Vec::new());
         match ask.sees {
             Sees::Live => read.push(self.top.to_owned()),
             Sees::Changed => views.push(View { dest: Os::new(self.top), upper: Os::new(self.upper) }),
+            Sees::Writable => {
+                write.push(Os::new(self.top));
+                read_only.extend(self.fixed.iter().map(Os::new));
+            }
         }
         let mut args = vec![format!("--git-dir={}", text(ask.repo)?)];
         args.extend(ask.args.iter().map(|arg| (*arg).to_owned()));
@@ -154,14 +199,14 @@ impl<'a> Git<'a> {
             program: Os::new(&self.runner.git),
             argv0: "git".into(),
             args,
-            cwd: Os::new("/"),
+            cwd: Os::new(ask.project.unwrap_or(Path::new("/"))),
             env: env.iter().map(|(name, value)| (Os::new(name), Os::new(value))).collect(),
             read: read.iter().map(Os::new).collect(),
             links: self.runner.links.iter().map(|(link, to)| (Os::new(link), Os::new(to))).collect(),
-            write: Vec::new(),
+            write,
             overlays: Vec::new(),
             views,
-            read_only: Vec::new(),
+            read_only,
             scratch: Os::new(&scratch),
             net: Net::None,
             landlock_abi_cap: None,
@@ -170,15 +215,19 @@ impl<'a> Git<'a> {
         let description = serde_json::to_vec(&spec).map_err(io::Error::other)?;
         private(&job)?.write_all(&description)?;
         let mut command = Command::new(&self.runner.helper);
-        command.arg(SUPERVISE).arg(&job).env_clear().stdout(Stdio::piped()).stderr(Stdio::piped());
+        command.arg(SUPERVISE).arg(&job).env_clear().stderr(Stdio::piped());
+        command.stdout(ask.out.map_or(Ok(Stdio::piped()), |out| private(out).map(Stdio::from))?);
         match ask.input {
-            Some(input) => {
+            Input::Text(input) => {
                 // Not a pipe: nobody has to feed it while the output is read.
                 let path = dir.join("input");
                 private(&path)?.write_all(input)?;
                 command.stdin(File::open(path)?);
             }
-            None => {
+            Input::File(path) => {
+                command.stdin(File::open(path)?);
+            }
+            Input::None => {
                 command.stdin(Stdio::null());
             }
         }
@@ -192,7 +241,7 @@ impl<'a> Git<'a> {
         let mut child = Running(Some(command.spawn().map_err(cannot)?));
         let mut pipes = child.pipes().map_err(cannot)?;
         while pipes.is_open() {
-            (self.alive)()?;
+            self.alive()?;
             pipes.read().map_err(cannot)?;
         }
         let ok = child.wait().map_err(cannot)?;
@@ -233,9 +282,9 @@ impl Running {
     fn pipes(&mut self) -> io::Result<Pipes> {
         let gone = || io::Error::other("no pipe");
         let child = self.0.as_mut().ok_or_else(gone)?;
-        let open = |pipe: Option<OwnedFd>| pipe.ok_or_else(gone).and_then(nonblocking).map(Some);
-        let out = open(child.stdout.take().map(Into::into))?;
-        Ok(Pipes { open: [out, open(child.stderr.take().map(Into::into))?], read: Default::default() })
+        let open = |pipe: Option<OwnedFd>| pipe.map(nonblocking).transpose();
+        let (out, err) = (child.stdout.take().map(Into::into), child.stderr.take().map(Into::into));
+        Ok(Pipes { open: [open(out)?, open(err)?], read: Default::default() })
     }
 
     fn wait(&mut self) -> io::Result<bool> {
@@ -275,6 +324,64 @@ impl Drop for Running {
                 let _ = child.wait();
             }
         }
+    }
+}
+
+/// `git update-ref --stdin`, which holds the locks of the references from `prepare` to `commit`. It gives everything up
+/// when this is dropped: it reads the end of its input.
+pub struct Transaction {
+    // In this order: the end of the input first, then the wait for the process.
+    input: Option<File>,
+    pipes: Pipes,
+    child: Running,
+}
+
+impl Transaction {
+    /// Starts one that writes `why` into the log of the references.
+    pub fn start(git: &Git<'_>, repo: &Path, why: &str) -> Result<Self, Halt> {
+        let cannot = |e: io::Error| Halt::Failed(format!("cannot run git update-ref: {e}"));
+        let args = ["update-ref", "-m", why, "--stdin"];
+        let mut command = git.command(&Ask::new(repo, Sees::Writable, &args)).map_err(cannot)?;
+        let mut child = Running(Some(command.stdin(Stdio::piped()).spawn().map_err(cannot)?));
+        let input = child.0.as_mut().and_then(|child| child.stdin.take()).map(OwnedFd::from);
+        let input = input.map(nonblocking).transpose().map_err(cannot)?;
+        Ok(Self { input, pipes: child.pipes().map_err(cannot)?, child })
+    }
+
+    /// Sends `commands`, the last of which is `last`, and waits until that is done. The inner error is what Git said.
+    pub fn say(&mut self, git: &Git<'_>, commands: &str, last: &str) -> Result<Result<(), String>, Halt> {
+        let cannot = |e: io::Error| Halt::Failed(format!("cannot run git update-ref: {e}"));
+        let mut rest = commands.as_bytes();
+        let answer = format!("{last}: ok\n");
+        while !self.pipes.read[0].ends_with(answer.as_bytes()) {
+            if !self.pipes.is_open() {
+                return Ok(Err(message(&["update-ref"], &self.pipes.read[1])));
+            }
+            git.alive()?;
+            match self.input.as_ref().map_or(Ok(0), |mut input| input.write(rest)) {
+                Ok(n) => rest = &rest[n..],
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+                // It ended before it read everything, and says why.
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => rest = &[],
+                Err(e) => return Err(cannot(e)),
+            }
+            self.pipes.read().map_err(cannot)?;
+        }
+        Ok(Ok(()))
+    }
+
+    /// Lets the process end after its last command.
+    pub fn end(mut self) {
+        self.input = None;
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for Transaction {
+    fn drop(&mut self) {
+        self.input = None;
+        // Its locks are gone when it is.
+        self.child.ended(GRACE);
     }
 }
 

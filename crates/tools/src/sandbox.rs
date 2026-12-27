@@ -684,7 +684,8 @@ impl SandboxRuntime {
                     Some((mut repos, runner)) => {
                         let upper = stage(&repos.top, "git")?;
                         repos.keep(&job.dir).map_err(|e| fail("the index of the repository", &e))?;
-                        Some(git::Staged { repos, upper, runner })
+                        let why = git::log_message(run.argv0, run.args);
+                        Some(git::Staged { repos, upper, runner, why })
                     }
                     None => None,
                 };
@@ -1158,20 +1159,36 @@ fn finish_staged(
              `HEAD`) or anything outside allow.write. Run it again without touching them; change those by hand.",
         );
     }
-    if let Some(git) = git {
-        match git.check(before, alive) {
-            Ok(()) => {}
-            Err(Halt::Refused(found)) => {
-                for refusal in found {
-                    refused.push((refusal.path, refusal.why));
-                    if !instead.contains(&refusal.instead) {
-                        instead.push(refusal.instead);
-                    }
+    let conflict = |theirs: &[(PathBuf, String)]| Outcome {
+        discarded: top,
+        conflict: Some(format!(
+            "Nothing this program changed was applied. Somebody else worked in the same place while it was \
+             running, and their version stays: {}. If you still need the program's changes, look at what is \
+             there now and run it again.",
+            stage::list(sb, theirs)
+        )),
+        ..Outcome::default()
+    };
+    let mut take = None;
+    let looked = git.as_ref().map_or(Ok(None), |git| git.take(before, alive)).and_then(|found| {
+        take = found;
+        // Nothing gets into the repository of a call that is refused anyway.
+        take.as_mut().filter(|_| refused.is_empty()).map_or(Ok(()), git::Take::lock)
+    });
+    match looked {
+        Ok(()) => {}
+        Err(Halt::Refused(found)) => {
+            for refusal in found {
+                refused.push((refusal.path, refusal.why));
+                if !instead.contains(&refusal.instead) {
+                    instead.push(refusal.instead);
                 }
             }
-            Err(Halt::Stop(stop)) => return stopped(stop, top),
-            Err(Halt::Failed(why)) => return Err(not_applied(&why)),
         }
+        Err(Halt::Theirs(theirs)) if refused.is_empty() => return Ok(conflict(&theirs)),
+        Err(Halt::Theirs(_)) => {}
+        Err(Halt::Stop(stop)) => return stopped(stop, top),
+        Err(Halt::Failed(why)) => return Err(not_applied(&why)),
     }
     if !refused.is_empty() {
         refused.sort();
@@ -1196,28 +1213,28 @@ fn finish_staged(
             Home { root: root.clone(), base, dir }
         })
         .collect();
-    let result = stage::apply(&changes, &homes, before, alive);
+    let in_git = take.as_ref().map_or(0, git::Take::count);
+    let mut last = || take.as_mut().map_or(Ok(()), git::Take::commit);
+    let result = stage::apply_and(&changes, &homes, before, alive, &mut last);
+    if let (Err(e), Some(broken)) = (&result, take.as_ref().and_then(git::Take::broken)) {
+        *touched = true;
+        return Err(HostError::new(format!(
+            "exec: applying the program's changes failed ({}), and the repository could not be put back: {broken}",
+            e.message
+        )));
+    }
     // Also changes that were undone: somebody may have seen them.
     *touched = match &result {
-        Ok(applied) => applied.count > 0,
+        Ok(applied) => applied.count + in_git > 0,
         Err(e) => e.began,
     };
     match result {
         Ok(applied) => Ok(Outcome {
-            applied: applied.count,
+            applied: applied.count + in_git,
             hint: retained_hint(&applied.retained),
             ..Outcome::default()
         }),
-        Err(e) if e.restored && !e.theirs.is_empty() => Ok(Outcome {
-            discarded: top,
-            conflict: Some(format!(
-                "Nothing this program changed was applied. Somebody else worked in the same place while it was \
-                 running, and their version stays: {}. If you still need the program's changes, look at what is \
-                 there now and run it again.",
-                stage::list(sb, &e.theirs)
-            )),
-            ..Outcome::default()
-        }),
+        Err(e) if e.restored && !e.theirs.is_empty() => Ok(conflict(&e.theirs)),
         Err(e) if e.restored => match e.stopped {
             Some(stop) => stopped(stop, top),
             None => Err(not_applied(&e.message)),

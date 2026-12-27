@@ -1,0 +1,335 @@
+//! Somebody else works in the repository while a program commits (#53): their work stays, and a call is taken over as a
+//! whole or not at all.
+
+mod common;
+
+use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ader_engine::{CallContext, Host};
+use common::repo::{cannot_run, in_every_format, Repo};
+use common::*;
+use serde_json::{json, Value};
+
+/// Nothing was taken over, and the hint names `place`.
+fn conflict(result: &Value, place: &str) {
+    assert_eq!((code(result), result.get("applied_changes")), (0, None), "{result}");
+    assert!(result["discarded_changes"].as_u64().unwrap() > 0, "{result}");
+    let hint = result["sandbox_hint"].as_str().unwrap();
+    assert!(hint.contains("Somebody else") && hint.contains(place), "{hint}");
+}
+
+const COMMIT: &str = "echo i > i; git add i; git commit -qm inside";
+
+#[test]
+fn a_commit_of_the_user_stays_and_the_one_of_the_program_does_not_come() {
+    if cannot_run() {
+        return;
+    }
+    in_every_format(|repo| {
+        let mut after = Default::default();
+        let result = repo.during(COMMIT, || {
+            repo.write("u", "u\n");
+            repo.git(&["add", "u"]);
+            repo.git(&["commit", "-qm", "user"]);
+            after = repo.listing();
+        });
+        conflict(&result, ".git/");
+        assert_eq!((repo.log(), repo.status()), ("user first".into(), String::new()));
+        assert!(!repo.root.join("i").exists());
+        after.remove(&repo.root.join(".git/info/exclude"));
+        let mut now = repo.listing();
+        now.remove(&repo.root.join(".git/info/exclude"));
+        assert!(now == after);
+        repo.works(COMMIT);
+        assert_eq!(repo.log(), "inside user first");
+    });
+}
+
+#[test]
+fn what_the_user_stages_meanwhile_stays() {
+    if cannot_run() {
+        return;
+    }
+    let repo = Repo::new(&[]);
+    let result = repo.during("echo i > i; git add i", || {
+        repo.write("u", "u\n");
+        repo.git(&["add", "u"]);
+    });
+    conflict(&result, ".git/index");
+    assert_eq!(repo.status(), "A  u");
+}
+
+/// Editors ask for the status all the time, and Git writes the index again then.
+#[test]
+fn a_status_and_another_branch_are_no_conflict() {
+    if cannot_run() {
+        return;
+    }
+    let repo = Repo::new(&[]);
+    repo.git(&["branch", "theirs"]);
+    let index = || fs::read(repo.root.join(".git/index")).unwrap();
+    let result = repo.during(COMMIT, || {
+        let before = index();
+        fs::File::open(repo.root.join("a.txt")).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        repo.git(&["status"]);
+        assert!(index() != before);
+        let moved = repo.git(&["commit-tree", "-m", "moved", "HEAD^{tree}"]);
+        repo.git(&["branch", "-f", "theirs", &moved]);
+        repo.git(&["tag", "during"]);
+    });
+    assert_eq!((code(&result), result.get("discarded_changes")), (0, None), "{result}");
+    assert_eq!((repo.log(), repo.status()), ("inside first".into(), String::new()));
+    assert_eq!(repo.git(&["log", "-1", "--format=%s", "theirs"]), "moved");
+    assert_eq!(repo.git(&["tag"]), "during");
+}
+
+#[test]
+fn a_packed_branch_that_moves_meanwhile_stays_where_the_user_put_it() {
+    if cannot_run() {
+        return;
+    }
+    let repo = Repo::new(&[]);
+    repo.git(&["pack-refs", "--all"]);
+    let result = repo.during(COMMIT, || {
+        // Nothing but the reference changes.
+        let moved = repo.git(&["commit-tree", "-p", "main", "-m", "user", "main^{tree}"]);
+        repo.git(&["update-ref", "refs/heads/main", &moved]);
+    });
+    conflict(&result, ".git/refs/heads/main");
+    assert_eq!(repo.log(), "user first");
+}
+
+/// Another Git process of the user that is not done yet.
+#[test]
+fn a_lock_of_somebody_else_stops_the_call_and_stays() {
+    if cannot_run() {
+        return;
+    }
+    let repo = Repo::new(&[]);
+    for name in ["index.lock", "refs/heads/main.lock", "HEAD.lock"] {
+        let lock = repo.root.join(".git").join(name);
+        let before = repo.listing();
+        let result = repo.during(COMMIT, || fs::write(&lock, "").unwrap());
+        conflict(&result, ".lock");
+        fs::remove_file(&lock).unwrap();
+        let mut after = repo.listing();
+        // The commit itself is there, but nothing leads to it.
+        after.retain(|path, _| before.contains_key(path));
+        assert!(after == before && !repo.root.join("i").exists(), "{name}");
+        assert_eq!((repo.log(), repo.status()), ("first".into(), String::new()));
+    }
+    // One that is gone in a moment does no harm.
+    let lock = repo.root.join(".git/index.lock");
+    thread::scope(|scope| {
+        let result = repo.during(COMMIT, || {
+            fs::write(&lock, "").unwrap();
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(300));
+                fs::remove_file(&lock).unwrap();
+            });
+        });
+        assert_eq!((code(&result), result.get("discarded_changes")), (0, None), "{result}");
+    });
+    assert_eq!(repo.log(), "inside first");
+}
+
+/// The files of the project come after the locks. If one of them cannot be put in place, the repository did not change.
+#[test]
+fn a_conflict_in_the_project_leaves_the_repository_alone() {
+    if cannot_run() {
+        return;
+    }
+    in_every_format(|repo| {
+        let result =
+            repo.during("echo program > a.txt; git commit -qam inside", || repo.write("a.txt", "user\n"));
+        conflict(&result, "a.txt");
+        assert_eq!((repo.log(), repo.read("a.txt")), ("first".into(), "user\n".into()));
+        repo.is_sound();
+    });
+}
+
+/// Each step after the branches moved can fail: `HEAD`, the files of the merge, and the index as the last one.
+#[test]
+fn a_failure_after_the_branches_moved_takes_everything_back() {
+    if cannot_run() {
+        return;
+    }
+    in_every_format(|repo| {
+        repo.git(&["switch", "-qc", "other"]);
+        repo.write("other", "o\n");
+        repo.git(&["add", "other"]);
+        repo.git(&["commit", "-qm", "other"]);
+        repo.git(&["switch", "-q", "main"]);
+        let git = repo.root.join(".git");
+        // References are files only in one of the formats.
+        let all = || {
+            let state = ["MERGE_HEAD", "MERGE_MODE", "MERGE_MSG"].map(|name| git.join(name).exists());
+            (
+                repo.git(&["for-each-ref"]),
+                repo.git(&["symbolic-ref", "HEAD"]),
+                repo.git(&["ls-files", "-s"]),
+                state,
+            )
+        };
+        let before = (all(), fs::read(git.join("index")).unwrap());
+        let script =
+            "git switch -qc new; echo i > i; git add i; git commit -qm inside; git tag v1; git branch more; \
+                      git merge -q --no-ff --no-commit other";
+        for lock in ["HEAD.lock", "MERGE_MSG.lock", "index.lock"] {
+            let (path, done) = (git.join(lock), AtomicBool::new(false));
+            let result = thread::scope(|scope| {
+                let result = repo.during(script, || match lock {
+                    // The user takes it for a leftover and removes it while the call goes on.
+                    "index.lock" => drop(scope.spawn(|| {
+                        while !done.load(Ordering::SeqCst) && fs::remove_file(&path).is_err() {
+                            thread::yield_now();
+                        }
+                    })),
+                    // In the other format this one is not used.
+                    _ => fs::write(&path, "").unwrap(),
+                });
+                done.store(true, Ordering::SeqCst);
+                result
+            });
+            let _ = fs::remove_file(&path);
+            if lock == "HEAD.lock" && result.get("violation").is_none() {
+                assert!(git.join("reftable").exists(), "{result}");
+                repo.git(&["merge", "--abort"]);
+                repo.git(&["switch", "-q", "main"]);
+                repo.git(&["branch", "-qD", "new", "more"]);
+                repo.git(&["tag", "-d", "v1"]);
+                continue;
+            }
+            assert!(
+                result["violation"].as_str().unwrap().contains("nothing was changed"),
+                "{lock}: {result}"
+            );
+            assert_eq!(all(), before.0, "{lock}");
+            assert_eq!(repo.status(), "", "{lock}");
+            assert!(!repo.root.join("i").exists() && !repo.root.join("other").exists());
+            repo.is_sound();
+        }
+    });
+}
+
+/// Whenever the user stops a call, it is taken over as a whole or not at all, and no lock stays.
+#[test]
+fn a_cancelled_call_leaves_no_lock_and_no_half_of_a_commit() {
+    if cannot_run() {
+        return;
+    }
+    let repo = Repo::new(&[]);
+    let host = repo.host();
+    let (mut whole, mut none) = (0, 0);
+    let run = |after: Duration, name: &str| {
+        let cancel = AtomicBool::new(false);
+        let script = format!("echo {name} > {name}; git add {name}; git commit -qm {name}");
+        let result = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(after);
+                cancel.store(true, Ordering::SeqCst);
+            });
+            let context = CallContext::new(Instant::now() + Duration::from_secs(60), &cancel);
+            host.call("exec", json!({"cmd": "sh", "args": ["-c", script], "timeout_s": 60}), &context)
+        });
+        result.is_ok()
+    };
+    for i in 0..24 {
+        let (log, name) = (repo.log(), format!("n{i}"));
+        // From the start of the program to a while after a call usually ends.
+        let ok = run(Duration::from_millis(15 * i), &name);
+        let there = repo.log() == format!("{name} {log}");
+        assert!(there || repo.log() == log, "{}", repo.log());
+        assert_eq!((repo.root.join(&name).exists(), repo.status()), (there, String::new()));
+        // A call that was too late to be stopped says that it was taken over.
+        assert!(there || !ok, "{name}");
+        *(if there { &mut whole } else { &mut none }) += 1;
+        repo.is_sound();
+    }
+    eprintln!("{whole} taken over, {none} not");
+    assert!(none > 0);
+}
+
+/// Runs the real binary with a model that asks for one program. What `exec` said about it.
+fn binary(repo: &Repo, name: &str, cmd: &str, args: &[&str]) -> Value {
+    let global = tempfile::TempDir::new().unwrap();
+    let settings = "[allow]\nexec = [\"git\", \"sh\"]\n[sandbox]\nbackend = \"bwrap\"\ngit = \"commit\"\n";
+    fs::write(global.path().join("ader.toml"), settings).unwrap();
+    let (call, said) = (json!({"cmd": cmd, "args": args}), format!("said-{name}"));
+    let script = format!(
+        "const r = await tools.exec({call}); await tools.fs.write({{ path: '{said}', content: JSON.stringify(r) }});"
+    );
+    let out = task::run(&repo.root, global.path(), &[&script], |_| {});
+    assert!(out.status.success(), "{out:?}");
+    let said = repo.root.join(said);
+    let result =
+        serde_json::from_str(&fs::read_to_string(&said).unwrap_or_else(|_| panic!("{out:?}"))).unwrap();
+    fs::remove_file(said).unwrap();
+    result
+}
+
+/// A repository that says who commits: the binary gets no variables from the test.
+fn with_identity() -> Repo {
+    let repo = Repo::new(&[]);
+    repo.git(&["config", "user.name", "Someone"]);
+    repo.git(&["config", "user.email", "someone@example.org"]);
+    repo.write(".git/info/exclude", "said-*\n");
+    repo
+}
+
+/// The whole program with a model that asks for a commit.
+#[test]
+fn the_binary_commits_what_the_model_asks_for() {
+    if cannot_run() {
+        return;
+    }
+    let repo = with_identity();
+    repo.write("n", "n\n");
+    let result = binary(&repo, "add", "git", &["add", "n"]);
+    assert_eq!((code(&result), &result["applied_changes"]), (0, &json!(1)), "{result}");
+    let result = binary(&repo, "commit", "git", &["commit", "-m", "by the model"]);
+    assert_eq!((code(&result), &result["applied_changes"]), (0, &json!(1)), "{result}");
+    assert_eq!(repo.git(&["log", "-1", "--format=%an %cn %s"]), "Someone Someone by the model");
+    assert_eq!(repo.git(&["reflog", "-1", "--format=%gs %gn"]), "ader: git commit Someone");
+    assert_eq!(repo.status(), "");
+    repo.is_sound();
+}
+
+#[test]
+fn of_two_commits_at_the_same_time_one_is_taken_over_and_the_other_says_why_not() {
+    if cannot_run() {
+        return;
+    }
+    let repo = with_identity();
+    let commit = |name: &str| format!("echo {name} > {name}; git add {name}; git commit -qm {name}");
+    let result = repo.during(&commit("one"), || {
+        let result = binary(&repo, "two", "sh", &["-c", &commit("two")]);
+        assert_eq!(result["applied_changes"], 3, "{result}");
+    });
+    conflict(&result, ".git/");
+    assert_eq!((repo.log(), repo.status()), ("two first".into(), String::new()));
+
+    // Truly at the same time, whoever is first.
+    for round in 0..3 {
+        let before: usize = repo.git(&["rev-list", "--count", "HEAD"]).parse().unwrap();
+        let results: Vec<Value> = thread::scope(|scope| {
+            let run = |name: String| {
+                let (repo, script) = (&repo, format!("{}; sleep 0.3", commit(&name)));
+                scope.spawn(move || binary(repo, &name, "sh", &["-c", &script]))
+            };
+            let all = [run(format!("a{round}")), run(format!("b{round}"))];
+            all.into_iter().map(|run| run.join().unwrap()).collect()
+        });
+        let applied = results.iter().filter(|result| result.get("applied_changes").is_some()).count();
+        assert!(applied > 0, "{results:?}");
+        for result in results.iter().filter(|result| result.get("applied_changes").is_none()) {
+            conflict(result, ".git/");
+        }
+        assert_eq!(repo.git(&["rev-list", "--count", "HEAD"]), (before + applied).to_string(), "{results:?}");
+        assert_eq!(repo.status(), "");
+        repo.is_sound();
+    }
+}

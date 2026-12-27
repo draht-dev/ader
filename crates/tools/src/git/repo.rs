@@ -40,6 +40,7 @@ pub struct Repository {
 /// The project's repository, with everything in its folder.
 #[derive(Debug, Clone)]
 pub struct Repositories {
+    pub project: PathBuf,
     /// The folder that is staged.
     pub top: PathBuf,
     pub all: Vec<Repository>,
@@ -84,7 +85,7 @@ impl Repositories {
             ["modules", "worktrees"].map(|name| git.join(name)).into_iter().filter(|path| exists(path)),
         );
         let all = vec![Repository { own: git.clone(), common: git.clone(), kept: None }];
-        Ok(Self { top: git, all, fixed })
+        Ok(Self { project: sb.root().to_owned(), top: git, all, fixed })
     }
 
     /// Keeps every index as it is now, in the call's own folder `dir`. Git replaces an index and never writes into one,

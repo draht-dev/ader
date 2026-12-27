@@ -110,3 +110,63 @@ fn a_program_that_leaves_git_alone_changes_nothing_there() {
     assert!(repo.listing() == before);
     assert_eq!(repo.read("dir/new"), "x\n");
 }
+
+/// Prints how long calls take, with `sync` done before. Not a test: the numbers depend on the machine.
+#[test]
+#[ignore = "takes a minute and says nothing about right or wrong"]
+fn measure_calls_in_a_small_and_a_large_repository() {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    if cannot_run() {
+        return;
+    }
+    let median = |mut times: Vec<Duration>| {
+        times.sort();
+        times[times.len() / 2]
+    };
+    for folders in [0, 200] {
+        let repo = Repo::new(&[]);
+        // Not in the background.
+        repo.git(&["config", "gc.auto", "0"]);
+        for file in (0..folders * 200).map(|i| format!("big/{}/{}", i / 200, i % 200)) {
+            repo.write(&file, &file);
+        }
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-qm", "big", "--allow-empty"]);
+        repo.git(&["gc", "-q"]);
+        repo.git(&["status"]);
+        let (with, without) = (repo.host(), host(&repo.root, |config| config.sandbox.git = GitAccess::Read));
+        let time = |host, script: &dyn Fn(usize) -> String| {
+            assert!(Command::new("sync").arg("-f").arg(&repo.root).status().unwrap().success());
+            let one = |i| {
+                let start = Instant::now();
+                let result = sh(host, &script(i));
+                assert_eq!((code(&result), result.get("discarded_changes")), (0, None), "{result}");
+                start.elapsed()
+            };
+            one(100);
+            median((0..15).map(one).collect())
+        };
+        eprintln!("{} files", folders * 200 + 2);
+        eprintln!("  true, without the setting: {:?}", time(&without, &|_| "true".into()));
+        eprintln!("  true, with it:             {:?}", time(&with, &|_| "true".into()));
+        eprintln!("  git status, without:       {:?}", time(&without, &|_| "git status".into()));
+        eprintln!("  git status, with it:       {:?}", time(&with, &|_| "git status".into()));
+        eprintln!(
+            "  git add:                   {:?}",
+            time(&with, &|i| format!("echo {i} > a.txt; git add a.txt"))
+        );
+        eprintln!(
+            "  git commit -a:             {:?}",
+            time(&with, &|i| format!("echo x{i} > a.txt; git commit -qam x"))
+        );
+        let outside = |i: usize| {
+            let start = Instant::now();
+            repo.write("a.txt", &format!("y{i}"));
+            repo.git(&["commit", "-qam", "y"]);
+            start.elapsed()
+        };
+        eprintln!("  the same by the user:      {:?}", median((0..15).map(outside).collect()));
+    }
+}

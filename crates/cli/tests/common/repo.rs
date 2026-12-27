@@ -1,10 +1,13 @@
 //! A real repository as the project, for the tests of programs that commit.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use ader_config::{Config, GitAccess, SandboxBackend};
 use ader_tools::ToolHost;
@@ -43,6 +46,35 @@ fn identity() -> Vec<(String, String)> {
     let both = ["AUTHOR", "COMMITTER"]
         .map(|who| [name(who, "NAME", "Test"), name(who, "EMAIL", "test@example.org")]);
     both.into_iter().flatten().chain([("GIT_EDITOR".to_owned(), "true".to_owned())]).collect()
+}
+
+/// How a repository can keep its references and name its objects.
+pub const FORMATS: [&[&str]; 4] = [
+    &[],
+    &["--ref-format=reftable"],
+    &["--object-format=sha256"],
+    &["--ref-format=reftable", "--object-format=sha256"],
+];
+
+/// Runs `test` with a repository of each kind that the installed Git knows, all at the same time.
+pub fn in_every_format(test: impl Fn(&Repo) + Sync) {
+    let known = |options: &&&[&str]| {
+        let dir = TempDir::new().unwrap();
+        let ok = git_in(dir.path(), &[&["init", "-q"], **options].concat()).status.success();
+        if !ok {
+            eprintln!("SKIPPED {options:?}: this Git does not know it");
+        }
+        ok
+    };
+    thread::scope(|scope| {
+        for options in FORMATS.iter().filter(known) {
+            let test = &test;
+            scope.spawn(move || {
+                eprintln!("format {options:?}");
+                test(&Repo::new(options));
+            });
+        }
+    });
 }
 
 pub struct Repo {
@@ -93,6 +125,64 @@ impl Repo {
     /// Runs `script` in a shell that may commit.
     pub fn sh(&self, script: &str) -> Value {
         super::sh(&self.host(), script)
+    }
+
+    /// Runs `script`, which has to work and to be taken over.
+    pub fn works(&self, script: &str) -> Value {
+        let result = self.sh(script);
+        assert_eq!((super::code(&result), result.get("discarded_changes")), (0, None), "{script}: {result}");
+        self.is_sound();
+        result
+    }
+
+    /// Runs `script`, and `edit` when it is done but before anything is taken over.
+    pub fn during(&self, script: &str, edit: impl FnOnce()) -> Value {
+        let stage = TempDir::new().unwrap();
+        let host = self.host().with_stage_root(stage.path().to_owned());
+        // Programs see this file as it is outside.
+        let release = self.root.join(".git/info/exclude");
+        let wait = "touch .git/ready.lock; until grep -q '# go' .git/info/exclude; do sleep 0.02; done";
+        thread::scope(|scope| {
+            let run = scope.spawn(|| super::sh(&host, &format!("{script}\n{wait}")));
+            let start = Instant::now();
+            let is_ready = || {
+                let mut jobs = fs::read_dir(stage.path()).into_iter().flatten().flatten();
+                jobs.any(|job| job.path().join("upper-git/ready.lock").exists())
+            };
+            while !is_ready() {
+                assert!(!run.is_finished(), "{}", run.join().unwrap());
+                assert!(start.elapsed() < Duration::from_secs(60), "the program never became ready");
+                thread::sleep(Duration::from_millis(2));
+            }
+            edit();
+            let text = fs::read_to_string(&release).unwrap_or_default();
+            writeln!(OpenOptions::new().append(true).open(&release).unwrap(), "# go").unwrap();
+            let result = run.join().unwrap();
+            fs::write(&release, text).unwrap();
+            result
+        })
+    }
+
+    /// Git finds nothing wrong in the repository, and nothing is locked.
+    pub fn is_sound(&self) {
+        let checked = git_in(&self.root, &["fsck", "--strict", "--no-dangling"]);
+        let said =
+            String::from_utf8_lossy(&checked.stderr).into_owned() + &String::from_utf8_lossy(&checked.stdout);
+        let wrong: Vec<_> = said.lines().filter(|l| !l.starts_with("notice:")).collect();
+        assert!(checked.status.success() && wrong.is_empty(), "{said}");
+        let left = self.listing().into_keys().find(|path| path.extension().is_some_and(|e| e == "lock"));
+        // The one of the reftable format is always there in some versions.
+        assert_eq!(left, None);
+    }
+
+    /// What `git status` prints for scripts.
+    pub fn status(&self) -> String {
+        self.git(&["status", "--porcelain"])
+    }
+
+    /// The subjects of the last commits, the last one first.
+    pub fn log(&self) -> String {
+        self.git(&["log", "--topo-order", "--format=%s"]).replace('\n', " ")
     }
 
     /// Everything in `.git`, with what each file holds.

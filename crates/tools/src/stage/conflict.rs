@@ -52,7 +52,7 @@ fn born(_: &Path) -> Option<Time> {
 }
 
 /// Whether nobody did anything to the file or directory between the two looks at it.
-pub(super) fn untouched(first: &Metadata, second: &Metadata) -> bool {
+pub fn untouched(first: &Metadata, second: &Metadata) -> bool {
     (id(first), ctime(first)) == (id(second), ctime(second))
 }
 
@@ -125,6 +125,16 @@ impl Before {
             file.metadata()
         });
         Ok(Self { started: ctime(&stamp.or_else(|_| fs::symlink_metadata(job))?), listed })
+    }
+
+    /// Whether somebody made or changed the file at `path` since the program started. The program cannot: this is not
+    /// the version it works on.
+    pub fn changed_since(&self, path: &Path) -> io::Result<bool> {
+        match fs::symlink_metadata(path) {
+            Ok(live) => Ok(ctime(&live) > self.started),
+            Err(e) if is_gone(&e) => Ok(false),
+            Err(e) => Err(io::Error::other(format!("cannot look at {}: {e}", path.display()))),
+        }
     }
 }
 

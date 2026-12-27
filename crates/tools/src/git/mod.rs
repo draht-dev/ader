@@ -9,21 +9,27 @@ mod look;
 mod process;
 mod repo;
 mod settings;
+mod take;
 
 use std::path::{Path, PathBuf};
 
-pub use process::{Alive, Runner};
+pub use process::Runner;
 pub use repo::Repositories;
 pub use settings::{environment, write, UserSettings};
+pub use take::Take;
 
-use crate::stage::{self, Before, CollectError, Stop};
-use process::Git;
+use crate::stage::{CollectError, Stop};
+
+/// Of a word of the command, in the log of the references.
+const MAX_WORD: usize = 40;
 
 /// Why nothing of a call is taken over. The repository is as it was.
 #[derive(Debug)]
 pub enum Halt {
     Stop(Stop),
     Refused(Vec<Refusal>),
+    /// Somebody else was at work in the repository: where, and what they did.
+    Theirs(Vec<(PathBuf, String)>),
     Failed(String),
 }
 
@@ -73,6 +79,8 @@ pub struct Staged {
     /// What the program changed below [`Repositories::top`].
     pub upper: PathBuf,
     pub runner: Runner,
+    /// What the log of the references says about the call.
+    pub why: String,
 }
 
 impl Staged {
@@ -80,25 +88,15 @@ impl Staged {
     pub fn touched(&self) -> bool {
         self.upper.read_dir().map_or(true, |mut entries| entries.next().is_some())
     }
+}
 
-    /// Looks at what the program changed. An error if any of it is not to be taken over.
-    pub fn check(&self, before: &Before, alive: Alive<'_>) -> Result<(), Halt> {
-        if !self.touched() {
-            return Ok(());
-        }
-        let found = stage::collect(&self.repos.top, &self.upper, before, alive)?;
-        let git = Git::new(&self.runner, &self.repos.top, &self.upper, alive)
-            .map_err(|e| Halt::Failed(format!("cannot run git: {e}")))?;
-        let plans = self.look(&found, &git)?;
-        if plans.is_empty() {
-            return Ok(());
-        }
-        Err(Halt::Refused(vec![Refusal::new(
-            &self.repos.top,
-            "protected",
-            "Leave the changes in the working tree.",
-        )]))
-    }
+/// What to write into the log of the references about a call of `program`.
+pub fn log_message(program: &str, args: &[String]) -> String {
+    let words = [program].into_iter().chain(args.first().map(String::as_str)).map(|word| {
+        let shown = word.chars().map(|c| if c.is_control() { ' ' } else { c });
+        shown.take(MAX_WORD).collect::<String>()
+    });
+    format!("ader: {}", words.collect::<Vec<_>>().join(" "))
 }
 
 /// The settings of the repository and of every other one in its folder stay as they are, whatever the search for

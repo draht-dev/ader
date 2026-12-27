@@ -2,11 +2,12 @@
 //! checkout would write it, and its bits and times can hide a change.
 
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::process::{Ask, Git, Sees};
+use super::repo::Repository;
 use super::Halt;
 
 /// The name of the empty file, which is also what a file announced with `git add -N` has.
@@ -72,6 +73,98 @@ fn parse(list: &[u8]) -> Option<Entries> {
     Some(found)
 }
 
+/// The user's index as it is now, in a file of the call.
+#[derive(Debug)]
+pub struct Snapshot {
+    pub file: PathBuf,
+    /// What is in it and where it is from, `None` if there is no index.
+    pub live: Option<(Vec<u8>, Metadata)>,
+    pub entries: Entries,
+}
+
+impl Snapshot {
+    /// An error if somebody staged something since the program started.
+    pub fn take(git: &Git<'_>, repo: &Repository, name: &str) -> Result<Self, Halt> {
+        let path = repo.own.join("index");
+        let cannot = |e: io::Error| Halt::Failed(format!("cannot read {}: {e}", path.display()));
+        let live = read(&path).map_err(cannot)?;
+        let bytes = live.as_ref().map(|(bytes, _)| bytes.as_slice());
+        let file = git.scratch().join(name);
+        put(&file, bytes).map_err(cannot)?;
+        let list = |file: &Path| entries(git, &repo.own, Sees::Live, file, false);
+        let entries = list(&file)?;
+        let kept = repo.kept.as_deref().map(fs::read).transpose().map_err(cannot)?;
+        // `git status` writes the file again, too.
+        if kept.as_deref() != bytes && repo.kept.as_deref().map_or(Ok(Entries::new()), list)? != entries {
+            return Err(Halt::Theirs(vec![(path, "changed".into())]));
+        }
+        Ok(Self { file, live, entries })
+    }
+}
+
+/// A file of the repository with its metadata, `None` if there is none.
+pub fn read(path: &Path) -> io::Result<Option<(Vec<u8>, Metadata)>> {
+    let mut file = match ader_hooks::open_regular(OpenOptions::new().read(true), path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some((bytes, file.metadata()?)))
+}
+
+/// Writes `text` to `path`, or removes the file.
+pub fn put(path: &Path, text: Option<&[u8]>) -> io::Result<()> {
+    match text {
+        Some(text) => fs::write(path, text),
+        None => {
+            fs::remove_file(path)
+                .or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
+        }
+    }
+}
+
+/// What turns one list of entries into another.
+#[derive(Debug, Default)]
+pub struct Difference {
+    /// For `git update-index -z --index-info`.
+    pub text: Vec<u8>,
+    /// The files that new entries name.
+    pub objects: Vec<String>,
+    /// The paths of these entries, each with a zero after it.
+    pub paths: Vec<u8>,
+}
+
+/// `None` if they are the same.
+pub fn difference(from: &Entries, to: &Entries) -> Option<Difference> {
+    let Difference { mut text, mut objects, mut paths } = Difference::default();
+    let changed = from.keys().chain(to.keys()).filter(|path| from.get(*path) != to.get(*path));
+    let changed: std::collections::BTreeSet<_> = changed.collect();
+    for path in changed {
+        let mut add = |head: String| {
+            text.extend_from_slice(head.as_bytes());
+            text.extend_from_slice(path);
+            text.push(0);
+        };
+        if let Some((_, object, _)) = from.get(path).and_then(|old| old.first()) {
+            add(format!("0 {}\t", "0".repeat(object.len())));
+        }
+        if to.contains_key(path) {
+            paths.extend_from_slice(path);
+            paths.push(0);
+        }
+        for (mode, object, stage) in to.get(path).into_iter().flatten() {
+            add(format!("{mode} {object} {stage}\t"));
+            // The commit of a submodule is not in this repository.
+            if mode != "160000" {
+                objects.push(object.clone());
+            }
+        }
+    }
+    (!text.is_empty()).then_some(Difference { text, objects, paths })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,5 +180,17 @@ mod tests {
         assert_eq!(found.keys().map(|k| &k[..]).collect::<Vec<_>>(), [&b"b\tc"[..], b"empty"]);
         assert_eq!(found[&b"b\tc"[..]], [("120000".into(), empty.into(), "2".into())]);
         assert!(parse(b"100644 abc 0\tcut").is_none() && parse(b"100644\t\0").is_none());
+    }
+
+    #[test]
+    fn a_path_that_differs_is_replaced_with_all_its_stages() {
+        let entries = |list: &str| parse(list.replace('|', "\0").as_bytes()).unwrap();
+        let before = entries("100644 aa 0\tsame|100644 bb 0\tclash|100644 cc 0\tgone|");
+        let after = entries("100644 aa 0\tsame|100644 d1 1\tclash|100644 d2 2\tclash|160000 ee 0\tsub|");
+        let Difference { text, objects, paths } = difference(&before, &after).unwrap();
+        let expected = "0 00\tclash|100644 d1 1\tclash|100644 d2 2\tclash|0 00\tgone|160000 ee 0\tsub|";
+        assert_eq!(String::from_utf8(text).unwrap().replace('\0', "|"), expected);
+        assert_eq!((objects, &paths[..]), (vec!["d1".into(), "d2".into()], &b"clash\0sub\0"[..]));
+        assert!(difference(&before, &before).is_none());
     }
 }
