@@ -179,6 +179,9 @@ pub(crate) fn narrow(
     if let Some(v) = m.pick("sandbox.backend", |c| &c.sandbox.backend, backend_not_weaker)? {
         out.sandbox.backend = v;
     }
+    if let Some(v) = m.pick("sandbox.git", |c| &c.sandbox.git, crate::git::no_more)? {
+        out.sandbox.git = v;
+    }
     // A project cannot set these (see `check_project`), so this is the global value or the default.
     if let Some(v) = m.pick("sandbox.bwrap_path", |c| &c.sandbox.bwrap_path, |_, _| None)? {
         out.sandbox.bwrap_path = v;
