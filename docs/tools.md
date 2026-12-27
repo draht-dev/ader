@@ -7,6 +7,7 @@ different order leaves the declarations unchanged. Looking up a function
 neither invokes it nor changes its [permissions](security.md#tool-boundary).
 
 [Discovery](#looking-up-a-tool) · [Catalog limits](#catalog-limits) ·
+[File changes](#file-changes) ·
 [Output files](#large-results-and-output-files) ·
 [Cleanup](#cleanup-guarantees-and-limits) ·
 [Tool providers](#implementing-a-tool-provider) ·
@@ -93,6 +94,30 @@ apply after masking. Cuts respect UTF-8 boundaries and use `… [truncated]`
 when there is room. A catalog built without the task's redactor keeps the
 texts until sanitization. Only a sanitized catalog can reach the prompt or
 tool host.
+
+## File changes
+
+`tools.fs.write` normally writes a temporary file in the destination directory and
+renames it into place once the write succeeds. A failed write leaves the old file
+unchanged or, for a new file, leaves no file. Bytes written still count toward
+[`budget.write_mb`](budgets.md). A new file gets mode `0666` filtered by the umask.
+A replacement keeps the old permission and sticky bits, without set-ID bits. It has
+a new inode and does not copy extended attributes or access control lists.
+Writing through a symbolic link follows its checked target. Replacing a hard link
+leaves the other names pointing to the old file. If a replacement cannot keep
+the owner and group, the host refuses the write to a hard link.
+
+If the directory or a mount prevents replacement, or replacement would change the
+owner or group, the host can update a file with one link in place. It first saves
+the bytes it might overwrite. If it cannot read them, it refuses the write. It
+changes the length last and restores the original bytes and length on failure.
+An error during restoration warns that the file may be damaged. Other processes
+can see an in-place write in progress. Neither method calls `fsync` or guarantees
+recovery after a crash.
+
+`tools.fs.rename` replaces an existing target file. It checks the source before
+creating missing destination directories. If the move fails, the host removes
+the empty directories it created.
 
 ## Large results and output files
 
