@@ -380,7 +380,7 @@ fn canonical(path: &Path, follow_last: bool) -> io::Result<PathBuf> {
 /// does not exist yet counts too, but the walk stops there: a plainly absent entry (not named by a
 /// link) means there is no file, as for the config loader, and what lies beyond it is not looked at.
 /// The second value is that absent entry.
-fn lookup_chain(file: &Path) -> io::Result<(Vec<PathBuf>, Option<PathBuf>)> {
+pub(crate) fn lookup_chain(file: &Path) -> io::Result<(Vec<PathBuf>, Option<PathBuf>)> {
     let mut chain = Vec::new();
     let (_, absent) = walk_links(file, None, true, |entry, _| chain.push(entry.to_owned()))?;
     chain.sort();

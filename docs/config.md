@@ -40,14 +40,18 @@ file, and one that neither file sets keeps its default. Defaults are not rules.
 
 | Field | Rule | Project may |
 |---|---|---|
-| `allow.read` | allowlist | list only paths inside one of the global entries (`.` covers all; `src` covers `src` and `src/a`, not `src2`); `[]` is always allowed |
+| `allow.read` | allowlist | list only paths inside one of the global entries (`.` covers all; `src` covers `src` and `src/a`, not `src2`); `[]` is always allowed. In both files an entry is a path, not a pattern: a `*` in it is an error |
 | `allow.write` | allowlist | same as `allow.read` |
 | `allow.exec` | allowlist | list only programs the global list has; `[]` is always allowed |
 | `budget.max_file_kb` | limit | set a value at most the global one (the minimum wins) |
 | `budget.script_s` | limit | at most the global value |
 | `budget.tokens` | limit | at most the global value |
+| `budget.read_mb`, `budget.write_mb` | limit | at most the global value |
+| `budget.exec_max` | limit | at most the global value |
+| `budget.task_min` | limit | at most the global value; may set it when the global file does not |
 | `model.max_tokens` | limit | at most the global value |
 | `hooks.truncate_kb` | limit | at most the global value |
+| `hooks.deny` | deny list | add patterns, never remove one: both lists apply, so `deny = []` changes nothing. No value is an error for loosening |
 | `hooks.log` | safeguard (audit log) | not turn it off when the global file turns it on; may turn it on |
 | `sandbox.backend` | safeguard (OS sandbox for `exec`) | not use `off` when the global value is `auto`, `landlock` or `bwrap`; may narrow a global `auto` to `landlock` or `bwrap`; may not switch a global `landlock` or `bwrap` to another value |
 | `sandbox.bwrap_path` | global only | not set it at all, whether or not the global file does (a bwrap binary named by a project would run unconfined and defeat the sandbox); the error is exit 2 and names the project file and line |
@@ -56,20 +60,20 @@ file, and one that neither file sets keeps its default. Defaults are not rules.
 | `hooks.hint` | free | either (it only changes the prompt text) |
 
 The effective value of a field both files set is the project's, which is known to be at least as
-strict as the global one. For lists this is the intersection in effect: the project list is a
+strict as the global one (`hooks.deny` is the exception: the global patterns, then the project's). For lists this is the intersection in effect: the project list is a
 subset of the global one.
 
 The name comparison above cannot see symbolic links. A project entry `src/link` under the global `src` passes it even when `link` points outside. So the resolved paths are compared too, the way the tool host resolves every path (symlinks followed, also through parts that do not exist yet): every resolved project `allow.read` and `allow.write` root must lie inside a resolved global root, otherwise ader exits 2 at start, naming the field, the entry, where it resolves to and the global file. The same check runs again each time a task builds its tool host, so in rpc mode a directory swapped for a symlink between two prompts makes the next task fail with an error instead of widening access.
 
 Command-line flags (`--model`, `--effort`) apply after layering and are not constrained.
 
+What the budgets count and how `hooks.deny` patterns are written is in [budgets.md](budgets.md).
+
 ### Rules for keys that are not built yet
 
 These keys are rejected today. When they arrive they follow these rules, so that a global file
 written now keeps its meaning:
 
-- Deny lists (`hooks.deny`): union. The project may add patterns, never remove a global one.
 - Network allowlist (`allow.net`) and other allowlists: subset, as `allow.exec`.
-- Other limits and budgets (`budget.read_mb`, `budget.write_mb`, `budget.exec_max`,
-  `budget.task_min`, `budget.cost_usd`): minimum wins, as `budget.tokens`.
+- Other limits and budgets (`budget.cost_usd`): minimum wins, as `budget.tokens`.
 - Booleans that grant a capability: the project may only turn them off.

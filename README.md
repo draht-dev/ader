@@ -124,6 +124,9 @@ its `ader.toml` and set your own limits in the global file (usually
 
 - [Configuration reference](docs/reference.md) covers every key, default and example.
 - [Configuration layering](docs/config.md) explains how the two files combine.
+- [Budgets and deny patterns](docs/budgets.md) limit the bytes read and written, the
+  programs started and the time of a task, and refuse paths and commands by pattern.
+  Exit code 3 means that the token or time budget is used up.
 - [Security model](docs/security.md) explains what the model can see, where data
   stays on disk and how to restrict access.
 - [Linux sandbox](docs/sandbox.md) covers bubblewrap, Landlock and seccomp. On macOS

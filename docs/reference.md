@@ -37,7 +37,7 @@ backend = "auto"
 
 Each table below gives an example **value**. Use the short key inside its section,
 as above, or assign the full dotted key at the top level. For an unset default, omit
-the key. The `_kb` limits use KiB (1,024 bytes).
+the key. The `_kb` limits use KiB (1,024 bytes), the `_mb` limits MiB (1,048,576 bytes).
 
 ## Model
 
@@ -73,12 +73,17 @@ Program names may contain neither path separators nor `..` nor NUL. See the
 | `budget.max_file_kb` | integer | `1024` | `512` | Size limit per file read or write, 1–1,048,576 KiB. Scripts can read larger files in parts. |
 | `budget.script_s` | integer | `60` | `30` | Time limit per script including host calls, 1–3,600 seconds. A shorter command timeout still applies. |
 | `budget.tokens` | integer | `200000` | `50000` | Positive token budget across model calls in one task, including input and output. Unknown usage stops further work. |
+| `budget.read_mb` | integer | `50` | `10` | Bytes that `fs.read` may read in one task, 1–1,048,576 MiB. Listings do not count. |
+| `budget.write_mb` | integer | `10` | `2` | Bytes that `fs.write` may write in one task, 1–1,048,576 MiB. What programs write does not count. |
+| `budget.exec_max` | integer | `200` | `20` | Programs that `tools.exec` may start in one task, 1–1,000,000. |
+| `budget.task_min` | integer | unset | `30` | Time limit of a task in whole minutes, 1–10,080, model requests and scripts together. Unset means no limit. |
 | `budget.declaration_tokens` | integer | `1200` | `0` | Nonnegative estimate for tool signatures in the prompt, at four characters per token. Zero keeps just the index and runtime types. |
 
 The declaration estimate excludes the index and runtime types. It changes what the
 model sees up front. It does not change permissions. A project may lower this limit
-and the other budgets. The task budget uses reported usage after each call, so the
-last call can take the total over the limit.
+and the other budgets. The token budget uses reported usage after each call, so the
+last call can take the total over the limit. [Budgets and deny patterns](budgets.md)
+describes what each budget counts and what happens at its limit.
 
 ## Hooks
 
@@ -86,6 +91,7 @@ last call can take the total over the limit.
 | --- | --- | --- | --- | --- |
 | `hooks.log` | boolean | `true` | `false` | Append host calls to `.ader/audit.jsonl`. Session logging is controlled separately by `--no-session`. |
 | `hooks.truncate_kb` | integer | `256` | `64` | Inline limit for eligible result fields such as command stdout and stderr, 1–65,536 KiB. Longer output can spill to `.ader/tmp/` within the task's disk allowance. |
+| `hooks.deny` | array of strings | `[]` | `["**/.env*", "git push*"]` | Path and command patterns that are refused even where `allow` covers them. A project can only add patterns. See [deny patterns](budgets.md#deny-patterns). |
 | `hooks.hint` | boolean | `true` | `false` | Include usage tips for codemode in the tool description. |
 
 ## Sandbox

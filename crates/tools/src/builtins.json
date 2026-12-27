@@ -52,7 +52,7 @@
     "outputSchema": { "properties": { "renamed": { "type": "boolean" } }, "required": ["renamed"] }
   }],
   "fs.list": [{
-    "description": "List a directory (default \".\"), sorted by path. Recursive listing skips .git and honours .gitignore; directories with non-regular ignore files are not entered. At most 5000 entries; total is set when more exist. Throws Violation (allow.read).",
+    "description": "List a directory (default \".\"), sorted by path. Recursive listing skips .git and honours .gitignore; directories with non-regular ignore files are not entered. At most 5000 entries; total is set when more exist. denied counts entries left out by hooks.deny. Throws Violation (allow.read).",
     "inputSchema": { "properties": { "path": { "type": "string" }, "recursive": { "type": "boolean" } } },
     "outputSchema": {
       "properties": {
@@ -64,7 +64,8 @@
           }
         },
         "truncated": { "type": "boolean" },
-        "total": { "type": "number" }
+        "total": { "type": "number" },
+        "denied": { "type": "number" }
       },
       "required": ["entries", "truncated"]
     }

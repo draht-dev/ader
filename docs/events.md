@@ -31,7 +31,7 @@ answer streams), per script a `script_start`, its `host_call`s, a `script_end`, 
 | `events_truncated` | `script`, `last_seq` | The script made more than 10000 calls and reporting stopped: calls that finished after the last reported one are not reported as events (they are still enforced, and written to the audit log while it is available and below its own cap). `last_seq` is the `seq` of the last `host_call` event sent: a position in the event stream, not a cutoff in invocation order. Events come in completion order, so a call with a lower `seq` than `last_seq` may be among the unreported; the count is in `host_calls_dropped`. The audit log has those calls only while it is available and below its own size cap (after a `log_full` line it has no more), so it is not a guaranteed way to recover them. Sent once, right after the last `host_call` and before `host_calls_dropped`. |
 | `host_calls_dropped` | `script`, `count` | The script made more than 10000 calls; this many were not reported (they are still enforced, and in the audit log while it is available and below its cap). |
 | `script_end` | `index`, `ok`, `duration_ms`, `error` (first line, redacted, or null) | The script ended. |
-| `budget_exceeded` | `used`, `limit` | The token budget is used up; the task ends with exit code 3. |
+| `budget_exceeded` | `rule`, `used`, `limit` | A budget of the whole task is used up; the task ends with exit code 3. `rule` is `budget.tokens` (`used` and `limit` in tokens) or `budget.task_min` (in whole minutes). A budget for host calls does not end the task: the refused call is a `host_call` with `violation` `budget`. |
 | `warning` | `message` | A problem that does not stop the task (session log or audit log cannot be written). |
 | `final_answer` | `text` | The model's final answer (also for tasks that end in an error, if there is partial text). Not sent when empty or only whitespace. |
 | `error` | `message`, `exit_code` | The task failed (`exit_code` is the task's), or, in json mode, ader could not start (config error, missing credential, unknown provider, empty task) and `exit_code` is the process exit code. |
@@ -81,7 +81,7 @@ Notes:
 ## `--mode json`
 
 `ader --mode json -p "<task>"` runs one task like text mode, with the same flags and exit codes
-(0 done, 1 error, 2 usage or a project file that loosens the global one, 3 token budget
+(0 done, 1 error, 2 usage or a project file that loosens the global one, 3 token or time budget
 exceeded, 129 hangup, 130 cancelled), and writes the events above. stdout holds only events; the
 final answer is the `final_answer` event, not a bare text line.
 

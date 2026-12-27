@@ -1,9 +1,10 @@
 //! Hook pipeline and budgets around host functions. See draht-dev/ader#5.
 //!
-//! Every host call runs through [`Pipeline`]: policy, budget, the function, then redact,
-//! truncate and log. A function returns complete data or a typed [`Violation`] or error.
+//! Every host call runs through [`Pipeline`]: policy, budget, deny patterns, the function, then
+//! redact, truncate and log. A function returns complete data or a typed [`Violation`] or error.
 
 mod audit;
+mod budgets;
 mod pipeline;
 mod redact;
 mod state;
@@ -18,6 +19,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 pub use audit::{now_rfc3339, AuditEntry, AuditLog, Outcome};
+pub use budgets::{BudgetUse, Exhausted, Meter, Reservation, TaskBudgets, HINT_PERCENT};
 pub use pipeline::{
     truncate_field, truncate_field_until, Call, HostCall, Pipeline, Prepared, TruncateField, Until,
     MAX_PENDING_CALLS,
@@ -86,13 +88,13 @@ impl TokenBudget {
         Self { limit, used: AtomicU64::new(0) }
     }
 
-    /// Counts `tokens`. Using exactly the limit is still [`BudgetState::Ok`].
+    /// Counts `tokens`. Exactly the limit is [`BudgetState::Exceeded`] too: every further call costs tokens.
     pub fn add(&self, tokens: u64) -> BudgetState {
         let used = self
             .used
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |u| Some(u.saturating_add(tokens)))
             .map_or(u64::MAX, |before| before.saturating_add(tokens));
-        if used > self.limit {
+        if used >= self.limit {
             BudgetState::Exceeded
         } else {
             BudgetState::Ok
@@ -142,7 +144,7 @@ mod tests {
     fn token_budget_below_at_and_above_limit() {
         let b = TokenBudget::new(100);
         assert_eq!(b.add(99), BudgetState::Ok);
-        assert_eq!(b.add(1), BudgetState::Ok);
+        assert_eq!(b.add(1), BudgetState::Exceeded);
         assert_eq!((b.used(), b.limit()), (100, 100));
         assert_eq!(b.add(1), BudgetState::Exceeded);
         assert_eq!(b.used(), 101);
@@ -771,7 +773,7 @@ mod tests {
     #[test]
     fn audit_log_disabled_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let hooks = ader_config::Hooks { log: false, truncate_kb: 1, hint: true };
+        let hooks = ader_config::Hooks { log: false, truncate_kb: 1, ..ader_config::Config::default().hooks };
         let p = Pipeline::from_config(dir.path(), &hooks, Redactor::default());
         p.run(&call(&[]), || Ok(()), |()| Ok(()), |()| Ok(json!(1))).unwrap();
         assert!(!dir.path().join(".ader").exists());
@@ -780,7 +782,7 @@ mod tests {
     #[test]
     fn finished_calls_are_handed_out_once_redacted_and_capped() {
         let dir = tempfile::tempdir().unwrap();
-        let hooks = ader_config::Hooks { log: false, truncate_kb: 1, hint: true };
+        let hooks = ader_config::Hooks { log: false, truncate_kb: 1, ..ader_config::Config::default().hooks };
         let p = Pipeline::from_config(
             dir.path(),
             &hooks,

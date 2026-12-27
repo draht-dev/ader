@@ -99,6 +99,18 @@ pub(crate) fn narrow(
     if let Some(v) = m.pick("budget.declaration_tokens", |c| &c.budget.declaration_tokens, at_most)? {
         out.budget.declaration_tokens = v;
     }
+    if let Some(v) = m.pick("budget.read_mb", |c| &c.budget.read_mb, at_most)? {
+        out.budget.read_mb = v;
+    }
+    if let Some(v) = m.pick("budget.write_mb", |c| &c.budget.write_mb, at_most)? {
+        out.budget.write_mb = v;
+    }
+    if let Some(v) = m.pick("budget.exec_max", |c| &c.budget.exec_max, at_most)? {
+        out.budget.exec_max = v;
+    }
+    if let Some(v) = m.pick("budget.task_min", |c| &c.budget.task_time, crate::task_budget::longer)? {
+        out.budget.task_time = v;
+    }
     if let Some(v) = m.pick("hooks.log", |c| &c.hooks.log, stays_on)? {
         out.hooks.log = v;
     }
@@ -108,6 +120,8 @@ pub(crate) fn narrow(
     if let Some(v) = m.pick("hooks.hint", |c| &c.hooks.hint, |_, _| None)? {
         out.hooks.hint = v;
     }
+    // A union cannot loosen anything, so there is nothing to refuse.
+    out.hooks.deny = crate::deny::union(&global.config.hooks.deny, &project.config.hooks.deny);
     if let Some(v) = m.pick("sandbox.backend", |c| &c.sandbox.backend, backend_not_weaker)? {
         out.sandbox.backend = v;
     }
