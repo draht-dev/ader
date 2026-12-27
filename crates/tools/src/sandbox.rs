@@ -6,7 +6,7 @@
 //! Two backends, tried in this order by `auto`:
 //!
 //! * **bwrap, staged:** every write root is an overlay; the program's changes land outside the
-//!   project and ader applies them afterwards, after checking each one, or none of them.
+//!   project and ader checks them all before applying those without concurrent edits.
 //! * **landlock, split:** the program writes in place, but only where the write roots minus
 //!   the protected paths are granted; protected names created anyway are removed afterwards.
 
@@ -605,7 +605,9 @@ impl SandboxRuntime {
                     });
                     staged.push((dest.clone(), upper));
                 }
-                job.plan = Plan::Staged { overlays: staged, protected: found.independent };
+                let before = stage::Before::now(sb.root(), &job.dir, &roots, found.listed)
+                    .map_err(|e| fail("filesystem clock", &e))?;
+                job.plan = Plan::Staged(Staged { overlays: staged, protected: found.independent, before });
             }
         }
         if self.proxy && run.proxy {
@@ -731,8 +733,14 @@ pub struct Run<'a> {
     pub proxy: bool,
 }
 
+struct Staged {
+    overlays: Vec<(PathBuf, PathBuf)>,
+    protected: Vec<PathBuf>,
+    before: stage::Before,
+}
+
 enum Plan {
-    Staged { overlays: Vec<(PathBuf, PathBuf)>, protected: Vec<PathBuf> },
+    Staged(Staged),
     Native { before: BTreeSet<PathBuf>, roots: Vec<PathBuf> },
 }
 
@@ -744,8 +752,12 @@ pub struct Outcome {
     /// The command's time limit passed while its changes were being checked or prepared, so none
     /// were applied.
     pub timed_out: bool,
-    /// Staged changes thrown away because the call did not end normally.
+    /// Staged changes thrown away because the call did not end normally, or somebody else changed the same
+    /// places.
     pub discarded: usize,
+    /// What somebody else changed, if that is why. For a server this is an error, because its answer has no
+    /// `sandbox_hint`.
+    pub conflict: Option<String>,
     pub hint: Option<String>,
 }
 
@@ -784,7 +796,7 @@ impl Job {
     /// belongs to this job and stays held by the host independently of the supervisor.
     pub fn reaped_code(&self) -> Option<u8> {
         use std::os::unix::fs::FileExt;
-        if !matches!(self.plan, Plan::Staged { .. }) {
+        if !matches!(self.plan, Plan::Staged(_)) {
             return None;
         }
         let mut code = [0];
@@ -817,7 +829,7 @@ impl Job {
     /// look at the upper directories, which hold an entry for every change. Native: always, as nothing
     /// short of `finish` can tell.
     pub fn touched(&self) -> bool {
-        let Plan::Staged { overlays, .. } = &self.plan else { return true };
+        let Plan::Staged(Staged { overlays, .. }) = &self.plan else { return true };
         let mode = |path: &Path| fs::symlink_metadata(path).map(|m| m.mode()).ok();
         overlays.iter().any(|(live, upper)| {
             mode(live) != mode(upper)
@@ -850,10 +862,8 @@ impl Job {
         self.finished = true;
         let hint = self.refusal_hint(code, stderr);
         match &self.plan {
-            Plan::Staged { overlays, protected } => {
-                let applied = &mut self.applied;
-                let mut outcome =
-                    finish_staged(&self.sb, overlays, protected, &self.dir, apply, alive, applied)?;
+            Plan::Staged(plan) => {
+                let mut outcome = finish_staged(&self.sb, plan, &self.dir, apply, alive, &mut self.applied)?;
                 outcome.hint = [outcome.hint, hint].into_iter().flatten().reduce(|a, b| a + " " + &b);
                 Ok(outcome)
             }
@@ -951,13 +961,13 @@ fn protected_violation(message: String, hint: &str) -> HostError {
 
 fn finish_staged(
     sb: &Sandbox,
-    overlays: &[(PathBuf, PathBuf)],
-    protected: &[PathBuf],
+    plan: &Staged,
     job_dir: &Path,
     apply: bool,
     alive: &(dyn Fn() -> Result<(), Stop> + Sync),
     touched: &mut bool,
 ) -> Result<Outcome, HostError> {
+    let Staged { overlays, protected, before } = plan;
     let not_applied = |why: &str| {
         HostError::new(format!(
             "exec: the program's changes were NOT applied ({why}); nothing was changed in the project"
@@ -974,7 +984,7 @@ fn finish_staged(
     // A call that is discarded anyway has no use for the clock.
     let never = || Ok(());
     for (dest, upper) in overlays {
-        match stage::collect(dest, upper, if apply { alive } else { &never }) {
+        match stage::collect(dest, upper, before, if apply { alive } else { &never }) {
             Ok(found) => {
                 refused.extend(found.unsupported);
                 changes.extend(found.changes);
@@ -1031,7 +1041,7 @@ fn finish_staged(
             Home { root: root.clone(), base, dir }
         })
         .collect();
-    let result = stage::apply(&changes, &homes, alive);
+    let result = stage::apply(&changes, &homes, before, alive);
     // Also changes that were undone: somebody may have seen them.
     *touched = match &result {
         Ok(applied) => applied.count > 0,
@@ -1041,6 +1051,16 @@ fn finish_staged(
         Ok(applied) => Ok(Outcome {
             applied: applied.count,
             hint: retained_hint(&applied.retained),
+            ..Outcome::default()
+        }),
+        Err(e) if e.restored && !e.theirs.is_empty() => Ok(Outcome {
+            discarded: top,
+            conflict: Some(format!(
+                "Nothing this program changed was applied. Somebody else worked in the same place while it was \
+                 running, and their version stays: {}. If you still need the program's changes, look at what is \
+                 there now and run it again.",
+                stage::list(sb, &e.theirs)
+            )),
             ..Outcome::default()
         }),
         Err(e) if e.restored => match e.stopped {
@@ -1085,6 +1105,8 @@ pub struct Scan {
     pub names: BTreeSet<PathBuf>,
     /// Why the search is not complete; then `grants` must not be used.
     pub incomplete: Option<String>,
+    /// What was there, unless hard links are checked.
+    pub listed: stage::Listed,
 }
 
 fn protected_name(name: &OsStr) -> bool {
@@ -1280,17 +1302,22 @@ impl Walk<'_> {
             }
             return vec![dir.to_owned()];
         }
-        let entries = match fs::read_dir(dir).and_then(|e| e.take(self.budget).collect::<Result<Vec<_>, _>>())
-        {
+        // One more than allowed, to see that there are more.
+        let all = fs::read_dir(dir)
+            .and_then(|e| e.take(self.budget.saturating_add(1)).collect::<Result<Vec<_>, _>>());
+        let entries = match all {
             Ok(entries) => entries,
             Err(e) => return self.incomplete(format!("cannot list {}: {e}", dir.display())),
         };
-        if entries.len() + 1 > self.budget {
+        if entries.len() > self.budget {
             self.budget = 0;
             return self
                 .incomplete(format!("more than the limit of directory entries under {}", dir.display()));
         }
-        self.budget -= entries.len() + 1;
+        self.budget -= entries.len();
+        if self.links.is_none() {
+            self.out.listed.add(dir, &meta, &entries);
+        }
         if entries.iter().any(|e| e.file_name().eq_ignore_ascii_case(".git")) {
             self.git.extend(gitconfig::repository(self.sb, dir));
         }
@@ -1412,7 +1439,9 @@ mod tests {
         let sb = Sandbox::new(&root, &allow(&["."])).unwrap();
         let overlays = vec![(root.clone(), upper)];
         let mut applied = false;
-        let mut finish = |stop| finish_staged(&sb, &overlays, &[], &job, true, &|| Err(stop), &mut applied);
+        let before = stage::Before::now(&root, &job, &[], stage::Listed::default()).unwrap();
+        let plan = Staged { overlays, protected: vec![], before };
+        let mut finish = |stop| finish_staged(&sb, &plan, &job, true, &|| Err(stop), &mut applied);
         let outcome = finish(Stop::CommandTimeout).unwrap();
         assert!(outcome.timed_out && outcome.applied == 0, "{outcome:?}");
         for stop in [Stop::Cancelled, Stop::ScriptDeadline] {
@@ -1582,8 +1611,12 @@ mod tests {
             fs::create_dir_all(root.join(format!("d{i}/sub"))).unwrap();
         }
         let sb = Sandbox::new(&root, &allow(&["."])).unwrap();
-        let found = scan(&sb, sb.write_roots(), 10, false);
-        assert!(found.incomplete.is_some_and(|w| w.contains("limit")));
+        // Every entry counts once, also a directory.
+        assert_eq!(scan(&sb, sb.write_roots(), 40, false).incomplete, None);
+        for budget in [39, 10, 0] {
+            let found = scan(&sb, sb.write_roots(), budget, false);
+            assert!(found.incomplete.is_some_and(|w| w.contains("limit")), "{budget}");
+        }
     }
 
     #[test]

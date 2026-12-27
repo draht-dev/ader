@@ -438,7 +438,7 @@ pub fn body(
     if !net_refused.is_empty() {
         result.insert("net_refused".into(), net_refused.into());
     }
-    if let Some(hint) = outcome.hint {
+    if let Some(hint) = [outcome.conflict, outcome.hint].into_iter().flatten().reduce(|a, b| a + " " + &b) {
         result.insert("sandbox_hint".into(), hint.into());
     }
     Ok(Value::Object(result))

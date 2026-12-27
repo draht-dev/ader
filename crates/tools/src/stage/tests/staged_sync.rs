@@ -30,7 +30,7 @@ fn a_failing_sync_even_the_last_aborts_before_anything_is_committed() {
             }
             Ok(())
         };
-        let error = apply_with_sync(&changes, &p.homes(), &alive, &sync).unwrap_err();
+        let error = apply_with_sync(&changes, &p.homes(), &later(), &alive, &sync).unwrap_err();
         assert!(error.stopped.is_none() && error.message.contains("injected sync failure"), "{error:?}");
         unchanged(&p, &error);
     }
@@ -46,7 +46,7 @@ fn a_stop_while_syncing_discards_the_queue_and_the_whole_change() {
             calls.fetch_add(1, Ordering::SeqCst);
             file.sync_all()
         };
-        let error = apply_with_sync(&changes, &p.homes(), &check, &sync).unwrap_err();
+        let error = apply_with_sync(&changes, &p.homes(), &later(), &check, &sync).unwrap_err();
         assert_eq!(error.stopped, Some(reason), "{error:?}");
         unchanged(&p, &error);
         let synced = calls.load(Ordering::SeqCst);
@@ -62,7 +62,7 @@ fn several_files_are_written_before_the_first_sync() {
         seen.fetch_min(count_files(&p.apply), Ordering::SeqCst);
         file.sync_all()
     };
-    apply_with_sync(&changes, &p.homes(), &alive, &sync).unwrap();
+    apply_with_sync(&changes, &p.homes(), &later(), &alive, &sync).unwrap();
     assert_eq!(seen.into_inner(), 8);
 }
 
@@ -86,7 +86,7 @@ fn more_files_than_the_open_file_limit_are_applied() {
     limit.current = Some(limit.current.unwrap_or(256).min(256));
     setrlimit(Resource::Nofile, limit).unwrap();
     let (p, changes) = changes(513);
-    apply(&changes, &p.homes(), &alive).unwrap();
+    apply(&changes, &p.homes(), &later(), &alive).unwrap();
     assert_eq!(count_files(&p.root), 513);
     assert_eq!(fs::read_to_string(p.root.join("a")).unwrap(), "new");
     assert_eq!(fs::read_to_string(p.root.join("dir/sub/512")).unwrap(), "content");

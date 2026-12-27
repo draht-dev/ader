@@ -448,17 +448,59 @@ Links themselves are checked at apply. Mounting a link read-only would also cove
    commits. A write error can first appear at `fsync`. Even a failure on the last file
    discards the entire set of changes, including files synchronized in earlier groups.
 
-   *Commit*: only renames. An original that is replaced or removed is
-   moved aside into the same directory, not deleted; a journal records each step. Any error
-   rolls everything back. Only after the whole batch succeeded are the moved-aside originals
-   deleted (failing to do that is reported, see the known limits, and never undoes the commit).
+   **Concurrent edits.** A program's changes are applied together or not at all. If somebody
+   else changed something the program changed as well, none of them is applied and the other
+   version stays. This also holds for build output and other files Git ignores. The changes of
+   one program can depend on each other: applying only one half of a move would delete the
+   only copy of a file, and the output of two builds does not fit together.
+
+   The search for protected paths also records which files and directories there are. Then
+   ader updates the timestamps of the project's `.ader` directory and reads its change time
+   (`ctime`) from the filesystem. If it cannot do that, it uses the call's private staging
+   directory. What is newer, was not there before or is missing now is somebody else's work.
+   `sandbox_hint` names up to ten such places and what happened:
+
+   | Word | What somebody else did where the program changed something |
+   | --- | --- |
+   | `changed` | Wrote or replaced it, or something in a directory the program removed or replaced. Or gave it other permissions. |
+   | `removed` | Removed it or moved it away. |
+   | `replaced` | Put another directory in the place of this one or of one above it. The files in it can be old. |
+   | `new` | Created something of the same name, or moved it there. |
+
+   There is no conflict if both wrote the same bytes with the same permissions, both removed the
+   same thing, or both put different files into one directory, even a new one. Permissions of a
+   directory that only somebody else changed stay as they are.
+
+   ader checks every place after preparing the new content, before it touches the project. It
+   checks again right before each rename, and a conflict found then rolls everything back. For
+   that check and the rename it tries to lock the directory, as `tools.fs.write` does, so two
+   ader processes do not replace each other's version unseen. If the filesystem supports it, a
+   rename never replaces a file that appears in the last moment.
+
+   ader is stricter with what happens after the program ended. Once the first change is in place
+   it cannot stop halfway, so it then compares only files of up to 1 MiB. And a directory that
+   appears while ader applies the changes is `new`, even if the program created one as well.
+
+   `exec` still returns the program's exit code and output, with `discarded_changes`. A
+   sandboxed MCP server uses its start time across exchanges. Its answer has no
+   `sandbox_hint`, so the message is an error of the call.
+
+   **Commit and rollback.** ader moves each original aside into the private directory and
+   records each step in a journal. Any error rolls everything back. If somebody else changed or
+   removed the program's version after it was in place, it stays that way. The error then names
+   the directory that keeps the original. Only after the whole batch succeeded are the
+   moved-aside originals deleted (failing to do that is reported, see the known limits, and
+   never undoes the commit).
    Directory mode changes, including that of a write root itself, are journaled with the complete
    original mode (set-id and sticky bits too) and come around the content: a directory that
    ends up read-only is made so after what is inside it is in place (deepest first), one that
-   becomes fully accessible before it. New directories get their mode last. If rolling back itself fails, the
-   error says so and names the directory that still holds the originals, which is then kept.
+   becomes fully accessible before it. A new directory has its mode from the start. Only one
+   that its owner cannot read, write or enter gets it after the commit, because ader could not
+   move it otherwise. If somebody has changed that directory by then, it stays as it is. If
+   rolling back itself fails, the error says so and names the directory that still holds the
+   originals, which is then kept.
 5. Cancel or a deadline before the commit starts: nothing was changed, the result says so. The
-   clock is looked at while reading the upper directory, while checking, and while preparing
+   clock is looked at while reading the upper directory, while checking and comparing, and while preparing
    (every 16 files, and every 16 MiB of a copied file, which is copied in 1 MiB chunks). Each
    worker checks for cancellation and both deadlines before every `fsync`. A stop leaves
    queued files unsynchronized. The host waits for calls already in progress before cleanup,
@@ -472,8 +514,8 @@ Links themselves are checked at apply. Mounting a link read-only would also cove
    the paths and says "NOT applied", or a host error says that nothing was changed (or what
    could not be restored). The staging directory is removed in every case.
 
-A call's result carries `applied_changes` (when > 0). A call that timed out or hit the output
-cap applies nothing and says `discarded_changes`. The call holds the project lock (below) from
+A call's result carries `applied_changes` (when > 0). A call that timed out, hit the output
+cap or met a conflict applies nothing and says `discarded_changes`. The call holds the project lock (below) from
 start to the end of the apply.
 
 **Overlay teardown.** Removing the last overlay mount can make Linux write back the whole
@@ -583,6 +625,33 @@ body, so a host-side edit cannot interleave with staging and its apply step. The
 
 ## Known limits
 
+* The staged check uses a strictly newer `ctime`. It can miss edits in the same clock
+  tick. An editor can still write between the final check and the rename. In a project with
+  over 100,000 entries, or with a directory ader cannot list, it does not know everything that
+  was there before. A file the program changed can then come back after somebody deleted it,
+  and old files somebody moved to the same place can be replaced. If the filesystem does not
+  record when a directory was made, ader can take one that somebody made anew for the old one.
+  Landlock writes directly and has no staged check.
+* **Open files stay the old ones.** Under bubblewrap ader replaces what a program changed, it
+  does not write into the old files. A process that already has such a file open, for example
+  a server with its database, keeps using the old one. The same goes for a process that works
+  in a directory the program replaced. ader does not see what they write there after its last
+  look, and it is lost. Start them again after a program changed their files.
+* The staged check can also be too strict. A file somebody only touched, linked or gave
+  another mode counts as changed. A program that rewrites every file conflicts with an edit
+  of any of them, even if it did not change their content.
+* A lock a program takes in the project does not reach out of the sandbox. Cargo inside and
+  outside do not wait for each other. If both build in the same `target/` at the same time,
+  what the one inside built is usually discarded.
+* **Later builds can miss an edit made during a build.** Make, Cargo and `tsc -b` compare
+  modification times, which mislead them in two cases:
+  - Somebody replaces a source file while a program builds in ader. Many editors, `git switch`
+    and `tools.fs.write` replace a file instead of writing into it. A program that has already
+    looked at the file still gets the old one, and its output is newer than the edit.
+  - A program changes a source file, and somebody builds outside before that change arrives.
+    The file is then older than their output.
+
+  Save the file again or `touch` it, and the next build includes it (#80).
 * The network proxy needs bubblewrap: with entries in `allow.net`, `exec` is refused under the native backend and
   with `backend = "off"`. Its own limits are in [network.md](network.md#known-limits).
 * **Git discovery** stops at the project and the configured roots. A repository elsewhere on
