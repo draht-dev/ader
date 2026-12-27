@@ -280,13 +280,16 @@ fn a_move_checks_links_that_travel_with_the_repository() {
 
 #[test]
 fn moving_a_repository_cannot_leave_its_absolute_hooks_path_behind() {
-    let f = Fixture::new();
-    fs::create_dir_all(f.root().join("vendor/.git")).unwrap();
-    let hooks = f.root().join("vendor/hooks");
-    fs::write(f.root().join("vendor/.git/config"), format!("[core]\n hooksPath = {}\n", hooks.display()))
-        .unwrap();
-    let h = host(f.root(), SandboxBackend::Auto, |_| {});
-    protected(&h, "fs.rename", json!({"from":"vendor","to":"renamed"}));
+    // The second one only leads through the repository.
+    for hooks in ["vendor/hooks", "vendor/../hooks"] {
+        let f = Fixture::new();
+        fs::create_dir_all(f.root().join("vendor/.git")).unwrap();
+        let hooks = f.root().join(hooks);
+        fs::write(f.root().join("vendor/.git/config"), format!("[core]\n hooksPath = {}\n", hooks.display()))
+            .unwrap();
+        let h = host(f.root(), SandboxBackend::Auto, |_| {});
+        protected(&h, "fs.rename", json!({"from":"vendor","to":"renamed"}));
+    }
 }
 
 fn link_fixture(backend: SandboxBackend, prefix: &str, include: bool) -> (Fixture, ToolHost) {
@@ -351,6 +354,109 @@ fn bwrap_protects_hook_and_include_links() {
     }
 }
 
+/// `out/step/../hooks` is wherever the parent of `out/step` is, so a link in its place would send Git to other
+/// hooks (#84).
+#[test]
+fn a_directory_that_a_git_path_only_leads_through_keeps_its_place_and_stays_writable() {
+    let all = &["."][..];
+    let some = &["out", "src"][..];
+    let settings = [
+        (".git/config", "[core]\n hooksPath = out/step/../hooks\n", all),
+        (".git/config", "[include]\n path = ../out/step/../settings\n", all),
+        ("vendor/.git/config", "[core]\n hooksPath = ../out/step/../hooks\n", all),
+        // Nobody can write in the repository or in the hooks: only the way there can be changed.
+        ("vendor/.git/config", "[core]\n hooksPath = ../out/step/../../.git/hooks\n", some),
+        (".git/config", "[core]\n hooksPath = out/step/../../.git/hooks\n", some),
+    ];
+    each_backend(|backend| {
+        for (config, setting, write) in settings {
+            let f = Fixture::new();
+            for dir in ["out/step", "src/x", "vendor/.git"] {
+                fs::create_dir_all(f.root().join(dir)).unwrap();
+            }
+            fs::write(f.root().join("vendor/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+            fs::write(f.root().join(config), setting).unwrap();
+            symlink("x", f.root().join("src/link")).unwrap();
+            let h =
+                host(f.root(), backend, |c| c.allow.write = write.iter().map(ToString::to_string).collect());
+            let step = f.root().join("out/step");
+
+            let r = sh(&h, "echo ok > out/step/file");
+            assert_eq!(code(&r), 0, "{setting}: {r}");
+            assert_eq!(f.read("out/step/file"), "ok\n");
+            for script in
+                ["rm -r out/step", "mv out/step src/old", "rm -r out/step && ln -s ../src/x out/step"]
+            {
+                let r = sh(&h, script);
+                assert_ne!(code(&r), 0, "{setting}, {script}: {r}");
+                assert!(step.is_dir() && !step.is_symlink(), "{setting}, {script}");
+            }
+            protected(&h, "fs.remove", json!({"path": "out/step"}));
+            protected(&h, "fs.rename", json!({"from": "out/step", "to": "src/old"}));
+
+            // Where there is none yet, a link would do the same.
+            fs::remove_dir_all(&step).unwrap();
+            let r = sh(&h, "ln -s ../src/x out/step");
+            assert_ne!(code(&r), 0, "{setting}: {r}");
+            protected(&h, "fs.rename", json!({"from": "src/link", "to": "out/step"}));
+            assert!(!step.is_symlink(), "{setting}");
+        }
+    });
+}
+
+/// The user's global configuration counts for every repository.
+#[test]
+fn what_the_global_git_configuration_leads_through_is_kept_too() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.root().join("out/step")).unwrap();
+    let global = f.outside().join("gitconfig");
+    fs::write(&global, format!("[include]\n path = {}/out/step/../settings\n", f.root().display())).unwrap();
+    let script = "
+        await tools.fs.write({path: 'out/step/file', content: 'ok'});
+        const refused = [() => tools.fs.rename({from: 'out/step', to: 'out/other'}),
+                         () => tools.fs.write({path: 'out/settings', content: '[core]'})];
+        for (const change of refused) try { await change() } catch (e) {}";
+    let out = task::run(f.root(), f.outside(), &[script], |cmd| {
+        cmd.env("GIT_CONFIG_GLOBAL", &global);
+    });
+    assert_eq!(task::events(&out, "script_end")[0]["ok"], true, "{out:?}");
+    assert_eq!(f.read("out/step/file"), "ok");
+    assert!(!f.root().join("out/settings").exists(), "{out:?}");
+}
+
+/// The usual settings lead out of the repository itself. Its `.git` keeps it in its place already.
+#[test]
+fn a_repository_whose_git_paths_lead_out_of_it_can_change_like_any_other() {
+    each_backend(|backend| {
+        let f = Fixture::new();
+        // Hooks and settings beside `.git`, a submodule, and a worktree beside the main one.
+        for dir in
+            ["vendor/.git", ".git/modules/sub", "libs/sub/src", "main/.git/worktrees/topic", "topic/src"]
+        {
+            fs::create_dir_all(f.root().join(dir)).unwrap();
+        }
+        for (file, text) in [
+            ("vendor/.git/HEAD", "ref: refs/heads/main\n"),
+            ("vendor/.git/config", "[core]\n hooksPath = ../.githooks\n[include]\n path = ../.gitconfig\n"),
+            ("libs/sub/.git", "gitdir: ../../.git/modules/sub\n"),
+            ("main/.git/worktrees/topic/commondir", "../..\n"),
+            ("topic/.git", "gitdir: ../main/.git/worktrees/topic\n"),
+        ] {
+            fs::write(f.root().join(file), text).unwrap();
+        }
+        let h = host(f.root(), backend, |_| {});
+        for dir in ["vendor", "libs", "libs/sub", "main", "topic"] {
+            let r = sh(&h, &format!("chmod 750 {dir}"));
+            assert_eq!(code(&r), 0, "{dir}: {r}");
+            let mode = fs::metadata(f.root().join(dir)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o750, "{dir}");
+        }
+        let r = sh(&h, "for d in libs/sub topic; do echo ok > $d/src/file; done");
+        assert_eq!(code(&r), 0, "{r}");
+        assert_eq!(f.read("libs/sub/src/file") + &f.read("topic/src/file"), "ok\nok\n");
+    });
+}
+
 #[cfg(target_os = "linux")]
 mod searches {
     use std::mem::MaybeUninit;
@@ -388,6 +494,11 @@ mod searches {
 
     #[test]
     fn a_cancel_during_search_stops_before_the_last_directory_and_allows_a_retry() {
+        // On a busy machine this thread may get to cancel only when the search is over. That says nothing.
+        assert!((0..20).any(|_| cancel_stops_the_search()), "each search went on to the last directory");
+    }
+
+    fn cancel_stops_the_search() -> bool {
         let f = Fixture::new();
         let start = f.root().join("target");
         let end = start.join("deep/repo");
@@ -404,26 +515,35 @@ mod searches {
         let cancel = AtomicBool::new(false);
         let deadline = Instant::now() + Duration::from_secs(30);
         let write = json!({"path":"src/dir/a","content":"bad"});
-        std::thread::scope(|s| {
+        let stopped = std::thread::scope(|s| {
             let call = s.spawn(|| h.call("fs.write", write.clone(), &CallContext::new(deadline, &cancel)));
             let event = loop {
                 if let Ok(e) = events.next() {
                     break e;
                 }
-                assert!(Instant::now() < deadline && !call.is_finished());
+                if call.is_finished() {
+                    return false;
+                }
+                assert!(Instant::now() < deadline);
                 std::thread::yield_now();
             };
             assert_eq!(event.wd(), first);
             cancel.store(true, Ordering::SeqCst);
-            assert!(call.join().unwrap().is_err());
+            call.join().unwrap().is_err()
         });
         while let Ok(event) = events.next() {
-            assert_ne!(event.wd(), last);
+            if event.wd() == last {
+                return false;
+            }
+        }
+        if !stopped {
+            return false;
         }
         assert!(!f.root().join("src/dir/a").exists());
         fs::create_dir(end.join(".git")).unwrap();
         fs::write(end.join(".git/config"), "[core]\n hooksPath = ../../../src/dir\n").unwrap();
         protected(&h, "fs.write", write);
+        true
     }
 }
 

@@ -39,6 +39,9 @@ pub struct GitPaths {
     pub dirs: Vec<PathBuf>,
     /// Included files and each symbolic link on a lookup path (the link itself).
     pub files: Vec<PathBuf>,
+    /// Directories that a lookup path enters and leaves again through `..`. What is in them is free, but
+    /// with something else in the place of one, the same path would lead elsewhere.
+    pub crossed: Vec<PathBuf>,
     /// What stopped parsing. Partial results must never authorize a change.
     pub incomplete: Option<&'static str>,
 }
@@ -47,6 +50,7 @@ impl GitPaths {
     pub fn extend(&mut self, other: Self) {
         self.dirs.extend(other.dirs);
         self.files.extend(other.files);
+        self.crossed.extend(other.crossed);
         self.incomplete = self.incomplete.or(other.incomplete);
     }
 
@@ -54,7 +58,15 @@ impl GitPaths {
     /// is below a directory, or a directory above (moving it away would free the name).
     pub fn touches(&self, path: &Path) -> bool {
         let related = |p: &PathBuf| path.starts_with(p) || p.starts_with(path);
-        self.incomplete.is_some() || self.dirs.iter().any(related) || self.files.iter().any(related)
+        self.incomplete.is_some()
+            || self.dirs.iter().any(related)
+            || self.files.iter().any(related)
+            || self.crossed.iter().any(|p| p.starts_with(path))
+    }
+
+    /// Whether nothing was found.
+    pub fn is_empty(&self) -> bool {
+        self.dirs.is_empty() && self.files.is_empty() && self.crossed.is_empty()
     }
 }
 
@@ -115,6 +127,7 @@ pub fn indexed(
         let mut paths = GitPaths::default();
         if dir == sb.root() {
             paths.files.extend(global.files.iter().cloned());
+            paths.crossed.extend(global.crossed.iter().cloned());
         }
         let moving = moved.filter(|m| dir.starts_with(m.from));
         if repo_paths(sb, &dir, &global, &env, &mut paths, moving) {
@@ -131,7 +144,7 @@ pub fn indexed(
         if let Some(why) = paths.incomplete {
             return Err(refused(why));
         }
-        if !paths.dirs.is_empty() || !paths.files.is_empty() {
+        if !paths.is_empty() {
             found.0.push((dir, paths));
         }
     }
@@ -163,6 +176,7 @@ pub fn collect_for(sb: &Sandbox, target: &Path, env: &dyn Fn(&str) -> Option<OsS
     // The user's global config applies to every repository.
     let global = global_settings(sb, env);
     found.files.extend(global.files.iter().cloned());
+    found.crossed.extend(global.crossed.iter().cloned());
 
     let nested = target.ancestors().skip(1).take_while(|a| *a != root && a.starts_with(root));
     for repo in std::iter::once(root).chain(nested) {
@@ -178,6 +192,7 @@ struct Settings<'a> {
     changed_external: bool,
     hooks: Vec<String>,
     files: Vec<PathBuf>,
+    crossed: Vec<PathBuf>,
     incomplete: Option<&'static str>,
 }
 
@@ -243,6 +258,10 @@ fn repo_paths(
         }
     }
     found.files.extend(local.files);
+    // Nothing can take the place of one that holds the repository, because of the `.git` in it, or of one
+    // that is in a `.git` itself.
+    let replaceable = |p: &PathBuf| !repo.starts_with(p) && !sb.protected_by_name(p);
+    found.crossed.extend(local.crossed.into_iter().filter(replaceable));
     local.changed_external
 }
 
@@ -289,14 +308,19 @@ impl Settings<'_> {
             None => PathBuf::from(value),
         };
         let mut links = Vec::new();
-        let target = git_lookup(&sb.root().join(base).join(&expanded), None, &mut links).ok();
+        let path = sb.root().join(base).join(&expanded);
+        let target = git_lookup(&path, None, &mut links, &mut self.crossed).ok();
         self.files.extend(links.into_iter().filter(|p| relevant(sb, p)));
         if let Some(m) = self.moved {
-            let after = git_lookup(&m.destination(base).join(&expanded), Some(m), &mut Vec::new()).ok();
+            let after = m.destination(base).join(&expanded);
+            let mut crossed = Vec::new();
+            let after = git_lookup(&after, Some(m), &mut Vec::new(), &mut crossed).ok();
             // Even an unchanged absolute name can become external if it stays behind.
             let old_external = target.as_ref().filter(|p| !p.starts_with(m.from));
             let new_external = after.as_ref().filter(|p| !p.starts_with(m.to));
-            self.changed_external |= old_external != new_external;
+            // It can also lead through the old place, and then it leads nowhere.
+            let through = crossed.iter().any(|p| p.starts_with(m.from));
+            self.changed_external |= through || old_external != new_external;
         }
         target
     }
@@ -423,6 +447,34 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_that_a_path_enters_and_leaves_again_is_kept_but_not_what_is_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let sb = sandbox(dir.path());
+        let root = sb.root();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("a/b/c")).unwrap();
+        std::os::unix::fs::symlink("a/b/c", root.join("link")).unwrap();
+        for (setting, kept) in [
+            ("[core]\nhooksPath = a/b/../../hooks", &["a", "a/b"][..]),
+            ("[core]\nhooksPath = link/../../hooks", &["a", "a/b", "a/b/c"]),
+            ("[core]\nhooksPath = none/../hooks", &["none"]),
+            ("[include]\npath = ../a/../settings", &["a"]),
+            ("[core]\nhooksPath = hooks", &[]),
+        ] {
+            fs::write(root.join(".git/config"), setting).unwrap();
+            let found = collect_for(&sb, &root.join("src/file"), &no_env);
+            for path in ["a", "a/b", "a/b/c", "none"] {
+                assert_eq!(
+                    found.touches(&root.join(path)),
+                    kept.contains(&path),
+                    "{setting}, {path}: {found:?}"
+                );
+                assert!(!found.touches(&root.join(path).join("file")), "{setting}, in {path}: {found:?}");
+            }
+        }
+    }
+
+    #[test]
     fn global_config_locations_follow_git() {
         let env = |pairs: &'static [(&str, &str)]| {
             move |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| OsString::from(v))
@@ -452,8 +504,11 @@ mod tests {
         fs::create_dir_all(home.join(".config/git")).unwrap();
         // XDG file with a hooks path inside the project, `~/.gitconfig` including a file there.
         fs::write(home.join(".config/git/config"), "[core]\n\thooksPath = xdg-hooks\n").unwrap();
-        fs::write(home.join(".gitconfig"), "[include]\n\tpath = ~/shared.cfg\n\tpath = ../proj/inc.cfg\n")
-            .unwrap();
+        fs::write(
+            home.join(".gitconfig"),
+            "[include]\n\tpath = ~/shared.cfg\n\tpath = ../proj/step/../inc.cfg\n",
+        )
+        .unwrap();
         fs::write(home.join("shared.cfg"), "[core]\n\thooksPath = shared-hooks\n").unwrap();
         fs::write(root.join("inc.cfg"), "[core]\n\thooksPath = inc-hooks\n").unwrap();
         let sb = sandbox(&root);
@@ -466,6 +521,7 @@ mod tests {
         }
         assert!(found.touches(&root.join("inc.cfg")));
         assert!(!found.touches(&root.join("src/main.rs")));
+        assert!(found.touches(&root.join("step")) && !found.touches(&root.join("step/file")));
 
         // GIT_CONFIG_GLOBAL replaces both default locations.
         let only = outer.path().join("only.cfg");

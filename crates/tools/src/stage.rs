@@ -347,6 +347,8 @@ pub struct Policy<'a> {
     /// What the scan before the call found protected, wherever it is: a hooks directory that a
     /// repository beside the change names is not among the git configs of the change's own ancestors.
     protected: &'a [PathBuf],
+    /// The same for the directories that a Git path only leads through, see [`GitPaths::crossed`].
+    crossed: &'a [PathBuf],
     git: RefCell<HashMap<PathBuf, Rc<GitPaths>>>,
     alive: &'a dyn Fn() -> Result<(), Stop>,
     steps: Cell<usize>,
@@ -357,9 +359,11 @@ impl<'a> Policy<'a> {
         sb: &'a Sandbox,
         write_roots: &'a [PathBuf],
         protected: &'a [PathBuf],
+        crossed: &'a [PathBuf],
         alive: &'a dyn Fn() -> Result<(), Stop>,
     ) -> Self {
-        Self { sb, write_roots, protected, git: RefCell::new(HashMap::new()), alive, steps: Cell::new(0) }
+        let git = RefCell::new(HashMap::new());
+        Self { sb, write_roots, protected, crossed, git, alive, steps: Cell::new(0) }
     }
 
     fn git_paths(&self, path: &Path) -> Rc<GitPaths> {
@@ -389,6 +393,7 @@ impl<'a> Policy<'a> {
         }
         if self.sb.protected_by_name(path)
             || self.protected.iter().any(|p| path.starts_with(p))
+            || self.crossed.iter().any(|p| p.starts_with(path))
             || self.git_paths(path).touches(path)
         {
             return Ok(Some("protected".into()));
@@ -1434,7 +1439,7 @@ mod tests {
         )
         .unwrap();
         let roots = vec![sb.root().to_owned()];
-        let policy = Policy::new(&sb, &roots, &[], &alive);
+        let policy = Policy::new(&sb, &roots, &[], &[], &alive);
         let found = collect(sb.root(), &p.upper, &alive).unwrap();
         // The collection sees a file where a directory is.
         let change = &found.changes[0];
@@ -1456,9 +1461,9 @@ mod tests {
         let roots = vec![sb.root().to_owned()];
         let found = collect(sb.root(), &p.upper, &alive).unwrap();
         let change = found.changes.iter().find(|c| c.path.ends_with("review.txt")).unwrap();
-        assert_eq!(Policy::new(&sb, &roots, &[], &alive).refuse(change).unwrap(), None);
+        assert_eq!(Policy::new(&sb, &roots, &[], &[], &alive).refuse(change).unwrap(), None);
         let protected = [sb.root().join("area/out")];
-        let why = Policy::new(&sb, &roots, &protected, &alive).refuse(change).unwrap();
+        let why = Policy::new(&sb, &roots, &protected, &[], &alive).refuse(change).unwrap();
         assert_eq!(why.as_deref(), Some("protected"));
     }
 
@@ -1506,7 +1511,7 @@ mod tests {
         .unwrap();
         sb.protect_global_config(&p.root.join("settings/ader/ader.toml")).unwrap();
         let roots = vec![sb.root().join("settings")];
-        let policy = Policy::new(&sb, &roots, &[], &alive);
+        let policy = Policy::new(&sb, &roots, &[], &[], &alive);
         let found = collect(&roots[0], &p.upper.join("settings"), &alive).unwrap();
         let verdict = |name: &str| {
             let change = found.changes.iter().find(|c| c.path.ends_with(name)).expect(name);

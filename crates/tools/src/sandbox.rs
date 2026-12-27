@@ -610,6 +610,7 @@ impl SandboxRuntime {
                 // Check these targets at apply, including ones that don't exist to bind yet.
                 found.independent.extend(indexed.dirs);
                 found.independent.extend(indexed.files);
+                found.git.crossed.extend(indexed.crossed);
                 // Only what lies in a write root is mounted again, read-only, over its overlay: that
                 // is readable already. Anything else would widen what the program may read.
                 spec.read_only = found
@@ -640,7 +641,8 @@ impl SandboxRuntime {
                 }
                 let before = stage::Before::now(sb.root(), &job.dir, &roots, found.listed)
                     .map_err(|e| fail("filesystem clock", &e))?;
-                job.plan = Plan::Staged(Staged { overlays: staged, protected: found.independent, before });
+                let (protected, crossed) = (found.independent, found.git.crossed);
+                job.plan = Plan::Staged(Staged { overlays: staged, protected, crossed, before });
             }
         }
         if self.proxy && run.proxy {
@@ -768,6 +770,7 @@ pub struct Run<'a> {
 struct Staged {
     overlays: Vec<(PathBuf, PathBuf)>,
     protected: Vec<PathBuf>,
+    crossed: Vec<PathBuf>,
     before: stage::Before,
 }
 
@@ -999,7 +1002,7 @@ fn finish_staged(
     alive: &(dyn Fn() -> Result<(), Stop> + Sync),
     touched: &mut bool,
 ) -> Result<Outcome, HostError> {
-    let Staged { overlays, protected, before } = plan;
+    let Staged { overlays, protected, crossed, before } = plan;
     let not_applied = |why: &str| {
         HostError::new(format!(
             "exec: the program's changes were NOT applied ({why}); nothing was changed in the project"
@@ -1032,7 +1035,7 @@ fn finish_staged(
         return Ok(Outcome { discarded: top + refused.len(), ..Outcome::default() });
     }
     let roots: Vec<PathBuf> = overlays.iter().map(|(d, _)| d.clone()).collect();
-    let policy = Policy::new(sb, &roots, protected, alive);
+    let policy = Policy::new(sb, &roots, protected, crossed, alive);
     for change in &changes {
         match policy.refuse(change) {
             Ok(Some(why)) => refused.push((change.path.clone(), why)),
@@ -1056,8 +1059,8 @@ fn finish_staged(
                 stage::list(sb, &refused)
             ),
             "A program may not change protected paths (`.git`, `.ader`, `ader.toml`, git hooks and included git \
-             config, `commondir`, `gitdir`, entries named `HEAD`) or anything outside allow.write. Run it again \
-             without touching them; change those by hand.",
+             config with the links and directories on the way to them, `commondir`, `gitdir`, entries named \
+             `HEAD`) or anything outside allow.write. Run it again without touching them; change those by hand.",
         ));
     }
     // New content and replaced originals go to a directory on the roots' own file system.
@@ -1174,6 +1177,7 @@ fn scan_after(
     if let Some(before) = before {
         initial.dirs.extend(before.git.dirs.iter().cloned());
         initial.files.extend(before.git.files.iter().cloned());
+        initial.crossed.extend(before.git.crossed.iter().cloned());
     }
     // What git says about a write root includes the repositories above it, between the project
     // root and the root itself (their hooks directories, included configs).
@@ -1188,6 +1192,11 @@ fn scan_after(
         for f in above.files {
             if !initial.files.contains(&f) {
                 initial.files.push(f);
+            }
+        }
+        for d in above.crossed {
+            if !initial.crossed.contains(&d) {
+                initial.crossed.push(d);
             }
         }
     }
@@ -1207,7 +1216,8 @@ fn scan_after(
     };
     let first = pass(initial.clone());
     let grew = first.git.dirs.iter().any(|d| !initial.dirs.contains(d))
-        || first.git.files.iter().any(|f| !initial.files.contains(f));
+        || first.git.files.iter().any(|f| !initial.files.contains(f))
+        || first.git.crossed.iter().any(|d| !initial.crossed.contains(d));
     let Walk { git, mut out, links, .. } = if grew {
         let seen = first.out.names;
         let mut second = pass(first.git);
@@ -1301,7 +1311,9 @@ impl Walk<'_> {
 
     fn holds_git(&self, dir: &Path) -> bool {
         let below = |p: &PathBuf| p.starts_with(dir) && p != dir;
-        self.git.dirs.iter().any(below) || self.git.files.iter().any(below)
+        self.git.dirs.iter().any(below)
+            || self.git.files.iter().any(below)
+            || self.git.crossed.iter().any(below)
     }
 
     /// The paths to grant for `dir`: `[dir]` when nothing in it is protected.
@@ -1472,7 +1484,7 @@ mod tests {
         let overlays = vec![(root.clone(), upper)];
         let mut applied = false;
         let before = stage::Before::now(&root, &job, &[], stage::Listed::default()).unwrap();
-        let plan = Staged { overlays, protected: vec![], before };
+        let plan = Staged { overlays, protected: vec![], crossed: vec![], before };
         let mut finish = |stop| finish_staged(&sb, &plan, &job, true, &|| Err(stop), &mut applied);
         let outcome = finish(Stop::CommandTimeout).unwrap();
         assert!(outcome.timed_out && outcome.applied == 0, "{outcome:?}");
@@ -1684,7 +1696,8 @@ mod tests {
                 for d in ["area/transit/out/inner/.git", "area/store", "area/vendor/.git"] {
                     fs::create_dir_all(root.join(d)).unwrap();
                 }
-                fs::write(root.join("area/transit/out/inner/.git/config"), "[core]\n").unwrap();
+                let config = "[core]\n\thooksPath = ../../../way/../hooks\n";
+                fs::write(root.join("area/transit/out/inner/.git/config"), config).unwrap();
                 fs::write(root.join("area/store/ader.toml"), "[budget]\n").unwrap();
                 fs::write(root.join("area/vendor/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
                 fs::write(
@@ -1706,6 +1719,7 @@ mod tests {
                 assert!(found.protected.contains(&inner), "{hooks} {check_links}");
                 assert!(found.independent.contains(&inner), "{hooks} {check_links}");
                 assert!(found.git.dirs.contains(&root.join(hooks)), "{hooks} {check_links}: {:?}", found.git);
+                assert!(found.git.crossed.contains(&root.join("area/way")), "{hooks} {check_links}");
                 assert!(found.incomplete.is_none(), "{:?}", found.incomplete);
             }
         }
@@ -1750,6 +1764,30 @@ mod tests {
         sb.protect_global_config(&root.join("cfg/ader.toml")).unwrap();
         let found = scan(&sb, &write_roots(&sb), 1000, true);
         assert_eq!(found.grants, [root.join("other")]);
+    }
+
+    #[test]
+    fn a_directory_that_a_repository_leads_through_is_granted_by_itself() {
+        // The repository is found after `a/b` was looked at, or it lies above.
+        for (repo, hooks, roots) in [
+            ("z/sub", "../../a/b/step/../../../../hooks", &["a/b", "z"][..]),
+            ("a", "b/step/../../../../hooks", &["a/b"]),
+        ] {
+            let outer = tempfile::tempdir().unwrap();
+            let outer = outer.path().canonicalize().unwrap();
+            let root = outer.join("project");
+            for d in ["project/a/b/step", "project/a/b/other", "project/z/sub", "git"] {
+                fs::create_dir_all(outer.join(d)).unwrap();
+            }
+            // Its settings and its hooks lie outside, so the way there is all that is found.
+            fs::write(root.join(repo).join(".git"), format!("gitdir: {}", outer.join("git").display()))
+                .unwrap();
+            fs::write(outer.join("git/config"), format!("[core]\nhooksPath = {hooks}")).unwrap();
+            let sb = Sandbox::new(&root, &allow(roots)).unwrap();
+            let roots: Vec<PathBuf> = roots.iter().map(|r| root.join(r)).collect();
+            let found = scan(&sb, &roots, 1000, true);
+            assert_eq!(found.grants, [root.join("a/b/other"), root.join("a/b/step")], "{repo}");
+        }
     }
 
     #[test]

@@ -47,6 +47,25 @@ fn an_indexed_call_can_stream_the_offered_name_in_pieces() {
     }
 }
 
+/// Like any call that is cut off: a refusal drops it, and at the token limit the error names the limit.
+#[test]
+fn a_turn_that_ends_before_a_call_has_its_name_is_still_a_refusal_or_cut_off() {
+    for name in [Some("co"), None] {
+        let turn = |end| one_stream(vec![chunk(call_fragment(0, Some("a"), name, ""), None), end]);
+        for end in [chunk(json!({}), Some("content_filter")), chunk(json!({"refusal": "No."}), Some("stop"))]
+        {
+            let r = run(&turn(end).client(), &request()).0.unwrap();
+            assert_eq!(r.stop_reason, StopReason::Refusal, "{name:?}");
+            assert!(r.tool_uses.is_empty(), "{name:?}");
+        }
+        let e = run(&turn(chunk(json!({}), Some("length"))).client(), &request()).0.unwrap_err();
+        assert!(matches!(e.kind(), LlmError::ToolInput(_)), "{name:?}: {e:?}");
+        // The server says that the call is complete, and it is not.
+        let e = run(&turn(chunk(json!({}), Some("tool_calls"))).client(), &request()).0.unwrap_err();
+        assert!(matches!(e.kind(), LlmError::Stream(_)), "{name:?}: {e:?}");
+    }
+}
+
 #[test]
 fn a_whole_scalar_does_not_absorb_the_next_keyless_call() {
     for scalar in ["true", "false", "null", "-3.1e+2", "0"] {
