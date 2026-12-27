@@ -282,7 +282,7 @@ fn scan_config(sb: &Sandbox, config: &Path, env: &dyn Fn(&str) -> Option<OsStrin
     }
 }
 
-fn global_configs(env: &dyn Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+pub(crate) fn global_configs(env: &dyn Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     let set = |name: &str| env(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     if let Some(path) = env("GIT_CONFIG_GLOBAL") {
         // Set but empty means "no global config".
@@ -362,28 +362,35 @@ pub(crate) fn gitdir_line(text: &str) -> Option<String> {
     (!line.is_empty()).then(|| line.to_owned())
 }
 
-/// `(section, key, value)` of every assignment, lowercase section and key. Parsed textually:
-/// names are case-insensitive, `#` and `;` start comments, quotes around a value are dropped.
-/// A section header may share its line with an assignment.
+/// `(section, key, value)` of every assignment. Parsed textually: `#` and `;` start comments, quotes around a value are
+/// dropped.
 fn entries(config: &str) -> Vec<(String, String, String)> {
+    let value = |raw: &str| {
+        let raw = raw.trim();
+        let value = match raw.strip_prefix('"') {
+            Some(quoted) => quoted.split('"').next().unwrap_or(""),
+            None => raw.split(['#', ';']).next().unwrap_or("").trim(),
+        };
+        value.to_owned()
+    };
+    assignments(config).map(|(section, key, raw)| (section, key, value(raw))).collect()
+}
+
+/// The same with the value as written. The names are case-insensitive, and lowercase here, but not what a section header
+/// has in quotes. A header may share its line with an assignment.
+pub(crate) fn assignments(config: &str) -> impl Iterator<Item = (String, String, &str)> {
     let mut section = String::new();
-    let mut out = Vec::new();
-    for line in config.lines() {
+    config.lines().filter_map(move |line| {
         let mut rest = line.trim();
         if let Some(header) = rest.strip_prefix('[') {
             let (name, after) = header.split_once(']').unwrap_or((header, ""));
-            section = name.trim().to_ascii_lowercase();
+            let (name, quoted) = name.split_at(name.find('"').unwrap_or(name.len()));
+            section = format!("{}{quoted}", name.trim_start().to_ascii_lowercase()).trim_end().to_owned();
             rest = after.trim();
         }
-        let Some((key, value)) = rest.split_once('=') else { continue };
-        let value = value.trim();
-        let value = match value.strip_prefix('"') {
-            Some(quoted) => quoted.split('"').next().unwrap_or(""),
-            None => value.split(['#', ';']).next().unwrap_or("").trim(),
-        };
-        out.push((section.clone(), key.trim().to_ascii_lowercase(), value.to_owned()));
-    }
-    out
+        let (key, value) = rest.split_once('=')?;
+        Some((section.clone(), key.trim().to_ascii_lowercase(), value))
+    })
 }
 
 /// Value of `core.hooksPath` in git config text; the last assignment wins.

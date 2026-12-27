@@ -11,12 +11,24 @@ const CREATION_WORDS: [&str; 6] = ["creat", "mkdir", "touch", "open", "writ", "r
 const GIT: &str =
     "`.git` is read-only for programs, so staging, committing and merging do not work here. Leave the \
                    changes in the working tree and say so.";
+const GIT_SETTINGS: &str =
+    "Programs can commit here, but the settings, hooks, remotes, packs and other worktrees of the repository are \
+                            read-only for them. Leave those as they are and say what is to be changed there.";
 const REMOVE: &str = "Under the native sandbox a program cannot remove entries directly in a directory that holds a \
                       protected entry (the project root, a nested repository): remove them with tools.fs.remove.";
 const CREATE: &str = "The program was refused somewhere. Under the native sandbox a program cannot create, rename or \
                       remove entries directly in a directory that holds a protected entry (the project root, a \
                       nested repository): create the directory once with tools.fs.write (for example \
                       `target/.keep`) and run again, and remove entries with tools.fs.remove.";
+
+/// What a program may do in the project's repository.
+#[derive(Debug, Clone, Copy)]
+pub enum Git<'a> {
+    Read,
+    Commit,
+    /// Why it cannot commit although the user allows it.
+    NoCommit(&'a str),
+}
 
 /// How much is kept of one line. No further line is kept once all together have as much.
 const KEPT_BYTES: usize = 2048;
@@ -60,15 +72,31 @@ fn denied(line: &str) -> bool {
 }
 
 /// `native`: the program wrote in place, under Landlock.
-pub fn hint(native: bool, code: Option<i32>, stderr: &[u8]) -> Option<String> {
+pub fn hint(native: bool, git: Git<'_>, code: Option<i32>, stderr: &[u8]) -> Option<String> {
     if code == Some(0) {
         return None;
     }
     let text = String::from_utf8_lossy(stderr).to_lowercase();
+    let no_commit = match git {
+        Git::NoCommit(why) => {
+            format!("{GIT} The user lets programs commit, but that is not possible here: {why}.")
+        }
+        _ => String::new(),
+    };
     let mut hints: Vec<&str> = Vec::new();
-    for line in text.lines().filter(|line| denied(line)) {
-        let hint = if line.split(|c: char| "/'\"`‘’ :".contains(c)).any(|part| part == ".git") {
-            GIT
+    for line in text.lines() {
+        let in_git = line.split(|c: char| "/'\"`‘’ :".contains(c)).any(|part| part == ".git");
+        // Git renames a new file over the old one, which cannot be replaced if it alone is read-only.
+        let kept = in_git && matches!(git, Git::Commit) && line.contains("device or resource busy");
+        if !denied(line) && !kept {
+            continue;
+        }
+        let hint = if in_git {
+            match git {
+                Git::Read => GIT,
+                Git::Commit => GIT_SETTINGS,
+                Git::NoCommit(_) => &no_commit,
+            }
         } else if !native {
             continue;
         } else if is_removal(line) {

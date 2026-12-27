@@ -23,13 +23,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Once, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ader_config::SandboxBackend;
+use ader_config::{GitAccess, SandboxBackend};
 use ader_engine::HostError;
 use ader_hooks::{Violation, ViolationKind};
 use ader_sandbox::{Backend, Handoff, Net, Os, Overlay, Spec, PROXY_ADDR, STATUS_FILE, SUPERVISE};
 use rustix::fs::{flock, FlockOperation};
 
 use crate::bwrap_advice::BwrapAdvice;
+use crate::git;
 use crate::gitconfig::{self, GitPaths};
 use crate::net::Net as NetHosts;
 use crate::offline::no_retries;
@@ -81,6 +82,8 @@ pub struct SandboxRuntime {
     no_proxy: &'static str,
     /// Only a sandbox can hold a program to what `allow.net` says.
     net_limited: bool,
+    /// Whether programs may commit, where they can.
+    git: GitAccess,
     scan_entries: usize,
     landlock_abi_cap: Option<u8>,
     landlock: OnceLock<Result<(), String>>,
@@ -210,6 +213,7 @@ impl SandboxRuntime {
             proxy: false,
             no_proxy: "",
             net_limited: false,
+            git: GitAccess::Read,
             scan_entries: gitconfig::SCAN_ENTRIES,
             landlock_abi_cap: None,
             landlock: OnceLock::new(),
@@ -228,6 +232,12 @@ impl SandboxRuntime {
         // machine is behind the proxy: if one is listed, the program has to ask there.
         self.no_proxy = if net.lists_loopback() { "" } else { "localhost,127.0.0.1,::1,[::1]" };
         self.net_limited = self.proxy || emptied;
+        self
+    }
+
+    #[must_use]
+    pub fn with_git(mut self, git: GitAccess) -> Self {
+        self.git = git;
         self
     }
 
@@ -548,6 +558,7 @@ impl SandboxRuntime {
             finished: false,
             applied: false,
             sb: sb.clone(),
+            commits: Commits::Off,
         };
         let fail = |what: &str, e: &dyn std::fmt::Display| {
             HostError::new(format!("exec: cannot prepare the sandbox ({what}: {e})"))
@@ -575,8 +586,14 @@ impl SandboxRuntime {
         let mut roots = write_roots(sb);
         // A repository outside the write-root walk can name a write root, too.
         let indexed = gitconfig::indexed(sb, &[], None)?.into_paths();
+        let may_commit = run.git && self.git == GitAccess::Commit;
         match chosen.backend {
             Backend::Landlock => {
+                if may_commit {
+                    job.commits = Commits::Impossible(
+                        "commits need bubblewrap, and this program ran without it".into(),
+                    );
+                }
                 // Before the scan: a `.ader` that appears during the call is taken for one the program
                 // planted. The first spill of a host whose state was not set up would be that. A state
                 // directory that cannot be had (a link, a file) is left to the scan, which protects it.
@@ -611,19 +628,37 @@ impl SandboxRuntime {
                 found.independent.extend(indexed.dirs);
                 found.independent.extend(indexed.files);
                 found.git.crossed.extend(indexed.crossed);
+                let mut repos = None;
+                if may_commit {
+                    match self.repositories(sb) {
+                        Ok((found, settings)) => {
+                            let config = scratch.join(".gitconfig");
+                            git::write(&config, &settings).map_err(|e| fail("Git settings", &e))?;
+                            let vars = git::environment(&config, self.toolchains.env());
+                            spec.env.extend(vars.iter().map(|(k, v)| (Os::new(k), Os::new(v))));
+                            spec.read.extend(settings.files.iter().map(Os::new));
+                            repos = Some(found);
+                            job.commits = Commits::On;
+                        }
+                        Err(why) => job.commits = Commits::Impossible(why),
+                    }
+                }
                 // Only what lies in a write root is mounted again, read-only, over its overlay: that
                 // is readable already. Anything else would widen what the program may read.
-                spec.read_only = found
+                let protected = found
                     .protected
                     .iter()
                     // A bind follows a symbolic link and would cover unrelated target files.
-                    .filter(|p| roots.iter().any(|r| p.starts_with(r)) && !p.is_symlink())
-                    .map(Os::new)
-                    .collect();
-                let mut staged = Vec::new();
-                for (i, dest) in roots.iter().enumerate() {
+                    .filter(|p| roots.iter().any(|r| p.starts_with(r)) && !p.is_symlink());
+                spec.read_only = match &repos {
+                    Some(repos) => {
+                        git::read_only(repos, protected.map(PathBuf::as_path)).iter().map(Os::new).collect()
+                    }
+                    None => protected.map(Os::new).collect(),
+                };
+                let mut stage = |dest: &Path, name: &str| -> Result<PathBuf, HostError> {
                     let (upper, work) =
-                        (job.dir.join(format!("upper-{i}")), job.dir.join(format!("work-{i}")));
+                        (job.dir.join(format!("upper-{name}")), job.dir.join(format!("work-{name}")));
                     for d in [&upper, &work] {
                         DirBuilder::new().mode(0o700).create(d).map_err(|e| fail("overlay directory", &e))?;
                     }
@@ -637,12 +672,24 @@ impl SandboxRuntime {
                         upper: Os::new(&upper),
                         work: Os::new(&work),
                     });
-                    staged.push((dest.clone(), upper));
+                    Ok(upper)
+                };
+                let mut staged = Vec::new();
+                for (i, dest) in roots.iter().enumerate() {
+                    staged.push((dest.clone(), stage(dest, &i.to_string())?));
                 }
+                let git = match repos {
+                    Some(mut repos) => {
+                        let upper = stage(&repos.top, "git")?;
+                        repos.keep(&job.dir).map_err(|e| fail("the index of the repository", &e))?;
+                        Some(git::Staged { repos, upper })
+                    }
+                    None => None,
+                };
                 let before = stage::Before::now(sb.root(), &job.dir, &roots, found.listed)
                     .map_err(|e| fail("filesystem clock", &e))?;
                 let (protected, crossed) = (found.independent, found.git.crossed);
-                job.plan = Plan::Staged(Staged { overlays: staged, protected, crossed, before });
+                job.plan = Plan::Staged(Staged { overlays: staged, protected, crossed, before, git });
             }
         }
         if self.proxy && run.proxy {
@@ -666,6 +713,13 @@ impl SandboxRuntime {
         command.arg(SUPERVISE).arg(&spec_file).env_clear();
         job.command = Some(command);
         Ok(job)
+    }
+
+    /// The repository programs may commit to, with what they get of the user's settings, or why they cannot.
+    fn repositories(&self, sb: &Sandbox) -> Result<(git::Repositories, git::UserSettings), String> {
+        let repos = git::Repositories::find(sb).map_err(|unusable| unusable.why().to_owned())?;
+        let settings = git::UserSettings::read(&repos.all[0].own, &|name| env::var_os(name))?;
+        Ok((repos, settings))
     }
 
     fn environment(&self, scratch: &Path, run: &Run<'_>) -> Vec<(Os, Os)> {
@@ -765,6 +819,8 @@ pub struct Run<'a> {
     pub env: &'a [(String, String)],
     /// Whether somebody will run the proxy for it, see [`Job::take_handoff`]. If not, it has no network.
     pub proxy: bool,
+    /// Whether it may commit, if the user allows that.
+    pub git: bool,
 }
 
 struct Staged {
@@ -772,6 +828,16 @@ struct Staged {
     protected: Vec<PathBuf>,
     crossed: Vec<PathBuf>,
     before: stage::Before,
+    git: Option<git::Staged>,
+}
+
+/// Whether the program can commit.
+enum Commits {
+    /// The user does not allow it, or it is none of the programs that may.
+    Off,
+    On,
+    /// Why it cannot although the user allows it.
+    Impossible(String),
 }
 
 enum Plan {
@@ -824,6 +890,7 @@ pub struct Job {
     /// Whether staged changes were applied, or applying them failed.
     applied: bool,
     sb: Sandbox,
+    commits: Commits,
 }
 
 impl Job {
@@ -864,12 +931,13 @@ impl Job {
     /// look at the upper directories, which hold an entry for every change. Native: always, as nothing
     /// short of `finish` can tell.
     pub fn touched(&self) -> bool {
-        let Plan::Staged(Staged { overlays, .. }) = &self.plan else { return true };
+        let Plan::Staged(Staged { overlays, git, .. }) = &self.plan else { return true };
         let mode = |path: &Path| fs::symlink_metadata(path).map(|m| m.mode()).ok();
-        overlays.iter().any(|(live, upper)| {
+        let changed = overlays.iter().any(|(live, upper)| {
             mode(live) != mode(upper)
                 || fs::read_dir(upper).map_or(true, |mut entries| entries.next().is_some())
-        })
+        });
+        changed || git.as_ref().is_some_and(git::Staged::touched)
     }
 
     /// Whether the call may have changed the project so far. Staged: not before [`Job::finish`] applies something.
@@ -880,7 +948,12 @@ impl Job {
 
     /// What to say of a refusal the program reported before it ended with `code`.
     pub fn refusal_hint(&self, code: Option<i32>, stderr: &[u8]) -> Option<String> {
-        refusal::hint(matches!(self.plan, Plan::Native { .. }), code, stderr)
+        let git = match &self.commits {
+            Commits::Off => refusal::Git::Read,
+            Commits::On => refusal::Git::Commit,
+            Commits::Impossible(why) => refusal::Git::NoCommit(why),
+        };
+        refusal::hint(matches!(self.plan, Plan::Native { .. }), git, code, stderr)
     }
 
     /// After the program is gone, whichever way the call ended. Staged: checks every change
@@ -1002,7 +1075,7 @@ fn finish_staged(
     alive: &(dyn Fn() -> Result<(), Stop> + Sync),
     touched: &mut bool,
 ) -> Result<Outcome, HostError> {
-    let Staged { overlays, protected, crossed, before } = plan;
+    let Staged { overlays, protected, crossed, before, git } = plan;
     let not_applied = |why: &str| {
         HostError::new(format!(
             "exec: the program's changes were NOT applied ({why}); nothing was changed in the project"
@@ -1027,6 +1100,17 @@ fn finish_staged(
             Err(CollectError::Stop(stop)) => return stopped(stop, 0),
             Err(CollectError::Io(e)) => {
                 return Err(HostError::new(format!("exec: cannot read the staged changes: {e}")))
+            }
+        }
+    }
+    if let Some(git) = git {
+        match git.refused(before, if apply { alive } else { &never }) {
+            Ok(found) => refused.extend(found),
+            Err(CollectError::Stop(stop)) => return stopped(stop, 0),
+            Err(CollectError::Io(e)) => {
+                return Err(HostError::new(format!(
+                    "exec: cannot read the staged changes of the repository: {e}"
+                )))
             }
         }
     }
@@ -1484,7 +1568,7 @@ mod tests {
         let overlays = vec![(root.clone(), upper)];
         let mut applied = false;
         let before = stage::Before::now(&root, &job, &[], stage::Listed::default()).unwrap();
-        let plan = Staged { overlays, protected: vec![], crossed: vec![], before };
+        let plan = Staged { overlays, protected: vec![], crossed: vec![], before, git: None };
         let mut finish = |stop| finish_staged(&sb, &plan, &job, true, &|| Err(stop), &mut applied);
         let outcome = finish(Stop::CommandTimeout).unwrap();
         assert!(outcome.timed_out && outcome.applied == 0, "{outcome:?}");

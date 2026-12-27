@@ -1,0 +1,420 @@
+//! The environment of programs that may commit, and what they get of the user's own Git settings: who commits, what is
+//! ignored everywhere, how lines end and which hooks run. Never the whole file, as it can hold tokens
+//! (`url.<base>.insteadOf`, `http.extraHeader`).
+
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::gitconfig::{self, assignments};
+
+/// How deep Git follows files that include files.
+const MAX_INCLUDES: usize = 10;
+const MAX_CONFIG_BYTES: u64 = 1 << 20;
+
+/// Stronger than what the repository says. Git would otherwise clean up while a program runs, write each file through
+/// to the disk although ader does that when it takes a commit over, start a daemon that ends with the call, keep a part
+/// of the index in another file, record how conflicts were solved, or write the branch it follows into `config`, which
+/// is read-only.
+const PROGRAMS: [(&str, &str); 7] = [
+    ("gc.auto", "0"),
+    ("maintenance.auto", "false"),
+    ("core.fsync", "none"),
+    ("core.fsmonitor", "false"),
+    ("core.splitIndex", "false"),
+    ("rerere.enabled", "false"),
+    ("branch.autoSetupMerge", "false"),
+];
+
+/// What the user's global configuration says. Read before each program, so that a change is seen by the next one.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct UserSettings {
+    /// Key and value, as Git's configuration file for the program gets them.
+    pub values: Vec<(&'static str, String)>,
+    /// The files outside the project they name: the ignore file and the hooks.
+    pub files: Vec<PathBuf>,
+    /// The user has commits signed. Programs do not get the keys.
+    pub signs: bool,
+}
+
+impl UserSettings {
+    /// `repository` is the folder of the repository: a configuration can hold only for those in one place.
+    /// An error if a hook of the user would not run and nobody would notice.
+    pub fn read(repository: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> Result<Self, String> {
+        let home = env("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
+        let mut raw = Raw { home: home.as_deref(), repository, found: Vec::new() };
+        for file in gitconfig::global_configs(env) {
+            raw.read(&file, 0);
+        }
+        let last =
+            |key: &str| raw.found.iter().rev().find(|(name, _)| name == key).map(|(_, value)| value.as_str());
+        let mut out = Self { signs: last("commit.gpgsign").is_some_and(is_true), ..Self::default() };
+        for (key, name) in [
+            ("user.name", "user.name"),
+            ("user.email", "user.email"),
+            ("core.autocrlf", "core.autocrlf"),
+            ("core.eol", "core.eol"),
+        ] {
+            out.values.extend(last(key).map(|value| (name, value.to_owned())));
+        }
+
+        let default = || {
+            let set = env("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty()).map(PathBuf::from);
+            Some(set.or_else(|| Some(home.as_ref()?.join(".config")))?.join("git/ignore"))
+        };
+        let ignore = last("core.excludesfile").map_or_else(default, |value| expand(value, home.as_deref()));
+        if let Some(file) = ignore.and_then(|file| file.canonicalize().ok()).filter(|file| file.is_file()) {
+            out.values.push(("core.excludesFile", text(&file)?));
+            out.files.push(file);
+        }
+
+        if let Some(value) = last("core.hookspath").filter(|value| !value.is_empty()) {
+            let unknown = || format!("core.hooksPath is `{value}` in the user's global Git configuration");
+            let dir = expand(value, home.as_deref()).ok_or_else(unknown)?;
+            match dir.canonicalize() {
+                Ok(real) if dir.is_absolute() => {
+                    // A hook is often a link to a file somewhere else.
+                    let hooks = fs::read_dir(&real).into_iter().flatten().flatten().map(|entry| entry.path());
+                    let links = hooks.filter(|path| path.is_symlink());
+                    out.files
+                        .extend(links.filter_map(|link| link.canonicalize().ok()).filter(|to| to.is_file()));
+                    out.values.push(("core.hooksPath", text(&real)?));
+                    out.files.push(real);
+                }
+                // One in the project, or none.
+                _ => out.values.push(("core.hooksPath", value.to_owned())),
+            }
+        }
+        Ok(out)
+    }
+
+    /// As a configuration file.
+    pub fn file(&self) -> String {
+        let mut file = String::new();
+        for (key, value) in &self.values {
+            let (section, name) = key.split_once('.').unwrap_or((key, ""));
+            let value =
+                value.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\t', "\\t");
+            file += &format!("[{section}]\n\t{name} = \"{value}\"\n");
+        }
+        file
+    }
+}
+
+/// What programs that may commit get in their environment. `config` holds [`UserSettings::file`]. `given` is what the
+/// user sets under `[sandbox.env]`: it can list settings of its own in the same way, and those win.
+pub fn environment(config: &Path, given: &[(String, String)]) -> Vec<(OsString, OsString)> {
+    let theirs = |name: &str| given.iter().rev().find(|(n, _)| n == name).map(|(_, value)| value.as_str());
+    let listed: usize = theirs("GIT_CONFIG_COUNT").and_then(|n| n.parse().ok()).unwrap_or(0);
+    let has = |key: &str| {
+        (0..listed)
+            .any(|i| theirs(&format!("GIT_CONFIG_KEY_{i}")).is_some_and(|k| k.eq_ignore_ascii_case(key)))
+    };
+    let mut vars: Vec<(OsString, OsString)> =
+        vec![("GIT_CONFIG_GLOBAL".into(), config.into()), ("GIT_OPTIONAL_LOCKS".into(), "0".into())];
+    vars.retain(|(name, _)| name.to_str().is_some_and(|name| theirs(name).is_none()));
+    let ours: Vec<_> = PROGRAMS.iter().filter(|(key, _)| !has(key)).collect();
+    vars.extend(numbered(listed, ours.into_iter().copied()));
+    vars
+}
+
+/// `settings` as Git reads them from the environment, after the `first` ones that are there already.
+pub fn numbered<'a>(
+    first: usize,
+    settings: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Vec<(OsString, OsString)> {
+    let mut vars = Vec::new();
+    let mut count = first;
+    for (key, value) in settings {
+        vars.push((format!("GIT_CONFIG_KEY_{count}").into(), key.into()));
+        vars.push((format!("GIT_CONFIG_VALUE_{count}").into(), value.into()));
+        count += 1;
+    }
+    vars.push(("GIT_CONFIG_COUNT".into(), count.to_string().into()));
+    vars
+}
+
+struct Raw<'a> {
+    home: Option<&'a Path>,
+    repository: &'a Path,
+    /// `section.key` and value, in the order Git reads them: the last one counts.
+    found: Vec<(String, String)>,
+}
+
+impl Raw<'_> {
+    /// A file that is missing or cannot be read says nothing, as for Git.
+    fn read(&mut self, file: &Path, depth: usize) {
+        let Some(text) = fs::metadata(file)
+            .ok()
+            .filter(|meta| meta.is_file() && meta.len() <= MAX_CONFIG_BYTES)
+            .and_then(|_| fs::read(file).ok())
+        else {
+            return;
+        };
+        for (section, key, value) in assignments(&String::from_utf8_lossy(&text)) {
+            let value = unquoted(value);
+            let base = file.parent().unwrap_or(Path::new("/"));
+            let included = match section.split_once('"') {
+                None => section == "include",
+                Some((name, condition)) => {
+                    name.trim_end() == "includeif" && self.holds(condition.trim_end_matches('"'), base)
+                }
+            };
+            if included && key == "path" && depth < MAX_INCLUDES {
+                if let Some(path) = expand(&value, self.home) {
+                    self.read(&base.join(path), depth + 1);
+                }
+            } else if !section.contains('"') {
+                self.found.push((format!("{section}.{key}"), value));
+            }
+        }
+    }
+
+    /// Whether the condition of an `includeIf` holds. Only the place of the repository is known here.
+    fn holds(&self, condition: &str, base: &Path) -> bool {
+        let (pattern, any_case) = match condition.split_once(':') {
+            Some(("gitdir", pattern)) => (pattern, false),
+            Some(("gitdir/i", pattern)) => (pattern, true),
+            _ => return false,
+        };
+        let from =
+            |dir: &Path, rest: &str| dir.canonicalize().ok().map(|dir| format!("{}/{rest}", dir.display()));
+        let pattern = if let Some(rest) = pattern.strip_prefix("~/") {
+            self.home.and_then(|home| from(home, rest))
+        } else if let Some(rest) = pattern.strip_prefix("./") {
+            from(base, rest)
+        } else if pattern.starts_with('/') {
+            Some(pattern.to_owned())
+        } else {
+            Some(format!("**/{pattern}"))
+        };
+        let Some(mut pattern) = pattern else { return false };
+        if pattern.ends_with('/') {
+            pattern += "**";
+        }
+        let mut path = self.repository.to_string_lossy().into_owned();
+        if any_case {
+            (pattern, path) = (pattern.to_lowercase(), path.to_lowercase());
+        }
+        let parts = |text: &str| {
+            text.split('/').filter(|part| !part.is_empty()).map(str::to_owned).collect::<Vec<_>>()
+        };
+        path_matches(&parts(&pattern), &parts(&path))
+    }
+}
+
+/// `**` stands for any number of folders.
+fn path_matches(pattern: &[String], path: &[String]) -> bool {
+    match pattern.split_first() {
+        None => path.is_empty(),
+        // At the end it stands for something: a folder does not match what is in it.
+        Some((first, [])) if first == "**" => !path.is_empty(),
+        Some((first, rest)) if first == "**" => (0..=path.len()).any(|n| path_matches(rest, &path[n..])),
+        Some((first, rest)) => path.split_first().is_some_and(|(part, others)| {
+            name_matches(first.as_bytes(), part.as_bytes()) && path_matches(rest, others)
+        }),
+    }
+}
+
+/// `*` and `?` in a name. A pattern with other special characters matches nothing but itself.
+fn name_matches(pattern: &[u8], name: &[u8]) -> bool {
+    match (pattern.split_first(), name.split_first()) {
+        (None, None) => true,
+        (Some((b'*', rest)), _) => (0..=name.len()).any(|n| name_matches(rest, &name[n..])),
+        (Some((b'?', rest)), Some((_, others))) => name_matches(rest, others),
+        (Some((a, rest)), Some((b, others))) => a == b && name_matches(rest, others),
+        _ => false,
+    }
+}
+
+/// A value as Git reads it: quotes can be anywhere in it, and a comment ends it.
+fn unquoted(raw: &str) -> String {
+    let (mut out, mut quoted, mut end) = (String::new(), false, 0);
+    let mut chars = raw.trim().chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => quoted = !quoted,
+            '#' | ';' if !quoted => break,
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('b') => out.push('\u{8}'),
+                Some(other) => out.push(other),
+                None => {}
+            },
+            c => out.push(c),
+        }
+        // Spaces before a comment are none of the value.
+        if quoted || !c.is_whitespace() {
+            end = out.len();
+        }
+    }
+    out.truncate(end);
+    out
+}
+
+fn is_true(value: &str) -> bool {
+    matches!(value.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1")
+}
+
+/// A path as Git reads it. `None` for one in the home directory of somebody by name.
+fn expand(value: &str, home: Option<&Path>) -> Option<PathBuf> {
+    match value.strip_prefix("~/") {
+        Some(rest) => Some(home?.join(rest)),
+        None if value.starts_with('~') || value.starts_with("%(prefix)") => None,
+        None => Some(PathBuf::from(value)),
+    }
+}
+
+/// The configuration file is text.
+fn text(path: &Path) -> Result<String, String> {
+    let odd = || format!("the user's global Git configuration names {}, which is not text", path.display());
+    path.to_str().map(str::to_owned).ok_or_else(odd)
+}
+
+/// Writes the file that [`environment`] names.
+pub fn write(config: &Path, settings: &UserSettings) -> io::Result<()> {
+    fs::write(config, settings.file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Home(tempfile::TempDir);
+
+    impl Home {
+        fn new(files: &[(&str, &str)]) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            for (name, text) in files {
+                let path = dir.path().join(name);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, text).unwrap();
+            }
+            Self(dir)
+        }
+
+        fn path(&self) -> PathBuf {
+            self.0.path().canonicalize().unwrap()
+        }
+
+        fn read(&self, repository: &str) -> Result<UserSettings, String> {
+            let home = self.path();
+            UserSettings::read(&home.join(repository), &|name| (name == "HOME").then(|| home.clone().into()))
+        }
+
+        fn value(&self, repository: &str, key: &str) -> Option<String> {
+            let read = self.read(repository).unwrap();
+            read.values.into_iter().rev().find(|(name, _)| *name == key).map(|(_, value)| value)
+        }
+    }
+
+    #[test]
+    fn only_harmless_settings_reach_a_program() {
+        let home = Home::new(&[(
+            ".gitconfig",
+            "[user]\n name = Ada \"Countess\" Lovelace # me\n email = ada@example.org\n signingKey = K1\n\
+             [url \"https://token@host/\"]\n insteadOf = https://host/\n\
+             [http]\n extraHeader = \"Authorization: secret\"\n[core]\n autocrlf = input\n editor = vim\n\
+             [commit]\n gpgSign = true\n",
+        )]);
+        let read = home.read("p/.git").unwrap();
+        assert!(read.signs);
+        assert_eq!(
+            read.file(),
+            "[user]\n\tname = \"Ada Countess Lovelace\"\n[user]\n\temail = \"ada@example.org\"\n\
+             [core]\n\tautocrlf = \"input\"\n"
+        );
+    }
+
+    #[test]
+    fn a_value_survives_the_way_into_the_file_for_the_program() {
+        let odd = "a \"b\" \\c;#d\te";
+        let settings =
+            UserSettings { values: vec![("user.name", odd.to_owned())], ..UserSettings::default() };
+        let file = settings.file();
+        let (_, key, raw) = assignments(&file).next().unwrap();
+        assert_eq!((key.as_str(), unquoted(raw).as_str()), ("name", odd));
+    }
+
+    #[test]
+    fn an_identity_for_one_folder_counts_only_there() {
+        let home = Home::new(&[
+            (
+                ".gitconfig",
+                "[user]\n email = me@home\n[includeIf \"gitdir:~/Work/\"]\n path = work.inc\n\
+                 [includeIf \"gitdir:clients/*/.git\"]\n path = ~/client.inc\n[includeIf \"onbranch:main\"]\n path = no.inc\n",
+            ),
+            ("work.inc", "[user]\n email = me@work\n"),
+            ("client.inc", "[user]\n email = me@client\n"),
+            ("no.inc", "[user]\n email = nobody\n"),
+        ]);
+        for (repository, email) in [
+            ("p/.git", "me@home"),
+            ("Work/p/.git", "me@work"),
+            ("Work/deep/p/.git/worktrees/x", "me@work"),
+            ("Worker/p/.git", "me@home"),
+            ("work/p/.git", "me@home"),
+            ("clients/one/.git", "me@client"),
+            ("clients/one/two/.git", "me@home"),
+        ] {
+            assert_eq!(home.value(repository, "user.email").as_deref(), Some(email), "{repository}");
+        }
+    }
+
+    #[test]
+    fn the_ignore_file_and_the_hooks_of_the_user_are_shown_where_they_are() {
+        let home = Home::new(&[
+            (".gitconfig", "[core]\n hooksPath = ~/hooks\n"),
+            (".config/git/ignore", "*.log\n"),
+            ("hooks/pre-commit", ""),
+            ("elsewhere/commit-msg", ""),
+        ]);
+        std::os::unix::fs::symlink("../elsewhere/commit-msg", home.path().join("hooks/commit-msg")).unwrap();
+        let mut files = home.read("p/.git").unwrap().files;
+        files.sort();
+        let expected = [".config/git/ignore", "elsewhere/commit-msg", "hooks"];
+        assert_eq!(files, expected.map(|name| home.path().join(name)));
+        assert_eq!(
+            home.value("p/.git", "core.hooksPath"),
+            Some(home.path().join("hooks").display().to_string())
+        );
+
+        let relative =
+            Home::new(&[(".gitconfig", "[core]\n hooksPath = .husky\n excludesFile = ~/missing\n")]);
+        assert_eq!(relative.read("p/.git").unwrap().files, Vec::<PathBuf>::new());
+        assert_eq!(relative.value("p/.git", "core.hooksPath").as_deref(), Some(".husky"));
+
+        // Nobody would notice that these do not run.
+        let other = Home::new(&[(".gitconfig", "[core]\n hooksPath = ~somebody/hooks\n")]);
+        assert!(other.read("p/.git").is_err());
+    }
+
+    #[test]
+    fn what_the_user_sets_for_programs_wins() {
+        let given = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect()
+        };
+        let find = |vars: &[(OsString, OsString)], name: &str| {
+            vars.iter().find(|(n, _)| n == name).map(|(_, value)| value.to_str().unwrap().to_owned())
+        };
+        let vars = environment(Path::new("/c"), &[]);
+        assert_eq!(find(&vars, "GIT_CONFIG_COUNT").unwrap(), PROGRAMS.len().to_string());
+        assert_eq!(find(&vars, "GIT_CONFIG_GLOBAL").as_deref(), Some("/c"));
+
+        let theirs = given(&[
+            ("GIT_CONFIG_COUNT", "2"),
+            ("GIT_CONFIG_KEY_0", "GC.auto"),
+            ("GIT_CONFIG_VALUE_0", "100"),
+            ("GIT_CONFIG_KEY_1", "user.name"),
+            ("GIT_CONFIG_VALUE_1", "Bot"),
+            ("GIT_CONFIG_GLOBAL", "/mine"),
+        ]);
+        let vars = environment(Path::new("/c"), &theirs);
+        assert_eq!(find(&vars, "GIT_CONFIG_COUNT").unwrap(), (2 + PROGRAMS.len() - 1).to_string());
+        assert_eq!(find(&vars, "GIT_CONFIG_GLOBAL"), None);
+        assert_eq!(find(&vars, "GIT_CONFIG_KEY_0"), None);
+        assert_eq!(find(&vars, "GIT_CONFIG_KEY_2").as_deref(), Some("maintenance.auto"));
+    }
+}

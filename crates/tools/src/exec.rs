@@ -194,13 +194,14 @@ pub fn budget<'m>(task: &'m Meter, req: &ExecReq) -> Result<Reservation<'m>, Hos
 /// itself, the leader of a process group.
 ///
 /// `proxy`: the caller takes the job's handoff and runs the proxy to the hosts of `allow.net`. Without it
-/// a sandboxed program has no network, whatever is listed there.
+/// a sandboxed program has no network, whatever is listed there. `git`: it may commit, if the user allows that.
 pub fn command_for(
     req: &ExecReq,
     sb: &Sandbox,
     sandbox: &SandboxRuntime,
     extra: &[(String, String)],
     proxy: bool,
+    git: bool,
 ) -> Result<(Command, Option<Job>), HostError> {
     let Some(available) = &req.confinement else {
         let mut command = match sandbox.starter() {
@@ -222,8 +223,15 @@ pub fn command_for(
         command.envs(listed.map(|(name, value)| (name, value)));
         return Ok((command, None));
     };
-    let run =
-        Run { program: &req.program, argv0: &req.cmd, args: &req.args, cwd: &req.cwd, env: extra, proxy };
+    let run = Run {
+        program: &req.program,
+        argv0: &req.cmd,
+        args: &req.args,
+        cwd: &req.cwd,
+        env: extra,
+        proxy,
+        git,
+    };
     let mut job = sandbox.prepare(sb, available, &run)?;
     Ok((job.command(), Some(job)))
 }
@@ -263,7 +271,7 @@ pub fn body(
     if start >= deadline {
         return Err(HostError::new("exec: the script's time limit is already over"));
     }
-    let (mut command, mut job) = command_for(&req, env.sb, env.sandbox, &[], true)?;
+    let (mut command, mut job) = command_for(&req, env.sb, env.sandbox, &[], true, true)?;
     // Ends with the call, however that ends.
     let mut network =
         job.as_mut().and_then(|job| job.take_handoff()).map(|h| ExecNet::new(h, env.net, env.record));

@@ -16,6 +16,7 @@ mod deny;
 mod discovery;
 mod exec;
 mod fs;
+mod git;
 mod gitconfig;
 mod gitindex;
 mod late;
@@ -286,6 +287,7 @@ impl ToolHost {
                     dirs,
                 )
                 .with_net(&net, config.net_emptied)
+                .with_git(config.sandbox.git)
                 .with_advice(BwrapAdvice::new(config.global_file.as_deref(), search_path))
                 .with_toolchains(toolchains),
             ),
