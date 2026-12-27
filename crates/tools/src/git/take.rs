@@ -357,6 +357,12 @@ impl Take<'_> {
             paths.extend([repo.common.join("packed-refs"), repo.common.join(list), repo.own.join(list)]);
         }
         paths.extend(plan.refs.iter().map(|change| repo.common.join(&change.name)));
+        // The files and the index are what is between these two.
+        for head in plan.head.iter().flat_map(|(from, to)| [from, to]) {
+            if let Head::Branch(name) = head {
+                paths.push(repo.common.join(name));
+            }
+        }
         paths.sort();
         paths.dedup();
         let mut theirs = Vec::new();

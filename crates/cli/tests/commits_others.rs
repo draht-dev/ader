@@ -86,6 +86,38 @@ fn a_status_and_another_branch_are_no_conflict() {
     assert_eq!(repo.git(&["tag"]), "during");
 }
 
+/// The program did not see what is on the branch now, and the user would stand on another one without it.
+#[test]
+fn a_branch_that_moves_while_a_program_leaves_it_or_goes_to_it_is_a_conflict() {
+    if cannot_run() {
+        return;
+    }
+    in_every_format(|repo| {
+        repo.git(&["branch", "theirs"]);
+        // Staged before, so that the commit changes no entry of the index.
+        repo.write("u", "u\n");
+        repo.git(&["add", "u"]);
+        let result = repo.during("git switch -qc new", || {
+            repo.git(&["commit", "-qm", "user"]);
+        });
+        conflict(&result, ".git/");
+        assert_eq!((repo.log(), repo.status()), ("user first".into(), String::new()));
+        assert_eq!(repo.git(&["symbolic-ref", "HEAD"]), "refs/heads/main");
+        assert_eq!(repo.git(&["branch", "--list", "new"]), "");
+
+        let result = repo.during("git switch -q theirs", || {
+            repo.git(&["branch", "-qf", "theirs", "main"]);
+        });
+        conflict(&result, ".git/");
+        assert_eq!(
+            (repo.git(&["symbolic-ref", "HEAD"]), repo.status()),
+            ("refs/heads/main".into(), String::new())
+        );
+        repo.works("git switch -q theirs");
+        assert_eq!((repo.log(), repo.status()), ("user first".into(), String::new()));
+    });
+}
+
 #[test]
 fn a_packed_branch_that_moves_meanwhile_stays_where_the_user_put_it() {
     if cannot_run() {
