@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use ader_config::Config;
-use ader_core::{Agent, Prefix, Task};
+use ader_core::{Agent, Prefix, Task, CODE_GRAPH};
 use ader_engine::QuickJs;
 use ader_hooks::Redactor;
 use ader_llm::{LlmError, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage};
@@ -100,6 +100,13 @@ fn without_a_graph_the_prefix_is_the_built_in_one_byte_for_byte() {
     let with = Prefix::with_catalog(&config, &catalog);
     assert_ne!(with.hash, without.hash);
     assert!(with.system[0].text.contains("exports(args"), "{}", with.system[0].text);
+
+    // One rule more in the work style, between the first and the second one.
+    let (first, rest) = without.system[0].text.split_once("- Make the smallest change").unwrap();
+    let (before, after) = with.system[0].text.split_once(CODE_GRAPH).unwrap();
+    assert_eq!(before, first);
+    assert!(after.starts_with("- Make the smallest change") && !after.contains(CODE_GRAPH), "{after}");
+    assert!(rest.contains("Host function declarations"), "{rest}");
 }
 
 #[test]
