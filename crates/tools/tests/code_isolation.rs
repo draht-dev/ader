@@ -130,9 +130,9 @@ fn cpu_time<T>(work: impl FnOnce() -> T) -> (T, Duration) {
     (result, now() - before)
 }
 
-/// The descriptors above 2 that every program started here receives, with what they are: those this process was
-/// started with itself (a CI runner leaves pipes open). What ader opens is close-on-exec.
-fn passed_on() -> Vec<(String, String)> {
+/// What this process was started with above descriptor 2 (a CI runner leaves pipes open). A helper that is not ader
+/// keeps it, unlike ader itself. What ader opens is close-on-exec.
+fn passed_on() -> Vec<String> {
     const CLOSE_ON_EXEC: u32 = 0o2_000_000;
     let mut found = Vec::new();
     for entry in fs::read_dir("/proc/self/fdinfo").unwrap().filter_map(Result::ok) {
@@ -146,7 +146,7 @@ fn passed_on() -> Vec<(String, String)> {
             continue;
         }
         if let Ok(target) = fs::read_link(format!("/proc/self/fd/{number}")) {
-            found.push((number, target.to_string_lossy().into_owned()));
+            found.push(target.to_string_lossy().into_owned());
         }
     }
     found
@@ -308,10 +308,8 @@ fn r6_the_worker_has_no_environment_and_no_descriptor_but_its_pipes() {
     let looks = looks.join().unwrap();
     assert!(!looks.is_empty(), "the worker was never looked at");
     let mut whole = 0;
-    let passed_on = passed_on();
     for (environ, mut fds) in looks {
         assert!(environ.is_empty(), "{:?}", String::from_utf8_lossy(&environ));
-        fds.retain(|fd| !passed_on.iter().any(|(number, _)| number == fd));
         fds.sort();
         // A worker that is being killed has closed some of them already; it never has another.
         assert!(fds.iter().all(|fd| ["0", "1", "2"].contains(&fd.as_str())), "{fds:?}");
@@ -882,7 +880,7 @@ fn r9_descendants_that_escaped_the_group_do_not_keep_descriptors_and_threads_of_
     let mut held: Vec<String> =
         fs::read_to_string(&list).unwrap().split_whitespace().flat_map(pipes_of).collect();
     let passed_on = passed_on();
-    held.retain(|pipe| !passed_on.iter().any(|(_, target)| target == pipe));
+    held.retain(|pipe| !passed_on.contains(pipe));
     assert!(!held.is_empty(), "the descendants were not seen holding pipes");
     let ours = || pipes_of("self").into_iter().filter(|p| held.contains(p)).count();
     let until = Instant::now() + Duration::from_secs(2);

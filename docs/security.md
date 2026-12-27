@@ -131,14 +131,14 @@ fragment. Use HTTPS for remote servers.
 On Linux, a launcher can instead pass `ADER_CREDENTIALS_FD` with the number (above 2)
 of an inherited anonymous pipe. ader reads NUL-terminated UTF-8 `NAME=value` entries to
 EOF. Only provider credentials, base URLs and proxy variables are accepted.
-Duplicate, unknown or incomplete entries fail startup. The pipe stays open but
-drained. An empty pipe supplies no overrides. Invalid handover data also
+Duplicate, unknown or incomplete entries fail startup. ader closes the pipe after
+the handover, even on failure. An empty pipe supplies no overrides. Invalid handover data also
 prevents argument errors from quoting the command line. `--help` and
 `--version` skip the handover.
 
 On Linux, ader tries to make itself non-dumpable at startup to restrict
-access to its environment via `/proc`. Child programs can inherit the
-drained pipe. The [environment filter](../crates/hooks/src/redact.rs) removes
+access to its environment via `/proc`. Child programs receive no credential
+pipe. The [environment filter](../crates/hooks/src/redact.rs) removes
 `ADER_CREDENTIALS_FD`, the `ANTHROPIC_`, `OPENAI_` and `OPENROUTER_`
 families, secret-looking variable names and the HTTP, HTTPS, ALL and NO
 proxy variables, regardless of case.

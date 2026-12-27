@@ -38,19 +38,28 @@ const MAX_ERROR_LINE_CHARS: usize = 300;
 fn main() -> ExitCode {
     // First, before any argument is read: from here on the process cannot be read through /proc.
     make_non_dumpable();
-    // The sandbox helper roles are this binary started again; they must not see the normal
-    // argument parsing, config or signal handling (nor any credential: they start with an empty
-    // environment, and the descriptor is not named in it).
-    if let Some(code) = ader_sandbox::dispatch(std::env::args_os()) {
-        return code;
+    // All helper roles start with `__`. None takes credentials, even when invoked directly.
+    let helper = std::env::args_os().nth(1).is_some_and(|arg| arg.as_encoded_bytes().starts_with(b"__"));
+    let credential = credential_fd();
+    let keep = match &credential {
+        Ok(fd) if !helper => *fd,
+        _ => None,
+    };
+    let closed = ader_sandbox::close_inherited(keep);
+    if helper {
+        if let Err(why) = &closed {
+            sink::say(format_args!("{} {why}", ader_sandbox::SETUP_FAILED));
+            return ExitCode::from(ader_sandbox::SETUP_EXIT);
+        }
+        // Helpers bypass normal argument parsing, config and signal handling.
+        if let Some(code) = ader_sandbox::dispatch(std::env::args_os()) {
+            return code;
+        }
+        if let Some(code) = ader_tools::code_parse_dispatch(std::env::args_os()) {
+            return code;
+        }
     }
-    if let Some(code) = ader_tools::code_parse_dispatch(std::env::args_os()) {
-        return code;
-    }
-    // Nothing but argument parsing happens before this match, so `--version` and `--help`
-    // never touch config, TLS, the script engine or the credential handover (they print ader's own
-    // static text and would otherwise wait for the launcher to close its end of the pipe). The
-    // startup rule for the handover covers every command that runs a task.
+    // Informational commands print static text without waiting for the launcher's pipe.
     let parsed = args::parse(std::env::args_os().skip(1), io::stdin().is_terminal());
     if matches!(parsed, Ok(Command::Version | Command::Help)) {
         sink::install(Redactor::with_credentials(env_secrets(), env_credentials()));
@@ -60,7 +69,8 @@ fn main() -> ExitCode {
         });
         return ExitCode::SUCCESS;
     }
-    let handover = take_credentials();
+    // The main process starts the bubblewrap probe directly. It too must fail closed.
+    let handover = closed.and(credential).and_then(take_credentials);
     sink::install(Redactor::with_credentials(env_secrets(), env_credentials()));
     let options = match parsed {
         Ok(Command::Run(options)) => options,
@@ -84,14 +94,20 @@ fn main() -> ExitCode {
     run(options)
 }
 
-/// Takes the credentials a launcher handed over on the descriptor `ADER_CREDENTIALS_FD` names.
-/// They are held in memory and never enter the environment of this process or of its children.
-fn take_credentials() -> Result<(), String> {
-    let Some(fd) = std::env::var_os(ader_credentials::FD_VAR) else { return Ok(()) };
+fn credential_fd() -> Result<Option<i32>, String> {
     let name = ader_credentials::FD_VAR;
+    let Some(fd) = std::env::var_os(name) else { return Ok(None) };
     let fd = fd.to_str().and_then(|v| v.parse::<i32>().ok()).filter(|fd| *fd > 2);
-    let fd = fd.ok_or_else(|| format!("{name} must be the number of a descriptor above 2"))?;
-    ader_credentials::install_from_fd(fd).map_err(|e| format!("{name}: {e}"))
+    fd.map(Some).ok_or_else(|| format!("{name} must be the number of a descriptor above 2"))
+}
+
+/// The credentials stay in memory and never enter the environment. Close the launcher's
+/// descriptor even if the handover was refused.
+fn take_credentials(fd: Option<i32>) -> Result<(), String> {
+    let Some(fd) = fd else { return Ok(()) };
+    let result = ader_credentials::install_from_fd(fd);
+    ader_sandbox::close_inherited_fd(fd)?;
+    result.map_err(|e| format!("{}: {e}", ader_credentials::FD_VAR))
 }
 
 /// A process that is not dumpable cannot be read through `/proc/<pid>/` by its own children

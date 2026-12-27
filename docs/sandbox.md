@@ -172,6 +172,10 @@ scratch directory per call (`HOME` and `TMPDIR`; deleted afterwards), and `/dev/
 `/dev/zero`, `/dev/full`, `/dev/random`, `/dev/urandom`, `/dev/tty`. With bubblewrap `/tmp` is a
 private tmpfs.
 
+Even with the sandbox off, ader passes programs only the three standard **file descriptors**
+(0 for input, 1 for output and 2 for errors). If ader cannot list and close inherited descriptors,
+it starts no program.
+
 **Environment**: nothing is inherited except `LANG`, `LC_*`, `TZ`. `PATH` is rebuilt from ader's
 own `PATH` without empty, relative and project entries (the same list `allow.exec` is resolved
 against); `HOME` and `TMPDIR` are the scratch directory; `TERM=dumb`. ader itself starts the

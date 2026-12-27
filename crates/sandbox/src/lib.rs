@@ -22,6 +22,7 @@ mod bwrap;
 mod cgroup;
 #[cfg(target_os = "linux")]
 mod detect;
+mod inherited;
 #[cfg(target_os = "linux")]
 mod native;
 #[cfg(target_os = "linux")]
@@ -37,6 +38,7 @@ mod supervisor;
 
 #[cfg(target_os = "linux")]
 pub use detect::{detect_bwrap, detect_landlock, find_bwrap, validate_bwrap};
+pub use inherited::{close_inherited, close_inherited_fd};
 #[cfg(target_os = "linux")]
 pub use net::Handoff;
 pub use session::own_session;
