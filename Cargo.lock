@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ader"
-version = "0.0.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "ader-config",
  "ader-core",
@@ -24,7 +24,7 @@ dependencies = [
 
 [[package]]
 name = "ader-config"
-version = "0.0.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "ader-credentials",
  "rustix",
@@ -37,7 +37,7 @@ dependencies = [
 
 [[package]]
 name = "ader-core"
-version = "0.0.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "ader-config",
  "ader-engine",
@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "ader-credentials"
-version = "0.0.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "proc-macro2",
  "syn 2.0.119",
@@ -62,7 +62,7 @@ dependencies = [
 
 [[package]]
 name = "ader-engine"
-version = "0.0.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "fastrand",
  "libc",
@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "ader-hooks"
-version = "0.0.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "ader-config",
  "ader-credentials",
@@ -88,7 +88,7 @@ dependencies = [
 
 [[package]]
 name = "ader-llm"
-version = "0.0.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "ader-credentials",
  "rustls",
@@ -99,7 +99,7 @@ dependencies = [
 
 [[package]]
 name = "ader-mcp"
-version = "0.0.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "ader-config",
  "ader-credentials",
@@ -115,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "ader-sandbox"
-version = "0.0.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "landlock",
  "libc",
@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "ader-tools"
-version = "0.0.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "ader-config",
  "ader-engine",
