@@ -1,7 +1,8 @@
 # Code graph: `tools.code.*`
 
 When a project has a code graph, scripts get three functions for questions that otherwise take a loop of text
-searches. Without a graph the functions do not exist, and the prompt is the same as without the feature.
+searches. The prompt then also tells the model to call them before it searches the text itself. Without a graph the
+functions do not exist, and the prompt is the same as without the feature.
 
 ## Build a graph
 

@@ -298,6 +298,7 @@ Findings and tables:
 | `aderc` | as `ader`, plus `tools.code.*`: `draht-tools kg build` runs in the workdir after the start commit (`.planning/` is excluded like `ader.toml`); `DRAHT_TOOLS` names the program |
 
 `./ab-code.sh <model[:level]> [repeats=3] [budget_usd=6.00]` runs T9 in `ader` and `aderc` and prints the per-mode table
-(pass, turns, tokens, cost) and the number of `code.*` calls the model made in each `aderc` run (from the audit log; nothing
-in the prompt asks for them, so this is voluntary use). The live runs are not part of the implementation; `selftest-ader.sh`
-checks the plumbing against the mock (graph built, kept out of the diff, `code.*` declared only in `aderc`).
+(pass, turns, tokens, cost) and the number of `code.*` calls the model made in each `aderc` run (from the audit log; ader's
+prompt names them in the declarations and in one rule of the work style, the task does not, so this is voluntary use). The
+live runs are not part of the implementation; `selftest-ader.sh` checks the plumbing against the mock (graph built, kept out
+of the diff, `code.*` declared only in `aderc`).

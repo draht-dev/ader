@@ -1,0 +1,1 @@
+- This project has a code graph. To learn who imports a file, where a symbol is used or which exports no file uses, call `tools.code.*` before you search the text yourself: one call answers for the whole project.

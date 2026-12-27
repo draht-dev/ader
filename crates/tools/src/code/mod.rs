@@ -171,55 +171,20 @@ pub fn catalog(project_root: &Path, config: &Config) -> Result<Arc<ToolCatalog>,
     builder.build().map(Arc::new)
 }
 
-/// Adds the namespace and the three functions with [`Source::Code`].
+/// Adds the namespace and the three functions with [`Source::Code`]. Each description starts with what one call
+/// answers: while the gaps of the analysis came first, no model called a function on its own in six measured runs
+/// (draht-dev/ader#22). The gaps are in the instructions, which `api("code")` prints, and all of them, with every
+/// `reason`, in `docs/code.md`.
 pub fn register(builder: &mut CatalogBuilder) {
     let symbol = json!({ "type": "string", "description": "`file:name`, e.g. `src/a.ts:parse`" });
-    let reference = json!({
-        "properties": {
-            "file": { "type": "string" },
-            "line": { "type": "number" },
-            "kind": { "enum": ["import", "call", "instantiate", "extends", "implements", "re_export"] },
-            "from": { "type": "string", "description": "the symbol containing the use, if known" }
-        },
-        "required": ["file", "line", "kind"]
-    });
-    let uncertain = json!({
-        "type": "array",
-        "items": {
-            "properties": {
-                "file": { "type": "string" },
-                "reasons": {
-                    "type": "array",
-                    "items": {
-                        "enum": [
-                            "dynamic_import",
-                            "namespace_import",
-                            "unresolved_import",
-                            "ambiguous_import",
-                            "importer_unparsed",
-                            "graph_edge",
-                            "name_mentioned",
-                            "coverage_incomplete",
-                            "unparsed_exports",
-                            "parse_error"
-                        ]
-                    }
-                },
-                "symbols": { "type": "number" }
-            },
-            "required": ["file", "reasons", "symbols"]
-        }
-    });
     let coverage = json!({
+        "description": "complete: every source file was read",
         "properties": {
             "complete": { "type": "boolean" },
             "reasons": {
                 "type": "array",
                 "items": {
-                    "properties": {
-                        "reason": { "enum": ["unreadable_files", "unindexed_files", "unreadable_directories", "shared_id"] },
-                        "files": { "type": "number" }
-                    },
+                    "properties": { "reason": { "type": "string" }, "files": { "type": "number" } },
                     "required": ["reason", "files"]
                 }
             }
@@ -227,25 +192,23 @@ pub fn register(builder: &mut CatalogBuilder) {
         "required": ["complete"]
     });
     builder.add_namespace(NamespaceInfo::new(&["code"]).description("Code-graph questions.").instructions(
-        "The graph comes from `draht-tools kg build`. Use `file:name`. Check `unreferenced` with \
-         `exec` (rg or grep) or `fs.read` before deleting. CodeError has a `hint` and a `code` \
-         (`graph_missing`, `graph_stale`, `graph_invalid`, `unknown_file`, `unknown_symbol`, `bad_symbol`, \
-         `ambiguous_symbol`, `unsupported`, `source_unreadable`, `parser_failed`, `parser_unavailable`, \
-         `config_chain_too_large`).",
+        "Not seen: path aliases, symlinked or workspace packages, package main/exports, non-literal imports, \
+         Vue/Svelte/Astro, JSDoc imports, files that Git ignores or outside allow.read. The graph comes from \
+         `draht-tools kg build`. A CodeError has a `hint` and a `code`, e.g. `graph_stale`, `unknown_file`, \
+         `unknown_symbol`, `config_chain_too_large`.",
     ));
     builder.add_tool(
         ToolEntry::new(&["code"], "exports", Source::Code)
             .description(
-                "TS/JS exports. `unreferenced` is evidence only. No reference was found. Verify with `exec` \
-                 (rg or grep) or `fs.read` before deleting. The scan can miss path aliases, symlinked/workspace \
-                 packages, main/exports, non-literal imports, Vue/Svelte/Astro, package or unreadable `extends`, \
-                 suffixed declarations, JSDoc, Git-ignored files and code outside allow.read. Filter with \
-                 `unreferenced` true for unreferenced or false for used. Gaps in coverage, imports or exports \
-                 can make the status `uncertain`. `skipped` counts CommonJS and other languages.",
+                "Which exports of the TypeScript and JavaScript files other files use. One call covers the whole \
+                 project, also imports under another name, over several lines and through re-exports. \
+                 `{ unreferenced: true, file: \"src\" }` lists those below src that no file imports. That is \
+                 evidence, not proof: before you delete an export, search for its name with `exec` (rg or grep) \
+                 or `fs.read`.",
             )
             .input_schema(json!({
                 "properties": {
-                    "unreferenced": { "type": "boolean" },
+                    "unreferenced": { "type": "boolean", "description": "true: only these; false: only the used ones" },
                     "file": { "type": "string", "description": "one file, or a directory" }
                 }
             }))
@@ -265,13 +228,24 @@ pub fn register(builder: &mut CatalogBuilder) {
                             "required": ["symbol", "kind", "line", "status"]
                         }
                     },
-                    "uncertain": uncertain,
-                    "coverage": coverage,
-                    "skipped": {
+                    "uncertain": {
                         "type": "array",
                         "items": {
                             "properties": {
-                                "reason": { "enum": ["language", "commonjs"] },
+                                "file": { "type": "string" },
+                                "reasons": { "type": "array", "items": { "type": "string" } },
+                                "symbols": { "type": "number" }
+                            },
+                            "required": ["file", "reasons", "symbols"]
+                        }
+                    },
+                    "coverage": coverage,
+                    "skipped": {
+                        "type": "array",
+                        "description": "CommonJS and other languages, which have no status",
+                        "items": {
+                            "properties": {
+                                "reason": { "type": "string" },
                                 "files": { "type": "number" },
                                 "examples": { "type": "array", "items": { "type": "string" } }
                             },
@@ -285,8 +259,9 @@ pub fn register(builder: &mut CatalogBuilder) {
     builder.add_tool(
         ToolEntry::new(&["code"], "references", Source::Code)
             .description(
-                "Uses of file:name through barrels. `uncertain` lists possible uses. In `incomplete`, `calls` \
-                 means the symbol has no graph node and `repeated_calls` means only one call per caller is kept.",
+                "Every use of one symbol in the whole project in one call, also through re-exports. `uncertain` \
+                 lists possible uses. `incomplete` names what the graph lacks: `calls` (none are kept for this \
+                 symbol) or `repeated_calls` (one call per caller is kept).",
             )
             .input_schema(json!({
                 "properties": { "symbol": symbol },
@@ -297,13 +272,20 @@ pub fn register(builder: &mut CatalogBuilder) {
                     "symbol": { "type": "string" },
                     "kind": { "type": "string" },
                     "line": { "type": "number" },
-                    "exported": { "type": "boolean", "description": "absent for CommonJS files and files whose exports are not all known" },
-                    "references": { "type": "array", "items": reference },
-                    "incomplete": {
+                    "exported": { "type": "boolean", "description": "absent if not known" },
+                    "references": {
                         "type": "array",
-                        "description": "why `references` may lack uses; empty when it is whole",
-                        "items": { "enum": ["repeated_calls", "calls"] }
+                        "items": {
+                            "properties": {
+                                "file": { "type": "string" },
+                                "line": { "type": "number" },
+                                "kind": { "enum": ["import", "call", "instantiate", "extends", "implements", "re_export"] },
+                                "from": { "type": "string", "description": "the symbol containing the use, if known" }
+                            },
+                            "required": ["file", "line", "kind"]
+                        }
                     },
+                    "incomplete": { "type": "array", "items": { "type": "string" } },
                     "uncertain": {
                         "type": "array",
                         "items": {
@@ -318,10 +300,7 @@ pub fn register(builder: &mut CatalogBuilder) {
     );
     builder.add_tool(
         ToolEntry::new(&["code"], "importers", Source::Code)
-            .description(
-                "Imports, re-exports and dynamic imports of one file. Coverage counts importers with an \
-                 ambiguous target under `shared_id`.",
-            )
+            .description("Every file that imports, re-exports or dynamically imports one file, in one call.")
             .input_schema(json!({
                 "properties": { "file": { "type": "string" } },
                 "required": ["file"]

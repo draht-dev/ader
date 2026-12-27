@@ -1406,18 +1406,6 @@ fn r14_a_failed_file_may_name_a_directory_the_project_or_a_stem_of_punctuation()
     assert_eq!(reasons_of(&result, "a.ts"), json!(["importer_unparsed"]), "{result}");
 }
 
-#[test]
-fn r14_the_reasons_a_result_can_give_are_in_its_schema() {
-    // A reason that the code gives and the schema leaves out is a result the model's types call impossible.
-    let source = include_str!("../src/code/mod.rs");
-    for reason in
-        ["dynamic_import", "namespace_import", "unresolved_import", "ambiguous_import", "importer_unparsed"]
-    {
-        assert!(source.contains(&format!("\"{reason}\",")), "{reason}");
-    }
-    assert!(!source.contains("importer_unscanned"));
-}
-
 /// A failed file: `text`, then the comment that the parser cannot read.
 fn unreadable(text: &str) -> String {
     format!("{text}\n// {}\n", "(".repeat(513))

@@ -144,18 +144,33 @@ fn a_hidden_twin_does_not_give_its_edges_or_its_name_to_the_visible_file() {
 }
 
 #[test]
-fn the_guide_covers_every_declared_gap_in_coverage_and_calls() {
-    let dir = project("one-id");
-    let catalog = catalog_with_code(dir.path(), &Config::default()).unwrap();
+fn the_guide_explains_every_reason() {
     let guide = include_str!("../../../../docs/code.md");
-    let schema = catalog.get("code.references").unwrap().output_schema.as_ref().unwrap();
-    for at in [
-        "/properties/coverage/properties/reasons/items/properties/reason/enum",
-        "/properties/incomplete/items/enum",
+    let source = include_str!("../../src/code/mod.rs");
+    // The declarations only say that a reason is a string, so the guide is the one place that lists them.
+    for reason in [
+        "dynamic_import",
+        "namespace_import",
+        "unresolved_import",
+        "ambiguous_import",
+        "importer_unparsed",
+        "graph_edge",
+        "name_mentioned",
+        "coverage_incomplete",
+        "unparsed_exports",
+        "parse_error",
+        "unreadable_files",
+        "unindexed_files",
+        "unreadable_directories",
+        "shared_id",
+        "calls",
+        "repeated_calls",
     ] {
-        for reason in schema.pointer(at).unwrap().as_array().unwrap() {
-            let code = reason.as_str().unwrap();
-            assert!(guide.contains(code), "{code} is missing from the guide");
-        }
+        assert!(source.contains(&format!("\"{reason}\"")), "no answer gives {reason}");
+        assert!(
+            guide.contains(&format!("`{reason}`")) || guide.contains(&format!("\"{reason}\"")),
+            "{reason}"
+        );
     }
+    assert!(!source.contains("importer_unscanned") && !guide.contains("importer_unscanned"));
 }

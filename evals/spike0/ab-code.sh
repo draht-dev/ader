@@ -3,7 +3,8 @@
 #   ./ab-code.sh <model[:level]> [repeats=3] [budget_usd=6.00]
 #   modes ader (no code.*) and aderc (code.* over a graph that draht-tools builds in the workdir), <repeats> runs each.
 # Prints the per-mode table (pass, turns, tokens, cost) and, per aderc run, how many code.* calls the model made on
-# its own (the audit log's `function` entries; the prompt does not mention code.* beyond the declarations).
+# its own (the audit log's `function` entries; ader's prompt names code.* in the declarations and in one rule of the
+# work style, the task does not).
 # Needs ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN), the ader binary (see run.sh) and draht-tools.
 set -uo pipefail
 # Builtins only: nothing external may run before kit_enter has taken the credentials out of the environment.

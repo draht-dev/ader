@@ -2,9 +2,11 @@
 //! per config, across tasks): the tool definition and the system blocks. Nothing dynamic
 //! may be added here; see the prompt-caching rules in draht-dev/ader#6.
 
+use std::borrow::Cow;
+
 use ader_config::Config;
 use ader_llm::{SystemBlock, Tool};
-use ader_tools::SanitizedCatalog;
+use ader_tools::{SanitizedCatalog, Source};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -14,12 +16,24 @@ pub const CODEMODE: &str = include_str!("../prompts/codemode.md");
 /// Appended to the description when `hooks.hint` is on.
 pub const HINT: &str = include_str!("../prompts/codemode-hint.md");
 pub const SYSTEM: &str = include_str!("../prompts/system.md");
+/// One more rule in the work style of [`SYSTEM`] when the project has a code graph.
+pub const CODE_GRAPH: &str = include_str!("../prompts/code-graph.md");
+/// The rule that [`CODE_GRAPH`] comes before.
+const AFTER_CODE_GRAPH: &str = "- Make the smallest change";
 
 pub fn tool_description(hint: bool) -> String {
     if hint {
         format!("{CODEMODE}{HINT}")
     } else {
         CODEMODE.to_owned()
+    }
+}
+
+fn system(catalog: &SanitizedCatalog) -> Cow<'static, str> {
+    if catalog.entries().iter().any(|entry| entry.source == Source::Code) {
+        SYSTEM.replacen(AFTER_CODE_GRAPH, &format!("{CODE_GRAPH}{AFTER_CODE_GRAPH}"), 1).into()
+    } else {
+        SYSTEM.into()
     }
 }
 
@@ -65,7 +79,7 @@ impl Prefix {
         };
         let types = catalog.declarations(config.budget.declaration_tokens);
         let system = vec![
-            SystemBlock { text: format!("{SYSTEM}\n{types}"), cache: true },
+            SystemBlock { text: format!("{}\n{types}", system(catalog)), cache: true },
             SystemBlock { text: config.prompt_section() + project, cache: true },
         ];
         let hash = hash(&tool, &system);
