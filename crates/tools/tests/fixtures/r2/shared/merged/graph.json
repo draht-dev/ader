@@ -1,0 +1,120 @@
+{
+ "directed": true,
+ "multigraph": false,
+ "graph": {
+  "generated_by": "draht-tools kg build",
+  "schema": "graphify-node-link",
+  "communities": [
+   {
+    "id": 0,
+    "name": "c_d()",
+    "size": 4,
+    "cohesion": 0.6667
+   }
+  ]
+ },
+ "nodes": [
+  {
+   "id": "a_b",
+   "label": "b.ts",
+   "file_type": "code",
+   "source_file": "a/b.ts",
+   "source_location": "L1",
+   "terms": "export:1 function:1 return:1",
+   "tokens": 3,
+   "community": 0,
+   "community_name": "c_d()",
+   "norm_label": "b ts"
+  },
+  {
+   "id": "a_b_c",
+   "label": "b_c.ts",
+   "file_type": "code",
+   "source_file": "a/b_c.ts",
+   "source_location": "L1",
+   "terms": "export:1 function:1 return:1",
+   "tokens": 3,
+   "community": 0,
+   "community_name": "c_d()",
+   "norm_label": "b c ts"
+  },
+  {
+   "id": "a_b_c_d",
+   "label": "c_d()",
+   "file_type": "code",
+   "source_file": "a/b.ts",
+   "source_location": "L1",
+   "community": 0,
+   "community_name": "c_d()",
+   "norm_label": "c d"
+  },
+  {
+   "id": "client",
+   "label": "client.ts",
+   "file_type": "code",
+   "source_file": "client.ts",
+   "source_location": "L1",
+   "terms": "from:1 import:1",
+   "tokens": 2,
+   "community": 0,
+   "community_name": "c_d()",
+   "norm_label": "client ts"
+  }
+ ],
+ "edges": [
+  {
+   "source": "a_b",
+   "target": "a_b_c_d",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "a/b.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "a_b_c",
+   "target": "a_b_c_d",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "a/b_c.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "client",
+   "target": "a_b_c",
+   "relation": "imports_from",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "client.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "client",
+   "target": "a_b_c_d",
+   "relation": "calls",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "call",
+   "source_file": "client.ts",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "client",
+   "target": "a_b_c_d",
+   "relation": "imports",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "client.ts",
+   "source_location": "L1",
+   "weight": 1
+  }
+ ],
+ "hyperedges": []
+}

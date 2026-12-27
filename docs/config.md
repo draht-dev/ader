@@ -60,6 +60,7 @@ stricter: `allow.net` and `sandbox.bwrap_path` cannot be opened by a project at 
 | `model.use` | free | any model as `provider/model`, or a role: a name without a slash, whose chain of models is read from the project's `.draht/router.json` ([router.md](router.md)). Not a security setting; ader's provider check still applies, and keys and base URLs come from the environment |
 | `model.effort` | free | any level |
 | `hooks.hint` | free | either (it only changes the prompt text) |
+| `code.graph` | free | name another graph file; the project value wins over the global one. It names a file, not a permission: reading it is checked against the layered `allow.read` |
 
 The effective value of a field both files set is the project's, which is known to be at least as
 strict as the global one (`hooks.deny` is the exception: the global patterns, then the project's). For lists this is the intersection in effect: the project list is a

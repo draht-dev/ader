@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use crate::audit::{now_rfc3339, recorded, sanitize_args, AuditEntry, AuditLog, Outcome};
 use crate::redact::Redactor;
 use crate::state::TaskSpills;
+use crate::{Violation, ViolationKind};
 
 /// A string field of a result that `truncate` may cut.
 #[derive(Debug, Clone, Copy)]
@@ -43,6 +44,9 @@ pub struct Call<'a> {
 pub struct Prepared<'a> {
     pub log_args: Value,
     pub truncate: &'a [TruncateField<'a>],
+    /// For a result that must not be cut (a list whose parts would silently go missing): the hint of
+    /// the violation raised when the redacted, serialized result is over `hooks.truncate_kb`.
+    pub refuse_over_limit: Option<&'a str>,
 }
 
 /// Longest `field` and `prefix` of a [`TruncateField`] that is accepted.
@@ -183,7 +187,9 @@ impl Pipeline {
         budget: impl FnOnce(&P) -> Result<(), HostError>,
         body: impl FnOnce(P) -> Result<Value, HostError>,
     ) -> Result<Value, HostError> {
-        let prepare = || Ok(Prepared { log_args: call.log_args.clone(), truncate: call.truncate });
+        let prepare = || {
+            Ok(Prepared { log_args: call.log_args.clone(), truncate: call.truncate, refuse_over_limit: None })
+        };
         // The function is the host's own: the metadata it already put in the result is its own.
         self.run_inner(
             call.function,
@@ -259,9 +265,13 @@ impl Pipeline {
             Ok(mut value) => {
                 self.redactor.redact_value(&mut value);
                 let truncate = prepared.as_ref().map_or(&[][..], |p| p.truncate);
+                let refuse = prepared.as_ref().and_then(|p| p.refuse_over_limit);
                 // Redacting a large result takes time: a result is not returned as a success
                 // after the deadline or a cancel, whichever step it was reached in.
-                match self.truncate(&mut value, truncate, stop, host_made) {
+                match refuse
+                    .map_or(Ok(()), |hint| self.refuse_oversized(function, &value, hint))
+                    .and_then(|()| self.truncate(&mut value, truncate, stop, host_made))
+                {
                     Ok(()) if stop() => Err(self.redact_error(stopped())),
                     Ok(()) => Ok(value),
                     Err(err) => Err(self.redact_error(err)),
@@ -278,6 +288,27 @@ impl Pipeline {
     /// number of its own. `args` are sanitized like those of a call.
     pub fn record(&self, function: &str, args: Value, outcome: &Result<Value, HostError>, started: Instant) {
         self.log_call(self.next_seq(), function, args, outcome, started);
+    }
+
+    /// The size is that of the final result: redaction can make it longer than what the function built.
+    fn refuse_oversized(&self, function: &str, value: &Value, hint: &str) -> Result<(), HostError> {
+        let size = serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len());
+        if size <= self.truncate_bytes {
+            return Ok(());
+        }
+        let kb = (self.truncate_bytes / 1024) as u64;
+        Err(Violation {
+            kind: ViolationKind::Budget,
+            rule: "hooks.truncate_kb".into(),
+            limit: Some(kb),
+            used: Some(size.div_ceil(1024) as u64),
+            message: format!(
+                "the result of `{}` is {size} bytes, over the limit of {kb} KB, and it is never cut",
+                self.safe(function)
+            ),
+            hint: hint.into(),
+        }
+        .into())
     }
 
     fn safe<'a>(&self, text: &'a str) -> Cow<'a, str> {

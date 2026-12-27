@@ -44,6 +44,9 @@ fn main() -> ExitCode {
     if let Some(code) = ader_sandbox::dispatch(std::env::args_os()) {
         return code;
     }
+    if let Some(code) = ader_tools::code_parse_dispatch(std::env::args_os()) {
+        return code;
+    }
     // Nothing but argument parsing happens before this match, so `--version` and `--help`
     // never touch config, TLS, the script engine or the credential handover (they print ader's own
     // static text and would otherwise wait for the launcher to close its end of the pipe). The
@@ -170,6 +173,10 @@ fn run(options: Options) -> ExitCode {
     let agent = match route::agent(mode, &mut config, &root) {
         Ok(agent) => agent,
         Err(code) => return code,
+    };
+    let agent = match agent.with_code_graph(&root, &config) {
+        Ok(agent) => agent,
+        Err(e) => return fail(mode, format!("cannot register the code graph: {e}")),
     };
 
     let (project, notices) = match ProjectContext::load(&root, &config) {

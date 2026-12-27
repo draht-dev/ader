@@ -1,0 +1,53 @@
+{
+ "directed": true,
+ "multigraph": false,
+ "graph": {
+  "generated_by": "draht-tools kg build",
+  "schema": "graphify-node-link",
+  "communities": [
+   {
+    "id": 0,
+    "name": "api.ts",
+    "size": 2,
+    "cohesion": 1
+   }
+  ]
+ },
+ "nodes": [
+  {
+   "id": "src_api",
+   "label": "api.ts",
+   "file_type": "code",
+   "source_file": "src/api.ts",
+   "source_location": "L1",
+   "terms": "api:1 export:1 function:1 return:1 unused:1",
+   "tokens": 5,
+   "community": 0,
+   "community_name": "api.ts",
+   "norm_label": "api ts"
+  },
+  {
+   "id": "src_api_unusedapi",
+   "label": "unusedApi()",
+   "file_type": "code",
+   "source_file": "src/api.ts",
+   "source_location": "L1",
+   "community": 0,
+   "community_name": "api.ts",
+   "norm_label": "unusedapi"
+  }
+ ],
+ "edges": [
+  {
+   "source": "src_api",
+   "target": "src_api_unusedapi",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "src/api.ts",
+   "source_location": "L1",
+   "weight": 1
+  }
+ ],
+ "hyperedges": []
+}

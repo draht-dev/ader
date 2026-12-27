@@ -1,0 +1,9 @@
+export function DUMMYKEYDUMMYKEYDUMMYKEY1() { return 1 }
+export function DUMMYKEYDUMMYKEYDUMMYKEY2() { return 1 }
+export function DUMMYKEYDUMMYKEYDUMMYKEY3() { return 1 }
+export function DUMMYKEYDUMMYKEYDUMMYKEY4() { return 1 }
+export function DUMMYKEYDUMMYKEYDUMMYKEY5() { return 1 }
+export function DUMMYKEYDUMMYKEYDUMMYKEY6() { return 1 }
+export function DUMMYKEYDUMMYKEYDUMMYKEY7() { return 1 }
+export function DUMMYKEYDUMMYKEYDUMMYKEY8() { return 1 }
+export function padpadpadpad1() { return 1 }

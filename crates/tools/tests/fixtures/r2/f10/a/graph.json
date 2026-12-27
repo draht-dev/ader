@@ -1,0 +1,143 @@
+{
+ "directed": true,
+ "multigraph": false,
+ "graph": {
+  "generated_by": "draht-tools kg build",
+  "schema": "graphify-node-link",
+  "communities": [
+   {
+    "id": 0,
+    "name": "b1.ts",
+    "size": 6,
+    "cohesion": 0.3333
+   }
+  ]
+ },
+ "nodes": [
+  {
+   "id": "b1",
+   "label": "b1.ts",
+   "file_type": "code",
+   "source_file": "b1.ts",
+   "source_location": "L1",
+   "terms": "lib:1 default:1 from:1 export:1",
+   "tokens": 4,
+   "community": 0,
+   "community_name": "b1.ts",
+   "norm_label": "b1 ts"
+  },
+  {
+   "id": "b2",
+   "label": "b2.ts",
+   "file_type": "code",
+   "source_file": "b2.ts",
+   "source_location": "L1",
+   "terms": "default:1 from:1 export:1",
+   "tokens": 3,
+   "community": 0,
+   "community_name": "b1.ts",
+   "norm_label": "b2 ts"
+  },
+  {
+   "id": "final",
+   "label": "final.ts",
+   "file_type": "code",
+   "source_file": "final.ts",
+   "source_location": "L1",
+   "terms": "make:2 const:1 got:1 import:1 from:1 export:1",
+   "tokens": 7,
+   "community": 0,
+   "community_name": "b1.ts",
+   "norm_label": "final ts"
+  },
+  {
+   "id": "final_got",
+   "label": "got",
+   "file_type": "code",
+   "source_file": "final.ts",
+   "source_location": "L2",
+   "type": "const",
+   "community": 0,
+   "community_name": "b1.ts",
+   "norm_label": "got"
+  },
+  {
+   "id": "lib",
+   "label": "lib.ts",
+   "file_type": "code",
+   "source_file": "lib.ts",
+   "source_location": "L1",
+   "terms": "function:1 return:1 make:1 default:1 export:1",
+   "tokens": 5,
+   "community": 0,
+   "community_name": "b1.ts",
+   "norm_label": "lib ts"
+  },
+  {
+   "id": "lib_make",
+   "label": "make()",
+   "file_type": "code",
+   "source_file": "lib.ts",
+   "source_location": "L1",
+   "community": 0,
+   "community_name": "b1.ts",
+   "norm_label": "make"
+  }
+ ],
+ "edges": [
+  {
+   "source": "b1",
+   "target": "lib",
+   "relation": "re_exports",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "b1.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "b2",
+   "target": "b1",
+   "relation": "re_exports",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "b2.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "final",
+   "target": "b2",
+   "relation": "imports_from",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "final.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "final",
+   "target": "final_got",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "final.ts",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "lib",
+   "target": "lib_make",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "lib.ts",
+   "source_location": "L1",
+   "weight": 1
+  }
+ ],
+ "hyperedges": []
+}

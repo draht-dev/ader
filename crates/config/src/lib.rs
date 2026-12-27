@@ -29,7 +29,7 @@ const FILE_NAME: &str = "ader.toml";
 /// Larger files are refused before they are parsed.
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
-const SECTIONS: &[&str] = &["model", "allow", "budget", "hooks", "sandbox"];
+const SECTIONS: &[&str] = &["model", "allow", "budget", "hooks", "code", "sandbox"];
 const MODEL_KEYS: &[&str] = &["use", "effort", "max_tokens"];
 const ALLOW_KEYS: &[&str] = &["read", "write", "exec", "net"];
 const BUDGET_KEYS: &[&str] = &[
@@ -43,6 +43,7 @@ const BUDGET_KEYS: &[&str] = &[
     "task_min",
 ];
 const HOOKS_KEYS: &[&str] = &["log", "truncate_kb", "hint", "deny"];
+const CODE_KEYS: &[&str] = &["graph"];
 const SANDBOX_KEYS: &[&str] = &["backend", "bwrap_path"];
 /// Valid values of `sandbox.backend`.
 pub const SANDBOX_BACKENDS: [&str; 4] = ["auto", "landlock", "bwrap", "off"];
@@ -97,6 +98,7 @@ pub struct Config {
     pub allow: Allow,
     pub budget: Budget,
     pub hooks: Hooks,
+    pub code: Code,
     pub sandbox: Sandbox,
     /// Set when a project file was layered over a global one that limits paths. The path check
     /// of the merge is lexical; whoever resolves paths (symlinks) must check the resolved
@@ -178,6 +180,14 @@ pub struct Hooks {
     pub deny: Vec<DenyRule>,
 }
 
+/// The code graph behind `tools.code.*` (draht-dev/ader#22).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Code {
+    /// Project-relative path of the `graph.json` that `draht-tools kg build` writes. `None`: the
+    /// default, `.planning/codebase/graph.json`. `code.*` exists only when that file does.
+    pub graph: Option<String>,
+}
+
 /// OS sandbox for programs started by `exec` (draht-dev/ader#13).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sandbox {
@@ -213,13 +223,14 @@ impl Default for Config {
                 max_file_kb: 1024,
                 script_s: 60,
                 tokens: 200_000,
-                declaration_tokens: 1200,
+                declaration_tokens: 2000,
                 read_mb: task_budget::READ_MB,
                 write_mb: task_budget::WRITE_MB,
                 exec_max: task_budget::EXEC_MAX,
                 task_time: None,
             },
             hooks: Hooks { log: true, truncate_kb: 256, hint: true, deny: Vec::new() },
+            code: Code::default(),
             sandbox: Sandbox { backend: SandboxBackend::Auto, bwrap_path: None },
             floor: None,
             global_file: None,
@@ -412,6 +423,7 @@ impl Layer {
                 "model" => src.model(table, &mut config.model)?,
                 "allow" => src.allow(table, &mut config.allow)?,
                 "budget" => src.budget(table, &mut config.budget)?,
+                "code" => src.code(table, &mut config.code)?,
                 "sandbox" => src.sandbox(table, &mut config.sandbox)?,
                 _ => src.hooks(table, &mut config.hooks)?,
             }
@@ -438,6 +450,7 @@ fn valid_keys(section: &str) -> &'static [&'static str] {
         "model" => MODEL_KEYS,
         "allow" => ALLOW_KEYS,
         "budget" => BUDGET_KEYS,
+        "code" => CODE_KEYS,
         "sandbox" => SANDBOX_KEYS,
         _ => HOOKS_KEYS,
     }
@@ -559,6 +572,22 @@ impl Source<'_> {
                 })?;
         }
         self.task_budgets(table, out)
+    }
+
+    fn code(&self, table: &dyn TableLike, out: &mut Code) -> Result<(), ConfigError> {
+        if let Some(item) = table.get("graph") {
+            let raw = self.string(item, "code.graph")?;
+            let normalized = self.relative_path(&raw, item.span(), "code.graph")?;
+            if normalized == "." {
+                return Err(self.error(
+                    item.span(),
+                    Some("code.graph"),
+                    "must name a file, not the project root",
+                ));
+            }
+            out.graph = Some(normalized);
+        }
+        Ok(())
     }
 
     fn hooks(&self, table: &dyn TableLike, out: &mut Hooks) -> Result<(), ConfigError> {
@@ -717,13 +746,6 @@ impl Source<'_> {
         let mut out = Vec::with_capacity(raw.len());
         for (i, entry) in raw.iter().enumerate() {
             let span = array.and_then(|a| a.get(i)).and_then(|v| v.span());
-            if entry.trim().is_empty() || entry.contains(['\\', '\0']) {
-                return Err(self.error(
-                    span,
-                    Some(field),
-                    format!("path {entry:?} must not be blank or contain \"\\\" or NUL"),
-                ));
-            }
             // Only the star: `[id]` and `(group)` are common folder names.
             if entry.contains('*') {
                 return Err(self.error(
@@ -732,30 +754,46 @@ impl Source<'_> {
                     format!("`{field}` takes paths, not patterns; `.` is the whole project"),
                 ));
             }
-            let mut parts = Vec::new();
-            for component in Path::new(entry).components() {
-                match component {
-                    Component::Normal(p) => parts.push(p.to_string_lossy().into_owned()),
-                    Component::CurDir => {}
-                    Component::ParentDir => {
-                        return Err(self.error(
-                            span,
-                            Some(field),
-                            format!("path {entry:?} must not contain \"..\""),
-                        ));
-                    }
-                    Component::RootDir | Component::Prefix(_) => {
-                        return Err(self.error(
-                            span,
-                            Some(field),
-                            format!("path {entry:?} must be relative to the project root"),
-                        ));
-                    }
-                }
-            }
-            out.push(if parts.is_empty() { ".".to_string() } else { parts.join("/") });
+            out.push(self.relative_path(entry, span, field)?);
         }
         Ok(out)
+    }
+
+    fn relative_path(
+        &self,
+        entry: &str,
+        span: Option<Range<usize>>,
+        field: &str,
+    ) -> Result<String, ConfigError> {
+        if entry.trim().is_empty() || entry.contains(['\\', '\0']) {
+            return Err(self.error(
+                span,
+                Some(field),
+                format!("path {entry:?} must not be blank or contain \"\\\" or NUL"),
+            ));
+        }
+        let mut parts = Vec::new();
+        for component in Path::new(entry).components() {
+            match component {
+                Component::Normal(p) => parts.push(p.to_string_lossy().into_owned()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    return Err(self.error(
+                        span,
+                        Some(field),
+                        format!("path {entry:?} must not contain \"..\""),
+                    ));
+                }
+                Component::RootDir | Component::Prefix(_) => {
+                    return Err(self.error(
+                        span,
+                        Some(field),
+                        format!("path {entry:?} must be relative to the project root"),
+                    ));
+                }
+            }
+        }
+        Ok(if parts.is_empty() { ".".to_string() } else { parts.join("/") })
     }
 }
 

@@ -197,11 +197,13 @@ const CASES: &[Case] = &[
     },
 ];
 
-/// Fields a project may change freely: a model choice and a prompt hint are no security setting.
+/// Fields a project may change freely: a model choice and a prompt hint are no security setting,
+/// and `code.graph` names a file whose read is checked against the layered `allow.read`.
 const FREE: &[(&str, &str, &str)] = &[
     ("model.use", "[model]\nuse = \"anthropic/a\"\n", "[model]\nuse = \"anthropic/b\"\n"),
     ("model.effort", "[model]\neffort = \"low\"\n", "[model]\neffort = \"max\"\n"),
     ("hooks.hint", "[hooks]\nhint = true\n", "[hooks]\nhint = false\n"),
+    ("code.graph", "[code]\ngraph = \"global.json\"\n", "[code]\ngraph = \"project.json\"\n"),
 ];
 
 /// Keys no project file may set; they have their own tests below.
@@ -241,6 +243,7 @@ fn model_choice_and_hint_are_free() {
         let only_project = Config::parse(project, Path::new("ader.toml")).unwrap();
         assert_eq!(both.model, only_project.model, "{field}");
         assert_eq!(both.hooks.hint, only_project.hooks.hint, "{field}");
+        assert_eq!(both.code, only_project.code, "{field}");
     }
 }
 
@@ -613,4 +616,19 @@ fn a_dot_dot_after_a_plainly_absent_component_is_no_global_file() {
     fs::write(root.join("store/ader.toml"), "[budget]\ntokens = 555\n").unwrap();
     let config = lookup_in(&root, "missing/../store/ader.toml").unwrap();
     assert_eq!(config.budget.tokens, Config::default().budget.tokens);
+}
+
+#[test]
+fn code_graph_of_the_project_wins_and_either_file_alone_is_kept() {
+    let graph = |global: &str, project: &str| load(global, project).unwrap().code.graph;
+    assert_eq!(
+        graph("[code]\ngraph = \"g.json\"\n", "[code]\ngraph = \"p.json\"\n").as_deref(),
+        Some("p.json")
+    );
+    assert_eq!(graph("[code]\ngraph = \"g.json\"\n", "").as_deref(), Some("g.json"));
+    assert_eq!(graph("", "[code]\ngraph = \"p.json\"\n").as_deref(), Some("p.json"));
+    assert_eq!(
+        graph("[code]\ngraph = \"g.json\"\n", "[model]\nuse = \"anthropic/x\"\n").as_deref(),
+        Some("g.json")
+    );
 }

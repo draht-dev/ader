@@ -198,6 +198,37 @@ fn extra(reverse_order: bool, permute_keys: bool) -> ToolCatalog {
 }
 
 #[test]
+fn what_is_declared_of_the_built_in_tools_does_not_depend_on_other_sources() {
+    let declared = |catalog: &ToolCatalog, budget: usize| -> Vec<String> {
+        let text = catalog.declarations(budget);
+        let shown = |entry: &&ToolEntry| match entry.namespace_id() {
+            "" => text.contains(&format!("\n  {}(args", entry.member())),
+            _ => text.contains(&format!("\n    {}(args", entry.member())),
+        };
+        catalog
+            .entries()
+            .iter()
+            .filter(|e| e.source == Source::Builtin)
+            .filter(shown)
+            .map(|e| e.id().to_owned())
+            .collect()
+    };
+    // Shorter and longer than the built-in ones, in a namespace before `fs` and in one after it.
+    let long = "Long ".repeat(150);
+    let others = build(vec![
+        tool(&["code"], "short"),
+        tool(&["code"], "long").description(&long),
+        tool(&["mcp", "docs"], "search"),
+        tool(&["mcp", "docs"], "lookup").description(&long),
+    ]);
+    let alone = build(Vec::new());
+    for budget in (0..=2_500).step_by(20) {
+        assert_eq!(declared(&others, budget), declared(&alone, budget), "budget {budget}");
+    }
+    assert_eq!(declared(&others, 2_500).len(), 6);
+}
+
+#[test]
 fn declarations_do_not_depend_on_registration_order_or_schema_key_order() {
     let reference = extra(false, false);
     // The permuted schemas are written in another key order.

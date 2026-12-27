@@ -156,6 +156,11 @@ pub(crate) fn narrow(
     }
     // A union cannot loosen anything, so there is nothing to refuse.
     out.hooks.deny = crate::deny::union(&global.config.hooks.deny, &project.config.hooks.deny);
+    // Names a file, not a permission: the read itself is checked against the layered `allow.read`,
+    // so there is nothing to narrow and the project's choice wins.
+    if let Some(v) = m.pick("code.graph", |c| &c.code.graph, |_, _| None)? {
+        out.code.graph = v;
+    }
     if let Some(v) = m.pick("sandbox.backend", |c| &c.sandbox.backend, backend_not_weaker)? {
         out.sandbox.backend = v;
     }

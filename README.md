@@ -6,7 +6,7 @@ in QuickJS. A script can read several files, compare them and return just the
 relevant lines in one turn. Rust checks each file operation and command against
 your `ader.toml` rules.
 
-**No telemetry.** ader sends only model requests. These can contain your prompt,
+**No telemetry.** ader itself sends only model requests. These can contain your prompt,
 source code and command output. Choose a provider you trust with that data.
 
 ## Quickstart from source
@@ -102,6 +102,11 @@ OPENAI_COMPAT_BASE_URL=http://127.0.0.1:8080/v1 \
 See [provider behavior](docs/providers.md) for request formats, caching, usage,
 costs and the checks before tool calls run.
 
+`model.use` and `--model` also take a role such as `implement`: a chain of models
+from `.draht/router.json`. If the first gives no answer, the next one takes over.
+Every request, with or without a role, is logged with its cost in `.ader/costs.jsonl`.
+See [roles, fallback and the cost log](docs/router.md).
+
 ## Modes
 
 | Command | Input and output |
@@ -109,10 +114,15 @@ costs and the checks before tool calls run.
 | `ader -p "Explain this project"` | One task in `--mode text` (the default). Prints the final answer on stdout. Use `-p -` to read the task from stdin. |
 | `ader --mode json -p "Explain this project"` | One task. Streams JSON Lines events on stdout, including the final answer. |
 | `ader --mode rpc` | Reads JSON Lines commands on stdin and returns responses and events on stdout. Runs one independent task at a time. |
+| `ader` | On a terminal: a line mode. The prompts share one conversation, and Ctrl+C stops only the running task. See [line mode](docs/repl.md). |
 
 Progress and diagnostics go to stderr. Use `-C <dir>` to choose a project,
 `--effort` for reasoning effort and `--no-session` to skip the conversation log.
 See the [event and RPC reference](docs/events.md) for schemas and exit codes.
+
+`AGENTS.md` in the project root and the project's skills (`.agents/skills`,
+`.draht/skills`) are part of the prompt in every mode. See
+[AGENTS.md and skills](docs/repl.md#agentsmd).
 
 ## Permissions and configuration
 
@@ -127,6 +137,9 @@ its `ader.toml` and set your own limits in the global file (usually
 - [Budgets and deny patterns](docs/budgets.md) limit the bytes read and written, the
   programs started and the time of a task, and refuse paths and commands by pattern.
   Exit code 3 means that the token or time budget is used up.
+- [Network access](docs/network.md): with the sandbox on, scripts and the programs they
+  run have no network by default. `[allow] net` in the global file lists the hosts that
+  `tools.net.fetch` and, through a local proxy, programs may reach.
 - [Security model](docs/security.md) explains what the model can see, where data
   stays on disk and how to restrict access.
 - [Linux sandbox](docs/sandbox.md) covers bubblewrap, Landlock and seccomp. On macOS
@@ -138,7 +151,11 @@ a repository elsewhere in the project or the allowed roots names them.
 ## Inside codemode
 
 The built-in host functions are `tools.fs.read`, `tools.fs.list`, `tools.fs.write`,
-`tools.fs.rename`, `tools.fs.remove` and `tools.exec`. Scripts can call `api()` to list
+`tools.fs.rename`, `tools.fs.remove` and `tools.exec`. `tools.net.fetch` exists when
+`allow.net` lists a host. In a project with a code graph from `draht-tools kg build`,
+`tools.code.exports`, `tools.code.references` and `tools.code.importers` answer which
+exports nothing uses, where a symbol is used and which files import a file
+([code graph](docs/code.md)). Scripts can call `api()` to list
 names, `await api("fs.read", "exec")` for signatures or
 `await api({ query: "list files" })` to search. Looking up a function grants no
 permissions. The tool declarations and system prompt stay stable during a task so

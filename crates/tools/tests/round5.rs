@@ -271,11 +271,16 @@ fn prefix_selection_still_rotates_among_namespaces() {
     let tools: Vec<_> =
         ["a", "b", "c"].iter().flat_map(|ns| (0..5).map(move |i| tool(&[ns], &format!("t{i}")))).collect();
     let catalog = plain(tools);
-    let text = catalog.declarations(120);
-    // With room for a few declarations, each namespace gets one before any gets a second.
-    for ns in ["a", "b", "c"] {
-        assert!(text.contains(&format!("{ns}: {{")), "{text}");
-    }
+    let shown = |budget: usize| {
+        let text = catalog.declarations(budget);
+        ["a", "b", "c"].map(|ns| {
+            let body = text.split_once(&format!("\n  {ns}: {{\n")).map_or("", |(_, rest)| rest);
+            body.split("\n  };").next().unwrap_or("").matches("(args").count()
+        })
+    };
+    // As soon as there is room for one declaration in each, none has two.
+    let first = (0..2_000).map(shown).find(|counts| counts.iter().all(|n| *n > 0)).unwrap();
+    assert_eq!(first, [1, 1, 1]);
 }
 
 // 6. Index signatures.

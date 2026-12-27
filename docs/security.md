@@ -7,9 +7,12 @@ Review changes before running them outside ader.
 
 ## Before opening an unfamiliar project
 
-Without configuration, tools can read and write the project and cannot run programs.
-A project can change those defaults, including setting `sandbox.backend = "off"`.
-Read the project's `ader.toml` first. Put restrictions you need to keep in your
+Without configuration, tools can read and write the project and cannot run programs
+or use the network. A project can change those defaults, including setting
+`sandbox.backend = "off"`, but only your global file can list hosts for the network.
+Read the project's `ader.toml` first. Its `AGENTS.md` and skills become part of the
+prompt: they [cannot change a setting](repl.md#what-project-text-can-do), but they can
+tell the model what to do. Put restrictions you need to keep in your
 [global file](config.md), outside the checkout. For example, to allow inspection of
 a project while blocking tool writes and commands, set these global rules.
 
@@ -28,7 +31,8 @@ log = true
 
 Narrow `read` further if the project contains private files. Check where symlinks
 lead. If a project tries to widen a global rule, ader reports both settings and exits
-before a model call. A project can choose a different provider and model. Use
+before a model call. A project can choose a different provider and model, also through
+the roles in its [`.draht/router.json`](router.md#drahtrouterjson). Use
 `--model provider/id` to pin the destination and check your environment's base URLs
 and proxies. The [reference](reference.md) lists the available settings.
 
@@ -60,6 +64,11 @@ that refused the call. Earlier writes can persist even if a later call fails.
   names a link can grant access outside the checkout. When both layers set paths,
   the project must fit the global roots by name and after resolution. Removing or
   renaming a symlink acts on the link.
+- `hooks.deny` refuses paths and commands by pattern even where these lists allow them.
+  It stops mistakes. It does not confine programs. See [deny patterns](budgets.md#deny-patterns).
+- `allow.net` lists the hosts that `net.fetch` and, through ader's proxy, programs may
+  reach. Without an entry there is no `net.fetch`. A listed host is trusted with
+  whatever a script sends to it. See [network access](network.md).
 - `allow.exec` names programs that `tools.exec` may start directly. The host resolves
   bare names on a search path excluding empty, relative and project entries. It
   passes arguments directly, without a shell. An allowed interpreter, build tool
@@ -75,8 +84,9 @@ binary. On systems without a backend, including macOS, the file tools still work
 Confined programs get a cleaned environment, private home and temporary space.
 They can read the allowed paths and the system files, libraries and search-path
 directories needed to run programs. They can write to allowed paths subject to
-protection, scratch space and certain devices. Network access is blocked for
-confined programs. This does not block ader's own model requests.
+protection, scratch space and certain devices. Confined programs have no network,
+except through ader's proxy to the hosts in `allow.net`, which needs bubblewrap. This
+does not block ader's own model requests.
 
 **`off` runs commands with your user account's access.** ader warns when such a
 task can run programs. It still filters private environment variables. A program
@@ -157,6 +167,8 @@ Files inside readable roots can be read by tools.
 | --- | --- |
 | `.ader/sessions/*.jsonl` | One conversation per task, including prompts, responses, tool output and usage. Can contain source text. Use `--no-session` to disable. |
 | `.ader/audit.jsonl` | Host calls with compact arguments, outcome, rule, size and timing. File contents are omitted but paths and arguments can be sensitive. Enabled by `hooks.log`. The 8 MiB cap ends logging with a `log_full` record. |
+| `.ader/costs.jsonl` | One line per model request with model, tokens and cost, without any text of the task. Written unless `--no-session` is set. See [cost log](router.md#cost-log). |
+| `.ader/code-seen.json` | Names, hashes and times of the sources that `tools.code.*` read. Only in projects with a [code graph](code.md). |
 | `.ader/tmp/` | Temporary output too large to return inline and staging work files. Scripts can read regular, single-link spill files even with restricted `allow.read`. Task output cleanup can leave files after a crash or a reported cleanup failure. |
 
 Session and audit logging are best effort. A warning about a failed log does not

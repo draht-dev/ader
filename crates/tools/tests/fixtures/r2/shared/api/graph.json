@@ -1,0 +1,163 @@
+{
+ "directed": true,
+ "multigraph": false,
+ "graph": {
+  "generated_by": "draht-tools kg build",
+  "schema": "graphify-node-link",
+  "communities": [
+   {
+    "id": 0,
+    "name": "users()",
+    "size": 5,
+    "cohesion": 0.6
+   }
+  ]
+ },
+ "nodes": [
+  {
+   "id": "package",
+   "label": "package.ts",
+   "file_type": "code",
+   "source_file": "package.ts",
+   "source_location": "L1",
+   "terms": "localpkg:1 list:2 from:1 import:1",
+   "tokens": 5,
+   "community": 0,
+   "community_name": "users()",
+   "norm_label": "package ts"
+  },
+  {
+   "id": "relative",
+   "label": "relative.ts",
+   "file_type": "code",
+   "source_file": "relative.ts",
+   "source_location": "L1",
+   "terms": "api:1 src:1 list:2 from:1 import:1 users:1",
+   "tokens": 7,
+   "community": 0,
+   "community_name": "users()",
+   "norm_label": "relative ts"
+  },
+  {
+   "id": "src_api",
+   "label": "api.ts",
+   "file_type": "code",
+   "source_file": "src/api.ts",
+   "source_location": "L1",
+   "terms": "export:1 function:1 return:1 users:1",
+   "tokens": 4,
+   "community": 0,
+   "community_name": "users()",
+   "norm_label": "api ts"
+  },
+  {
+   "id": "src_api_users",
+   "label": "users()",
+   "file_type": "code",
+   "source_file": "src/api.ts",
+   "source_location": "L1",
+   "community": 0,
+   "community_name": "users()",
+   "norm_label": "users"
+  },
+  {
+   "id": "src_api_users_list",
+   "label": "list()",
+   "file_type": "code",
+   "source_file": "src/api/users.ts",
+   "source_location": "L1",
+   "community": 0,
+   "community_name": "users()",
+   "norm_label": "list"
+  }
+ ],
+ "edges": [
+  {
+   "source": "package",
+   "target": "src_api_users",
+   "relation": "imports_from",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "package.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "package",
+   "target": "src_api_users_list",
+   "relation": "calls",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "call",
+   "source_file": "package.ts",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "package",
+   "target": "src_api_users_list",
+   "relation": "imports",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "package.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "relative",
+   "target": "src_api_users",
+   "relation": "imports_from",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "relative.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "relative",
+   "target": "src_api_users_list",
+   "relation": "calls",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "call",
+   "source_file": "relative.ts",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "relative",
+   "target": "src_api_users_list",
+   "relation": "imports",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "relative.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "src_api",
+   "target": "src_api_users",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "src/api.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "src_api_users",
+   "target": "src_api_users_list",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "src/api/users.ts",
+   "source_location": "L1",
+   "weight": 1
+  }
+ ],
+ "hyperedges": []
+}

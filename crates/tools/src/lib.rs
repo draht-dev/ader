@@ -10,6 +10,7 @@ mod args;
 #[cfg(test)]
 mod budget_tests;
 mod catalog;
+mod code;
 mod deny;
 mod discovery;
 mod exec;
@@ -66,6 +67,13 @@ pub use catalog::{
     CatalogBuilder, CatalogError, Namespace, NamespaceInfo, SanitizedCatalog, Signature, Source, ToolCatalog,
     ToolEntry, MAX_CATALOG_TEXT_BYTES, MAX_DESCRIPTION_BYTES, MAX_INSTRUCTIONS_BYTES, MAX_NAMESPACE_DEPTH,
     MAX_SCHEMA_DEPTH,
+};
+pub use code::worker::{
+    dispatch as code_parse_dispatch, dispatch_faulty as code_parse_faulty, HoldAt, ROLE as CODE_PARSE_ROLE,
+};
+pub use code::{
+    available as code_available, catalog as catalog_with_code, graph_path as code_graph_path,
+    register as register_code, CodeProvider, NameGuard, DEFAULT_GRAPH as DEFAULT_CODE_GRAPH,
 };
 pub use ranking::{rank_documents, tokenize, tool_search_text, SearchDocument};
 pub use schema::{schema_to_type, schema_work, schema_work_until};
@@ -127,6 +135,13 @@ pub trait ToolProvider: Send + Sync {
     /// String fields of the result cut at `hooks.truncate_kb`, the full text going to a file.
     /// Return `&[]` only for a tool whose result is small by construction.
     fn truncate(&self, tool: &ToolEntry) -> &'static [TruncateField<'static>];
+
+    /// For a tool whose result must be whole or refused: the hint of the `Violation` raised when the
+    /// redacted, serialized result is over `hooks.truncate_kb`. `None`: results are cut as
+    /// `truncate` says.
+    fn refuse_over_limit(&self, _tool: &ToolEntry) -> Option<&'static str> {
+        None
+    }
 
     fn call(&self, tool: &ToolEntry, args: &Value, ctx: &CallContext<'_>) -> Result<Value, HostError>;
 }
@@ -467,7 +482,7 @@ impl Host for ToolHost {
         }
         let _ = self.pipeline.run_prepared_until(
             function,
-            || Ok(Prepared { log_args: Value::Null, truncate: &[] }),
+            || Ok(Prepared { log_args: Value::Null, truncate: &[], refuse_over_limit: None }),
             || Err::<(), _>(HostError::new(reason)),
             |()| Ok(()),
             |()| Ok(Value::Null),
@@ -481,7 +496,7 @@ impl Host for ToolHost {
         let label = format!("(unregistered) {display}");
         let _ = self.pipeline.run_prepared_until(
             &label,
-            || Ok(Prepared { log_args: Value::Null, truncate: &[] }),
+            || Ok(Prepared { log_args: Value::Null, truncate: &[], refuse_over_limit: None }),
             || Err::<(), _>(HostError::new(reason)),
             |()| Ok(()),
             |()| Ok(Value::Null),
@@ -500,7 +515,7 @@ impl Host for ToolHost {
             let stop = || ctx.is_cancelled() || Instant::now() >= ctx.deadline;
             let answered = self.pipeline.run_prepared_until(
                 DISCOVERY,
-                || Ok(Prepared { log_args: Value::Null, truncate: &[] }),
+                || Ok(Prepared { log_args: Value::Null, truncate: &[], refuse_over_limit: None }),
                 || Ok(()),
                 |()| Ok(()),
                 |()| {
@@ -549,6 +564,7 @@ impl Host for ToolHost {
                 self.guard(&entry.source, function, || Prepared {
                     log_args: provider.log_args(entry, &args),
                     truncate: provider.truncate(entry),
+                    refuse_over_limit: provider.refuse_over_limit(entry),
                 })
             },
             || {

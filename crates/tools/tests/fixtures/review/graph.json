@@ -1,0 +1,1924 @@
+{
+ "directed": true,
+ "multigraph": false,
+ "graph": {
+  "generated_by": "draht-tools kg build",
+  "schema": "graphify-node-link",
+  "communities": [
+   {
+    "id": 0,
+    "name": "names.ts",
+    "size": 10,
+    "cohesion": 0.2
+   },
+   {
+    "id": 1,
+    "name": "lib.ts",
+    "size": 7,
+    "cohesion": 0.2857
+   },
+   {
+    "id": 2,
+    "name": "b.ts",
+    "size": 6,
+    "cohesion": 0.3333
+   },
+   {
+    "id": 3,
+    "name": "a.ts",
+    "size": 5,
+    "cohesion": 0.4
+   },
+   {
+    "id": 4,
+    "name": "c.ts",
+    "size": 5,
+    "cohesion": 0.4
+   },
+   {
+    "id": 5,
+    "name": "lib.ts",
+    "size": 5,
+    "cohesion": 0.4
+   },
+   {
+    "id": 6,
+    "name": "a.ts",
+    "size": 5,
+    "cohesion": 0.4
+   },
+   {
+    "id": 7,
+    "name": "cls.ts",
+    "size": 4,
+    "cohesion": 0.5
+   },
+   {
+    "id": 8,
+    "name": "def.js",
+    "size": 4,
+    "cohesion": 0.5
+   },
+   {
+    "id": 9,
+    "name": "fn.ts",
+    "size": 4,
+    "cohesion": 0.5
+   },
+   {
+    "id": 10,
+    "name": "lib.ts",
+    "size": 4,
+    "cohesion": 0.5
+   },
+   {
+    "id": 11,
+    "name": "dflt.ts",
+    "size": 4,
+    "cohesion": 0.5
+   },
+   {
+    "id": 12,
+    "name": "tpl.ts",
+    "size": 4,
+    "cohesion": 0.5
+   },
+   {
+    "id": 13,
+    "name": "caller.ts",
+    "size": 4,
+    "cohesion": 0.8333
+   },
+   {
+    "id": 14,
+    "name": "hidden.ts",
+    "size": 4,
+    "cohesion": 0.8333
+   },
+   {
+    "id": 15,
+    "name": "blk.ts",
+    "size": 3,
+    "cohesion": 0.6667
+   },
+   {
+    "id": 16,
+    "name": "a.js",
+    "size": 2,
+    "cohesion": 1
+   },
+   {
+    "id": 17,
+    "name": "b.js",
+    "size": 2,
+    "cohesion": 1
+   },
+   {
+    "id": 18,
+    "name": "lonely.ts",
+    "size": 2,
+    "cohesion": 1
+   },
+   {
+    "id": 19,
+    "name": "dflt2.ts",
+    "size": 2,
+    "cohesion": 1
+   },
+   {
+    "id": 20,
+    "name": "x.go",
+    "size": 2,
+    "cohesion": 1
+   },
+   {
+    "id": 21,
+    "name": "g.go",
+    "size": 2,
+    "cohesion": 1
+   },
+   {
+    "id": 22,
+    "name": "p.ts",
+    "size": 2,
+    "cohesion": 1
+   }
+  ]
+ },
+ "nodes": [
+  {
+   "id": "f10_a",
+   "label": "a.js",
+   "file_type": "code",
+   "source_file": "f10/a.js",
+   "source_location": "L1",
+   "terms": "twin:1 return:1 function:1 export:1",
+   "tokens": 4,
+   "community": 16,
+   "community_name": "a.js",
+   "norm_label": "a js"
+  },
+  {
+   "id": "f10_a_twin",
+   "label": "twin()",
+   "file_type": "code",
+   "source_file": "f10/a.js",
+   "source_location": "L1",
+   "community": 16,
+   "community_name": "a.js",
+   "norm_label": "twin"
+  },
+  {
+   "id": "f10_b",
+   "label": "b.js",
+   "file_type": "code",
+   "source_file": "f10/b.js",
+   "source_location": "L1",
+   "terms": "twin:1 return:1 function:1 export:1",
+   "tokens": 4,
+   "community": 17,
+   "community_name": "b.js",
+   "norm_label": "b js"
+  },
+  {
+   "id": "f10_b_twin",
+   "label": "twin()",
+   "file_type": "code",
+   "source_file": "f10/b.js",
+   "source_location": "L1",
+   "community": 17,
+   "community_name": "b.js",
+   "norm_label": "twin"
+  },
+  {
+   "id": "f11_names",
+   "label": "names.ts",
+   "file_type": "code",
+   "source_file": "f11/names.ts",
+   "source_location": "L1",
+   "terms": "dummykeydummykeydummykey:8 return:9 function:9 padpadpadpad:1 export:9",
+   "tokens": 36,
+   "community": 0,
+   "community_name": "names.ts",
+   "norm_label": "names ts"
+  },
+  {
+   "id": "f11_names_dummykeydummykeydummykey1",
+   "label": "DUMMYKEYDUMMYKEYDUMMYKEY1()",
+   "file_type": "code",
+   "source_file": "f11/names.ts",
+   "source_location": "L1",
+   "community": 0,
+   "community_name": "names.ts",
+   "norm_label": "dummykeydummykeydummykey1"
+  },
+  {
+   "id": "f11_names_dummykeydummykeydummykey2",
+   "label": "DUMMYKEYDUMMYKEYDUMMYKEY2()",
+   "file_type": "code",
+   "source_file": "f11/names.ts",
+   "source_location": "L2",
+   "community": 0,
+   "community_name": "names.ts",
+   "norm_label": "dummykeydummykeydummykey2"
+  },
+  {
+   "id": "f11_names_dummykeydummykeydummykey3",
+   "label": "DUMMYKEYDUMMYKEYDUMMYKEY3()",
+   "file_type": "code",
+   "source_file": "f11/names.ts",
+   "source_location": "L3",
+   "community": 0,
+   "community_name": "names.ts",
+   "norm_label": "dummykeydummykeydummykey3"
+  },
+  {
+   "id": "f11_names_dummykeydummykeydummykey4",
+   "label": "DUMMYKEYDUMMYKEYDUMMYKEY4()",
+   "file_type": "code",
+   "source_file": "f11/names.ts",
+   "source_location": "L4",
+   "community": 0,
+   "community_name": "names.ts",
+   "norm_label": "dummykeydummykeydummykey4"
+  },
+  {
+   "id": "f11_names_dummykeydummykeydummykey5",
+   "label": "DUMMYKEYDUMMYKEYDUMMYKEY5()",
+   "file_type": "code",
+   "source_file": "f11/names.ts",
+   "source_location": "L5",
+   "community": 0,
+   "community_name": "names.ts",
+   "norm_label": "dummykeydummykeydummykey5"
+  },
+  {
+   "id": "f11_names_dummykeydummykeydummykey6",
+   "label": "DUMMYKEYDUMMYKEYDUMMYKEY6()",
+   "file_type": "code",
+   "source_file": "f11/names.ts",
+   "source_location": "L6",
+   "community": 0,
+   "community_name": "names.ts",
+   "norm_label": "dummykeydummykeydummykey6"
+  },
+  {
+   "id": "f11_names_dummykeydummykeydummykey7",
+   "label": "DUMMYKEYDUMMYKEYDUMMYKEY7()",
+   "file_type": "code",
+   "source_file": "f11/names.ts",
+   "source_location": "L7",
+   "community": 0,
+   "community_name": "names.ts",
+   "norm_label": "dummykeydummykeydummykey7"
+  },
+  {
+   "id": "f11_names_dummykeydummykeydummykey8",
+   "label": "DUMMYKEYDUMMYKEYDUMMYKEY8()",
+   "file_type": "code",
+   "source_file": "f11/names.ts",
+   "source_location": "L8",
+   "community": 0,
+   "community_name": "names.ts",
+   "norm_label": "dummykeydummykeydummykey8"
+  },
+  {
+   "id": "f11_names_padpadpadpad1",
+   "label": "padpadpadpad1()",
+   "file_type": "code",
+   "source_file": "f11/names.ts",
+   "source_location": "L9",
+   "community": 0,
+   "community_name": "names.ts",
+   "norm_label": "padpadpadpad1"
+  },
+  {
+   "id": "f2_cls",
+   "label": "cls.ts",
+   "file_type": "code",
+   "source_file": "f2/cls.ts",
+   "source_location": "L1",
+   "terms": "class:1 widget:1 default:1 export:1",
+   "tokens": 4,
+   "community": 7,
+   "community_name": "cls.ts",
+   "norm_label": "cls ts"
+  },
+  {
+   "id": "f2_cls_widget",
+   "label": "Widget",
+   "file_type": "code",
+   "source_file": "f2/cls.ts",
+   "source_location": "L1",
+   "type": "class",
+   "community": 7,
+   "community_name": "cls.ts",
+   "norm_label": "widget"
+  },
+  {
+   "id": "f2_def",
+   "label": "def.js",
+   "file_type": "code",
+   "source_file": "f2/def.js",
+   "source_location": "L1",
+   "terms": "make:1 default:1 return:1 function:1 export:1",
+   "tokens": 5,
+   "community": 8,
+   "community_name": "def.js",
+   "norm_label": "def js"
+  },
+  {
+   "id": "f2_def_make",
+   "label": "make()",
+   "file_type": "code",
+   "source_file": "f2/def.js",
+   "source_location": "L1",
+   "community": 8,
+   "community_name": "def.js",
+   "norm_label": "make"
+  },
+  {
+   "id": "f2_fn",
+   "label": "fn.ts",
+   "file_type": "code",
+   "source_file": "f2/fn.ts",
+   "source_location": "L1",
+   "terms": "helper:2 default:1 return:1 function:1 export:1",
+   "tokens": 6,
+   "community": 9,
+   "community_name": "fn.ts",
+   "norm_label": "fn ts"
+  },
+  {
+   "id": "f2_fn_helper",
+   "label": "helper()",
+   "file_type": "code",
+   "source_file": "f2/fn.ts",
+   "source_location": "L1",
+   "community": 9,
+   "community_name": "fn.ts",
+   "norm_label": "helper"
+  },
+  {
+   "id": "f2_lonely",
+   "label": "lonely.ts",
+   "file_type": "code",
+   "source_file": "f2/lonely.ts",
+   "source_location": "L1",
+   "terms": "lonely:1 default:1 return:1 function:1 export:1",
+   "tokens": 5,
+   "community": 18,
+   "community_name": "lonely.ts",
+   "norm_label": "lonely ts"
+  },
+  {
+   "id": "f2_lonely_lonely",
+   "label": "lonely()",
+   "file_type": "code",
+   "source_file": "f2/lonely.ts",
+   "source_location": "L1",
+   "community": 18,
+   "community_name": "lonely.ts",
+   "norm_label": "lonely"
+  },
+  {
+   "id": "f2_use",
+   "label": "use.js",
+   "file_type": "code",
+   "source_file": "f2/use.js",
+   "source_location": "L1",
+   "terms": "chosen:2 values:1 def:1 import:1 const:1 from:1 export:1",
+   "tokens": 8,
+   "community": 8,
+   "community_name": "def.js",
+   "norm_label": "use js"
+  },
+  {
+   "id": "f2_use_values",
+   "label": "values",
+   "file_type": "code",
+   "source_file": "f2/use.js",
+   "source_location": "L2",
+   "type": "const",
+   "community": 8,
+   "community_name": "def.js",
+   "norm_label": "values"
+  },
+  {
+   "id": "f2_usecls",
+   "label": "useCls.ts",
+   "file_type": "code",
+   "source_file": "f2/useCls.ts",
+   "source_location": "L1",
+   "terms": "cls:1 made:1 import:1 const:1 from:1 export:1",
+   "tokens": 6,
+   "community": 7,
+   "community_name": "cls.ts",
+   "norm_label": "usecls ts"
+  },
+  {
+   "id": "f2_usecls_made",
+   "label": "made",
+   "file_type": "code",
+   "source_file": "f2/useCls.ts",
+   "source_location": "L2",
+   "type": "const",
+   "community": 7,
+   "community_name": "cls.ts",
+   "norm_label": "made"
+  },
+  {
+   "id": "f2_usefn",
+   "label": "useFn.ts",
+   "file_type": "code",
+   "source_file": "f2/useFn.ts",
+   "source_location": "L1",
+   "terms": "got:1 import:1 const:1 from:1 export:1",
+   "tokens": 5,
+   "community": 9,
+   "community_name": "fn.ts",
+   "norm_label": "usefn ts"
+  },
+  {
+   "id": "f2_usefn_got",
+   "label": "got",
+   "file_type": "code",
+   "source_file": "f2/useFn.ts",
+   "source_location": "L2",
+   "type": "const",
+   "community": 9,
+   "community_name": "fn.ts",
+   "norm_label": "got"
+  },
+  {
+   "id": "f3_barrel",
+   "label": "barrel.ts",
+   "file_type": "code",
+   "source_file": "f3/barrel.ts",
+   "source_location": "L1",
+   "terms": "lib:2 beta:1 from:2 alpha:1 export:2",
+   "tokens": 8,
+   "community": 10,
+   "community_name": "lib.ts",
+   "norm_label": "barrel ts"
+  },
+  {
+   "id": "f3_lib",
+   "label": "lib.ts",
+   "file_type": "code",
+   "source_file": "f3/lib.ts",
+   "source_location": "L1",
+   "terms": "beta:1 alpha:1 return:2 function:2 export:2",
+   "tokens": 8,
+   "community": 10,
+   "community_name": "lib.ts",
+   "norm_label": "lib ts"
+  },
+  {
+   "id": "f3_lib_alpha",
+   "label": "alpha()",
+   "file_type": "code",
+   "source_file": "f3/lib.ts",
+   "source_location": "L1",
+   "community": 10,
+   "community_name": "lib.ts",
+   "norm_label": "alpha"
+  },
+  {
+   "id": "f3_lib_beta",
+   "label": "beta()",
+   "file_type": "code",
+   "source_file": "f3/lib.ts",
+   "source_location": "L2",
+   "community": 10,
+   "community_name": "lib.ts",
+   "norm_label": "beta"
+  },
+  {
+   "id": "f4_a",
+   "label": "a.ts",
+   "file_type": "code",
+   "source_file": "f4/a.ts",
+   "source_location": "L1",
+   "terms": "one:1 two:1 return:2 function:2 export:2",
+   "tokens": 8,
+   "community": 3,
+   "community_name": "a.ts",
+   "norm_label": "a ts"
+  },
+  {
+   "id": "f4_a_one",
+   "label": "one()",
+   "file_type": "code",
+   "source_file": "f4/a.ts",
+   "source_location": "L1",
+   "community": 3,
+   "community_name": "a.ts",
+   "norm_label": "one"
+  },
+  {
+   "id": "f4_a_two",
+   "label": "two()",
+   "file_type": "code",
+   "source_file": "f4/a.ts",
+   "source_location": "L2",
+   "community": 3,
+   "community_name": "a.ts",
+   "norm_label": "two"
+  },
+  {
+   "id": "f4_b",
+   "label": "b.ts",
+   "file_type": "code",
+   "source_file": "f4/b.ts",
+   "source_location": "L1",
+   "terms": "dflt:1 one:1 two:1 return:3 function:3 default:1 export:3",
+   "tokens": 13,
+   "community": 2,
+   "community_name": "b.ts",
+   "norm_label": "b ts"
+  },
+  {
+   "id": "f4_b_dflt",
+   "label": "dflt()",
+   "file_type": "code",
+   "source_file": "f4/b.ts",
+   "source_location": "L3",
+   "community": 2,
+   "community_name": "b.ts",
+   "norm_label": "dflt"
+  },
+  {
+   "id": "f4_b_one",
+   "label": "one()",
+   "file_type": "code",
+   "source_file": "f4/b.ts",
+   "source_location": "L1",
+   "community": 2,
+   "community_name": "b.ts",
+   "norm_label": "one"
+  },
+  {
+   "id": "f4_b_two",
+   "label": "two()",
+   "file_type": "code",
+   "source_file": "f4/b.ts",
+   "source_location": "L2",
+   "community": 2,
+   "community_name": "b.ts",
+   "norm_label": "two"
+  },
+  {
+   "id": "f4_c",
+   "label": "c.ts",
+   "file_type": "code",
+   "source_file": "f4/c.ts",
+   "source_location": "L1",
+   "terms": "one:1 two:1 return:2 function:2 export:2",
+   "tokens": 8,
+   "community": 4,
+   "community_name": "c.ts",
+   "norm_label": "c ts"
+  },
+  {
+   "id": "f4_c_one",
+   "label": "one()",
+   "file_type": "code",
+   "source_file": "f4/c.ts",
+   "source_location": "L1",
+   "community": 4,
+   "community_name": "c.ts",
+   "norm_label": "one"
+  },
+  {
+   "id": "f4_c_two",
+   "label": "two()",
+   "file_type": "code",
+   "source_file": "f4/c.ts",
+   "source_location": "L2",
+   "community": 4,
+   "community_name": "c.ts",
+   "norm_label": "two"
+  },
+  {
+   "id": "f4_ua",
+   "label": "ua.ts",
+   "file_type": "code",
+   "source_file": "f4/ua.ts",
+   "source_location": "L1",
+   "terms": "all:1 import:1 const:1 from:1 export:1",
+   "tokens": 5,
+   "community": 3,
+   "community_name": "a.ts",
+   "norm_label": "ua ts"
+  },
+  {
+   "id": "f4_ua_all",
+   "label": "all",
+   "file_type": "code",
+   "source_file": "f4/ua.ts",
+   "source_location": "L3",
+   "type": "const",
+   "community": 3,
+   "community_name": "a.ts",
+   "norm_label": "all"
+  },
+  {
+   "id": "f4_ub",
+   "label": "ub.ts",
+   "file_type": "code",
+   "source_file": "f4/ub.ts",
+   "source_location": "L1",
+   "terms": "def:2 all:1 import:1 const:1 from:1 export:1",
+   "tokens": 7,
+   "community": 2,
+   "community_name": "b.ts",
+   "norm_label": "ub ts"
+  },
+  {
+   "id": "f4_ub_all",
+   "label": "all",
+   "file_type": "code",
+   "source_file": "f4/ub.ts",
+   "source_location": "L2",
+   "type": "const",
+   "community": 2,
+   "community_name": "b.ts",
+   "norm_label": "all"
+  },
+  {
+   "id": "f4_uc",
+   "label": "uc.ts",
+   "file_type": "code",
+   "source_file": "f4/uc.ts",
+   "source_location": "L1",
+   "terms": "require:1 const:2 all:1 export:1",
+   "tokens": 5,
+   "community": 4,
+   "community_name": "c.ts",
+   "norm_label": "uc ts"
+  },
+  {
+   "id": "f4_uc_all",
+   "label": "all",
+   "file_type": "code",
+   "source_file": "f4/uc.ts",
+   "source_location": "L2",
+   "type": "const",
+   "community": 4,
+   "community_name": "c.ts",
+   "norm_label": "all"
+  },
+  {
+   "id": "f5_blk",
+   "label": "blk.ts",
+   "file_type": "code",
+   "source_file": "f5/blk.ts",
+   "source_location": "L1",
+   "terms": "blk:3 private:2 keep:1 const:1 return:1 function:1 export:2",
+   "tokens": 11,
+   "community": 15,
+   "community_name": "blk.ts",
+   "norm_label": "blk ts"
+  },
+  {
+   "id": "f5_blk_keepblk",
+   "label": "keepBlk",
+   "file_type": "code",
+   "source_file": "f5/blk.ts",
+   "source_location": "L5",
+   "type": "const",
+   "community": 15,
+   "community_name": "blk.ts",
+   "norm_label": "keepblk"
+  },
+  {
+   "id": "f5_blk_privateblk",
+   "label": "privateBlk()",
+   "file_type": "code",
+   "source_file": "f5/blk.ts",
+   "source_location": "L1",
+   "community": 15,
+   "community_name": "blk.ts",
+   "norm_label": "privateblk"
+  },
+  {
+   "id": "f5_dflt",
+   "label": "dflt.ts",
+   "file_type": "code",
+   "source_file": "f5/dflt.ts",
+   "source_location": "L1",
+   "terms": "exported:1 itself:1 not:1 trailing:1 comment:1 default:1 return:1 function:1 export:1",
+   "tokens": 9,
+   "community": 11,
+   "community_name": "dflt.ts",
+   "norm_label": "dflt ts"
+  },
+  {
+   "id": "f5_dflt2",
+   "label": "dflt2.ts",
+   "file_type": "code",
+   "source_file": "f5/dflt2.ts",
+   "source_location": "L1",
+   "terms": "trailing:1 comment:1 default:1 return:1 function:1 export:1",
+   "tokens": 6,
+   "community": 19,
+   "community_name": "dflt2.ts",
+   "norm_label": "dflt2 ts"
+  },
+  {
+   "id": "f5_dflt2_g",
+   "label": "G()",
+   "file_type": "code",
+   "source_file": "f5/dflt2.ts",
+   "source_location": "L1",
+   "community": 19,
+   "community_name": "dflt2.ts",
+   "norm_label": "g"
+  },
+  {
+   "id": "f5_dflt_f",
+   "label": "F()",
+   "file_type": "code",
+   "source_file": "f5/dflt.ts",
+   "source_location": "L1",
+   "community": 11,
+   "community_name": "dflt.ts",
+   "norm_label": "f"
+  },
+  {
+   "id": "f5_lib",
+   "label": "lib.ts",
+   "file_type": "code",
+   "source_file": "f5/lib.ts",
+   "source_location": "L1",
+   "terms": "gamma:1 beta:1 return:3 function:3 alpha:1 export:3",
+   "tokens": 12,
+   "community": 5,
+   "community_name": "lib.ts",
+   "norm_label": "lib ts"
+  },
+  {
+   "id": "f5_lib_alpha",
+   "label": "alpha()",
+   "file_type": "code",
+   "source_file": "f5/lib.ts",
+   "source_location": "L1",
+   "community": 5,
+   "community_name": "lib.ts",
+   "norm_label": "alpha"
+  },
+  {
+   "id": "f5_lib_beta",
+   "label": "beta()",
+   "file_type": "code",
+   "source_file": "f5/lib.ts",
+   "source_location": "L2",
+   "community": 5,
+   "community_name": "lib.ts",
+   "norm_label": "beta"
+  },
+  {
+   "id": "f5_lib_gamma",
+   "label": "gamma()",
+   "file_type": "code",
+   "source_file": "f5/lib.ts",
+   "source_location": "L3",
+   "community": 5,
+   "community_name": "lib.ts",
+   "norm_label": "gamma"
+  },
+  {
+   "id": "f5_rx",
+   "label": "rx.ts",
+   "file_type": "code",
+   "source_file": "f5/rx.ts",
+   "source_location": "L1",
+   "terms": "between:1 names:1 the:1 comment:1 beta:1 lib:1 alpha:1 from:1 export:1",
+   "tokens": 9,
+   "community": 5,
+   "community_name": "lib.ts",
+   "norm_label": "rx ts"
+  },
+  {
+   "id": "f5_tpl",
+   "label": "tpl.ts",
+   "file_type": "code",
+   "source_file": "f5/tpl.ts",
+   "source_location": "L1",
+   "terms": "example:2 private:2 const:2 keep:1 return:1 function:1 export:2",
+   "tokens": 11,
+   "community": 12,
+   "community_name": "tpl.ts",
+   "norm_label": "tpl ts"
+  },
+  {
+   "id": "f5_tpl_example",
+   "label": "example",
+   "file_type": "code",
+   "source_file": "f5/tpl.ts",
+   "source_location": "L2",
+   "type": "const",
+   "community": 12,
+   "community_name": "tpl.ts",
+   "norm_label": "example"
+  },
+  {
+   "id": "f5_tpl_keep",
+   "label": "keep",
+   "file_type": "code",
+   "source_file": "f5/tpl.ts",
+   "source_location": "L5",
+   "type": "const",
+   "community": 12,
+   "community_name": "tpl.ts",
+   "norm_label": "keep"
+  },
+  {
+   "id": "f5_tpl_privatefn",
+   "label": "privateFn()",
+   "file_type": "code",
+   "source_file": "f5/tpl.ts",
+   "source_location": "L1",
+   "community": 12,
+   "community_name": "tpl.ts",
+   "norm_label": "privatefn"
+  },
+  {
+   "id": "f5_used",
+   "label": "useD.ts",
+   "file_type": "code",
+   "source_file": "f5/useD.ts",
+   "source_location": "L1",
+   "terms": "got:1 dflt:1 import:1 const:1 from:1 export:1",
+   "tokens": 6,
+   "community": 11,
+   "community_name": "dflt.ts",
+   "norm_label": "used ts"
+  },
+  {
+   "id": "f5_used_got",
+   "label": "got",
+   "file_type": "code",
+   "source_file": "f5/useD.ts",
+   "source_location": "L2",
+   "type": "const",
+   "community": 11,
+   "community_name": "dflt.ts",
+   "norm_label": "got"
+  },
+  {
+   "id": "f6_b1",
+   "label": "b1.ts",
+   "file_type": "code",
+   "source_file": "f6/b1.ts",
+   "source_location": "L1",
+   "terms": "lib:1 from:1 export:1",
+   "tokens": 3,
+   "community": 1,
+   "community_name": "lib.ts",
+   "norm_label": "b1 ts"
+  },
+  {
+   "id": "f6_b2",
+   "label": "b2.ts",
+   "file_type": "code",
+   "source_file": "f6/b2.ts",
+   "source_location": "L1",
+   "terms": "from:1 export:1",
+   "tokens": 2,
+   "community": 1,
+   "community_name": "lib.ts",
+   "norm_label": "b2 ts"
+  },
+  {
+   "id": "f6_lib",
+   "label": "lib.ts",
+   "file_type": "code",
+   "source_file": "f6/lib.ts",
+   "source_location": "L1",
+   "terms": "priv:2 named:1 dflt:1 keep:1 return:3 function:3 default:1 const:1 export:3",
+   "tokens": 16,
+   "community": 1,
+   "community_name": "lib.ts",
+   "norm_label": "lib ts"
+  },
+  {
+   "id": "f6_lib_dflt",
+   "label": "dflt()",
+   "file_type": "code",
+   "source_file": "f6/lib.ts",
+   "source_location": "L1",
+   "community": 1,
+   "community_name": "lib.ts",
+   "norm_label": "dflt"
+  },
+  {
+   "id": "f6_lib_keep",
+   "label": "keep",
+   "file_type": "code",
+   "source_file": "f6/lib.ts",
+   "source_location": "L4",
+   "type": "const",
+   "community": 1,
+   "community_name": "lib.ts",
+   "norm_label": "keep"
+  },
+  {
+   "id": "f6_lib_named",
+   "label": "named()",
+   "file_type": "code",
+   "source_file": "f6/lib.ts",
+   "source_location": "L2",
+   "community": 1,
+   "community_name": "lib.ts",
+   "norm_label": "named"
+  },
+  {
+   "id": "f6_lib_priv",
+   "label": "priv()",
+   "file_type": "code",
+   "source_file": "f6/lib.ts",
+   "source_location": "L3",
+   "community": 1,
+   "community_name": "lib.ts",
+   "norm_label": "priv"
+  },
+  {
+   "id": "f7_caller",
+   "label": "caller.ts",
+   "file_type": "code",
+   "source_file": "f7/caller.ts",
+   "source_location": "L1",
+   "terms": "alpha:4 run:1 lib:1 import:1 from:1 function:1 export:1",
+   "tokens": 10,
+   "community": 13,
+   "community_name": "caller.ts",
+   "norm_label": "caller ts"
+  },
+  {
+   "id": "f7_caller_run",
+   "label": "run()",
+   "file_type": "code",
+   "source_file": "f7/caller.ts",
+   "source_location": "L2",
+   "community": 13,
+   "community_name": "caller.ts",
+   "norm_label": "run"
+  },
+  {
+   "id": "f7_lib",
+   "label": "lib.ts",
+   "file_type": "code",
+   "source_file": "f7/lib.ts",
+   "source_location": "L1",
+   "terms": "alpha:1 return:1 function:1 export:1",
+   "tokens": 4,
+   "community": 13,
+   "community_name": "caller.ts",
+   "norm_label": "lib ts"
+  },
+  {
+   "id": "f7_lib_alpha",
+   "label": "alpha()",
+   "file_type": "code",
+   "source_file": "f7/lib.ts",
+   "source_location": "L1",
+   "community": 13,
+   "community_name": "caller.ts",
+   "norm_label": "alpha"
+  },
+  {
+   "id": "f7c_a",
+   "label": "a.ts",
+   "file_type": "code",
+   "source_file": "f7c/a.ts",
+   "source_location": "L1",
+   "terms": "core:1 from:2 alpha:1 export:2",
+   "tokens": 6,
+   "community": 6,
+   "community_name": "a.ts",
+   "norm_label": "a ts"
+  },
+  {
+   "id": "f7c_b",
+   "label": "b.ts",
+   "file_type": "code",
+   "source_file": "f7c/b.ts",
+   "source_location": "L1",
+   "terms": "from:1 export:1",
+   "tokens": 2,
+   "community": 6,
+   "community_name": "a.ts",
+   "norm_label": "b ts"
+  },
+  {
+   "id": "f7c_c",
+   "label": "c.ts",
+   "file_type": "code",
+   "source_file": "f7c/c.ts",
+   "source_location": "L1",
+   "terms": "public:1 from:1 export:1",
+   "tokens": 3,
+   "community": 6,
+   "community_name": "a.ts",
+   "norm_label": "c ts"
+  },
+  {
+   "id": "f7c_core",
+   "label": "core.ts",
+   "file_type": "code",
+   "source_file": "f7c/core.ts",
+   "source_location": "L1",
+   "terms": "alpha:1 return:1 function:1 export:1",
+   "tokens": 4,
+   "community": 6,
+   "community_name": "a.ts",
+   "norm_label": "core ts"
+  },
+  {
+   "id": "f7c_core_alpha",
+   "label": "alpha()",
+   "file_type": "code",
+   "source_file": "f7c/core.ts",
+   "source_location": "L1",
+   "community": 6,
+   "community_name": "a.ts",
+   "norm_label": "alpha"
+  },
+  {
+   "id": "internal_hidden",
+   "label": "hidden.ts",
+   "file_type": "code",
+   "source_file": "internal/hidden.ts",
+   "source_location": "L1",
+   "terms": "public:1 spare:1 import:1 from:1 return:1 function:1 export:1",
+   "tokens": 7,
+   "community": 14,
+   "community_name": "hidden.ts",
+   "norm_label": "hidden ts"
+  },
+  {
+   "id": "internal_hidden_spare",
+   "label": "spare()",
+   "file_type": "code",
+   "source_file": "internal/hidden.ts",
+   "source_location": "L2",
+   "community": 14,
+   "community_name": "hidden.ts",
+   "norm_label": "spare"
+  },
+  {
+   "id": "internal_x",
+   "label": "x.go",
+   "file_type": "code",
+   "source_file": "internal/x.go",
+   "source_location": "L1",
+   "terms": "hidden:1 func:1 package:1",
+   "tokens": 3,
+   "community": 20,
+   "community_name": "x.go",
+   "norm_label": "x go"
+  },
+  {
+   "id": "internal_x_hidden",
+   "label": "Hidden()",
+   "file_type": "code",
+   "source_file": "internal/x.go",
+   "source_location": "L3",
+   "community": 20,
+   "community_name": "x.go",
+   "norm_label": "hidden"
+  },
+  {
+   "id": "public_g",
+   "label": "g.go",
+   "file_type": "code",
+   "source_file": "public/g.go",
+   "source_location": "L1",
+   "terms": "shown:1 func:1 package:1",
+   "tokens": 3,
+   "community": 21,
+   "community_name": "g.go",
+   "norm_label": "g go"
+  },
+  {
+   "id": "public_g_shown",
+   "label": "Shown()",
+   "file_type": "code",
+   "source_file": "public/g.go",
+   "source_location": "L3",
+   "community": 21,
+   "community_name": "g.go",
+   "norm_label": "shown"
+  },
+  {
+   "id": "public_ok",
+   "label": "ok.ts",
+   "file_type": "code",
+   "source_file": "public/ok.ts",
+   "source_location": "L1",
+   "terms": "return:1 function:1 export:1",
+   "tokens": 3,
+   "community": 14,
+   "community_name": "hidden.ts",
+   "norm_label": "ok ts"
+  },
+  {
+   "id": "public_ok_ok",
+   "label": "ok()",
+   "file_type": "code",
+   "source_file": "public/ok.ts",
+   "source_location": "L1",
+   "community": 14,
+   "community_name": "hidden.ts",
+   "norm_label": "ok"
+  },
+  {
+   "id": "public_p",
+   "label": "p.ts",
+   "file_type": "code",
+   "source_file": "public/p.ts",
+   "source_location": "L1",
+   "terms": "spare:1 return:1 function:1 export:1",
+   "tokens": 4,
+   "community": 22,
+   "community_name": "p.ts",
+   "norm_label": "p ts"
+  },
+  {
+   "id": "public_p_spare",
+   "label": "spare()",
+   "file_type": "code",
+   "source_file": "public/p.ts",
+   "source_location": "L1",
+   "community": 22,
+   "community_name": "p.ts",
+   "norm_label": "spare"
+  }
+ ],
+ "edges": [
+  {
+   "source": "f10_a",
+   "target": "f10_a_twin",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f10/a.js",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f10_b",
+   "target": "f10_b_twin",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f10/b.js",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f11_names",
+   "target": "f11_names_dummykeydummykeydummykey1",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f11/names.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f11_names",
+   "target": "f11_names_dummykeydummykeydummykey2",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f11/names.ts",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "f11_names",
+   "target": "f11_names_dummykeydummykeydummykey3",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f11/names.ts",
+   "source_location": "L3",
+   "weight": 1
+  },
+  {
+   "source": "f11_names",
+   "target": "f11_names_dummykeydummykeydummykey4",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f11/names.ts",
+   "source_location": "L4",
+   "weight": 1
+  },
+  {
+   "source": "f11_names",
+   "target": "f11_names_dummykeydummykeydummykey5",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f11/names.ts",
+   "source_location": "L5",
+   "weight": 1
+  },
+  {
+   "source": "f11_names",
+   "target": "f11_names_dummykeydummykeydummykey6",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f11/names.ts",
+   "source_location": "L6",
+   "weight": 1
+  },
+  {
+   "source": "f11_names",
+   "target": "f11_names_dummykeydummykeydummykey7",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f11/names.ts",
+   "source_location": "L7",
+   "weight": 1
+  },
+  {
+   "source": "f11_names",
+   "target": "f11_names_dummykeydummykeydummykey8",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f11/names.ts",
+   "source_location": "L8",
+   "weight": 1
+  },
+  {
+   "source": "f11_names",
+   "target": "f11_names_padpadpadpad1",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f11/names.ts",
+   "source_location": "L9",
+   "weight": 1
+  },
+  {
+   "source": "f2_cls",
+   "target": "f2_cls_widget",
+   "relation": "contains",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f2/cls.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f2_def",
+   "target": "f2_def_make",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f2/def.js",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f2_fn",
+   "target": "f2_fn_helper",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f2/fn.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f2_lonely",
+   "target": "f2_lonely_lonely",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f2/lonely.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f2_use",
+   "target": "f2_def",
+   "relation": "imports_from",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "f2/use.js",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f2_use",
+   "target": "f2_use_values",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f2/use.js",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "f2_usecls",
+   "target": "f2_cls",
+   "relation": "imports_from",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "f2/useCls.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f2_usecls",
+   "target": "f2_usecls_made",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f2/useCls.ts",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "f2_usefn",
+   "target": "f2_fn",
+   "relation": "imports_from",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "f2/useFn.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f2_usefn",
+   "target": "f2_usefn_got",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f2/useFn.ts",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "f3_barrel",
+   "target": "f3_lib",
+   "relation": "re_exports",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "f3/barrel.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f3_lib",
+   "target": "f3_lib_alpha",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f3/lib.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f3_lib",
+   "target": "f3_lib_beta",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f3/lib.ts",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "f4_a",
+   "target": "f4_a_one",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f4/a.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f4_a",
+   "target": "f4_a_two",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f4/a.ts",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "f4_b",
+   "target": "f4_b_dflt",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f4/b.ts",
+   "source_location": "L3",
+   "weight": 1
+  },
+  {
+   "source": "f4_b",
+   "target": "f4_b_one",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f4/b.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f4_b",
+   "target": "f4_b_two",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f4/b.ts",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "f4_c",
+   "target": "f4_c_one",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f4/c.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f4_c",
+   "target": "f4_c_two",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f4/c.ts",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "f4_ua",
+   "target": "f4_a",
+   "relation": "imports_from",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "f4/ua.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f4_ua",
+   "target": "f4_ua_all",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f4/ua.ts",
+   "source_location": "L3",
+   "weight": 1
+  },
+  {
+   "source": "f4_ub",
+   "target": "f4_b",
+   "relation": "imports_from",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "f4/ub.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f4_ub",
+   "target": "f4_ub_all",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f4/ub.ts",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "f4_uc",
+   "target": "f4_c",
+   "relation": "imports_from",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "f4/uc.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f4_uc",
+   "target": "f4_uc_all",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f4/uc.ts",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "f5_blk",
+   "target": "f5_blk_keepblk",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f5/blk.ts",
+   "source_location": "L5",
+   "weight": 1
+  },
+  {
+   "source": "f5_blk",
+   "target": "f5_blk_privateblk",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f5/blk.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f5_dflt",
+   "target": "f5_dflt_f",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f5/dflt.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f5_dflt2",
+   "target": "f5_dflt2_g",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f5/dflt2.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f5_lib",
+   "target": "f5_lib_alpha",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f5/lib.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f5_lib",
+   "target": "f5_lib_beta",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f5/lib.ts",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "f5_lib",
+   "target": "f5_lib_gamma",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f5/lib.ts",
+   "source_location": "L3",
+   "weight": 1
+  },
+  {
+   "source": "f5_rx",
+   "target": "f5_lib",
+   "relation": "re_exports",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "f5/rx.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f5_tpl",
+   "target": "f5_tpl_example",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f5/tpl.ts",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "f5_tpl",
+   "target": "f5_tpl_keep",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f5/tpl.ts",
+   "source_location": "L5",
+   "weight": 1
+  },
+  {
+   "source": "f5_tpl",
+   "target": "f5_tpl_privatefn",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f5/tpl.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f5_used",
+   "target": "f5_dflt",
+   "relation": "imports_from",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "f5/useD.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f5_used",
+   "target": "f5_used_got",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f5/useD.ts",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "f6_b1",
+   "target": "f6_lib",
+   "relation": "re_exports",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "f6/b1.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f6_b2",
+   "target": "f6_b1",
+   "relation": "re_exports",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "f6/b2.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f6_lib",
+   "target": "f6_lib_dflt",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f6/lib.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f6_lib",
+   "target": "f6_lib_keep",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f6/lib.ts",
+   "source_location": "L4",
+   "weight": 1
+  },
+  {
+   "source": "f6_lib",
+   "target": "f6_lib_named",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f6/lib.ts",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "f6_lib",
+   "target": "f6_lib_priv",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f6/lib.ts",
+   "source_location": "L3",
+   "weight": 1
+  },
+  {
+   "source": "f7_caller",
+   "target": "f7_caller_run",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f7/caller.ts",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "f7_caller",
+   "target": "f7_lib",
+   "relation": "imports_from",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "f7/caller.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f7_caller",
+   "target": "f7_lib_alpha",
+   "relation": "imports",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "f7/caller.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f7_caller_run",
+   "target": "f7_lib_alpha",
+   "relation": "calls",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "call",
+   "source_file": "f7/caller.ts",
+   "source_location": "L3",
+   "weight": 1
+  },
+  {
+   "source": "f7_lib",
+   "target": "f7_lib_alpha",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f7/lib.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f7c_a",
+   "target": "f7c_b",
+   "relation": "re_exports",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "f7c/a.ts",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "f7c_a",
+   "target": "f7c_core",
+   "relation": "re_exports",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "f7c/a.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f7c_b",
+   "target": "f7c_a",
+   "relation": "re_exports",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "f7c/b.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f7c_c",
+   "target": "f7c_a",
+   "relation": "re_exports",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "f7c/c.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "f7c_core",
+   "target": "f7c_core_alpha",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "f7c/core.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "internal_hidden",
+   "target": "internal_hidden_spare",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "internal/hidden.ts",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "internal_hidden",
+   "target": "public_ok",
+   "relation": "imports_from",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "internal/hidden.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "internal_hidden",
+   "target": "public_ok_ok",
+   "relation": "imports",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "internal/hidden.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "internal_hidden_spare",
+   "target": "public_ok_ok",
+   "relation": "calls",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "call",
+   "source_file": "internal/hidden.ts",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "internal_x",
+   "target": "internal_x_hidden",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "internal/x.go",
+   "source_location": "L3",
+   "weight": 1
+  },
+  {
+   "source": "public_g",
+   "target": "public_g_shown",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "public/g.go",
+   "source_location": "L3",
+   "weight": 1
+  },
+  {
+   "source": "public_ok",
+   "target": "public_ok_ok",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "public/ok.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "public_p",
+   "target": "public_p_spare",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "public/p.ts",
+   "source_location": "L1",
+   "weight": 1
+  }
+ ],
+ "hyperedges": []
+}

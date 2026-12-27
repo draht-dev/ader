@@ -1,0 +1,828 @@
+{
+ "directed": true,
+ "multigraph": false,
+ "graph": {
+  "generated_by": "draht-tools kg build",
+  "schema": "graphify-node-link",
+  "communities": [
+   {
+    "id": 0,
+    "name": "lib.ts",
+    "size": 8,
+    "cohesion": 0.3214
+   },
+   {
+    "id": 1,
+    "name": "dyn.ts",
+    "size": 4,
+    "cohesion": 0.5
+   },
+   {
+    "id": 2,
+    "name": "impl.ts",
+    "size": 4,
+    "cohesion": 0.5
+   },
+   {
+    "id": 3,
+    "name": "ns.ts",
+    "size": 4,
+    "cohesion": 0.5
+   },
+   {
+    "id": 4,
+    "name": "impl2.ts",
+    "size": 3,
+    "cohesion": 0.6667
+   },
+   {
+    "id": 5,
+    "name": "legacy.js",
+    "size": 2,
+    "cohesion": 1
+   },
+   {
+    "id": 6,
+    "name": "main.ts",
+    "size": 2,
+    "cohesion": 1
+   },
+   {
+    "id": 7,
+    "name": "other.ts",
+    "size": 2,
+    "cohesion": 1
+   },
+   {
+    "id": 8,
+    "name": "overload.ts",
+    "size": 2,
+    "cohesion": 1
+   },
+   {
+    "id": 9,
+    "name": "util.go",
+    "size": 2,
+    "cohesion": 1
+   },
+   {
+    "id": 10,
+    "name": "viaBarrel()",
+    "size": 1,
+    "cohesion": 0
+   }
+  ]
+ },
+ "nodes": [
+  {
+   "id": "src_dyn",
+   "label": "dyn.ts",
+   "file_type": "code",
+   "source_file": "src/dyn.ts",
+   "source_location": "L1",
+   "terms": "load:1 const:1 lazy:1 import:1 export:1",
+   "tokens": 5,
+   "community": 1,
+   "community_name": "dyn.ts",
+   "norm_label": "dyn ts"
+  },
+  {
+   "id": "src_dyn_load",
+   "label": "load()",
+   "file_type": "code",
+   "source_file": "src/dyn.ts",
+   "source_location": "L1",
+   "community": 1,
+   "community_name": "dyn.ts",
+   "norm_label": "load"
+  },
+  {
+   "id": "src_impl",
+   "label": "impl.ts",
+   "file_type": "code",
+   "source_file": "src/impl.ts",
+   "source_location": "L1",
+   "terms": "barrel:2 not:1 only:1 reexported:1 number:3 via:1 function:3 return:3 export:3",
+   "tokens": 18,
+   "community": 2,
+   "community_name": "impl.ts",
+   "norm_label": "impl ts"
+  },
+  {
+   "id": "src_impl2",
+   "label": "impl2.ts",
+   "file_type": "code",
+   "source_file": "src/impl2.ts",
+   "source_location": "L1",
+   "terms": "starred:1 number:1 function:1 return:1 export:1",
+   "tokens": 5,
+   "community": 4,
+   "community_name": "impl2.ts",
+   "norm_label": "impl2 ts"
+  },
+  {
+   "id": "src_impl2_starred",
+   "label": "starred()",
+   "file_type": "code",
+   "source_file": "src/impl2.ts",
+   "source_location": "L1",
+   "community": 4,
+   "community_name": "impl2.ts",
+   "norm_label": "starred"
+  },
+  {
+   "id": "src_impl_notbarrel",
+   "label": "notBarrel()",
+   "file_type": "code",
+   "source_file": "src/impl.ts",
+   "source_location": "L4",
+   "community": 2,
+   "community_name": "impl.ts",
+   "norm_label": "notbarrel"
+  },
+  {
+   "id": "src_impl_onlyreexported",
+   "label": "onlyReexported()",
+   "file_type": "code",
+   "source_file": "src/impl.ts",
+   "source_location": "L7",
+   "community": 2,
+   "community_name": "impl.ts",
+   "norm_label": "onlyreexported"
+  },
+  {
+   "id": "src_impl_viabarrel",
+   "label": "viaBarrel()",
+   "file_type": "code",
+   "source_file": "src/impl.ts",
+   "source_location": "L1",
+   "community": 10,
+   "community_name": "viaBarrel()",
+   "norm_label": "viabarrel"
+  },
+  {
+   "id": "src_lazy",
+   "label": "lazy.ts",
+   "file_type": "code",
+   "source_file": "src/lazy.ts",
+   "source_location": "L1",
+   "terms": "lazy:1 number:1 function:1 return:1 export:1",
+   "tokens": 5,
+   "community": 1,
+   "community_name": "dyn.ts",
+   "norm_label": "lazy ts"
+  },
+  {
+   "id": "src_lazy_lazyfn",
+   "label": "lazyFn()",
+   "file_type": "code",
+   "source_file": "src/lazy.ts",
+   "source_location": "L1",
+   "community": 1,
+   "community_name": "dyn.ts",
+   "norm_label": "lazyfn"
+  },
+  {
+   "id": "src_legacy",
+   "label": "legacy.js",
+   "file_type": "code",
+   "source_file": "src/legacy.js",
+   "source_location": "L1",
+   "terms": "old:2 exports:1 module:1 function:1",
+   "tokens": 5,
+   "community": 5,
+   "community_name": "legacy.js",
+   "norm_label": "legacy js"
+  },
+  {
+   "id": "src_legacy_old",
+   "label": "old()",
+   "file_type": "code",
+   "source_file": "src/legacy.js",
+   "source_location": "L1",
+   "community": 5,
+   "community_name": "legacy.js",
+   "norm_label": "old"
+  },
+  {
+   "id": "src_lib",
+   "label": "lib.ts",
+   "file_type": "code",
+   "source_file": "src/lib.ts",
+   "source_location": "L1",
+   "terms": "hidden:3 internal:2 number:6 return:6 class:1 shown:1 unused:1 function:5 bar:1 foo:1 used:1 dup:1 export:5",
+   "tokens": 34,
+   "community": 0,
+   "community_name": "lib.ts",
+   "norm_label": "lib ts"
+  },
+  {
+   "id": "src_lib_dup",
+   "label": "dup()",
+   "file_type": "code",
+   "source_file": "src/lib.ts",
+   "source_location": "L19",
+   "community": 0,
+   "community_name": "lib.ts",
+   "norm_label": "dup"
+  },
+  {
+   "id": "src_lib_foo",
+   "label": "Foo",
+   "file_type": "code",
+   "source_file": "src/lib.ts",
+   "source_location": "L14",
+   "type": "class",
+   "community": 0,
+   "community_name": "lib.ts",
+   "norm_label": "foo"
+  },
+  {
+   "id": "src_lib_foo_bar",
+   "label": "bar()",
+   "file_type": "code",
+   "source_file": "src/lib.ts",
+   "source_location": "L15",
+   "community": 0,
+   "community_name": "lib.ts",
+   "norm_label": "bar"
+  },
+  {
+   "id": "src_lib_hidden",
+   "label": "hidden()",
+   "file_type": "code",
+   "source_file": "src/lib.ts",
+   "source_location": "L7",
+   "community": 0,
+   "community_name": "lib.ts",
+   "norm_label": "hidden"
+  },
+  {
+   "id": "src_lib_internal",
+   "label": "internal()",
+   "file_type": "code",
+   "source_file": "src/lib.ts",
+   "source_location": "L11",
+   "community": 0,
+   "community_name": "lib.ts",
+   "norm_label": "internal"
+  },
+  {
+   "id": "src_lib_unusedfn",
+   "label": "unusedFn()",
+   "file_type": "code",
+   "source_file": "src/lib.ts",
+   "source_location": "L4",
+   "community": 0,
+   "community_name": "lib.ts",
+   "norm_label": "unusedfn"
+  },
+  {
+   "id": "src_lib_used",
+   "label": "used()",
+   "file_type": "code",
+   "source_file": "src/lib.ts",
+   "source_location": "L1",
+   "community": 0,
+   "community_name": "lib.ts",
+   "norm_label": "used"
+  },
+  {
+   "id": "src_main",
+   "label": "main.ts",
+   "file_type": "code",
+   "source_file": "src/main.ts",
+   "source_location": "L1",
+   "terms": "foo:2 used:2 barrel:2 dup:2 import:2 via:2 from:2 lib:1 main:1 named:1 new:1 bar:1 number:1 function:1 return:1 export:1",
+   "tokens": 23,
+   "community": 6,
+   "community_name": "main.ts",
+   "norm_label": "main ts"
+  },
+  {
+   "id": "src_main_main",
+   "label": "main()",
+   "file_type": "code",
+   "source_file": "src/main.ts",
+   "source_location": "L3",
+   "community": 6,
+   "community_name": "main.ts",
+   "norm_label": "main"
+  },
+  {
+   "id": "src_named",
+   "label": "named.ts",
+   "file_type": "code",
+   "source_file": "src/named.ts",
+   "source_location": "L1",
+   "terms": "renamed:1 impl:1 only:1 reexported:1 barrel:1 via:1 from:1 export:1",
+   "tokens": 8,
+   "community": 2,
+   "community_name": "impl.ts",
+   "norm_label": "named ts"
+  },
+  {
+   "id": "src_ns",
+   "label": "ns.ts",
+   "file_type": "code",
+   "source_file": "src/ns.ts",
+   "source_location": "L1",
+   "terms": "target:3 probe:1 const:1 import:1 from:1 export:1",
+   "tokens": 8,
+   "community": 3,
+   "community_name": "ns.ts",
+   "norm_label": "ns ts"
+  },
+  {
+   "id": "src_ns_probe",
+   "label": "probe",
+   "file_type": "code",
+   "source_file": "src/ns.ts",
+   "source_location": "L2",
+   "type": "const",
+   "community": 3,
+   "community_name": "ns.ts",
+   "norm_label": "probe"
+  },
+  {
+   "id": "src_nstarget",
+   "label": "nsTarget.ts",
+   "file_type": "code",
+   "source_file": "src/nsTarget.ts",
+   "source_location": "L1",
+   "terms": "whole:1 module:1 number:1 function:1 return:1 export:1",
+   "tokens": 6,
+   "community": 3,
+   "community_name": "ns.ts",
+   "norm_label": "nstarget ts"
+  },
+  {
+   "id": "src_nstarget_wholemodule",
+   "label": "wholeModule()",
+   "file_type": "code",
+   "source_file": "src/nsTarget.ts",
+   "source_location": "L1",
+   "community": 3,
+   "community_name": "ns.ts",
+   "norm_label": "wholemodule"
+  },
+  {
+   "id": "src_other",
+   "label": "other.ts",
+   "file_type": "code",
+   "source_file": "src/other.ts",
+   "source_location": "L1",
+   "terms": "dup:1 number:1 function:1 return:1 export:1",
+   "tokens": 5,
+   "community": 7,
+   "community_name": "other.ts",
+   "norm_label": "other ts"
+  },
+  {
+   "id": "src_other_dup",
+   "label": "dup()",
+   "file_type": "code",
+   "source_file": "src/other.ts",
+   "source_location": "L1",
+   "community": 7,
+   "community_name": "other.ts",
+   "norm_label": "dup"
+  },
+  {
+   "id": "src_overload",
+   "label": "overload.ts",
+   "file_type": "code",
+   "source_file": "src/overload.ts",
+   "source_location": "L1",
+   "terms": "string:2 unknown:2 function:3 number:2 export:3 return:1",
+   "tokens": 13,
+   "community": 8,
+   "community_name": "overload.ts",
+   "norm_label": "overload ts"
+  },
+  {
+   "id": "src_overload_ov",
+   "label": "ov()",
+   "file_type": "code",
+   "source_file": "src/overload.ts",
+   "source_location": "L1",
+   "community": 8,
+   "community_name": "overload.ts",
+   "norm_label": "ov"
+  },
+  {
+   "id": "src_star",
+   "label": "star.ts",
+   "file_type": "code",
+   "source_file": "src/star.ts",
+   "source_location": "L1",
+   "terms": "impl:1 from:1 export:1",
+   "tokens": 3,
+   "community": 4,
+   "community_name": "impl2.ts",
+   "norm_label": "star ts"
+  },
+  {
+   "id": "src_util",
+   "label": "util.go",
+   "file_type": "code",
+   "source_file": "src/util.go",
+   "source_location": "L1",
+   "terms": "func:1 helper:1 int:1 package:1 util:1 return:1",
+   "tokens": 6,
+   "community": 9,
+   "community_name": "util.go",
+   "norm_label": "util go"
+  },
+  {
+   "id": "src_util_helper",
+   "label": "Helper()",
+   "file_type": "code",
+   "source_file": "src/util.go",
+   "source_location": "L3",
+   "community": 9,
+   "community_name": "util.go",
+   "norm_label": "helper"
+  }
+ ],
+ "edges": [
+  {
+   "source": "src_dyn",
+   "target": "src_dyn_load",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "src/dyn.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "src_dyn",
+   "target": "src_lazy",
+   "relation": "dynamic_import",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "src/dyn.ts",
+   "source_location": "L1",
+   "weight": 1,
+   "deferred": true
+  },
+  {
+   "source": "src_impl",
+   "target": "src_impl_notbarrel",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "src/impl.ts",
+   "source_location": "L4",
+   "weight": 1
+  },
+  {
+   "source": "src_impl",
+   "target": "src_impl_onlyreexported",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "src/impl.ts",
+   "source_location": "L7",
+   "weight": 1
+  },
+  {
+   "source": "src_impl",
+   "target": "src_impl_viabarrel",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "src/impl.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "src_impl2",
+   "target": "src_impl2_starred",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "src/impl2.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "src_lazy",
+   "target": "src_lazy_lazyfn",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "src/lazy.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "src_legacy",
+   "target": "src_legacy_old",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "src/legacy.js",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "src_lib",
+   "target": "src_lib_dup",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "src/lib.ts",
+   "source_location": "L19",
+   "weight": 1
+  },
+  {
+   "source": "src_lib",
+   "target": "src_lib_foo",
+   "relation": "contains",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "src/lib.ts",
+   "source_location": "L14",
+   "weight": 1
+  },
+  {
+   "source": "src_lib",
+   "target": "src_lib_hidden",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "src/lib.ts",
+   "source_location": "L7",
+   "weight": 1
+  },
+  {
+   "source": "src_lib",
+   "target": "src_lib_internal",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "src/lib.ts",
+   "source_location": "L11",
+   "weight": 1
+  },
+  {
+   "source": "src_lib",
+   "target": "src_lib_unusedfn",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "src/lib.ts",
+   "source_location": "L4",
+   "weight": 1
+  },
+  {
+   "source": "src_lib",
+   "target": "src_lib_used",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "src/lib.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "src_lib_foo",
+   "target": "src_lib_foo_bar",
+   "relation": "method",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "src/lib.ts",
+   "source_location": "L15",
+   "weight": 1
+  },
+  {
+   "source": "src_lib_foo_bar",
+   "target": "src_lib_internal",
+   "relation": "calls",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "call",
+   "source_file": "src/lib.ts",
+   "source_location": "L16",
+   "weight": 1
+  },
+  {
+   "source": "src_lib_internal",
+   "target": "src_lib_hidden",
+   "relation": "calls",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "call",
+   "source_file": "src/lib.ts",
+   "source_location": "L12",
+   "weight": 1
+  },
+  {
+   "source": "src_main",
+   "target": "src_impl_viabarrel",
+   "relation": "imports",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "src/main.ts",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "src_main",
+   "target": "src_lib",
+   "relation": "imports_from",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "src/main.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "src_main",
+   "target": "src_lib_dup",
+   "relation": "imports",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "src/main.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "src_main",
+   "target": "src_lib_foo",
+   "relation": "imports",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "src/main.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "src_main",
+   "target": "src_lib_used",
+   "relation": "imports",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "src/main.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "src_main",
+   "target": "src_main_main",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "src/main.ts",
+   "source_location": "L3",
+   "weight": 1
+  },
+  {
+   "source": "src_main",
+   "target": "src_named",
+   "relation": "imports_from",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "src/main.ts",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "src_main_main",
+   "target": "src_impl_viabarrel",
+   "relation": "calls",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "call",
+   "source_file": "src/main.ts",
+   "source_location": "L4",
+   "weight": 1
+  },
+  {
+   "source": "src_main_main",
+   "target": "src_lib_dup",
+   "relation": "calls",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "call",
+   "source_file": "src/main.ts",
+   "source_location": "L4",
+   "weight": 1
+  },
+  {
+   "source": "src_main_main",
+   "target": "src_lib_foo",
+   "relation": "instantiates",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "call",
+   "source_file": "src/main.ts",
+   "source_location": "L4",
+   "weight": 1
+  },
+  {
+   "source": "src_main_main",
+   "target": "src_lib_used",
+   "relation": "calls",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "call",
+   "source_file": "src/main.ts",
+   "source_location": "L4",
+   "weight": 1
+  },
+  {
+   "source": "src_named",
+   "target": "src_impl",
+   "relation": "re_exports",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "src/named.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "src_ns",
+   "target": "src_ns_probe",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "src/ns.ts",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "src_ns",
+   "target": "src_nstarget",
+   "relation": "imports_from",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "src/ns.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "src_nstarget",
+   "target": "src_nstarget_wholemodule",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "src/nsTarget.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "src_other",
+   "target": "src_other_dup",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "src/other.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "src_overload",
+   "target": "src_overload_ov",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "src/overload.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "src_star",
+   "target": "src_impl2",
+   "relation": "re_exports",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "src/star.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "src_util",
+   "target": "src_util_helper",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "src/util.go",
+   "source_location": "L3",
+   "weight": 1
+  }
+ ],
+ "hyperedges": []
+}

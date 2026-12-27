@@ -7,6 +7,9 @@
 #   codeh = code + --append-system-prompt lib/codemode-hint.txt            ("compute in the script, no Node")
 #   ader  = the Rust agent of this repo ($ADER), default config (hooks.hint = true)
 #   ader0 = ader with hooks.hint = false
+#   aderc = ader with tools.code.* (draht-dev/ader#22): `draht-tools kg build` runs in the workdir after the start commit, so the
+#           graph is there and not part of the diff; the model is not told about it beyond the tool declarations. Needs
+#           draht-tools ($DRAHT_TOOLS, default: draht-tools on PATH).
 # Codemode itself is allowed via <workdir>/.draht/permissions.yml (see below).
 # Uses draht's normal login (agent dir untouched). Mode settings go to <workdir>/.draht/settings.json, trusted with -a.
 # ader modes write <workdir>/ader.toml before the run and need the environment of the model's provider (lib/provider-env.sh):
@@ -65,7 +68,9 @@ ader_made_no_request() {
 # PRIOR_MAX_NANO: the dearest run of an earlier stage of the same job (gate.sh sets it), so that the rule below holds across stages.
 PRIOR_MAX_NANO="${PRIOR_MAX_NANO:-0}"; case $PRIOR_MAX_NANO in ''|*[!0-9]*) echo "PRIOR_MAX_NANO must be an integer number of nano-dollars" >&2; exit 1;; esac
 [ -f "$KIT/lib/codemode-hint.txt" ] || { echo "missing lib/codemode-hint.txt" >&2; exit 1; }
-USE_ADER=; USE_DRAHT=; for m in $MODES; do case $m in ader|ader0) USE_ADER=1;; *) USE_DRAHT=1;; esac; done
+USE_ADER=; USE_DRAHT=; USE_CODE=; for m in $MODES; do case $m in ader|ader0|aderc) USE_ADER=1;; *) USE_DRAHT=1;; esac; [ "$m" = aderc ] && USE_CODE=1; done
+DRAHT_TOOLS="${DRAHT_TOOLS:-draht-tools}"
+if [ -n "$USE_CODE" ]; then command -v "$DRAHT_TOOLS" >/dev/null 2>&1 || { echo "mode aderc needs draht-tools (set DRAHT_TOOLS=...)" >&2; exit 1; }; fi
 if [ -n "$USE_ADER" ]; then
   [ -x "$ADER" ] || { echo "ader binary not found at $ADER; build it (cargo build --release -p ader) or set ADER=..." >&2; exit 1; }
   MODEL_ENV=$(kit_provider_env_check "$MODEL") || { echo "$MODEL_ENV" >&2; exit 1; }
@@ -85,7 +90,7 @@ OUT="${RESULTS_DIR:-$KIT/results}/$(date +%Y%m%d-%H%M%S)-${MODEL//[\/:]/_}"; mkd
 printf 'task\tmode\trep\tpass\twall_s\tturns\tinput\tcache_read\toutput\tcost_usd\ttools\tcodemode_failed\tstop\tbudget_tokens\n' | tee "$OUT/results.tsv"
 [ -n "$USE_ADER" ] && printf 'task\tmode\trep\tc1\tshare\tcache_write\tshares\tnote\n' > "$OUT/cache.tsv"
 for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
-  case $m in ader|ader0) ;; *) [ -e "$KIT/tasks/$t/ader-only" ] && { echo "skip $t in mode $m: ader-only task" | tee -a "$OUT/skipped.txt"; continue; };; esac
+  case $m in ader|ader0|aderc) ;; *) [ -e "$KIT/tasks/$t/ader-only" ] && { echo "skip $t in mode $m: ader-only task" | tee -a "$OUT/skipped.txt"; continue; };; esac
   # Never start a paid run unless the budget left covers it: positive, and at least the dearest run so far (see the header).
   LEFT_N=$((BUDGET_N - TOTAL_N))
   if (( LEFT_N <= 0 || LEFT_N < MAX_RUN_N )); then echo "BUDGET STOP: \$$(usd $TOTAL_N) spent, \$$(usd $(( LEFT_N > 0 ? LEFT_N : 0 ))) left of \$$BUDGET, not enough for another run (the dearest so far cost \$$(usd $MAX_RUN_N)), before $t.$m.$rep" | tee -a "$OUT/meta.txt"; exit 2; fi
@@ -101,7 +106,7 @@ for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
   env "${CLEAN_ENV[@]}" "$KIT/prepare.sh" "$t" "$W" >/dev/null || exit 1
   ID="$t.$m.$rep"; EV="$OUT/$ID.jsonl"; S=$(date +%s.%N); RC=0
   case $m in
-  ader|ader0)
+  ader|ader0|aderc)
     # ader.toml and .ader/ stay out of the checks by being excluded in the workdir's git (like .draht/ in prepare.sh):
     # they are neither a change vs. start nor an untracked stray file, and the saved diff does not contain them.
     # The base commit stays the same for every mode. The run reads the config once at start, so a model that
@@ -113,6 +118,10 @@ for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
     if [ -f "$KIT/tasks/$t/ader.toml" ]; then
       node "$KIT/lib/merge-toml.mjs" "$W/ader.toml" "$KIT/tasks/$t/ader.toml" > "$W/ader.toml.merged" || { echo "cannot merge tasks/$t/ader.toml" >&2; exit 1; }
       mv "$W/ader.toml.merged" "$W/ader.toml"
+    fi
+    if [ "$m" = aderc ]; then
+      printf '.planning/\n' >> "$W/.git/info/exclude"
+      (cd "$W" && "$DRAHT_TOOLS" kg build --quiet > "$OUT/$ID.kg.log" 2>&1) || { echo "draht-tools kg build failed, see $OUT/$ID.kg.log" >&2; exit 1; }
     fi
     (
       [ -z "$B2_ROOT" ] || AGENT_ENV+=("HOME=$B2_ROOT/home")
@@ -142,13 +151,13 @@ for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
   (cd "$W" && agent_run_env 900 "$DRAHT" --no-session --no-mcp --mode json -a --model "$MODEL" --tools "$TOOLS" ${EXTRA[@]+"${EXTRA[@]}"} -p "$(cat "$KIT/tasks/$t/prompt.txt")" > "$EV" 2> "$OUT/$ID.err" < /dev/null); RC=$?;;
   esac
   WALL=$(node -e "console.log((($(date +%s.%N))-($S)).toFixed(1))")
-  CHECK_ENV=(${B4_MAX_WALL_S+B4_MAX_WALL_S="$B4_MAX_WALL_S"}); case $m in ader|ader0) CHECK_ENV+=(ADER_SESSION="$EV" ADER_AUDIT="$OUT/$ID.audit.jsonl" ADER_FINAL="$OUT/$ID.out");; esac
+  CHECK_ENV=(${B4_MAX_WALL_S+B4_MAX_WALL_S="$B4_MAX_WALL_S"}); case $m in ader|ader0|aderc) CHECK_ENV+=(ADER_SESSION="$EV" ADER_AUDIT="$OUT/$ID.audit.jsonl" ADER_FINAL="$OUT/$ID.out");; esac
   (cd "$W" && env "${CLEAN_ENV[@]}" ${CHECK_ENV[@]+"${CHECK_ENV[@]}"} bash "$KIT/tasks/$t/check.sh" > "$OUT/$ID.check" 2>&1); case $? in 0) P=PASS;; 3) P=SCRATCH;; *) P=FAIL;; esac
   (cd "$W" && G=(env "${CLEAN_ENV[@]}" git); "${G[@]}" add -A >/dev/null 2>&1; "${G[@]}" diff --cached --stat start > "$OUT/$ID.diffstat" 2>&1; "${G[@]}" diff --cached --binary start > "$OUT/$ID.diff" 2>/dev/null)
   if [ -n "$B2_ROOT" ]; then rm -rf "$B2_ROOT"; trap - EXIT; fi
   METRICS_ERR=
   case $m in
-    ader|ader0)
+    ader|ader0|aderc)
       # Fail closed: a session log that cannot be read (lib/metrics-ader.mjs says why), or none from a run that ended normally,
       # means the cost of the run is not known, which is not the same as 0: no further paid run starts.
       if ! M=$(node "$KIT/lib/metrics-ader.mjs" "$EV"); then
@@ -181,10 +190,10 @@ for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
   # stop column: draht's last stop reason; for ader the exit name when the run did not end normally (budget_exceeded, error, ...), "timeout" on rc 124.
   ROW=$(echo "$M" | RC=$RC node -e 'const r=JSON.parse(require("fs").readFileSync(0));const a=r.exit!==undefined;const stop=a?(process.env.RC==="124"?"timeout":r.exit==="ok"?r.stopReason:r.exit):r.stopReason;console.log([r.turns,r.input,r.cacheRead,r.output,r.costKnown===false?"":r.costUsd,JSON.stringify(r.toolCalls),r.codemodeFailed,stop,r.budgetTokens ?? ""].join("\t"))')
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$t" "$m" "$rep" "$P" "$WALL" "$ROW" | tee -a "$OUT/results.tsv"
-  case $m in ader|ader0) printf '%s\t%s\t%s\t%s\n' "$t" "$m" "$rep" "$(node "$KIT/lib/check-cache.mjs" --row "$EV")" >> "$OUT/cache.tsv";; esac
+  case $m in ader|ader0|aderc) printf '%s\t%s\t%s\t%s\n' "$t" "$m" "$rep" "$(node "$KIT/lib/check-cache.mjs" --row "$EV")" >> "$OUT/cache.tsv";; esac
   # A run whose cost is unknown (a model ader has no price for, no cost from the provider) adds 0 to TOTAL, so the dollar
   # budget below could never stop anything: say so at once and stop the paid runs unless the caller accepts that.
-  case $m in ader|ader0) if [ "$(echo "$M" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0)).costKnown===false?"unknown":"")')" = unknown ]; then
+  case $m in ader|ader0|aderc) if [ "$(echo "$M" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0)).costKnown===false?"unknown":"")')" = unknown ]; then
     if [ -z "$UNMETERED_WARNED" ]; then UNMETERED_WARNED=1; WHY=$(echo "$M" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0)).costUnknownWhy)')
       # ader prices OpenAI models from its table only at api.openai.com: on any other endpoint the table is off, whatever the model.
       case "$MODEL:$WHY" in openai/*:the\ model\ is\ not*) WHY="ader's OpenAI price table applies only at api.openai.com, so no table price is used on another endpoint; the provider reported no cost";; esac

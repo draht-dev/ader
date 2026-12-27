@@ -1,0 +1,264 @@
+{
+ "directed": true,
+ "multigraph": false,
+ "graph": {
+  "generated_by": "draht-tools kg build",
+  "schema": "graphify-node-link",
+  "communities": [
+   {
+    "id": 0,
+    "name": "lib.ts",
+    "size": 6,
+    "cohesion": 0.5333
+   },
+   {
+    "id": 1,
+    "name": "go.js",
+    "size": 3,
+    "cohesion": 1
+   }
+  ]
+ },
+ "nodes": [
+  {
+   "id": "bench",
+   "label": "bench.ts",
+   "file_type": "code",
+   "source_file": "bench.ts",
+   "source_location": "L1",
+   "terms": "worker:4 import:2 new:2 url:2 run:2 bench:1 from:1 lib:1 meta:1 const:1",
+   "tokens": 17,
+   "community": 0,
+   "community_name": "lib.ts",
+   "norm_label": "bench ts"
+  },
+  {
+   "id": "bench_worker",
+   "label": "worker",
+   "file_type": "code",
+   "source_file": "bench.ts",
+   "source_location": "L2",
+   "type": "const",
+   "community": 0,
+   "community_name": "lib.ts",
+   "norm_label": "worker"
+  },
+  {
+   "id": "go",
+   "label": "go.js",
+   "file_type": "code",
+   "source_file": "go.js",
+   "source_location": "L1",
+   "terms": "make:3 require:1 const:1 exports:1 module:1 function:1 return:1",
+   "tokens": 9,
+   "community": 1,
+   "community_name": "go.js",
+   "norm_label": "go js"
+  },
+  {
+   "id": "go_go",
+   "label": "go()",
+   "file_type": "code",
+   "source_file": "go.js",
+   "source_location": "L2",
+   "community": 1,
+   "community_name": "go.js",
+   "norm_label": "go"
+  },
+  {
+   "id": "lib",
+   "label": "lib.ts",
+   "file_type": "code",
+   "source_file": "lib.ts",
+   "source_location": "L1",
+   "terms": "export:3 idle:1 work:1 function:3 return:3 run:1 worker:1",
+   "tokens": 13,
+   "community": 0,
+   "community_name": "lib.ts",
+   "norm_label": "lib ts"
+  },
+  {
+   "id": "lib_idle",
+   "label": "idle()",
+   "file_type": "code",
+   "source_file": "lib.ts",
+   "source_location": "L3",
+   "community": 0,
+   "community_name": "lib.ts",
+   "norm_label": "idle"
+  },
+  {
+   "id": "lib_run",
+   "label": "run()",
+   "file_type": "code",
+   "source_file": "lib.ts",
+   "source_location": "L1",
+   "community": 0,
+   "community_name": "lib.ts",
+   "norm_label": "run"
+  },
+  {
+   "id": "lib_work",
+   "label": "work()",
+   "file_type": "code",
+   "source_file": "lib.ts",
+   "source_location": "L2",
+   "community": 0,
+   "community_name": "lib.ts",
+   "norm_label": "work"
+  },
+  {
+   "id": "make",
+   "label": "make.js",
+   "file_type": "code",
+   "source_file": "make.js",
+   "source_location": "L1",
+   "terms": "exports:1 module:1 function:1 return:1",
+   "tokens": 4,
+   "community": 1,
+   "community_name": "go.js",
+   "norm_label": "make js"
+  }
+ ],
+ "edges": [
+  {
+   "source": "bench",
+   "target": "bench_worker",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "bench.ts",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "bench",
+   "target": "lib",
+   "relation": "imports_from",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "bench.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "bench",
+   "target": "lib_run",
+   "relation": "calls",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "call",
+   "source_file": "bench.ts",
+   "source_location": "L3",
+   "weight": 1
+  },
+  {
+   "source": "bench",
+   "target": "lib_run",
+   "relation": "imports",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "bench.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "bench_worker",
+   "target": "lib",
+   "relation": "imports_from",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "bench.worker.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "bench_worker",
+   "target": "lib_work",
+   "relation": "calls",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "call",
+   "source_file": "bench.worker.ts",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "bench_worker",
+   "target": "lib_work",
+   "relation": "imports",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "bench.worker.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "go",
+   "target": "go_go",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "go.js",
+   "source_location": "L2",
+   "weight": 1
+  },
+  {
+   "source": "go",
+   "target": "make",
+   "relation": "imports_from",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "import",
+   "source_file": "go.js",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "go_go",
+   "target": "make",
+   "relation": "calls",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "context": "call",
+   "source_file": "go.js",
+   "source_location": "L3",
+   "weight": 1
+  },
+  {
+   "source": "lib",
+   "target": "lib_idle",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "lib.ts",
+   "source_location": "L3",
+   "weight": 1
+  },
+  {
+   "source": "lib",
+   "target": "lib_run",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "lib.ts",
+   "source_location": "L1",
+   "weight": 1
+  },
+  {
+   "source": "lib",
+   "target": "lib_work",
+   "relation": "defines",
+   "confidence": "EXTRACTED",
+   "confidence_score": 1,
+   "source_file": "lib.ts",
+   "source_location": "L2",
+   "weight": 1
+  }
+ ],
+ "hyperedges": []
+}

@@ -363,6 +363,26 @@ fn a_file_above_one_mebibyte_is_refused() {
 }
 
 #[test]
+fn code_graph_path_is_a_normalized_project_relative_file() {
+    assert_eq!(parse("").unwrap().code.graph, None);
+    assert_eq!(
+        parse("[code]\ngraph = \"./out//graph.json\"\n").unwrap().code.graph.as_deref(),
+        Some("out/graph.json")
+    );
+    for (text, needle) in [
+        ("[code]\ngraph = \"../graph.json\"\n", "must not contain \"..\""),
+        ("[code]\ngraph = \"/etc/graph.json\"\n", "relative to the project root"),
+        ("[code]\ngraph = \".\"\n", "must name a file"),
+        ("[code]\ngraph = 3\n", "non-empty string"),
+        ("[code]\nserver = \"x\"\n", "unknown key; valid keys: graph"),
+    ] {
+        let e = parse_err(text);
+        assert!(e.message.contains(needle), "{text}: {e}");
+        assert_eq!(e.line, Some(2), "{text}");
+    }
+}
+
+#[test]
 fn sandbox_backend_defaults_to_auto_and_accepts_the_four_values() {
     use ader_config::SandboxBackend::{Auto, Bwrap, Landlock, Off};
     assert_eq!(parse("").unwrap().sandbox.backend, Auto);
