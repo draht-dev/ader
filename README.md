@@ -135,10 +135,11 @@ files are also protected from changes.
 
 ### Running commands on Linux
 
-**Programs have no network by default.** Run `npm install`, `cargo fetch` or
-`pip install` outside ader, or use bubblewrap and list trusted hosts in
-[`allow.net`](docs/network.md#allownet) in your global file. Scripts can also
-reach these hosts through `tools.net.fetch`. Programs get a private home
+**Programs have no network by default.** With bubblewrap, tests that start a server
+on `localhost` work all the same. With Landlock [they fail](docs/sandbox.md#tests-that-start-a-local-server).
+Run `npm install`, `cargo fetch` or `pip install` outside ader, or use bubblewrap and
+list trusted hosts in [`allow.net`](docs/network.md#allownet) in your global file.
+Scripts can also reach these hosts through `tools.net.fetch`. Programs get a private home
 directory. See [toolchains and caches](docs/sandbox.md#toolchains-and-package-caches-in-the-home-directory)
 to share installed packages or let Cargo download new ones.
 

@@ -67,7 +67,7 @@ project at all (see the table).
 | `mcp.<name>` of the global file | fixed | not change it; may write `enabled = false` to switch the server off ([mcp.md](mcp.md)) |
 | `mcp.<name>` of the project | permitted by the global file | define a server; a stdio server only while the sandbox is on, `env` and `headers` only with variables in `mcp.project_env`, `url` only with a host in `mcp.project_hosts`. The program must also be in the effective `allow.exec`, but that is no error at the start: [the first use fails](mcp.md#servers-of-a-project-file) |
 | `mcp.<name>.sandbox` | global only | not set it at all, also not to `true` or on an entry that only switches the server off: `false` runs the server [with the user's rights](mcp.md#outside-the-sandbox) |
-| `mcp.project_env`, `mcp.project_hosts` | global only | not set them at all; without them no server of a project file gets a variable or a connection |
+| `mcp.project_env`, `mcp.project_hosts` | global only | not set them at all; without them no server of a project file gets a variable, and none may have a `url` |
 
 The effective value of a field both files set is the project's, which is known to be at least as
 strict as the global one (`hooks.deny` is the exception: the global patterns, then the project's). For lists this is the intersection in effect: the project list is a

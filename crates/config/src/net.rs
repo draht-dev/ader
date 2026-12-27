@@ -209,6 +209,16 @@ impl NetRule {
         Ok(Self { host, port })
     }
 
+    /// Whether the entry is this machine itself.
+    pub fn is_loopback(&self) -> bool {
+        match &self.host {
+            Pattern::Exact(NetHost::Ip(ip)) => ip.is_loopback(),
+            Pattern::Exact(NetHost::Name(name)) | Pattern::Below(name) => {
+                name == "localhost" || is_below(name, "localhost")
+            }
+        }
+    }
+
     fn allows_port(&self, port: u16) -> bool {
         self.port.map_or(DEFAULT_PORTS.contains(&port), |p| p == port)
     }

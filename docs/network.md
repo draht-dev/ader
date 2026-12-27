@@ -1,13 +1,13 @@
 # Network access of scripts and programs
 
-By default neither the model's scripts nor the programs they start have a network (programs, as long as the
-sandbox is on). `allow.net` lists the hosts they may reach, and the same list holds for both:
+By default neither the model's scripts nor the programs they start can reach anything over the network (programs, as
+long as the sandbox is on). `allow.net` lists the hosts they may reach, and the same list holds for both:
 
 * scripts call `tools.net.fetch`, a host function of ader;
-* programs started by `tools.exec` get a proxy that ader runs for the call, and nothing else.
+* programs started by `tools.exec` get a proxy that ader runs for the call, and no other way out.
 
 ader's own traffic is separate and not affected by any of this: requests to the model provider and to
-[MCP servers](mcp.md) with a `url`. An MCP server that is a program has no network in the sandbox, whatever is
+[MCP servers](mcp.md) with a `url`. An MCP server that is a program reaches nothing outside the sandbox, whatever is
 listed here. One with `sandbox = false` has your network, and this list does not hold for it.
 
 ## `allow.net`
@@ -82,13 +82,15 @@ To reach a development server by name, list both: `net = ["localhost:3000", "127
 
 ## Programs started by `tools.exec`
 
-With an empty `allow.net` a program in the sandbox has no network at all, as described in [sandbox.md](sandbox.md).
-With `[sandbox] backend = "off"` it is not confined and has the whole network, unless the global list names
+With an empty `allow.net` a program in the sandbox reaches nothing outside of it. Under bubblewrap it can still start a
+server and connect to it, [within one call](sandbox.md#tests-that-start-a-local-server). Under Landlock it gets no network
+socket. With `[sandbox] backend = "off"` it is not confined and has the whole network, unless the global list names
 hosts: then `exec` is refused.
 
-With entries, the program runs in a network namespace of its own in which there is only a loopback
-interface with ader's proxy on it, `http://127.0.0.1:3128`. `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy` and
-`https_proxy` name it, `NO_PROXY` and `no_proxy` are empty. The proxy
+With entries, the program's own network, which has only a loopback interface, also holds ader's proxy at
+`http://127.0.0.1:3128`. `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy` and `https_proxy` name it. `NO_PROXY` and `no_proxy`
+are `localhost,127.0.0.1,::1,[::1]`, so that a program finds the servers it started itself. If `allow.net` lists
+`localhost`, a name below it or a loopback address, they are [empty](#a-server-on-your-machine). The proxy
 
 * passes on plain `http://` requests and `CONNECT host:port`, to listed hosts, with the same check of
   the resolved addresses as `net.fetch`; anything else gets `403` with the reason in its body, and the result of
@@ -100,10 +102,17 @@ interface with ader's proxy on it, `http://127.0.0.1:3128`. `HTTP_PROXY`, `HTTPS
 * refuses a request that contains one of ader's credentials, as far as it can see one (not inside a tunnel);
 * starts with the call and ends with it, connections included.
 
-Direct connections, UDP, DNS, raw sockets and the loopback of the machine are out of reach. This does not
-depend on the program's cooperation: the namespace has no way out, and seccomp allows no sockets but TCP and
+Direct connections to anything outside the call, UDP, DNS, raw sockets and the loopback of the machine are out of
+reach. This does not depend on the program's cooperation: the namespace has no way out, and seccomp allows no sockets but TCP and
 UNIX ones. The proxy's listening socket is opened inside the namespace by ader's helper before the program starts,
 and passed out to ader, so only the programs of this call can connect to it.
+
+### A server on your machine
+
+A program reaches a server that runs on your machine only through the proxy, and only if you list it, for example
+`net = ["127.0.0.1:3000"]`. `NO_PROXY` is then empty, because a program that asks `127.0.0.1` directly finds only what it
+started itself. That has a price: programs that follow `HTTP_PROXY` now ask the proxy for their own servers on
+`localhost`, too, and get a `403`. Tell them to connect directly, as in `curl --noproxy '*'`.
 
 ### Backends
 
@@ -173,7 +182,7 @@ and a `host_call` event ([events.md](events.md)), with the function `@net`:
   and trusts the Mozilla root certificates only, not certificates installed on the machine. The proxy for
   programs also connects directly.
 * `net.fetch` returns text only, and downloads are held in memory.
-* Programs that ignore the proxy variables have no network. That includes `ssh`, `git` over SSH and Node.js without its own
+* Programs that ignore the proxy variables reach no listed host. That includes `ssh`, `git` over SSH and Node.js without its own
   proxy setting; `git` over HTTPS, `curl`, `cargo`, `npm` and `pip` use them.
 * The proxy speaks HTTP/1.x and does not pass on protocol upgrades (WebSockets) on plain `http://`; they work
   inside a `CONNECT` tunnel.

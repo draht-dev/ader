@@ -26,14 +26,17 @@ impl Backend {
     }
 }
 
-/// What the program may do on the network (draht-dev/ader#14).
+/// What the program may reach on the network (draht-dev/ader#14). Under bubblewrap it has TCP either way, in a
+/// network namespace of its own that nothing leads out of (draht-dev/ader#78).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Net {
+    /// Nothing but what it started itself. Under Landlock, which shares the machine's network, not even that: it
+    /// gets no network socket.
     None,
-    /// TCP inside its own network namespace, where the only thing to reach is ader's proxy at
-    /// [`crate::PROXY_ADDR`]. Bubblewrap only: Landlock can limit the port of a connection but not its
-    /// host, so without a namespace a program could connect to that port of any machine.
+    /// Also ader's proxy, at [`crate::PROXY_ADDR`] of its own network. Bubblewrap only: Landlock can limit the
+    /// port of a connection but not its host, so without a namespace a program could connect to that port of any
+    /// machine.
     Proxy {
         /// The UNIX socket ([`crate::Handoff`]) that takes the proxy's listener out of the namespace.
         handoff: Os,
