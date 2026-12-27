@@ -318,7 +318,7 @@ exec = ["git"]
 git = "commit"
 ```
 
-It needs [bubblewrap](#where-bubblewrap-comes-from) and Git 2.31 or newer. The model is told to commit only when the
+It needs [bubblewrap](#where-bubblewrap-comes-from) and Git 2.33.1 or newer. The model is told to commit only when the
 task or the project's instructions ask for it. A project's `ader.toml` can switch it off with `git = "read"`, but never on.
 The setting holds for every program in `allow.exec`, for example for a release script.
 
@@ -374,6 +374,7 @@ index and settings. Up to 100 submodules that are set up take commits too.
 
 - The project is a subfolder of a repository, or itself the checkout of a submodule.
 - `allow.read` does not cover `.git`.
+- Git is older than 2.33.1.
 - Programs run under Landlock. They write in place there, so nobody could check the changes first. ader says that once per task.
 
 It also stays read-only for a repository nested in the project that is no submodule, and for [MCP servers](mcp.md).

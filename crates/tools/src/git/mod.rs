@@ -11,6 +11,7 @@ mod process;
 mod repo;
 mod settings;
 mod take;
+pub mod version;
 
 use std::path::{Path, PathBuf};
 

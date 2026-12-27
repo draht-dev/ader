@@ -93,6 +93,8 @@ pub struct SandboxRuntime {
     fallback: OnceLock<String>,
     /// A program ran under Landlock although programs may commit.
     misses_commits: OnceLock<()>,
+    /// What `git version` says, once somebody had to know.
+    git_version: OnceLock<String>,
     reclaimed: Once,
 }
 
@@ -223,6 +225,7 @@ impl SandboxRuntime {
             bwrap: OnceLock::new(),
             fallback: OnceLock::new(),
             misses_commits: OnceLock::new(),
+            git_version: OnceLock::new(),
             reclaimed: Once::new(),
         }
     }
@@ -755,6 +758,14 @@ impl SandboxRuntime {
             identity: settings.identity(),
             dir: job.join("git"),
         };
+        let version = match self.git_version.get() {
+            Some(version) => version,
+            None => {
+                let version = git::version::ask(&runner, &repos.top)?;
+                self.git_version.get_or_init(|| version)
+            }
+        };
+        git::version::check(version)?;
         Ok((repos, settings, runner))
     }
 
