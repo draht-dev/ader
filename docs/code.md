@@ -3,9 +3,25 @@
 When a project has a code graph, scripts get three functions for questions that otherwise take a loop of text
 searches. Without a graph the functions do not exist, and the prompt is the same as without the feature.
 
-ader reads the graph and never builds it. Run `draht-tools kg build` in the project root, or let a script do it with
-`exec` if `draht-tools` is in `allow.exec`. The graph is `.planning/codebase/graph.json`; `[code] graph = "path"` in
-`ader.toml` names another file ([config.md](config.md)). It has to be inside `allow.read`.
+## Build a graph
+
+`draht-tools` is a separate command-line tool that maps the relationships between files and symbols.
+It comes with the npm package `@draht/coding-agent`. ader only reads the graph.
+
+Install the package once with npm. This is the version tested with ader, using Node.js 24.24.0.
+
+```sh
+npm install --global @draht/coding-agent@2026.12.25-1
+```
+
+In the project root, build the graph **before** starting an ader task.
+
+```sh
+draht-tools kg build
+```
+
+The command writes `.planning/codebase/graph.json`. To read another graph, set
+[`code.graph`](reference.md#code-graph) in `ader.toml`. The file must be inside `allow.read`.
 
 ## The functions
 

@@ -1,5 +1,32 @@
 # Tools inside codemode
 
+Use `await` for each `tools.*` call. Pass one object, for example
+`return await tools.fs.read({ path: "README.md" })`. Paths start at the project
+root. A `?` marks an optional field. A policy refusal throws a `Violation` with
+the rule and a hint. [Budgets and deny patterns](budgets.md) also apply.
+
+| Name | Arguments | Result | What can go wrong |
+| --- | --- | --- | --- |
+| `tools.fs.read` | `{path, offset?, length?}` in bytes | UTF-8 string, or `{text, redacted: true}` for masked text. A range gives `{text, offset, bytes, total_bytes, eof, redacted?}`. | Needs `allow.read` and a regular file. Read large files in parts. Minimum length is 4. |
+| `tools.fs.list` | `{path?, recursive?}`, default `.` and one level | `{entries, truncated, total?, denied?}`. Up to 5,000 entries with `path`, `type` and `size`. | Needs `allow.read`. Recursive lists skip `.git` and ignored files. |
+| `tools.fs.write` | `{path, content}` | Creates or replaces a file and returns `{bytes}`. | Needs `allow.write`. Protected paths and writes over `budget.max_file_kb` are refused. |
+| `tools.fs.rename` | `{from, to}` | Moves a file, link or directory and returns `{renamed}`. | Both paths must pass `allow.write` and be unprotected. |
+| `tools.fs.remove` | `{path}` | Deletes a file, link or empty directory and returns `{removed}`. | Needs `allow.write`. Protected paths and nonempty directories are refused. |
+| `tools.exec` | `{cmd, args?, cwd?, stdin?, timeout_s?}` | `{code, stdout, stderr, timed_out, truncated}` plus optional [output files](#large-results-and-output-files). | Use a bare program name in `allow.exec` and an allowed directory. The [sandbox](sandbox.md) can block the program or its actions. |
+| `tools.net.fetch` | `{url, method?, headers?, body?}`, default GET | `{status, url, headers, body, truncated}`, even for HTTP errors. | Each host must pass [`allow.net`](network.md). Credentials, oversized bodies and invalid UTF-8 can stop a call. |
+| `tools.code.exports` | `{file?, unreferenced?}` | Exports with status `used`, `unreferenced` or `uncertain`. | A stale [graph](code.md) or an answer too large to return fails the call. |
+| `tools.code.references` | `{symbol}` in `file:name` form | Uses of a symbol, with file, line and kind. | Unknown or ambiguous symbols fail. Check `incomplete` for repeated calls. |
+| `tools.code.importers` | `{file}` | Files that import or re-export this file. | Unknown files fail. All three graph tools see only files in `allow.read`. |
+| `api()` | None, or names and [queries](#looking-up-a-tool) | Names immediately, or `await` the documentation for a query. | At most 32 arguments and 1,024 UTF-8 bytes per name or query. |
+| `text(value)` | One value | Adds it to the script output. Returns `undefined`. | Long output is cut. Over 64 MiB fails the script. |
+| `console.log(...values)` | Any values. Also `info`, `warn` and `error`. | Adds one line to the script output. Returns `undefined`. | Same output limits as `text()`. |
+| `store(key, value)` | String key and JSON value, or `undefined` to delete | Saves a value for later scripts in this task. Returns `undefined`. | Invalid keys or values fail. Limit 256 KiB per value and 1 MiB total including keys. |
+| `load(key)` | String key | Saved value or `undefined` if absent. | A non-string key fails. |
+| `// @options:` | First line only, for example `// @options: {"timeout_ms": 30000, "max_output_tokens": 2000}` | Can lower either or both limits for this script. | Unknown fields or invalid JSON fail. Use integer milliseconds from 1 to 2,147,483,647 and a nonnegative safe integer token count. |
+
+`api()` tells you what is available here. The network tool needs at least one
+host in `allow.net`. The graph tools need a readable graph when the task starts.
+
 The [catalog](../crates/tools/src/catalog.rs) is fixed for one task. It drives
 the prompt's TypeScript declarations, discovery and host dispatch. The
 sanitized catalog is sorted by identifier. Registering the same tools in a

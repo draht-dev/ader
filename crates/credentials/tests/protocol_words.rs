@@ -171,3 +171,12 @@ fn the_list_is_sorted_and_free_of_duplicates() {
     sorted.dedup();
     assert_eq!(sorted, PROTOCOL_WORDS);
 }
+
+#[test]
+fn the_guide_lists_every_word() {
+    let documented: Vec<&str> = include_str!("../../../docs/protocol-words.md")
+        .lines()
+        .filter_map(|line| line.strip_prefix("- `")?.strip_suffix('`'))
+        .collect();
+    assert_eq!(documented, PROTOCOL_WORDS);
+}

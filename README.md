@@ -72,14 +72,32 @@ gh release download "${TAG:?Set TAG first}" -R draht-dev/ader \
 
 The installer verifies SHA-256 and runs the binary's `--version` before replacing
 `~/.local/bin/ader`. Set `ADER_INSTALL_DIR` to change the destination. Put that
-directory on your `PATH`. See [releases](docs/release.md) for targets and prerequisites.
+directory on your `PATH`. To read the guides offline, unpack the archive and
+open its `README.md`. See [releases](docs/release.md) for targets and prerequisites.
+
+### Running commands on Linux
+
+Install **bubblewrap** with your distribution's package manager if you want
+ader to run builds or tests. Use a current version. ader needs `--overlay` and
+`--overlay-src`, added in [0.11.0](https://github.com/containers/bubblewrap/releases/tag/v0.11.0).
+It also needs unprivileged user namespaces and overlayfs. Setuid builds are refused.
+
+ader checks [fixed locations](docs/sandbox.md#where-bubblewrap-comes-from) for
+`bwrap` and ignores `PATH`. For another location, set `bwrap_path` under
+`[sandbox]` in your **global** `~/.config/ader/ader.toml` to the absolute path
+of the executable.
+
+If bubblewrap is missing or unusable, the default `auto` setting tries Landlock.
+Under Landlock a program cannot create, rename or remove entries directly in the
+project root. A build that creates `dist/` there can fail. If neither sandbox
+can enforce your rules, ader refuses to run the command.
 
 ## Providers
 
 Select a model with `--model provider/id` or `model.use`. The default is
 `anthropic/claude-haiku-5-5`. Set credentials and endpoints outside the project,
 in the environment. Every configured provider key must be at least 16 bytes
-and cannot be all or part of a [reserved protocol word](crates/credentials/src/lib.rs).
+and cannot be all or part of a [reserved protocol word](docs/protocol-words.md).
 Unset unused credentials. See [credential handling](docs/security.md#credentials-and-redaction)
 for redaction limits and the Linux pipe option.
 
@@ -91,8 +109,9 @@ for redaction limits and the Linux pipe option.
 | `openai-compat/<model>` | `OPENAI_COMPAT_API_KEY` (optional) | `OPENAI_COMPAT_BASE_URL` (required) |
 
 For a local Chat Completions server, use `openai-compat`. It never uses
-`OPENAI_API_KEY`. The server should support streaming, tool calls and usage
-reporting. Without usable token counts ader stops further work.
+`OPENAI_API_KEY`. If you use a proxy, add the local host to
+[`NO_PROXY`](docs/providers.md#proxies). The server should support streaming,
+tool calls and usage reporting. Without usable token counts ader stops further work.
 
 ```sh
 OPENAI_COMPAT_BASE_URL=http://127.0.0.1:8080/v1 \
@@ -104,7 +123,7 @@ costs and the checks before tool calls run.
 
 `model.use` and `--model` also take a role such as `implement`: a chain of models
 from `.draht/router.json`. If the first gives no answer, the next one takes over.
-Every request, with or without a role, is logged with its cost in `.ader/costs.jsonl`.
+By default, ader logs each request's cost in `.ader/costs.jsonl`, with or without a role.
 See [roles, fallback and the cost log](docs/router.md).
 
 ## Modes
@@ -117,7 +136,8 @@ See [roles, fallback and the cost log](docs/router.md).
 | `ader` | On a terminal: a line mode. The prompts share one conversation, and Ctrl+C stops only the running task. See [line mode](docs/repl.md). |
 
 Progress and diagnostics go to stderr. Use `-C <dir>` to choose a project,
-`--effort` for reasoning effort and `--no-session` to skip the conversation log.
+`--effort` for reasoning effort and `--no-session` to skip both the conversation
+and cost logs. The [tool audit log](docs/security.md#local-files) is separate.
 See the [event and RPC reference](docs/events.md) for schemas and exit codes.
 
 `AGENTS.md` in the project root and the project's skills (`.agents/skills`,
@@ -145,8 +165,10 @@ its `ader.toml` and set your own limits in the global file (usually
 - [Linux sandbox](docs/sandbox.md) covers bubblewrap, Landlock and seccomp. On macOS
   the default sandbox refuses commands. File tools still work.
 
-Git hooks and included Git configuration files are protected from scripts, also when
-a repository elsewhere in the project or the allowed roots names them.
+**You commit the changes.** ader leaves edits in the working tree. Even when
+you allow `git`, the sandbox makes all of `.git/` read-only. Git can show
+history and differences, but cannot stage, commit or merge. Scripts also cannot
+change Git hooks or included Git configuration files.
 
 ## Inside codemode
 
@@ -167,7 +189,7 @@ output files and the contract for tool providers.
 
 Run `cargo test --workspace` for the Rust suite and `scripts/test-install.sh` for the
 offline installer tests (Python 3, curl, tar, gzip and a SHA-256 tool). The
-[eval suite](evals/spike0) runs 13 coding tasks, four harness checks, cache
+[eval suite](https://github.com/draht-dev/ader/tree/main/evals/spike0) runs 13 coding tasks, four harness checks, cache
 measurements and benchmarks for startup and idle memory. It can compare two
 variants and says whether a difference is larger than chance.
 
