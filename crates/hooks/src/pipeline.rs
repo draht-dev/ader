@@ -1,6 +1,7 @@
 //! The fixed order around every host call.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::io::{self, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
@@ -11,7 +12,7 @@ use std::time::Instant;
 use ader_config::Hooks;
 use ader_engine::HostError;
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::audit::{now_rfc3339, recorded, sanitize_args, AuditEntry, AuditLog, Outcome};
 use crate::redact::Redactor;
@@ -66,6 +67,8 @@ struct Origin<'s> {
     stop: &'s dyn Fn() -> bool,
     seq: Option<u64>,
     host_made: bool,
+    /// More arguments for the log.
+    noted: Option<&'s RefCell<Map<String, Value>>>,
 }
 
 /// Most calls kept for [`Pipeline::take_calls`]; later ones are only counted. A script that
@@ -192,6 +195,20 @@ impl Pipeline {
         budget: impl FnOnce(&P) -> Result<(), HostError>,
         body: impl FnOnce(P) -> Result<Value, HostError>,
     ) -> Result<Value, HostError> {
+        self.run_noted(seq, call, &RefCell::default(), policy, budget, body)
+    }
+
+    /// [`Pipeline::run_numbered`] for a function that knows only at its end what belongs into the audit log: what is in
+    /// `noted` then is added to the arguments.
+    pub fn run_noted<P>(
+        &self,
+        seq: Option<u64>,
+        call: &Call<'_>,
+        noted: &RefCell<Map<String, Value>>,
+        policy: impl FnOnce() -> Result<P, HostError>,
+        budget: impl FnOnce(&P) -> Result<(), HostError>,
+        body: impl FnOnce(P) -> Result<Value, HostError>,
+    ) -> Result<Value, HostError> {
         let prepare = || {
             Ok(Prepared { log_args: call.log_args.clone(), truncate: call.truncate, refuse_over_limit: None })
         };
@@ -202,7 +219,7 @@ impl Pipeline {
             policy,
             budget,
             body,
-            Origin { stop: &|| false, seq, host_made: true },
+            Origin { stop: &|| false, seq, host_made: true, noted: Some(noted) },
         )
     }
 
@@ -235,7 +252,14 @@ impl Pipeline {
         until: Until<'_>,
     ) -> Result<Value, HostError> {
         let Until { stop, seq } = until;
-        self.run_inner(function, prepare, policy, budget, body, Origin { stop, seq, host_made: false })
+        self.run_inner(
+            function,
+            prepare,
+            policy,
+            budget,
+            body,
+            Origin { stop, seq, host_made: false, noted: None },
+        )
     }
 
     /// `host_made`: the function is ader's own, so truncation metadata in its result is the
@@ -250,7 +274,7 @@ impl Pipeline {
         body: impl FnOnce(P) -> Result<Value, HostError>,
         how: Origin<'_>,
     ) -> Result<Value, HostError> {
-        let Origin { stop, seq, host_made } = how;
+        let Origin { stop, seq, host_made, noted } = how;
         let seq = seq.unwrap_or_else(|| self.next_seq());
         let started = Instant::now();
         let mut prepared = None;
@@ -284,7 +308,10 @@ impl Pipeline {
             }
             Err(err) => Err(self.redact_error(err)),
         };
-        let log_args = prepared.map_or(Value::Null, |p| p.log_args);
+        let mut log_args = prepared.map_or(Value::Null, |p| p.log_args);
+        if let (Value::Object(args), Some(noted)) = (&mut log_args, noted) {
+            args.append(&mut noted.take());
+        }
         self.log_call(seq, function, log_args, &outcome, started);
         outcome
     }

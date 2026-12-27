@@ -262,8 +262,15 @@ impl<'a> Git<'a> {
 /// What to say of a process that failed.
 pub fn message(args: &[&str], err: &[u8]) -> String {
     let said = String::from_utf8_lossy(err);
-    let said: String = said.trim().replace('\n', " ").chars().take(MAX_MESSAGE).collect();
-    let said = said.strip_prefix(SETUP_FAILED).map_or(said.as_str(), str::trim);
+    // Whole words: whoever masks secrets later would not recognise half of one.
+    let mut short = String::new();
+    for word in said.split_whitespace().take_while(|word| word.len() < MAX_MESSAGE) {
+        if short.len() + word.len() > MAX_MESSAGE {
+            break;
+        }
+        short.extend([word, " "]);
+    }
+    let said = short.strip_prefix(SETUP_FAILED).unwrap_or(&short).trim();
     format!("git {}: {}", args.first().unwrap_or(&""), if said.is_empty() { "it failed" } else { said })
 }
 

@@ -1,6 +1,6 @@
 //! `exec`: run an allowed program without a shell.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -250,6 +250,8 @@ pub struct ExecEnv<'a> {
     pub record: &'a dyn Fn(Record),
     /// Set when the call may have changed the project.
     pub changed: &'a Cell<bool>,
+    /// More for the audit log.
+    pub noted: &'a RefCell<Map<String, Value>>,
 }
 
 /// Runs the program on this thread: one poll loop feeds stdin and drains both pipes. Only
@@ -410,6 +412,10 @@ pub fn body(
         env.changed.set(job.changed_project());
         outcome = finished?;
         timed_out |= outcome.timed_out;
+        if !outcome.refs.is_empty() {
+            let refs: Vec<_> = outcome.refs.iter().map(|moved| moved.masked(env.redactor)).collect();
+            env.noted.borrow_mut().insert("git_refs".into(), refs.into());
+        }
         if status.code() != Some(0) {
             let (output, toolchains) = ([&out.head[..], &err.head], &env.sandbox.toolchains);
             let mut hints: Vec<String> = outcome.hint.take().into_iter().collect();

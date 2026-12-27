@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use ader_config::{Config, GitAccess, SandboxBackend};
 use ader_tools::ToolHost;
-use serde_json::Value;
+use serde_json::{json, Value};
 use tempfile::TempDir;
 
 /// Prints why, and says that the test cannot run here.
@@ -161,6 +161,46 @@ impl Repo {
             fs::write(&release, text).unwrap();
             result
         })
+    }
+
+    /// A repository that says who commits: the binary gets no variables from the test.
+    pub fn with_identity() -> Self {
+        let repo = Self::new(&[]);
+        repo.git(&["config", "user.name", "Someone"]);
+        repo.git(&["config", "user.email", "someone@example.org"]);
+        repo.write(".git/info/exclude", "said-*\n");
+        repo
+    }
+
+    /// Runs the real binary with a model that asks for one program. What `exec` said about it.
+    pub fn binary(&self, name: &str, cmd: &str, args: &[&str]) -> Value {
+        self.binary_with(name, cmd, args, "bwrap", |_| {}).0
+    }
+
+    /// The same with another backend and environment, and with what the binary printed.
+    pub fn binary_with(
+        &self,
+        name: &str,
+        cmd: &str,
+        args: &[&str],
+        backend: &str,
+        tweak: impl FnOnce(&mut Command),
+    ) -> (Value, Output) {
+        let global = TempDir::new().unwrap();
+        let settings = format!(
+            "[allow]\nexec = [\"git\", \"sh\"]\n[sandbox]\nbackend = \"{backend}\"\ngit = \"commit\"\n"
+        );
+        fs::write(global.path().join("ader.toml"), settings).unwrap();
+        let (call, said) = (json!({"cmd": cmd, "args": args}), format!("said-{name}"));
+        let script = format!(
+            "const r = await tools.exec({call}).catch((e) => ({{ violation: e.message }})); await tools.fs.write({{ path: '{said}', content: JSON.stringify(r) }});"
+        );
+        let out = super::task::run(&self.root, global.path(), &[&script], tweak);
+        assert!(out.status.success(), "{out:?}");
+        let said = self.root.join(said);
+        let text = fs::read_to_string(&said).unwrap_or_else(|_| panic!("{out:?}"));
+        fs::remove_file(said).unwrap();
+        (serde_json::from_str(&text).unwrap(), out)
     }
 
     /// Git finds nothing wrong in the repository, and nothing is locked.

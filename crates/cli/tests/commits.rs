@@ -112,6 +112,87 @@ fn a_program_that_leaves_git_alone_changes_nothing_there() {
     assert_eq!(repo.read("dir/new"), "x\n");
 }
 
+/// Whoever looks for what a task did finds it there, also after the branch is gone.
+#[test]
+fn the_audit_entry_of_a_call_names_what_moved() {
+    if cannot_run() {
+        return;
+    }
+    let repo = Repo::new(&[]);
+    let (host, old) = (repo.host(), repo.git(&["rev-parse", "HEAD"]));
+    sh(&host, "git commit -q --allow-empty -m x; git switch -qc new; git tag v1");
+    sh(&host, "true");
+    let new = repo.git(&["rev-parse", "HEAD"]);
+    let log = fs::read_to_string(repo.root.join(".ader/audit.jsonl")).unwrap();
+    let entries: Vec<serde_json::Value> =
+        log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let refs = &entries[0]["args"]["git_refs"];
+    let expected = [
+        format!("refs/heads/main {old} {new}"),
+        format!("refs/heads/new none {new}"),
+        format!("refs/tags/v1 none {new}"),
+        "HEAD refs/heads/main refs/heads/new".to_owned(),
+    ];
+    assert_eq!(refs, &json!(expected), "{log}");
+    assert!(entries[0]["args"]["args"].is_array() && entries[1]["args"].get("git_refs").is_none(), "{log}");
+}
+
+/// Names are cut to fit into the log, and a key in one is masked before that.
+#[test]
+fn a_key_in_the_name_of_a_branch_is_masked_in_the_audit_log() {
+    if cannot_run() {
+        return;
+    }
+    let repo = Repo::with_identity();
+    let long = format!("{}/sk-test-key-123456", "n".repeat(80));
+    assert_eq!(repo.binary("key", "git", &["branch", &long])["applied_changes"], 1);
+    let log = fs::read_to_string(repo.root.join(".ader/audit.jsonl")).unwrap();
+    assert!(log.contains("git_refs") && !log.contains("sk-"), "{log}");
+}
+
+/// Programs have no key. The user would take the commits for signed ones.
+#[test]
+fn whoever_signs_commits_is_told_that_these_are_not_signed() {
+    if cannot_run() {
+        return;
+    }
+    let repo = Repo::with_identity();
+    let home = tempfile::TempDir::new().unwrap();
+    fs::write(home.path().join(".gitconfig"), "[commit]\n\tgpgSign = true\n").unwrap();
+    let run = |args: &[&str]| {
+        repo.binary_with("signed", "git", args, "bwrap", |c| {
+            c.env("HOME", home.path());
+        })
+        .0
+    };
+    let result = run(&["commit", "-q", "--allow-empty", "-m", "x"]);
+    assert_eq!((code(&result), repo.log()), (0, "x first".into()), "{result}");
+    assert!(result["sandbox_hint"].as_str().unwrap().contains("signatures"), "{result}");
+    // Not for a branch, which has none.
+    let result = run(&["branch", "new"]);
+    assert_eq!((&result["applied_changes"], result.get("sandbox_hint")), (&json!(1), None), "{result}");
+}
+
+/// Under Landlock a program writes in place, so nobody could look at what it did to the repository first.
+#[test]
+fn the_user_is_told_once_that_nobody_can_commit_without_bubblewrap() {
+    if let Some(why) = landlock_problem() {
+        return eprintln!("SKIPPED native backend: {why}");
+    }
+    let repo = Repo::with_identity();
+    let before = repo.listing();
+    let (result, out) =
+        repo.binary_with("landlock", "git", &["commit", "--allow-empty", "-m", "x"], "landlock", |_| {});
+    assert!(code(&result) > 0 && result["sandbox_hint"].as_str().unwrap().contains("bubblewrap"), "{result}");
+    let told: Vec<_> = task::events(&out, "warning");
+    assert_eq!(
+        told.iter().filter(|w| w["message"].as_str().unwrap().contains("cannot commit")).count(),
+        1,
+        "{told:?}"
+    );
+    assert!(repo.listing() == before);
+}
+
 /// Prints how long calls take, with `sync` done before. Not a test: the numbers depend on the machine.
 #[test]
 #[ignore = "takes a minute and says nothing about right or wrong"]

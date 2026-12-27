@@ -91,6 +91,8 @@ pub struct SandboxRuntime {
     bwrap: OnceLock<Result<PathBuf, NoBwrap>>,
     /// Why `auto` took Landlock, once it did.
     fallback: OnceLock<String>,
+    /// A program ran under Landlock although programs may commit.
+    misses_commits: OnceLock<()>,
     reclaimed: Once,
 }
 
@@ -220,6 +222,7 @@ impl SandboxRuntime {
             landlock: OnceLock::new(),
             bwrap: OnceLock::new(),
             fallback: OnceLock::new(),
+            misses_commits: OnceLock::new(),
             reclaimed: Once::new(),
         }
     }
@@ -311,6 +314,14 @@ impl SandboxRuntime {
         if let Some(why) = chosen.and_then(|chosen| chosen.fallback.as_ref()) {
             self.fallback.get_or_init(|| why.clone());
         }
+        if self.git == GitAccess::Commit && chosen.is_some_and(|chosen| chosen.backend == Backend::Landlock) {
+            self.misses_commits.get_or_init(|| ());
+        }
+    }
+
+    /// Whether a program ran where it cannot commit, although the user allows it.
+    pub fn misses_commits(&self) -> bool {
+        self.misses_commits.get().is_some()
     }
 
     /// Why programs run under Landlock although `auto` prefers bubblewrap, once one did.
@@ -630,10 +641,11 @@ impl SandboxRuntime {
                 found.independent.extend(indexed.dirs);
                 found.independent.extend(indexed.files);
                 found.git.crossed.extend(indexed.crossed);
-                let mut repos = None;
+                let (mut repos, mut signs) = (None, false);
                 if may_commit {
                     match self.repositories(sb, chosen, &job.dir) {
                         Ok((found, settings, runner)) => {
+                            signs = settings.signs;
                             let config = scratch.join(".gitconfig");
                             git::write(&config, &settings).map_err(|e| fail("Git settings", &e))?;
                             let vars = git::environment(&config, self.toolchains.env());
@@ -685,7 +697,7 @@ impl SandboxRuntime {
                         let upper = stage(&repos.top, "git")?;
                         repos.keep(&job.dir).map_err(|e| fail("the index of the repository", &e))?;
                         let why = git::log_message(run.argv0, run.args);
-                        Some(git::Staged { repos, upper, runner, why })
+                        Some(git::Staged { repos, upper, runner, why, signs })
                     }
                     None => None,
                 };
@@ -884,6 +896,8 @@ pub struct Outcome {
     /// `sandbox_hint`.
     pub conflict: Option<String>,
     pub hint: Option<String>,
+    /// The references that moved, for the audit log.
+    pub refs: Vec<git::Moved>,
 }
 
 /// One sandboxed call: its private directory (removed on drop) and what to do afterwards.
@@ -1231,7 +1245,11 @@ fn finish_staged(
     match result {
         Ok(applied) => Ok(Outcome {
             applied: applied.count + in_git,
-            hint: retained_hint(&applied.retained),
+            hint: [retained_hint(&applied.retained), take.as_ref().and_then(git::Take::hint)]
+                .into_iter()
+                .flatten()
+                .reduce(|a, b| a + " " + &b),
+            refs: take.as_ref().map(git::Take::moved).unwrap_or_default(),
             ..Outcome::default()
         }),
         Err(e) if e.restored && !e.theirs.is_empty() => Ok(conflict(&e.theirs)),

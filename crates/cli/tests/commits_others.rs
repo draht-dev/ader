@@ -253,44 +253,17 @@ fn a_cancelled_call_leaves_no_lock_and_no_half_of_a_commit() {
     assert!(none > 0);
 }
 
-/// Runs the real binary with a model that asks for one program. What `exec` said about it.
-fn binary(repo: &Repo, name: &str, cmd: &str, args: &[&str]) -> Value {
-    let global = tempfile::TempDir::new().unwrap();
-    let settings = "[allow]\nexec = [\"git\", \"sh\"]\n[sandbox]\nbackend = \"bwrap\"\ngit = \"commit\"\n";
-    fs::write(global.path().join("ader.toml"), settings).unwrap();
-    let (call, said) = (json!({"cmd": cmd, "args": args}), format!("said-{name}"));
-    let script = format!(
-        "const r = await tools.exec({call}); await tools.fs.write({{ path: '{said}', content: JSON.stringify(r) }});"
-    );
-    let out = task::run(&repo.root, global.path(), &[&script], |_| {});
-    assert!(out.status.success(), "{out:?}");
-    let said = repo.root.join(said);
-    let result =
-        serde_json::from_str(&fs::read_to_string(&said).unwrap_or_else(|_| panic!("{out:?}"))).unwrap();
-    fs::remove_file(said).unwrap();
-    result
-}
-
-/// A repository that says who commits: the binary gets no variables from the test.
-fn with_identity() -> Repo {
-    let repo = Repo::new(&[]);
-    repo.git(&["config", "user.name", "Someone"]);
-    repo.git(&["config", "user.email", "someone@example.org"]);
-    repo.write(".git/info/exclude", "said-*\n");
-    repo
-}
-
 /// The whole program with a model that asks for a commit.
 #[test]
 fn the_binary_commits_what_the_model_asks_for() {
     if cannot_run() {
         return;
     }
-    let repo = with_identity();
+    let repo = Repo::with_identity();
     repo.write("n", "n\n");
-    let result = binary(&repo, "add", "git", &["add", "n"]);
+    let result = repo.binary("add", "git", &["add", "n"]);
     assert_eq!((code(&result), &result["applied_changes"]), (0, &json!(1)), "{result}");
-    let result = binary(&repo, "commit", "git", &["commit", "-m", "by the model"]);
+    let result = repo.binary("commit", "git", &["commit", "-m", "by the model"]);
     assert_eq!((code(&result), &result["applied_changes"]), (0, &json!(1)), "{result}");
     assert_eq!(repo.git(&["log", "-1", "--format=%an %cn %s"]), "Someone Someone by the model");
     assert_eq!(repo.git(&["reflog", "-1", "--format=%gs %gn"]), "ader: git commit Someone");
@@ -303,10 +276,10 @@ fn of_two_commits_at_the_same_time_one_is_taken_over_and_the_other_says_why_not(
     if cannot_run() {
         return;
     }
-    let repo = with_identity();
+    let repo = Repo::with_identity();
     let commit = |name: &str| format!("echo {name} > {name}; git add {name}; git commit -qm {name}");
     let result = repo.during(&commit("one"), || {
-        let result = binary(&repo, "two", "sh", &["-c", &commit("two")]);
+        let result = repo.binary("two", "sh", &["-c", &commit("two")]);
         assert_eq!(result["applied_changes"], 3, "{result}");
     });
     conflict(&result, ".git/");
@@ -318,7 +291,7 @@ fn of_two_commits_at_the_same_time_one_is_taken_over_and_the_other_says_why_not(
         let results: Vec<Value> = thread::scope(|scope| {
             let run = |name: String| {
                 let (repo, script) = (&repo, format!("{}; sleep 0.3", commit(&name)));
-                scope.spawn(move || binary(repo, &name, "sh", &["-c", &script]))
+                scope.spawn(move || repo.binary(&name, "sh", &["-c", &script]))
             };
             let all = [run(format!("a{round}")), run(format!("b{round}"))];
             all.into_iter().map(|run| run.join().unwrap()).collect()

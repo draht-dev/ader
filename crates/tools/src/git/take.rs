@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ader_hooks::Redactor;
+
 use super::index::{self, Difference, Entries, Snapshot};
 use super::look::{merged, Head, Plan, RefChange, References, ROOTS, STATE};
 use super::process::{Alive, Ask, Git, Input, Sees, Transaction};
@@ -21,8 +23,22 @@ const PATIENCE: Duration = Duration::from_secs(1);
 const FEW: usize = 100;
 /// Git compares each of so many paths with each entry of the index. Beyond that it is faster to look at all files.
 const FEW_PATHS: usize = 1000;
+/// Characters of the name of a reference in the audit log, whose lines have a limit.
+const MAX_NAME: usize = 100;
 const INDEX: &str = "Stage the files again by their names in the project, with `git add`.";
 const MISSING: &str = "Make the commit with Git's own commands and without changing its files by hand.";
+
+/// A reference that moved: its name, and what it named before and names now.
+#[derive(Debug)]
+pub struct Moved([String; 3]);
+
+impl Moved {
+    /// For the audit log. Masked before it is cut: half a secret is one that nobody recognises.
+    pub fn masked(&self, redactor: &Redactor) -> String {
+        let cut = |text: &String| redactor.redact_str(text).chars().take(MAX_NAME).collect::<String>();
+        self.0.each_ref().map(cut).join(" ")
+    }
+}
 
 /// What a call changes in the repositories, on its way there. Every lock goes with it.
 pub struct Take<'a> {
@@ -140,6 +156,43 @@ impl Take<'_> {
             part.plan.refs.len() + usize::from(part.plan.head.is_some()) + usize::from(part.index.is_some())
         };
         self.parts.iter().map(one).sum()
+    }
+
+    /// For the audit log: each reference that moved.
+    pub fn moved(&self) -> Vec<Moved> {
+        let mut moved = Vec::new();
+        for Part { plan, .. } in &self.parts {
+            // Which submodule, if it is one.
+            let of = Some(plan.repo).filter(|repo| *repo > 0).and_then(|_| {
+                let own = self.repo(plan).own.strip_prefix(&self.staged.repos.top).ok()?;
+                Some(format!("{}: ", own.display()))
+            });
+            let mut add = |name: &str, old: Option<&str>, new: Option<&str>| {
+                let name = format!("{}{name}", of.as_deref().unwrap_or(""));
+                moved.push(Moved([name, old.unwrap_or("none").into(), new.unwrap_or("none").into()]));
+            };
+            for change in &plan.refs {
+                add(&change.name, change.old.as_deref(), change.new.as_deref());
+            }
+            if let Some((from, to)) = &plan.head {
+                let (Head::Branch(from) | Head::Commit(from), Head::Branch(to) | Head::Commit(to)) =
+                    (from, to);
+                add("HEAD", Some(from), Some(to));
+            }
+        }
+        moved
+    }
+
+    /// What the user has to know of commits that worked.
+    pub fn hint(&self) -> Option<String> {
+        let new = |Part { plan, .. }: &Part| {
+            let mut names = plan.refs.iter().filter_map(|change| change.new.as_ref());
+            names.any(|name| plan.objects.contains(name))
+        };
+        (self.staged.signs && self.parts.iter().any(new)).then(|| {
+            "The user's Git settings ask for signatures, but programs cannot sign: these commits have none. Say so."
+                .to_owned()
+        })
     }
 
     fn repo(&self, plan: &Plan) -> &Repository {

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 pub use process::Runner;
 pub use repo::Repositories;
 pub use settings::{environment, write, UserSettings};
-pub use take::Take;
+pub use take::{Moved, Take};
 
 use crate::stage::{CollectError, Stop};
 
@@ -81,6 +81,8 @@ pub struct Staged {
     pub runner: Runner,
     /// What the log of the references says about the call.
     pub why: String,
+    /// The user signs commits.
+    pub signs: bool,
 }
 
 impl Staged {
