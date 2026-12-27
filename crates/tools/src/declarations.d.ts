@@ -6,7 +6,7 @@ declare function api(
 
 /** Thrown by a refused host call. */
 interface Violation extends Error {
-  kind: "budget" | "policy" | "deny";
+  kind: "budget" | "policy" | "deny" | "changed";
   rule: string; // e.g. "allow.write", "protected", "budget.max_file_kb"
   limit?: number;
   used?: number;

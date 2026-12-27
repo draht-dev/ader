@@ -53,6 +53,7 @@ pub enum ViolationKind {
     Budget,
     Policy,
     Deny,
+    Changed,
 }
 
 impl From<Violation> for HostError {

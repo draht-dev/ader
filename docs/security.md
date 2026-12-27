@@ -121,9 +121,13 @@ Do not enable it for untrusted code. If only one MCP server needs it, take
   creation of UNIX sockets, which can break tools that rely on local daemons.
 - ader reads the [Git configuration](sandbox.md#git-configuration) of repositories in the
   project and under the allowed roots. A repository elsewhere on the machine can still name
-  a hooks directory inside a writable tree. The [project lock](tools.md#implementing-a-tool-provider)
-  coordinates hosts using the same project root in one process. Avoid simultaneous
-  edits by other processes.
+  a hooks directory inside a writable tree.
+- Avoid simultaneous edits by other processes. The [project lock](tools.md#implementing-a-tool-provider)
+  coordinates hosts using the same project root in one process. Across processes,
+  ader checks [file changes](tools.md#file-changes) and tries to lock the destination
+  directory for the final check and update. It proceeds without the lock if locking
+  fails or takes over 200 ms. An editor can still write between the check and the
+  update. Changes that leave all checked metadata identical can also go unnoticed.
 - The sandbox does not prevent denial of service through CPU, memory, process count
   or disk use. It assumes a working kernel. Replacing the running ader executable
   can break command supervision. Native cleanup with delegated cgroups is unverified.

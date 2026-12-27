@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 use crate::args::{Args, Spec};
 use crate::deny::Listing;
 use crate::paths::Sandbox;
+use crate::seen::{lock_parent, SeenFiles};
 
 /// At most this many entries come back from `fs.list`.
 const MAX_LIST_ENTRIES: usize = 5000;
@@ -202,6 +203,7 @@ pub(crate) fn read_window(
 pub fn read_body(
     limit: FileLimit,
     redactor: &Redactor,
+    seen: &SeenFiles,
     req: ReadReq,
     mut held: Reservation<'_>,
 ) -> Result<Value, HostError> {
@@ -234,6 +236,7 @@ pub fn read_body(
         })?;
         let text = String::from_utf8(bytes)
             .map_err(|e| not_utf8(format!("invalid byte at offset {}", e.utf8_error().valid_up_to())))?;
+        seen.whole(&req.path, Some(&meta), text.as_bytes());
         // A redacted whole read is `{ text, redacted: true }`; an unredacted one stays a string.
         return Ok(match redactor.redact_part(text.as_bytes(), 0..text.len()) {
             None => Value::String(text),
@@ -295,6 +298,7 @@ pub fn read_body(
     if redacted {
         result["redacted"] = json!(true);
     }
+    seen.part(&req.path, &meta, limit.bytes());
     Ok(result)
 }
 
@@ -373,6 +377,7 @@ fn write_counted(file: &mut fs::File, content: &[u8], done: &mut usize) -> io::R
 
 /// Sets `changed` once something in the project is another than before, also when the call fails after that.
 pub fn write_body(
+    seen: &SeenFiles,
     req: WriteReq,
     mut held: Reservation<'_>,
     changed: &Cell<bool>,
@@ -393,6 +398,7 @@ pub fn write_body(
         if is_special(&meta) {
             return Err(not_regular("fs.write", &req.shown));
         }
+        seen.check("fs.write", &req.path, &req.shown, Some(&meta))?;
     }
     // A writable parent alone must not grant writes to a read-only file. Check the descriptor
     // without truncating or creating the destination, even when we expect to replace it.
@@ -408,23 +414,29 @@ pub fn write_body(
         Err(e) => return Err(unchanged(e)),
     };
     let mut written = 0;
-    let result = replace_file(&req, original.as_ref().map(|(_, meta)| meta), &mut written);
-    held.spend(written as u64);
-    match (result, original) {
-        (Ok(()), _) => changed.set(true),
+    let result = replace_file(seen, &req, original.as_ref().map(|(_, meta)| meta), &mut written);
+    let version = match (result, original) {
+        (Ok(meta), _) => {
+            changed.set(true);
+            meta
+        }
+        (Err(ReplaceError::Refused(e)), _) => return Err(e),
         // A hard link can also name a protected file. Never write through it.
         (Err(ReplaceError::Unavailable(_)), Some((mut file, meta))) if meta.nlink() == 1 => {
+            let _lock = lock_parent(&req.path);
+            seen.check("fs.write", &req.path, &req.shown, None)?;
             changed.set(true);
-            let mut retried = 0;
-            let result = write_in_place(&req, &mut file, &meta, &mut retried);
-            // A failed rename already charged the full content. Count a retry only once.
-            held.spend(written.max(retried) as u64);
-            result?;
+            write_in_place(seen, &req, &mut file, &meta, &mut held, written)?;
+            file.metadata().ok()
         }
         (Err(ReplaceError::Unavailable(e) | ReplaceError::Failed(e)), old) => {
+            held.spend(written as u64);
             return Err(if old.is_none() { req.not_created(e) } else { unchanged(e) });
         }
-    }
+    };
+    held.spend(req.content.len() as u64);
+    // Stat the descriptor under the directory lock, hash our bytes after releasing it.
+    seen.whole(&req.path, version.as_ref(), req.content.as_bytes());
     Ok(json!({ "bytes": req.content.len() }))
 }
 
@@ -442,6 +454,7 @@ impl WriteReq {
 enum ReplaceError {
     Unavailable(io::Error),
     Failed(io::Error),
+    Refused(HostError),
 }
 
 impl From<io::Error> for ReplaceError {
@@ -461,7 +474,12 @@ fn sibling_error(e: io::Error) -> ReplaceError {
     }
 }
 
-fn replace_file(req: &WriteReq, old: Option<&fs::Metadata>, done: &mut usize) -> Result<(), ReplaceError> {
+fn replace_file(
+    seen: &SeenFiles,
+    req: &WriteReq,
+    old: Option<&fs::Metadata>,
+    done: &mut usize,
+) -> Result<Option<fs::Metadata>, ReplaceError> {
     const KEEP_MODE: u32 = 0o1777; // Permissions and sticky bit, never set-id.
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     let temp = req.path.with_file_name(format!(".ader-{}-{nanos}.tmp", std::process::id()));
@@ -484,7 +502,10 @@ fn replace_file(req: &WriteReq, old: Option<&fs::Metadata>, done: &mut usize) ->
             // Apply after creation so the umask cannot remove any of the original bits.
             file.set_permissions(fs::Permissions::from_mode(old.mode() & KEEP_MODE))?;
         }
-        fs::rename(&temp, &req.path).map_err(sibling_error)
+        let _lock = lock_parent(&req.path);
+        seen.check("fs.write", &req.path, &req.shown, None).map_err(ReplaceError::Refused)?;
+        fs::rename(&temp, &req.path).map_err(sibling_error)?;
+        Ok(file.metadata().ok())
     })();
     if result.is_err() {
         fs::remove_file(&temp).map_err(|e| {
@@ -497,11 +518,14 @@ fn replace_file(req: &WriteReq, old: Option<&fs::Metadata>, done: &mut usize) ->
 /// Save only the bytes the write can overwrite. The tail remains intact until every byte
 /// has been written, so a failed write only needs the overwritten prefix and the old length.
 fn write_in_place(
+    seen: &SeenFiles,
     req: &WriteReq,
     file: &mut fs::File,
     meta: &fs::Metadata,
-    done: &mut usize,
+    held: &mut Reservation<'_>,
+    written: usize,
 ) -> Result<(), HostError> {
+    held.spend(written as u64);
     let unchanged = |e| req.unchanged(e);
     let len = req.content.len() as u64;
     let mut saved = vec![0; meta.len().min(len) as usize];
@@ -516,10 +540,14 @@ fn write_in_place(
     if file.metadata().map_err(unchanged)?.nlink() != 1 {
         return Err(unchanged(io::Error::other("the file gained another link")));
     }
-    let write = write_counted(file, req.content.as_bytes(), done).and_then(|()| file.set_len(len));
+    seen.check("fs.write", &req.path, &req.shown, None).inspect_err(|_| held.spend(0))?;
+    let mut done = 0;
+    let write = write_counted(file, req.content.as_bytes(), &mut done).and_then(|()| file.set_len(len));
     if let Err(e) = write {
-        let restore = file.write_all_at(&saved[..saved.len().min(*done)], 0);
-        let truncate = if *done as u64 > meta.len() { file.set_len(meta.len()) } else { Ok(()) };
+        // A failed rename already charged the full content. Count a retry only once.
+        held.spend(written.max(done) as u64);
+        let restore = file.write_all_at(&saved[..saved.len().min(done)], 0);
+        let truncate = if done as u64 > meta.len() { file.set_len(meta.len()) } else { Ok(()) };
         if let Err(why) = restore.and(truncate) {
             return Err(HostError::new(format!(
                 "fs.write: cannot write `{}`: {e}. Restoring it failed: {why}. The file may be damaged.",
@@ -544,17 +572,20 @@ pub fn remove_policy(sb: &Sandbox, args: &Value) -> Result<RemoveReq, HostError>
     Ok(RemoveReq { shown: sb.display(&path), path })
 }
 
-pub fn remove_body(req: RemoveReq) -> Result<Value, HostError> {
+pub fn remove_body(seen: &SeenFiles, req: RemoveReq) -> Result<Value, HostError> {
+    let _lock = lock_parent(&req.path);
     let meta = fs::symlink_metadata(&req.path)
         .map_err(|e| io_error("fs.remove", &format!("cannot remove `{}`", req.shown), e))?;
     if is_special(&meta) {
         return Err(not_regular("fs.remove", &req.shown));
     }
+    seen.check("fs.remove", &req.path, &req.shown, Some(&meta))?;
     let result = if meta.is_dir() { fs::remove_dir(&req.path) } else { fs::remove_file(&req.path) };
     result.map_err(|e| {
         let note = if meta.is_dir() { " (only empty directories can be removed)" } else { "" };
         io_error("fs.remove", &format!("cannot remove `{}`{note}", req.shown), e)
     })?;
+    seen.removed(&req.path);
     Ok(json!({ "removed": true }))
 }
 
@@ -580,7 +611,12 @@ pub fn rename_policy(sb: &Sandbox, args: &Value) -> Result<RenameReq, HostError>
 }
 
 /// Sets `changed` unless it failed and left nothing behind.
-pub fn rename_body(sb: &Sandbox, req: RenameReq, changed: &Cell<bool>) -> Result<Value, HostError> {
+pub fn rename_body(
+    sb: &Sandbox,
+    seen: &SeenFiles,
+    req: RenameReq,
+    changed: &Cell<bool>,
+) -> Result<Value, HostError> {
     let fail = |e| io_error("fs.rename", &format!("cannot rename {}", req.shown), e);
     let source = fs::symlink_metadata(&req.from).map_err(|e| {
         io_error("fs.rename", &format!("cannot access source `{}`", sb.display(&req.from)), e)
@@ -588,38 +624,43 @@ pub fn rename_body(sb: &Sandbox, req: RenameReq, changed: &Cell<bool>) -> Result
     if is_special(&source) {
         return Err(not_regular("fs.rename", &req.shown));
     }
-    rename_with_parents(&req.from, &req.to, changed).map_err(fail)?;
-    sb.git.renamed(&req.from, &req.to);
-    Ok(json!({ "renamed": true }))
-}
 
-/// On failure remove only empty directories that this call actually created.
-fn rename_with_parents(from: &Path, to: &Path, changed: &Cell<bool>) -> io::Result<()> {
+    // On failure remove only empty directories that this call actually created.
     let mut missing = Vec::new();
-    for dir in to.ancestors().skip(1) {
-        if dir.try_exists()? {
+    for dir in req.to.ancestors().skip(1) {
+        if dir.try_exists().map_err(fail)? {
             break;
         }
         missing.push(dir);
     }
     let mut created = Vec::new();
     changed.set(true);
-    let result = (|| {
+    let result: Result<(), HostError> = (|| {
         for dir in missing.into_iter().rev() {
-            fs::create_dir(dir)?;
+            fs::create_dir(dir).map_err(fail)?;
             created.push(dir);
         }
-        fs::rename(from, to)
+        let _lock = lock_parent(&req.to);
+        seen.check("fs.rename", &req.to, &sb.display(&req.to), None)?;
+        fs::rename(&req.from, &req.to).map_err(fail)?;
+        seen.renamed(&req.from, &req.to, &source);
+        Ok(())
     })();
-    if let Err(error) = &result {
+    if let Err(error) = result {
         for dir in created.into_iter().rev() {
             fs::remove_dir(dir).map_err(|e| {
-                io::Error::other(format!("{error}. Cannot remove new directory `{}`: {e}", dir.display()))
+                HostError::new(format!(
+                    "{}. Cannot remove new directory `{}`: {e}",
+                    error.message,
+                    dir.display()
+                ))
             })?;
         }
         changed.set(false);
+        return Err(error);
     }
-    result
+    sb.git.renamed(&req.from, &req.to);
+    Ok(json!({ "renamed": true }))
 }
 
 // fs.list

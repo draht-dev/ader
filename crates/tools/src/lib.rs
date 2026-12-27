@@ -36,6 +36,7 @@ mod reopen;
 mod reopen;
 mod sandbox;
 mod schema;
+mod seen;
 mod service;
 mod stage;
 mod toolchain;
@@ -85,6 +86,7 @@ pub use code::{
 pub use late::Listing;
 pub use ranking::{rank_documents, tokenize, tool_search_text, SearchDocument};
 pub use schema::{schema_to_type, schema_work, schema_work_until};
+pub use seen::SeenFiles;
 pub use service::{Launcher, Service, ServiceError, ServiceProgram, MAX_LINE_BYTES};
 
 /// How a provider's tool touches the project's files; see [`ToolProvider::project_access`].
@@ -179,6 +181,7 @@ const EXEC_TRUNCATE: [TruncateField<'static>; 2] =
 
 pub struct ToolHost {
     sandbox: Sandbox,
+    seen: Arc<SeenFiles>,
     pipeline: Pipeline,
     limit: FileLimit,
     budgets: Arc<TaskBudgets>,
@@ -255,6 +258,7 @@ impl ToolHost {
         };
         Ok(Self {
             sandbox,
+            seen: Arc::default(),
             pipeline,
             limit: FileLimit { kb: config.budget.max_file_kb },
             budgets: Arc::new(TaskBudgets::new(&config.budget)),
@@ -310,6 +314,13 @@ impl ToolHost {
             redactor: self.pipeline.redactor().clone(),
             changes: self.changes.clone(),
         }
+    }
+
+    /// Share the file versions already seen by this conversation across tasks.
+    #[must_use]
+    pub fn with_seen_files(mut self, seen: Arc<SeenFiles>) -> Self {
+        self.seen = seen;
+        self
     }
 
     /// Runs programs through `helper` instead of the current executable. `helper` must run
@@ -796,7 +807,7 @@ impl ToolHost {
                 || fs::read_policy(sb, &args),
                 |r| fs::read_budget(limit, &budgets.read, r),
                 |r| deny.path(sb, raw("path"), &r.path),
-                |r, held| fs::read_body(limit, self.pipeline.redactor(), r, held),
+                |r, held| fs::read_body(limit, self.pipeline.redactor(), &self.seen, r, held),
             ),
             "fs.write" => self.run(
                 ctx,
@@ -804,7 +815,7 @@ impl ToolHost {
                 || fs::write_policy(sb, &args),
                 |r| fs::write_budget(limit, &budgets.write, r),
                 |r| deny.path(sb, raw("path"), &r.path),
-                |r, held| fs::write_body(r, held, changed),
+                |r, held| fs::write_body(&self.seen, r, held, changed),
             ),
             "fs.remove" => self.run(
                 ctx,
@@ -813,7 +824,7 @@ impl ToolHost {
                 |_| Ok(()),
                 |r| deny.removed(sb, raw("path"), &r.path),
                 |r, ()| {
-                    let result = fs::remove_body(r);
+                    let result = fs::remove_body(&self.seen, r);
                     changed.set(result.is_ok());
                     result
                 },
@@ -824,7 +835,7 @@ impl ToolHost {
                 || fs::rename_policy(sb, &args),
                 |_| Ok(()),
                 |r| deny.renamed(sb, (raw("from"), &r.from), (raw("to"), &r.to), ctx),
-                |r, ()| fs::rename_body(sb, r, changed),
+                |r, ()| fs::rename_body(sb, &self.seen, r, changed),
             ),
             "fs.list" => self.run(
                 ctx,

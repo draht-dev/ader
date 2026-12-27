@@ -1,13 +1,15 @@
-//! What the prompts of one session share: the message history and the scripts' store.
+//! Prompts in one session share message history, the scripts' store and file versions.
 //!
 //! The history is append-only: a message that was part of an answered request is never changed,
 //! removed or reordered, so the provider's cache of it stays valid. A prompt that ends early (a
 //! cancel, an error, the budget) is closed so that the next request is one a provider accepts.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use ader_engine::Store;
 use ader_llm::Message;
+use ader_tools::SeenFiles;
 use serde_json::{json, Value};
 
 use crate::agent::Exit;
@@ -23,6 +25,8 @@ pub struct Conversation {
     pub(crate) previous_last: Option<usize>,
     /// What scripts kept with `store()`.
     pub(crate) store: Store,
+    /// The versions that scripts have read or written in this conversation.
+    pub(crate) seen: Arc<SeenFiles>,
     /// `provider/model-id` of the model that answered last: with a role not always the same one.
     pub(crate) author: Option<String>,
     /// File name of the previous prompt's session log.
