@@ -99,7 +99,7 @@ impl Session {
         Self {
             dir: tempfile::tempdir().unwrap(),
             config: Config {
-                sandbox: Sandbox { backend: SandboxBackend::Off, bwrap_path: None },
+                sandbox: Sandbox { backend: SandboxBackend::Off, ..Config::default().sandbox },
                 ..Config::default()
             },
             redactor: Redactor::default(),

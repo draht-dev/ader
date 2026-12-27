@@ -46,18 +46,24 @@ pub fn global_config_file(var: impl Fn(&str) -> Option<OsString>) -> Result<Opti
 /// Keys only the global file may set. Checked on every project file, also without a global one: a
 /// `bwrap` named by a project would run with the user's rights and defeat the sandbox.
 pub(crate) fn check_project(project: &Layer, project_path: &Path) -> Result<(), ConfigError> {
-    match project.set.get("sandbox.bwrap_path") {
-        None => Ok(()),
-        Some(line) => Err(ConfigError {
-            path: project_path.to_path_buf(),
-            line: *line,
-            field: Some("sandbox.bwrap_path".to_owned()),
-            message: "only the global file may set this: a bwrap binary named by a project file would defeat the sandbox"
-                .to_owned(),
-            loosens: true,
-            global_lookup: false,
-        }),
+    const KEYS: [(&str, &str); 3] = [
+        ("sandbox.bwrap_path", "a bwrap binary named by a project file would defeat the sandbox"),
+        ("sandbox.read", "a project file could show programs any directory of the user"),
+        ("sandbox.env", "a project file could make programs load what it names"),
+    ];
+    for (key, why) in KEYS {
+        if let Some(line) = project.set.get(key) {
+            return Err(ConfigError {
+                path: project_path.to_path_buf(),
+                line: *line,
+                field: Some(key.to_owned()),
+                message: format!("only the global file may set this: {why}"),
+                loosens: true,
+                global_lookup: false,
+            });
+        }
     }
+    Ok(())
 }
 
 /// A project file never opens the network by itself, also where the global file does not mention
@@ -164,10 +170,12 @@ pub(crate) fn narrow(
     if let Some(v) = m.pick("sandbox.backend", |c| &c.sandbox.backend, backend_not_weaker)? {
         out.sandbox.backend = v;
     }
-    // A project cannot set it (see `check_project`), so this is the global value or the default.
+    // A project cannot set these (see `check_project`), so this is the global value or the default.
     if let Some(v) = m.pick("sandbox.bwrap_path", |c| &c.sandbox.bwrap_path, |_, _| None)? {
         out.sandbox.bwrap_path = v;
     }
+    out.sandbox.read = global.config.sandbox.read.clone();
+    out.sandbox.env = global.config.sandbox.env.clone();
     let (read, write) = (global.set.contains_key("allow.read"), global.set.contains_key("allow.write"));
     if read || write {
         out.floor = Some(Floor {

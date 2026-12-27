@@ -33,6 +33,7 @@ use crate::gitconfig::{self, GitPaths};
 use crate::paths::Sandbox;
 use crate::reopen;
 use crate::stage::{self, remove_tree, CollectError, Home, Policy, Stop};
+use crate::toolchain::Toolchains;
 
 /// Environment variables of ader that the program may inherit. Nothing else is: not `PATH`
 /// (rebuilt below), not `HOME`, and no name that could hold a secret.
@@ -67,6 +68,7 @@ pub struct SandboxRuntime {
     project_root: PathBuf,
     /// Absolute `PATH` entries outside the project, for the program's `PATH`.
     path_dirs: Vec<PathBuf>,
+    pub toolchains: Toolchains,
     /// `allow.net` lists hosts: programs get ader's proxy as their network.
     proxy: bool,
     /// Only a sandbox can hold a program to what `allow.net` says.
@@ -75,7 +77,6 @@ pub struct SandboxRuntime {
     landlock_abi_cap: Option<u8>,
     landlock: OnceLock<Result<(), String>>,
     bwrap: OnceLock<Result<PathBuf, String>>,
-    seq: AtomicU64,
     reclaimed: Once,
 }
 
@@ -179,13 +180,13 @@ impl SandboxRuntime {
             stage_root: default_stage_root(&project_root),
             project_root,
             path_dirs,
+            toolchains: Toolchains::default(),
             proxy: false,
             net_limited: false,
             scan_entries: gitconfig::SCAN_ENTRIES,
             landlock_abi_cap: None,
             landlock: OnceLock::new(),
             bwrap: OnceLock::new(),
-            seq: AtomicU64::new(0),
             reclaimed: Once::new(),
         }
     }
@@ -196,6 +197,12 @@ impl SandboxRuntime {
     pub fn with_net(mut self, proxy: bool, emptied: bool) -> Self {
         self.proxy = proxy;
         self.net_limited = proxy || emptied;
+        self
+    }
+
+    #[must_use]
+    pub fn with_toolchains(mut self, toolchains: Toolchains) -> Self {
+        self.toolchains = toolchains;
         self
     }
 
@@ -369,7 +376,9 @@ impl SandboxRuntime {
         let root = ensure_stage_root(&self.stage_root).map_err(fail)?;
         self.reclaim_stale();
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
-        let n = self.seq.fetch_add(1, Ordering::Relaxed);
+        // One counter for the process: two runtimes can start a call in the same tick of the clock.
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        let n = CALLS.fetch_add(1, Ordering::Relaxed);
         let id = format!("{}-{n}-{nanos}", std::process::id());
         // Built under a name that `reclaim_stale` ignores and renamed once the lock is held: an
         // unlocked `lock` file in a `call-` directory would look dead to another ader.
@@ -392,7 +401,8 @@ impl SandboxRuntime {
             Ok(lock)
         })();
         match made {
-            Ok(lock) => Ok((dir, lock)),
+            // Without a link in its name: bubblewrap cannot mount behind one it makes for the program.
+            Ok(lock) => Ok((dir.canonicalize().unwrap_or(dir), lock)),
             Err(e) => {
                 // Only the directory just made, through the checked stage-root descriptor.
                 let _ = rustix::fs::unlinkat(&root, format!("new-{id}/lock"), rustix::fs::AtFlags::empty());
@@ -422,8 +432,6 @@ impl SandboxRuntime {
         let scratch = job.dir.join("scratch");
         DirBuilder::new().mode(0o700).create(&scratch).map_err(|e| fail("scratch directory", &e))?;
 
-        let mut read = sb.read_roots().to_vec();
-        read.extend(self.path_dirs.iter().cloned());
         let mut spec = Spec {
             backend: chosen.backend,
             bwrap: chosen.bwrap.as_deref().map(Os::new),
@@ -432,7 +440,8 @@ impl SandboxRuntime {
             args: run.args.to_vec(),
             cwd: Os::new(run.cwd),
             env: self.environment(&scratch),
-            read: read.iter().map(Os::new).collect(),
+            read: self.toolchains.read(sb).iter().map(Os::new).collect(),
+            links: self.toolchains.links().iter().map(|(link, to)| (Os::new(link), Os::new(to))).collect(),
             write: Vec::new(),
             overlays: Vec::new(),
             read_only: Vec::new(),
@@ -547,6 +556,8 @@ impl SandboxRuntime {
                 vars.push(((*name).into(), value));
             }
         }
+        // Later ones win where the environment is set.
+        vars.extend(self.toolchains.env().iter().map(|(name, value)| (name.into(), value.into())));
         vars.iter().map(|(k, v)| (Os::new(k), Os::new(v))).collect()
     }
 }
@@ -1328,6 +1339,23 @@ mod tests {
         let _ = r.bwrap_ready();
         r.set_helper(PathBuf::from("/nonexistent-other-helper"));
         assert_eq!(probed(&r), (false, false));
+    }
+
+    #[test]
+    fn two_runtimes_of_a_process_never_choose_the_same_call_directory() {
+        let stage = tempfile::tempdir().unwrap();
+        // The number in `call-<pid>-<number>-<nanos>`: the clock alone does not keep two names apart.
+        let number = || {
+            let project = stage.path().to_path_buf();
+            let helper = PathBuf::from("/nonexistent-helper");
+            let mut runtime =
+                SandboxRuntime::new(SandboxBackend::Landlock, project, helper, None, Vec::new());
+            runtime.set_stage_root(stage.path().join("stage"));
+            let (dir, _lock) = runtime.call_dir().unwrap();
+            let name = dir.file_name().unwrap().to_str().unwrap().to_owned();
+            name.split('-').nth(2).unwrap().to_owned()
+        };
+        assert_ne!(number(), number());
     }
 
     #[test]

@@ -25,6 +25,7 @@ dependencies = [
 name = "ader-config"
 version = "0.0.1"
 dependencies = [
+ "ader-credentials",
  "rustix",
  "serde",
  "serde_json",

@@ -71,7 +71,6 @@ pub const PROXY_ADDR: &str = "127.0.0.1:3128";
 /// from the program's own stderr: after the program wrote to stderr, a marker there proves nothing.
 pub const STATUS_FILE: &str = "status";
 
-#[cfg(target_os = "linux")]
 /// Directories every program needs to run, mounted or granted read-only (and executable) when
 /// they exist. `/etc` is a list of files, not the directory: it holds secrets on many systems.
 pub const SYSTEM_READ: &[&str] = &[

@@ -35,6 +35,7 @@ mod reopen;
 mod sandbox;
 mod schema;
 mod stage;
+mod toolchain;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -60,6 +61,7 @@ use crate::net::{Net, Record};
 use crate::net_fetch::Keep;
 use crate::paths::Sandbox;
 use crate::sandbox::SandboxRuntime;
+use crate::toolchain::Toolchains;
 
 pub use crate::lock::{ExclusiveGuard, LockError, ProjectLock, SharedGuard};
 
@@ -218,6 +220,7 @@ impl ToolHost {
         let programs = exec::resolve_programs(&config.allow.exec, &dirs, sandbox.root());
         let helper = std::env::current_exe().unwrap_or_default();
         let root = sandbox.root().to_owned();
+        let toolchains = Toolchains::new(&sandbox, &config.sandbox, &dirs);
         let net = Net::new(&config.allow.net, pipeline.redactor().clone());
         let catalog = if *pipeline.redactor() == Redactor::default() {
             SanitizedCatalog::builtin_for(config)
@@ -244,7 +247,8 @@ impl ToolHost {
                 config.sandbox.bwrap_path.clone(),
                 dirs,
             )
-            .with_net(net.is_open(), config.net_emptied),
+            .with_net(net.is_open(), config.net_emptied)
+            .with_toolchains(toolchains),
             net,
             exec_allowed: !config.allow.exec.is_empty(),
             #[cfg(test)]

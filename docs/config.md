@@ -32,8 +32,9 @@ ader.toml:3: budget.tokens: loosens the global rule: 5000 is above the global li
 ```
 
 Only fields the global file sets are constrained. A field it leaves out is free in the project
-file, and one that neither file sets keeps its default. Defaults are not rules. Two fields are
-stricter: `allow.net` and `sandbox.bwrap_path` cannot be opened by a project at all (see the table).
+file, and one that neither file sets keeps its default. Defaults are not rules. Four fields are
+stricter: `allow.net`, `sandbox.bwrap_path`, `sandbox.read` and `sandbox.env` cannot be opened by a
+project at all (see the table).
 
 ## Field by field
 
@@ -57,6 +58,8 @@ stricter: `allow.net` and `sandbox.bwrap_path` cannot be opened by a project at 
 | `hooks.log` | safeguard (audit log) | not turn it off when the global file turns it on; may turn it on |
 | `sandbox.backend` | safeguard (OS sandbox for `exec`) | not use `off` when the global value is `auto`, `landlock` or `bwrap`; may narrow a global `auto` to `landlock` or `bwrap`; may not switch a global `landlock` or `bwrap` to another value |
 | `sandbox.bwrap_path` | global only | not set it at all, whether or not the global file does (a bwrap binary named by a project would run unconfined and defeat the sandbox); the error is exit 2 and names the project file and line |
+| `sandbox.read` | global only | not set it at all, as `sandbox.bwrap_path` (a cloned project could show programs any directory of the user). In the global file: absolute paths or `~/…`, for programs only ([sandbox.md](sandbox.md#toolchains-and-package-caches-in-the-home-directory)). An entry that does not exist is skipped, because a global file is often shared between machines. A relative path is an error, and so is one that leads (`..` and links followed) to the home directory or above it, to ader's configuration or cache directory or a directory that holds one, to the temporary directory, or into `/proc` or `/dev` |
+| `sandbox.env` | global only | not set it at all, as `sandbox.bwrap_path` (a cloned project could make programs load what it names). In the global file: names and fixed values; `~/` at the start of a value is the home directory, everything else stays as written (`$HOME` too). An error: a name that looks like a credential or belongs to a provider or a proxy, and `PATH`, `HOME`, `TMPDIR`, `TERM` |
 | `model.use` | free | any model as `provider/model`, or a role: a name without a slash, whose chain of models is read from the project's `.draht/router.json` ([router.md](router.md)). Not a security setting; ader's provider check still applies, and keys and base URLs come from the environment |
 | `model.effort` | free | any level |
 | `hooks.hint` | free | either (it only changes the prompt text) |
