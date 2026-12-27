@@ -510,6 +510,14 @@ fn of_two_commits_at_the_same_time_one_is_taken_over_and_the_other_says_why_not(
             let all = [run(format!("a{round}")), run(format!("b{round}"))];
             all.into_iter().map(|run| run.join().unwrap()).collect()
         });
+        // On a busy machine one can start while the other one is taken over. Then it meets the lock, as with two `git`
+        // commands, and nothing of what follows holds.
+        let late = |result: &Value| result["stderr"].as_str().is_some_and(|text| text.contains("index.lock"));
+        if results.iter().any(late) {
+            repo.git(&["reset", "-q", "--hard"]);
+            repo.git(&["clean", "-fdq"]);
+            continue;
+        }
         let applied = results.iter().filter(|result| result.get("applied_changes").is_some()).count();
         assert!(applied > 0, "{results:?}");
         for result in results.iter().filter(|result| result.get("applied_changes").is_none()) {

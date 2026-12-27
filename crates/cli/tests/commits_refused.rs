@@ -6,7 +6,7 @@ mod common;
 use std::sync::Arc;
 
 use ader_tools::SeenFiles;
-use common::repo::{cannot_run, Repo};
+use common::repo::{cannot_run, is_known, Repo};
 use common::*;
 
 /// Two commits on `main`, a branch `gone`, a branch `other` that has a conflict with both of them, a tag, and a branch
@@ -74,13 +74,16 @@ fn references_are_not_removed_renamed_or_made_up_in_another_format() {
     if cannot_run() {
         return;
     }
-    let repo = repo(&["--ref-format=reftable"]);
-    let cases: Vec<(&str, String)> = REFERENCES
-        .iter()
-        .map(|(script, place)| (*script, place.trim_start_matches(".git/").to_owned()))
-        .map(|(script, place)| (script, if place.is_empty() { "refs/stash".to_owned() } else { place }))
-        .collect();
-    refuses(&repo, &cases.iter().map(|(script, place)| (*script, place.as_str())).collect::<Vec<_>>());
+    let reftable = &["--ref-format=reftable"];
+    if is_known(reftable) {
+        let cases: Vec<(&str, String)> = REFERENCES
+            .iter()
+            .map(|(script, place)| (*script, place.trim_start_matches(".git/").to_owned()))
+            .map(|(script, place)| (script, if place.is_empty() { "refs/stash".to_owned() } else { place }))
+            .collect();
+        let cases: Vec<_> = cases.iter().map(|(script, place)| (*script, place.as_str())).collect();
+        refuses(&repo(reftable), &cases);
+    }
 
     let packed = Repo::new(&[]);
     packed.git(&["pack-refs", "--all"]);
@@ -192,6 +195,29 @@ fn content_that_a_filter_of_the_user_should_have_changed_is_refused() {
     assert!(result["violation"].as_str().unwrap().contains("git unpack-objects"), "{result}");
     let result = common::sh(&host, "echo raw2 > x.bin; git add x.bin");
     assert!(result["violation"].as_str().unwrap().contains("`large`"), "{result}");
+}
+
+/// A commit has its own attributes, also when the program ends on another branch or takes them back.
+#[test]
+fn a_filter_counts_for_the_commit_that_has_it() {
+    if cannot_run() {
+        return;
+    }
+    let repo = Repo::new(&[]);
+    repo.git(&["switch", "-qc", "large"]);
+    repo.write("dir/.gitattributes", "*.bin filter=large\n");
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-qm", "attributes"]);
+    repo.git(&["switch", "-q", "main"]);
+    let commit = |file: &str| {
+        format!("git switch -q large; echo raw > {file}; git add .; git commit -qm x; git switch -q main")
+    };
+    let taken_back =
+        "echo '*.big filter=large' > .gitattributes; echo raw > dir/x.big; git add .; git commit -qm x; \
+                      git rm -q .gitattributes; git commit -qm y";
+    refuses(&repo, &[(&commit("dir/x.bin"), "dir/x.bin"), (taken_back, "dir/x.big")]);
+    repo.works(&commit("x.bin"));
+    assert_eq!(repo.git(&["show", "large:x.bin"]), "raw");
 }
 
 /// What is stored already and only moves, and a filter that is in the repository's settings.

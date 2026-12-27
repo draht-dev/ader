@@ -25,10 +25,20 @@ pub fn cannot_run() -> bool {
     why.is_some()
 }
 
+/// `git` in `dir`. A hook that runs the tests has `GIT_DIR` and others set, and they would lead to its repository.
+pub fn git_command(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.current_dir(dir);
+    for (name, _) in env::vars_os().filter(|(name, _)| name.as_encoded_bytes().starts_with(b"GIT_")) {
+        command.env_remove(name);
+    }
+    command
+}
+
 /// `git` outside the sandbox, as the user runs it.
 pub fn git_in(dir: &Path, args: &[&str]) -> Output {
-    let mut command = Command::new("git");
-    command.current_dir(dir).args(args);
+    let mut command = git_command(dir);
+    command.args(args);
     for (name, value) in identity() {
         command.env(name, value);
     }
@@ -58,18 +68,20 @@ pub const FORMATS: [&[&str]; 4] = [
     &["--ref-format=reftable", "--object-format=sha256"],
 ];
 
+/// Whether the installed Git can make a repository of that kind.
+pub fn is_known(options: &[&str]) -> bool {
+    let dir = TempDir::new().unwrap();
+    let ok = git_in(dir.path(), &[&["init", "-q"], options].concat()).status.success();
+    if !ok {
+        eprintln!("SKIPPED {options:?}: this Git does not know it");
+    }
+    ok
+}
+
 /// Runs `test` with a repository of each kind that the installed Git knows, all at the same time.
 pub fn in_every_format(test: impl Fn(&Repo) + Sync) {
-    let known = |options: &&&[&str]| {
-        let dir = TempDir::new().unwrap();
-        let ok = git_in(dir.path(), &[&["init", "-q"], **options].concat()).status.success();
-        if !ok {
-            eprintln!("SKIPPED {options:?}: this Git does not know it");
-        }
-        ok
-    };
     thread::scope(|scope| {
-        for options in FORMATS.iter().filter(known) {
+        for options in FORMATS.iter().filter(|options| is_known(options)) {
             let test = &test;
             scope.spawn(move || {
                 eprintln!("format {options:?}");
@@ -128,7 +140,8 @@ impl Repo {
     pub fn host_with_git(&self, dir: &Path, script: &str) -> ToolHost {
         let path = env::var_os("PATH").unwrap();
         let real = env::split_paths(&path).map(|dir| dir.join("git")).find(|git| git.is_file()).unwrap();
-        let script = format!("#!/bin/sh\nreal() {{ {} \"$@\"; }}\n{script}\n", real.display());
+        let real = real.to_str().unwrap().replace('\'', r"'\''");
+        let script = format!("#!/bin/sh\nreal() {{ '{real}' \"$@\"; }}\n{script}\n");
         // Not written here: a program that another test starts at this moment would have it open, and then it cannot run.
         let write = ["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh", &script];
         assert!(Command::new("sh").args(write).arg(dir.join("git")).status().unwrap().success());

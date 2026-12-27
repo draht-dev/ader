@@ -355,9 +355,9 @@ repository with the `reftable` format every new commit or branch of yours is one
 what it read: a merge has the commits its branch had when the call started, also if you move that branch meanwhile.
 
 **The author** is the `user.name` and `user.email` of the repository or of your global Git configuration, also from an
-`includeIf "gitdir:…"`. `author.*`, `committer.*` and `user.useConfigOnly` count as well. If Git finds no name or address, a
-commit fails, and the model is told to ask you and not to make one up. To mark what programs commit, set the author in your
-global file:
+`includeIf "gitdir:…"`. `author.*`, `committer.*` and `user.useConfigOnly` count as well. If you have no address there, a commit
+fails, and the model is told to ask you and not to make one up. Outside ader, Git would try to build one from the names of
+your account and your computer. To mark what programs commit, set the author in your global file:
 
 ```toml
 [sandbox.env]
@@ -394,6 +394,8 @@ Up to 100 submodules that are set up take commits too.
   `core.attributesFile`, `include.path`, or a link in `.git`. Git would commit without it and say nothing. List the place under
   [`sandbox.read`](#what-to-share). If a path in the repository's configuration starts with `~`, write it out there first,
   because programs have an empty home directory.
+- ader cannot read your global Git configuration or the repository's as Git does, because an `includeIf "gitdir:…"` has a `[`
+  or a `\` in its pattern, or because a file is larger than 16 MiB. A commit could have the wrong author.
 - Programs run under Landlock. They write in place there, so nobody could check the changes first. ader says that once per task.
 
 It also stays read-only for a repository nested in the project that is no submodule, and for [MCP servers](mcp.md).
@@ -407,6 +409,9 @@ Some files go through a filter before Git stores them (`filter=…` in `.gitattr
 other tools encrypt it. The command is mostly in your global or system configuration, which programs do not see. Git would
 then add the content as it is, without a word. So ader refuses new content for such files unless the repository's own
 configuration defines the filter. The program then needs to find the command in the sandbox.
+
+What counts is the `.gitattributes` in each new commit, the staged one, and the one in the working tree when the program ends.
+So a commit on a branch without the filter and a switch to a branch with it need two calls.
 
 After a program switched branches, files of Git LFS can be the small pointer files. `git lfs checkout` puts the content back.
 

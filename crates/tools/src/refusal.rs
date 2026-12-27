@@ -78,7 +78,8 @@ impl Refusals {
             self.line.extend_from_slice(&text[..room]);
             if whole.is_some() {
                 let line = std::mem::take(&mut self.line);
-                if self.lines.len() < KEPT_BYTES && denied(&String::from_utf8_lossy(&line).to_lowercase()) {
+                let text = String::from_utf8_lossy(&line).to_lowercase();
+                if self.lines.len() < KEPT_BYTES && (denied(&text) || text.contains(MOVE_WORDS)) {
                     self.lines.extend(line);
                     self.lines.push(b'\n');
                 }
@@ -231,6 +232,9 @@ mod tests {
         assert_eq!(refusals.text(), refused);
         refusals.read(b"no line end: read-only file system");
         assert_eq!(refusals.text(), [&refused[..], b"no line end: read-only file system"].concat());
+        let mut moved = Refusals::default();
+        moved.read(b"Error: EXDEV: cross-device link not permitted, rename 'a' -> 'b'\nbye\n");
+        assert_eq!(hint(false, Git::Read, Some(1), &moved.text()).as_deref(), Some(MOVE));
 
         let mut long = Refusals::default();
         for _ in 0..1000 {

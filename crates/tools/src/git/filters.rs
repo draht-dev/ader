@@ -2,7 +2,8 @@
 //! command is mostly in the user's own settings, which programs do not get. Git would then store the content as it is and
 //! say nothing.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::iter;
 use std::path::Path;
 use std::thread;
 
@@ -13,6 +14,8 @@ use super::repo::Repository;
 use super::settings::Raw;
 use super::{Halt, Refusal};
 
+/// How Git calls the staged version of a file, in the place of a commit.
+const STAGED: &[u8] = b":0";
 const FILTER: &str =
     "Programs do not have the filters of the user's own Git settings, such as Git LFS. Leave the file \
                       in the working tree and say that the user has to add it.";
@@ -33,42 +36,47 @@ pub fn check(
     if new.is_empty() {
         return Ok(());
     }
-    let mut paths = BTreeSet::new();
-    let mut add = |mode: &str, object: &str, path: &[u8]| {
-        // Links and submodules have none.
-        if mode.starts_with("100") && new.contains(object) {
-            paths.insert(path.to_vec());
-        }
-    };
+    // Links and submodules have none.
+    let counts = |mode: &str, object: &str| mode.starts_with("100") && new.contains(object);
+    let (mut paths, mut committed) = (BTreeSet::new(), BTreeSet::new());
     for entry in index.iter().flat_map(|index| index.text.split(|b| *b == 0)) {
         if let Some(tab) = entry.iter().position(|b| *b == b'\t') {
             let head = String::from_utf8_lossy(&entry[..tab]);
             let mut words = head.split(' ');
-            add(words.next().unwrap_or(""), words.next().unwrap_or(""), &entry[tab + 1..]);
+            if counts(words.next().unwrap_or(""), words.next().unwrap_or("")) {
+                paths.insert(&entry[tab + 1..]);
+            }
         }
     }
     let commits = commits(git, repo, plan, &new)?;
-    let mut parts = commits.split(|b| *b == 0).filter(|part| !part.is_empty());
-    while let (Some(head), Some(path)) = (parts.next(), parts.next()) {
-        // `:<old mode> <new mode> <old object> <new object> <what happened>`
-        let head = String::from_utf8_lossy(head);
+    let (mut commit, mut parts) = (&b""[..], commits.split(|b| *b == 0).filter(|part| !part.is_empty()));
+    while let Some(part) = parts.next() {
+        let part = part.strip_prefix(b"\n").unwrap_or(part);
+        // The commit, and then for each file `:<old mode> <new mode> <old object> <new object> <what happened>` and its path.
+        if !part.starts_with(b":") {
+            commit = part;
+            continue;
+        }
+        let head = String::from_utf8_lossy(part);
         let words: Vec<&str> = head.split(' ').collect();
-        let (true, [_, mode, _, object, _]) = (head.starts_with(':'), &words[..]) else {
+        let (&[_, mode, _, object, _], Some(path)) = (&words[..], parts.next()) else {
             return Err(Halt::Failed("git log: its list cannot be read".into()));
         };
-        add(mode, object, path);
+        if counts(mode, object) {
+            paths.insert(path);
+            committed.insert((commit, path));
+        }
     }
     if paths.is_empty() {
         return Ok(());
     }
 
-    let list: Vec<u8> = paths.iter().flat_map(|path| path.iter().copied().chain([0])).collect();
     // Programs have an empty home directory: what these files include from there, they do not get.
     let raw = Raw::of(None, &repo.own, &repo.settings());
     let has = |filter: &str| {
         ["clean", "process"].iter().any(|key| raw.last(&format!("filter \"{filter}\".{key}")).is_some())
     };
-    let refused: Vec<Refusal> = filters(git, repo, project, &list)?
+    let refused: Vec<Refusal> = filters(git, repo, plan, project, &paths, &committed)?
         .into_iter()
         .filter(|(_, filter)| !has(filter))
         .map(|(path, filter)| {
@@ -102,7 +110,7 @@ fn commits(git: &Git<'_>, repo: &Repository, plan: &Plan, new: &HashSet<&str>) -
     if tips.is_empty() {
         return Ok(Vec::new());
     }
-    let mut args = vec!["log", "--format=", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-relative"];
+    let mut args = vec!["log", "--format=%H", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-relative"];
     args.push("--diff-merges=separate");
     args.extend(tips);
     // Up to what was there before: every reference but the ones that moved, and where those were.
@@ -114,32 +122,102 @@ fn commits(git: &Git<'_>, repo: &Repository, plan: &Plan, new: &HashSet<&str>) -
     git.ask(&Ask::new(&repo.own, Sees::Changed, &args))
 }
 
-/// The filters of each path in `list`, by what the program staged and by the files it left in the project. Nobody knows
-/// which of the two counted when it stored the content.
+/// A commit, and a file or a folder in it.
+type Place<'a> = (&'a [u8], &'a [u8]);
+/// Paths and the filter of each one. There can be more than one.
+type Filters = BTreeSet<(Vec<u8>, String)>;
+
+/// The filters of `paths`, by what the program staged, by the files it left in the project and by the commits that have
+/// them. Nobody knows which of these counted when it stored the content.
 fn filters(
     git: &Git<'_>,
     repo: &Repository,
+    plan: &Plan,
     project: &Path,
-    list: &[u8],
-) -> Result<BTreeSet<(Vec<u8>, String)>, Halt> {
+    paths: &BTreeSet<&[u8]>,
+    committed: &BTreeSet<Place<'_>>,
+) -> Result<Filters, Halt> {
+    let list: Vec<u8> = paths.iter().flat_map(|path| [*path, b"\0"].concat()).collect();
     let ask = |args: &[&str], project| {
-        git.ask(&Ask { input: Input::Text(list), project, ..Ask::new(&repo.own, Sees::Changed, args) })
+        git.ask(&Ask { input: Input::Text(&list), project, ..Ask::new(&repo.own, Sees::Changed, args) })
     };
-    let (staged, left) = thread::scope(|scope| {
+    let (staged, left, own) = thread::scope(|scope| {
         let left = scope.spawn(|| ask(&["check-attr", "--stdin", "-z", "filter"], Some(project)));
+        let own = scope.spawn(|| of_commits(git, repo, plan, committed));
         let staged = ask(&["check-attr", "--cached", "--stdin", "-z", "filter"], None);
-        (staged, left.join().unwrap_or_else(|_| Err(Halt::broken())))
+        (staged, left.join(), own.join())
     });
-    let mut found = BTreeSet::new();
-    for list in [staged?, left?] {
-        // Path, name of the attribute, value.
-        let mut words = list.split(|b| *b == 0);
-        while let (Some(path), Some(_), Some(value)) = (words.next(), words.next(), words.next()) {
-            let value = String::from_utf8_lossy(value);
-            if !matches!(&*value, "unspecified" | "unset" | "set") {
-                found.insert((path.to_vec(), value.into_owned()));
+    let mut found = own.map_err(|_| Halt::broken())??;
+    found.extend(named(&staged?));
+    found.extend(named(&left.map_err(|_| Halt::broken())??));
+    Ok(found)
+}
+
+/// By the `.gitattributes` of each commit itself, if they are not the staged ones: a program can have left its branch again.
+fn of_commits(
+    git: &Git<'_>,
+    repo: &Repository,
+    plan: &Plan,
+    files: &BTreeSet<Place<'_>>,
+) -> Result<Filters, Halt> {
+    let mut asked = BTreeSet::new();
+    for (commit, path) in files {
+        // The top, and each folder on the way with its slash.
+        let ends = path.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(at, _)| at + 1);
+        for folder in iter::once(0).chain(ends).map(|end| &path[..end]) {
+            // Git reads one question per line.
+            if !folder.contains(&b'\n') {
+                asked.extend([(*commit, folder), (STAGED, folder)]);
             }
         }
     }
-    Ok(found)
+    if asked.is_empty() {
+        return Ok(Filters::new());
+    }
+    let question = |(commit, folder): &Place<'_>| [commit, &b":"[..], folder, b".gitattributes\n"].concat();
+    let questions: Vec<u8> = asked.iter().flat_map(question).collect();
+    let args = ["cat-file", "--batch-check=%(objecttype) %(objectname)"];
+    let input = Input::Text(&questions);
+    let answers = git.ask(&Ask { input, ..Ask::new(&repo.own, Sees::Changed, &args) })?;
+    let answers = answers.split(|b| *b == b'\n').map(|line| line.strip_prefix(b"blob "));
+    let found: BTreeMap<Place<'_>, Option<&[u8]>> = asked.into_iter().zip(answers).collect();
+    let is_staged = |folder, object| found.get(&(STAGED, folder)) == Some(object);
+    let others = found.iter().filter(|((_, folder), object)| !is_staged(folder, object));
+    let others: BTreeSet<&[u8]> = others.map(|((commit, _), _)| *commit).collect();
+    if others.is_empty() {
+        return Ok(Filters::new());
+    }
+
+    // One index for all of them, where each commit is a folder.
+    let (mut entries, mut paths) = (Vec::new(), Vec::new());
+    for ((commit, folder), object) in found.iter().filter(|((commit, _), _)| others.contains(commit)) {
+        if let Some(object) = object {
+            entries.extend([b"100644 ", *object, b"\t", commit, b"/", folder, b".gitattributes\0"].concat());
+        }
+    }
+    for (commit, path) in files.iter().filter(|(commit, _)| others.contains(commit)) {
+        paths.extend([commit, &b"/"[..], path, b"\0"].concat());
+    }
+    let index = git.scratch().join(format!("attributes-{}", plan.repo));
+    let ask = |args: &[&str], text: &[u8]| {
+        let (index, input) = (Some(index.as_path()), Input::Text(text));
+        git.ask(&Ask { index, input, ..Ask::new(&repo.own, Sees::Changed, args) })
+    };
+    ask(&["update-index", "-z", "--index-info"], &entries)?;
+    let list = ask(&["check-attr", "--cached", "--stdin", "-z", "filter"], &paths)?;
+    let without = |path: Vec<u8>| path.into_iter().skip_while(|b| *b != b'/').skip(1).collect();
+    Ok(named(&list).into_iter().map(|(path, filter)| (without(path), filter)).collect())
+}
+
+/// What `git check-attr` says: path, name of the attribute, value.
+fn named(list: &[u8]) -> Filters {
+    let mut found = Filters::new();
+    let mut words = list.split(|b| *b == 0);
+    while let (Some(path), Some(_), Some(value)) = (words.next(), words.next(), words.next()) {
+        let value = String::from_utf8_lossy(value);
+        if !matches!(&*value, "unspecified" | "unset" | "set") {
+            found.insert((path.to_vec(), value.into_owned()));
+        }
+    }
+    found
 }

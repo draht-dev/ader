@@ -8,18 +8,16 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::gitconfig::{self, assignments};
+use crate::gitconfig::{self, assignments, MAX_CONFIG_BYTES};
 
 /// How deep Git follows files that include files.
 const MAX_INCLUDES: usize = 10;
-const MAX_CONFIG_BYTES: u64 = 1 << 20;
 const ATTRIBUTES: &str = "core.attributesFile";
 pub(super) const HOOKS: &str = "core.hooksPath";
 /// Who commits, and how lines end.
 const PLAIN: [&str; 9] = [
     "user.name",
     "user.email",
-    // Git is not to make up what is missing.
     "user.useConfigOnly",
     "author.name",
     "author.email",
@@ -56,10 +54,13 @@ pub struct UserSettings {
 
 impl UserSettings {
     /// `repository` is the folder of the repository: a configuration can hold only for those in one place.
-    /// An error if a hook of the user would not run and nobody would notice.
+    /// An error if a hook of the user would not run, or a commit had the wrong author, and nobody would notice.
     pub fn read(repository: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> Result<Self, String> {
         let home = env("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
         let raw = Raw::of(home.as_deref(), repository, &gitconfig::global_configs(env));
+        if let Some(why) = raw.unclear {
+            return Err(why);
+        }
         let last = |key: &str| raw.last(key);
         let mut out = Self { signs: last("commit.gpgsign").is_some_and(is_true), ..Self::default() };
         for key in PLAIN {
@@ -117,9 +118,11 @@ impl UserSettings {
         self.values.iter().find(|(name, _)| name == key).map(|(_, value)| value.as_str())
     }
 
-    /// As a configuration file.
+    /// As a configuration file. Where the user has no address, Git is not to make one up from the names of the account and
+    /// the computer.
     pub fn file(&self) -> String {
-        self.lines(&[""])
+        let first = self.value("user.email").map_or("[user]\n\tuseConfigOnly = true\n", |_| "");
+        first.to_owned() + &self.lines(&[""])
     }
 
     /// For ader's own processes, as a configuration file: who the user is, which files have a filter and how lines end.
@@ -183,11 +186,13 @@ pub(super) struct Raw<'a> {
     found: Vec<(String, String)>,
     /// Each file that is included, as it is written there, and the folder where that starts.
     pub included: Vec<(String, PathBuf)>,
+    /// Why they can say something else to Git.
+    pub unclear: Option<String>,
 }
 
 impl<'a> Raw<'a> {
     pub fn of(home: Option<&'a Path>, repository: &'a Path, files: &[PathBuf]) -> Self {
-        let mut raw = Self { home, repository, found: Vec::new(), included: Vec::new() };
+        let mut raw = Self { home, repository, found: Vec::new(), included: Vec::new(), unclear: None };
         for file in files {
             raw.read(file, 0);
         }
@@ -210,21 +215,26 @@ impl<'a> Raw<'a> {
 
     /// A file that is missing or cannot be read says nothing, as for Git.
     fn read(&mut self, file: &Path, depth: usize) {
-        let Some(text) = fs::metadata(file)
-            .ok()
-            .filter(|meta| meta.is_file() && meta.len() <= MAX_CONFIG_BYTES)
-            .and_then(|_| fs::read(file).ok())
-        else {
+        let Some(meta) = fs::metadata(file).ok().filter(fs::Metadata::is_file) else { return };
+        if meta.len() > MAX_CONFIG_BYTES {
+            self.unclear = Some(format!("{} is larger than 16 MiB", file.display()));
             return;
-        };
+        }
+        let Ok(text) = fs::read(file) else { return };
         for (section, key, value) in assignments(&joined(&String::from_utf8_lossy(&text))) {
             let value = unquoted(value);
             let base = file.parent().unwrap_or(Path::new("/"));
             let included = match section.split_once('"') {
                 None => section == "include",
-                Some((name, condition)) => {
-                    name.trim_end() == "includeif" && self.holds(condition.trim_end_matches('"'), base)
+                Some((name, condition)) if name.trim_end() == "includeif" => {
+                    let condition = condition.trim_end_matches('"');
+                    self.holds(condition, base).unwrap_or_else(|| {
+                        let what = format!("the condition `{condition}`, which ader cannot compare");
+                        self.unclear = Some(format!("{} has {what}", file.display()));
+                        false
+                    })
                 }
+                Some(_) => false,
             };
             if included && key == "path" && depth < MAX_INCLUDES {
                 if let Some(path) = expand(&value, self.home) {
@@ -237,13 +247,17 @@ impl<'a> Raw<'a> {
         }
     }
 
-    /// Whether the condition of an `includeIf` holds. Only the place of the repository is known here.
-    fn holds(&self, condition: &str, base: &Path) -> bool {
+    /// Whether the condition of an `includeIf` holds. Only the place of the repository is known here. `None` if it has
+    /// a pattern with more than `*` and `?`.
+    fn holds(&self, condition: &str, base: &Path) -> Option<bool> {
         let (pattern, any_case) = match condition.split_once(':') {
             Some(("gitdir", pattern)) => (pattern, false),
             Some(("gitdir/i", pattern)) => (pattern, true),
-            _ => return false,
+            _ => return Some(false),
         };
+        if pattern.contains(['[', '\\']) {
+            return None;
+        }
         let from =
             |dir: &Path, rest: &str| dir.canonicalize().ok().map(|dir| format!("{}/{rest}", dir.display()));
         let pattern = if let Some(rest) = pattern.strip_prefix("~/") {
@@ -255,7 +269,7 @@ impl<'a> Raw<'a> {
         } else {
             Some(format!("**/{pattern}"))
         };
-        let Some(mut pattern) = pattern else { return false };
+        let Some(mut pattern) = pattern else { return Some(false) };
         if pattern.ends_with('/') {
             pattern += "**";
         }
@@ -266,7 +280,7 @@ impl<'a> Raw<'a> {
         let parts = |text: &str| {
             text.split('/').filter(|part| !part.is_empty()).map(str::to_owned).collect::<Vec<_>>()
         };
-        path_matches(&parts(&pattern), &parts(&path))
+        Some(path_matches(&parts(&pattern), &parts(&path)))
     }
 }
 
@@ -300,7 +314,7 @@ fn path_matches(pattern: &[String], path: &[String]) -> bool {
     }
 }
 
-/// `*` and `?` in a name. A pattern with other special characters matches nothing but itself.
+/// `*` and `?` in a name.
 fn name_matches(pattern: &[u8], name: &[u8]) -> bool {
     match (pattern.split_first(), name.split_first()) {
         (None, None) => true,
@@ -456,11 +470,25 @@ mod tests {
 
     #[test]
     fn a_key_without_a_value_is_true() {
-        let home =
-            Home::new(&[(".gitconfig", "[commit]\n\tgpgSign ; always\n[user]\n\tuseConfigOnly\n\n# x\n")]);
-        let read = home.read("p/.git").unwrap();
+        let config =
+            "[commit]\n\tgpgSign ; always\n[core]\n\tautocrlf # as with autocrlf = true\n\n# x = y\n";
+        let read = Home::new(&[(".gitconfig", config)]).read("p/.git").unwrap();
         assert!(read.signs);
-        assert_eq!(read.values, [("user.useConfigOnly".to_owned(), "true".to_owned())]);
+        assert_eq!(read.values, [("core.autocrlf".to_owned(), "true".to_owned())]);
+    }
+
+    /// Without what it says a commit can have the wrong author, and a hook would not run.
+    #[test]
+    fn a_configuration_that_ader_cannot_read_as_git_does_is_an_error() {
+        let home = Home::new(&[
+            (".gitconfig", "[include]\n path = more\n"),
+            ("more", "[includeIf \"gitdir:~/[Ww]ork/\"]\n path = work\n"),
+        ]);
+        let why = home.read("p/.git").unwrap_err();
+        assert!(why.contains("/more") && why.contains("`gitdir:~/[Ww]ork/`"), "{why}");
+        fs::File::create(home.path().join("more")).unwrap().set_len(20 << 20).unwrap();
+        let why = home.read("p/.git").unwrap_err();
+        assert!(why.contains("/more") && why.contains("16 MiB"), "{why}");
     }
 
     /// Git looks for it from the top of the working tree, whatever folder ader runs in.
@@ -478,12 +506,12 @@ mod tests {
     fn a_value_survives_the_way_into_the_file_for_the_program() {
         let odd = "a \"b\" \\c;#d\te";
         let settings = UserSettings {
-            values: vec![("user.name".to_owned(), odd.to_owned())],
+            values: vec![("user.email".to_owned(), odd.to_owned())],
             ..UserSettings::default()
         };
         let file = settings.file();
         let (_, key, raw) = assignments(&file).next().unwrap();
-        assert_eq!((key.as_str(), unquoted(raw).as_str()), ("name", odd));
+        assert_eq!((key.as_str(), unquoted(raw).as_str()), ("email", odd));
     }
 
     #[test]
@@ -536,7 +564,8 @@ mod tests {
 
         // The user has those of the repository switched off.
         let none = Home::new(&[(".gitconfig", "[core]\n hooksPath =\n")]);
-        assert_eq!(none.read("p/.git").unwrap().file(), "[core]\n\thooksPath = \"\"\n");
+        let expected = "[user]\n\tuseConfigOnly = true\n[core]\n\thooksPath = \"\"\n";
+        assert_eq!(none.read("p/.git").unwrap().file(), expected);
 
         // Nobody would notice that these do not run, or that all files are added.
         for key in ["hooksPath", "excludesFile"] {
@@ -556,7 +585,8 @@ mod tests {
         let home = Home::new(&[(".gitconfig", config)]);
         assert_eq!(
             home.read("p/.git").unwrap().file(),
-            "[hook \"a.b\"]\n\tevent = \"pre-commit\"\n[hook \"a.b\"]\n\tevent = \"commit-msg\"\n\
+            "[user]\n\tuseConfigOnly = true\n\
+             [hook \"a.b\"]\n\tevent = \"pre-commit\"\n[hook \"a.b\"]\n\tevent = \"commit-msg\"\n\
              [hook \"a.b\"]\n\tcommand = \"check   --all\"\n[hook \"say \\\"hi\\\"\"]\n\tenabled = \"false\"\n\
              [hook.old]\n\tevent = \"pre-push\"\n"
         );

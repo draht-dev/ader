@@ -252,14 +252,15 @@ fn without_an_author_the_model_is_told_to_ask_the_user() {
         return;
     }
     let repo = Repo::new(&[]);
-    // Where the name of the machine will do for an address, Git takes that one.
-    repo.git(&["config", "user.useConfigOnly", "true"]);
-    let nobody = host(&repo.root, |config| {
-        config.sandbox.env = vec![("GIT_CONFIG_GLOBAL".into(), "/dev/null".into())]
-    });
-    let before = repo.listing();
-    let result = sh(&nobody, "git commit --allow-empty -qm x");
+    let (before, home) = (repo.listing(), tempfile::TempDir::new().unwrap());
+    let commit = ["commit", "--allow-empty", "-qm", "x"];
+    let set = |c: &mut std::process::Command| {
+        c.env("HOME", home.path());
+    };
+    let result = repo.binary_with("nobody", "git", &commit, "bwrap", set).0;
     assert!(code(&result) > 0 && repo.listing() == before, "{result}");
+    // Where the names of the account and the computer would do for an address, Git would take those.
+    assert!(result["stderr"].as_str().unwrap().contains("no email was given"), "{result}");
     let hint = result["sandbox_hint"].as_str().unwrap();
     assert!(hint.contains("user.email") && hint.contains("do not make up an author"), "{hint}");
 }
@@ -391,12 +392,12 @@ fn how_lines_end_and_who_commits_is_as_the_user_has_it() {
     assert_eq!(repo.git(&["cat-file", "-s", "HEAD:x"]), "2");
     assert_eq!(repo.git(&["-c", "core.autocrlf=input", "diff-files", "--name-only"]), "");
 
-    fs::write(&global, "[user]\n email = me@example.org\n useConfigOnly\n").unwrap();
-    let result = run("git commit --allow-empty -qm nameless");
-    assert!(
-        code(&result) > 0 && result["stderr"].as_str().unwrap().contains("no name was given"),
-        "{result}"
-    );
+    // Then the name is the one of the account, unless the user does not want that.
+    for (more, refused) in [("", false), (" useConfigOnly\n", true)] {
+        fs::write(&global, format!("[user]\n email = me@example.org\n{more}")).unwrap();
+        let result = run("git commit --allow-empty -qm nameless");
+        assert_eq!(result["stderr"].as_str().unwrap().contains("no name was given"), refused, "{result}");
+    }
 }
 
 /// Under Landlock a program writes in place, so nobody could look at what it did to the repository first.

@@ -587,12 +587,16 @@ impl Take<'_> {
         let own = &self.repo(&part.plan).own;
         let index = part.index.iter().filter(|index| index.placed).map(|index| {
             let path = own.join("index");
-            let back = match &index.old {
-                None => fs::remove_file(&path),
-                Some((bytes, old)) => Lock::take(own.join("index.lock"), &self.git)
-                    .map_err(|_| io::Error::other("it is locked"))
-                    .and_then(|mut lock| lock.fill(bytes, Some(old)).and_then(|()| lock.place(&path))),
-            };
+            let lock = Lock::take(own.join("index.lock"), &self.git);
+            let back = lock.map_err(|_| io::Error::other("it is locked")).and_then(|mut lock| {
+                if !part.lock.as_ref().is_some_and(|ours| ours.is_at(&path)) {
+                    return Err(io::Error::other("somebody changed it since then"));
+                }
+                match &index.old {
+                    None => fs::remove_file(&path),
+                    Some((bytes, old)) => lock.fill(bytes, Some(old)).and_then(|()| lock.place(&path)),
+                }
+            });
             back.map_err(|e| format!("cannot restore {}: {e}", path.display()))
         });
         let state = part.state.iter().take(part.written);
@@ -727,14 +731,15 @@ impl Lock {
         Ok(())
     }
 
-    /// Whether nobody took it for a leftover and removed it.
-    fn is_there(&self) -> bool {
-        let there = fs::symlink_metadata(&self.path);
+    /// Whether what this wrote is at `path`, and nothing else.
+    fn is_at(&self, path: &Path) -> bool {
+        let there = fs::symlink_metadata(path);
         there.is_ok_and(|there| self.file.metadata().is_ok_and(|ours| untouched(&there, &ours)))
     }
 
     fn place(&mut self, index: &Path) -> io::Result<()> {
-        if !self.is_there() {
+        // Somebody can take it for a leftover.
+        if !self.is_at(&self.path) {
             return Err(io::Error::other("somebody removed its lock"));
         }
         fs::rename(&self.path, index)?;
@@ -745,7 +750,7 @@ impl Lock {
 
 impl Drop for Lock {
     fn drop(&mut self) {
-        if !self.placed && self.is_there() {
+        if !self.placed && self.is_at(&self.path) {
             let _ = fs::remove_file(&self.path);
         }
     }

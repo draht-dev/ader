@@ -26,7 +26,7 @@ use ader_hooks::{open_regular, Violation, ViolationKind};
 use crate::paths::{git_lookup, Relocation, Sandbox};
 
 /// A larger config file makes the search incomplete. A hook setting may follow the limit.
-const MAX_CONFIG_BYTES: u64 = 16 << 20;
+pub(crate) const MAX_CONFIG_BYTES: u64 = 16 << 20;
 
 /// The repository search shares the native sandbox's default bound.
 pub const SCAN_ENTRIES: usize = 1_000_000;
@@ -390,11 +390,9 @@ pub(crate) fn assignments(config: &str) -> impl Iterator<Item = (String, String,
             section = format!("{}{quoted}", name.trim_start().to_ascii_lowercase()).trim_end().to_owned();
             rest = after.trim();
         }
-        let (key, value) = match rest.split_once('=') {
-            Some(assignment) => assignment,
-            None => (rest.split(['#', ';']).next().filter(|key| !key.is_empty())?, "true"),
-        };
-        Some((section.clone(), key.trim().to_ascii_lowercase(), value))
+        let (key, after) = rest.split_at(rest.find(['=', '#', ';']).unwrap_or(rest.len()));
+        let value = after.strip_prefix('=').unwrap_or("true");
+        (!key.is_empty()).then(|| (section.clone(), key.trim().to_ascii_lowercase(), value))
     })
 }
 

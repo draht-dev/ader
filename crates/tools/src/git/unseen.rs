@@ -21,7 +21,7 @@ pub fn unseen(
         let files = repos.files(repo).filter(|files| exists(&files.join(".git")))?;
         let raw = Raw::of(home, &repo.own, &repo.settings());
         let look = Look { repo, files: &files, raw: &raw, user, home, hidden };
-        look.settings().or_else(|| look.hooks())
+        raw.unclear.clone().or_else(|| look.settings()).or_else(|| look.hooks())
     })
 }
 
@@ -244,6 +244,10 @@ mod tests {
             ("[core]\n\tattributesFile = link\n", "`core.attributesFile = link`"),
             ("[include]\n\tpath = ../../other/check\n", "`include.path = ../../other/check`"),
             ("[include]\n\tpath = ~/settings\n", "`include.path = ~/settings`"),
+            (
+                "[includeIf \"gitdir:**/[Pp]/\"]\n\tpath = x\n",
+                "p/.git/config has the condition `gitdir:**/[Pp]/`",
+            ),
         ] {
             let why = with(config).unwrap_or_else(|| panic!("{config}"));
             assert!(why.contains(named), "{config}: {why}");

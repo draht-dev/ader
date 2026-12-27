@@ -5,7 +5,7 @@ mod common;
 use std::fs::{self, File, FileTimes};
 use std::time::{Duration, SystemTime};
 
-use common::repo::{cannot_run, git, in_every_format, Repo};
+use common::repo::{cannot_run, git, git_command, in_every_format, Repo};
 use common::*;
 use serde_json::json;
 
@@ -451,8 +451,8 @@ fn forged(repo: &Repo) {
     let blob = git(&repo.root, &["hash-object", "-w", "a.txt"]);
     let index = repo.root.join("forged");
     fs::copy(repo.root.join(".git/index"), &index).unwrap();
-    let mut command = std::process::Command::new("git");
-    command.current_dir(&repo.root).env("GIT_INDEX_FILE", &index).args(["-c", "index.skipHash=true"]);
+    let mut command = git_command(&repo.root);
+    command.env("GIT_INDEX_FILE", &index).args(["-c", "index.skipHash=true"]);
     command.args(["update-index", "--add", "--cacheinfo", &format!("100644,{blob},0git/x")]);
     assert!(command.status().unwrap().success());
     let mut bytes = fs::read(&index).unwrap();

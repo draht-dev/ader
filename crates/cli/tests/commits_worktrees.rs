@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 
-use common::repo::{cannot_run, git, git_in, in_every_format, listing, Repo};
+use common::repo::{cannot_run, git, git_command, git_in, in_every_format, listing, Repo};
 use common::*;
+use serde_json::Value;
 
 /// `repo` with the worktrees `w` and `other` next to it, and the first of them as a project.
 fn worktree(repo: &Repo) -> Repo {
@@ -311,7 +312,28 @@ fn a_submodule_of_a_worktree_is_another_one_than_that_of_the_main_checkout() {
     assert_eq!((git(&lib, &["log", "-1", "--format=%s"]), main.status()), ("first".into(), String::new()));
 }
 
-/// The index of the project is in place already when the one of the submodule fails.
+/// A commit in the submodule and one in the project. The index of the project is in place when the one of the submodule
+/// fails, because somebody removed its lock. `then` runs at that time.
+fn fails_in_the_submodule(repo: &Repo, then: impl Fn(&dyn Fn() -> bool) + Sync) -> Value {
+    let lock = repo.root.join(".git/modules/vendor/lib/index.lock");
+    let done = AtomicBool::new(false);
+    let goes_on = || {
+        thread::yield_now();
+        !done.load(Ordering::SeqCst)
+    };
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            while fs::remove_file(&lock).is_err() && goes_on() {}
+            then(&goes_on);
+        });
+        let result = repo.sh(
+            "cd vendor/lib; echo s > s; git add s; git commit -qm in-sub; cd ../..; git add vendor/lib; git commit -qm bump",
+        );
+        done.store(true, Ordering::SeqCst);
+        result
+    })
+}
+
 #[test]
 fn a_failure_in_a_submodule_takes_back_what_the_project_has() {
     if cannot_run() {
@@ -324,24 +346,37 @@ fn a_failure_in_a_submodule_takes_back_what_the_project_has() {
         let of = |dir: &PathBuf| (git(dir, &["show-ref", "--head"]), git(dir, &["ls-files", "-s"]));
         (of(&repo.root), of(&lib), fs::read(git_folder.join("index")).unwrap(), listing(&lib))
     };
-    let (before, lock) = (all(), git_folder.join("modules/vendor/lib/index.lock"));
-    let done = AtomicBool::new(false);
-    let result = thread::scope(|scope| {
-        scope.spawn(|| {
-            while !done.load(Ordering::SeqCst) && fs::remove_file(&lock).is_err() {
-                thread::yield_now();
-            }
-        });
-        let result = repo.sh(
-            "cd vendor/lib; echo s > s; git add s; git commit -qm in-sub; cd ../..; git add vendor/lib; git commit -qm bump",
-        );
-        done.store(true, Ordering::SeqCst);
-        result
-    });
+    let before = all();
+    let result = fails_in_the_submodule(&repo, |_| {});
     assert!(result["violation"].as_str().unwrap().contains("removed its lock"), "{result}");
     assert!(all() == before);
     assert_eq!(repo.status(), "");
     repo.is_sound();
+}
+
+/// The user stages something as soon as Git can lock the index of the project again.
+#[test]
+fn what_the_user_stages_before_a_call_is_taken_back_stays() {
+    if cannot_run() {
+        return;
+    }
+    let repo = Repo::new(&[]);
+    with_submodule(&repo);
+    let (index, lock) = (repo.root.join(".git/index"), repo.root.join(".git/index.lock"));
+    let theirs = repo.base.path().join("theirs");
+    fs::copy(&index, &theirs).unwrap();
+    repo.write("user", "text\n");
+    let mut add = git_command(&repo.root);
+    assert!(add.env("GIT_INDEX_FILE", &theirs).args(["add", "user"]).status().unwrap().success());
+    let log = repo.log();
+    let result = fails_in_the_submodule(&repo, |goes_on| {
+        while fs::OpenOptions::new().write(true).create_new(true).open(&lock).is_err() && goes_on() {}
+        fs::copy(&theirs, &lock).unwrap();
+        fs::rename(&lock, &index).unwrap();
+    });
+    assert!(result["violation"].as_str().unwrap().contains("somebody changed it since then"), "{result}");
+    assert!(fs::read(&index).unwrap() == fs::read(&theirs).unwrap());
+    assert_eq!((repo.log(), repo.status()), (log, "A  user".into()));
 }
 
 /// Git then keeps most entries in another file, and marks that one as used whenever it reads it.
