@@ -2,6 +2,7 @@
 //! the index from a list of entries. All of it happens together with the project's files or not at all: every lock is held
 //! before the first file changes, and the references move after the last one.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File, FileTimes, Metadata, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -25,6 +26,8 @@ const PATIENCE: Duration = Duration::from_secs(1);
 const FEW: usize = 100;
 /// Characters of the name of a reference in the audit log, whose lines have a limit.
 const MAX_NAME: usize = 100;
+/// How the system says that the disk is full. Git says it of a lock, too, as if somebody else held it.
+const FULL: [&str; 2] = ["No space left on device", "Disk quota exceeded"];
 const INDEX: &str = "Stage the files again by their names in the project, with `git add`.";
 const MISSING: &str = "Make the commit with Git's own commands and without changing its files by hand.";
 
@@ -66,8 +69,8 @@ struct Index {
     new: PathBuf,
     /// What is different in it. Nothing, if the program only wrote files again that are in it.
     difference: Difference,
-    /// Whether this call puts files into the project that are in it.
-    files: bool,
+    /// The files in it that this call puts into the project.
+    files: BTreeSet<Vec<u8>>,
     old: Option<(Vec<u8>, Metadata)>,
     /// All its entries, for the case that the user's index changes on the way.
     after: Entries,
@@ -76,9 +79,9 @@ struct Index {
 
 impl Index {
     /// `None` if the program changed no entry and none of the files.
-    fn new(snapshot: Snapshot, after: Entries, files: bool) -> Option<Self> {
+    fn new(snapshot: Snapshot, after: Entries, files: BTreeSet<Vec<u8>>) -> Option<Self> {
         let difference = index::difference(&snapshot.entries, &after);
-        let needed = difference.is_some() || files;
+        let needed = difference.is_some() || !files.is_empty();
         let difference = difference.unwrap_or_default();
         needed.then_some(Self {
             new: snapshot.file,
@@ -92,6 +95,25 @@ impl Index {
 
     fn differs(&self) -> bool {
         !self.difference.text.is_empty()
+    }
+
+    /// The entries of files that this call wrote and Git still `lists` as changed, for `git update-index -z --index-info`.
+    /// Another size than before is a change for Git, also if only the line ends are others. An entry that is new again has
+    /// no size, and Git looks into the file. A file that the user marked is not in the list.
+    fn again(&self, lists: &[u8]) -> Vec<u8> {
+        let mut text = Vec::new();
+        for path in lists.split(|b| *b == b'\n').filter_map(|line| line.strip_suffix(b": needs update")) {
+            let entry = self.files.get(path).and_then(|path| self.after.get(path));
+            match entry.map(Vec::as_slice) {
+                Some([(mode, object, stage)]) if stage == "0" => {
+                    text.extend_from_slice(format!("{mode} {object} {stage}\t").as_bytes());
+                    text.extend_from_slice(path);
+                    text.push(0);
+                }
+                _ => {}
+            }
+        }
+        text
     }
 
     /// Whether the file at `live` is still the one it was made from.
@@ -131,8 +153,9 @@ impl Take<'_> {
             let place = repos.files(&repos.all[part.plan.repo]);
             let written =
                 changes.iter().filter(|change| matches!(change.kind, Kind::File | Kind::Symlink(_)));
-            let mut below = written.filter_map(|change| change.path.strip_prefix(place.as_ref()?).ok());
-            let files = below.any(|path| after.contains_key(path.as_os_str().as_bytes()));
+            let below = written.filter_map(|change| change.path.strip_prefix(place.as_ref()?).ok());
+            let below = below.map(|path| path.as_os_str().as_bytes());
+            let files = below.filter(|path| after.contains_key(*path)).map(<[u8]>::to_vec).collect();
             part.index = Index::new(snapshot, after, files);
         }
         for part in &self.parts {
@@ -213,7 +236,12 @@ impl Take<'_> {
     /// What the user has to know of commits that worked.
     pub fn hint(&self) -> Option<String> {
         let new = |Part { plan, .. }: &Part| {
-            let mut names = plan.refs.iter().filter_map(|change| change.new.as_ref());
+            let branches = plan.refs.iter().filter(|change| change.name.starts_with("refs/heads/"));
+            let head = plan.head.iter().filter_map(|(_, to)| match to {
+                Head::Commit(to) => Some(to),
+                Head::Branch(_) => None,
+            });
+            let mut names = branches.filter_map(|change| change.new.as_ref()).chain(head);
             names.any(|name| plan.objects.contains(name))
         };
         (self.staged.signs && self.parts.iter().any(new)).then(|| {
@@ -257,8 +285,10 @@ impl Take<'_> {
         if let Some((_, Head::Commit(to))) = &plan.head {
             wanted.push(("HEAD".into(), to.clone(), "commit"));
         }
+        // For a merge of a tag, Git writes down the tag.
         let merge = repo.own.join("MERGE_HEAD");
-        wanted.extend(merged(&plan.state).into_iter().map(|object| (merge.clone(), object, "commit")));
+        let commits = merged(&plan.state).into_iter().map(|object| format!("{object}^{{commit}}"));
+        wanted.extend(commits.map(|object| (merge.clone(), object, "commit")));
         let index = repo.own.join("index");
         let blobs = part.index.iter().flat_map(|index| &index.difference.objects);
         wanted.extend(blobs.map(|object| (index.clone(), object.clone(), "blob")));
@@ -339,6 +369,10 @@ impl Take<'_> {
         if let Some((Head::Commit(from), Head::Commit(to))) = &part.plan.head {
             lines.push_str(&format!("option no-deref\nupdate HEAD {to} {from}\n"));
         }
+        if let Some((name, object)) = &part.plan.onto {
+            // Without an object it must not exist.
+            lines.push_str(&format!("verify {name} {}\n", object.as_deref().unwrap_or_default()));
+        }
         let refs = thread::scope(|scope| {
             // A file can hold another object than its name says. It was stored under its true name.
             let known = (!part.plan.objects.is_empty()).then(|| scope.spawn(|| self.known(part, Sees::Live)));
@@ -346,7 +380,7 @@ impl Take<'_> {
             known.map_or(Ok(()), |known| known.join().map_err(|_| Halt::broken())?)?;
             refs
         })?;
-        self.nobody_else(&part.plan)?;
+        self.nobody_else(part)?;
         let old = |(name, _): &(&'static str, _)| {
             let old = index::read(&own.join(name));
             let old = old.map_err(|e| Halt::Failed(format!("cannot read {name}: {e}")))?;
@@ -363,19 +397,30 @@ impl Take<'_> {
         let mut refs = Transaction::start(&self.git, own, &self.staged.why)?;
         match refs.say(&self.git, &format!("start\n{lines}prepare\n"), "prepare")? {
             Ok(()) => Ok(refs),
+            Err(why) if FULL.iter().any(|full| why.contains(full)) => Err(Halt::Failed(why)),
             Err(why) => Err(Halt::Theirs(vec![(self.staged.repos.top.clone(), why)])),
         }
     }
 
     /// Whether the references and the merge are as they were when the program started. The program did not see what somebody
     /// else did since then, and would undo it.
-    fn nobody_else(&self, plan: &Plan) -> Result<(), Halt> {
+    fn nobody_else(&self, Part { plan, index, .. }: &Part) -> Result<(), Halt> {
         let repo = self.repo(plan);
         let mut paths: Vec<PathBuf> =
             ["HEAD"].iter().chain(&ROOTS).chain(&STATE).map(|name| repo.own.join(name)).collect();
-        if !plan.refs.is_empty() || plan.head.is_some() {
+        let moves = !plan.refs.is_empty() || plan.head.is_some();
+        let staged = index.as_ref().is_some_and(Index::differs);
+        if moves {
+            paths.push(repo.common.join("packed-refs"));
+        }
+        if moves || staged {
             let list = "reftable/tables.list";
-            paths.extend([repo.common.join("packed-refs"), repo.common.join(list), repo.own.join(list)]);
+            paths.extend([repo.common.join(list), repo.own.join(list)]);
+        }
+        if staged {
+            // What the program staged or took back is meant for the commit it saw.
+            let head = fs::read_to_string(repo.own.join("HEAD")).unwrap_or_default();
+            paths.extend(head.strip_prefix("ref: ").map(|name| repo.common.join(name.trim_end())));
         }
         paths.extend(plan.refs.iter().map(|change| repo.common.join(&change.name)));
         // The files and the index are what is between these two.
@@ -386,7 +431,8 @@ impl Take<'_> {
         }
         paths.sort();
         paths.dedup();
-        let mut theirs = Vec::new();
+        let ended = repo.open.iter().filter(|path| !super::repo::exists(path));
+        let mut theirs: Vec<_> = ended.map(|path| (path.clone(), "removed".to_owned())).collect();
         for path in paths {
             if self.before.changed_since(&path).map_err(|e| Halt::Failed(e.to_string()))? {
                 theirs.push((path, "changed".to_owned()));
@@ -408,10 +454,21 @@ impl Take<'_> {
             let (Some(index), Some(lock)) = (&part.index, &mut part.lock) else { continue };
             let own = &self.staged.repos.all[part.plan.repo].own;
             let project = Some(self.staged.repos.project.as_path());
-            let args = &["update-index", "-q", "--refresh"];
-            let ask = Ask { index: Some(&index.new), project, ..Ask::new(own, Sees::Live, args) };
+            let ask = |args, input| {
+                self.git.run(&Ask {
+                    index: Some(&index.new),
+                    project,
+                    input,
+                    ..Ask::new(own, Sees::Live, args)
+                })
+            };
             // It complains about files that are not staged as they are. Without a time Git compares the content itself.
-            let _ = self.git.run(&ask);
+            let refresh = &["update-index", "--refresh"];
+            let again = ask(refresh, Input::None).map(|done| index.again(&done.out)).unwrap_or_default();
+            if !again.is_empty() {
+                let _ = ask(&["update-index", "-z", "--index-info"], Input::Text(&again));
+                let _ = ask(refresh, Input::None);
+            }
             let written =
                 fs::read(&index.new).and_then(|new| lock.fill(&new, index.old.as_ref().map(|(_, old)| old)));
             written.map_err(|e| format!("cannot write {}: {e}", lock.path.display()))?;
@@ -432,9 +489,9 @@ impl Take<'_> {
         for part in parts.iter_mut() {
             match &part.plan.head {
                 None | Some((Head::Commit(_), Head::Commit(_))) => {}
-                Some((_, to)) => {
+                Some((from, to)) => {
                     part.began = true;
-                    move_head(git, own(&part.plan), to, &staged.why)?;
+                    move_head(git, own(&part.plan), from, to)?;
                 }
             }
         }
@@ -479,8 +536,8 @@ impl Take<'_> {
     /// It asks Git how far the changes got.
     fn undo_refs(&self, plan: &Plan, own: &Path) -> Result<(), String> {
         let now = References::read(&self.git, own, Sees::Live).map_err(said)?;
-        if let Some((from, _)) = plan.head.as_ref().filter(|(_, to)| now.head.as_ref() == Some(to)) {
-            move_head(&self.git, own, from, &self.staged.why)?;
+        if let Some((from, to)) = plan.head.as_ref().filter(|(_, to)| now.head.as_ref() == Some(to)) {
+            move_head(&self.git, own, to, from)?;
         }
         let moved = plan.refs.iter().filter(|change| now.object(&change.name) == change.new.as_deref());
         let back: Vec<RefChange> = moved
@@ -522,11 +579,13 @@ fn transaction(refs: &[RefChange]) -> String {
     refs.iter().map(line).collect()
 }
 
-/// Git does not move `HEAD` and the branch it leads to in one transaction.
-fn move_head(git: &Git<'_>, own: &Path, to: &Head, why: &str) -> Result<(), String> {
+/// Git does not move `HEAD` and the branch it leads to in one transaction. `git switch -` reads in the log where `HEAD` was
+/// before, and only in these words.
+fn move_head(git: &Git<'_>, own: &Path, from: &Head, to: &Head) -> Result<(), String> {
+    let why = format!("checkout: moving from {} to {}", from.short(), to.short());
     let args = match to {
-        Head::Branch(name) => ["symbolic-ref", "-m", why, "HEAD", name].to_vec(),
-        Head::Commit(object) => ["update-ref", "--no-deref", "-m", why, "HEAD", object].to_vec(),
+        Head::Branch(name) => ["symbolic-ref", "-m", &why, "HEAD", name].to_vec(),
+        Head::Commit(object) => ["update-ref", "--no-deref", "-m", &why, "HEAD", object].to_vec(),
     };
     git.ask(&Ask::new(own, Sees::Writable, &args)).map(drop).map_err(said)
 }

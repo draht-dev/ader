@@ -14,9 +14,21 @@ const GIT: &str =
 const GIT_SETTINGS: &str =
     "Programs can commit here, but the settings, hooks, remotes, packs and other worktrees of the repository are \
                             read-only for them. Leave those as they are and say what is to be changed there.";
+/// Git writes a setting or the `.git` file of a submodule again, although nothing in it changes.
+const SUBMODULE_WORDS: [&str; 2] = ["could not set 'core.worktree'", "/.git' for writing"];
+const GIT_SUBMODULE: &str =
+    "`git submodule update` and `--recurse-submodules` do not work here. Use `git -C <submodule> checkout <commit>` \
+                             with the commit that `git ls-tree HEAD <submodule>` names.";
 const GIT_AUTHOR: &str =
     "Git does not know in whose name to commit. The user can say so with `git config --global user.name` and \
                           `user.email` outside of ader. Tell the user, and do not make up an author.";
+/// What an overlay says of a folder that was there before the program, and any system of a move to another one.
+const MOVE_WORDS: &str = "cross-device link";
+const MOVE: &str =
+    "This cannot be moved in one step here. `mv` copies it instead, and tools.fs.rename moves files and \
+                    folders of the project.";
+const GIT_MOVE: &str =
+    "`git mv` cannot move a folder here. Use `mv <old> <new>` and then `git add -A <old> <new>`.";
 const REMOVE: &str = "Under the native sandbox a program cannot remove entries directly in a directory that holds a \
                       protected entry (the project root, a nested repository): remove them with tools.fs.remove.";
 const CREATE: &str = "The program was refused somewhere. Under the native sandbox a program cannot create, rename or \
@@ -86,20 +98,27 @@ pub fn hint(native: bool, git: Git<'_>, code: Option<i32>, stderr: &[u8]) -> Opt
         }
         _ => String::new(),
     };
+    let in_submodule = SUBMODULE_WORDS.iter().any(|words| text.contains(words));
     let mut hints: Vec<&str> = Vec::new();
     for line in text.lines() {
         let in_git = line.split(|c: char| "/'\"`‘’ :".contains(c)).any(|part| part == ".git");
         // Git renames a new file over the old one, which cannot be replaced if it alone is read-only.
         let kept = in_git && matches!(git, Git::Commit) && line.contains("device or resource busy");
         let nameless = matches!(git, Git::Commit) && line.contains("identity unknown");
-        if !denied(line) && !kept && !nameless {
+        let moved = line.contains(MOVE_WORDS);
+        if !denied(line) && !kept && !nameless && !moved {
             continue;
         }
-        let hint = if nameless {
+        let hint = if moved && line.starts_with("fatal: renaming ") {
+            GIT_MOVE
+        } else if moved {
+            MOVE
+        } else if nameless {
             GIT_AUTHOR
         } else if in_git {
             match git {
                 Git::Read => GIT,
+                Git::Commit if in_submodule => GIT_SUBMODULE,
                 Git::Commit => GIT_SETTINGS,
                 Git::NoCommit(_) => &no_commit,
             }
@@ -153,6 +172,15 @@ fn is_removal(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_that_cannot_be_moved_can_be_copied() {
+        let hint = |git, text: &str| hint(false, git, Some(1), text.as_bytes());
+        let of_git = "fatal: renaming 'src/a' failed: Invalid cross-device link\n";
+        assert_eq!(hint(Git::Commit, of_git).as_deref(), Some(GIT_MOVE));
+        let of_node = "Error: EXDEV: cross-device link not permitted, rename 'src/a' -> 'src/b'\n";
+        assert_eq!(hint(Git::Read, of_node).as_deref(), Some(MOVE));
+    }
 
     #[test]
     fn a_refusal_outlives_what_is_written_after_it_and_the_kept_text_stays_small() {

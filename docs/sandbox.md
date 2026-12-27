@@ -325,15 +325,19 @@ The setting holds for every program in `allow.exec`, for example for a release s
 **What you get.** Programs work on a private view of the project's `.git`. When the program has ended, ader looks at what
 it changed there. It takes over new commits, branches, tags and staged files together with the files of the project: all of
 it or nothing. `applied_changes` counts each branch, each tag, `HEAD` and the index as one. Each move of a branch is in
-the reflog, as `ader: ` and the first two words of the command, so `git reset main@{1}` takes you back. The
-[audit log](security.md#local-files) lists the moves with the old and new commit under `git_refs`.
+the reflog, as `ader: ` and the first two words of the command, so `git reset main@{1}` takes you back, and
+`git switch -` finds the branch you were on. The [audit log](security.md#local-files) lists the moves with the old and new
+commit under `git_refs`. A new branch follows none of a remote yet: `git push -u` sets that.
 
 | Works | Does not work | Do this instead |
 |---|---|---|
-| `add`, `restore`, `rm`, `mv`, `commit`, `commit --amend`, `reset` | a stash that lasts longer than the call | commit on a branch of its own |
+| `add`, `restore`, `rm`, `commit`, `commit --amend`, `reset` | a stash that lasts longer than the call | commit on a branch of its own |
 | create branches, `switch`, `checkout` | remove or rename a branch | do it yourself |
 | create tags | move or remove a tag | do it yourself |
+| `git mv` of a file | `git mv` of a folder | `mv`, then `git add -A <old> <new>` |
 | `merge`, `revert` and `cherry-pick` of one commit, also over several calls when there are conflicts | a rebase, or a `cherry-pick` of several commits, that is left open | finish or abort it in the same call, for example with `sh -c`, or merge |
+| commits in a submodule | `submodule update`, `--recurse-submodules` | `git -C <submodule> checkout <commit>` |
+| `bisect run` with `bisect reset` in the same call | a `bisect` that is left open | do it yourself |
 | `status`, `diff`, `log`, `blame` | change settings, remotes, hooks, `.git/info` or notes; `gc`, `init`, `worktree add`, `submodule add`, `sparse-checkout` | do it yourself |
 | | `push` | do it yourself |
 | | add files over 512 MB, or files with a [filter](#files-with-a-filter) such as Git LFS | add them yourself |
@@ -341,13 +345,15 @@ the reflog, as `ader: ` and the first two words of the command, so `git reset ma
 If a program does something that does not work, the call fails or is a `Violation` that names the place. The repository and
 the project's files are then as they were before the call.
 
-**While you work in the same repository**, your version stays. If you commit on the same branch, switch branches or stage
-something while a program changes the same, nothing of the call is applied and the result says so. A `git status` or a
-commit on another branch is no conflict. In a repository with the `reftable` format every new commit or branch of yours is one.
+**While you work in the same repository**, your version stays. If you commit on the same branch, switch branches, stage
+something or end a merge while a program stages or commits, nothing of the call is applied and the result says so. The same
+holds if you move or remove the branch it goes to. A `git status` or a commit on another branch is no conflict. In a
+repository with the `reftable` format every new commit or branch of yours is one.
 
 **The author** is the `user.name` and `user.email` of the repository or of your global Git configuration, also from an
-`includeIf "gitdir:…"`. Without one, a commit fails, and the model is told to ask you and not to make one up. To
-mark what programs commit, set the author in your global file:
+`includeIf "gitdir:…"`. `author.*`, `committer.*` and `user.useConfigOnly` count as well. Without a name or an address a
+commit fails, and the model is told to ask you and not to make one up. To mark what programs commit, set the author in your
+global file:
 
 ```toml
 [sandbox.env]
@@ -399,6 +405,8 @@ After a program switched branches, files of Git LFS can be the small pointer fil
 - If ader is killed in the milliseconds in which it moves branches, a part of the moves can be missing, for example a new
   branch without the switch to it. `.git/index.lock` or the lock of a branch can stay behind. Git then names the file to
   remove.
+- With the `reftable` format and a disk that is full to the last few kilobytes, a new branch can stay after an error. The
+  message says that the repository could not be put back, and your files are as before.
 - Two marks that a program sets in the index do not arrive in yours: `git update-index --assume-unchanged` and
   `--skip-worktree` could hide changes from you. The ones you set stay. A file that a program only announced with
   `git add -N` stays untracked.

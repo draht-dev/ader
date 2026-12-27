@@ -224,6 +224,33 @@ fn a_submodule_and_the_project_get_their_commits_in_one_call() {
     }
 }
 
+/// Git's own commands for that write files again that are read-only here.
+#[test]
+fn a_submodule_goes_to_the_commit_of_another_branch_with_a_checkout() {
+    if cannot_run() {
+        return;
+    }
+    let repo = Repo::new(&[]);
+    let (lib, _origin) = with_submodule(&repo);
+    repo.works(
+        "git -C vendor/lib commit -q --allow-empty -m newer; git switch -qc bump; git commit -qam bump",
+    );
+    for script in ["git switch -q main; git submodule update", "git switch --recurse-submodules main"] {
+        let result = repo.sh(script);
+        assert!(code(&result) != 0, "{result}");
+        let hint = result["sandbox_hint"].as_str().unwrap();
+        assert!(hint.starts_with("`git submodule update`") && hint.contains("checkout <commit>"), "{hint}");
+        repo.git(&["switch", "-q", "main"]);
+        repo.works("git -C vendor/lib checkout -q $(git ls-tree --object-only HEAD vendor/lib)");
+        assert_eq!(
+            (git(&lib, &["log", "-1", "--format=%s"]), repo.status()),
+            ("first".into(), String::new())
+        );
+        repo.works("git switch -q bump; git -C vendor/lib checkout -q @{1}");
+        assert_eq!(repo.status(), "");
+    }
+}
+
 #[test]
 fn a_submodule_of_a_worktree_is_another_one_than_that_of_the_main_checkout() {
     if cannot_run() {

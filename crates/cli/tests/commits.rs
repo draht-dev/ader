@@ -217,12 +217,55 @@ fn whoever_signs_commits_is_told_that_these_are_not_signed() {
         })
         .0
     };
-    let result = run(&["commit", "-q", "--allow-empty", "-m", "x"]);
-    assert_eq!((code(&result), repo.log()), (0, "x first".into()), "{result}");
-    assert!(result["sandbox_hint"].as_str().unwrap().contains("signatures"), "{result}");
-    // Not for a branch, which has none.
-    let result = run(&["branch", "new"]);
-    assert_eq!((&result["applied_changes"], result.get("sandbox_hint")), (&json!(1), None), "{result}");
+    let mut log = "first".to_owned();
+    for name in ["on-main", "detached"] {
+        let result = run(&["commit", "-q", "--allow-empty", "-m", name]);
+        log = format!("{name} {log}");
+        assert_eq!((code(&result), repo.log()), (0, log.clone()), "{result}");
+        assert!(result["sandbox_hint"].as_str().unwrap().contains("signatures"), "{result}");
+        repo.git(&["checkout", "-q", "--detach"]);
+    }
+    // Not for a branch or a note, which are no commits.
+    for args in [&["branch", "new"][..], &["tag", "-am", "note", "v1"]] {
+        let result = run(args);
+        assert_eq!((&result["applied_changes"], result.get("sandbox_hint")), (&json!(1), None), "{result}");
+    }
+}
+
+/// Otherwise the program would use another line end or another name than the user, and Git would take each file for a
+/// changed one until somebody asks for the status.
+#[test]
+fn how_lines_end_and_who_commits_is_as_the_user_has_it() {
+    if cannot_run() {
+        return;
+    }
+    let repo = Repo::new(&[]);
+    repo.write(".git/info/exclude", "said-*\n");
+    let home = tempfile::TempDir::new().unwrap();
+    let global = home.path().join(".gitconfig");
+    let run = |script: &str| {
+        let set = |c: &mut std::process::Command| {
+            c.env("HOME", home.path());
+        };
+        repo.binary_with("global", "sh", &["-c", script], "bwrap", set).0
+    };
+    fs::write(
+        &global,
+        "[user]\n name = Me\n email = me@example.org\n[committer]\n name = Desk\n[core]\n autocrlf = input\n",
+    )
+    .unwrap();
+    let result = run("printf 'x\\r\\n' > x; git add x; git commit -qm x");
+    assert_eq!(code(&result), 0, "{result}");
+    assert_eq!(repo.git(&["log", "-1", "--format=%an %cn %s"]), "Me Desk x");
+    assert_eq!(repo.git(&["cat-file", "-s", "HEAD:x"]), "2");
+    assert_eq!(repo.git(&["-c", "core.autocrlf=input", "diff-files", "--name-only"]), "");
+
+    fs::write(&global, "[user]\n email = me@example.org\n useConfigOnly\n").unwrap();
+    let result = run("git commit --allow-empty -qm nameless");
+    assert!(
+        code(&result) > 0 && result["stderr"].as_str().unwrap().contains("no name was given"),
+        "{result}"
+    );
 }
 
 /// Under Landlock a program writes in place, so nobody could look at what it did to the repository first.

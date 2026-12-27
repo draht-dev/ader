@@ -13,6 +13,19 @@ use crate::gitconfig::{self, assignments};
 const MAX_INCLUDES: usize = 10;
 const MAX_CONFIG_BYTES: u64 = 1 << 20;
 const ATTRIBUTES: &str = "core.attributesFile";
+/// Who commits, and how lines end.
+const PLAIN: [&str; 9] = [
+    "user.name",
+    "user.email",
+    // Git is not to make up what is missing.
+    "user.useConfigOnly",
+    "author.name",
+    "author.email",
+    "committer.name",
+    "committer.email",
+    "core.autocrlf",
+    "core.eol",
+];
 
 /// Stronger than what the repository says. Git would otherwise clean up while a program runs, write each file through
 /// to the disk although ader does that when it takes a commit over, start a daemon that ends with the call, keep a part
@@ -51,13 +64,8 @@ impl UserSettings {
         let last =
             |key: &str| raw.found.iter().rev().find(|(name, _)| name == key).map(|(_, value)| value.as_str());
         let mut out = Self { signs: last("commit.gpgsign").is_some_and(is_true), ..Self::default() };
-        for (key, name) in [
-            ("user.name", "user.name"),
-            ("user.email", "user.email"),
-            ("core.autocrlf", "core.autocrlf"),
-            ("core.eol", "core.eol"),
-        ] {
-            out.values.extend(last(key).map(|value| (name, value.to_owned())));
+        for key in PLAIN {
+            out.values.extend(last(&key.to_ascii_lowercase()).map(|value| (key, value.to_owned())));
         }
 
         let default = |name: &str| {
@@ -69,7 +77,12 @@ impl UserSettings {
             ("core.attributesfile", ATTRIBUTES, "git/attributes"),
         ] {
             let file = last(key).map_or_else(|| default(usual), |value| expand(value, home.as_deref()));
-            if let Some(file) = file.and_then(|file| file.canonicalize().ok()).filter(|file| file.is_file()) {
+            // One in the project, where Git starts to look.
+            if let Some(file) = file.as_ref().filter(|file| file.is_relative()) {
+                out.values.push((name, text(file)?));
+            } else if let Some(file) =
+                file.and_then(|file| file.canonicalize().ok()).filter(|file| file.is_file())
+            {
                 out.values.push((name, text(&file)?));
                 out.files.push(file);
             }
@@ -100,15 +113,17 @@ impl UserSettings {
         self.lines(&[""])
     }
 
-    /// For ader's own processes, as a configuration file: who the user is, and which files have a filter. What the
-    /// repository says about that counts more, as always.
+    /// For ader's own processes, as a configuration file: who the user is, which files have a filter and how lines end.
+    /// What the repository says about that counts more, as always.
     pub fn identity(&self) -> String {
-        self.lines(&["user.", ATTRIBUTES])
+        self.lines(&["user.", "committer.", ATTRIBUTES, "core.autocrlf", "core.eol"])
     }
 
-    /// The file that [`UserSettings::identity`] names.
+    /// The file outside the project that [`UserSettings::identity`] names.
     pub fn attributes(&self) -> Option<PathBuf> {
-        self.values.iter().find(|(key, _)| *key == ATTRIBUTES).map(|(_, file)| file.into())
+        let file =
+            self.values.iter().find(|(key, _)| *key == ATTRIBUTES).map(|(_, file)| PathBuf::from(file));
+        file.filter(|file| file.is_absolute())
     }
 
     fn lines(&self, wanted: &[&str]) -> String {
@@ -348,6 +363,28 @@ mod tests {
             "[user]\n\tname = \"Ada Countess Lovelace\"\n[user]\n\temail = \"ada@example.org\"\n\
              [core]\n\tautocrlf = \"input\"\n"
         );
+        // ader's own Git compares files with what is staged of them.
+        assert_eq!(read.identity(), read.file());
+    }
+
+    #[test]
+    fn a_key_without_a_value_is_true() {
+        let home =
+            Home::new(&[(".gitconfig", "[commit]\n\tgpgSign ; always\n[user]\n\tuseConfigOnly\n\n# x\n")]);
+        let read = home.read("p/.git").unwrap();
+        assert!(read.signs);
+        assert_eq!(read.values, [("user.useConfigOnly", "true".to_owned())]);
+    }
+
+    /// Git looks for it from the top of the working tree, whatever folder ader runs in.
+    #[test]
+    fn a_file_in_the_project_is_named_as_the_user_names_it() {
+        let home =
+            Home::new(&[(".gitconfig", "[core]\n excludesFile = ignored\n attributesFile = .attributes\n")]);
+        let read = home.read("p/.git").unwrap();
+        let expected = [("core.excludesFile", "ignored"), ("core.attributesFile", ".attributes")];
+        assert_eq!(read.values, expected.map(|(key, file)| (key, file.to_owned())));
+        assert_eq!((read.files.len(), read.attributes()), (0, None));
     }
 
     #[test]

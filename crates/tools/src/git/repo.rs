@@ -42,6 +42,8 @@ pub struct Repository {
     pub common: PathBuf,
     /// The index as it was before the program, `None` if there was none.
     pub kept: Option<PathBuf>,
+    /// The files of a merge or cherry-pick that was open then.
+    pub open: Vec<PathBuf>,
 }
 
 /// The project's repository and those of its submodules, which are in the same folder.
@@ -109,8 +111,8 @@ impl Repositories {
             fixed.extend(others.into_iter().filter(|other| *other != own));
         }
         let modules = own.join("modules");
-        let mut repos =
-            Self { project, all: vec![Repository { own, common: top.clone(), kept: None }], top, fixed };
+        let main = Repository { own, common: top.clone(), kept: None, open: Vec::new() };
+        let mut repos = Self { project, all: vec![main], top, fixed };
         repos.add_submodules(modules);
         Ok(repos)
     }
@@ -135,14 +137,15 @@ impl Repositories {
         }
         for own in found {
             self.fixed.extend(existing(&own, &FIXED).into_iter().chain(existing(&own, &["worktrees"])));
-            self.all.push(Repository { common: own.clone(), own, kept: None });
+            self.all.push(Repository { common: own.clone(), own, kept: None, open: Vec::new() });
         }
     }
 
     /// Keeps every index as it is now, in the call's own folder `dir`. Git replaces an index and never writes into one,
-    /// so another name for it is enough.
+    /// so another name for it is enough. A merge only has to be open still when the call ends.
     pub fn keep(&mut self, dir: &Path) -> io::Result<()> {
         for (i, repo) in self.all.iter_mut().enumerate() {
+            repo.open = [existing(&repo.own, &STATE), existing(&repo.own, &ROOTS)].concat();
             let (index, kept) = (repo.own.join("index"), dir.join(format!("index-{i}")));
             match fs::symlink_metadata(&index) {
                 Ok(meta) if meta.is_file() => {}

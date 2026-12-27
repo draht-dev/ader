@@ -94,4 +94,5 @@ Every key must also be at least 16 bytes after trimming. See
 - `upstream_inference_completions_cost`
 - `upstream_inference_cost`
 - `upstream_inference_prompt_cost`
+- `user.useConfigOnly`
 - `xai-responses-v1`

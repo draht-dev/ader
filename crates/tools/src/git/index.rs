@@ -17,6 +17,8 @@ const EMPTY: [&[u8]; 2] = [
 ];
 /// Such an entry, in what `ls-files --debug` prints.
 const ANNOUNCED: u32 = 1 << 29;
+/// What it has here for its stage. Nothing is staged yet of the file: taken over it would be staged as an empty one.
+const NO_STAGE: &str = "announced";
 /// One whose file is not in the project, because it is outside of what a sparse checkout has.
 const OUTSIDE: u32 = 1 << 30;
 
@@ -77,24 +79,22 @@ fn parse(list: &[u8]) -> Option<List> {
         let (entry, after) = (&rest[..end], &rest[end + 1..]);
         let tab = entry.iter().position(|b| *b == b'\t')?;
         let mut words = std::str::from_utf8(&entry[..tab]).ok()?.split(' ').map(str::to_owned);
-        let (mode, object, stage) = (words.next()?, words.next()?, words.next()?);
+        let (mode, object, mut stage) = (words.next()?, words.next()?, words.next()?);
         let details = after.starts_with(b"  ctime: ");
-        let mut announced = false;
         rest = after;
         if details {
             let end = after.windows(7).position(|part| part == b"flags: ")? + 7;
             let line = after[end..].iter().position(|b| *b == b'\n')?;
             let flags = u32::from_str_radix(std::str::from_utf8(&after[end..end + line]).ok()?, 16).ok()?;
-            announced = flags & ANNOUNCED != 0 && EMPTY.contains(&object.as_bytes());
+            if flags & ANNOUNCED != 0 && EMPTY.contains(&object.as_bytes()) {
+                stage = NO_STAGE.to_owned();
+            }
             if flags & OUTSIDE != 0 {
                 outside.insert(entry[tab + 1..].to_vec());
             }
             rest = &after[end + line + 1..];
         }
-        // Nothing is staged yet of an announced file. Taken over it would be staged as an empty one.
-        if !announced {
-            found.entry(entry[tab + 1..].to_vec()).or_default().push((mode, object, stage));
-        }
+        found.entry(entry[tab + 1..].to_vec()).or_default().push((mode, object, stage));
     }
     Some(List { entries: found, outside })
 }
@@ -160,7 +160,7 @@ pub struct Difference {
     pub objects: Vec<String>,
 }
 
-/// `None` if they are the same.
+/// `None` if they are the same. Git cannot be told to announce a file here, only to forget one.
 pub fn difference(from: &Entries, to: &Entries) -> Option<Difference> {
     let Difference { mut text, mut objects } = Difference::default();
     let changed = from.keys().chain(to.keys()).filter(|path| from.get(*path) != to.get(*path));
@@ -174,7 +174,8 @@ pub fn difference(from: &Entries, to: &Entries) -> Option<Difference> {
         if let Some((_, object, _)) = from.get(path).and_then(|old| old.first()) {
             add(format!("0 {}\t", "0".repeat(object.len())));
         }
-        for (mode, object, stage) in to.get(path).into_iter().flatten() {
+        let staged = to.get(path).into_iter().flatten().filter(|(.., stage)| stage != NO_STAGE);
+        for (mode, object, stage) in staged {
             add(format!("{mode} {object} {stage}\t"));
             // The commit of a submodule is not in this repository.
             if mode != "160000" {
@@ -190,7 +191,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_list_with_details_leaves_out_what_is_only_announced() {
+    fn a_file_that_is_only_announced_is_never_staged_but_can_be_forgotten() {
         let empty = std::str::from_utf8(EMPTY[0]).unwrap();
         let list = format!(
             "100644 {empty} 0\tempty\0  ctime: 1:2\n  size: 0\tflags: 0\n100644 {empty} 0\tnew\nline\0  ctime: 0:0\n  \
@@ -198,8 +199,13 @@ mod tests {
         );
         let List { entries: found, outside } = parse(list.as_bytes()).unwrap();
         assert!(outside.is_empty());
-        assert_eq!(found.keys().map(|k| &k[..]).collect::<Vec<_>>(), [&b"b\tc"[..], b"empty"]);
+        assert_eq!(found.keys().map(|k| &k[..]).collect::<Vec<_>>(), [&b"b\tc"[..], b"empty", b"new\nline"]);
         assert_eq!(found[&b"b\tc"[..]], [("120000".into(), empty.into(), "2".into())]);
+        let mut without = found.clone();
+        without.remove(&b"new\nline"[..]);
+        assert!(difference(&without, &found).is_none());
+        let gone = difference(&found, &without).unwrap();
+        assert_eq!(gone.text, format!("0 {}\tnew\nline\0", "0".repeat(40)).into_bytes());
         assert!(parse(b"100644 abc 0\tcut").is_none() && parse(b"100644\t\0").is_none());
     }
 

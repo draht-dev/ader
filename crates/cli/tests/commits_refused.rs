@@ -35,7 +35,7 @@ fn refuses(repo: &Repo, cases: &[(&str, &str)]) {
     }
 }
 
-const REFERENCES: [(&str, &str); 13] = [
+const REFERENCES: [(&str, &str); 14] = [
     ("git branch -D gone", "refs/heads/gone"),
     ("git branch -m gone renamed", "refs/heads/gone"),
     ("git tag -f v1 HEAD", "refs/tags/v1"),
@@ -46,6 +46,7 @@ const REFERENCES: [(&str, &str); 13] = [
     ("git branch 'x$(id)'", "refs/heads/x$(id)"),
     ("git update-ref refs/heads/-f HEAD", "refs/heads/-f"),
     ("git update-ref refs/heads/HEAD HEAD", "refs/heads/HEAD"),
+    ("git branch CHERRY_PICK_HEAD", "refs/heads/CHERRY_PICK_HEAD"),
     ("git symbolic-ref refs/heads/alias refs/heads/main", "refs/heads/alias"),
     ("git symbolic-ref HEAD refs/elsewhere/x", "HEAD"),
     ("echo z >> a.txt; git stash -q", ".git/"),

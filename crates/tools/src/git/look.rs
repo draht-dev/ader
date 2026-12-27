@@ -22,13 +22,19 @@ const MAX_STATE_BYTES: u64 = 1 << 20;
 
 const REBASE: &str =
     "A rebase, or a cherry-pick of several commits, has to finish within one call: solve its \
-                      conflicts in the same script, or abort it there and use a merge.";
+                      conflicts in the same script, or abort it there and use a merge. One that was open before is \
+                      for the user to continue: stage the solved files.";
+const BISECT: &str =
+    "A `git bisect` has to end within one call: `git bisect run <command>` and `git bisect reset` in the \
+                      same script.";
 const STASH: &str =
     "A stash does not last longer than the call: commit on a branch of its own or copy the files.";
 const NAMES: &str =
     "Programs can create and move branches and create tags. Removing, renaming and moving a tag are for \
                      the user.";
-const SPELLING: &str = "In the name of a branch or tag use letters, digits and `. _ / - + @ = , #`.";
+const SPELLING: &str =
+    "In the name of a new branch or tag use letters, digits and `. _ / - + @ = , #`, and no name \
+                        that Git uses itself, such as `HEAD`.";
 const PACKS: &str =
     "Git writes files over 512 MB and imported commits as a pack, which only the user can add.";
 const SPARSE: &str =
@@ -42,6 +48,16 @@ const REST: &str =
 pub enum Head {
     Branch(String),
     Commit(String),
+}
+
+impl Head {
+    /// As a user writes it.
+    pub fn short(&self) -> &str {
+        match self {
+            Self::Branch(name) => name.strip_prefix("refs/heads/").unwrap_or(name),
+            Self::Commit(object) => object,
+        }
+    }
 }
 
 /// A reference and the objects it named and names, `None` where it does not exist.
@@ -60,6 +76,9 @@ pub struct Plan {
     pub refs: Vec<RefChange>,
     /// Before and after.
     pub head: Option<(Head, Head)>,
+    /// The branch that `HEAD` goes to, if the call does not change it, and the commit it named for the program. `None` for
+    /// one that has none yet.
+    pub onto: Option<(String, Option<String>)>,
     /// The user's index and the entries of the program's, if it wrote one.
     pub index: Option<(Snapshot, Entries)>,
     /// The files of a merge with their text, `None` for one that is gone.
@@ -93,7 +112,11 @@ fn part(path: &str, shared: bool) -> Part {
         ["objects", folder, name] if hex(folder, &[2]) && hex(name, &[38, 62]) => Part::Object,
         ["refs", "stash"] | ["logs", "refs", "stash"] => Part::Stash,
         ["refs"] | ["refs", "heads" | "tags", ..] | ["packed-refs"] | ["reftable", ..] => Part::Refs,
-        ["logs", ..] | ["COMMIT_EDITMSG" | "FETCH_HEAD" | "gc.log" | "gc.pid"] => Part::Nothing,
+        ["logs", ..] | ["FETCH_HEAD" | "gc.log" | "gc.pid"] => Part::Nothing,
+        // Texts for an editor, where a rebase stopped that is finished now, and the cache of `git subtree`.
+        ["COMMIT_EDITMSG" | "TAG_EDITMSG" | "EDIT_DESCRIPTION" | "REBASE_HEAD"] | ["subtree-cache", ..] => {
+            Part::Nothing
+        }
         // The other half of an index in two files. The one that ader writes has everything in it.
         [name] if name.strip_prefix("sharedindex.").is_some_and(|name| hex(name, &[40, 64])) => Part::Nothing,
         [_] if shared => Part::Other,
@@ -109,14 +132,16 @@ fn part(path: &str, shared: bool) -> Part {
 fn why(path: &str) -> (&'static str, &'static str) {
     let parts: Vec<&str> = path.split('/').collect();
     match parts[..] {
-        ["rebase-merge" | "rebase-apply" | "sequencer" | "REBASE_HEAD", ..] => ("unfinished", REBASE),
-        ["refs", "stash"] | ["logs", "refs", "stash"] => ("a stash", STASH),
+        ["rebase-merge" | "rebase-apply" | "sequencer", ..] => ("unfinished", REBASE),
+        [name] if name.starts_with("BISECT_") => ("unfinished", BISECT),
+        ["refs", "stash"] | ["logs", "refs", "stash"] | ["MERGE_AUTOSTASH"] => ("a stash", STASH),
         ["objects", "pack", ..] => ("a pack", PACKS),
         _ => ("protected", REST),
     }
 }
 
-/// Whether shells and prompts can print `name`, and no command takes it for an option or for `HEAD`.
+/// Whether shells and prompts can print `name`, and no command takes it for an option or for what Git keeps under the same
+/// name next to `HEAD`.
 fn is_plain(name: &str) -> bool {
     let short = name.splitn(3, '/').nth(2).unwrap_or(name);
     // Without the ones that a terminal shows in another order or not at all.
@@ -125,7 +150,9 @@ fn is_plain(name: &str) -> bool {
             && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
     };
     let plain = |c: char| c.is_ascii_alphanumeric() || !c.is_ascii() && shown(c) || "._/-+@=,#".contains(c);
-    !short.starts_with('-') && short != "HEAD" && name.chars().all(plain)
+    let special =
+        short == "HEAD" || short.ends_with("_HEAD") && !short.contains('/') || ROOTS.contains(&short);
+    !short.starts_with('-') && !special && name.chars().all(plain)
 }
 
 impl Staged {
@@ -203,6 +230,9 @@ impl Staged {
                     let was = scope.spawn(|| References::read(git, &repo.own, Sees::Live));
                     let is = References::read(git, &repo.own, Sees::Changed)?;
                     compare(&was.join().map_err(|_| Halt::broken())??, &is, &mut plan)?;
+                    if let Some((branch, None)) = &plan.onto {
+                        not_removed(&repo.common, branch, before)?;
+                    }
                 }
                 if let (Some(now), Some(list)) = (now, list) {
                     let list = list.join().map_err(|_| Halt::broken())??;
@@ -237,9 +267,24 @@ impl Staged {
     }
 }
 
-/// A folder that Git makes for what it keeps: `objects/ab`, `refs/heads` and those above them.
+/// An error if the user may have removed `branch` since the program went to it. That one is not there for the program
+/// either, and looks like one that has no commit yet. But where it was, something changed.
+fn not_removed(common: &Path, branch: &str, before: &Before) -> Result<(), Halt> {
+    let path = common.join(branch);
+    let folder = path.ancestors().skip(1).find(|folder| super::repo::exists(folder));
+    let packed = common.join("packed-refs");
+    for place in folder.into_iter().chain([packed.as_path()]) {
+        if before.changed_since(place).map_err(|e| Halt::Failed(e.to_string()))? {
+            return Err(Halt::Theirs(vec![(path.clone(), "removed".into())]));
+        }
+    }
+    Ok(())
+}
+
+/// A folder that Git makes for what it keeps: `objects/ab`, `refs/rewritten` and those above them. The last one stays
+/// after a rebase, without anything in it.
 fn is_folder(path: &Path) -> bool {
-    path.starts_with("objects") && path.components().count() == 2 || path == Path::new("objects")
+    path.starts_with("refs") || path.starts_with("objects") && path.components().count() <= 2
 }
 
 fn exists(change: &Change) -> bool {
@@ -355,7 +400,8 @@ fn compare(was: &References, is: &References, plan: &mut Plan) -> Result<(), Hal
             // Where one leads to another, the other one is what changed.
             continue;
         }
-        let text = std::str::from_utf8(name).ok().filter(|name| is_plain(name));
+        // The user has the old ones already, whatever their names are.
+        let text = std::str::from_utf8(name).ok().filter(|name| old.is_some() || is_plain(name));
         let (branch, tag) = (name.starts_with(b"refs/heads/"), name.starts_with(b"refs/tags/"));
         match (text, old) {
             _ if name == b"refs/stash" => refuse(name, "a stash", STASH),
@@ -382,14 +428,25 @@ fn compare(was: &References, is: &References, plan: &mut Plan) -> Result<(), Hal
     }
     if was.head != is.head {
         match (&was.head, &is.head) {
-            (_, Some(Head::Branch(to))) if !to.starts_with("refs/heads/") || !is_plain(to) => {
+            (_, Some(Head::Branch(to)))
+                if !to.starts_with("refs/heads/")
+                    || !was.all.contains_key(to.as_bytes()) && !is_plain(to) =>
+            {
                 refuse(b"HEAD", "it leads to no branch", SPELLING);
             }
             // The next commit would move that branch.
             (_, Some(Head::Branch(to))) if was.all.get(to.as_bytes()).is_some_and(|(.., held)| *held) => {
                 refuse(b"HEAD", "its branch is checked out in another worktree", REST);
             }
-            (Some(old), Some(new)) => plan.head = Some((old.clone(), new.clone())),
+            (Some(old), Some(new)) => {
+                plan.head = Some((old.clone(), new.clone()));
+                plan.onto = match new {
+                    Head::Branch(to) if plan.refs.iter().all(|change| change.name != *to) => {
+                        Some((to.clone(), is.object(to).map(str::to_owned)))
+                    }
+                    _ => None,
+                };
+            }
             _ => refuse(b"HEAD", "it cannot be read", REST),
         }
     }
@@ -428,6 +485,8 @@ mod tests {
             ("config.worktree", Part::Other),
             ("commondir", Part::Other),
             ("rebase-merge/git-rebase-todo", Part::Other),
+            ("REBASE_HEAD", Part::Nothing),
+            ("refs/bisect/bad", Part::Other),
             ("", Part::Other),
         ] {
             assert_eq!(part(path, false), expected, "{path}");
@@ -441,7 +500,12 @@ mod tests {
 
     #[test]
     fn a_name_that_a_shell_or_git_reads_in_another_way_is_refused() {
-        for name in ["refs/heads/main", "refs/heads/feat/über-1.2_x+y@z=#4,", "refs/tags/v1"] {
+        for name in [
+            "refs/heads/main",
+            "refs/heads/feat/über-1.2_x+y@z=#4,",
+            "refs/heads/fix/OLD_HEAD",
+            "refs/tags/v1",
+        ] {
             assert!(is_plain(name), "{name}");
         }
         for name in [
@@ -455,6 +519,8 @@ mod tests {
             "refs/heads/a\u{202e}b",
             "refs/heads/-f",
             "refs/heads/HEAD",
+            "refs/heads/CHERRY_PICK_HEAD",
+            "refs/tags/AUTO_MERGE",
         ] {
             assert!(!is_plain(name), "{name:?}");
         }

@@ -135,6 +135,7 @@ pub const PROTOCOL_WORDS: &[&str] = &[
     "upstream_inference_completions_cost",
     "upstream_inference_cost",
     "upstream_inference_prompt_cost",
+    "user.useConfigOnly",
     "xai-responses-v1",
 ];
 

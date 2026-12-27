@@ -377,7 +377,7 @@ fn entries(config: &str) -> Vec<(String, String, String)> {
 }
 
 /// The same with the value as written. The names are case-insensitive, and lowercase here, but not what a section header
-/// has in quotes. A header may share its line with an assignment.
+/// has in quotes. A header may share its line with an assignment. A key by itself is one that is true.
 pub(crate) fn assignments(config: &str) -> impl Iterator<Item = (String, String, &str)> {
     let mut section = String::new();
     config.lines().filter_map(move |line| {
@@ -388,7 +388,10 @@ pub(crate) fn assignments(config: &str) -> impl Iterator<Item = (String, String,
             section = format!("{}{quoted}", name.trim_start().to_ascii_lowercase()).trim_end().to_owned();
             rest = after.trim();
         }
-        let (key, value) = rest.split_once('=')?;
+        let (key, value) = match rest.split_once('=') {
+            Some(assignment) => assignment,
+            None => (rest.split(['#', ';']).next().filter(|key| !key.is_empty())?, "true"),
+        };
         Some((section.clone(), key.trim().to_ascii_lowercase(), value))
     })
 }

@@ -47,6 +47,26 @@ fn what_one_call_stages_the_next_one_commits_and_a_later_one_takes_back() {
 }
 
 #[test]
+fn a_file_moves_with_git_and_a_folder_by_copying_it() {
+    if cannot_run() {
+        return;
+    }
+    let repo = Repo::new(&[]);
+    repo.works("git mv dir/b.txt b.txt");
+    assert_eq!(repo.status(), "R  dir/b.txt -> b.txt");
+    repo.works("mkdir dir; git mv b.txt dir");
+    assert_eq!(repo.status(), "");
+
+    let result = repo.sh("git mv dir real");
+    assert_eq!((code(&result), result.get("applied_changes")), (128, None), "{result}");
+    let hint = result["sandbox_hint"].as_str().unwrap();
+    assert!(hint.contains("`mv <old> <new>` and then `git add -A <old> <new>`"), "{hint}");
+    assert_eq!((repo.status(), repo.read("dir/b.txt")), (String::new(), "two\n".into()));
+    repo.works("mv dir real; git add -A dir real");
+    assert_eq!(repo.status(), "R  dir/b.txt -> real/b.txt");
+}
+
+#[test]
 fn branches_tags_merges_and_a_detached_head_arrive() {
     if cannot_run() {
         return;
@@ -55,7 +75,7 @@ fn branches_tags_merges_and_a_detached_head_arrive() {
         repo.works("git switch -qc feat/new; echo f > f; git add f; git commit -qm f; git tag v1; git tag -am note v2");
         assert_eq!(repo.git(&["symbolic-ref", "HEAD"]), "refs/heads/feat/new");
         assert_eq!(repo.git(&["tag"]), "v1\nv2");
-        assert_eq!(repo.git(&["reflog", "--format=%gs"]).lines().next().unwrap(), "ader: sh -c");
+        assert_eq!(repo.git(&["reflog", "-1", "--format=%gs", "feat/new"]), "ader: sh -c");
         repo.works("git switch -q main; git merge -q --no-ff -m merged feat/new");
         assert_eq!((repo.log(), repo.status()), ("merged f first".into(), String::new()));
         assert_eq!(repo.read("f"), "f\n");
@@ -71,6 +91,32 @@ fn branches_tags_merges_and_a_detached_head_arrive() {
 
 fn git_ok(repo: &Repo, args: &[&str]) -> bool {
     common::repo::git_in(&repo.root, args).status.success()
+}
+
+/// Git reads in the log of `HEAD` where it was before.
+#[test]
+fn the_user_and_a_later_call_find_the_way_back_to_the_branch_before() {
+    if cannot_run() {
+        return;
+    }
+    in_every_format(|repo| {
+        let at =
+            |branch: &str| assert_eq!(repo.git(&["symbolic-ref", "HEAD"]), format!("refs/heads/{branch}"));
+        repo.git(&["branch", "old"]);
+        repo.git(&["switch", "-q", "old"]);
+        repo.works("git switch -qc new; echo n > n; git add n; git commit -qm n");
+        repo.works("git switch -q -");
+        at("old");
+        repo.works("git switch -q main");
+        repo.git(&["switch", "-q", "-"]);
+        at("old");
+        repo.works("git checkout -q --detach new");
+        repo.works("git switch -q -");
+        at("old");
+        repo.works("git checkout -q -");
+        assert!(!git_ok(repo, &["symbolic-ref", "-q", "HEAD"]));
+        assert_eq!(repo.git(&["rev-parse", "HEAD"]), repo.git(&["rev-parse", "new"]));
+    });
 }
 
 #[test]
@@ -120,6 +166,41 @@ fn a_merge_stays_open_between_two_calls() {
     });
 }
 
+/// Git writes down the tag itself then, and not its commit.
+#[test]
+fn a_merge_of_a_tag_stays_open_between_two_calls() {
+    if cannot_run() {
+        return;
+    }
+    in_every_format(|repo| {
+        with_conflict(repo);
+        repo.git(&["tag", "-am", "note", "v2", "other"]);
+        let result = repo.sh("git merge -q v2");
+        assert_eq!((code(&result), result.get("violation")), (1, None), "{result}");
+        assert_eq!(repo.git(&["rev-parse", "MERGE_HEAD"]), repo.git(&["rev-parse", "v2"]));
+        repo.write("a.txt", "both\n");
+        repo.works("git add a.txt; git commit -qm solved");
+        assert_eq!((repo.git(&["rev-list", "--count", "HEAD"]), repo.status()), ("4".into(), String::new()));
+    });
+}
+
+/// A program does not make up odd names, but the user may have some.
+#[test]
+fn a_branch_of_the_user_can_have_any_name() {
+    if cannot_run() {
+        return;
+    }
+    in_every_format(|repo| {
+        for name in ["feat(x)", "100%", "RELEASE_HEAD"] {
+            repo.git(&["switch", "-qc", name]);
+            repo.works("git commit -qm new --allow-empty; git switch -q main");
+            repo.works(&format!("git switch -q '{name}'"));
+            assert_eq!(repo.git(&["symbolic-ref", "--short", "HEAD"]), name);
+            assert_eq!(repo.git(&["log", "-1", "--format=%s"]), "new", "{name}");
+        }
+    });
+}
+
 #[test]
 fn a_cherry_pick_goes_on_in_the_next_call_and_keeps_its_author() {
     if cannot_run() {
@@ -155,6 +236,30 @@ fn a_rebase_within_one_call_arrives_also_with_a_conflict_solved_there() {
         repo.works("git rebase -q other || { echo both > a.txt; git add a.txt; git rebase --continue; }");
         assert_eq!((repo.log(), repo.status()), ("topic ours theirs first".into(), String::new()));
         assert_eq!(repo.git(&["symbolic-ref", "HEAD"]), "refs/heads/topic");
+    });
+}
+
+/// None of it is a change that somebody could miss.
+#[test]
+fn what_git_leaves_behind_in_its_folder_is_no_reason_to_refuse_a_call() {
+    if cannot_run() {
+        return;
+    }
+    in_every_format(|repo| {
+        with_conflict(repo);
+        // It stopped at its last commit, and had names for some of them.
+        repo.works("git rebase --rebase-merges other || { echo both > a.txt; git add a.txt; git rebase --continue; }");
+        assert_eq!((repo.log(), repo.status()), ("ours theirs first".into(), String::new()));
+        repo.works(
+            "git bisect start HEAD HEAD~2; git bisect run true; git bisect reset; echo n > n; git add n",
+        );
+        assert_eq!(repo.status(), "A  n");
+        // Without a text for it.
+        repo.works("git tag -a v1; git commit -qm n");
+        assert_eq!((repo.log(), repo.git(&["tag"])), ("n ours theirs first".into(), String::new()));
+        repo.works("mkdir -p .git/subtree-cache/7; echo x > .git/subtree-cache/7/x; git tag v1");
+        assert_eq!(repo.git(&["tag"]), "v1");
+        assert!(!repo.root.join(".git/subtree-cache").exists());
     });
 }
 
@@ -304,6 +409,17 @@ fn a_file_that_is_only_announced_is_not_staged_as_an_empty_one() {
     assert_eq!(repo.status(), "M  a.txt\n A later\n?? n");
     repo.works("git add n later; git commit -qm both");
     assert_eq!((repo.status(), repo.git(&["show", "HEAD:later"])), (String::new(), "text".into()));
+    // What the user announced can be taken back.
+    let announce = || {
+        repo.write("soon", "text\n");
+        repo.git(&["add", "-N", "soon"]);
+    };
+    announce();
+    repo.works("git restore --staged soon");
+    assert_eq!(repo.status(), "?? soon");
+    announce();
+    repo.works("git reset -q --hard");
+    assert_eq!((repo.status(), repo.root.join("soon").exists()), (String::new(), false));
 }
 
 /// An index of the user with an entry that Git would write below `.git`.
@@ -430,6 +546,24 @@ fn locks_that_a_killed_program_leaves_are_not_taken_over() {
     let result = repo.sh("touch .git/index.lock .git/HEAD.lock .git/refs/heads/main.lock; echo x > x");
     assert_eq!((code(&result), &result["applied_changes"]), (0, &json!(1)), "{result}");
     assert!(repo.listing() == before);
+}
+
+/// Git stores the same content for both line ends, but takes a file of another size for a changed one.
+#[test]
+fn a_file_that_a_call_writes_with_other_line_ends_does_not_look_changed() {
+    if cannot_run() {
+        return;
+    }
+    let repo = Repo::new(&[]);
+    repo.write(".gitattributes", "*.bat text eol=crlf\n");
+    repo.works("git add .; git commit -qm crlf; echo run > run.bat; echo own > own.bat; git add .; git commit -qm bat");
+    repo.works("git switch -qc side HEAD~1; git switch -q main");
+    assert_eq!((repo.read("run.bat").as_str(), repo.status().as_str()), ("run\r\n", ""));
+    // One that is really another one, and one that the user hid.
+    repo.git(&["update-index", "--skip-worktree", "own.bat"]);
+    repo.works("echo more >> run.bat; echo more >> own.bat; echo n > n; git add n");
+    assert_eq!(repo.status(), "A  n\n M run.bat");
+    assert_eq!(repo.git(&["ls-files", "-v", "own.bat"]), "S own.bat");
 }
 
 /// Git wrote them and noted that in the program's index. The user's says that they may have changed, until somebody looks.

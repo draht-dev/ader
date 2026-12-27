@@ -118,6 +118,97 @@ fn a_branch_that_moves_while_a_program_leaves_it_or_goes_to_it_is_a_conflict() {
     });
 }
 
+/// `HEAD` would lead to nothing then, and all files would look new.
+#[test]
+fn a_branch_that_the_user_removes_while_a_program_goes_to_it_is_a_conflict() {
+    if cannot_run() {
+        return;
+    }
+    in_every_format(|repo| {
+        for name in ["gone", "folder/gone", "packed"] {
+            repo.git(&["branch", name]);
+            if name == "packed" {
+                repo.git(&["pack-refs", "--all"]);
+            }
+            let result = repo.during(&format!("git switch -q {name}"), || {
+                repo.git(&["branch", "-qD", name]);
+            });
+            conflict(&result, ".git/");
+            assert_eq!(repo.git(&["symbolic-ref", "HEAD"]), "refs/heads/main");
+            assert_eq!((repo.log(), repo.status()), ("first".into(), String::new()));
+        }
+        // One without a commit is no other one.
+        repo.works("git switch -q --orphan fresh");
+        assert_eq!(repo.git(&["symbolic-ref", "HEAD"]), "refs/heads/fresh");
+    });
+}
+
+/// From the moment ader looked at it until its last step.
+#[test]
+fn nobody_can_remove_the_branch_that_a_call_is_about_to_go_to() {
+    if cannot_run() {
+        return;
+    }
+    let repo = Repo::new(&[]);
+    repo.git(&["switch", "-qc", "side"]);
+    repo.write("a.txt", "side\n");
+    repo.write(".gitattributes", "a.txt filter=slow\n");
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-qm", "side"]);
+    repo.git(&["switch", "-q", "main"]);
+    // Git has to look at the content of the new file, with the files in place and all locks taken.
+    repo.git(&["config", "filter.slow.clean", "sleep 1; cat"]);
+    let host = repo.host();
+    let result = thread::scope(|scope| {
+        let run = scope.spawn(|| sh(&host, "git -c filter.slow.clean=cat switch -q side"));
+        let start = Instant::now();
+        while repo.read("a.txt") != "side\n" {
+            assert!(!run.is_finished() && start.elapsed() < Duration::from_secs(60));
+            thread::sleep(Duration::from_millis(2));
+        }
+        let removed = common::repo::git_in(&repo.root, &["branch", "-D", "side"]);
+        assert!(!run.is_finished() && !removed.status.success(), "{removed:?}");
+        run.join().unwrap()
+    });
+    assert_eq!((code(&result), result.get("discarded_changes")), (0, None), "{result}");
+    assert_eq!((repo.log(), repo.status()), ("side first".into(), String::new()));
+}
+
+/// What a program stages or takes back is meant for the commit it saw. The next commit would undo the user's.
+#[test]
+fn a_commit_of_what_was_staged_before_is_a_conflict_with_a_program_that_stages() {
+    if cannot_run() {
+        return;
+    }
+    in_every_format(|repo| {
+        repo.write("a.txt", "mine\n");
+        repo.git(&["add", "a.txt"]);
+        let result = repo.during("git restore --staged a.txt", || {
+            repo.git(&["commit", "-qm", "user"]);
+        });
+        conflict(&result, ".git/");
+        assert_eq!((repo.log(), repo.status()), ("user first".into(), String::new()));
+    });
+}
+
+#[test]
+fn a_merge_that_the_user_ends_meanwhile_stays_ended() {
+    if cannot_run() {
+        return;
+    }
+    let repo = Repo::new(&[]);
+    repo.git(&["switch", "-qc", "other"]);
+    repo.git(&["commit", "-qm", "other", "--allow-empty"]);
+    repo.git(&["switch", "-q", "main"]);
+    // It changes no file, so the index is the same without it.
+    repo.git(&["merge", "-q", "--no-ff", "--no-commit", "other"]);
+    let result = repo.during("git commit -qm merged", || {
+        repo.git(&["merge", "--quit"]);
+    });
+    conflict(&result, ".git/MERGE_HEAD");
+    assert_eq!((repo.log(), repo.status()), ("first".into(), String::new()));
+}
+
 #[test]
 fn a_packed_branch_that_moves_meanwhile_stays_where_the_user_put_it() {
     if cannot_run() {
