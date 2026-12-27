@@ -162,7 +162,7 @@ fn note(budget: &BudgetUse) -> String {
         TASK_MIN => (in_units(60_000.0, "min"), "Finish the task or say what is left."),
         _ => (format!("{used} of {limit} tokens"), "Print less and finish the task or say what is left."),
     };
-    format!("Budget note: {rule} is at {} % ({amount}). {advice}", budget.percent())
+    format!("Budget note: {rule} is at {} % for this prompt ({amount}). {advice}", budget.percent())
 }
 
 #[cfg(test)]

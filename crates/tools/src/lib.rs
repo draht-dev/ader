@@ -235,6 +235,16 @@ impl ToolHost {
         self
     }
 
+    /// Gives programs that run without a sandbox (`backend = "off"`) a session of their own, so that they
+    /// have no terminal. They then start through the helper too. Whether it is one is not checked, so
+    /// only an executable that calls [`ader_sandbox::dispatch`] may ask for this; without it they are
+    /// started directly.
+    #[must_use]
+    pub fn with_own_sessions(mut self) -> Self {
+        self.confinement.set_own_sessions();
+        self
+    }
+
     /// Uses this bubblewrap (checked like one found by itself: outside the project, owned by
     /// root or the user, not writable by others, not setuid) instead of the configured or the
     /// system one.

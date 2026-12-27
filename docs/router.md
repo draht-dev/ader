@@ -90,6 +90,10 @@ is in the chain. Only `OPENROUTER_BASE_URL` is not looked at while the key for i
 The place in the chain only moves forward. A model that has answered keeps the task until it fails, which keeps its
 prompt cache, and a model that failed is not asked again in that task. The next task (`--mode rpc`) starts at the front.
 
+So does the next prompt of the line mode ([repl.md](repl.md)). Its conversation may hold an answer of another model that
+the first one cannot take back (see below). Then the first model is not asked: it is passed over with the `reason`
+`not_replayable`, and the prompt goes to the next model that can continue, at the latest to the one that answered last.
+
 Only the turn that failed is asked again. Turns before it are in the history with their results, so a script that ran
 never runs a second time.
 

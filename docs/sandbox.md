@@ -27,7 +27,9 @@ to stop it from:
   scopes them from ABI 9 on and, below it, refuses to create UNIX sockets at all (see the table
   and the known limits);
 * attacking the confinement itself: `ptrace`, `mount`, new namespaces, `bpf`, kernel modules;
-* outliving the call, for example through `setsid`.
+* outliving the call, for example through `setsid`;
+* reaching the user's terminal. Programs never have the user's terminal, in any backend, `off` included:
+  they run in a session without one, so `/dev/tty` cannot be opened.
 
 Out of scope: a kernel bug; a program that tricks the user outside ader; denial of service
 (CPU, memory, disk: see #16); what the program *prints* (redaction is separate, and output that
@@ -43,7 +45,8 @@ ader -> helper "supervise" -> [bwrap ->] helper "apply" -> program
 The helper is the ader binary started again with a hidden first argument
 (`ader __sandbox-run <job.json>`; `ader_sandbox::dispatch` is the first thing in `main`). No
 `unsafe` and no `pre_exec`. The workspace has no second binary, so `cargo run -- --version` works.
-* **supervise** is a child subreaper (`PR_SET_CHILD_SUBREAPER`) with a death signal tied to ader
+* **supervise** first starts a session of its own (`setsid`), so its pid is also the process group that ader
+  kills as a last resort. It is a child subreaper (`PR_SET_CHILD_SUBREAPER`) with a death signal tied to ader
   (`PR_SET_PDEATHSIG`; failing to register either is an error, not ignored). It finds
   descendants through `/proc/<pid>/stat` and SIGKILLs them until none is left, for at most 8 s.
   That walk is **reported, not best effort**: an unreadable or empty `/proc`, a signal that
@@ -119,7 +122,10 @@ follows. ABI 4, 6 and 9 add network, signal and UNIX-socket scoping on top, best
 **Fail closed.** If no backend works, `exec` is refused with a `Violation` (`rule: "sandbox"`)
 that says why each candidate failed. `backend = "off"` is the only way to run programs
 unconfined: it is a user decision in `ader.toml`, ader warns at the start of every task that can
-run programs (`SessionError` event), and everything in this document does not apply.
+run programs (`SessionError` event), and everything in this document does not apply, except that programs
+have no terminal: the helper starts a session (`ader __start <program> ...`) and then becomes the program.
+Nothing stops an unconfined program from opening the terminal by its device name, if it knows it
+(see [repl.md](repl.md)).
 
 ### Where bubblewrap comes from
 
@@ -400,6 +406,8 @@ body, so a host-side edit cannot interleave with staging and its apply step. The
   process of ader at the same time cannot. Changes are not visible to the project until the end.
 * Native cannot hide other processes: `/proc` is closed, but a program can signal a process of
   the same user below ABI 6.
+* Native: if the supervisor itself is killed, ader ends its process group, but a descendant with a session of
+  its own survives.
 * Below Landlock ABI 9, the
   native backend cannot scope pathname UNIX sockets, so seccomp refuses to create any UNIX
   socket: a program cannot reach the Docker daemon or an ssh-agent, which could write outside
@@ -416,7 +424,8 @@ body, so a host-side edit cannot interleave with staging and its apply step. The
 * If ader cannot remove the directory with the replaced originals after a successful apply,
   the call still succeeds: the result's `sandbox_hint` says the changes were applied and names
   the directory that is left.
-* The helper is the running executable. Replacing the ader binary during a run can break `exec`.
+* The helper is the running executable, with `off` too. Replacing the ader binary during a run can break
+  `exec`.
 * cgroup-based cleanup of the native backend is implemented but **not verified** on any host
   used so far.
 * GitHub `ubuntu-latest` was **not** tested. The tests skip with a printed reason when a

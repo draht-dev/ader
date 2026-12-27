@@ -25,7 +25,9 @@ use ader_llm::{
 use ader_tools::{SanitizedCatalog, Source, ToolCatalog, ToolHost, ToolProvider};
 use serde_json::{json, Value};
 
+use crate::conversation::Conversation;
 use crate::cost_log::{CostLog, Requests};
+use crate::project::ProjectContext;
 use crate::prompt::{Prefix, TOOL_NAME};
 use crate::route::{Fallback, ModelTurns, Route};
 use crate::session::{run_id, Session};
@@ -181,6 +183,8 @@ pub struct Agent {
     spill_allowance: u64,
     catalog: Arc<ToolCatalog>,
     providers: Vec<(Source, Arc<dyn ToolProvider>)>,
+    project: ProjectContext,
+    own_sessions: bool,
 }
 
 struct Stats {
@@ -284,7 +288,25 @@ impl Agent {
             spill_allowance: SPILL_ALLOWANCE,
             catalog: ToolCatalog::builtin(),
             providers: Vec::new(),
+            project: ProjectContext::default(),
+            own_sessions: false,
         }
+    }
+
+    /// See [`ToolHost::with_own_sessions`]: only for an executable whose `main` calls
+    /// `ader_sandbox::dispatch`.
+    #[must_use]
+    pub fn with_own_sessions(mut self) -> Self {
+        self.own_sessions = true;
+        self
+    }
+
+    /// Puts the project's instructions and skills in the prompt prefix. They are read once, by the
+    /// caller, so the prefix stays the same for every task of this agent.
+    #[must_use]
+    pub fn with_project(mut self, project: ProjectContext) -> Self {
+        self.project = project;
+        self
     }
 
     /// The tools of this agent's tasks. One catalog renders the prompt prefix and decides what
@@ -551,6 +573,18 @@ impl Agent {
     /// Runs the task to its end. Every failure ends up in the [`Report`]; nothing panics on
     /// provider or script behaviour.
     pub fn run(&self, task: &Task, cancel: &AtomicBool, emit: &mut dyn FnMut(Event)) -> Report {
+        self.run_in(&mut Conversation::new(), task, cancel, emit)
+    }
+
+    /// Like [`Agent::run`], as the next prompt of `conversation`: the model sees what came before. Budgets
+    /// and limits are those of one task. However the task ends, the conversation can go on.
+    pub fn run_in(
+        &self,
+        conversation: &mut Conversation,
+        task: &Task,
+        cancel: &AtomicBool,
+        emit: &mut dyn FnMut(Event),
+    ) -> Report {
         let started = Instant::now();
         // One rule for everything that leaves the agent: no configured credential, in any event.
         let mut masked = |event: Event| emit(self.mask_event(event));
@@ -567,10 +601,13 @@ impl Agent {
                 Err(e) => (SanitizedCatalog::builtin(), Some(e.to_string())),
             }
         };
-        let prefix = Prefix::with_catalog(task.config, &catalog);
+        let project = self.project.prompt_section();
+        let prefix = Prefix::with_project(task.config, &catalog, &self.redactor.redact_str(&project));
         let mut route = match &self.models {
             Models::One(provider) => Route::single(&task.config.model.use_, &**provider),
-            Models::Chain(chain) => Route::of_chain(chain, &task.config.model.use_),
+            Models::Chain(chain) => {
+                Route::of_chain(chain, &task.config.model.use_, conversation.author.clone())
+            }
         };
         on_event(Event::TaskStarted {
             role: route.role().map(str::to_owned),
@@ -641,11 +678,16 @@ impl Agent {
             }),
         );
 
+        if let Some(line) = conversation.continues() {
+            log(&mut session, on_event, line);
+        }
+
         let mut stats = Stats::new();
         let clock = TaskClock::new(started, task.config.budget.task_time);
         let finish = match catalog_error {
             Some(e) => Finish::error(String::new(), format!("cannot use the tool catalog: {e}")),
             None => self.drive(
+                conversation,
                 task,
                 &prefix,
                 &catalog,
@@ -658,6 +700,8 @@ impl Agent {
                 &mut stats,
             ),
         };
+        conversation.settle(finish.exit, session.path());
+        conversation.author = route.author().map(str::to_owned);
 
         let finish = Finish {
             exit: finish.exit,
@@ -718,6 +762,7 @@ impl Agent {
     #[allow(clippy::too_many_arguments)]
     fn drive(
         &self,
+        conversation: &mut Conversation,
         task: &Task,
         prefix: &Prefix,
         catalog: &Arc<SanitizedCatalog>,
@@ -732,6 +777,7 @@ impl Agent {
         let config = task.config;
         let host = match ToolHost::new(task.project_root.to_path_buf(), config, self.redactor.clone()) {
             Ok(host) => {
+                let host = if self.own_sessions { host.with_own_sessions() } else { host };
                 let host = match host.with_catalog(catalog.clone()) {
                     Ok(host) => host,
                     Err(e) => {
@@ -768,14 +814,13 @@ impl Agent {
             max_pending_reply_bytes: DEFAULT_MAX_PENDING_REPLY_BYTES,
         };
         let budget = TokenBudget::new(config.budget.tokens);
-        let mut store = Store::new();
         let mut pauses = 0u32;
 
         // The history keeps what happened; what leaves is masked at the sinks (the request below, the
         // session log, the events), so that one value is masked the same way wherever it is written.
-        let mut history = vec![Message::User { text: task.prompt.to_owned(), cache: false }];
+        conversation.begin(task.prompt);
+        let Conversation { history, previous_last, store, .. } = conversation;
         log(session, on_event, json!({"type": "user", "time": now_rfc3339(), "text": task.prompt}));
-        let mut previous_last: Option<usize> = None;
         let mut hints = Hints::default();
         let mut last_text = String::new();
 
@@ -790,13 +835,12 @@ impl Agent {
                 model: route.model_id().to_owned(),
                 system: prefix.system.clone(),
                 tool: prefix.tool.clone(),
-                messages: with_cache_flags(&history, previous_last),
+                messages: with_cache_flags(history, *previous_last),
                 max_tokens: config.model.max_tokens,
                 effort: config.model.effort.clone(),
                 // What the budget still allows, so the provider stops retrying billed attempts at it.
                 token_allowance: Some(budget.limit().saturating_sub(budget.used())),
             };
-            previous_last = Some(history.len() - 1);
 
             // A key can arrive split over several deltas: the masker holds back the end of the text.
             let mut masker = StreamMasker::new(&self.redactor);
@@ -804,6 +848,16 @@ impl Agent {
                 Ok(outbound) => outbound,
                 Err(message) => return Finish::error(String::new(), message),
             };
+            let turn = stats.turns + 1;
+            match route.pass_over(turn, &outbound.messages) {
+                Ok(None) => {}
+                Ok(Some(fallback)) => {
+                    note_fallback(fallback, session, on_event);
+                    continue;
+                }
+                Err(why) => return Finish::error(String::new(), why),
+            }
+            let before = previous_last.replace(history.len() - 1);
             let mut streamed = String::new();
             let mut requests = Requests::default();
             let mut on_stream = |event: StreamEvent<'_>| {
@@ -827,7 +881,6 @@ impl Agent {
                     return Finish::error(last_text, format!("cannot watch the task's time limit: {e}"))
                 }
             };
-            let turn = stats.turns + 1;
             let answer_began = requests.answer_began;
             if let Err(problem) = costs.record(route, turn, &prefix.hash, requests.finish(&sent)) {
                 on_event(Event::SessionError(problem));
@@ -876,14 +929,9 @@ impl Agent {
                     }
                     let stay = match route.fall_back(turn, &e, answer_began, &outbound.messages, &budget) {
                         Ok(fallback) => {
-                            let mut line = json!({"type": "model_fallback", "time": now_rfc3339()});
-                            if let (Some(line), Value::Object(fields)) =
-                                (line.as_object_mut(), fallback.fields())
-                            {
-                                line.extend(fields);
-                            }
-                            log(session, on_event, line);
-                            on_event(Event::ModelFallback(fallback));
+                            note_fallback(fallback, session, on_event);
+                            // The failed request left nothing in the next model's cache.
+                            *previous_last = before;
                             continue;
                         }
                         Err(stay) => stay,
@@ -975,6 +1023,8 @@ impl Agent {
             // sent nor masked. It is found when the response arrives: nothing of the turn runs, and a final answer
             // is no success.
             if self.opaque_secret(&response.blocks) {
+                // Kept, it would stop every later request of the conversation too.
+                history.pop();
                 return Finish::error(String::new(), OPAQUE_SECRET.to_owned());
             }
 
@@ -1038,7 +1088,7 @@ impl Agent {
                         task,
                         &host,
                         &mut limits,
-                        &mut store,
+                        store,
                         stats,
                         cancel,
                         clock,
@@ -1070,15 +1120,15 @@ impl Agent {
                             "duration_s": result.duration.map(|d| d.as_secs_f64()),
                         }),
                     );
-                    if result.cancelled {
-                        return Finish::cancelled();
-                    }
                     history.push(Message::ToolResult {
                         tool_use_id: tool_use.id.clone(),
                         content: result.content,
                         is_error: result.is_error,
                         cache: false,
                     });
+                    if result.cancelled {
+                        return Finish::cancelled();
+                    }
                 }
                 last_text = response.text;
                 continue;
@@ -1360,6 +1410,15 @@ fn budget_text(budget: &TokenBudget, stats: &Stats, last: &Response, metered: bo
     };
     add_state(&mut text, stats, last.tool_uses.len(), &last.text);
     text
+}
+
+fn note_fallback(fallback: Fallback, session: &mut Session, on_event: &mut dyn FnMut(Event)) {
+    let mut line = json!({"type": "model_fallback", "time": now_rfc3339()});
+    if let (Some(line), Value::Object(fields)) = (line.as_object_mut(), fallback.fields()) {
+        line.extend(fields);
+    }
+    log(session, on_event, line);
+    on_event(Event::ModelFallback(fallback));
 }
 
 /// `budget.task_min` is used up: ends the task like the token budget does.

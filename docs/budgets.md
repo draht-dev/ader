@@ -74,7 +74,7 @@ When a task has used 80 % of `tokens`, `read_mb`, `write_mb`, `exec_max` or `tas
 one line to the end of the next tool result, once per budget and task:
 
 ```
-Budget note: budget.read_mb is at 82 % (41.2 of 50 MB read). Read only the parts you still need.
+Budget note: budget.read_mb is at 82 % for this prompt (41.2 of 50 MB read). Read only the parts you still need.
 ```
 
 The limits are part of the system prompt. What is used of them never is, and no message that was

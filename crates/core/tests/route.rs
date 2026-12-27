@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ader_config::{Config, SandboxBackend};
-use ader_core::{Agent, Event, Exit, Report, Task};
+use ader_core::{Agent, Conversation, Event, Exit, Report, Task};
 use ader_engine::QuickJs;
 use ader_hooks::Redactor;
 use ader_llm::{
@@ -97,7 +97,7 @@ impl Provider for Scripted {
 struct Run {
     report: Report,
     events: Vec<Event>,
-    dir: TempDir,
+    dir: Arc<TempDir>,
 }
 
 impl Run {
@@ -165,7 +165,13 @@ fn chain(models: Vec<(&'static str, Vec<Reply>)>) -> (Setup, Vec<Script>) {
 
 impl Setup {
     fn run(self) -> Run {
+        self.converse(&["SECRET-PROMPT"]).remove(0)
+    }
+
+    /// Runs `prompts` in one conversation.
+    fn converse(self, prompts: &[&str]) -> Vec<Run> {
         let Self { models, mut config, dir, session, redactor } = self;
+        let dir = Arc::new(dir);
         let cancel = Arc::new(AtomicBool::new(false));
         config.model.use_ = models[0].0.to_owned();
         let models = models.into_iter().map(|(name, script)| ChainModel {
@@ -175,10 +181,14 @@ impl Setup {
         });
         let chain = Chain::new("implement", models.collect()).unwrap();
         let agent = Agent::with_chain(chain, Box::new(QuickJs)).with_redactor(redactor);
-        let task = Task { prompt: "SECRET-PROMPT", project_root: dir.path(), config: &config, session };
-        let mut events = Vec::new();
-        let report = agent.run(&task, &cancel, &mut |e| events.push(e));
-        Run { report, events, dir }
+        let mut conversation = Conversation::new();
+        let run = |prompt: &&str| {
+            let task = Task { prompt, project_root: dir.path(), config: &config, session };
+            let mut events = Vec::new();
+            let report = agent.run_in(&mut conversation, &task, &cancel, &mut |e| events.push(e));
+            Run { report, events, dir: dir.clone() }
+        };
+        prompts.iter().map(run).collect()
     }
 }
 
@@ -400,6 +410,56 @@ fn a_model_that_cannot_take_the_history_is_passed_over_for_one_that_can() {
         unreachable!()
     };
     assert_eq!((f.skipped[0].model.as_str(), f.skipped[0].reason), ("openai/b", "not_replayable"));
+}
+
+/// An answer with a block that only its own model can take back.
+fn reasoned(words: &str) -> Reply {
+    let reasoning = json!({"type": "reasoning_details", "details": [{"data": "opaque"}]});
+    answer(json!([reasoning, {"type": "text", "text": words}]), StopReason::EndTurn, tokens(100, 10))
+}
+
+#[test]
+fn a_prompt_starts_at_the_front_again_while_the_conversation_is_plain() {
+    let (setup, scripts) = chain(vec![
+        ("anthropic/a", vec![Reply::Fail(overloaded()), Reply::Fail(overloaded()), done("a3")]),
+        ("openrouter/b", vec![done("b1"), done("b2")]),
+    ]);
+    let runs = setup.converse(&["one", "two", "three"]);
+    let answers: Vec<&str> = runs.iter().map(|r| r.report.final_text.as_str()).collect();
+    assert_eq!(answers, ["b1", "b2", "a3"]);
+    assert_eq!(scripts[0].requests()[2].messages.len(), 5);
+    // The failed request to `a` does not cost `b` its cache breakpoint at the end of its last request.
+    let cached: Vec<usize> = scripts[1].requests()[1]
+        .messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| matches!(m, Message::User { cache: true, .. }))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(cached, [0, 2]);
+}
+
+#[test]
+fn a_prompt_goes_to_the_model_that_can_take_the_conversation_back() {
+    let (setup, scripts) = chain(vec![
+        ("anthropic/a", vec![Reply::Fail(overloaded())]),
+        ("openai/b", vec![Reply::Fail(overloaded())]),
+        ("openrouter/c", vec![reasoned("c1"), reasoned("c2"), Reply::Fail(overloaded())]),
+        // Of the first model's provider, but the conversation is not.
+        ("anthropic/d", vec![done("no")]),
+    ]);
+    let runs = setup.converse(&["one", "two", "three"]);
+    assert_eq!(runs[1].report.final_text, "c2", "{:?}", runs[1].report);
+    assert_eq!(runs[1].fallbacks(), ["anthropic/a > openrouter/c (not_replayable)"]);
+    let passed = &runs[1].report.fallbacks[0];
+    assert!(passed.error.contains("`reasoning_details` block"), "{passed:?}");
+    assert_eq!((passed.skipped[0].model.as_str(), passed.skipped[0].reason), ("openai/b", "not_replayable"));
+    // Nobody was asked who could not have answered, so there is no cost line for them either.
+    let asked: Vec<usize> = scripts.iter().map(|s| s.requests().len()).collect();
+    assert_eq!(asked, [1, 1, 3, 0]);
+    assert_eq!(costs(runs[1].dir.path()).len(), 5);
+    let error = runs[2].error();
+    assert!(error.contains("anthropic/d: the conversation holds a `reasoning_details` block"), "{error}");
 }
 
 #[test]

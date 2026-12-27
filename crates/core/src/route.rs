@@ -1,13 +1,16 @@
 //! Which model answers: a task's place in the chain of its role (docs/router.md).
 //!
 //! The place only moves forward. A model that has answered keeps the task, its cache and its history until it fails;
-//! the next task starts at the front again.
+//! the next task starts at the front again, also when it goes on with a conversation another model answered in.
 
 use std::fmt;
 
 use ader_hooks::TokenBudget;
-use ader_llm::{check_replay, Billing, Chain, LlmError, Message, Provider};
+use ader_llm::{check_replay, Billing, Chain, LlmError, Message, NotReplayable, Provider};
 use serde_json::{json, Value};
+
+/// The reason of a model that cannot continue the conversation.
+const NOT_REPLAYABLE: &str = "not_replayable";
 
 /// Another model took over a turn.
 #[derive(Debug, Clone, PartialEq)]
@@ -17,7 +20,8 @@ pub struct Fallback {
     /// `provider/model-id`, like every model here.
     pub from: String,
     pub to: String,
-    /// Why `from` gave no answer: [`LlmError::code`].
+    /// Why `from` gave no answer: [`LlmError::code`], or `not_replayable` when it was not asked because it cannot
+    /// continue the conversation.
     pub reason: &'static str,
     pub error: String,
     /// Models between the two that could not take over.
@@ -138,6 +142,8 @@ pub(crate) struct Route<'a> {
     rest: Vec<(&'a str, Result<&'a dyn Provider, &'a LlmError>)>,
     /// 0 is `first`.
     at: usize,
+    /// The model that answered last, in this task or before it in the conversation.
+    author: Option<String>,
     answered: Vec<ModelTurns>,
     fallbacks: Vec<Fallback>,
 }
@@ -150,13 +156,15 @@ impl<'a> Route<'a> {
             first: (name, Ok(client)),
             rest: Vec::new(),
             at: 0,
+            author: None,
             answered: Vec::new(),
             fallbacks: Vec::new(),
         }
     }
 
-    /// `name` stands in for the first model of a chain without one, which [`Chain::new`] does not make.
-    pub(crate) fn of_chain(chain: &'a Chain, name: &'a str) -> Self {
+    /// `name` stands in for the first model of a chain without one, which [`Chain::new`] does not make. `author`: the
+    /// model that answered last in the conversation this task goes on with.
+    pub(crate) fn of_chain(chain: &'a Chain, name: &'a str, author: Option<String>) -> Self {
         let mut models =
             chain.models().iter().map(|m| (m.name.as_str(), m.client.as_ref().map(|client| &**client)));
         let first = models.next().unwrap_or((name, Err(&LlmError::MissingCredentials)));
@@ -165,6 +173,7 @@ impl<'a> Route<'a> {
             first,
             rest: models.collect(),
             at: 0,
+            author,
             answered: Vec::new(),
             fallbacks: Vec::new(),
         }
@@ -202,6 +211,10 @@ impl<'a> Route<'a> {
         std::iter::once(&self.first).chain(&self.rest).map(|m| m.0).collect()
     }
 
+    pub(crate) fn author(&self) -> Option<&str> {
+        self.author.as_deref()
+    }
+
     pub(crate) fn answered(&self) -> &[ModelTurns] {
         &self.answered
     }
@@ -213,6 +226,7 @@ impl<'a> Route<'a> {
     /// The current model answered a turn.
     pub(crate) fn note_turn(&mut self) {
         let name = self.name();
+        self.author = Some(name.to_owned());
         match self.answered.last_mut().filter(|last| last.model == name) {
             Some(last) => last.turns += 1,
             None => self.answered.push(ModelTurns { model: name.to_owned(), turns: 1 }),
@@ -235,6 +249,52 @@ impl<'a> Route<'a> {
         }
     }
 
+    /// Whether the model `name` can continue `history`. Whoever answered last, not whoever failed last, decides what it
+    /// holds, and can always take it back.
+    fn can_continue(&self, name: &str, history: &[Message]) -> Result<(), NotReplayable> {
+        match &self.author {
+            Some(author) if author != name => check_replay(provider_of(author), provider_of(name), history),
+            _ => Ok(()),
+        }
+    }
+
+    /// The first model behind the current one that can be called and can continue `history`, and those before it.
+    fn next(&self, history: &[Message]) -> (Option<(usize, &'a str)>, Vec<Skipped>) {
+        let mut skipped = Vec::new();
+        for (i, (name, client)) in self.rest.iter().enumerate().skip(self.at) {
+            let (reason, error) = match client {
+                Err(e) => (e.code(), e.to_string()),
+                Ok(_) => match self.can_continue(name, history) {
+                    Err(e) => (NOT_REPLAYABLE, e.to_string()),
+                    Ok(()) => return (Some((i + 1, *name)), skipped),
+                },
+            };
+            skipped.push(Skipped { model: (*name).to_owned(), reason, error });
+        }
+        (None, skipped)
+    }
+
+    /// Passes over the current model without a request when it cannot continue `history`: the first model of the chain
+    /// need not be the one that answered in the conversation before. The error says why no other can either.
+    pub(crate) fn pass_over(&mut self, turn: u32, history: &[Message]) -> Result<Option<Fallback>, String> {
+        // One that cannot be called has its own reason, see `client`.
+        let Some(role) = self.role.filter(|_| self.client().is_ok()) else { return Ok(None) };
+        let Err(why) = self.can_continue(self.name(), history) else { return Ok(None) };
+        let (next, skipped) = self.next(history);
+        let Some((at, to)) = next else {
+            let end = NoFallback::ChainEnd { role: role.to_owned(), skipped };
+            return Err(format!("{why} ({}: {end})", self.name()));
+        };
+        let (from, to, error) = (self.name().to_owned(), to.to_owned(), why.to_string());
+        Ok(Some(self.hand_over(at, Fallback { turn, from, to, reason: NOT_REPLAYABLE, error, skipped })))
+    }
+
+    fn hand_over(&mut self, at: usize, fallback: Fallback) -> Fallback {
+        self.at = at;
+        self.fallbacks.push(fallback.clone());
+        fallback
+    }
+
     /// Moves to the next model that can answer `turn` after `error`, or says why the task ends. `answer_began`: content
     /// of an answer arrived in the failed call. `history` is what the failed call sent, masked, and `budget` holds what
     /// it billed.
@@ -250,24 +310,7 @@ impl<'a> Route<'a> {
             return Err(NoFallback::NotEligible);
         };
         let role = role.to_owned();
-        let mut skipped = Vec::new();
-        // Whoever answered last, not whoever failed last, decides what the history holds.
-        let author = self.answered.last().map(|m| provider_of(&m.model));
-        let mut next = None;
-        for (i, (name, client)) in self.rest.iter().enumerate().skip(self.at) {
-            let to = provider_of(name);
-            let (reason, why) = match client {
-                Err(e) => (e.code(), e.to_string()),
-                Ok(_) => match check_replay(author.unwrap_or(to), to, history) {
-                    Err(e) => ("not_replayable", e.to_string()),
-                    Ok(()) => {
-                        next = Some((i + 1, *name));
-                        break;
-                    }
-                },
-            };
-            skipped.push(Skipped { model: (*name).to_owned(), reason, error: why });
-        }
+        let (next, skipped) = self.next(history);
         let Some((at, to)) = next else { return Err(NoFallback::ChainEnd { role, skipped }) };
         if answer_began {
             return Err(NoFallback::AnswerBegan { role });
@@ -286,9 +329,7 @@ impl<'a> Route<'a> {
             error: error.to_string(),
             skipped,
         };
-        self.at = at;
-        self.fallbacks.push(fallback.clone());
-        Ok(fallback)
+        Ok(self.hand_over(at, fallback))
     }
 }
 

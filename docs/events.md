@@ -137,7 +137,9 @@ line may go unanswered.
 
 Closing stdin is an orderly shutdown: a running task finishes first, then ader exits 0.
 SIGINT and SIGTERM cancel the running task, write its `task_end` and exit 130; SIGHUP exits
-129; a second signal ends the process at once.
+129. A second SIGINT or SIGTERM ends the process at once, a repeated SIGHUP does not. Output that the
+client does not read can hold up this shutdown, because ader waits until it can write its events; a SIGTERM
+after the first signal ends it anyway.
 
 ### Compatibility with draht
 

@@ -2,19 +2,20 @@
 
 mod args;
 mod events;
+mod repl;
 mod route;
 mod rpc;
 mod sanitize;
 mod sink;
 
-use std::io::{self, Read};
+use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use ader_config::Config;
-use ader_core::{Event, Report, Task};
+use ader_core::{Event, ProjectContext, Report, Task};
 use ader_hooks::{env_credentials, env_secrets, Redactor};
 use ader_tools::ToolHost;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
@@ -47,7 +48,7 @@ fn main() -> ExitCode {
     // never touch config, TLS, the script engine or the credential handover (they print ader's own
     // static text and would otherwise wait for the launcher to close its end of the pipe). The
     // startup rule for the handover covers every command that runs a task.
-    let parsed = args::parse(std::env::args_os().skip(1));
+    let parsed = args::parse(std::env::args_os().skip(1), io::stdin().is_terminal());
     if matches!(parsed, Ok(Command::Version | Command::Help)) {
         sink::install(Redactor::with_credentials(env_secrets(), env_credentials()));
         sink::print_static(&match parsed {
@@ -113,7 +114,7 @@ fn die(mode: Mode, code: u8, line: impl std::fmt::Display, message: impl std::fm
     // The eval kit reads this line: a run without a session log is a known zero cost only if it can
     // show that no request was sent.
     say(NO_REQUEST_LINE);
-    if mode != Mode::Text {
+    if matches!(mode, Mode::Json | Mode::Rpc) {
         events::write_line(&events::error(&sanitize(&message.to_string()), i32::from(code)));
     }
     ExitCode::from(code)
@@ -127,7 +128,7 @@ fn run(options: Options) -> ExitCode {
     let mode = options.mode;
     let prompt = match options.task {
         Some(task) => task,
-        None if mode == Mode::Rpc => String::new(),
+        None if matches!(mode, Mode::Rpc | Mode::Repl) => String::new(),
         None => {
             let mut text = String::new();
             if let Err(e) = io::stdin().read_to_string(&mut text) {
@@ -136,7 +137,7 @@ fn run(options: Options) -> ExitCode {
             text
         }
     };
-    if prompt.trim().is_empty() && mode != Mode::Rpc {
+    if prompt.trim().is_empty() && matches!(mode, Mode::Text | Mode::Json) {
         let message = "missing task: the task is empty";
         if mode == Mode::Json {
             events::write_line(&events::error(message, i32::from(USAGE_ERROR)));
@@ -171,13 +172,26 @@ fn run(options: Options) -> ExitCode {
         Err(code) => return code,
     };
 
+    let (project, notices) = match ProjectContext::load(&root, &config) {
+        Ok(loaded) => loaded,
+        Err(message) => return fail(mode, message),
+    };
+    for notice in notices {
+        say(format_args!("ader: {notice}"));
+    }
+    if mode == Mode::Repl {
+        return repl::start(agent, &config, &root, options.session, project);
+    }
+
     // The first signal asks the run to stop (children killed, temp files removed, summary
-    // written); a second one ends the process at once. Ctrl-C and SIGTERM exit 130, a lost
-    // terminal (SIGHUP) 129.
+    // written); a second SIGINT or SIGTERM ends the process at once. A second SIGHUP does not: a
+    // terminal that closes sends one through the shell and one more when the shell ends. Ctrl-C and
+    // SIGTERM exit 130, a lost terminal (SIGHUP) 129.
     let cancel = Arc::new(AtomicBool::new(false));
     let hangup = Arc::new(AtomicBool::new(false));
-    for (signal, code) in [(SIGINT, EXIT_CANCELLED), (SIGTERM, EXIT_CANCELLED), (SIGHUP, EXIT_HANGUP)] {
-        if flag::register_conditional_shutdown(signal, code, cancel.clone()).is_err()
+    for signal in [SIGINT, SIGTERM, SIGHUP] {
+        let at_once = signal != SIGHUP;
+        if (at_once && flag::register_conditional_shutdown(signal, EXIT_CANCELLED, cancel.clone()).is_err())
             || flag::register(signal, cancel.clone()).is_err()
         {
             return fail(mode, "cannot install the signal handler");
@@ -187,6 +201,7 @@ fn run(options: Options) -> ExitCode {
         return fail(mode, "cannot install the signal handler");
     }
 
+    let agent = agent.with_project(project).with_own_sessions();
     if mode == Mode::Rpc {
         let settings = rpc::Settings {
             agent: &agent,
