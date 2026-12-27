@@ -101,6 +101,25 @@ fn a_repository_that_cannot_be_used_stays_read_only_and_the_hint_says_why() {
     assert!(hint.contains("read-only") && !hint.contains("lets programs commit"), "{hint}");
 }
 
+/// With only Git's own words for it a model makes up a name and an address.
+#[test]
+fn without_an_author_the_model_is_told_to_ask_the_user() {
+    if cannot_run() {
+        return;
+    }
+    let repo = Repo::new(&[]);
+    // Where the name of the machine will do for an address, Git takes that one.
+    repo.git(&["config", "user.useConfigOnly", "true"]);
+    let nobody = host(&repo.root, |config| {
+        config.sandbox.env = vec![("GIT_CONFIG_GLOBAL".into(), "/dev/null".into())]
+    });
+    let before = repo.listing();
+    let result = sh(&nobody, "git commit --allow-empty -qm x");
+    assert!(code(&result) > 0 && repo.listing() == before, "{result}");
+    let hint = result["sandbox_hint"].as_str().unwrap();
+    assert!(hint.contains("user.email") && hint.contains("do not make up an author"), "{hint}");
+}
+
 /// With such a Git a call would only end at its deadline.
 #[test]
 fn an_old_git_leaves_the_repository_read_only() {

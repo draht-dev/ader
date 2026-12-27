@@ -75,5 +75,7 @@ fn the_prompt_changes_by_one_line_and_only_when_programs_can_commit() {
     let after = prompt(format!("{exec}{COMMIT}"));
     let added: Vec<&str> = after.lines().filter(|line| !before.contains(line)).collect();
     assert!(matches!(added[..], [line] if line.starts_with("- Git: programs can commit")), "{after}");
+    // Otherwise a model makes one up now and then, and the commit does not carry the user's name.
+    assert!(added[0].contains("do not set one"), "{after}");
     assert_eq!(after.replace(&format!("{}\n", added[0]), ""), before);
 }

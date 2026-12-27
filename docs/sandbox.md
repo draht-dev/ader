@@ -346,7 +346,8 @@ something while a program changes the same, nothing of the call is applied and t
 commit on another branch is no conflict. In a repository with the `reftable` format every new commit or branch of yours is one.
 
 **The author** is the `user.name` and `user.email` of the repository or of your global Git configuration, also from an
-`includeIf "gitdir:…"`. To mark what programs commit, set the author in your global file:
+`includeIf "gitdir:…"`. Without one, a commit fails, and the model is told to ask you and not to make one up. To
+mark what programs commit, set the author in your global file:
 
 ```toml
 [sandbox.env]

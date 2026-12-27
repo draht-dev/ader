@@ -14,6 +14,9 @@ const GIT: &str =
 const GIT_SETTINGS: &str =
     "Programs can commit here, but the settings, hooks, remotes, packs and other worktrees of the repository are \
                             read-only for them. Leave those as they are and say what is to be changed there.";
+const GIT_AUTHOR: &str =
+    "Git does not know in whose name to commit. The user can say so with `git config --global user.name` and \
+                          `user.email` outside of ader. Tell the user, and do not make up an author.";
 const REMOVE: &str = "Under the native sandbox a program cannot remove entries directly in a directory that holds a \
                       protected entry (the project root, a nested repository): remove them with tools.fs.remove.";
 const CREATE: &str = "The program was refused somewhere. Under the native sandbox a program cannot create, rename or \
@@ -88,10 +91,13 @@ pub fn hint(native: bool, git: Git<'_>, code: Option<i32>, stderr: &[u8]) -> Opt
         let in_git = line.split(|c: char| "/'\"`‘’ :".contains(c)).any(|part| part == ".git");
         // Git renames a new file over the old one, which cannot be replaced if it alone is read-only.
         let kept = in_git && matches!(git, Git::Commit) && line.contains("device or resource busy");
-        if !denied(line) && !kept {
+        let nameless = matches!(git, Git::Commit) && line.contains("identity unknown");
+        if !denied(line) && !kept && !nameless {
             continue;
         }
-        let hint = if in_git {
+        let hint = if nameless {
+            GIT_AUTHOR
+        } else if in_git {
             match git {
                 Git::Read => GIT,
                 Git::Commit => GIT_SETTINGS,

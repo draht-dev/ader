@@ -73,5 +73,5 @@ pub(crate) fn prompt_line(config: &Config) -> &'static str {
         return "";
     }
     "- Git: programs can commit and create or switch branches. Do it only when the task or the project's instructions \
-     ask for it. Settings, hooks, remotes, existing tags and stashes stay as they are.\n"
+     ask for it. Git knows the author, so do not set one. Settings, hooks, remotes, existing tags and stashes stay as they are.\n"
 }
