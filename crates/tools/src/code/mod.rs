@@ -191,11 +191,6 @@ pub fn register(builder: &mut CatalogBuilder) {
         },
         "required": ["complete"]
     });
-    let coverage_again = json!({
-        "type": "object",
-        "properties": { "complete": { "type": "boolean" } },
-        "required": ["complete"]
-    });
     builder.add_namespace(NamespaceInfo::new(&["code"]).description("Code-graph questions.").instructions(
         "Not seen: path aliases, symlinked or workspace packages, package main/exports, non-literal imports, \
          Vue/Svelte/Astro, JSDoc imports, files that Git ignores or outside allow.read. The graph comes from \
@@ -298,7 +293,7 @@ pub fn register(builder: &mut CatalogBuilder) {
                             "required": ["file", "reason"]
                         }
                     },
-                    "coverage": coverage_again
+                    "coverage": coverage
                 },
                 "required": ["symbol", "kind", "line", "references", "incomplete", "uncertain", "coverage"]
             })),
@@ -324,7 +319,7 @@ pub fn register(builder: &mut CatalogBuilder) {
                             "required": ["file", "line", "kind"]
                         }
                     },
-                    "coverage": coverage_again
+                    "coverage": coverage
                 },
                 "required": ["file", "importers", "coverage"]
             })),
