@@ -11,9 +11,9 @@ use super::repo::Repository;
 use super::Halt;
 
 /// The name of the empty file, which is also what a file announced with `git add -N` has.
-const EMPTY: [&str; 2] = [
-    "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
-    "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813",
+const EMPTY: [&[u8]; 2] = [
+    b"e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+    b"473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813",
 ];
 /// Such an entry, in what `ls-files --debug` prints.
 const ANNOUNCED: u32 = 1 << 29;
@@ -85,7 +85,7 @@ fn parse(list: &[u8]) -> Option<List> {
             let end = after.windows(7).position(|part| part == b"flags: ")? + 7;
             let line = after[end..].iter().position(|b| *b == b'\n')?;
             let flags = u32::from_str_radix(std::str::from_utf8(&after[end..end + line]).ok()?, 16).ok()?;
-            announced = flags & ANNOUNCED != 0 && EMPTY.contains(&object.as_str());
+            announced = flags & ANNOUNCED != 0 && EMPTY.contains(&object.as_bytes());
             if flags & OUTSIDE != 0 {
                 outside.insert(entry[tab + 1..].to_vec());
             }
@@ -197,7 +197,7 @@ mod tests {
 
     #[test]
     fn a_list_with_details_leaves_out_what_is_only_announced() {
-        let empty = EMPTY[0];
+        let empty = std::str::from_utf8(EMPTY[0]).unwrap();
         let list = format!(
             "100644 {empty} 0\tempty\0  ctime: 1:2\n  size: 0\tflags: 0\n100644 {empty} 0\tnew\nline\0  ctime: 0:0\n  \
              size: 0\tflags: 20004000\n120000 {empty} 2\tb\tc\0  ctime: 1:2\n  size: 0\tflags: 2000\n"
