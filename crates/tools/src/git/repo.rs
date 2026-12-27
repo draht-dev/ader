@@ -4,6 +4,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use super::look::{ROOTS, STATE};
+use crate::outer_repository;
 use crate::paths::Sandbox;
 
 /// What programs never change in the folder of a repository: what Git runs, reads its settings from or takes objects
@@ -26,6 +28,9 @@ const FIXED: [&str; 14] = [
     "lfs",
 ];
 
+/// Each one adds some mounts to the sandbox, which has a limit for them. With more, all submodules stay read-only.
+const MAX_SUBMODULES: usize = 100;
+
 /// One repository a program may commit to.
 #[derive(Debug, Clone)]
 pub struct Repository {
@@ -37,7 +42,7 @@ pub struct Repository {
     pub kept: Option<PathBuf>,
 }
 
-/// The project's repository, with everything in its folder.
+/// The project's repository and those of its submodules, which are in the same folder.
 #[derive(Debug, Clone)]
 pub struct Repositories {
     pub project: PathBuf,
@@ -55,7 +60,7 @@ pub enum Unusable {
     NoRepository,
     /// `allow.read` leaves the repository out.
     Unreadable,
-    /// Its `.git` is not a folder that is all there is of the repository.
+    /// Its `.git` is neither a folder that is all there is of the repository, nor the file of a worktree.
     Unusual,
 }
 
@@ -64,28 +69,72 @@ impl Unusable {
         match self {
             Self::NoRepository => "the project is not the top folder of a Git repository",
             Self::Unreadable => "allow.read does not cover `.git`",
-            Self::Unusual => "the project's repository is not in a `.git` folder of its own",
+            Self::Unusual => "the project's repository is not in its `.git` folder and does not name the project as one of its worktrees",
         }
     }
 }
 
 impl Repositories {
     pub fn find(sb: &Sandbox) -> Result<Self, Unusable> {
-        let git = sb.root().join(".git");
+        let project = sb.root().to_owned();
+        let git = project.join(".git");
         let meta = fs::symlink_metadata(&git).map_err(|_| Unusable::NoRepository)?;
         if !sb.read_roots().iter().any(|root| git.starts_with(root)) {
             return Err(Unusable::Unreadable);
         }
+        let (own, top) = if meta.is_dir() {
+            (git.clone(), git)
+        } else {
+            let worktree = meta.is_file().then(|| outer_repository::worktree(&git)).flatten();
+            let outside = |(own, common): &(PathBuf, PathBuf)| {
+                own.parent() == Some(&common.join("worktrees")) && !common.starts_with(&project)
+            };
+            worktree.filter(outside).ok_or(Unusable::Unusual)?
+        };
         // With a `commondir` the branches are in another folder, which nobody has looked at.
-        if !meta.is_dir() || !exists(&git.join("HEAD")) || exists(&git.join("commondir")) {
+        if !exists(&top.join("HEAD")) || exists(&top.join("commondir")) {
             return Err(Unusable::Unusual);
         }
-        let mut fixed = settings(&git);
-        fixed.extend(
-            ["modules", "worktrees"].map(|name| git.join(name)).into_iter().filter(|path| exists(path)),
-        );
-        let all = vec![Repository { own: git.clone(), common: git.clone(), kept: None }];
-        Ok(Self { project: sb.root().to_owned(), top: git, all, fixed })
+        let mut fixed = existing(&top, &FIXED);
+        if own == top {
+            fixed.extend(existing(&top, &["worktrees"]));
+        } else {
+            // What belongs to the main checkout, and the other worktrees.
+            fixed.extend(existing(&top, &["HEAD", "index", "logs/HEAD", "modules"]));
+            fixed.extend(existing(&top, &ROOTS).into_iter().chain(existing(&top, &STATE)));
+            fixed.extend(existing(&own, &FIXED).into_iter().chain(existing(&own, &["locked"])));
+            let others = folders(&top.join("worktrees")).map_err(|_| Unusable::Unusual)?;
+            fixed.extend(others.into_iter().filter(|other| *other != own));
+        }
+        let modules = own.join("modules");
+        let mut repos =
+            Self { project, all: vec![Repository { own, common: top.clone(), kept: None }], top, fixed };
+        repos.add_submodules(modules);
+        Ok(repos)
+    }
+
+    /// Looks below `modules` for the repositories of submodules, whose names can have several parts, and of theirs.
+    fn add_submodules(&mut self, modules: PathBuf) {
+        let (mut found, mut pending) = (Vec::new(), vec![modules.clone()]);
+        while let Some(dir) = pending.pop() {
+            for path in folders(&dir).unwrap_or_default() {
+                if exists(&path.join("commondir")) {
+                    self.fixed.push(path);
+                } else if exists(&path.join("HEAD")) {
+                    pending.push(path.join("modules"));
+                    found.push(path);
+                } else {
+                    pending.push(path);
+                }
+            }
+        }
+        if found.len() > MAX_SUBMODULES {
+            return self.fixed.push(modules);
+        }
+        for own in found {
+            self.fixed.extend(existing(&own, &FIXED).into_iter().chain(existing(&own, &["worktrees"])));
+            self.all.push(Repository { common: own.clone(), own, kept: None });
+        }
     }
 
     /// Keeps every index as it is now, in the call's own folder `dir`. Git replaces an index and never writes into one,
@@ -130,6 +179,24 @@ pub fn exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
-fn settings(repo: &Path) -> Vec<PathBuf> {
-    FIXED.iter().map(|name| repo.join(name)).filter(|path| exists(path)).collect()
+/// Those of `names` that are in `dir`.
+fn existing(dir: &Path, names: &[&str]) -> Vec<PathBuf> {
+    names.iter().map(|name| dir.join(name)).filter(|path| exists(path)).collect()
+}
+
+/// The folders in `dir`, none if there is no `dir`.
+fn folders(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            found.push(entry.path());
+        }
+    }
+    Ok(found)
 }

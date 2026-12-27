@@ -49,16 +49,25 @@ fn outside(root: &Path) -> Option<(Vec<PathBuf>, bool)> {
     if git.is_dir() {
         return above.then(|| Some((vec![git.canonicalize().ok()?], true)))?;
     }
-    // A worktree, unless the project only says so: the repository has to name it, too.
-    let at = git.parent()?;
-    let own = at.join(gitdir_line(&line(&git)?)?).canonicalize().ok()?;
-    let named = own.join(line(&own.join("gitdir"))?.trim()).canonicalize().ok()?;
-    if own.starts_with(root) || named != git {
+    let (own, common) = worktree(&git)?;
+    if own.starts_with(root) {
         return None;
     }
-    let mut folders = vec![own.join(line(&own.join("commondir"))?.trim()).canonicalize().ok()?];
+    let mut folders = vec![common];
     folders.extend(above.then_some(git));
     Some((folders, above))
+}
+
+/// For the `.git` file of a worktree: the folder with what only the worktree has, and the one of the whole repository.
+/// `None` if only the file says so: the repository has to name it, too.
+pub fn worktree(git: &Path) -> Option<(PathBuf, PathBuf)> {
+    let own = git.parent()?.join(gitdir_line(&line(git)?)?).canonicalize().ok()?;
+    let named = own.join(line(&own.join("gitdir"))?.trim()).canonicalize().ok()?;
+    if named != git {
+        return None;
+    }
+    let common = own.join(line(&own.join("commondir"))?.trim()).canonicalize().ok()?;
+    Some((own, common))
 }
 
 fn line(path: &Path) -> Option<String> {

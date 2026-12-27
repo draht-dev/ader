@@ -29,7 +29,6 @@ fn what_git_runs_and_reads_its_settings_from_cannot_be_changed() {
         ("objects/info", "echo /elsewhere > .git/objects/info/alternates"),
         ("objects/pack", "touch .git/objects/pack/pack-1.pack"),
         ("refs/remotes", "echo x > .git/refs/remotes/origin/main"),
-        ("modules", "touch .git/modules/sub/config"),
         ("the folder itself", "mv .git old"),
     ] {
         let result = repo.sh(change);
@@ -41,6 +40,8 @@ fn what_git_runs_and_reads_its_settings_from_cannot_be_changed() {
         "echo x > .git/config.worktree",
         "echo /elsewhere > .git/commondir",
         "mkdir -p .git/refs/notes && echo x > .git/refs/notes/a",
+        "touch .git/modules/sub/config",
+        "git init -q --bare .git/modules/new",
     ] {
         let result = repo.sh(change);
         assert_eq!(result["rule"], "protected", "{change}: {result}");

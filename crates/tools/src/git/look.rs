@@ -370,6 +370,10 @@ fn compare(was: &References, is: &References, plan: &mut Plan) -> Result<(), Hal
             (_, Some(Head::Branch(to))) if !to.starts_with("refs/heads/") || !is_plain(to) => {
                 refuse(b"HEAD", "it leads to no branch", SPELLING);
             }
+            // The next commit would move that branch.
+            (_, Some(Head::Branch(to))) if was.all.get(to.as_bytes()).is_some_and(|(.., held)| *held) => {
+                refuse(b"HEAD", "its branch is checked out in another worktree", REST);
+            }
             (Some(old), Some(new)) => plan.head = Some((old.clone(), new.clone())),
             _ => refuse(b"HEAD", "it cannot be read", REST),
         }
