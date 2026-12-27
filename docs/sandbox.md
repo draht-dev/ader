@@ -56,9 +56,8 @@ The helper is the ader binary started again with a hidden first argument
   code again and counts as gone, even if a namespace teardown keeps it in the kernel for a
   while on a loaded host; zombies count as dead. The failure goes to a **status file** next to
   the job description (`status`), not to stderr, where the program's own output could precede
-  it; `exec` reads that file after every call. ader waits 12 s for the supervisor after SIGTERM,
-  longer than its cleanup patience.
-  the helper, a host error for `exec`). Zombies count as dead.
+  it; `exec` reads that file after every call. After SIGTERM ader waits up to 12 s for the
+  supervisor to exit or report that all children were reaped, longer than its cleanup patience.
 * **apply** sets `no_new_privs`, applies Landlock (native backend) and the seccomp filters, then
   `exec`s the program with a cleared environment, the job's variables and the job's working
   directory.
@@ -300,6 +299,20 @@ A call's result carries `applied_changes` (when > 0). A call that timed out or h
 cap applies nothing and says `discarded_changes`. The call holds the project lock (below) from
 start to the end of the apply.
 
+**Overlay teardown.** Removing the last overlay mount can make Linux write back the whole
+filesystem holding the staging directory, including data from other programs. The supervisor
+uses bubblewrap's `--info-fd` and `--block-fd` to open the mount namespace before the program
+starts. It keeps that descriptor until every child is reaped. Only after `wait` reports
+`ECHILD` does it write the exit code to the private job lock file and close the output pipes.
+This also applies after a timeout, output cap or cancellation. Once the supervisor reports
+completion, ader can finish collecting output and validate the batch or discard it for a
+stopped call. It removes staging while the empty supervisor closes the namespace. A separate
+thread reaps that supervisor. Exiting ader does not wait for this thread.
+
+If opening the namespace, reporting completion or starting the reaper fails, ader waits for
+the supervisor as usual. On a busy disk that can take seconds. Setting `backend = "landlock"`
+avoids overlay teardown. Applying changed files still includes their own `fsync` calls.
+
 **Disk and stale jobs.** A call's staging directory holds every file the program wrote (and a
 copy-up of every file it modified) until the call ends: it needs that much space on the file
 system of `$XDG_CACHE_HOME`. A directory of an ader that was killed mid-call is reclaimed by the
@@ -433,6 +446,28 @@ body, so a host-side edit cannot interleave with staging and its apply step. The
 
 ## Measured
 
+On the NixOS host below, a release build (LTO off) ran `sh -c 'date +%s%3N'` under bubblewrap.
+The benchmark alternated between `e321317` and the change for #40, 20 calls per build and
+size, after a warm-up call. Before each timed call a separate process buffered the indicated
+amount in one file on the same filesystem. Background writeback could start during that write.
+These are elapsed milliseconds for the whole call, including startup, on a shared machine.
+
+The timeout rows compare `d0f0fb8` (normal exits already handled) with the extension to
+stopped calls. Each build ran `sleep 30` eight times per size with `timeout_s: 1`. The
+separate writer started 750 ms into each call. The times include the one-second timeout.
+
+| Command | Buffered MiB | Before median | Before max | After median | After max |
+|---|---:|---:|---:|---:|---:|
+| `date` | 0 | 37 | 145 | 17.5 | 83 |
+| `date` | 64 | 285.5 | 2,551 | 29.5 | 674 |
+| `date` | 256 | 1,023 | 5,027 | 17 | 410 |
+| `date` | 1,024 | 4,013.5 | 8,440 | 18 | 4,735 |
+| `sleep 30` (timeout) | 0 | 1,055.5 | 1,216 | 1,027.5 | 1,080 |
+| `sleep 30` (timeout) | 256 | 5,380.5 | 6,497 | 1,026.5 | 2,533 |
+
+At 1,024 MiB the time from the program's timestamp to the answer fell from a median of
+4,003.5 ms to 7 ms (maximum 28 ms after the change). Disk contention can still delay startup.
+
 On the host below (small fixtures, so these are overheads, not build benchmarks; the host was
 loaded by other work, so expect noise of a factor of two), debug test
 binaries, bubblewrap staging:
@@ -476,7 +511,7 @@ The tests live in the `ader` crate because the helper is the `ader` binary
 ### Testing another kernel or machine
 
 ```sh
-cargo test -p ader --test sandbox --test sandbox_staging --test sandbox_apply --test sandbox_hookspath -- --nocapture --test-threads=1
+cargo test -p ader --test sandbox --test sandbox_staging --test sandbox_apply --test sandbox_hookspath --test sandbox_overlay -- --nocapture --test-threads=1
 cargo test -p ader --test sandbox_staging -- --ignored --nocapture   # timings
 CARGO_PROFILE_RELEASE_LTO=false ADER_SCAN_TREE=/path/to/checkout cargo test --release -p ader --test sandbox_hookspath -- --ignored --nocapture
 ```
