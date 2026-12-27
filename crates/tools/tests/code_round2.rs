@@ -662,17 +662,24 @@ fn r3_the_old_name_of_the_filter_is_not_accepted() {
 }
 
 #[test]
-fn r3_the_description_says_evidence_and_names_the_blind_spots() {
+fn r3_the_description_says_what_a_call_answers_and_then_that_it_is_evidence() {
     let dir = project("f3");
     let h = host(dir.path(), |_| {});
     let catalog = h.catalog();
     let text = catalog.declarations(usize::MAX);
-    for needle in ["evidence", "fs.read", "alias", "symlink", "Vue", "allow.read", "unreferenced"] {
+    // Models skipped the functions while the gaps came first (draht-dev/ader#22).
+    let (answer, evidence) = (text.find("One call covers"), text.find("evidence, not proof"));
+    assert!(answer.is_some() && answer < evidence, "{text}");
+    for needle in ["before you delete", "fs.read", "`calls`", "repeated_calls"] {
         assert!(text.contains(needle), "{needle} is not in the declarations");
     }
     assert!(!text.contains("unused"), "{text}");
-    for value in ["unreadable_directories", "shared_id", "\"calls\"", "repeated_calls"] {
-        assert!(text.contains(value), "{value} is missing from the declarations");
+    let api = catalog.api(&[json!("code")]).unwrap();
+    for gap in ["alias", "symlink", "exports", "Vue", "JSDoc", "Git ignores", "allow.read"] {
+        assert!(
+            api.split("declare").next().unwrap().contains(gap),
+            "{gap} is not in the instructions: {api}"
+        );
     }
 }
 
