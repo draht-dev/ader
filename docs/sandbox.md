@@ -327,31 +327,35 @@ it changed there. It takes over new commits, branches, tags and staged files tog
 it or nothing. `applied_changes` counts each branch, each tag, `HEAD` and the index as one. Each move of a branch is in
 the reflog, as `ader: ` and the first two words of the command, so `git reset main@{1}` takes you back, and
 `git switch -` finds the branch you were on. The [audit log](security.md#local-files) lists the moves with the old and new
-commit under `git_refs`. A new branch follows none of a remote yet: `git push -u` sets that.
+commit under `git_refs`. A new branch follows none of a remote yet, also not with `--track`: `git push -u` sets that.
 
 | Works | Does not work | Do this instead |
 |---|---|---|
 | `add`, `restore`, `rm`, `commit`, `commit --amend`, `reset` | a stash that lasts longer than the call | commit on a branch of its own |
+| `stash apply` of a stash you have | `stash pop` or `drop` of it | do it yourself |
 | create branches, `switch`, `checkout` | remove or rename a branch | do it yourself |
 | create tags | move or remove a tag | do it yourself |
 | `git mv` of a file | `git mv` of a folder | `mv`, then `git add -A <old> <new>` |
-| `merge`, `revert` and `cherry-pick` of one commit, also over several calls when there are conflicts | a rebase, or a `cherry-pick` of several commits, that is left open | finish or abort it in the same call, for example with `sh -c`, or merge |
+| `merge`, `revert` and `cherry-pick` of one commit, also over several calls when there are conflicts | a rebase, `git am`, or a `cherry-pick` of several commits, that is left open | finish or abort it in the same call, for example with `sh -c`, or merge |
+| stage solved files in a rebase you have open | continue or abort it | do it yourself |
 | commits in a submodule | `submodule update`, `--recurse-submodules` | `git -C <submodule> checkout <commit>` |
+| | `git rm` of a submodule: it removes the files and then fails | do it yourself; `git -C <submodule> checkout .` brings the files back |
 | `bisect run` with `bisect reset` in the same call | a `bisect` that is left open | do it yourself |
 | `status`, `diff`, `log`, `blame` | change settings, remotes, hooks, `.git/info` or notes; `gc`, `init`, `worktree add`, `submodule add`, `sparse-checkout` | do it yourself |
 | | `push` | do it yourself |
 | | add files over 512 MB, or files with a [filter](#files-with-a-filter) such as Git LFS | add them yourself |
 
-If a program does something that does not work, the call fails or is a `Violation` that names the place. The repository and
-the project's files are then as they were before the call.
+If a program does something that does not work, it fails, or the call is a `Violation` that names the place. After a
+`Violation` the repository and the project's files are as they were before the call.
 
 **While you work in the same repository**, your version stays. If you commit on the same branch, switch branches, stage
 something or end a merge while a program stages or commits, nothing of the call is applied and the result says so. The same
 holds if you move or remove the branch it goes to. A `git status` or a commit on another branch is no conflict. In a
-repository with the `reftable` format every new commit or branch of yours is one.
+repository with the `reftable` format every new commit or branch of yours is one. ader compares what the program changed, not
+what it read: a merge has the commits its branch had when the call started, also if you move that branch meanwhile.
 
 **The author** is the `user.name` and `user.email` of the repository or of your global Git configuration, also from an
-`includeIf "gitdir:…"`. `author.*`, `committer.*` and `user.useConfigOnly` count as well. Without a name or an address a
+`includeIf "gitdir:…"`. `author.*`, `committer.*` and `user.useConfigOnly` count as well. If Git finds no name or address, a
 commit fails, and the model is told to ask you and not to make one up. To mark what programs commit, set the author in your
 global file:
 
@@ -371,17 +375,22 @@ configuration has `commit.gpgSign`, `git commit` fails and needs `--no-gpg-sign`
 
 **Hooks run inside the sandbox**: without a network, with an empty home directory, and with the programs they
 [find there](#toolchains-and-package-caches-in-the-home-directory). ader skips none and runs none outside. A hook can stash
-files and restore them, as `lint-staged` does. Git does not run a hook that is a link to a file programs cannot read.
+files and restore them, as `lint-staged` and `lefthook` do.
 
 **Linked worktrees and submodules** work. For a linked worktree ader opens the main repository's `.git` to programs, so
 they can read its whole history. It needs no entry in `sandbox.read`. The main checkout and other worktrees keep their branch,
-index and settings. Up to 100 submodules that are set up take commits too.
+index and settings. A program cannot see them, so `git worktree list` calls them `prunable` there. Up to 100 submodules that
+are set up take commits too.
 
 `.git` stays read-only, and the `sandbox_hint` gives the reason, in these cases:
 
 - The project is a subfolder of a repository, or itself the checkout of a submodule.
 - `allow.read` does not cover `.git`.
 - Git is older than 2.33.1.
+- Programs cannot see a hook of the repository, or a file that its configuration names: `core.hooksPath`,
+  `core.excludesFile`, `core.attributesFile`, `include.path`, or a link in `.git`. Git would commit without it and say nothing.
+  List the place under [`sandbox.read`](#what-to-share). If the path starts with `~`, write it out in the configuration first,
+  because programs have an empty home directory.
 - Programs run under Landlock. They write in place there, so nobody could check the changes first. ader says that once per task.
 
 It also stays read-only for a repository nested in the project that is no submodule, and for [MCP servers](mcp.md).
@@ -410,6 +419,8 @@ After a program switched branches, files of Git LFS can be the small pointer fil
 - Two marks that a program sets in the index do not arrive in yours: `git update-index --assume-unchanged` and
   `--skip-worktree` could hide changes from you. The ones you set stay. A file that a program only announced with
   `git add -N` stays untracked.
+- `.git/COMMIT_EDITMSG` keeps the text of your last commit, because you may have it open in an editor. The next call cannot use
+  the text of a commit that a hook refused.
 - In a sparse checkout, a merge or switch that changes files outside of it is refused.
 - A partial clone does not load missing objects. Objects in an `alternates` folder outside the project need an entry in
   [`sandbox.read`](#what-to-share).

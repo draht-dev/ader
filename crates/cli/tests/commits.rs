@@ -3,7 +3,8 @@
 mod common;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::Path;
 
 use ader_config::{Config, GitAccess, ReadGrant, SandboxBackend};
 use ader_hooks::Redactor;
@@ -27,7 +28,7 @@ fn what_git_runs_and_reads_its_settings_from_cannot_be_changed() {
         ("config", "git remote add evil https://example.org/x"),
         ("hooks", "echo x > .git/hooks/pre-push"),
         ("hooks", "mv .git/hooks .git/old"),
-        ("info", "echo '* filter=evil' > .git/info/attributes"),
+        ("info", "echo x >> .git/info/exclude"),
         ("objects/info", "echo /elsewhere > .git/objects/info/alternates"),
         ("objects/pack", "touch .git/objects/pack/pack-1.pack"),
         ("refs/remotes", "echo x > .git/refs/remotes/origin/main"),
@@ -74,6 +75,84 @@ fn a_program_that_may_commit_finds_the_settings_ader_gives_it_and_nothing_else_i
     assert_eq!(result["stdout"], "0\n", "{result}");
 }
 
+fn hook(path: &Path, script: &str) {
+    fs::write(path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// bubblewrap mounts nothing over a link. Hooks often are one that leads to a folder of the project.
+#[test]
+fn a_link_in_the_folder_of_the_repository_stays_and_does_not_keep_programs_from_starting() {
+    if cannot_run() {
+        return;
+    }
+    let repo = Repo::new(&[]);
+    fs::create_dir_all(repo.root.join("tools/hooks")).unwrap();
+    hook(&repo.root.join("tools/hooks/pre-commit"), "echo hooked >> a.txt; git add a.txt");
+    hook(&repo.root.join("tools/message"), "echo checked >> \"$1\"");
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-qm", "tools"]);
+    fs::remove_dir_all(repo.root.join(".git/hooks")).unwrap();
+    symlink("../tools/hooks", repo.root.join(".git/hooks")).unwrap();
+    symlink("../message", repo.root.join("tools/hooks/commit-msg")).unwrap();
+    for name in ["config", "info/exclude"] {
+        let (at, to) = (repo.root.join(".git").join(name), repo.base.path().join(name.replace('/', "-")));
+        fs::rename(&at, repo.root.join("tools").join(to.file_name().unwrap())).unwrap();
+        symlink(repo.root.join("tools").join(to.file_name().unwrap()), at).unwrap();
+    }
+    repo.works("echo x > x; git add x; git commit -qm x");
+    assert_eq!(repo.git(&["log", "-1", "--format=%B"]), "x\nchecked");
+    assert_eq!(repo.read("a.txt"), "one\nhooked\n");
+
+    let before = repo.listing();
+    for (change, place) in [
+        ("rm .git/hooks; mkdir .git/hooks", ".git/hooks"),
+        ("ln -sfn ../dir .git/hooks", ".git/hooks"),
+        ("rm .git/config; echo x > .git/config", ".git/config"),
+        ("mv .git/info/exclude .git/info/old", ".git/info/exclude"),
+    ] {
+        let result = repo.sh(change);
+        assert_eq!(result["rule"], "protected", "{change}: {result}");
+        assert!(result["violation"].as_str().unwrap().contains(&format!("`{place}`")), "{change}: {result}");
+        assert!(repo.listing() == before, "{change}");
+    }
+}
+
+/// Git commits without a hook that it does not find, and says nothing.
+#[test]
+fn hooks_that_programs_cannot_see_keep_the_repository_read_only_until_the_user_shows_them() {
+    if cannot_run() {
+        return;
+    }
+    let repo = Repo::new(&[]);
+    let hooks = repo.base.path().canonicalize().unwrap().join("hooks");
+    fs::create_dir(&hooks).unwrap();
+    hook(&hooks.join("pre-commit"), "echo said-no >&2; exit 3");
+    repo.git(&["config", "core.hooksPath", "../hooks"]);
+    let commit = "echo x >> a.txt; git commit -qam x";
+    let before = repo.listing();
+    let result = repo.sh("git log --oneline");
+    assert_eq!(code(&result), 0, "{result}");
+    let result = repo.sh(commit);
+    let hint = result["sandbox_hint"].as_str().unwrap();
+    assert!(hint.contains(hooks.to_str().unwrap()) && hint.contains("`sandbox.read`"), "{hint}");
+    assert!(code(&result) > 0 && repo.listing() == before, "{result}");
+
+    let seen = || {
+        host(&repo.root, |c| c.sandbox.read = vec![ReadGrant { name: hooks.clone(), target: hooks.clone() }])
+    };
+    let result = sh(&seen(), commit);
+    assert!(code(&result) > 0 && result["stderr"].as_str().unwrap().contains("said-no"), "{result}");
+    assert_eq!(repo.log(), "first");
+    hook(&hooks.join("pre-commit"), "echo ran > ran");
+    let result = sh(&seen(), commit);
+    assert_eq!(
+        (code(&result), repo.log().as_str(), repo.read("ran").as_str()),
+        (0, "x first", "ran\n"),
+        "{result}"
+    );
+}
+
 /// The hint says why, so that the model does not look for another way.
 #[test]
 fn a_repository_that_cannot_be_used_stays_read_only_and_the_hint_says_why() {
@@ -99,6 +178,12 @@ fn a_repository_that_cannot_be_used_stays_read_only_and_the_hint_says_why() {
     // Without the setting it is as it was.
     let hint = attempt(host(&repo.root, |config| config.sandbox.git = GitAccess::Read));
     assert!(hint.contains("read-only") && !hint.contains("lets programs commit"), "{hint}");
+
+    // One in the project that does not belong to it.
+    repo.git(&["init", "-q", "dir/nested"]);
+    let result = repo.sh("cd dir/nested; echo x > new && git add new");
+    let hint = result["sandbox_hint"].as_str().unwrap();
+    assert!(code(&result) > 0 && hint.contains("the one that this is about is read-only"), "{result}");
 }
 
 /// With only Git's own words for it a model makes up a name and an address.

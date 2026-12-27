@@ -26,8 +26,15 @@ const PATIENCE: Duration = Duration::from_secs(1);
 const FEW: usize = 100;
 /// Characters of the name of a reference in the audit log, whose lines have a limit.
 const MAX_NAME: usize = 100;
-/// How the system says that the disk is full. Git says it of a lock, too, as if somebody else held it.
-const FULL: [&str; 2] = ["No space left on device", "Disk quota exceeded"];
+/// How Git says that it could not write, on a full disk for example. It says so of a lock, too, as if somebody else held it.
+const FAILURES: [&str; 6] = [
+    "No space left on device",
+    "Disk quota exceeded",
+    "Input/output error",
+    "I/O error",
+    "couldn't write '",
+    "couldn't close '",
+];
 const INDEX: &str = "Stage the files again by their names in the project, with `git add`.";
 const MISSING: &str = "Make the commit with Git's own commands and without changing its files by hand.";
 
@@ -64,6 +71,14 @@ struct Part {
     began: bool,
 }
 
+impl Part {
+    /// Whether anything in the repository leads somewhere else than before.
+    fn changes(&self) -> bool {
+        let Plan { refs, head, state, .. } = &self.plan;
+        !refs.is_empty() || head.is_some() || !state.is_empty() || self.index.is_some()
+    }
+}
+
 /// A new index, and the user's one that it was made from.
 struct Index {
     new: PathBuf,
@@ -81,7 +96,8 @@ impl Index {
     /// `None` if the program changed no entry and none of the files.
     fn new(snapshot: Snapshot, after: Entries, files: BTreeSet<Vec<u8>>) -> Option<Self> {
         let difference = index::difference(&snapshot.entries, &after);
-        let needed = difference.is_some() || !files.is_empty();
+        // Without an index there is none that Git could look through again.
+        let needed = difference.is_some() || !files.is_empty() && snapshot.live.is_some();
         let difference = difference.unwrap_or_default();
         needed.then_some(Self {
             new: snapshot.file,
@@ -176,7 +192,10 @@ impl Take<'_> {
             self.store(&part.plan)?;
         }
         for i in 0..self.parts.len() {
-            self.lock_part(i)?;
+            // New objects alone are in nobody's way.
+            if self.parts[i].changes() {
+                self.lock_part(i)?;
+            }
         }
         Ok(())
     }
@@ -203,7 +222,9 @@ impl Take<'_> {
     pub fn count(&self) -> usize {
         let one = |part: &Part| {
             let index = part.index.as_ref().is_some_and(Index::differs);
-            part.plan.refs.len() + usize::from(part.plan.head.is_some()) + usize::from(index)
+            let counted = part.plan.refs.len() + usize::from(part.plan.head.is_some()) + usize::from(index);
+            // A merge that began or ended and changed nothing else.
+            counted.max(usize::from(!part.plan.state.is_empty()))
         };
         self.parts.iter().map(one).sum()
     }
@@ -366,7 +387,9 @@ impl Take<'_> {
         }
         let part = &self.parts[i];
         let mut lines = transaction(&part.plan.refs);
-        if let Some((Head::Commit(from), Head::Commit(to))) = &part.plan.head {
+        if let Some((Head::Commit(from), Head::Commit(to))) =
+            part.plan.head.as_ref().filter(|_| !part.plan.went)
+        {
             lines.push_str(&format!("option no-deref\nupdate HEAD {to} {from}\n"));
         }
         if let Some((name, object)) = &part.plan.onto {
@@ -397,7 +420,7 @@ impl Take<'_> {
         let mut refs = Transaction::start(&self.git, own, &self.staged.why)?;
         match refs.say(&self.git, &format!("start\n{lines}prepare\n"), "prepare")? {
             Ok(()) => Ok(refs),
-            Err(why) if FULL.iter().any(|full| why.contains(full)) => Err(Halt::Failed(why)),
+            Err(why) if is_failure(&why) => Err(Halt::Failed(why)),
             Err(why) => Err(Halt::Theirs(vec![(self.staged.repos.top.clone(), why)])),
         }
     }
@@ -488,7 +511,8 @@ impl Take<'_> {
         }
         for part in parts.iter_mut() {
             match &part.plan.head {
-                None | Some((Head::Commit(_), Head::Commit(_))) => {}
+                None => {}
+                Some((Head::Commit(_), Head::Commit(_))) if !part.plan.went => {}
                 Some((from, to)) => {
                     part.began = true;
                     move_head(git, own(&part.plan), from, to)?;
@@ -555,6 +579,11 @@ impl Take<'_> {
         }
         Ok(())
     }
+}
+
+/// Whether Git could not write, or somebody else was there: it says both in the same way.
+fn is_failure(why: &str) -> bool {
+    FAILURES.iter().any(|failure| why.contains(failure))
 }
 
 /// What to say of an error where nothing can stop the call any more.
@@ -665,6 +694,30 @@ impl Drop for Lock {
     fn drop(&mut self) {
         if !self.placed && self.is_there() {
             let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_disk_is_nobody_elses_work() {
+        for why in [
+            "fatal: prepare: cannot lock ref 'refs/heads/a': Unable to create '/p/.git/refs/heads/a.lock': No space left on device",
+            "fatal: prepare: cannot update ref 'refs/heads/a': couldn't write '/p/.git/refs/heads/a.lock'",
+            "fatal: prepare: reftable: transaction prepare: I/O error",
+        ] {
+            assert!(is_failure(why), "{why}");
+        }
+        for why in [
+            "fatal: prepare: cannot lock ref 'refs/heads/a': Unable to create '/p/.git/refs/heads/a.lock': File exists.",
+            "fatal: prepare: cannot lock ref 'refs/heads/a': is at 1111 but expected 2222",
+            "fatal: prepare: cannot lock ref 'refs/heads/a/b': 'refs/heads/a' exists; cannot create 'refs/heads/a/b'",
+            "fatal: prepare: reftable: transaction prepare: data concurrently modified",
+        ] {
+            assert!(!is_failure(why), "{why}");
         }
     }
 }

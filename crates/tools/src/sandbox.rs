@@ -743,6 +743,11 @@ impl SandboxRuntime {
     ) -> Result<(git::Repositories, git::UserSettings, git::Runner), String> {
         let repos = git::Repositories::find(sb).map_err(|unusable| unusable.why().to_owned())?;
         let settings = git::UserSettings::read(&repos.all[0].own, &|name| env::var_os(name))?;
+        let home = env::var_os("HOME").filter(|home| !home.is_empty()).map(PathBuf::from);
+        let hidden = |path: &Path| self.toolchains.hidden(sb, Backend::Bwrap, path, &[&repos.top]);
+        if let Some(why) = git::unseen(&repos, &settings, home.as_deref(), &hidden) {
+            return Err(why);
+        }
         let program = exec::resolve_programs(&["git".to_owned()], &self.path_dirs, sb.root()).remove(0).path;
         let committer = |name: &str| name == "GIT_COMMITTER_NAME" || name == "GIT_COMMITTER_EMAIL";
         let given = self.toolchains.env().iter().filter(|(name, _)| committer(name));
@@ -752,7 +757,13 @@ impl SandboxRuntime {
             helper: self.helper.clone(),
             bwrap: chosen.bwrap.clone().ok_or("there is no bubblewrap")?,
             git: program.ok_or("`git` was not found on PATH")?,
-            read: self.toolchains.programs().into_iter().chain(settings.attributes()).collect(),
+            read: self
+                .toolchains
+                .programs()
+                .into_iter()
+                .chain(settings.attributes())
+                .chain(repos.linked())
+                .collect(),
             links: self.toolchains.links().iter().map(|(link, to)| (link.clone(), to.clone())).collect(),
             env,
             identity: settings.identity(),
@@ -1243,8 +1254,9 @@ fn finish_staged(
     let result = stage::apply_and(&changes, &homes, before, alive, &mut last);
     if let (Err(e), Some(broken)) = (&result, take.as_ref().and_then(git::Take::broken)) {
         *touched = true;
+        let aside = if e.kept.is_empty() { String::new() } else { format!(". {}", originals(&e.kept)) };
         return Err(HostError::new(format!(
-            "exec: applying the program's changes failed ({}), and the repository could not be put back: {broken}",
+            "exec: applying the program's changes failed ({}), and the repository could not be put back: {broken}{aside}",
             e.message
         )));
     }
@@ -1269,11 +1281,17 @@ fn finish_staged(
             None => Err(not_applied(&e.message)),
         },
         Err(e) => Err(HostError::new(format!(
-            "exec: applying the program's changes failed and could not be undone: {}. Moved-aside originals are in: {}",
+            "exec: applying the program's changes failed and could not be undone: {}. {}",
             e.message,
-            e.kept.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+            originals(&e.kept)
         ))),
     }
+}
+
+/// Where files are that could not be put back.
+fn originals(kept: &[PathBuf]) -> String {
+    let kept: Vec<String> = kept.iter().map(|dir| dir.display().to_string()).collect();
+    format!("Moved-aside originals are in: {}", kept.join(", "))
 }
 
 /// What to tell about leftovers of a commit that went through: the changes are applied, but the

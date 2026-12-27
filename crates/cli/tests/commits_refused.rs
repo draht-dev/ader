@@ -6,7 +6,8 @@ mod common;
 use common::repo::{cannot_run, Repo};
 use common::*;
 
-/// Two commits on `main`, a branch `gone`, a branch `other` that has a conflict with both of them, and a tag.
+/// Two commits on `main`, a branch `gone`, a branch `other` that has a conflict with both of them, a tag, and a branch
+/// that leads to `other`.
 fn repo(options: &[&str]) -> Repo {
     let repo = Repo::new(options);
     repo.git(&["branch", "gone"]);
@@ -19,6 +20,7 @@ fn repo(options: &[&str]) -> Repo {
             repo.git(&["commit", "-qam", text.trim()]);
         }
     }
+    repo.git(&["symbolic-ref", "refs/heads/link", "refs/heads/other"]);
     repo
 }
 
@@ -35,7 +37,7 @@ fn refuses(repo: &Repo, cases: &[(&str, &str)]) {
     }
 }
 
-const REFERENCES: [(&str, &str); 14] = [
+const REFERENCES: [(&str, &str); 16] = [
     ("git branch -D gone", "refs/heads/gone"),
     ("git branch -m gone renamed", "refs/heads/gone"),
     ("git tag -f v1 HEAD", "refs/tags/v1"),
@@ -49,6 +51,9 @@ const REFERENCES: [(&str, &str); 14] = [
     ("git branch CHERRY_PICK_HEAD", "refs/heads/CHERRY_PICK_HEAD"),
     ("git symbolic-ref refs/heads/alias refs/heads/main", "refs/heads/alias"),
     ("git symbolic-ref HEAD refs/elsewhere/x", "HEAD"),
+    ("git symbolic-ref refs/heads/link refs/heads/main", "refs/heads/link"),
+    // Without the option it moves `other`.
+    ("git update-ref --no-deref refs/heads/link HEAD", "refs/heads/link"),
     ("echo z >> a.txt; git stash -q", ".git/"),
 ];
 
@@ -103,6 +108,8 @@ fn files_that_are_no_part_of_a_commit_are_refused() {
             ("printf 'a\\0b' > .git/MERGE_MSG", ".git/MERGE_MSG"),
             ("head -c 1100000 /dev/zero | tr '\\0' x > .git/SQUASH_MSG", ".git/SQUASH_MSG"),
             ("echo x > .git/config.worktree", ".git/config.worktree"),
+            ("echo '* filter=evil' > .git/info/attributes", ".git/info/attributes"),
+            ("rm -rf .git/hooks || mkdir -p .git/kept; echo x > .git/kept/x", ".git/kept"),
             ("echo /elsewhere > .git/commondir", ".git/commondir"),
             ("mkdir -p .git/modules/new && echo x > .git/modules/new/HEAD", ".git/modules"),
             ("git worktree add -q sub/w", ".git/worktrees"),
@@ -180,6 +187,12 @@ fn files_with_a_filter_are_no_problem_when_nothing_is_missing() {
     repo.git(&["config", "filter.large.clean", "tr a-z A-Z"]);
     repo.works("echo raw > z.bin; git add .; git commit -qm z");
     assert_eq!(repo.git(&["show", "HEAD:z.bin"]), "RAW");
+    // Also one of this worktree only.
+    repo.git(&["config", "--unset", "filter.large.clean"]);
+    repo.git(&["config", "extensions.worktreeConfig", "true"]);
+    repo.git(&["config", "--worktree", "filter.large.clean", "tr a-z A-Z"]);
+    repo.works("echo raw2 > z.bin; git commit -qam z2");
+    assert_eq!(repo.git(&["show", "HEAD:z.bin"]), "RAW2");
 }
 
 /// `nbstripout --install --global` and others put the names of the files there.

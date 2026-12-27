@@ -21,14 +21,15 @@ pub const STATE: [&str; 4] = ["MERGE_HEAD", "MERGE_MODE", "MERGE_MSG", "SQUASH_M
 const MAX_STATE_BYTES: u64 = 1 << 20;
 
 const REBASE: &str =
-    "A rebase, or a cherry-pick of several commits, has to finish within one call: solve its \
+    "A rebase, `git am`, or a cherry-pick of several commits has to finish within one call: solve its \
                       conflicts in the same script, or abort it there and use a merge. One that was open before is \
-                      for the user to continue: stage the solved files.";
+                      for the user to continue or abort: stage the solved files.";
 const BISECT: &str =
     "A `git bisect` has to end within one call: `git bisect run <command>` and `git bisect reset` in the \
                       same script.";
 const STASH: &str =
-    "A stash does not last longer than the call: commit on a branch of its own or copy the files.";
+    "A stash does not last longer than the call: commit on a branch of its own or copy the files. The ones that \
+                     were there before stay: use `git stash apply`, not `pop`, and leave a merge that has one to the user.";
 const NAMES: &str =
     "Programs can create and move branches and create tags. Removing, renaming and moving a tag are for \
                      the user.";
@@ -76,6 +77,8 @@ pub struct Plan {
     pub refs: Vec<RefChange>,
     /// Before and after.
     pub head: Option<(Head, Head)>,
+    /// `HEAD` leads from one commit to another, and the program checked one out on the way.
+    pub went: bool,
     /// The branch that `HEAD` goes to, if the call does not change it, and the commit it named for the program. `None` for
     /// one that has none yet.
     pub onto: Option<(String, Option<String>)>,
@@ -172,8 +175,8 @@ impl Staged {
             let known = match &change.kind {
                 // A link can lead anywhere, and modes are not taken over.
                 Kind::Symlink(_) | Kind::Mode(_) => false,
-                // What is in a new folder is looked at by itself.
-                Kind::Dir if !gone => what != Part::Other || is_folder(&rest),
+                // What is in a new folder is looked at by itself. Tools leave empty ones, such as lint-staged.
+                Kind::Dir if !gone => what != Part::Other || is_folder(&rest) || is_empty(&change.upper),
                 _ if what == Part::Object => !gone,
                 _ => what != Part::Other,
             };
@@ -230,6 +233,13 @@ impl Staged {
                     let was = scope.spawn(|| References::read(git, &repo.own, Sees::Live));
                     let is = References::read(git, &repo.own, Sees::Changed)?;
                     compare(&was.join().map_err(|_| Halt::broken())??, &is, &mut plan)?;
+                    if let Some((Head::Commit(_), Head::Commit(_))) = &plan.head {
+                        // One line for each time.
+                        let log =
+                            ["log", "-g", "--format=%gs", "--grep-reflog=^checkout: moving from ", "HEAD"];
+                        let times = |sees| git.run(&Ask::new(&repo.own, sees, &log)).map(|log| log.out);
+                        plan.went = times(Sees::Changed)? != times(Sees::Live)?;
+                    }
                     if let Some((branch, None)) = &plan.onto {
                         not_removed(&repo.common, branch, before)?;
                     }
@@ -241,7 +251,11 @@ impl Staged {
                     let new = |path: &&Vec<u8>| now.entries.get(*path) != list.entries.get(*path);
                     let missing = list.outside.iter().filter(new).map(|path| {
                         let path = self.repos.project.join(&*String::from_utf8_lossy(path));
-                        Refusal::new(&path, "the sparse checkout leaves it out", SPARSE)
+                        Refusal::new(
+                            &path,
+                            "not checked out: a sparse checkout, or marked with `--skip-worktree`",
+                            SPARSE,
+                        )
                     });
                     let missing: Vec<_> = missing.collect();
                     if !missing.is_empty() {
@@ -251,8 +265,12 @@ impl Staged {
                 }
                 Ok(())
             })?;
-            // Without one of these nothing refers to a new object.
-            if !plan.refs.is_empty() || plan.head.is_some() || plan.index.is_some() || !plan.state.is_empty()
+            // Nothing may refer to a new object yet: a later call can, by the name that Git said.
+            if !plan.refs.is_empty()
+                || plan.head.is_some()
+                || plan.index.is_some()
+                || !plan.state.is_empty()
+                || !plan.objects.is_empty()
             {
                 wanted.push(plan);
             }
@@ -285,6 +303,10 @@ fn not_removed(common: &Path, branch: &str, before: &Before) -> Result<(), Halt>
 /// after a rebase, without anything in it.
 fn is_folder(path: &Path) -> bool {
     path.starts_with("refs") || path.starts_with("objects") && path.components().count() <= 2
+}
+
+fn is_empty(folder: &Path) -> bool {
+    fs::read_dir(folder).is_ok_and(|mut entries| entries.next().is_none())
 }
 
 fn exists(change: &Change) -> bool {
@@ -405,7 +427,11 @@ fn compare(was: &References, is: &References, plan: &mut Plan) -> Result<(), Hal
         let (branch, tag) = (name.starts_with(b"refs/heads/"), name.starts_with(b"refs/tags/"));
         match (text, old) {
             _ if name == b"refs/stash" => refuse(name, "a stash", STASH),
-            _ if !branch && !tag || !to.is_empty() => refuse(name, "protected", REST),
+            _ if !branch && !tag => refuse(name, "protected", REST),
+            // Git changes the one it leads to, unless it is told not to.
+            _ if !to.is_empty() || old.is_some_and(|(_, led_to, _)| !led_to.is_empty()) => {
+                refuse(name, "it leads to another branch", REST);
+            }
             (None, _) => refuse(name, "its name", SPELLING),
             (_, Some(_)) if tag => refuse(name, "the tag exists", NAMES),
             (_, Some((.., true))) if name != current => {

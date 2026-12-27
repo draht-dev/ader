@@ -3,7 +3,6 @@
 //! say nothing.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fs;
 use std::path::Path;
 use std::thread;
 
@@ -11,8 +10,8 @@ use super::index::Difference;
 use super::look::{Head, Plan};
 use super::process::{Ask, Git, Input, Sees};
 use super::repo::Repository;
+use super::settings::Raw;
 use super::{Halt, Refusal};
-use crate::gitconfig::assignments;
 
 const FILTER: &str =
     "Programs do not have the filters of the user's own Git settings, such as Git LFS. Leave the file \
@@ -62,13 +61,10 @@ pub fn check(
     }
 
     let list: Vec<u8> = paths.iter().flat_map(|path| path.iter().copied().chain([0])).collect();
-    let config = repo.common.join("config");
-    let config =
-        fs::read(&config).map_err(|e| Halt::Failed(format!("cannot read {}: {e}", config.display())))?;
-    let config = String::from_utf8_lossy(&config);
+    // Programs have an empty home directory: what these files include from there, they do not get.
+    let raw = Raw::of(None, &repo.own, &repo.settings());
     let has = |filter: &str| {
-        let section = format!("filter \"{filter}\"");
-        assignments(&config).any(|(name, key, _)| name == section && (key == "clean" || key == "process"))
+        ["clean", "process"].iter().any(|key| raw.last(&format!("filter \"{filter}\".{key}")).is_some())
     };
     let refused: Vec<Refusal> = filters(git, repo, project, &list)?
         .into_iter()

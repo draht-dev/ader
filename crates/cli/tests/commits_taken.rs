@@ -116,6 +116,15 @@ fn the_user_and_a_later_call_find_the_way_back_to_the_branch_before() {
         repo.works("git checkout -q -");
         assert!(!git_ok(repo, &["symbolic-ref", "-q", "HEAD"]));
         assert_eq!(repo.git(&["rev-parse", "HEAD"]), repo.git(&["rev-parse", "new"]));
+        // From one commit to another, too.
+        repo.works("git checkout -q --detach old");
+        repo.works("git checkout -q -");
+        assert_eq!(repo.git(&["rev-parse", "HEAD"]), repo.git(&["rev-parse", "new"]));
+        // A commit is no way back.
+        repo.works("git checkout -q --detach old; git commit -q --allow-empty -m one");
+        repo.works("git commit -q --allow-empty -m two");
+        repo.git(&["checkout", "-q", "-"]);
+        assert_eq!(repo.git(&["rev-parse", "HEAD"]), repo.git(&["rev-parse", "new"]));
     });
 }
 
@@ -162,6 +171,13 @@ fn a_merge_stays_open_between_two_calls() {
         repo.sh("git merge -q other");
         repo.works("git merge --abort");
         assert_eq!((repo.status(), repo.read("a.txt")), (String::new(), "ours\n".into()));
+        assert!(!repo.root.join(".git/MERGE_HEAD").exists());
+
+        // It is a change, although no file and no branch is another one.
+        repo.works("git merge -q -s ours --no-commit other");
+        assert!(repo.root.join(".git/MERGE_HEAD").exists());
+        let result = repo.works("git merge --quit");
+        assert_eq!(result["applied_changes"], 1, "{result}");
         assert!(!repo.root.join(".git/MERGE_HEAD").exists());
     });
 }
@@ -420,6 +436,10 @@ fn a_file_that_is_only_announced_is_not_staged_as_an_empty_one() {
     announce();
     repo.works("git reset -q --hard");
     assert_eq!((repo.status(), repo.root.join("soon").exists()), (String::new(), false));
+    // Without a commit or an index.
+    let empty = Repo::empty(&[]);
+    empty.works("echo n > n; git add -N n");
+    assert_eq!(empty.status(), "?? n");
 }
 
 /// An index of the user with an entry that Git would write below `.git`.
@@ -454,6 +474,27 @@ fn an_entry_that_git_would_write_below_its_own_folder_is_refused() {
 }
 
 // ---- objects ----
+
+/// `git stash create`, `git merge-tree` and others only say its name.
+#[test]
+fn an_object_that_nothing_refers_to_is_there_for_the_next_call() {
+    if cannot_run() {
+        return;
+    }
+    in_every_format(|repo| {
+        let result = repo.works("echo kept >> a.txt; git stash create; git checkout -q a.txt");
+        assert_eq!(repo.status(), "");
+        repo.works(&format!("git stash apply -q {}", result["stdout"].as_str().unwrap()));
+        assert_eq!(repo.status(), " M a.txt");
+        // Whoever has a lock is not in the way of that.
+        let lock = repo.root.join(".git/index.lock");
+        File::create(&lock).unwrap();
+        let result = repo.sh("echo blob | git hash-object -w --stdin");
+        fs::remove_file(lock).unwrap();
+        assert_eq!((code(&result), result.get("applied_changes")), (0, None), "{result}");
+        assert_eq!(repo.git(&["cat-file", "blob", result["stdout"].as_str().unwrap().trim()]), "blob");
+    });
+}
 
 #[test]
 fn what_names_an_object_that_is_not_there_or_another_one_is_refused() {
@@ -534,6 +575,45 @@ fn a_hook_of_the_project_runs_inside_and_may_use_the_stash() {
     let result = repo.sh("echo 3 >> a.txt; git commit -qam never");
     assert!(code(&result) > 0, "{result}");
     assert_eq!(repo.log(), "hooked hooked husky first");
+}
+
+/// lint-staged and lefthook put aside what is not staged while they look at the rest, each in its own way.
+#[test]
+fn a_hook_may_keep_files_in_the_repository_while_it_runs() {
+    if cannot_run() {
+        return;
+    }
+    let repo = Repo::new(&[]);
+    let hook = |script: &str| {
+        let path = repo.root.join(".git/hooks/pre-commit");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, format!("#!/bin/sh\nset -e\n{script}\n")).unwrap();
+        fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    };
+    for (i, (place, after)) in [
+        (".git/lint-staged/7/unstaged.patch", "rm -r .git/lint-staged/7"),
+        (".git/info/lefthook-unstaged.patch", "rm .git/info/lefthook-unstaged.patch"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        hook(&format!(
+            "mkdir -p $(dirname {place})\ngit diff --binary > {place}\ngit apply -R {place}\n\
+             test $(tail -n 1 a.txt) = staged{i}\ngit apply {place}\n{after}"
+        ));
+        repo.works(&format!(
+            "echo staged{i} >> a.txt; git add a.txt; echo later >> a.txt; git commit -qm {i}"
+        ));
+        assert_eq!(repo.status(), " M a.txt");
+        assert!(repo.git(&["show", "HEAD:a.txt"]).ends_with(&format!("staged{i}")));
+        repo.works("git checkout -q a.txt");
+    }
+    // One that stays there is not taken over.
+    hook("git diff > .git/info/left.patch");
+    let before = repo.listing();
+    let result = repo.sh("echo x >> a.txt; git commit -qam x");
+    assert!(result["violation"].as_str().unwrap().contains("`.git/info/left.patch`"), "{result}");
+    assert!(repo.listing() == before);
 }
 
 #[test]

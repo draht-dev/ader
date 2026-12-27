@@ -249,6 +249,12 @@ fn a_submodule_goes_to_the_commit_of_another_branch_with_a_checkout() {
         repo.works("git switch -q bump; git -C vendor/lib checkout -q @{1}");
         assert_eq!(repo.status(), "");
     }
+    // It removes the files before it finds out that it cannot remove the folder.
+    let result = repo.sh("git rm vendor/lib");
+    let hint = result["sandbox_hint"].as_str().unwrap();
+    assert!(code(&result) > 0 && hint.contains("`git -C <submodule> checkout .`"), "{result}");
+    repo.works("git -C vendor/lib checkout -q .");
+    assert_eq!((repo.status(), lib.join("a.txt").exists()), (String::new(), true));
 }
 
 #[test]

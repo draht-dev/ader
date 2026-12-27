@@ -110,18 +110,26 @@ impl Toolchains {
     }
 
     /// The first place on the way to `path` that programs cannot see, in words. Landlock asks only about
-    /// the end of the way; in bubblewrap's mount table a link has to be there, too.
-    fn hidden(&self, sb: &Sandbox, backend: Backend, path: &Path) -> Option<String> {
+    /// the end of the way; in bubblewrap's mount table a link has to be there, too. `also`: folders that this call
+    /// shows them besides.
+    pub(crate) fn hidden(
+        &self,
+        sb: &Sandbox,
+        backend: Backend,
+        path: &Path,
+        also: &[&Path],
+    ) -> Option<String> {
         let (links, end) = way(path)?;
+        let shown = |path: &Path| self.shows(sb, path) || also.iter().any(|dir| path.starts_with(dir));
         let missing = |link: &&PathBuf| {
             backend == Backend::Bwrap
-                && !self.shows(sb, link)
+                && !shown(link)
                 && !self.links.contains_key(*link)
                 && !SYSTEM_READ.iter().any(|dir| Path::new(dir).starts_with(link))
         };
         match links.iter().find(missing) {
             Some(link) => Some(format!("{} (a link on the way to {})", link.display(), end.display())),
-            None => (!self.shows(sb, &end)).then(|| end.display().to_string()),
+            None => (!shown(&end)).then(|| end.display().to_string()),
         }
     }
 
@@ -138,9 +146,9 @@ impl Toolchains {
                 dir.display()
             ));
         }
-        let hidden = self.hidden(sb, backend, program).or_else(|| {
+        let hidden = self.hidden(sb, backend, program, &[]).or_else(|| {
             let interpreter = interpreter(&real).filter(|path| path.is_absolute() && path.exists())?;
-            self.hidden(sb, backend, &interpreter)
+            self.hidden(sb, backend, &interpreter, &[])
         })?;
         Some(format!(
             "it needs {hidden}, which programs cannot see. Only the user can change this: list that, or the \

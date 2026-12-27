@@ -18,7 +18,17 @@ const GIT_SETTINGS: &str =
 const SUBMODULE_WORDS: [&str; 2] = ["could not set 'core.worktree'", "/.git' for writing"];
 const GIT_SUBMODULE: &str =
     "`git submodule update` and `--recurse-submodules` do not work here. Use `git -C <submodule> checkout <commit>` \
-                             with the commit that `git ls-tree HEAD <submodule>` names.";
+                             with the commit that `git ls-files -s <submodule>` names.";
+/// `git rm` says so of a submodule only, when the files in it are gone already.
+const GONE_WORDS: &str = "fatal: could not remove '";
+const GIT_GONE: &str =
+    "A program cannot remove a submodule, because the `.git` in it stays. `git -C <submodule> checkout .` brings its \
+                        files back. Say that the user should run `git rm <submodule>`.";
+/// What a program writes first when it stages or commits. In a repository it may commit to, this is never read-only.
+const LOCK_WORDS: &str = "index.lock'";
+const GIT_OTHER: &str =
+    "Programs can commit to the project's repository, but the one that this is about is read-only for them. Leave the \
+                         changes in its working tree and say so.";
 const GIT_AUTHOR: &str =
     "Git does not know in whose name to commit. The user can say so with `git config --global user.name` and \
                           `user.email` outside of ader. Tell the user, and do not make up an author.";
@@ -106,7 +116,8 @@ pub fn hint(native: bool, git: Git<'_>, code: Option<i32>, stderr: &[u8]) -> Opt
         let kept = in_git && matches!(git, Git::Commit) && line.contains("device or resource busy");
         let nameless = matches!(git, Git::Commit) && line.contains("identity unknown");
         let moved = line.contains(MOVE_WORDS);
-        if !denied(line) && !kept && !nameless && !moved {
+        let gone = matches!(git, Git::Commit) && line.starts_with(GONE_WORDS);
+        if !denied(line) && !kept && !nameless && !moved && !gone {
             continue;
         }
         let hint = if moved && line.starts_with("fatal: renaming ") {
@@ -115,10 +126,13 @@ pub fn hint(native: bool, git: Git<'_>, code: Option<i32>, stderr: &[u8]) -> Opt
             MOVE
         } else if nameless {
             GIT_AUTHOR
+        } else if gone {
+            GIT_GONE
         } else if in_git {
             match git {
                 Git::Read => GIT,
                 Git::Commit if in_submodule => GIT_SUBMODULE,
+                Git::Commit if line.contains(LOCK_WORDS) => GIT_OTHER,
                 Git::Commit => GIT_SETTINGS,
                 Git::NoCommit(_) => &no_commit,
             }
@@ -180,6 +194,21 @@ mod tests {
         assert_eq!(hint(Git::Commit, of_git).as_deref(), Some(GIT_MOVE));
         let of_node = "Error: EXDEV: cross-device link not permitted, rename 'src/a' -> 'src/b'\n";
         assert_eq!(hint(Git::Read, of_node).as_deref(), Some(MOVE));
+    }
+
+    #[test]
+    fn what_stays_read_only_for_a_program_that_may_commit_is_named() {
+        let hint = |text: &str| hint(false, Git::Commit, Some(128), text.as_bytes());
+        for (text, expected) in [
+            ("error: could not lock config file .git/config: Read-only file system", GIT_SETTINGS),
+            ("error: could not write config file .git/config: Device or resource busy", GIT_SETTINGS),
+            ("fatal: Unable to create '/p/nested/.git/index.lock': Read-only file system", GIT_OTHER),
+            ("fatal: could not open '/p/lib/.git' for writing: Read-only file system", GIT_SUBMODULE),
+            ("fatal: could not remove 'lib'", GIT_GONE),
+        ] {
+            assert_eq!(hint(text).as_deref(), Some(expected), "{text}");
+        }
+        assert_eq!(hint("rm: could not remove 'lib'"), None);
     }
 
     #[test]

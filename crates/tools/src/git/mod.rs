@@ -11,6 +11,7 @@ mod process;
 mod repo;
 mod settings;
 mod take;
+mod unseen;
 pub mod version;
 
 use std::path::{Path, PathBuf};
@@ -19,6 +20,7 @@ pub use process::Runner;
 pub use repo::Repositories;
 pub use settings::{environment, write, UserSettings};
 pub use take::{Moved, Take};
+pub use unseen::unseen;
 
 use crate::stage::{CollectError, Stop};
 

@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::look::{ROOTS, STATE};
-use super::settings::unquoted;
+use super::settings::{is_true, unquoted};
 use crate::gitconfig::assignments;
 use crate::outer_repository;
 use crate::paths::Sandbox;
@@ -13,11 +13,10 @@ use crate::paths::Sandbox;
 /// What programs never change in the folder of a repository: what Git runs, reads its settings from or takes objects
 /// from, what belongs to a remote, and other checkouts. Git also marks a pack as used when it finds an object there, and
 /// that alone would copy the whole pack into the overlay.
-const FIXED: [&str; 14] = [
+const FIXED: [&str; 13] = [
     "config",
     "config.worktree",
     "hooks",
-    "info",
     "commondir",
     "gitdir",
     "objects/info",
@@ -29,6 +28,9 @@ const FIXED: [&str; 14] = [
     "rr-cache",
     "lfs",
 ];
+
+/// Git has four. With more files, the whole folder `info` is read-only.
+const MAX_INFO: usize = 20;
 
 /// Each one adds some mounts to the sandbox, which has a limit for them. With more, all submodules stay read-only.
 const MAX_SUBMODULES: usize = 100;
@@ -44,6 +46,19 @@ pub struct Repository {
     pub kept: Option<PathBuf>,
     /// The files of a merge or cherry-pick that was open then.
     pub open: Vec<PathBuf>,
+}
+
+impl Repository {
+    /// The files with its settings. Git reads the second one only if the first one says so.
+    pub fn settings(&self) -> Vec<PathBuf> {
+        let config = self.common.join("config");
+        let text = fs::read(&config).unwrap_or_default();
+        let text = String::from_utf8_lossy(&text);
+        let set =
+            assignments(&text).filter(|(section, key, _)| section == "extensions" && key == "worktreeconfig");
+        let own = set.last().is_some_and(|(.., value)| is_true(&unquoted(value)));
+        [Some(config), own.then(|| self.own.join("config.worktree"))].into_iter().flatten().collect()
+    }
 }
 
 /// The project's repository and those of its submodules, which are in the same folder.
@@ -99,14 +114,14 @@ impl Repositories {
         if !exists(&top.join("HEAD")) || exists(&top.join("commondir")) {
             return Err(Unusable::Unusual);
         }
-        let mut fixed = existing(&top, &FIXED);
+        let mut fixed = fixed_in(&top);
         if own == top {
             fixed.extend(existing(&top, &["worktrees"]));
         } else {
             // What belongs to the main checkout, and the other worktrees.
             fixed.extend(existing(&top, &["HEAD", "index", "logs/HEAD", "modules"]));
             fixed.extend(existing(&top, &ROOTS).into_iter().chain(existing(&top, &STATE)));
-            fixed.extend(existing(&own, &FIXED).into_iter().chain(existing(&own, &["locked"])));
+            fixed.extend(fixed_in(&own).into_iter().chain(existing(&own, &["locked"])));
             let others = folders(&top.join("worktrees")).map_err(|_| Unusable::Unusual)?;
             fixed.extend(others.into_iter().filter(|other| *other != own));
         }
@@ -114,6 +129,8 @@ impl Repositories {
         let main = Repository { own, common: top.clone(), kept: None, open: Vec::new() };
         let mut repos = Self { project, all: vec![main], top, fixed };
         repos.add_submodules(modules);
+        // Nothing can be mounted over a link. A call that changes one is refused when it ends, like for all that is not known.
+        repos.fixed.retain(|path| !path.is_symlink());
         Ok(repos)
     }
 
@@ -136,7 +153,7 @@ impl Repositories {
             return self.fixed.push(modules);
         }
         for own in found {
-            self.fixed.extend(existing(&own, &FIXED).into_iter().chain(existing(&own, &["worktrees"])));
+            self.fixed.extend(fixed_in(&own).into_iter().chain(existing(&own, &["worktrees"])));
             self.all.push(Repository { common: own.clone(), own, kept: None, open: Vec::new() });
         }
     }
@@ -186,6 +203,14 @@ impl Repositories {
         nearest.map_or((0, false, path.to_owned()), |(i, shared, rest)| (i, shared, rest.to_owned()))
     }
 
+    /// The files with settings that are links, by where they lead.
+    pub fn linked(&self) -> Vec<PathBuf> {
+        const SETTINGS: [&str; 4] = ["config", "config.worktree", "info", "info/attributes"];
+        let dirs = self.all.iter().flat_map(|repo| [&repo.own, &repo.common]);
+        let files = dirs.flat_map(|dir| SETTINGS.map(|name| dir.join(name)));
+        files.filter(|path| path.is_symlink()).filter_map(|path| path.canonicalize().ok()).collect()
+    }
+
     /// Whether `path` is the folder of one of the repositories, or above it. The search for protected paths names those,
     /// too, but programs change what is in them.
     pub fn holds_state(&self, path: &Path) -> bool {
@@ -195,6 +220,20 @@ impl Repositories {
 
 pub fn exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
+}
+
+/// What stays as it is in the folder `dir` of a repository. Of `info` that is each file in it: a hook can keep one of its
+/// own there for a moment, as the ones of lefthook do. One that stays is refused.
+fn fixed_in(dir: &Path) -> Vec<PathBuf> {
+    let mut fixed = existing(dir, &FIXED);
+    let info = dir.join("info");
+    let files = fs::read_dir(&info)
+        .and_then(|entries| entries.map(|entry| Ok(entry?.path())).collect::<io::Result<Vec<_>>>());
+    match files {
+        Ok(files) if files.len() <= MAX_INFO && !info.is_symlink() => fixed.extend(files),
+        _ => fixed.extend(existing(dir, &["info"])),
+    }
+    fixed
 }
 
 /// Those of `names` that are in `dir`.

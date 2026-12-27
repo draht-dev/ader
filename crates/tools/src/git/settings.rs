@@ -57,12 +57,8 @@ impl UserSettings {
     /// An error if a hook of the user would not run and nobody would notice.
     pub fn read(repository: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> Result<Self, String> {
         let home = env("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
-        let mut raw = Raw { home: home.as_deref(), repository, found: Vec::new() };
-        for file in gitconfig::global_configs(env) {
-            raw.read(&file, 0);
-        }
-        let last =
-            |key: &str| raw.found.iter().rev().find(|(name, _)| name == key).map(|(_, value)| value.as_str());
+        let raw = Raw::of(home.as_deref(), repository, &gitconfig::global_configs(env));
+        let last = |key: &str| raw.last(key);
         let mut out = Self { signs: last("commit.gpgsign").is_some_and(is_true), ..Self::default() };
         for key in PLAIN {
             out.values.extend(last(&key.to_ascii_lowercase()).map(|value| (key, value.to_owned())));
@@ -172,14 +168,29 @@ pub fn numbered<'a>(
     vars
 }
 
-struct Raw<'a> {
+/// What configuration files say, with the ones they include.
+pub(super) struct Raw<'a> {
     home: Option<&'a Path>,
     repository: &'a Path,
-    /// `section.key` and value, in the order Git reads them: the last one counts.
+    /// `section.key` or `section "name".key` and value, in the order Git reads them: the last one counts.
     found: Vec<(String, String)>,
+    /// Each file that is included, as it is written there, and the folder where that starts.
+    pub included: Vec<(String, PathBuf)>,
 }
 
-impl Raw<'_> {
+impl<'a> Raw<'a> {
+    pub fn of(home: Option<&'a Path>, repository: &'a Path, files: &[PathBuf]) -> Self {
+        let mut raw = Self { home, repository, found: Vec::new(), included: Vec::new() };
+        for file in files {
+            raw.read(file, 0);
+        }
+        raw
+    }
+
+    pub fn last(&self, key: &str) -> Option<&str> {
+        self.found.iter().rev().find(|(name, _)| name == key).map(|(_, value)| value.as_str())
+    }
+
     /// A file that is missing or cannot be read says nothing, as for Git.
     fn read(&mut self, file: &Path, depth: usize) {
         let Some(text) = fs::metadata(file)
@@ -202,7 +213,8 @@ impl Raw<'_> {
                 if let Some(path) = expand(&value, self.home) {
                     self.read(&base.join(path), depth + 1);
                 }
-            } else if !section.contains('"') {
+                self.included.push((value, base.to_owned()));
+            } else {
                 self.found.push((format!("{section}.{key}"), value));
             }
         }
@@ -291,12 +303,13 @@ pub(super) fn unquoted(raw: &str) -> String {
     out
 }
 
-fn is_true(value: &str) -> bool {
-    matches!(value.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1")
+pub(super) fn is_true(value: &str) -> bool {
+    matches!(value.to_ascii_lowercase().as_str(), "true" | "yes" | "on")
+        || value.parse::<i32>().is_ok_and(|number| number != 0)
 }
 
 /// A path as Git reads it. `None` for one in the home directory of somebody by name.
-fn expand(value: &str, home: Option<&Path>) -> Option<PathBuf> {
+pub(super) fn expand(value: &str, home: Option<&Path>) -> Option<PathBuf> {
     match value.strip_prefix("~/") {
         Some(rest) => Some(home?.join(rest)),
         None if value.starts_with('~') || value.starts_with("%(prefix)") => None,
@@ -365,6 +378,22 @@ mod tests {
         );
         // ader's own Git compares files with what is staged of them.
         assert_eq!(read.identity(), read.file());
+    }
+
+    #[test]
+    fn a_number_is_true_or_false_as_for_git() {
+        for (value, expected) in [
+            ("yes", true),
+            ("On", true),
+            ("1", true),
+            ("2", true),
+            ("-1", true),
+            ("0", false),
+            ("no", false),
+            ("", false),
+        ] {
+            assert_eq!(is_true(value), expected, "{value:?}");
+        }
     }
 
     #[test]
