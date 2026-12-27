@@ -687,7 +687,7 @@ impl Job {
         apply: bool,
         code: Option<i32>,
         stderr: &[u8],
-        alive: &dyn Fn() -> Result<(), Stop>,
+        alive: &(dyn Fn() -> Result<(), Stop> + Sync),
     ) -> Result<Outcome, HostError> {
         self.finished = true;
         match &self.plan {
@@ -803,7 +803,7 @@ fn finish_staged(
     protected: &[PathBuf],
     job_dir: &Path,
     apply: bool,
-    alive: &dyn Fn() -> Result<(), Stop>,
+    alive: &(dyn Fn() -> Result<(), Stop> + Sync),
 ) -> Result<Outcome, HostError> {
     let not_applied = |why: &str| {
         HostError::new(format!(

@@ -273,10 +273,16 @@ Links themselves are checked at apply. Mounting a link read-only would also cove
    root outside it; roots that share a directory share one, created once), so on the project's
    own file system. Each path component is created with `mkdirat` and opened with `O_NOFOLLOW`:
    a symlinked `.ader` or `.ader/tmp` is refused, and the directory is then used only through
-   its open descriptor. Every entry is created exclusively and without following links, and
-   written files are `fsync`ed (an error aborts before the commit); mode and modification time are set through the open file
-   descriptor (a read-only file is no obstacle), set-id bits are dropped, hard links made in the
-   same call stay links. *Commit*: only renames. An original that is replaced or removed is
+   its open descriptor. Every entry is created exclusively and without following links. The
+   host sets mode and modification time through the open descriptor, drops set-id bits and
+   preserves hard links made in the same call.
+
+   The host writes files in groups of up to 128 and keeps their original descriptors open. It
+   then calls `fsync` on each one, up to 16 concurrently, so the file system can share journal
+   commits. A write error can first appear at `fsync`. Even a failure on the last file
+   discards the entire set of changes, including files synchronized in earlier groups.
+
+   *Commit*: only renames. An original that is replaced or removed is
    moved aside into the same directory, not deleted; a journal records each step. Any error
    rolls everything back. Only after the whole batch succeeded are the moved-aside originals
    deleted (failing to do that is reported, see the known limits, and never undoes the commit).
@@ -287,7 +293,10 @@ Links themselves are checked at apply. Mounting a link read-only would also cove
    error says so and names the directory that still holds the originals, which is then kept.
 5. Cancel or a deadline before the commit starts: nothing was changed, the result says so. The
    clock is looked at while reading the upper directory, while checking, and while preparing
-   (every 16 files, and every 16 MiB of a copied file, which is copied in 1 MiB chunks). The
+   (every 16 files, and every 16 MiB of a copied file, which is copied in 1 MiB chunks). Each
+   worker checks for cancellation and both deadlines before every `fsync`. A stop leaves
+   queued files unsynchronized. The host waits for calls already in progress before cleanup,
+   so a slow file system can still delay the return. The
    effective limit is the command's `timeout_s` or the script's deadline, whichever is first. The
    command's timeout yields a result with `timed_out: true` and `discarded_changes`; when the
    timeout hits while the changes are still being read, their number is unknown and
@@ -449,6 +458,37 @@ body, so a host-side edit cannot interleave with staging and its apply step. The
 
 ## Measured
 
+### Applying build outputs
+
+On the shared NixOS host below (ext4), two release binaries with LTO off alternated under
+bubblewrap, first `d961fc6`, then the change for #43. Each of five rounds used a fresh
+clone of ader at `c2fb984` per binary. Each ran
+`cargo test --offline -p ader-config -p ader-credentials` with four build jobs and an empty
+`target/`, then repeated it twice, adding a comment line to the config crate each time.
+The model was a local mock. The script timed the whole `tools.exec` call and the part from
+the shell's timestamp just after Cargo exited until the result arrived. All times are in
+milliseconds. The machine was also running other builds.
+
+| Interval | Runs per binary | Before median | Before max | After median | After max |
+|---|---:|---:|---:|---:|---:|
+| Fresh, whole call | 5 | 16,989 | 34,668 | 14,435 | 19,704 |
+| Fresh, after Cargo | 5 | 8,591 | 17,193 | 6,329 | 7,427 |
+| One line, whole call | 10 | 3,378 | 6,251 | 2,668.5 | 7,501 |
+| One line, after Cargo | 10 | 1,357.5 | 3,371 | 853.5 | 1,712 |
+
+During the part after Cargo, the median number of ext4 journal transactions fell from
+978 to 118 on fresh builds and from 361 to 41 on rebuilds. These are differences between
+samples of the file system's `/proc/fs/jbd2` counters taken every 5 ms, including activity
+from other processes.
+
+In a separate pair of runs, `strace -f -ttt -T -e trace=fsync` counted the same number
+of calls in each binary, 969 on a fresh build and 358 on a rebuild. Counting overlapping
+calls only once, time in `fsync` fell from 13.51 to 6.01 seconds on the fresh build and
+rose from 1.95 to 2.59 seconds on the rebuild. Fewer transactions do not guarantee a
+faster call when the disk is busy.
+
+### Overlay teardown
+
 On the NixOS host below, a release build (LTO off) ran `sh -c 'date +%s%3N'` under bubblewrap.
 The benchmark alternated between `e321317` and the change for #40, 20 calls per build and
 size, after a warm-up call. Before each timed call a separate process buffered the indicated
@@ -470,6 +510,8 @@ separate writer started 750 ms into each call. The times include the one-second 
 
 At 1,024 MiB the time from the program's timestamp to the answer fell from a median of
 4,003.5 ms to 7 ms (maximum 28 ms after the change). Disk contention can still delay startup.
+
+### Other costs
 
 On the host below (small fixtures, so these are overheads, not build benchmarks; the host was
 loaded by other work, so expect noise of a factor of two), debug test
