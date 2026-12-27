@@ -2,8 +2,10 @@
 //! the index from a list of entries. All of it happens together with the project's files or not at all: every lock is held
 //! before the first file changes, and the references move after the last one.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File, FileTimes, Metadata, OpenOptions};
 use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,7 +18,7 @@ use super::look::{merged, Head, Plan, RefChange, References, ROOTS, STATE};
 use super::process::{Alive, Ask, Git, Input, Sees, Transaction};
 use super::repo::Repository;
 use super::{Halt, Refusal, Staged};
-use crate::stage::{self, untouched, Before};
+use crate::stage::{self, untouched, Before, Change, Kind};
 
 /// How long another process may still hold a lock: `git status` has the one of the index for a moment.
 const PATIENCE: Duration = Duration::from_secs(1);
@@ -65,8 +67,10 @@ struct Part {
 /// A new index, and the user's one that it was made from.
 struct Index {
     new: PathBuf,
-    /// What is different in it.
+    /// What is different in it. Nothing, if the program only wrote files again that are in it.
     difference: Difference,
+    /// The files in it that this call puts into the project.
+    files: BTreeSet<Vec<u8>>,
     old: Option<(Vec<u8>, Metadata)>,
     /// All its entries, for the case that the user's index changes on the way.
     after: Entries,
@@ -74,10 +78,23 @@ struct Index {
 }
 
 impl Index {
-    /// `None` if the program changed no entry.
-    fn new(snapshot: Snapshot, after: Entries) -> Option<Self> {
-        let difference = index::difference(&snapshot.entries, &after)?;
-        Some(Self { new: snapshot.file, difference, old: snapshot.live, after, placed: false })
+    /// `None` if the program changed no entry and none of the files.
+    fn new(snapshot: Snapshot, after: Entries, files: BTreeSet<Vec<u8>>) -> Option<Self> {
+        let difference = index::difference(&snapshot.entries, &after);
+        let needed = difference.is_some() || !files.is_empty();
+        let difference = difference.unwrap_or_default();
+        needed.then_some(Self {
+            new: snapshot.file,
+            difference,
+            files,
+            old: snapshot.live,
+            after,
+            placed: false,
+        })
+    }
+
+    fn differs(&self) -> bool {
+        !self.difference.text.is_empty()
     }
 
     /// Whether the file at `live` is still the one it was made from.
@@ -109,15 +126,25 @@ impl Staged {
 
 impl Take<'_> {
     /// Stores the objects and takes every lock. After an error nothing changed but for objects that nothing refers to.
-    pub fn lock(&mut self) -> Result<(), Halt> {
+    /// `changes`: what the call does in the project.
+    pub fn lock(&mut self, changes: &[Change]) -> Result<(), Halt> {
+        let repos = &self.staged.repos;
         for part in &mut self.parts {
-            part.index = part.plan.index.take().and_then(|(snapshot, after)| Index::new(snapshot, after));
+            let Some((snapshot, after)) = part.plan.index.take() else { continue };
+            let place = repos.files(&repos.all[part.plan.repo]);
+            let written =
+                changes.iter().filter(|change| matches!(change.kind, Kind::File | Kind::Symlink(_)));
+            let below = written.filter_map(|change| change.path.strip_prefix(place.as_ref()?).ok());
+            let files = below.map(|path| path.as_os_str().as_bytes().to_vec());
+            let files = files.filter(|path| after.contains_key(path)).collect();
+            part.index = Index::new(snapshot, after, files);
         }
         for part in &self.parts {
             // The next steps wait for the slowest of these only.
             thread::scope(|scope| {
                 let pack = (!part.plan.objects.is_empty()).then(|| scope.spawn(|| self.pack(&part.plan)));
-                let index = part.index.as_ref().map(|index| scope.spawn(|| self.update(&part.plan, index)));
+                let index = part.index.as_ref().filter(|index| index.differs());
+                let index = index.map(|index| scope.spawn(|| self.update(&part.plan, index)));
                 let filtered = scope.spawn(|| self.filtered(part));
                 let known = self.known(part, Sees::Changed);
                 index.map_or(Ok(()), |index| index.join().map_err(|_| Halt::broken())?)?;
@@ -156,7 +183,8 @@ impl Take<'_> {
     /// How many things change: each reference, `HEAD` and the index.
     pub fn count(&self) -> usize {
         let one = |part: &Part| {
-            part.plan.refs.len() + usize::from(part.plan.head.is_some()) + usize::from(part.index.is_some())
+            let index = part.index.as_ref().is_some_and(Index::differs);
+            part.plan.refs.len() + usize::from(part.plan.head.is_some()) + usize::from(index)
         };
         self.parts.iter().map(one).sum()
     }
@@ -267,10 +295,7 @@ impl Take<'_> {
     /// Whether a filter should have changed something that the program stored as it was.
     fn filtered(&self, part: &Part) -> Result<(), Halt> {
         let (repo, project) = (self.repo(&part.plan), &self.staged.repos.project);
-        // A submodule is mostly in the folder that it is named after.
-        let own = repo.own.strip_prefix(&self.staged.repos.top).unwrap_or(&repo.own);
-        let name = own.iter().skip_while(|part| *part != "modules").skip(1).collect::<PathBuf>();
-        let place = if part.plan.repo == 0 { project.clone() } else { project.join(name) };
+        let place = self.staged.repos.files(repo).unwrap_or_else(|| project.clone());
         let index = part.index.as_ref().map(|index| &index.difference);
         filters::check(&self.git, repo, project, &place, &part.plan, index)
     }
@@ -307,8 +332,8 @@ impl Take<'_> {
         let lock = Lock::take(own.join("index.lock"), &self.git)?;
         if let Some(index) = self.parts[i].index.take_if(|index| !index.is_from(&own.join("index"))) {
             let snapshot = Snapshot::take(&self.git, &repo, &format!("again-{i}"))?;
-            let index = Index::new(snapshot, index.after);
-            if let Some(index) = &index {
+            let index = Index::new(snapshot, index.after, index.files);
+            if let Some(index) = index.as_ref().filter(|index| index.differs()) {
                 self.update(&self.parts[i].plan, index)?;
             }
             self.parts[i].index = index;
@@ -379,16 +404,19 @@ impl Take<'_> {
     }
 
     /// Writes the new indexes into their locks. The files of the project are in place now, so Git can note which of them are
-    /// what the new entries say. Without that some of its commands refuse to work, such as `git merge --abort`.
+    /// what the entries say. Without that some of its commands refuse to work, such as `git merge --abort`, or take them for
+    /// changed ones, such as `git diff-index`. Files that the call only wrote again are other ones for Git, too.
     fn fill(&mut self) -> Result<(), String> {
         for part in &mut self.parts {
             let (Some(index), Some(lock)) = (&part.index, &mut part.lock) else { continue };
-            let paths = &index.difference.paths;
-            let all = paths.iter().filter(|b| **b == 0).count() > FEW_PATHS;
+            let staged = index.difference.paths.split(|b| *b == 0).filter(|path| !path.is_empty());
+            let paths: BTreeSet<&[u8]> = staged.chain(index.files.iter().map(Vec::as_slice)).collect();
+            let all = paths.len() > FEW_PATHS;
+            let paths: Vec<u8> = paths.into_iter().flat_map(|path| [path, b"\0"].concat()).collect();
             let (args, input): (&[&str], _) = if all {
                 (&["update-index", "-q", "--refresh"], Input::None)
             } else {
-                (&["add", "--refresh", "--pathspec-from-file=-", "--pathspec-file-nul"], Input::Text(paths))
+                (&["add", "--refresh", "--pathspec-from-file=-", "--pathspec-file-nul"], Input::Text(&paths))
             };
             let own = &self.staged.repos.all[part.plan.repo].own;
             let project = Some(self.staged.repos.project.as_path());

@@ -251,7 +251,7 @@ fn name_matches(pattern: &[u8], name: &[u8]) -> bool {
 }
 
 /// A value as Git reads it: quotes can be anywhere in it, and a comment ends it.
-fn unquoted(raw: &str) -> String {
+pub(super) fn unquoted(raw: &str) -> String {
     let (mut out, mut quoted, mut end) = (String::new(), false, 0);
     let mut chars = raw.trim().chars();
     while let Some(c) = chars.next() {

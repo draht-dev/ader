@@ -5,6 +5,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::look::{ROOTS, STATE};
+use super::settings::unquoted;
+use crate::gitconfig::assignments;
 use crate::outer_repository;
 use crate::paths::Sandbox;
 
@@ -152,6 +154,19 @@ impl Repositories {
             repo.kept = Some(kept);
         }
         Ok(())
+    }
+
+    /// Where the files of `repo` are. `None` for a submodule without any, or with some elsewhere.
+    pub fn files(&self, repo: &Repository) -> Option<PathBuf> {
+        if repo.own == self.all[0].own {
+            return Some(self.project.clone());
+        }
+        let read = |name| fs::read(repo.own.join(name)).unwrap_or_default();
+        let text = [read("config"), read("config.worktree")].concat();
+        let text = String::from_utf8_lossy(&text);
+        let named = assignments(&text).filter(|(section, key, _)| section == "core" && key == "worktree");
+        let dir = repo.own.join(unquoted(named.last()?.2)).canonicalize().ok()?;
+        dir.starts_with(&self.project).then_some(dir)
     }
 
     /// The repository that `path` below `top` belongs to, by its place in `all`, whether it is in a folder that repository

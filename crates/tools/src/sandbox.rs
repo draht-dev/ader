@@ -1187,7 +1187,7 @@ fn finish_staged(
     let looked = git.as_ref().map_or(Ok(None), |git| git.take(before, alive)).and_then(|found| {
         take = found;
         // Nothing gets into the repository of a call that is refused anyway.
-        take.as_mut().filter(|_| refused.is_empty()).map_or(Ok(()), git::Take::lock)
+        take.as_mut().filter(|_| refused.is_empty()).map_or(Ok(()), |take| take.lock(&changes))
     });
     match looked {
         Ok(()) => {}

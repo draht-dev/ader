@@ -302,3 +302,17 @@ fn an_index_in_two_files_is_read_as_one() {
         assert_eq!((repo.status(), repo.log()), (before, "three two first".into()));
     }
 }
+
+#[test]
+fn files_of_a_submodule_that_a_call_writes_again_do_not_look_changed() {
+    if cannot_run() {
+        return;
+    }
+    let repo = Repo::new(&[]);
+    let (lib, _origin) = with_submodule(&repo);
+    git(&lib, &["switch", "-qc", "side"]);
+    fs::write(lib.join("a.txt"), "side\n").unwrap();
+    git(&lib, &["commit", "-qam", "side"]);
+    repo.works("cd vendor/lib; git switch -q --detach HEAD~1; git switch -q side");
+    repo.works("cd vendor/lib; git diff-index --quiet HEAD");
+}

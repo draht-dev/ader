@@ -426,3 +426,25 @@ fn locks_that_a_killed_program_leaves_are_not_taken_over() {
     assert_eq!((code(&result), &result["applied_changes"]), (0, &json!(1)), "{result}");
     assert!(repo.listing() == before);
 }
+
+/// Git wrote them and noted that in the program's index. The user's says that they may have changed, until somebody looks.
+#[test]
+fn files_that_a_call_writes_again_do_not_look_changed() {
+    if cannot_run() {
+        return;
+    }
+    in_every_format(|repo| {
+        with_conflict(repo);
+        let there_and_back = "git switch -q other; git switch -q main";
+        let result = repo.works(there_and_back);
+        // The file. Nothing is different in the index.
+        assert_eq!(result["applied_changes"], 1, "{result}");
+        repo.works("git diff-index --quiet HEAD");
+        repo.works(&format!("{there_and_back}; echo n > n; git add n"));
+        repo.works("git diff-files --quiet; git commit -qm n");
+
+        repo.works("git checkout -q main~1; git merge -q --no-commit --no-ff main");
+        repo.works("git merge --abort");
+        assert_eq!((repo.log(), repo.status()), ("ours first".into(), String::new()));
+    });
+}
