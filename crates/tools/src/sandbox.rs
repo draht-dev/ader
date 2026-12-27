@@ -29,7 +29,9 @@ use ader_hooks::{Violation, ViolationKind};
 use ader_sandbox::{Backend, Handoff, Net, Os, Overlay, Spec, PROXY_ADDR, STATUS_FILE, SUPERVISE};
 use rustix::fs::{flock, FlockOperation};
 
+use crate::bwrap_advice::BwrapAdvice;
 use crate::gitconfig::{self, GitPaths};
+use crate::offline::no_retries;
 use crate::paths::Sandbox;
 use crate::refusal;
 use crate::reopen;
@@ -70,6 +72,7 @@ pub struct SandboxRuntime {
     /// Absolute `PATH` entries outside the project, for the program's `PATH`.
     path_dirs: Vec<PathBuf>,
     pub toolchains: Toolchains,
+    advice: BwrapAdvice,
     /// `allow.net` lists hosts: programs get ader's proxy as their network.
     proxy: bool,
     /// Only a sandbox can hold a program to what `allow.net` says.
@@ -77,10 +80,23 @@ pub struct SandboxRuntime {
     scan_entries: usize,
     landlock_abi_cap: Option<u8>,
     landlock: OnceLock<Result<(), String>>,
-    bwrap: OnceLock<Result<PathBuf, String>>,
+    bwrap: OnceLock<Result<PathBuf, NoBwrap>>,
     /// Why `auto` took Landlock, once it did.
     fallback: OnceLock<String>,
     reclaimed: Once,
+}
+
+/// Why bubblewrap cannot be used, and what the user can do if that is about where it is.
+#[derive(Debug, Clone)]
+struct NoBwrap {
+    why: String,
+    advice: Option<String>,
+}
+
+impl From<String> for NoBwrap {
+    fn from(why: String) -> Self {
+        Self { why, advice: None }
+    }
 }
 
 /// Whether `name` is one that [`SandboxRuntime::call_dir`] generates: `call-<pid>-<n>-<nanos>`.
@@ -90,7 +106,7 @@ fn is_job_name(name: &OsStr) -> bool {
     parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn violation(message: String, hint: &str) -> Violation {
+fn violation(message: String, hint: impl Into<String>) -> Violation {
     Violation {
         kind: ViolationKind::Policy,
         rule: "sandbox".into(),
@@ -102,12 +118,14 @@ fn violation(message: String, hint: &str) -> Violation {
 }
 
 /// The answer when `allow.net` lists hosts and nothing here can hold a program to them.
-fn no_proxy(why: &str) -> Violation {
+fn no_proxy(why: &str, advice: Option<&str>) -> Violation {
+    let way = advice.unwrap_or("`[sandbox] backend = \"bwrap\"` or \"auto\" with bubblewrap installed");
     violation(
         format!("exec is refused: allow.net lists hosts, and programs cannot be held to them here ({why})"),
-        "A program may use the network only through ader's proxy, which needs the bubblewrap backend. Only the \
-         user can change this: `[sandbox] backend = \"bwrap\"` or \"auto\" with bubblewrap installed, or an \
-         empty `net` under [allow], which leaves programs without a network.",
+        format!(
+            "A program may use the network only through ader's proxy, which needs the bubblewrap backend. Only the \
+             user can change this: {way}, or an empty `net` under [allow], which leaves programs without a network."
+        ),
     )
 }
 
@@ -184,6 +202,7 @@ impl SandboxRuntime {
             project_root,
             path_dirs,
             toolchains: Toolchains::default(),
+            advice: BwrapAdvice::default(),
             proxy: false,
             net_limited: false,
             scan_entries: gitconfig::SCAN_ENTRIES,
@@ -207,6 +226,12 @@ impl SandboxRuntime {
     #[must_use]
     pub fn with_toolchains(mut self, toolchains: Toolchains) -> Self {
         self.toolchains = toolchains;
+        self
+    }
+
+    #[must_use]
+    pub fn with_advice(mut self, advice: BwrapAdvice) -> Self {
+        self.advice = advice;
         self
     }
 
@@ -274,6 +299,11 @@ impl SandboxRuntime {
         self.fallback.get().map(String::as_str)
     }
 
+    /// Whether programs of `exec` have the network that `allow.net` gives them, in a sandbox.
+    pub fn has_proxy(&self) -> bool {
+        self.proxy
+    }
+
     /// Whether `allow.net` says something about programs that only a sandbox can hold them to.
     pub fn is_net_limited(&self) -> bool {
         self.net_limited
@@ -283,14 +313,20 @@ impl SandboxRuntime {
         self.landlock.get_or_init(|| ader_sandbox::detect_landlock(&self.helper)).clone()
     }
 
-    fn bwrap_ready(&self) -> Result<PathBuf, String> {
+    fn bwrap_ready(&self) -> Result<PathBuf, NoBwrap> {
         self.bwrap
             .get_or_init(|| {
-                let path = ader_sandbox::find_bwrap(self.bwrap_path.as_deref(), &self.project_root)?;
+                let configured = self.bwrap_path.as_deref();
+                let path = ader_sandbox::find_bwrap(configured, &self.project_root).map_err(|why| {
+                    NoBwrap { why, advice: Some(self.advice.text(configured, &self.project_root)) }
+                })?;
                 ensure_stage_root(&self.stage_root)
                     .map(drop)
                     .map_err(|e| format!("cannot use {} for staging: {e}", self.stage_root.display()))?;
-                ader_sandbox::detect_bwrap(&self.helper, &path, &self.stage_root)?;
+                ader_sandbox::detect_bwrap(&self.helper, &path, &self.stage_root).map_err(|why| NoBwrap {
+                    why,
+                    advice: self.advice.instead(configured, &path, &self.project_root),
+                })?;
                 Ok(path)
             })
             .clone()
@@ -328,35 +364,44 @@ impl SandboxRuntime {
             return if self.net_limited { Err(no_net_limit()) } else { Ok(None) };
         };
         let mut reasons = Vec::new();
+        let mut advice = None;
         if matches!(want, Want::Auto | Want::Bwrap) {
-            match self.staging_fits(sb).and_then(|()| self.bwrap_ready()) {
+            match self.staging_fits(sb).map_err(NoBwrap::from).and_then(|()| self.bwrap_ready()) {
                 Ok(path) => {
                     return Ok(Some(Chosen { backend: Backend::Bwrap, bwrap: Some(path), fallback: None }))
                 }
-                Err(e) => reasons.push(e),
+                Err(e) => {
+                    reasons.push(e.why);
+                    advice = e.advice;
+                }
             }
         }
         if self.proxy {
             if want != Want::Bwrap {
                 reasons.push("the native backend (Landlock) cannot limit the hosts of a connection".into());
             }
-            return Err(no_proxy(&reasons.join("; ")));
+            return Err(no_proxy(&reasons.join("; "), advice.as_deref()));
         }
         if matches!(want, Want::Auto | Want::Landlock) {
             match self.landlock_ready() {
                 Ok(()) => {
                     // bubblewrap's own message can have several lines.
+                    reasons.extend(advice);
                     let fallback = (want == Want::Auto).then(|| reasons.join("; ").replace('\n', " "));
                     return Ok(Some(Chosen { backend: Backend::Landlock, bwrap: None, fallback }));
                 }
                 Err(e) => reasons.push(e),
             }
         }
+        let first = advice.map_or(String::new(), |advice| format!("{advice}. Otherwise "));
         Err(violation(
             format!("exec is refused: no OS sandbox can be used here ({})", reasons.join("; ")),
-            "Programs run only inside an OS sandbox: bubblewrap with user namespaces, or Linux 6.2 or newer with \
-             Landlock. Only the user can change this: `[sandbox] backend = \"off\"` in ader.toml runs programs \
-             without confinement.",
+            format!(
+                "Programs run only inside an OS sandbox: bubblewrap with user namespaces, or Linux 6.2 or newer with \
+                 Landlock. Only the user can change this: {first}`backend = \"off\"` under [sandbox] in {} runs \
+                 programs without confinement.",
+                self.advice.file
+            ),
         ))
     }
 
@@ -484,7 +529,7 @@ impl SandboxRuntime {
             argv0: run.argv0.to_owned(),
             args: run.args.to_vec(),
             cwd: Os::new(run.cwd),
-            env: self.environment(&scratch, run.env),
+            env: self.environment(&scratch, run),
             read: self.toolchains.read(sb).iter().map(Os::new).collect(),
             links: self.toolchains.links().iter().map(|(link, to)| (Os::new(link), Os::new(to))).collect(),
             write: Vec::new(),
@@ -587,7 +632,7 @@ impl SandboxRuntime {
         Ok(job)
     }
 
-    fn environment(&self, scratch: &Path, extra: &[(String, String)]) -> Vec<(Os, Os)> {
+    fn environment(&self, scratch: &Path, run: &Run<'_>) -> Vec<(Os, Os)> {
         let mut vars: Vec<(OsString, OsString)> = Vec::new();
         if let Ok(path) = env::join_paths(&self.path_dirs) {
             vars.push(("PATH".into(), path));
@@ -602,8 +647,15 @@ impl SandboxRuntime {
             }
         }
         // Later ones win where the environment is set.
-        vars.extend(self.toolchains.env().iter().map(|(name, value)| (name.into(), value.into())));
-        vars.extend(extra.iter().map(|(name, value)| (name.into(), value.into())));
+        let given = || self.toolchains.env().iter().chain(run.env);
+        if !(self.proxy && run.proxy) {
+            // They take the names in either case.
+            let own = |name: &str| given().any(|(given, _)| given.eq_ignore_ascii_case(name));
+            vars.extend(
+                no_retries().into_iter().filter(|name| !own(name)).map(|name| (name.into(), "0".into())),
+            );
+        }
+        vars.extend(given().map(|(name, value)| (name.into(), value.into())));
         vars.iter().map(|(k, v)| (Os::new(k), Os::new(v))).collect()
     }
 }

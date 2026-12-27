@@ -312,6 +312,69 @@ fn a_network_error_names_provider_address_variable_and_proxy_and_nothing_secret(
     assert_names(&e, &["proxy", "127.0.0.1:2", "http://127.0.0.1:1"]);
 }
 
+/// The provider's own words stay, without the part of the address that may be a credential.
+#[test]
+fn an_error_of_the_provider_names_the_variable_the_attempts_or_the_option_to_look_at() {
+    let run = |auth: &str, base: &str, model: &str, status: u16, kind: &str, text: &str, times: usize| {
+        let body =
+            json!({"error": {"type": kind, "message": format!("{text} (POST /{PATH_SECRET}/v1/x, {KEY})")}});
+        let reply = (status, "content-type: application/json\r\nretry-after: 0", body.to_string());
+        let url = format!("{}/{PATH_SECRET}", mock(vec![reply; times]));
+        let dir = tempfile::tempdir().unwrap();
+        let out = ader(&dir, &[(auth, KEY), (base, &url)], &["--mode", "json", "-p", "t", "--model", model]);
+        assert_eq!(out.status.code(), Some(1));
+        let all = written(dir.path(), &out);
+        assert!(!all.contains(KEY) && !all.contains(PATH_SECRET), "{all}");
+        let error = events(&out, "error")[0]["message"].as_str().unwrap().to_owned();
+        assert_names(&error, &[text]);
+        assert!(!error.contains('\n'), "{error}");
+        error
+    };
+    for (auth, base, model) in [
+        ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "anthropic/claude-x-9"),
+        ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "anthropic/claude-x-9"),
+        ("OPENAI_API_KEY", "OPENAI_BASE_URL", "openai/claude-x-9"),
+        ("OPENROUTER_API_KEY", "OPENROUTER_BASE_URL", "openrouter/claude-x-9"),
+        ("OPENAI_COMPAT_API_KEY", "OPENAI_COMPAT_BASE_URL", "openai-compat/claude-x-9"),
+    ] {
+        let run = |status, kind, text, times| run(auth, base, model, status, kind, text, times);
+        assert_names(&run(401, "authentication_error", "invalid key", 1), &[auth]);
+        let busy = run(429, "rate_limit_error", "You exceeded your current quota", 3);
+        assert_names(&busy, &["429", "3 attempts"]);
+        let unknown = run(404, "not_found_error", "model: claude-x-9 not found", 1);
+        assert_names(&unknown, &["404", "`--model`"]);
+        assert!(!run(404, "not_found_error", "no such page", 1).contains("--model"));
+    }
+}
+
+#[test]
+fn a_provider_ader_does_not_know_is_named_once_with_the_ones_there_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = ader(&dir, &[("ANTHROPIC_API_KEY", KEY)], &["-p", "t", "--model", "google/gemini"]);
+    let error = stderr(&out);
+    let first = error.lines().next().unwrap();
+    assert_names(first, &["`google`", "anthropic", "openrouter"]);
+    assert_eq!(first.matches("google/gemini").count(), 1, "{first}");
+}
+
+#[test]
+fn a_project_that_cannot_be_written_to_is_one_warning_that_names_the_folder() {
+    for args in [&["-p", "t"][..], &["-p", "t", "--no-session"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        fs::set_permissions(&project, fs::Permissions::from_mode(0o555)).unwrap();
+        let url = mock(vec![answer(&["return 1"]), answer(&[])]);
+        let env = [("ANTHROPIC_API_KEY", KEY), ("ANTHROPIC_BASE_URL", url.as_str())];
+        let out = ader(&dir, &env, &[args, &["-C", "project"]].concat());
+        assert!(out.status.success(), "{}", stderr(&out));
+        let said = stderr(&out);
+        let lines: Vec<&str> = said.lines().filter(|l| l.contains("Permission denied")).collect();
+        assert_eq!(lines.len(), 1, "{args:?}: {said}");
+        assert_names(lines[0], &[".ader"]);
+    }
+}
+
 #[test]
 fn a_long_wait_for_another_attempt_is_said_with_its_reason_and_numbers() {
     let dir = tempfile::tempdir().unwrap();

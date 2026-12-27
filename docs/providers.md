@@ -5,10 +5,31 @@ See [models and environment variables](../README.md#providers) for setup,
 for the output format. This guide describes what ader sends, accepts and
 counts. The price tables describe the estimates in this checkout.
 
-[Proxies](#proxies) · [Request mapping](#request-mapping) · [Caching](#prompt-caching) ·
-[Token counts](#token-counts) · [Cost](#cost-in-usd) ·
+[Claude models](#claude-models) · [Proxies](#proxies) · [Request mapping](#request-mapping) ·
+[Caching](#prompt-caching) · [Token counts](#token-counts) · [Cost](#cost-in-usd) ·
 [Failures and retries](#streams-failures-and-retries) ·
 [Tool calls](#when-tools-run) · [Replay](#replay-and-opaque-content)
+
+## Claude models
+
+Use the ID after `anthropic/`, for example `--model anthropic/claude-opus-5-6`.
+Prices are in US dollars per million tokens, as of December 2026.
+
+| Model | Input | Output | Cache read | Notes |
+| --- | --- | --- | --- | --- |
+| `claude-haiku-5-5` | 0.10 | 0.50 | 0.01 | The default. With a prompt over 100,000 tokens everything costs five times as much. |
+| `claude-sonnet-5-6` | 2 | 10 | 0.10 | |
+| `claude-opus-5-6` | 4 | 20 | 0.20 | Requires 30-day data retention. |
+| `claude-fable-5-2` | 8 | 40 | 0.20 | Requires 30-day data retention. |
+
+If your account has zero data retention, the API answers the last two with
+HTTP 400 unless Anthropic has approved them for you. `claude-opus-5-5` works
+there and costs the same as Opus 5.6.
+
+These models think before they answer. Thinking is billed as output and counts
+toward `model.max_tokens`. If an answer is cut off at that limit, raise it (up
+to 128000) or use a lower `--effort`. Without `--effort` the API chooses
+`medium`, for Fable 5.2 `high`.
 
 ## Proxies
 
@@ -41,7 +62,7 @@ Each advertises one tool, `codemode`, whose only argument is a string `code`.
 | `openrouter` | `/chat/completions` | `max_tokens` | `reasoning.effort`, with `max` mapped to `xhigh` |
 | `openai-compat` | `/chat/completions` | `max_tokens` | Omitted |
 
-[Messages](../crates/llm/src/anthropic.rs) uses `anthropic-version: 2026-10-21`
+[Messages](https://github.com/draht-dev/ader/blob/main/crates/llm/src/anthropic.rs) uses `anthropic-version: 2026-10-21`
 and `x-api-key` or bearer authentication. The tool has an `input_schema`.
 Only the default Anthropic endpoint gets `eager_input_streaming: true`.
 There is no explicit thinking, sampling or tool choice setting. Assistant
@@ -49,7 +70,7 @@ messages carry content blocks. Adjacent user text and tool results share a
 user message. Each result references its `tool_use_id` and only failures set
 `is_error`.
 
-[Chat Completions](../crates/llm/src/openai.rs) sends a bearer token when
+[Chat Completions](https://github.com/draht-dev/ader/blob/main/crates/llm/src/openai.rs) sends a bearer token when
 configured, `stream_options.include_usage` and a function tool with
 `parameters`. The two system blocks form one message separated by a blank
 line. A textless assistant tool call has `content: null`. Each result gets
@@ -66,7 +87,7 @@ handover format and exceptions.
 
 ## Prompt caching
 
-The [prefix](../crates/core/src/prompt.rs) consists of the tool definition
+The [prefix](https://github.com/draht-dev/ader/blob/main/crates/core/src/prompt.rs) consists of the tool definition
 (including the optional hint), the system instructions with the catalog's
 TypeScript declarations, and the project's configuration section. Its
 SHA-256 is logged as `prefix_hash`. It stays fixed for a task. New history
@@ -83,7 +104,7 @@ delimiter. Actual reuse depends on the server and model.
 
 ## Accounting
 
-The [agent](../crates/core/src/agent.rs) books each response and each billed
+The [agent](https://github.com/draht-dev/ader/blob/main/crates/core/src/agent.rs) books each response and each billed
 failed attempt, including retries, separately. In a session, look for
 `assistant` and `failed_call` records. A counter omitted by any contributing
 call is unknown in the total. JSON uses `null` for unknown and preserves an
@@ -125,7 +146,7 @@ reasoning beside the completion. If prompt, completion and
 is completion plus reasoning. For any other gap, as with Gemini, the output count
 is unknown. Input and cache counts stay as reported, and the budget uses the total.
 
-The [token budget](../crates/llm/src/lib.rs) uses the larger of the reported
+The [token budget](https://github.com/draht-dev/ader/blob/main/crates/llm/src/lib.rs) uses the larger of the reported
 total and the sum of known parts. Without a total it needs both input and
 output. After a successful response the agent checks the remaining budget,
 including any earlier billed attempts. If usage is unknown or the budget
@@ -160,14 +181,16 @@ reported charge exist, the larger wins. Either can stand alone. If any
 billed call has neither, task `cost_usd` is null and `cost_unknown_calls`
 counts the gaps.
 
-The [Messages table](../crates/llm/src/lib.rs) covers the exact
-`claude-haiku-5-5`, `claude-sonnet-5-5` and `claude-opus-5-5` IDs, including
-on a custom endpoint. Haiku's tier above 100,000 prompt tokens applies to
-the entire call. Reads and writes count toward that threshold. Five-minute
-writes cost 1.25 times input, one-hour or unspecified writes twice input.
+The [Messages table](https://github.com/draht-dev/ader/blob/main/crates/llm/src/lib.rs) covers the exact
+IDs of the [current Claude models](#claude-models) and of `claude-haiku-4-5`,
+`claude-sonnet-5-5`, `claude-sonnet-5`, `claude-sonnet-4-6`, `claude-opus-5-5`,
+`claude-opus-5`, `claude-opus-4-8`, `claude-opus-4-7`, `claude-opus-4-6`,
+`claude-fable-5-1` and `claude-fable-5`, including on a custom endpoint.
+The tier of Haiku 5.5 above 100,000 prompt tokens applies to the entire call.
+Reads and writes count toward that threshold. Five-minute writes cost 1.25 times input, one-hour or unspecified writes twice input.
 Omitted cache counters contribute zero to this estimate.
 
-The [OpenAI table](../crates/llm/src/openai.rs) applies only to the default
+The [OpenAI table](https://github.com/draht-dev/ader/blob/main/crates/llm/src/openai.rs) applies only to the default
 OpenAI endpoint and its listed aliases and snapshots of GPT-4o, 4o mini,
 4.1, 4.1 mini and 4.1 nano. Cache writes cost the uncached input rate.
 With no cache count the whole prompt is priced as uncached. Both tables
@@ -187,7 +210,7 @@ for either.
 
 ## Streams, failures and retries
 
-[Transport](../crates/llm/src/http.rs) follows no redirects. Timeouts are
+[Transport](https://github.com/draht-dev/ader/blob/main/crates/llm/src/http.rs) follows no redirects. Timeouts are
 10 seconds for connection, 120 seconds for uploading the body and 60 seconds
 per read. Cancellation stops waiting for the worker. A worker blocked in
 I/O may keep its connection and request in memory until the operation ends
@@ -195,7 +218,7 @@ or times out.
 
 ### What counts as a clean end
 
-[SSE](../crates/llm/src/sse.rs) accepts CR, LF and CRLF. Each line must be
+[SSE](https://github.com/draht-dev/ader/blob/main/crates/llm/src/sse.rs) accepts CR, LF and CRLF. Each line must be
 UTF-8. A single line or an event's data over 16 MiB fails. A bare `data`
 line supplies an empty data field. Except for Chat Completions' `[DONE]`
 marker, an event payload must be one strict JSON object. Duplicate members,
@@ -225,6 +248,12 @@ valid usage, then rejects the turn. Malformed input or an unclean end
 overrides any such bill.
 
 ### HTTP errors
+
+| Status | What to check |
+| --- | --- |
+| 401 | Check the [credential for the selected provider](../README.md#providers). For Anthropic, a configured `ANTHROPIC_API_KEY` takes precedence over `ANTHROPIC_AUTH_TOKEN`. |
+| 404 | Check the model ID in `--model` or `model.use` and the provider's base URL. |
+| 429 | Wait before starting another task. ader may already have tried the request three times. See [retry decisions](#retry-decisions). |
 
 At most 64 KiB of an HTTP error body is read for classification. If it is
 too large or cannot be read completely, only the status is used and the bill
@@ -268,7 +297,7 @@ ambiguous. A completion ID must be a string and cannot change. Content-free
 annotation chunks with an empty ID, as sent by Azure, are exempt. A chunk
 with content and an empty ID still establishes an identity.
 
-[Assembly](../crates/llm/src/assemble.rs) preserves the order of first
+[Assembly](https://github.com/draht-dev/ader/blob/main/crates/llm/src/assemble.rs) preserves the order of first
 fragments and appends argument strings with their whitespace. An object
 argument is serialized. A supplied tool type must be `function`.
 
@@ -323,6 +352,11 @@ and opaque content is replayed as parsed JSON values. Key order and escape
 spelling can change. Numbers outside the integer representation can lose
 precision when parsed as a 64-bit float. For example,
 `18446744073709551617` becomes `1.8446744073709552e+19`.
+
+Claude models since 5.5 can refuse a request with HTTP 400 if anything before
+a thinking block has changed. ader therefore reads `AGENTS.md`, skills and
+`ader.toml` once per session and only appends to the history. It may drop the
+thinking of the last answer, which is allowed, if that answer was cut off.
 
 - Messages leaves blank text blocks out, because the API refuses them even
   beside a tool call of its own answer. An answer of blank text alone is not

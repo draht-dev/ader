@@ -96,7 +96,7 @@ impl Toolchains {
         sb.read_roots().iter().chain(&self.path_dirs).chain(&self.read).filter(unmoved).cloned().collect()
     }
 
-    fn shows(&self, sb: &Sandbox, path: &Path) -> bool {
+    pub(crate) fn shows(&self, sb: &Sandbox, path: &Path) -> bool {
         self.read(sb).iter().any(|dir| path.starts_with(dir))
             || SYSTEM_READ.iter().any(|dir| path.starts_with(dir))
     }
@@ -121,6 +121,15 @@ impl Toolchains {
     /// in its first line, or a link on the way to one of them.
     pub fn out_of_reach(&self, sb: &Sandbox, backend: Option<Backend>, program: &Path) -> Option<String> {
         let (backend, real) = (backend?, program.canonicalize().ok()?);
+        // Node looks for what a package needs in every such folder above it, so the outermost one is the one to list.
+        let modules = real.ancestors().filter(|dir| dir.ends_with("node_modules")).last();
+        if let Some(dir) = modules.filter(|dir| !self.shows(sb, dir) && !self.shows(sb, &real)) {
+            return Some(format!(
+                "it needs {}, which programs cannot see. Only the user can change this: list that folder, which also \
+                 holds the packages it needs, under `sandbox.read` in the global ader.toml (docs/sandbox.md)",
+                dir.display()
+            ));
+        }
         let hidden = self.hidden(sb, backend, program).or_else(|| {
             let interpreter = interpreter(&real).filter(|path| path.is_absolute() && path.exists())?;
             self.hidden(sb, backend, &interpreter)

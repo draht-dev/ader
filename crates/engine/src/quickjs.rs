@@ -22,6 +22,7 @@ use rquickjs::{
 use serde_json::{json, Map, Value};
 
 use crate::bound::{self, ERROR_FLOOR};
+use crate::names;
 use crate::output::{Collected, Sink};
 use crate::source;
 use crate::{CallContext, Engine, ErrorKind, Host, Limits, Outcome, ScriptError, Store, Truncation};
@@ -303,6 +304,11 @@ impl Engine for QuickJs {
                 if let (None, Some(new_store)) = (&error, done.store) {
                     *store = new_store;
                 }
+                let own = parsed.timeout.filter(|own| *own < limits.time);
+                let error = match (error, own) {
+                    (Some(e), Some(own)) if e.kind == ErrorKind::Timeout => Some(e.of_own_limit(own)),
+                    (error, _) => error,
+                };
                 outcome(start, done.output, error)
             }
             Err(message) => outcome(start, Collected::empty(), Some(ScriptError::engine(message))),
@@ -765,6 +771,13 @@ impl ScriptError {
     fn engine(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Thrown, "EngineError", message)
     }
+
+    /// A timeout by the limit that the script set itself, in place of the one of its caller.
+    fn of_own_limit(mut self, limit: Duration) -> Self {
+        let limit = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
+        self.fields.extend([("rule".into(), "timeout_ms".into()), ("limit".into(), limit.into())]);
+        self
+    }
 }
 
 struct Job {
@@ -1038,7 +1051,7 @@ fn run_script(job: &Job, shared: &Rc<Shared>) -> Result<(), ScriptError> {
         // These are how a failure without a reason looks: a pending main promise, or a script or
         // job that threw `null` (the driver's wording, or the prelude's for the main promise).
         Err(e) if shared.memory_exhausted.get() && is_reasonless(&e.message) => Err(memory_error()),
-        result => result,
+        result => result.map_err(|e| names::explain(e, &job.code, &functions)),
     }
 }
 

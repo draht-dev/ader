@@ -45,7 +45,7 @@ the key. The `_kb` limits use KiB (1,024 bytes), the `_mb` limits MiB (1,048,576
 | --- | --- | --- | --- | --- |
 | `model.use` | string | `"anthropic/claude-haiku-5-5"` | `"openai/gpt-4o"` | Provider and model ID separated by a slash, without whitespace. See [providers](../README.md#providers) for keys and endpoints. |
 | `model.effort` | string | unset | `"high"` | Requested reasoning effort. One of `low`, `medium`, `high`, `xhigh`, `max`. Omit for the provider default. |
-| `model.max_tokens` | integer | `32000` | `4096` | Maximum output tokens requested per model response, from 1 to 4,294,967,295. Provider and model limits still apply. |
+| `model.max_tokens` | integer | `32000` | `4096` | Maximum output tokens requested per model response, from 1 to 4,294,967,295. Thinking counts too. Provider and model limits still apply. |
 
 Anthropic receives the requested effort. For OpenAI reasoning models that support
 the setting, `xhigh` and `max` map to `high`. OpenRouter maps `max` to `xhigh`.
@@ -57,7 +57,7 @@ the setting, `xhigh` and `max` map to `high`. OpenRouter maps `max` to `xhigh`.
 | --- | --- | --- | --- | --- |
 | `allow.read` | array of strings | `["."]` | `["src", "README.md"]` | Files and directory trees that tools may read or list. |
 | `allow.write` | array of strings | `["."]` | `["src", "tests"]` | Files and directory trees tools may create, change, move or remove. Protected paths remain off limits. |
-| `allow.exec` | array of strings | `[]` | `["git", "rg"]` | Bare program names that `tools.exec` may start, without arguments. An empty list disables it. In the sandbox all of `.git/` is read-only. Git can show history and differences, but cannot stage, commit or merge. You commit the edits from the working tree. |
+| `allow.exec` | array of strings | `[]` | `["git", "rg"]` | Bare program names that `tools.exec` may start, without arguments. An empty list disables it. In the sandbox all of `.git/` is read-only. Git can show history and differences [when it can find the repository](sandbox.md#git-in-subfolders-and-linked-worktrees), but cannot stage, commit or merge. You commit the edits from the working tree. |
 | `allow.net` | array of strings | `[]` | `["docs.rs", "*.crates.io"]` | Hosts that `tools.net.fetch` and, through ader's proxy, programs may reach, on ports 443 and 80 or on the one named (`docs.rs:8443`). A project cannot open the network without the global file. See [network access](network.md). |
 
 Paths are relative to the project root. `.` covers the project. Entries name paths,
@@ -127,7 +127,7 @@ secrets and for servers that a project defines.
 | `sandbox.backend` | string | `"auto"` | `"bwrap"` | How to confine programs. `auto` tries bubblewrap then Landlock, and says why when it takes Landlock. `bwrap` or `landlock` requires that backend. `off` runs programs unconfined. |
 | `sandbox.bwrap_path` | string | unset | `"/usr/bin/bwrap"` | Global file only. Absolute path of the only bubblewrap executable to consider. By default ader checks fixed system locations and an optional build-time path. |
 | `sandbox.read` | array of paths | `[]` | `["~/.cargo/registry"]` | Global file only. Absolute or `~/` paths of directories and files that programs may also read and execute. An entry that does not exist is skipped. File tools do not see them. See [toolchains and package caches](sandbox.md#toolchains-and-package-caches-in-the-home-directory). |
-| `sandbox.env` | table of strings | `{}` | `{ CARGO_HOME = "~/.cargo" }` | Global file only. Fixed environment variables for programs, also with `backend = "off"`. A leading `~/` in a value is the home directory. Names of credentials and the variables the sandbox sets itself are refused. The values are not masked in logs and requests to the model, so they must not be secrets. |
+| `sandbox.env` | table of strings | `{}` | `{ CARGO_HOME = "~/.cargo" }` | Global file only. Fixed environment variables for programs, also with `backend = "off"`. A leading `~/` in a value is the home directory. Names of credentials and the variables the sandbox sets itself are refused. The values are not masked in logs and requests to the model, so they must not be secrets. Programs in a sandbox without a network also get `npm_config_fetch_retries=0` and `pnpm_config_fetch_retries=0`, so that npm and pnpm give up at once; an entry here or in the `env` of an MCP server wins. |
 
 An enforcing backend refuses `exec` if it cannot isolate the program. OS confinement
 is available only on Linux. See [sandbox requirements and limits](sandbox.md) before

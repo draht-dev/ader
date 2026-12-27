@@ -78,6 +78,7 @@ impl Server {
         let Connection::Stdio { program, launcher, state } = &self.connection else {
             return Err(Fail::protocol("it is no program"));
         };
+        let offline = |fail: Fail| if launcher.is_offline(program) { fail.without_network() } else { fail };
         let mut slot = state.lock().unwrap_or_else(PoisonError::into_inner);
         // It waited for its turn, and may be over by now. Then the server is not its business.
         limit.check()?;
@@ -87,7 +88,7 @@ impl Server {
             Some(server) => server,
             None => {
                 let setup = limit.at_most(Instant::now() + START_WAIT);
-                let server = Stdio::open(program, launcher, slot.legacy, setup)?;
+                let server = Stdio::open(program, launcher, slot.legacy, setup).map_err(offline)?;
                 slot.legacy = server.is_legacy();
                 server
             }
@@ -100,7 +101,7 @@ impl Server {
                 slot.cancelled = Some(Box::new(server));
                 return Err(Fail::Cancelled);
             }
-            result => result?,
+            result => result.map_err(offline)?,
         };
         slot.running = server.settle(limit.ctx)?.map(Box::new);
         Ok(result)

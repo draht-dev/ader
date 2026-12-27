@@ -539,11 +539,12 @@ fn http_errors_are_typed() {
             e
         })
         .collect();
-    assert_eq!(got[0], LlmError::Auth("bad key".into()));
-    assert_eq!(got[1], LlmError::Auth("no".into()));
+    assert!(matches!(&got[0], LlmError::Auth(m) if m.starts_with("bad key")));
+    assert!(matches!(&got[1], LlmError::Auth(m) if m.starts_with("no")));
     assert_eq!(got[2], LlmError::InvalidRequest("bad".into()));
     assert_eq!(got[3], LlmError::InvalidRequest("bad".into()));
-    assert!(matches!(&got[4], LlmError::Api { status: 404, message, .. } if message == "no such model"));
+    let said = "no such model; check `--model`, or `use` under [model] in ader.toml";
+    assert!(matches!(&got[4], LlmError::Api { status: 404, message, .. } if message == said));
     assert_eq!(got[5], LlmError::SpendLimitReached("quota".into()));
     assert_eq!(got[6], LlmError::SpendLimitReached("credits".into()));
     assert!(!format!("{:?}", got[0]).contains(KEY));
@@ -635,7 +636,8 @@ fn rate_limit_gives_up_after_two_retries() {
         .collect();
     let mock = Mock::start(replies);
     let r = run(&mock.client(), &request()).0;
-    assert_eq!(r, Err(LlmError::RateLimited { retry_after: Some(Duration::ZERO) }));
+    let message = "no (3 attempts)".to_owned();
+    assert_eq!(r, Err(LlmError::RateLimited { retry_after: Some(Duration::ZERO), message }));
     assert_eq!(mock.requests(), 3);
 }
 
@@ -1095,6 +1097,43 @@ fn credentials_echoed_by_the_server_are_redacted_from_every_error() {
     let client =
         OpenAi::new_without_proxy(OpenAiFlavor::OpenAi, "http://127.0.0.1:1/v1".into(), Some(spaced));
     assert!(!format!("{client:?}").contains("SECRET"));
+}
+
+#[test]
+fn the_path_of_the_address_is_redacted_and_ordinary_words_are_not() {
+    for (path, said, shown) in [
+        (
+            "/team42",
+            "Too busy on POST /team42/chat/completions",
+            "Too busy on POST [redacted]/chat/completions",
+        ),
+        ("/proxy/abcdefghijklmnopqrst/v1", "No route abcdefghijklmnopqrst", "No route [redacted]"),
+        ("/9f3a77c1/anthropic/", "anthropic does not know 9f3a77c1", "anthropic does not know [redacted]"),
+        ("/anthropic", "anthropic: no POST /anthropic/x", "anthropic: no POST [redacted]/x"),
+        ("/api/v1", "No route POST /api/v1/x", "No route POST /api/v1/x"),
+    ] {
+        let mock = Mock::start(vec![Reply::error(400, json!({"error": {"message": said}}))]);
+        let base = mock.url.trim_end_matches("/v1").to_owned() + path;
+        let client = OpenAi::new_without_proxy(OpenAiFlavor::Compatible, base, None);
+        let e = run(&client, &request()).0.unwrap_err();
+        assert_eq!(e, LlmError::InvalidRequest(shown.into()), "{path}");
+    }
+}
+
+/// Without a word about a model a 404 is about the address, and another `--model` is no help.
+#[test]
+fn only_a_404_about_a_model_names_the_option_that_chooses_it() {
+    for (model, said, advised) in [
+        ("gpt-x", "This model is not available", true),
+        ("gpt-x", "Requested Model not found", true),
+        ("gpt-x", "No endpoints found for a/gpt-x.", true),
+        ("gpt-x", "No endpoints found for gpt-x-mini", false),
+        ("m", "No endpoint matches your request: /v1/models", false),
+    ] {
+        let mock = Mock::start(vec![Reply::error(404, json!({"error": {"message": said}}))]);
+        let e = run(&mock.client(), &Request { model: model.into(), ..request() }).0.unwrap_err();
+        assert_eq!(e.to_string().contains("check `--model`"), advised, "{e}");
+    }
 }
 
 fn billed_overload() -> Reply {
@@ -1994,7 +2033,8 @@ fn a_plain_text_error_body_of_exactly_the_capture_limit_is_whole() {
 #[test]
 fn overload_and_rate_limit_diagnostics_keep_their_status() {
     assert_eq!(LlmError::Overloaded { status: 503 }.to_string(), "API overloaded (HTTP 503)");
-    assert!(LlmError::RateLimited { retry_after: None }.to_string().contains("HTTP 429"));
+    let limited = LlmError::RateLimited { retry_after: None, message: "slow down".into() };
+    assert!(limited.to_string().contains("HTTP 429"));
 }
 
 #[test]

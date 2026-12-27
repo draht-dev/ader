@@ -1,6 +1,8 @@
 //! What to tell the model when a program reported that something was refused. Only the program's error output says
 //! what it was, so a hint names a way out for the kind of path and action it reads there, line by line.
 
+use crate::offline::misses_network;
+
 /// Words, in lower case, that mean "the sandbox said no".
 const DENIAL_WORDS: [&str; 3] = ["permission denied", "operation not permitted", "read-only file system"];
 /// How words begin that say what was tried. The first such word of a line counts.
@@ -52,9 +54,11 @@ impl Refusals {
     }
 }
 
-/// Whether `line`, in lower case, says that something was refused.
+/// Whether `line`, in lower case, says that a change was refused. Go reports a socket it does not get as "not
+/// permitted", and git a `.git` it cannot read as "denied": `offline` and `outer_repository` speak of those.
 fn denied(line: &str) -> bool {
-    DENIAL_WORDS.iter().any(|word| line.contains(word))
+    let other = || misses_network(line) || line.starts_with("fatal: error opening '");
+    DENIAL_WORDS.iter().any(|word| line.contains(word)) && !other()
 }
 
 /// `native`: the program wrote in place, under Landlock.

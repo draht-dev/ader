@@ -100,6 +100,8 @@ pub struct TaskSpills {
     cleaned: AtomicBool,
     /// Why a request for the spill directory was refused, until a cleanup reports it.
     refused: Mutex<Option<String>>,
+    /// The user knows it already, see [`TaskSpills::refusal_is_told`].
+    told: AtomicBool,
     budget: SpillBudget,
 }
 
@@ -125,6 +127,7 @@ impl TaskSpills {
             dir: OnceLock::new(),
             cleaned: AtomicBool::new(false),
             refused: Mutex::new(None),
+            told: AtomicBool::new(false),
             budget: SpillBudget::new(DEFAULT_SPILL_BUDGET),
         }
     }
@@ -209,6 +212,11 @@ impl TaskSpills {
         found
     }
 
+    /// Whoever runs the task has said that `.ader` cannot be used: no cleanup says it again.
+    pub fn refusal_is_told(&self) {
+        self.told.store(true, Ordering::SeqCst);
+    }
+
     /// The project root descriptor held since the task began.
     pub(crate) fn root_fd(&self) -> Option<&OwnedFd> {
         self.root_fd.as_ref().ok()
@@ -287,6 +295,7 @@ impl TaskSpills {
     /// shortened.
     pub fn cleanup_with(&self, redact: &dyn Fn(&str) -> String) -> Vec<String> {
         let refused = self.refused.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+        let refused = refused.filter(|_| !self.told.load(Ordering::SeqCst));
         let mut problems: Vec<String> = refused.into_iter().map(|why| redact(&why)).collect();
         problems.extend(self.remove_all(redact));
         problems

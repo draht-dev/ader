@@ -94,6 +94,7 @@ pub const PROTOCOL_WORDS: &[&str] = &[
     "max_completion_tokens",
     "max_output_tokens",
     "model.max_tokens",
+    "model_context_window_exceeded",
     "namespace_import",
     "openai-responses-v1",
     "output_tokens_details",

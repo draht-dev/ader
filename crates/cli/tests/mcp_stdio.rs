@@ -784,3 +784,50 @@ fn wait_until(part: &str, there: bool) {
         thread::sleep(Duration::from_millis(20));
     }
 }
+
+/// `npx -y` cannot fetch a server in the sandbox: it ends with a failed lookup, or waits for longer than the call has.
+/// Both messages name the ways out; `allow.net`, which is for programs of `exec`, is none.
+#[test]
+fn a_server_that_misses_the_network_is_told_the_two_ways_out() {
+    let lookup = "echo 'npm error request failed, reason: getaddrinfo EAI_AGAIN registry.npmjs.org' >&2";
+    let fetching = |h: &ToolHost, ms: u64| {
+        let cancel = AtomicBool::new(false);
+        let until = Instant::now() + Duration::from_millis(ms);
+        h.call("docs.do", json!({}), &CallContext::new(until, &cancel)).unwrap_err()
+    };
+    let ways = ["no network", "`sandbox.read`", "`sandbox = false`", "global ader.toml", "docs/mcp.md"];
+    each_backend(|backend| {
+        let f = Fixture::new();
+        let e = fetching(&docs(&f, backend, &format!("{lookup}; exit 1")), 60_000);
+        assert_eq!(kind(&e), "crashed", "{backend:?}: {e:?}");
+        assert!(e.message.contains("EAI_AGAIN"), "{backend:?}: {e:?}");
+        let slow = fetching(&docs(&f, backend, "sleep 600"), 1500);
+        assert_eq!(kind(&slow), "timeout", "{backend:?}: {slow:?}");
+        for e in [e, slow] {
+            for way in ways {
+                assert_eq!(e.message.matches(way).count(), 1, "{backend:?}: {way}: {}", e.message);
+            }
+            assert!(
+                !e.message.contains("[allow]") && !e.message.contains('\n'),
+                "{backend:?}: {}",
+                e.message
+            );
+        }
+        let other = fetching(&docs(&f, backend, "echo 'TypeError: x' >&2; exit 1"), 60_000);
+        assert!(!other.message.contains("network"), "{backend:?}: {other:?}");
+        // The start that would try the older protocol is one too many. That is not why it failed.
+        let once = "allow.exec = [\"sh\"]\nbudget.exec_max = 1\n";
+        fs::write(f.root().join("server.sh"), format!("{lookup}; exit 1")).unwrap();
+        let e = fetching(&with_config(&f, backend, once, "command = [\"sh\", \"server.sh\"]"), 60_000);
+        assert_eq!(kind(&e), "crashed", "{backend:?}: {e:?}");
+        for part in ["EAI_AGAIN", "may start 1 programs", "`sandbox = false`"] {
+            assert!(e.message.contains(part), "{backend:?}: no {part} in {}", e.message);
+        }
+    });
+    // Without a sandbox the network is the one of the user.
+    let f = Fixture::new();
+    for (script, ms) in [(format!("{lookup}; exit 1"), 60_000), ("sleep 600".to_owned(), 1500)] {
+        let e = fetching(&docs(&f, SandboxBackend::Off, &script), ms);
+        assert!(!e.message.contains("sandbox"), "{e:?}");
+    }
+}

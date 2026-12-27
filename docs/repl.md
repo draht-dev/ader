@@ -30,7 +30,7 @@ the other modes.
 | a line | is sent as a prompt |
 | `/new` | starts a fresh conversation |
 | `/help` | lists these commands |
-| `/exit`, Ctrl+D | ends ader with exit code 0 |
+| `/exit`, `/quit`, Ctrl+D | ends ader with exit code 0 |
 | `<<END` | starts a prompt of several lines; a line with only `END` sends it |
 | Ctrl+C | stops the running task; on an idle prompt it discards what was typed |
 

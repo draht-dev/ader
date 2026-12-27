@@ -442,6 +442,20 @@ fn endless_script_fails_naming_the_budget_and_the_loop_continues() {
     assert!(run.events.iter().any(|e| matches!(e, Event::ScriptFinished { ok: false, .. })));
 }
 
+/// The limit it set itself is the one to raise; the budget says how far.
+#[test]
+fn a_script_that_ran_out_of_its_own_time_is_told_about_that_limit() {
+    let mut h = Harness::new();
+    h.config.budget.script_s = 60;
+    let own = "// @options: {\"timeout_ms\": 100}\nwhile (true) {}";
+    let run = h.run(vec![ok(script("t1", own)), ok(done("gave up"))]);
+    let result = last_tool_results(&run.requests[1])[0].1.to_string();
+    for needle in ["\"rule\":\"timeout_ms\"", "\"limit\":100", "@options", "60 s"] {
+        assert!(result.contains(needle), "missing {needle}: {result}");
+    }
+    assert!(!result.contains("Split the work"), "{result}");
+}
+
 #[test]
 fn write_outside_the_allowed_paths_reaches_the_model_as_a_violation() {
     let mut h = Harness::new();
@@ -566,7 +580,7 @@ fn token_budget_stops_the_task_without_further_calls_or_scripts() {
     assert!(run.events.contains(&Event::BudgetExceeded { rule: "budget.tokens", used: 220, limit: 150 }));
     let text = &run.report.final_text;
     assert!(text.contains("budget of 150 tokens") && text.contains("after 2 turns"), "{text}");
-    assert!(text.contains("1 scripts ran"), "{text}");
+    assert!(text.contains("1 script ran"), "{text}");
 }
 
 #[test]
@@ -603,7 +617,23 @@ fn refusal_max_tokens_provider_error_and_cut_off_script() {
     let r = h.run(vec![ok(response("partial", vec![], StopReason::MaxTokens, usage(1, 1)))]);
     assert_eq!(r.report.exit, Exit::Error);
     assert_eq!(r.report.final_text, "partial");
-    assert!(r.report.error.unwrap().contains("model.max_tokens"));
+    assert_eq!(
+        r.report.error.as_deref(),
+        Some(
+            "the model's answer was cut off at model.max_tokens (32000); raise it in ader.toml, use a lower \
+             --effort or ask for less at once"
+        )
+    );
+    // Thinking alone can use up the limit; then there is no partial answer to speak of.
+    let r = h.run(vec![ok(response("", vec![], StopReason::MaxTokens, usage(1, 1)))]);
+    let message = r.report.error.unwrap();
+    assert!(message.starts_with("the model used up model.max_tokens (32000) before"), "{message}");
+
+    let full = StopReason::Other("model_context_window_exceeded".into());
+    let r = h.run(vec![ok(response("partial", vec![], full, usage(1, 1)))]);
+    assert_eq!((r.report.exit, r.report.final_text.as_str()), (Exit::Error, "partial"));
+    let message = r.report.error.unwrap();
+    assert!(message.contains("fills the model's context window"), "{message}");
 
     let r = h.run(vec![Err(LlmError::Overloaded { status: 529 })]);
     assert_eq!((r.report.exit, r.report.error.as_deref()), (Exit::Error, Some("API overloaded (HTTP 529)")));
@@ -616,6 +646,16 @@ fn refusal_max_tokens_provider_error_and_cut_off_script() {
     let r = h.run(vec![ok(response("x", vec![], StopReason::Other("weird".into()), usage(1, 1)))]);
     assert_eq!(r.report.exit, Exit::Error);
     assert!(r.report.error.unwrap().contains("weird"));
+
+    // A model with a limit of its own is not helped by a higher setting.
+    for reply in [
+        ok(response("partial", vec![], StopReason::MaxTokens, usage(1, 1))),
+        Err(LlmError::ToolInput("cut".into())),
+    ] {
+        let message = run_priced(SHORT_MODEL, vec![reply]).0.error.unwrap();
+        assert!(message.contains("cut off at 16384 tokens, the most this model writes"), "{message}");
+        assert!(message.contains("ask for ") && !message.contains("max_tokens"), "{message}");
+    }
 }
 
 #[test]
@@ -1178,6 +1218,9 @@ fn scripts_of_one_task_share_a_spill_allowance_that_resets_per_task() {
     assert!(note(&run, 1).contains("Full output: .ader/tmp/"), "{}", note(&run, 1));
 }
 
+/// Writes at most 16384 tokens at once.
+const SHORT_MODEL: &str = "short-model";
+
 /// A provider with its own price table: only `priced-model` has a price.
 struct Priced(Fake);
 
@@ -1193,6 +1236,14 @@ impl Provider for Priced {
 
     fn price(&self, model: &str, usage: &Usage) -> Option<f64> {
         (model == "priced-model").then_some(usage.input as f64 * 0.001)
+    }
+
+    fn answer_limit(&self, model: &str, wanted: u32) -> u32 {
+        if model == SHORT_MODEL {
+            wanted.min(16_384)
+        } else {
+            wanted
+        }
     }
 }
 

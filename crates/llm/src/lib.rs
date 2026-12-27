@@ -279,6 +279,11 @@ pub trait Provider: Send + Sync {
         self.send(req, cancel, on_event)
     }
 
+    /// The most tokens an answer of `model` can have when a request asks for `wanted`.
+    fn answer_limit(&self, _model: &str, wanted: u32) -> u32 {
+        wanted
+    }
+
     /// The counts [`Provider::price`] cannot do without: a call that did not report one of them has
     /// no price from the table. The default is input and output. An absent cache count does not
     /// count: Anthropic's convention is that an absent cache field means no cache tokens were billed,
@@ -303,14 +308,24 @@ pub trait Provider: Send + Sync {
     }
 }
 
-/// (input, output, cache read) in USD per million tokens. `prompt` is the call's prompt size
-/// in tokens (input + cache reads + cache writes), which selects Haiku 5.5's price tier.
+/// (input, output, cache read) in USD per million tokens, as of December 2026. `prompt` is the call's
+/// prompt size in tokens (input + cache reads + cache writes), which selects Haiku 5.5's price tier.
+/// Without a cache read price, a read costs 0.1x input.
 fn prices(model: &str, prompt: u64) -> Option<(f64, f64, Option<f64>)> {
     match model {
         "claude-haiku-5-5" if prompt <= 100_000 => Some((0.10, 0.50, None)),
         "claude-haiku-5-5" => Some((0.50, 2.50, None)),
-        "claude-sonnet-5-5" => Some((2.00, 10.00, Some(0.10))),
-        "claude-opus-5-5" => Some((4.00, 20.00, Some(0.20))),
+        "claude-haiku-4-5" => Some((1.00, 5.00, None)),
+        "claude-sonnet-5-6" | "claude-sonnet-5-5" => Some((2.00, 10.00, Some(0.10))),
+        "claude-sonnet-5" => Some((2.00, 10.00, None)),
+        "claude-sonnet-4-6" => Some((3.00, 15.00, None)),
+        "claude-opus-5-6" | "claude-opus-5-5" => Some((4.00, 20.00, Some(0.20))),
+        "claude-opus-5" | "claude-opus-4-8" | "claude-opus-4-7" | "claude-opus-4-6" => {
+            Some((5.00, 25.00, None))
+        }
+        "claude-fable-5-2" => Some((8.00, 40.00, Some(0.20))),
+        "claude-fable-5-1" => Some((10.00, 50.00, Some(0.25))),
+        "claude-fable-5" => Some((10.00, 50.00, None)),
         _ => None,
     }
 }

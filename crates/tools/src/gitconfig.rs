@@ -333,7 +333,7 @@ impl Settings<'_> {
     }
 }
 
-fn gitdir_line(text: &str) -> Option<String> {
+pub(crate) fn gitdir_line(text: &str) -> Option<String> {
     let line = text.lines().find_map(|l| l.trim().strip_prefix("gitdir:"))?.trim();
     (!line.is_empty()).then(|| line.to_owned())
 }
