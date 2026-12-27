@@ -7,7 +7,7 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 
 use ader_config::{GitAccess, ReadGrant};
-use common::repo::{cannot_run, git_in, host, in_every_format, Repo};
+use common::repo::{cannot_run, git_command, git_in, host, in_every_format, Repo};
 use common::*;
 use serde_json::json;
 
@@ -392,12 +392,20 @@ fn how_lines_end_and_who_commits_is_as_the_user_has_it() {
     assert_eq!(repo.git(&["cat-file", "-s", "HEAD:x"]), "2");
     assert_eq!(repo.git(&["-c", "core.autocrlf=input", "diff-files", "--name-only"]), "");
 
-    // Then the name is the one of the account, unless the user does not want that.
-    for (more, refused) in [("", false), (" useConfigOnly\n", true)] {
-        fs::write(&global, format!("[user]\n email = me@example.org\n{more}")).unwrap();
+    // Then the name is the one of the account, if it has one, unless the user does not want that.
+    let needs_a_name = |settings: &str| {
+        fs::write(&global, settings).unwrap();
         let result = run("git commit --allow-empty -qm nameless");
-        assert_eq!(result["stderr"].as_str().unwrap().contains("no name was given"), refused, "{result}");
-    }
+        let mut plain = git_command(&repo.root);
+        plain.env("HOME", home.path()).env_remove("XDG_CONFIG_HOME");
+        let plain = plain.args(["commit", "--allow-empty", "-qm", "plain"]).output().unwrap();
+        assert_eq!(code(&result) == 0, plain.status.success(), "{result} {plain:?}");
+        result["stderr"].as_str().unwrap().contains("no name was given")
+    };
+    assert!(!needs_a_name("[user]\n email = me@example.org\n"));
+    assert!(needs_a_name("[user]\n email = me@example.org\n useConfigOnly\n"));
+    repo.git(&["config", "user.email", "me@example.org"]);
+    assert!(!needs_a_name(""));
 }
 
 /// Under Landlock a program writes in place, so nobody could look at what it did to the repository first.

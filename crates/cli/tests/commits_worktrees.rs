@@ -294,6 +294,24 @@ fn a_submodule_goes_to_the_commit_of_another_branch_with_a_checkout() {
     assert_eq!((repo.status(), lib.join("a.txt").exists()), (String::new(), true));
 }
 
+/// The address of the project is not the one of its submodule. Where the names of the account and the computer would do
+/// for an address, Git would take those.
+#[test]
+fn no_address_is_made_up_for_a_submodule() {
+    if cannot_run() {
+        return;
+    }
+    let repo = Repo::with_identity();
+    with_submodule(&repo);
+    let home = tempfile::TempDir::new().unwrap();
+    let commit = ["-C", "vendor/lib", "commit", "--allow-empty", "-qm", "x"];
+    let set = |c: &mut std::process::Command| {
+        c.env("HOME", home.path());
+    };
+    let result = repo.binary_with("nobody", "git", &commit, "bwrap", set).0;
+    assert!(result["stderr"].as_str().unwrap().contains("no email was given"), "{result}");
+}
+
 #[test]
 fn a_submodule_of_a_worktree_is_another_one_than_that_of_the_main_checkout() {
     if cannot_run() {
@@ -367,7 +385,7 @@ fn what_the_user_stages_before_a_call_is_taken_back_stays() {
     fs::copy(&index, &theirs).unwrap();
     repo.write("user", "text\n");
     let mut add = git_command(&repo.root);
-    assert!(add.env("GIT_INDEX_FILE", &theirs).args(["add", "user"]).status().unwrap().success());
+    assert!(add.env("GIT_INDEX_FILE", &theirs).args(["add", "-f", "user"]).status().unwrap().success());
     let log = repo.log();
     let result = fails_in_the_submodule(&repo, |goes_on| {
         while fs::OpenOptions::new().write(true).create_new(true).open(&lock).is_err() && goes_on() {}

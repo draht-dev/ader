@@ -658,7 +658,7 @@ impl SandboxRuntime {
                         Ok((found, settings, runner)) => {
                             signs = settings.signs;
                             let config = scratch.join(".gitconfig");
-                            git::write(&config, &settings).map_err(|e| fail("Git settings", &e))?;
+                            git::write(&config, &settings, &found).map_err(|e| fail("Git settings", &e))?;
                             let vars = git::environment(&config, self.toolchains.env());
                             spec.env.extend(vars.iter().map(|(k, v)| (Os::new(k), Os::new(v))));
                             spec.read.extend(settings.files.iter().map(Os::new));

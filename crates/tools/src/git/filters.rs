@@ -122,8 +122,10 @@ fn commits(git: &Git<'_>, repo: &Repository, plan: &Plan, new: &HashSet<&str>) -
     git.ask(&Ask::new(&repo.own, Sees::Changed, &args))
 }
 
-/// A commit, and a file or a folder in it.
+/// A commit, or an object in it, and the file or folder it is about.
 type Place<'a> = (&'a [u8], &'a [u8]);
+/// Folders, and the `.gitattributes` that each one has.
+type Files<'a> = BTreeMap<&'a [u8], Option<&'a [u8]>>;
 /// Paths and the filter of each one. There can be more than one.
 type Filters = BTreeSet<(Vec<u8>, String)>;
 
@@ -180,33 +182,36 @@ fn of_commits(
     let input = Input::Text(&questions);
     let answers = git.ask(&Ask { input, ..Ask::new(&repo.own, Sees::Changed, &args) })?;
     let answers = answers.split(|b| *b == b'\n').map(|line| line.strip_prefix(b"blob "));
-    let found: BTreeMap<Place<'_>, Option<&[u8]>> = asked.into_iter().zip(answers).collect();
-    let is_staged = |folder, object| found.get(&(STAGED, folder)) == Some(object);
-    let others = found.iter().filter(|((_, folder), object)| !is_staged(folder, object));
-    let others: BTreeSet<&[u8]> = others.map(|((commit, _), _)| *commit).collect();
-    if others.is_empty() {
-        return Ok(Filters::new());
+    let mut found: BTreeMap<&[u8], Files<'_>> = BTreeMap::new();
+    for ((commit, folder), object) in asked.into_iter().zip(answers) {
+        found.entry(commit).or_default().insert(folder, object);
     }
+    let staged = found.remove(STAGED).unwrap_or_default();
 
-    // One index for all of them, where each commit is a folder.
-    let (mut entries, mut paths) = (Vec::new(), Vec::new());
-    for ((commit, folder), object) in found.iter().filter(|((commit, _), _)| others.contains(commit)) {
-        if let Some(object) = object {
-            entries.extend([b"100644 ", *object, b"\t", commit, b"/", folder, b".gitattributes\0"].concat());
+    // Commits with the same files share an index. Each file has its own place there: only the one at the top can define
+    // an attribute.
+    let mut sets: BTreeMap<Vec<Place<'_>>, Vec<u8>> = BTreeMap::new();
+    for (commit, own) in &found {
+        if own.iter().any(|(folder, object)| staged.get(folder) != Some(object)) {
+            let set = own.iter().filter_map(|(folder, object)| Some(((*object)?, *folder))).collect();
+            let paths = files.range((*commit, &b""[..])..).take_while(|(of, _)| of == commit);
+            sets.entry(set).or_default().extend(paths.flat_map(|(_, path)| [*path, b"\0"].concat()));
         }
     }
-    for (commit, path) in files.iter().filter(|(commit, _)| others.contains(commit)) {
-        paths.extend([commit, &b"/"[..], path, b"\0"].concat());
+    let mut filters = Filters::new();
+    for (at, (set, paths)) in sets.iter().enumerate() {
+        let index = git.scratch().join(format!("attributes-{}-{at}", plan.repo));
+        let ask = |args: &[&str], text: &[u8]| {
+            let (index, input) = (Some(index.as_path()), Input::Text(text));
+            git.ask(&Ask { index, input, ..Ask::new(&repo.own, Sees::Changed, args) })
+        };
+        let entry = |(object, folder): &Place<'_>| {
+            [&b"100644 "[..], object, b"\t", folder, b".gitattributes\0"].concat()
+        };
+        ask(&["update-index", "-z", "--index-info"], &set.iter().flat_map(entry).collect::<Vec<u8>>())?;
+        filters.extend(named(&ask(&["check-attr", "--cached", "--stdin", "-z", "filter"], paths)?));
     }
-    let index = git.scratch().join(format!("attributes-{}", plan.repo));
-    let ask = |args: &[&str], text: &[u8]| {
-        let (index, input) = (Some(index.as_path()), Input::Text(text));
-        git.ask(&Ask { index, input, ..Ask::new(&repo.own, Sees::Changed, args) })
-    };
-    ask(&["update-index", "-z", "--index-info"], &entries)?;
-    let list = ask(&["check-attr", "--cached", "--stdin", "-z", "filter"], &paths)?;
-    let without = |path: Vec<u8>| path.into_iter().skip_while(|b| *b != b'/').skip(1).collect();
-    Ok(named(&list).into_iter().map(|(path, filter)| (without(path), filter)).collect())
+    Ok(filters)
 }
 
 /// What `git check-attr` says: path, name of the attribute, value.

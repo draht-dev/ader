@@ -502,29 +502,35 @@ fn of_two_commits_at_the_same_time_one_is_taken_over_and_the_other_says_why_not(
     // Truly at the same time, whoever is first.
     for round in 0..3 {
         let before: usize = repo.git(&["rev-list", "--count", "HEAD"]).parse().unwrap();
+        let names = ["a", "b"].map(|name| format!("{name}{round}"));
         let results: Vec<Value> = thread::scope(|scope| {
-            let run = |name: String| {
-                let (repo, script) = (&repo, format!("{}; sleep 0.3", commit(&name)));
-                scope.spawn(move || repo.binary(&name, "sh", &["-c", &script]))
-            };
-            let all = [run(format!("a{round}")), run(format!("b{round}"))];
+            let all = names.each_ref().map(|name| {
+                let (repo, script) = (&repo, format!("{}; sleep 0.3", commit(name)));
+                scope.spawn(move || repo.binary(name, "sh", &["-c", &script]))
+            });
             all.into_iter().map(|run| run.join().unwrap()).collect()
         });
         // On a busy machine one can start while the other one is taken over. Then it meets the lock, as with two `git`
-        // commands, and nothing of what follows holds.
-        let late = |result: &Value| result["stderr"].as_str().is_some_and(|text| text.contains("index.lock"));
-        if results.iter().any(late) {
-            repo.git(&["reset", "-q", "--hard"]);
-            repo.git(&["clean", "-fdq"]);
-            continue;
+        // commands, and only its file can arrive.
+        let is_late =
+            |result: &Value| result["stderr"].as_str().is_some_and(|text| text.contains("index.lock"));
+        let (mut applied, mut late) = (0, "");
+        for (name, result) in names.iter().zip(&results) {
+            if is_late(result) {
+                late = name;
+            } else if result.get("applied_changes").is_some() {
+                applied += 1;
+            } else {
+                conflict(result, ".git/");
+            }
         }
-        let applied = results.iter().filter(|result| result.get("applied_changes").is_some()).count();
         assert!(applied > 0, "{results:?}");
-        for result in results.iter().filter(|result| result.get("applied_changes").is_none()) {
-            conflict(result, ".git/");
-        }
         assert_eq!(repo.git(&["rev-list", "--count", "HEAD"]), (before + applied).to_string(), "{results:?}");
-        assert_eq!(repo.status(), "");
         repo.is_sound();
+        if !late.is_empty() {
+            repo.git(&["rm", "-qf", "--cached", "--ignore-unmatch", late]);
+            repo.git(&["clean", "-fq", late]);
+        }
+        assert_eq!(repo.status(), "", "{results:?}");
     }
 }

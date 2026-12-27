@@ -206,6 +206,8 @@ fn a_filter_counts_for_the_commit_that_has_it() {
     let repo = Repo::new(&[]);
     repo.git(&["switch", "-qc", "large"]);
     repo.write("dir/.gitattributes", "*.bin filter=large\n");
+    // Git lets only the file at the top define an attribute.
+    repo.write(".gitattributes", "[attr]kept filter=large\n*.raw kept\n");
     repo.git(&["add", "."]);
     repo.git(&["commit", "-qm", "attributes"]);
     repo.git(&["switch", "-q", "main"]);
@@ -215,9 +217,19 @@ fn a_filter_counts_for_the_commit_that_has_it() {
     let taken_back =
         "echo '*.big filter=large' > .gitattributes; echo raw > dir/x.big; git add .; git commit -qm x; \
                       git rm -q .gitattributes; git commit -qm y";
-    refuses(&repo, &[(&commit("dir/x.bin"), "dir/x.bin"), (taken_back, "dir/x.big")]);
+    refuses(
+        &repo,
+        &[
+            (&commit("dir/x.bin"), "dir/x.bin"),
+            (&commit("dir/x.raw"), "dir/x.raw"),
+            (taken_back, "dir/x.big"),
+        ],
+    );
     repo.works(&commit("x.bin"));
     assert_eq!(repo.git(&["show", "large:x.bin"]), "raw");
+    // One without any attributes.
+    repo.works("echo y > y; git add y; git commit -qm y; git switch -q large");
+    assert_eq!(repo.git(&["log", "-1", "--format=%s", "main"]), "y");
 }
 
 /// What is stored already and only moves, and a filter that is in the repository's settings.

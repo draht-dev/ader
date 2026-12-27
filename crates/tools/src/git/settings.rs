@@ -8,6 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use super::repo::{Repositories, Repository};
 use crate::gitconfig::{self, assignments, MAX_CONFIG_BYTES};
 
 /// How deep Git follows files that include files.
@@ -118,11 +119,9 @@ impl UserSettings {
         self.values.iter().find(|(name, _)| name == key).map(|(_, value)| value.as_str())
     }
 
-    /// As a configuration file. Where the user has no address, Git is not to make one up from the names of the account and
-    /// the computer.
-    pub fn file(&self) -> String {
-        let first = self.value("user.email").map_or("[user]\n\tuseConfigOnly = true\n", |_| "");
-        first.to_owned() + &self.lines(&[""])
+    /// As a configuration file.
+    fn file(&self) -> String {
+        self.lines(&[""])
     }
 
     /// For ader's own processes, as a configuration file: who the user is, which files have a filter and how lines end.
@@ -145,7 +144,7 @@ impl UserSettings {
     }
 }
 
-/// What programs that may commit get in their environment. `config` holds [`UserSettings::file`]. `given` is what the
+/// What programs that may commit get in their environment. `config`: the file of [`write`]. `given` is what the
 /// user sets under `[sandbox.env]`: it can list settings of its own in the same way, and those win.
 pub fn environment(config: &Path, given: &[(String, String)]) -> Vec<(OsString, OsString)> {
     let theirs = |name: &str| given.iter().rev().find(|(n, _)| n == name).map(|(_, value)| value.as_str());
@@ -396,9 +395,13 @@ fn text(path: &Path) -> Result<String, String> {
     path.to_str().map(str::to_owned).ok_or_else(odd)
 }
 
-/// Writes the file that [`environment`] names.
-pub fn write(config: &Path, settings: &UserSettings) -> io::Result<()> {
-    fs::write(config, settings.file())
+/// Writes the file that [`environment`] names. Where neither the user nor one of `repos` has an address, Git is not to make
+/// one up from the names of the account and the computer.
+pub fn write(config: &Path, settings: &UserSettings, repos: &Repositories) -> io::Result<()> {
+    let own = |repo: &Repository| Raw::of(None, &repo.own, &repo.settings()).last("user.email").is_some();
+    let known = settings.value("user.email").is_some() || repos.all.iter().all(own);
+    let first = if known { "" } else { "[user]\n\tuseConfigOnly = true\n" };
+    fs::write(config, first.to_owned() + &settings.file())
 }
 
 #[cfg(test)]
@@ -564,8 +567,7 @@ mod tests {
 
         // The user has those of the repository switched off.
         let none = Home::new(&[(".gitconfig", "[core]\n hooksPath =\n")]);
-        let expected = "[user]\n\tuseConfigOnly = true\n[core]\n\thooksPath = \"\"\n";
-        assert_eq!(none.read("p/.git").unwrap().file(), expected);
+        assert_eq!(none.read("p/.git").unwrap().file(), "[core]\n\thooksPath = \"\"\n");
 
         // Nobody would notice that these do not run, or that all files are added.
         for key in ["hooksPath", "excludesFile"] {
@@ -585,8 +587,7 @@ mod tests {
         let home = Home::new(&[(".gitconfig", config)]);
         assert_eq!(
             home.read("p/.git").unwrap().file(),
-            "[user]\n\tuseConfigOnly = true\n\
-             [hook \"a.b\"]\n\tevent = \"pre-commit\"\n[hook \"a.b\"]\n\tevent = \"commit-msg\"\n\
+            "[hook \"a.b\"]\n\tevent = \"pre-commit\"\n[hook \"a.b\"]\n\tevent = \"commit-msg\"\n\
              [hook \"a.b\"]\n\tcommand = \"check   --all\"\n[hook \"say \\\"hi\\\"\"]\n\tenabled = \"false\"\n\
              [hook.old]\n\tevent = \"pre-push\"\n"
         );
