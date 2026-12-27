@@ -27,6 +27,7 @@ mod net_lookup;
 mod net_proxy;
 mod offline;
 mod outer_repository;
+mod ownership;
 mod paths;
 mod prefix;
 mod ranking;

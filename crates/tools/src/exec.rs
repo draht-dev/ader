@@ -27,6 +27,7 @@ use crate::net::{Net, Record};
 use crate::net_proxy::ExecNet;
 use crate::offline;
 use crate::outer_repository;
+use crate::ownership;
 use crate::paths::Sandbox;
 use crate::sandbox::{self, Chosen, Job, Run, SandboxRuntime};
 use crate::stage::Stop;
@@ -406,6 +407,7 @@ pub fn body(
             let mut hints: Vec<String> = outcome.hint.take().into_iter().collect();
             let native = req.confinement.as_ref().is_some_and(|chosen| chosen.backend == Backend::Landlock);
             hints.extend(offline::hint(output, native, env.sandbox.has_proxy()));
+            hints.extend(ownership::hint(output).filter(|_| !native));
             if !timed_out {
                 hints.extend(toolchains.missing_cache(env.sb, &req.cmd, output));
                 hints.extend(outer_repository::hint(env.sb, toolchains, &err.head));

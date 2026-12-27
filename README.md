@@ -151,9 +151,10 @@ ader checks [fixed locations](docs/sandbox.md#where-bubblewrap-comes-from) for `
 and ignores `PATH`. If it misses yours, set or correct `bwrap_path` under `[sandbox]`
 in your [global file](docs/config.md) with the absolute path to the executable.
 
-If bubblewrap is unavailable, `auto` tries Landlock. Programs then cannot create,
-rename or remove entries directly in the project root. If neither sandbox can
-enforce your rules, ader refuses the command.
+If bubblewrap is unavailable, or most of the project
+[belongs to another group](docs/sandbox.md#files-of-another-group), `auto` tries Landlock.
+Programs then cannot create, rename or remove entries directly in the project root.
+If neither sandbox can enforce your rules, ader refuses the command.
 
 ## Inside codemode
 
