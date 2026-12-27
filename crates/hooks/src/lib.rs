@@ -8,6 +8,7 @@ mod budgets;
 mod pipeline;
 mod redact;
 mod state;
+mod state_log;
 mod teardown;
 #[cfg(test)]
 mod teardown_tests;
@@ -31,6 +32,7 @@ pub use redact::{
 pub use state::{
     open_nonblocking, open_regular, spill_dir, state_dir, SpillBudget, TaskSpills, DEFAULT_SPILL_BUDGET,
 };
+pub use state_log::StateLog;
 
 /// Why a host call was refused. Reaches the script as a thrown error with exactly these fields.
 #[derive(Debug, Clone, PartialEq, Serialize)]

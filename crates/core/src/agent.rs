@@ -19,14 +19,16 @@ use ader_hooks::{
     StreamMasker, TokenBudget,
 };
 use ader_llm::{
-    Billing, LlmError, Message, Provider, Request, Response, StopReason, StreamEvent, SystemBlock, Tool,
-    ToolUse, Usage, UsageKnown,
+    Billing, Chain, LlmError, Message, Provider, Request, Response, StopReason, StreamEvent, SystemBlock,
+    Tool, ToolUse, Usage, UsageKnown,
 };
 use ader_tools::{SanitizedCatalog, Source, ToolCatalog, ToolHost, ToolProvider};
 use serde_json::{json, Value};
 
+use crate::cost_log::{CostLog, Requests};
 use crate::prompt::{Prefix, TOOL_NAME};
-use crate::session::Session;
+use crate::route::{Fallback, ModelTurns, Route};
+use crate::session::{run_id, Session};
 use crate::task_budget::{Hints, TaskClock, TASK_MIN, TOKENS};
 
 const SCRIPT_MEMORY_BYTES: usize = 256 * 1024 * 1024;
@@ -42,7 +44,7 @@ pub struct Task<'a> {
     pub prompt: &'a str,
     pub project_root: &'a Path,
     pub config: &'a Config,
-    /// Write a session log under `<project_root>/.ader/sessions/`.
+    /// Write a session log under `<project_root>/.ader/sessions/` and the cost log.
     pub session: bool,
 }
 
@@ -51,6 +53,9 @@ pub struct Task<'a> {
 pub enum Event {
     /// First event of a run: the model and the limits it runs under.
     TaskStarted {
+        /// The role that names the models, if one does; `provider` and `model` are its first.
+        role: Option<String>,
+        provider: String,
         model: String,
         effort: Option<String>,
         max_tokens: u32,
@@ -91,12 +96,17 @@ pub enum Event {
     /// One model response was received.
     Turn {
         turn: u32,
+        /// Who answered.
+        provider: String,
+        model: String,
         usage: Usage,
         /// Which fields of `usage` the provider reported; the others are 0 there but unknown.
         usage_known: UsageKnown,
         cache_hit_rate: Option<f64>,
         cost_usd: Option<f64>,
     },
+    /// A model gave no answer and the next one of the role takes over the turn.
+    ModelFallback(Fallback),
     /// A budget of the whole task is used up and the task ends.
     BudgetExceeded {
         /// `budget.tokens` (counted in tokens) or `budget.task_min` (in whole minutes).
@@ -150,10 +160,22 @@ pub struct Report {
     pub cache_hit_rate: Option<f64>,
     pub session_path: Option<PathBuf>,
     pub error: Option<String>,
+    /// The role that named the models, if one did.
+    pub role: Option<String>,
+    /// The models that answered, in order, and why one took over from another.
+    pub models: Vec<ModelTurns>,
+    pub fallbacks: Vec<Fallback>,
+}
+
+enum Models {
+    /// The model `model.use` names.
+    One(Box<dyn Provider>),
+    /// The models of a role.
+    Chain(Chain),
 }
 
 pub struct Agent {
-    provider: Box<dyn Provider>,
+    models: Models,
     engine: Box<dyn Engine>,
     redactor: Redactor,
     spill_allowance: u64,
@@ -237,8 +259,26 @@ impl Agent {
     /// Redacts the values of secret-looking environment variables, in tool output and in the
     /// session log.
     pub fn new(provider: Box<dyn Provider>, engine: Box<dyn Engine>) -> Self {
+        Self::with_models(Models::One(provider), engine)
+    }
+
+    /// [`Agent::new`] for the models of a role: the chain decides who answers, and `model.use` of the
+    /// configuration has to be its first model.
+    pub fn with_chain(chain: Chain, engine: Box<dyn Engine>) -> Self {
+        Self::with_models(Models::Chain(chain), engine)
+    }
+
+    /// The role whose models this agent uses, if it has one.
+    pub fn role(&self) -> Option<&str> {
+        match &self.models {
+            Models::One(_) => None,
+            Models::Chain(chain) => Some(chain.role()),
+        }
+    }
+
+    fn with_models(models: Models, engine: Box<dyn Engine>) -> Self {
         Self {
-            provider,
+            models,
             engine,
             redactor: Redactor::with_credentials(env_secrets(), env_credentials()),
             spill_allowance: SPILL_ALLOWANCE,
@@ -425,13 +465,29 @@ impl Agent {
     fn mask_event(&self, event: Event) -> Event {
         let mask = |text: String| self.redactor.redact_str(&text).into_owned();
         match event {
-            Event::TaskStarted { model, effort, max_tokens, token_budget, script_s } => Event::TaskStarted {
-                model: mask(model),
-                effort: effort.map(mask),
-                max_tokens,
-                token_budget,
-                script_s,
-            },
+            Event::TaskStarted { role, provider, model, effort, max_tokens, token_budget, script_s } => {
+                Event::TaskStarted {
+                    role: role.map(mask),
+                    provider: mask(provider),
+                    model: mask(model),
+                    effort: effort.map(mask),
+                    max_tokens,
+                    token_budget,
+                    script_s,
+                }
+            }
+            Event::Turn { turn, provider, model, usage, usage_known, cache_hit_rate, cost_usd } => {
+                Event::Turn {
+                    turn,
+                    provider: mask(provider),
+                    model: mask(model),
+                    usage,
+                    usage_known,
+                    cache_hit_rate,
+                    cost_usd,
+                }
+            }
+            Event::ModelFallback(fallback) => Event::ModelFallback(fallback.masked(&mask)),
             Event::ScriptFinished { index, ok, duration, error } => {
                 Event::ScriptFinished { index, ok, duration, error: error.map(mask) }
             }
@@ -447,26 +503,10 @@ impl Agent {
         }
     }
 
-    /// One call's cost: the provider's price table and the cost the provider reported, the larger when
-    /// there are both (a field of a response never lowers the bill below the table price); `None` when
-    /// there is neither. A count the provider did not report (a cache read, say) is not
-    /// a free zero: a table price needs every count the table is computed from.
-    fn call_cost(&self, model: &str, b: &Billing) -> Option<f64> {
-        let priced = b
-            .known
-            .covers(self.provider.price_inputs())
-            .then(|| self.provider.price_billing(model, b))
-            .flatten();
-        match (priced, b.reported_cost_usd) {
-            (Some(table), Some(reported)) => Some(table.max(reported)),
-            (table, reported) => table.or(reported),
-        }
-    }
-
     /// Books one billed call and returns its cost. The task's cost is the sum of the calls' own
     /// costs, because price tiers (Haiku's 100K-token prompt tier) apply to a call, not to a total.
-    fn account(&self, stats: &mut Stats, model: &str, b: &Billing) -> Option<f64> {
-        let cost = self.call_cost(model, b);
+    fn account(&self, stats: &mut Stats, route: &Route, b: &Billing) -> Option<f64> {
+        let cost = route.call_cost(b);
         stats.calls += 1;
         add(&mut stats.usage, &b.usage);
         stats.known = stats.known.and(b.known);
@@ -486,17 +526,19 @@ impl Agent {
     fn book_failed(
         &self,
         stats: &mut Stats,
-        model: &str,
+        route: &Route,
         budget: &TokenBudget,
         billed: &Billing,
         error: &str,
     ) -> (Value, bool) {
-        let cost = self.account(stats, model, billed);
+        let cost = self.account(stats, route, billed);
         let counted = billed.budget_tokens();
         let over = counted.is_some_and(|n| budget.add(n) == BudgetState::Exceeded);
         let line = json!({
             "type": "failed_call",
             "time": now_rfc3339(),
+            "provider": route.provider(),
+            "model": route.model_id(),
             "error": error,
             "usage": usage_json(&billed.usage, billed.known),
             "total_tokens": billed.total_tokens,
@@ -526,14 +568,24 @@ impl Agent {
             }
         };
         let prefix = Prefix::with_catalog(task.config, &catalog);
-        let model = model_id(&task.config.model.use_).to_owned();
+        let mut route = match &self.models {
+            Models::One(provider) => Route::single(&task.config.model.use_, &**provider),
+            Models::Chain(chain) => Route::of_chain(chain, &task.config.model.use_),
+        };
         on_event(Event::TaskStarted {
-            model: model.clone(),
+            role: route.role().map(str::to_owned),
+            provider: route.provider().to_owned(),
+            model: route.model_id().to_owned(),
             effort: task.config.model.effort.clone(),
             max_tokens: task.config.model.max_tokens,
             token_budget: task.config.budget.tokens,
             script_s: task.config.budget.script_s,
         });
+        if let Models::Chain(chain) = &self.models {
+            for warning in chain.warnings() {
+                on_event(Event::SessionError(warning.clone()));
+            }
+        }
 
         // Everything ader keeps in the project goes through `state_dir`, which refuses a
         // symlinked `.ader` and adds the `.gitignore`. Without it nothing is written there.
@@ -546,9 +598,18 @@ impl Agent {
             },
             Ok(_) => {}
             Err(e) if task.session => on_event(Event::SessionError(format!(
-                "cannot use the state directory, so no session log is written: {e}"
+                "cannot use the state directory, so no session log and no cost log is written: {e}"
             ))),
             Err(_) => {}
+        }
+        let mut costs = CostLog::disabled();
+        if task.session && state.is_ok() {
+            let named =
+                session.path().and_then(Path::file_stem).map(|name| name.to_string_lossy().into_owned());
+            match CostLog::create(task.project_root, named.unwrap_or_else(run_id), self.redactor.clone()) {
+                Ok(created) => costs = created,
+                Err(e) => on_event(Event::SessionError(format!("cannot create the cost log: {e}"))),
+            }
         }
         log(
             &mut session,
@@ -557,8 +618,10 @@ impl Agent {
                 "type": "session",
                 "time": now_rfc3339(),
                 "ader_version": env!("CARGO_PKG_VERSION"),
-                "provider": task.config.model.use_.split_once('/').map_or("", |(p, _)| p),
-                "model": model,
+                "role": route.role(),
+                "models": route.names(),
+                "provider": route.provider(),
+                "model": route.model_id(),
                 "effort": task.config.model.effort,
                 "engine": self.engine.name(),
                 "prefix_hash": prefix.hash,
@@ -586,7 +649,8 @@ impl Agent {
                 task,
                 &prefix,
                 &catalog,
-                &model,
+                &mut route,
+                &mut costs,
                 cancel,
                 &clock,
                 on_event,
@@ -603,6 +667,9 @@ impl Agent {
         let cost = (stats.cost_unknown_calls == 0).then_some(stats.cost);
         let hit_rate = cache_hit_rate(&stats.usage, stats.known);
         let used = stats.billed_tokens;
+        let mask = |text: String| self.redactor.redact_str(&text).into_owned();
+        let answered: Vec<Value> =
+            route.answered().iter().map(|m| json!({"model": m.model, "turns": m.turns})).collect();
         log(
             &mut session,
             on_event,
@@ -624,6 +691,9 @@ impl Agent {
                 "scripts": stats.scripts,
                 "scripts_failed": stats.scripts_failed,
                 "cache_hit_rate": hit_rate,
+                "role": route.role(),
+                "models": answered,
+                "fallbacks": route.fallbacks().len(),
                 "wall_s": started.elapsed().as_secs_f64(),
             }),
         );
@@ -639,6 +709,9 @@ impl Agent {
             cache_hit_rate: hit_rate,
             session_path: session.path().map(Path::to_path_buf),
             error: finish.error,
+            role: route.role().map(|role| mask(role.to_owned())),
+            models: route.answered().iter().map(|m| m.masked(&mask)).collect(),
+            fallbacks: route.fallbacks().iter().map(|f| f.clone().masked(&mask)).collect(),
         }
     }
 
@@ -648,7 +721,8 @@ impl Agent {
         task: &Task,
         prefix: &Prefix,
         catalog: &Arc<SanitizedCatalog>,
-        model: &str,
+        route: &mut Route<'_>,
+        costs: &mut CostLog,
         cancel: &AtomicBool,
         clock: &TaskClock,
         on_event: &mut dyn FnMut(Event),
@@ -713,7 +787,7 @@ impl Agent {
                 return out_of_time(clock, stats, 0, &last_text, on_event);
             }
             let request = Request {
-                model: model.to_owned(),
+                model: route.model_id().to_owned(),
                 system: prefix.system.clone(),
                 tool: prefix.tool.clone(),
                 messages: with_cache_flags(&history, previous_last),
@@ -731,23 +805,33 @@ impl Agent {
                 Err(message) => return Finish::error(String::new(), message),
             };
             let mut streamed = String::new();
-            let sent = clock.watch(cancel, |stop| {
-                self.provider.send(&outbound, stop, &mut |event| {
-                    if let StreamEvent::TextDelta(text) = event {
-                        let safe = masker.push(text);
-                        if !safe.is_empty() {
-                            streamed.push_str(&safe);
-                            on_event(Event::TextDelta(safe));
-                        }
+            let mut requests = Requests::default();
+            let mut on_stream = |event: StreamEvent<'_>| {
+                if let StreamEvent::TextDelta(text) = event {
+                    let safe = masker.push(text);
+                    if !safe.is_empty() {
+                        streamed.push_str(&safe);
+                        on_event(Event::TextDelta(safe));
                     }
-                })
-            });
+                }
+            };
+            let sent = match route.client() {
+                Ok(client) => clock.watch(cancel, |stop| {
+                    client.send_reporting(&outbound, stop, &mut on_stream, &mut |a| requests.note(a))
+                }),
+                Err(e) => Ok(Err(e.clone())),
+            };
             let sent = match sent {
                 Ok(sent) => sent,
                 Err(e) => {
                     return Finish::error(last_text, format!("cannot watch the task's time limit: {e}"))
                 }
             };
+            let turn = stats.turns + 1;
+            let answer_began = requests.answer_began;
+            if let Err(problem) = costs.record(route, turn, &prefix.hash, requests.finish(&sent)) {
+                on_event(Event::SessionError(problem));
+            }
             let tail = masker.finish();
             if !tail.is_empty() {
                 streamed.push_str(&tail);
@@ -762,7 +846,7 @@ impl Agent {
                     let mut over_budget = false;
                     let failure = e.to_string();
                     for billed in e.billings() {
-                        let (line, over) = self.book_failed(stats, model, &budget, &billed, &failure);
+                        let (line, over) = self.book_failed(stats, route, &budget, &billed, &failure);
                         log(session, on_event, line);
                         over_budget |= over;
                     }
@@ -780,6 +864,30 @@ impl Agent {
                             error: Some(format!("token budget of {} tokens used up ({failure})", budget.limit())),
                         };
                     }
+                    // No other model is asked once the task is over.
+                    if route.role().is_some() {
+                        if cancel.load(Ordering::SeqCst) {
+                            return Finish::cancelled();
+                        }
+                        if clock.expired() {
+                            let text = if streamed.is_empty() { &last_text } else { &streamed };
+                            return out_of_time(clock, stats, 0, text, on_event);
+                        }
+                    }
+                    let stay = match route.fall_back(turn, &e, answer_began, &outbound.messages, &budget) {
+                        Ok(fallback) => {
+                            let mut line = json!({"type": "model_fallback", "time": now_rfc3339()});
+                            if let (Some(line), Value::Object(fields)) =
+                                (line.as_object_mut(), fallback.fields())
+                            {
+                                line.extend(fields);
+                            }
+                            log(session, on_event, line);
+                            on_event(Event::ModelFallback(fallback));
+                            continue;
+                        }
+                        Err(stay) => stay,
+                    };
                     let mut finish = match e.kind() {
                         LlmError::Cancelled if !cancel.load(Ordering::Relaxed) && clock.expired() => {
                             let text = if streamed.is_empty() { &last_text } else { &streamed };
@@ -809,6 +917,8 @@ impl Agent {
                             budget.limit(),
                             budget.used()
                         ));
+                    } else if let (Some(note), Some(message)) = (stay.note(), finish.error.as_mut()) {
+                        message.push_str(&format!(" ({}: {note})", route.name()));
                     }
                     return finish;
                 }
@@ -820,7 +930,7 @@ impl Agent {
                 earlier_unmetered |= earlier.budget_tokens().is_none();
                 let (line, _) = self.book_failed(
                     stats,
-                    model,
+                    route,
                     &budget,
                     earlier,
                     "an earlier attempt of this call failed and was retried",
@@ -828,11 +938,14 @@ impl Agent {
                 log(session, on_event, line);
             }
             stats.turns += 1;
+            route.note_turn();
             let billing = response.billing();
-            let cost = self.account(stats, model, &billing);
+            let cost = self.account(stats, route, &billing);
             let hit_rate = cache_hit_rate(&response.usage, response.known);
             on_event(Event::Turn {
                 turn: stats.turns,
+                provider: route.provider().to_owned(),
+                model: route.model_id().to_owned(),
                 usage: response.usage,
                 usage_known: response.known,
                 cache_hit_rate: hit_rate,
@@ -845,6 +958,8 @@ impl Agent {
                 json!({
                     "type": "assistant",
                     "time": now_rfc3339(),
+                    "provider": route.provider(),
+                    "model": route.model_id(),
                     "blocks": response.blocks,
                     "stop_reason": stop_reason_name(&response.stop_reason),
                     "usage": usage_json(&response.usage, response.known),
@@ -1210,11 +1325,6 @@ fn first_line(text: &str) -> String {
     text.lines().next().unwrap_or_default().to_owned()
 }
 
-/// `provider/model` to the bare model id.
-fn model_id(use_: &str) -> &str {
-    use_.split_once('/').map_or(use_, |(_, model)| model)
-}
-
 /// A copy of `history` with this request's cache flags: on the last message, and on the last
 /// message of the previous request, so a long tool loop stays within the cache's look-back
 /// window. Only user-side messages can carry a flag; an assistant message at the end (a
@@ -1301,7 +1411,7 @@ fn add(total: &mut Usage, more: &Usage) {
     total.cache_write = total.cache_write.saturating_add(more.cache_write);
 }
 
-fn cache_hit_rate(usage: &Usage, known: UsageKnown) -> Option<f64> {
+pub(crate) fn cache_hit_rate(usage: &Usage, known: UsageKnown) -> Option<f64> {
     if !known.input || !known.cache_read {
         return None;
     }
@@ -1310,7 +1420,7 @@ fn cache_hit_rate(usage: &Usage, known: UsageKnown) -> Option<f64> {
 }
 
 /// A field the provider did not report is null, not 0.
-fn usage_json(usage: &Usage, known: UsageKnown) -> Value {
+pub(crate) fn usage_json(usage: &Usage, known: UsageKnown) -> Value {
     let field = |known: bool, n: u64| if known { json!(n) } else { Value::Null };
     json!({
         "input": field(known.input, usage.input),

@@ -8,6 +8,7 @@ use ader_hooks::now_rfc3339;
 use ader_llm::{Usage, UsageKnown};
 use serde_json::{json, Value};
 
+use crate::route;
 use crate::sink;
 
 /// Schema version, in every line as `"v"`. It changes only for incompatible changes; new
@@ -58,10 +59,12 @@ pub fn run(
 
 fn of_event(event: &Event) -> Value {
     match event {
-        Event::TaskStarted { model, effort, max_tokens, token_budget, script_s } => line(
+        Event::TaskStarted { role, provider, model, effort, max_tokens, token_budget, script_s } => line(
             "task_start",
             json!({
                 "ader_version": env!("CARGO_PKG_VERSION"),
+                "role": role,
+                "provider": provider,
                 "model": model,
                 "effort": effort,
                 "max_tokens": max_tokens,
@@ -69,10 +72,12 @@ fn of_event(event: &Event) -> Value {
             }),
         ),
         Event::TextDelta(text) => line("text_delta", json!({"text": text})),
-        Event::Turn { turn, usage, usage_known, cache_hit_rate, cost_usd } => line(
+        Event::Turn { turn, provider, model, usage, usage_known, cache_hit_rate, cost_usd } => line(
             "turn",
             json!({
                 "turn": turn,
+                "provider": provider,
+                "model": model,
                 "usage": usage_json(usage, *usage_known),
                 "cache_hit_rate": cache_hit_rate,
                 "cost_usd": cost_usd,
@@ -107,6 +112,7 @@ fn of_event(event: &Event) -> Value {
                 "error": error,
             }),
         ),
+        Event::ModelFallback(fallback) => line("model_fallback", fallback.fields()),
         Event::BudgetExceeded { rule, used, limit } => {
             line("budget_exceeded", json!({"rule": rule, "used": used, "limit": limit}))
         }
@@ -129,6 +135,9 @@ fn task_end(report: &Report) -> Value {
             // Lossy for a path that is not UTF-8: a JSON string cannot hold those bytes.
             "session": report.session_path.as_deref().map(|p| p.to_string_lossy()),
             "error": report.error,
+            "role": report.role,
+            "models": route::models_json(&report.models),
+            "fallbacks": report.fallbacks.len(),
         }),
     )
 }

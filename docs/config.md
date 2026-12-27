@@ -55,7 +55,7 @@ file, and one that neither file sets keeps its default. Defaults are not rules.
 | `hooks.log` | safeguard (audit log) | not turn it off when the global file turns it on; may turn it on |
 | `sandbox.backend` | safeguard (OS sandbox for `exec`) | not use `off` when the global value is `auto`, `landlock` or `bwrap`; may narrow a global `auto` to `landlock` or `bwrap`; may not switch a global `landlock` or `bwrap` to another value |
 | `sandbox.bwrap_path` | global only | not set it at all, whether or not the global file does (a bwrap binary named by a project would run unconfined and defeat the sandbox); the error is exit 2 and names the project file and line |
-| `model.use` | free | any model (not a security setting; ader's provider check still applies) |
+| `model.use` | free | any model as `provider/model`, or a role: a name without a slash, whose chain of models is read from the project's `.draht/router.json` ([router.md](router.md)). Not a security setting; ader's provider check still applies, and keys and base URLs come from the environment |
 | `model.effort` | free | any level |
 | `hooks.hint` | free | either (it only changes the prompt text) |
 

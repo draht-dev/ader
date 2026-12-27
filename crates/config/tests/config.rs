@@ -154,7 +154,7 @@ fn empty_strings_are_rejected() {
 
 #[test]
 fn model_use_needs_provider_and_model() {
-    for bad in ["claude", "/claude", "anthropic/", "a b/c"] {
+    for bad in ["/claude", "anthropic/", "a b/c", "two words", "-role"] {
         let msg = assert_at(&format!("[model]\nuse = \"{bad}\"\n"), Some(2), Some("model.use"));
         assert!(msg.contains("provider/model"), "{msg}");
     }

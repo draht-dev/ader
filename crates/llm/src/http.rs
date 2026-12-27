@@ -9,11 +9,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ureq::tls::TlsConfig;
-use ureq::Proxy;
+use ureq::{Proxy, SendBody};
 
 use crate::error::LlmError;
 use crate::sse::SseParser;
-use crate::{Billing, Response, StreamEvent};
+use crate::{Attempt, Billing, Response, StreamEvent};
 
 pub(crate) const MAX_RETRIES: u32 = 2;
 pub(crate) const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
@@ -75,11 +75,13 @@ fn proxy_from(get: &dyn Fn(&str) -> Option<String>) -> Option<Proxy> {
 pub(crate) struct Failure {
     pub(crate) error: LlmError,
     pub(crate) retry_after: Option<Duration>,
+    /// A cancel came before the request left: there was no request.
+    pub(crate) unsent: bool,
 }
 
 impl From<LlmError> for Failure {
     fn from(error: LlmError) -> Self {
-        Self { error, retry_after: None }
+        Self { error, retry_after: None, unsent: false }
     }
 }
 
@@ -182,8 +184,49 @@ pub(crate) fn read_error_body(raw: &[u8], json_type: bool) -> ErrorBody {
     }
 }
 
+/// Decides whether a request goes out or is cancelled first: whoever claims it first, the request thread with the last
+/// piece of the body or the caller's cancel. A request without the end of its body is none, so nothing can be answered
+/// or billed that a cancel claimed.
+#[derive(Clone, Default)]
+struct Claim(Arc<AtomicBool>);
+
+impl Claim {
+    /// Whether the caller of this is the first.
+    fn take(&self) -> bool {
+        !self.0.swap(true, Ordering::SeqCst)
+    }
+
+    fn taken(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// The body of a request, read piece by piece once the connection stands. The read of the last piece claims the
+/// request. A cancel before that ends the upload.
+struct ClaimedBody<'a> {
+    body: &'a [u8],
+    /// `None` once the request is claimed.
+    claim: Option<Claim>,
+}
+
+impl Read for ClaimedBody<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(claim) = &self.claim {
+            let last = self.body.len() <= buf.len();
+            if claim.taken() || (last && !claim.take()) {
+                return Err(std::io::Error::other("cancelled before the whole request was sent"));
+            }
+            if last {
+                self.claim = None;
+            }
+        }
+        self.body.read(buf)
+    }
+}
+
 pub(crate) struct Chunks {
     rx: Receiver<Item>,
+    claim: Claim,
 }
 
 impl Chunks {
@@ -191,14 +234,23 @@ impl Chunks {
     /// becomes a [`Failure`] through `classify` (status, raw body, retry-after).
     pub(crate) fn open(call: Call, cancel: &AtomicBool, classify: &Classify) -> Result<Self, Failure> {
         let chunks = Self::spawn(call)?;
-        let head = chunks.head(cancel)?;
+        let head = match chunks.head(cancel) {
+            Err(LlmError::Cancelled) if chunks.claim.take() => {
+                return Err(Failure { error: LlmError::Cancelled, retry_after: None, unsent: true });
+            }
+            // The provider has the request, and what it bills for it nobody will know.
+            Err(LlmError::Cancelled) => {
+                return Err(LlmError::Cancelled.with_billing(Billing::unknown()).into())
+            }
+            head => head?,
+        };
         if head.status < 300 {
             return Ok(chunks);
         }
         let mut raw = Vec::new();
         // A failed read leaves a short body; the status alone still classifies the error.
         // A cancel is not an API error, though, and the body it cut short may have held a usage: the call was
-        // answered, so the bill is unknown (a cancel before the response head is the only known zero).
+        // answered, so the bill is unknown (a cancel before the request left is the only known zero).
         let mut complete = false;
         while raw.len() < ERROR_BODY_LIMIT {
             match chunks.next(cancel) {
@@ -219,12 +271,14 @@ impl Chunks {
         }
         raw.truncate(ERROR_BODY_LIMIT);
         let error = classify(head.status, &raw, head.retry_after, complete, head.json_type);
-        Err(Failure { error, retry_after: head.retry_after })
+        Err(Failure { error, retry_after: head.retry_after, unsent: false })
     }
 
     fn spawn(call: Call) -> Result<Self, LlmError> {
         // Small bound: a slow consumer pushes back on the socket instead of buffering.
         let (tx, rx) = mpsc::sync_channel(4);
+        let claim = Claim::default();
+        let claimed = claim.clone();
         thread::Builder::new()
             .name("ader-llm-request".into())
             .spawn(move || {
@@ -232,7 +286,10 @@ impl Chunks {
                 for (name, value) in &call.headers {
                     req = req.header(*name, value);
                 }
-                let resp = match req.send(&call.body[..]) {
+                // A reader has no length of its own, and without one the body would go out in chunks.
+                let mut body = ClaimedBody { body: &call.body, claim: Some(claimed) };
+                let req = req.header("content-length", call.body.len());
+                let resp = match req.send(SendBody::from_reader(&mut body)) {
                     Ok(resp) => resp,
                     Err(e) => {
                         let _ = tx.send(Item::Head(Err(LlmError::Network(e.to_string()))));
@@ -271,7 +328,7 @@ impl Chunks {
                 }
             })
             .map_err(|e| LlmError::Network(format!("cannot start request thread: {e}")))?;
-        Ok(Self { rx })
+        Ok(Self { rx, claim })
     }
 
     fn recv(&self, cancel: &AtomicBool) -> Result<Item, LlmError> {
@@ -372,7 +429,12 @@ pub(crate) fn with_retries(
         if cancel.load(Ordering::Relaxed) {
             return Err(LlmError::Cancelled.with_earlier(earlier));
         }
-        match attempt(sink) {
+        sink.answer_began = false;
+        let result = attempt(sink);
+        if !matches!(&result, Err(f) if f.unsent) {
+            (sink.on_attempt)(Attempt::Sent { answer_began: sink.answer_began });
+        }
+        match result {
             Ok(mut r) => {
                 r.earlier_attempts = earlier;
                 return Ok(r);
@@ -398,6 +460,7 @@ pub(crate) fn with_retries(
                 if !affordable {
                     return Err(f.error.with_earlier(earlier));
                 }
+                (sink.on_attempt)(Attempt::Failed { outcome: f.error.code(), billing: own });
                 earlier.extend(own);
                 let wait = match f.retry_after {
                     Some(d) => d.min(MAX_RETRY_WAIT),
@@ -434,7 +497,10 @@ pub(crate) fn parse_retry_after(v: &str) -> Option<Duration> {
 /// Counts events handed to the caller so retries know whether output was already seen.
 pub(crate) struct Sink<'a> {
     pub(crate) f: &'a mut dyn FnMut(StreamEvent<'_>),
+    pub(crate) on_attempt: &'a mut dyn FnMut(Attempt),
     pub(crate) count: usize,
+    /// Content of an answer arrived in the current attempt, whether or not an event told of it.
+    pub(crate) answer_began: bool,
 }
 
 impl Sink<'_> {
@@ -561,6 +627,33 @@ pub(crate) fn known_reason(s: &str) -> String {
         s.to_owned()
     } else {
         "<unrecognized>".to_owned()
+    }
+}
+
+#[cfg(test)]
+mod claim_tests {
+    use super::*;
+
+    #[test]
+    fn a_request_goes_out_or_is_cancelled_whichever_claims_it_first() {
+        let read = |claim: &Claim| {
+            let mut out = Vec::new();
+            let mut body = ClaimedBody { body: b"body", claim: Some(claim.clone()) };
+            body.read_to_end(&mut out).map(|_| out)
+        };
+        let sent = Claim::default();
+        assert_eq!(read(&sent).unwrap(), b"body");
+        assert!(!sent.take(), "too late for a cancel");
+        let cancelled = Claim::default();
+        assert!(cancelled.take());
+        assert!(read(&cancelled).is_err(), "nothing goes out after the cancel");
+        // Until its last piece is read the request can still be cancelled, and then the rest stays here.
+        let claim = Claim::default();
+        let mut body = ClaimedBody { body: b"body", claim: Some(claim.clone()) };
+        let mut piece = [0; 3];
+        assert_eq!(body.read(&mut piece).unwrap(), 3);
+        assert!(claim.take(), "a cancel is in time");
+        assert!(body.read(&mut piece).is_err());
     }
 }
 
