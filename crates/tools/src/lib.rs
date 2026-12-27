@@ -373,6 +373,11 @@ impl ToolHost {
         self.pipeline.audit_error()
     }
 
+    /// A permission problem that did not stop audit logging, once per task.
+    pub fn take_audit_warning(&self) -> Option<String> {
+        self.pipeline.take_audit_warning()
+    }
+
     /// The repository search may reach its limit during a script. Report that once per task.
     pub fn take_git_warning(&self) -> Option<String> {
         self.sandbox.git.take_warning().map(|w| self.pipeline.redactor().redact_str(&w).into_owned())

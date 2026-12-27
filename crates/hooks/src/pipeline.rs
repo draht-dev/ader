@@ -142,6 +142,11 @@ impl Pipeline {
         self.log.as_ref()?.disabled()
     }
 
+    /// A permission problem that did not stop audit logging, once per task.
+    pub fn take_audit_warning(&self) -> Option<String> {
+        self.log.as_ref()?.take_permissions_warning()
+    }
+
     /// The calls finished since the last call of this method, oldest first, and how many more
     /// were not kept because [`MAX_PENDING_CALLS`] was reached.
     pub fn take_calls(&self) -> (Vec<HostCall>, u64) {

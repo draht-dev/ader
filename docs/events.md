@@ -55,6 +55,9 @@ Notes:
   the streams reaches its cap, which is `events_truncated` for events (after 10000 calls of a
   script) and a `log_full` line for the audit log.
   They are not live: a long `exec` shows up after the script.
+- A `warning` names the affected log (`.ader/audit.jsonl` or `.ader/costs.jsonl`) if a second hard link
+  stops logging for the task. If ader cannot clear group or other permissions, a `warning` gives the
+  mode and the reason, and logging continues. Each problem is reported once per log per task.
 - Redaction. One rule for every event: each configured provider credential (all provider variables ader
   read, not only the active provider's) is replaced by `[redacted]` in every string of every event,
   including `text_delta`, `final_answer`, `script_start`/`script_end`, `warning` and errors. `host_call.args` and

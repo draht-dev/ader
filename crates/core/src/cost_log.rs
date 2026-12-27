@@ -98,7 +98,7 @@ impl CostLog {
     }
 
     /// Writes a line for each of `requests`, made to the current model of `route` for `turn`. The error is what to
-    /// tell the user; it comes once, because the log is off after it.
+    /// tell the user. A permission warning leaves the log on, so report it after writing the whole batch.
     pub(crate) fn record(
         &mut self,
         route: &Route,
@@ -132,6 +132,9 @@ impl CostLog {
                 "cache_hit_rate": cache_hit_rate(&billing.usage, billing.known),
             }))?;
         }
+        if let Some(warning) = self.log.as_ref().and_then(StateLog::take_permissions_warning) {
+            return Err(warning);
+        }
         Ok(())
     }
 
@@ -140,7 +143,8 @@ impl CostLog {
         self.redactor.redact_value(&mut line);
         let text = format!("{line}\n");
         let bytes = text.len() as u64;
-        let problem = if self.written + bytes + FULL_LINE_RESERVE > self.limit {
+        let full = self.written + bytes + FULL_LINE_RESERVE > self.limit;
+        let text = if full {
             let closing = json!({
                 "v": VERSION,
                 "type": "log_full",
@@ -148,22 +152,24 @@ impl CostLog {
                 "run": self.run,
                 "limit_bytes": self.limit,
             });
-            let _ = log.append(format!("{closing}\n").as_bytes());
-            format!(
+            format!("{closing}\n")
+        } else {
+            text
+        };
+        let mut problem = match log.append(text.as_bytes()) {
+            Err(e) => format!("cannot write the cost log, so this run's further calls are not in it: {e}"),
+            Ok(()) if full => format!(
                 "the cost log is full: a run writes at most {} bytes, so its later calls are not in it",
                 self.limit
-            )
-        } else {
-            match log.append(text.as_bytes()) {
-                Ok(()) => {
-                    self.written += bytes;
-                    return Ok(());
-                }
-                Err(e) => {
-                    format!("cannot write the cost log, so this run's further calls are not in it: {e}")
-                }
+            ),
+            Ok(()) => {
+                self.written += bytes;
+                return Ok(());
             }
         };
+        if let Some(warning) = log.take_permissions_warning() {
+            problem = format!("{warning} {problem}");
+        }
         self.log = None;
         Err(problem)
     }

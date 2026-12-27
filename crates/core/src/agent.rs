@@ -1141,6 +1141,9 @@ impl Agent {
                             )));
                         }
                     }
+                    if let Some(warning) = host.take_audit_warning() {
+                        on_event(Event::SessionError(warning));
+                    }
                     log(
                         session,
                         on_event,
