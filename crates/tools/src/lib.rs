@@ -328,6 +328,7 @@ impl ToolHost {
     /// Share the file versions already seen by this conversation across tasks.
     #[must_use]
     pub fn with_seen_files(mut self, seen: Arc<SeenFiles>) -> Self {
+        self.confinement_mut().set_seen(seen.clone());
         self.seen = seen;
         self
     }

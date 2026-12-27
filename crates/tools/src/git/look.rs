@@ -1,8 +1,8 @@
 //! What a program changed in the repository: which of it is taken over, and why the rest refuses the call.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::Read;
+use std::fs::{self, DirEntry};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::thread;
 
@@ -175,8 +175,10 @@ impl Staged {
             let known = match &change.kind {
                 // A link can lead anywhere, and modes are not taken over.
                 Kind::Symlink(_) | Kind::Mode(_) => false,
-                // What is in a new folder is looked at by itself. Tools leave empty ones, such as lint-staged.
-                Kind::Dir if !gone => what != Part::Other || is_folder(&rest) || is_empty(&change.upper),
+                // What is in a new folder is looked at by itself. Git and other tools leave empty ones, such as lint-staged.
+                Kind::Dir if !gone => {
+                    what != Part::Other || is_for_objects(&rest) || holds_no_file(&change.upper)
+                }
                 _ if what == Part::Object => !gone,
                 _ => what != Part::Other,
             };
@@ -299,14 +301,15 @@ fn not_removed(common: &Path, branch: &str, before: &Before) -> Result<(), Halt>
     Ok(())
 }
 
-/// A folder that Git makes for what it keeps: `objects/ab`, `refs/rewritten` and those above them. The last one stays
-/// after a rebase, without anything in it.
-fn is_folder(path: &Path) -> bool {
-    path.starts_with("refs") || path.starts_with("objects") && path.components().count() <= 2
+/// Such as `objects/ab`.
+fn is_for_objects(folder: &Path) -> bool {
+    folder.starts_with("objects") && folder.components().count() == 2
 }
 
-fn is_empty(folder: &Path) -> bool {
-    fs::read_dir(folder).is_ok_and(|mut entries| entries.next().is_none())
+fn holds_no_file(folder: &Path) -> bool {
+    let is_dir =
+        |entry: io::Result<DirEntry>| entry.and_then(|e| e.file_type()).is_ok_and(|kind| kind.is_dir());
+    fs::read_dir(folder).is_ok_and(|mut entries| entries.all(is_dir))
 }
 
 fn exists(change: &Change) -> bool {

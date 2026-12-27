@@ -424,7 +424,10 @@ pub fn body(
             hints.extend(ownership::hint(output).filter(|_| !native));
             if !timed_out {
                 hints.extend(toolchains.missing_cache(env.sb, &req.cmd, output));
-                hints.extend(outer_repository::hint(env.sb, toolchains, &err.head));
+                if let Some(hint) = outer_repository::hint(env.sb, toolchains, &err.head) {
+                    hints.push(hint);
+                    hints.extend(job.no_commit_hint());
+                }
             }
             outcome.hint = (!hints.is_empty()).then(|| hints.join(" "));
         }

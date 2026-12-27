@@ -161,6 +161,25 @@ fn a_commit_in_the_main_checkout_is_no_conflict() {
     main.is_sound();
 }
 
+/// Nothing of the repository is in the project, so programs do not see that there is one.
+#[test]
+fn a_worktree_with_a_hook_out_of_sight_says_so() {
+    if cannot_run() {
+        return;
+    }
+    let main = Repo::new(&[]);
+    let repo = worktree(&main);
+    let hooks = repo.base.path().canonicalize().unwrap().join("hooks");
+    fs::create_dir(&hooks).unwrap();
+    main.git(&["config", "core.hooksPath", hooks.to_str().unwrap()]);
+    let result = repo.sh("git commit -q --allow-empty -m x");
+    let hint = result["sandbox_hint"].as_str().unwrap();
+    for place in [main.root.join(".git"), hooks] {
+        assert!(hint.contains(place.to_str().unwrap()), "{hint}");
+    }
+    assert_eq!(repo.log(), "first");
+}
+
 /// Only the repository can say which worktrees it has: the file in the project is part of the project.
 #[test]
 fn a_folder_that_only_says_it_is_a_worktree_is_none() {

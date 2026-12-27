@@ -1,11 +1,12 @@
 //! Which repository programs may commit to, and what in its folder stays read-only.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use super::look::{ROOTS, STATE};
-use super::settings::{is_true, unquoted};
+use super::settings::{is_true, unquoted, Raw};
 use crate::gitconfig::assignments;
 use crate::outer_repository;
 use crate::paths::Sandbox;
@@ -201,6 +202,12 @@ impl Repositories {
             .filter_map(|(i, shared, dir)| Some((i, shared, path.strip_prefix(dir).ok()?)))
             .min_by_key(|(.., rest)| rest.components().count());
         nearest.map_or((0, false, path.to_owned()), |(i, shared, rest)| (i, shared, rest.to_owned()))
+    }
+
+    /// The names of the hooks that the settings define themselves.
+    pub fn hooks(&self) -> BTreeSet<String> {
+        let names = |repo: &Repository| Raw::of(None, &repo.own, &repo.settings()).hook_names();
+        self.all.iter().flat_map(names).collect()
     }
 
     /// The files with settings that are links, by where they lead.

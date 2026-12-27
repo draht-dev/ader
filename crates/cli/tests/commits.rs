@@ -8,7 +8,7 @@ use std::path::Path;
 
 use ader_config::{Config, GitAccess, ReadGrant, SandboxBackend};
 use ader_hooks::Redactor;
-use common::repo::{cannot_run, host, Repo};
+use common::repo::{cannot_run, git_in, host, in_every_format, Repo};
 use common::*;
 use serde_json::json;
 
@@ -80,42 +80,48 @@ fn hook(path: &Path, script: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// bubblewrap mounts nothing over a link. Hooks often are one that leads to a folder of the project.
+/// bubblewrap mounts nothing over a link. Hooks often are one that leads to a folder of the project. ader's own Git needs
+/// the settings, too: they say in which format the repository is.
 #[test]
 fn a_link_in_the_folder_of_the_repository_stays_and_does_not_keep_programs_from_starting() {
     if cannot_run() {
         return;
     }
-    let repo = Repo::new(&[]);
-    fs::create_dir_all(repo.root.join("tools/hooks")).unwrap();
-    hook(&repo.root.join("tools/hooks/pre-commit"), "echo hooked >> a.txt; git add a.txt");
-    hook(&repo.root.join("tools/message"), "echo checked >> \"$1\"");
-    repo.git(&["add", "."]);
-    repo.git(&["commit", "-qm", "tools"]);
-    fs::remove_dir_all(repo.root.join(".git/hooks")).unwrap();
-    symlink("../tools/hooks", repo.root.join(".git/hooks")).unwrap();
-    symlink("../message", repo.root.join("tools/hooks/commit-msg")).unwrap();
-    for name in ["config", "info/exclude"] {
-        let (at, to) = (repo.root.join(".git").join(name), repo.base.path().join(name.replace('/', "-")));
-        fs::rename(&at, repo.root.join("tools").join(to.file_name().unwrap())).unwrap();
-        symlink(repo.root.join("tools").join(to.file_name().unwrap()), at).unwrap();
-    }
-    repo.works("echo x > x; git add x; git commit -qm x");
-    assert_eq!(repo.git(&["log", "-1", "--format=%B"]), "x\nchecked");
-    assert_eq!(repo.read("a.txt"), "one\nhooked\n");
+    in_every_format(|repo| {
+        fs::create_dir_all(repo.root.join("tools/hooks")).unwrap();
+        hook(&repo.root.join("tools/hooks/pre-commit"), "echo hooked >> a.txt; git add a.txt");
+        hook(&repo.root.join("tools/message"), "echo checked >> \"$1\"");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-qm", "tools"]);
+        fs::remove_dir_all(repo.root.join(".git/hooks")).unwrap();
+        symlink("../tools/hooks", repo.root.join(".git/hooks")).unwrap();
+        symlink("../message", repo.root.join("tools/hooks/commit-msg")).unwrap();
+        for name in ["config", "info/exclude"] {
+            let (at, to) =
+                (repo.root.join(".git").join(name), repo.root.join("tools").join(name.replace('/', "-")));
+            fs::rename(&at, &to).unwrap();
+            symlink(to, at).unwrap();
+        }
+        repo.works("echo x > x; git add x; git commit -qm x");
+        assert_eq!(repo.git(&["log", "-1", "--format=%B"]), "x\nchecked");
+        assert_eq!(repo.read("a.txt"), "one\nhooked\n");
 
-    let before = repo.listing();
-    for (change, place) in [
-        ("rm .git/hooks; mkdir .git/hooks", ".git/hooks"),
-        ("ln -sfn ../dir .git/hooks", ".git/hooks"),
-        ("rm .git/config; echo x > .git/config", ".git/config"),
-        ("mv .git/info/exclude .git/info/old", ".git/info/exclude"),
-    ] {
-        let result = repo.sh(change);
-        assert_eq!(result["rule"], "protected", "{change}: {result}");
-        assert!(result["violation"].as_str().unwrap().contains(&format!("`{place}`")), "{change}: {result}");
-        assert!(repo.listing() == before, "{change}");
-    }
+        let before = repo.listing();
+        for (change, place) in [
+            ("rm .git/hooks; mkdir .git/hooks", ".git/hooks"),
+            ("ln -sfn ../dir .git/hooks", ".git/hooks"),
+            ("rm .git/config; echo x > .git/config", ".git/config"),
+            ("mv .git/info/exclude .git/info/old", ".git/info/exclude"),
+        ] {
+            let result = repo.sh(change);
+            assert_eq!(result["rule"], "protected", "{change}: {result}");
+            assert!(
+                result["violation"].as_str().unwrap().contains(&format!("`{place}`")),
+                "{change}: {result}"
+            );
+            assert!(repo.listing() == before, "{change}");
+        }
+    });
 }
 
 /// Git commits without a hook that it does not find, and says nothing.
@@ -151,6 +157,60 @@ fn hooks_that_programs_cannot_see_keep_the_repository_read_only_until_the_user_s
         (0, "x first", "ran\n"),
         "{result}"
     );
+}
+
+/// Those of the global configuration, and since Git 2.54 those that a configuration defines itself. Nobody would notice
+/// that one did not run.
+#[test]
+fn hooks_from_the_settings_run_with_the_program_and_not_again() {
+    if cannot_run() {
+        return;
+    }
+    let repo = Repo::with_identity();
+    let home = tempfile::TempDir::new().unwrap();
+    let at = |name: &str| home.path().canonicalize().unwrap().join(name);
+    fs::create_dir(at("hooks")).unwrap();
+    hook(&at("check"), "echo global >> ran");
+    symlink(at("check"), at("hooks/pre-commit")).unwrap();
+    fs::write(
+        at(".gitconfig"),
+        "[core]\n hooksPath = ~/hooks\n[hook \"mine\"]\n event = pre-commit\n command = echo mine >> ran\n",
+    )
+    .unwrap();
+    repo.git(&["config", "hook.ours.event", "reference-transaction"]);
+    // ader's own Git does not have the files.
+    repo.git(&["config", "hook.ours.command", "test -f a.txt && echo ours >> ran"]);
+    let commit = |name: &str| {
+        let args = ["commit", "-q", "--allow-empty", "-m", name];
+        let set = |c: &mut std::process::Command| {
+            c.env("HOME", home.path());
+        };
+        repo.binary_with("hooked", "git", &args, "bwrap", set).0
+    };
+    let result = commit("x");
+    assert_eq!((code(&result), repo.log().as_str()), (0, "x first"), "{result}");
+    let ran = repo.read("ran");
+    let expected: &[&str] =
+        if git_in(&repo.root, &["hook", "list", "reference-transaction"]).stdout.is_empty() {
+            eprintln!("SKIPPED: this Git has no hooks in its settings");
+            &["global"]
+        } else {
+            &["global", "mine", "ours"]
+        };
+    assert!(expected.iter().all(|name| ran.lines().any(|line| line.starts_with(name))), "{ran}");
+
+    // The repository can say the same.
+    repo.git(&["config", "core.hooksPath", at("hooks").to_str().unwrap()]);
+    assert_eq!(code(&commit("y")), 0);
+    assert!(repo.read("ran").matches("global").count() == 2);
+
+    // Programs get the end of each link, but not another link on the way there.
+    fs::rename(at("check"), at("moved")).unwrap();
+    symlink(at("moved"), at("check")).unwrap();
+    let result = commit("never");
+    let hint = result["sandbox_hint"].as_str().unwrap();
+    assert!(hint.contains(at("check").to_str().unwrap()) && hint.contains("`sandbox.read`"), "{hint}");
+    assert_eq!(repo.log(), "y x first");
 }
 
 /// The hint says why, so that the model does not look for another way.

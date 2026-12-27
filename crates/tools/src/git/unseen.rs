@@ -2,82 +2,76 @@
 //! would commit without the hook, or add a file that the user ignores, and say nothing.
 
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use super::repo::{Repositories, Repository};
-use super::settings::{expand, Raw, UserSettings};
-
-/// Files with settings that can be links. A folder that is one stands for what is in it.
-const LINKS: [&str; 5] = ["config", "config.worktree", "info", "info/exclude", "info/attributes"];
+use super::repo::{exists, Repositories, Repository};
+use super::settings::{expand, Raw, UserSettings, HOOKS};
 
 /// Why programs cannot commit, if Git would look for something in vain there. `hidden` says what of the way to a path they
-/// cannot see. What the user's global settings name is shown to them.
+/// cannot see.
 pub fn unseen(
     repos: &Repositories,
-    settings: &UserSettings,
+    user: &UserSettings,
     home: Option<&Path>,
     hidden: &dyn Fn(&Path) -> Option<String>,
 ) -> Option<String> {
-    let global =
-        settings.values.iter().find(|(key, _)| *key == "core.hooksPath").map(|(_, dir)| dir.as_str());
-    let look = Look { home, hidden };
     repos.all.iter().find_map(|repo| {
-        let files = repos.files(repo).unwrap_or_else(|| repos.project.clone());
+        // The folder of a submodule stays when it is not checked out any more.
+        let files = repos.files(repo).filter(|files| exists(&files.join(".git")))?;
         let raw = Raw::of(home, &repo.own, &repo.settings());
-        look.settings(repo, &files, &raw)
-            .or_else(|| look.hooks(repo, &files, raw.last("core.hookspath"), global))
+        let look = Look { repo, files: &files, raw: &raw, user, home, hidden };
+        look.settings().or_else(|| look.hooks())
     })
 }
 
+/// One of the repositories.
 struct Look<'a> {
+    repo: &'a Repository,
+    /// Where the working tree is.
+    files: &'a Path,
+    raw: &'a Raw<'a>,
+    user: &'a UserSettings,
     home: Option<&'a Path>,
     hidden: &'a dyn Fn(&Path) -> Option<String>,
 }
 
 impl Look<'_> {
-    /// The settings files, the ones they include, and the lists they name. `files`: where the working tree is.
-    fn settings(&self, repo: &Repository, files: &Path, raw: &Raw<'_>) -> Option<String> {
-        let links = [&repo.own, &repo.common].into_iter().flat_map(|dir| LINKS.map(|name| dir.join(name)));
-        let last =
-            |key: &str| raw.last(key).map(|value| (key.to_owned(), value.to_owned(), files.to_owned()));
-        let lists = ["core.excludesfile", "core.attributesfile"].into_iter().filter_map(last);
-        let included =
-            raw.included.iter().map(|(value, base)| ("include.path".into(), value.clone(), base.clone()));
-        links
-            .filter(|path| path.is_symlink())
-            .find_map(|path| self.lost(&format!("`{}`", path.display()), &path))
-            .or_else(|| included.chain(lists).find_map(|(key, value, base)| self.named(&key, &value, &base)))
+    /// What the repository says about `key`, or else the user.
+    fn last(&self, key: &str) -> Option<&str> {
+        self.raw.last(&key.to_ascii_lowercase()).or_else(|| self.user.value(key))
     }
 
-    /// The folder with the hooks, and the ones in it that are links. `named`: what the repository's settings say.
-    fn hooks(
-        &self,
-        repo: &Repository,
-        files: &Path,
-        named: Option<&str>,
-        global: Option<&str>,
-    ) -> Option<String> {
-        let dir = match (named, global) {
+    /// The settings files that are links, the ones they include, and the lists they name.
+    fn settings(&self) -> Option<String> {
+        // A folder that is a link stands for what is in it.
+        let info = ["info", "info/exclude", "info/attributes"].map(|name| self.repo.common.join(name));
+        let mut links = self.repo.settings().into_iter().chain(info).filter(|path| path.is_symlink());
+        let mut included = self.raw.included.iter();
+        let mut lists = ["core.excludesFile", "core.attributesFile"].into_iter();
+        links
+            .find_map(|path| self.lost(&format!("`{}`", path.display()), &path))
+            .or_else(|| included.find_map(|(value, base)| self.named("include.path", value, base)))
+            .or_else(|| lists.find_map(|key| self.named(key, self.last(key)?, self.files)))
+    }
+
+    /// The folder with the hooks, and the ones in it that are links.
+    fn hooks(&self) -> Option<String> {
+        let (dir, why) = match self.last(HOOKS) {
             // For Git that is a folder without hooks.
-            (Some(""), _) => return None,
-            (Some(value), _) => {
-                let why = self.named("core.hookspath", value, files);
-                if why.is_some() {
-                    return why;
-                }
-                files.join(value)
+            Some("") => return None,
+            Some(value) => (self.files.join(value), self.named(HOOKS, value, self.files)),
+            None => {
+                let dir = self.repo.common.join("hooks");
+                let why = self.lost(&format!("`{}`", dir.display()), &dir);
+                (dir, why)
             }
-            (None, Some(global)) if Path::new(global).is_absolute() => return None,
-            (None, Some(global)) => files.join(global),
-            (None, None) => repo.common.join("hooks"),
         };
-        let what = |path: &Path| format!("the hook `{}`", path.display());
-        self.lost(&format!("`{}`", dir.display()), &dir).or_else(|| {
-            let hooks = fs::read_dir(&dir).into_iter().flatten().flatten().map(|entry| entry.path());
-            hooks
-                .filter(|path| path.is_symlink() && path.is_file())
-                .find_map(|path| self.lost(&what(&path), &path))
-        })
+        // Git runs no other files.
+        let runs = |path: &Path| fs::metadata(path).is_ok_and(|to| to.is_file() && to.mode() & 0o111 != 0);
+        let entries = fs::read_dir(&dir).into_iter().flatten().flatten().map(|entry| entry.path());
+        let mut links = entries.filter(|path| path.is_symlink() && runs(path));
+        why.or_else(|| links.find_map(|path| self.lost(&format!("the hook `{}`", path.display()), &path)))
     }
 
     /// Nothing for a setting that leads nowhere: for the user it is the same.
@@ -107,11 +101,17 @@ impl Look<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    use ader_config::{Config, ReadGrant};
+    use ader_sandbox::Backend;
 
     use super::*;
+    use crate::paths::Sandbox;
+    use crate::toolchain::Toolchains;
 
-    /// A repository in `p` and other folders beside it. Programs see what is in `p` and in `shared`.
+    /// A repository in `p` and other folders beside it. Programs see what is in `p`, in `shared` and what the user's own
+    /// settings in `home` name.
     fn check(prepare: impl Fn(&Path)) -> Option<String> {
         let dir = tempfile::tempdir().unwrap();
         let top = dir.path().canonicalize().unwrap();
@@ -120,17 +120,28 @@ mod tests {
         }
         for file in ["p/tools/check", "shared/check", "other/check", "home/settings", "p/.git/config"] {
             fs::write(top.join(file), "").unwrap();
+            fs::set_permissions(top.join(file), fs::Permissions::from_mode(0o755)).unwrap();
         }
         prepare(&top);
-        let git = top.join("p/.git");
-        let all = vec![Repository { own: git.clone(), common: git.clone(), kept: None, open: Vec::new() }];
-        let repos = Repositories { project: top.join("p"), top: git, all, fixed: Vec::new() };
-        let hidden = |path: &Path| {
-            let real = path.canonicalize().unwrap();
-            let seen = [top.join("p"), top.join("shared")].iter().any(|dir| real.starts_with(dir));
-            (!seen).then(|| real.strip_prefix(&top).unwrap().display().to_string())
+        let (git, home) = (top.join("p/.git"), top.join("home"));
+        let repo = |own: &Path| Repository {
+            own: own.to_owned(),
+            common: own.to_owned(),
+            kept: None,
+            open: Vec::new(),
         };
-        unseen(&repos, &UserSettings::default(), Some(&top.join("home")), &hidden)
+        let all = vec![repo(&git), repo(&git.join("modules/lib"))];
+        let repos = Repositories { project: top.join("p"), top: git.clone(), all, fixed: Vec::new() };
+        let user = UserSettings::read(&git, &|name| (name == "HOME").then(|| home.clone().into())).unwrap();
+
+        let mut config = Config::default();
+        config.sandbox.read = vec![ReadGrant { name: top.join("shared"), target: top.join("shared") }];
+        let sb = Sandbox::new(&top.join("p"), &config.allow).unwrap();
+        let toolchains = Toolchains::new(&sb, &config.sandbox, &[]);
+        let also: Vec<&Path> = user.files.iter().map(|file| file.as_path()).collect();
+        let hidden = |path: &Path| toolchains.hidden(&sb, Backend::Bwrap, path, &also);
+        let why = unseen(&repos, &user, Some(&home), &hidden)?;
+        Some(why.replace(&format!("{}/", top.display()), ""))
     }
 
     #[test]
@@ -186,10 +197,11 @@ mod tests {
             assert_eq!(with(config), None, "{config}");
         }
         for (config, named) in [
-            ("[core]\n\thooksPath = ../other\n", "`core.hookspath = ../other`"),
-            ("[core]\n\thooksPath = ~/hooks\n", "`core.hookspath = ~/hooks`"),
-            ("[core]\n\thooksPath = ~somebody/hooks\n", "`core.hookspath = ~somebody/hooks`"),
-            ("[core]\n\texcludesFile = TOP/other/check\n", "/other/check`"),
+            ("[core]\n\thooksPath = ../other\n", "`core.hooksPath = ../other`"),
+            ("[core]\n\thooksPath = ~/hooks\n", "`core.hooksPath = ~/hooks`"),
+            ("[core]\n\thooksPath = ~somebody/hooks\n", "`core.hooksPath = ~somebody/hooks`"),
+            ("[core]\n\texcludesFile = TOP/other/check\n", "`core.excludesFile = other/check`"),
+            ("[core]\n\tattributesFile = link\n", "`core.attributesFile = link`"),
             ("[include]\n\tpath = ../../other/check\n", "`include.path = ../../other/check`"),
             ("[include]\n\tpath = ~/settings\n", "`include.path = ~/settings`"),
         ] {
@@ -198,12 +210,86 @@ mod tests {
         }
     }
 
+    /// Programs get what they name, but not each link on the way there.
     #[test]
-    fn hooks_that_the_user_does_not_use_do_not_matter() {
-        let why = check(|top| {
+    fn the_users_own_settings_count_where_the_repository_says_nothing() {
+        let with = |global: &'static str, own: &'static str| {
+            check(move |top| {
+                fs::write(top.join("home/.gitconfig"), global).unwrap();
+                fs::write(top.join("p/.git/config"), own.replace("TOP", top.to_str().unwrap())).unwrap();
+                symlink(top.join("other/check"), top.join("p/link")).unwrap();
+                symlink(top.join("other/check"), top.join("p/.git/hooks/pre-commit")).unwrap();
+                symlink(top.join("other/check"), top.join("home/hooks/pre-commit")).unwrap();
+                symlink(top.join("other/check"), top.join("home/second")).unwrap();
+                fs::create_dir(top.join("home/far")).unwrap();
+                symlink(top.join("home/second"), top.join("home/far/pre-commit")).unwrap();
+            })
+        };
+        for (global, own) in [
+            ("[core]\n\thooksPath = ~/hooks\n", ""),
+            ("[core]\n\thooksPath = ~/hooks\n", "[core]\n\thooksPath = TOP/home/hooks\n"),
+            ("[core]\n\thooksPath =\n", ""),
+            ("[core]\n\thooksPath = tools\n\texcludesFile = tools/check\n", ""),
+            (
+                "[core]\n\thooksPath = tools\n\texcludesFile = link\n",
+                "[core]\n\texcludesFile = tools/check\n",
+            ),
+        ] {
+            assert_eq!(with(global, own), None, "{global}{own}");
+        }
+        for (global, named) in [
+            ("", "the hook `p/.git/hooks/pre-commit` needs other/check,"),
+            ("[core]\n\thooksPath = ~/far\n", "the hook `home/far/pre-commit` needs home/second (a link"),
+            (
+                "[core]\n\thooksPath = tools\n\texcludesFile = link\n",
+                "`core.excludesFile = link` needs other/check,",
+            ),
+        ] {
+            let why = with(global, "").unwrap_or_else(|| panic!("{global}"));
+            assert!(why.contains(named), "{global}: {why}");
+        }
+    }
+
+    #[test]
+    fn what_git_does_not_use_does_not_matter() {
+        let hidden = |top: &Path, at: &str| {
+            fs::create_dir_all(top.join(at).parent().unwrap()).unwrap();
+            symlink(top.join("other/check"), top.join(at)).unwrap();
+        };
+        let other_hooks = check(|top| {
             fs::write(top.join("p/.git/config"), "[core]\n\thooksPath = tools\n").unwrap();
-            symlink(top.join("other/check"), top.join("p/.git/hooks/pre-commit")).unwrap();
+            hidden(top, "p/.git/hooks/pre-commit");
         });
-        assert_eq!(why, None);
+        assert_eq!(other_hooks, None);
+        let not_executable = check(|top| {
+            fs::set_permissions(top.join("other/check"), fs::Permissions::from_mode(0o644)).unwrap();
+            hidden(top, "p/.git/hooks/README");
+        });
+        assert_eq!(not_executable, None);
+
+        let worktree_settings = |on: &'static str| {
+            check(move |top| {
+                fs::write(top.join("p/.git/config"), format!("[extensions]\n\tworktreeConfig = {on}\n"))
+                    .unwrap();
+                hidden(top, "p/.git/config.worktree");
+            })
+        };
+        assert_eq!(worktree_settings("false"), None);
+        assert!(worktree_settings("true").is_some_and(|why| why.contains("config.worktree")));
+
+        // Git keeps the folder of a submodule when it removes the files.
+        let submodule = |checked_out: bool| {
+            check(move |top| {
+                hidden(top, "p/.git/modules/lib/hooks/pre-commit");
+                let config = "[core]\n\tworktree = ../../../lib\n";
+                fs::write(top.join("p/.git/modules/lib/config"), config).unwrap();
+                fs::create_dir(top.join("p/lib")).unwrap();
+                if checked_out {
+                    fs::write(top.join("p/lib/.git"), "gitdir: ../.git/modules/lib\n").unwrap();
+                }
+            })
+        };
+        assert_eq!(submodule(false), None);
+        assert!(submodule(true).is_some_and(|why| why.contains("modules/lib/hooks/pre-commit")));
     }
 }

@@ -276,6 +276,10 @@ fn what_git_leaves_behind_in_its_folder_is_no_reason_to_refuse_a_call() {
         repo.works("mkdir -p .git/subtree-cache/7; echo x > .git/subtree-cache/7/x; git tag v1");
         assert_eq!(repo.git(&["tag"]), "v1");
         assert!(!repo.root.join(".git/subtree-cache").exists());
+        // Folders without a file.
+        repo.works("mkdir -p .git/tool/a/b .git/info/c; git tag v2");
+        assert_eq!(repo.git(&["tag"]), "v1\nv2");
+        assert!(!repo.root.join(".git/tool").exists());
     });
 }
 
@@ -491,7 +495,8 @@ fn an_object_that_nothing_refers_to_is_there_for_the_next_call() {
         File::create(&lock).unwrap();
         let result = repo.sh("echo blob | git hash-object -w --stdin");
         fs::remove_file(lock).unwrap();
-        assert_eq!((code(&result), result.get("applied_changes")), (0, None), "{result}");
+        let counted = ["applied_changes", "discarded_changes"].map(|key| result.get(key));
+        assert_eq!((code(&result), counted), (0, [None, None]), "{result}");
         assert_eq!(repo.git(&["cat-file", "blob", result["stdout"].as_str().unwrap().trim()]), "blob");
     });
 }

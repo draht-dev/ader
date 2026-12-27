@@ -15,6 +15,7 @@ mod unseen;
 pub mod version;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub use process::Runner;
 pub use repo::Repositories;
@@ -22,6 +23,7 @@ pub use settings::{environment, write, UserSettings};
 pub use take::{Moved, Take};
 pub use unseen::unseen;
 
+use crate::seen::SeenFiles;
 use crate::stage::{CollectError, Stop};
 
 /// Of a word of the command, in the log of the references.
@@ -87,6 +89,8 @@ pub struct Staged {
     pub why: String,
     /// The user signs commits.
     pub signs: bool,
+    /// With the objects that earlier calls stored.
+    pub seen: Arc<SeenFiles>,
 }
 
 impl Staged {

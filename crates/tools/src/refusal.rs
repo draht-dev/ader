@@ -17,13 +17,15 @@ const GIT_SETTINGS: &str =
 /// Git writes a setting or the `.git` file of a submodule again, although nothing in it changes.
 const SUBMODULE_WORDS: [&str; 2] = ["could not set 'core.worktree'", "/.git' for writing"];
 const GIT_SUBMODULE: &str =
-    "`git submodule update` and `--recurse-submodules` do not work here. Use `git -C <submodule> checkout <commit>` \
-                             with the commit that `git ls-files -s <submodule>` names.";
+    "`git submodule update` and `--recurse-submodules` do not work here. Switch or merge without that option first, then \
+                             use `git -C <submodule> checkout <commit>` with the commit that `git ls-files -s <submodule>` \
+                             names.";
 /// `git rm` says so of a submodule only, when the files in it are gone already.
 const GONE_WORDS: &str = "fatal: could not remove '";
 const GIT_GONE: &str =
-    "A program cannot remove a submodule, because the `.git` in it stays. `git -C <submodule> checkout .` brings its \
-                        files back. Say that the user should run `git rm <submodule>`.";
+    "A program cannot remove a submodule, because the `.git` in it stays, but the files in it are gone now. `git -C \
+                        <submodule> checkout .` brings back those that Git tracks, not the ignored ones. Say that the user \
+                        should run `git rm <submodule>`.";
 /// What a program writes first when it stages or commits. In a repository it may commit to, this is never read-only.
 const LOCK_WORDS: &str = "index.lock'";
 const GIT_OTHER: &str =
@@ -90,6 +92,11 @@ impl Refusals {
     }
 }
 
+/// Why programs cannot commit although the user allows it.
+pub fn no_commit(why: &str) -> String {
+    format!("The user lets programs commit, but that is not possible here: {why}.")
+}
+
 /// Whether `line`, in lower case, says that a change was refused. git reports a `.git` it cannot read as "denied":
 /// `outer_repository` speaks of that.
 fn denied(line: &str) -> bool {
@@ -103,9 +110,7 @@ pub fn hint(native: bool, git: Git<'_>, code: Option<i32>, stderr: &[u8]) -> Opt
     }
     let text = String::from_utf8_lossy(stderr).to_lowercase();
     let no_commit = match git {
-        Git::NoCommit(why) => {
-            format!("{GIT} The user lets programs commit, but that is not possible here: {why}.")
-        }
+        Git::NoCommit(why) => format!("{GIT} {}", no_commit(why)),
         _ => String::new(),
     };
     let in_submodule = SUBMODULE_WORDS.iter().any(|words| text.contains(words));
@@ -131,6 +136,8 @@ pub fn hint(native: bool, git: Git<'_>, code: Option<i32>, stderr: &[u8]) -> Opt
         } else if in_git {
             match git {
                 Git::Read => GIT,
+                // Only the owner of the files can help there: what the sandbox closes is a read-only file system.
+                Git::Commit if line.contains("permission denied") => continue,
                 Git::Commit if in_submodule => GIT_SUBMODULE,
                 Git::Commit if line.contains(LOCK_WORDS) => GIT_OTHER,
                 Git::Commit => GIT_SETTINGS,
@@ -209,6 +216,7 @@ mod tests {
             assert_eq!(hint(text).as_deref(), Some(expected), "{text}");
         }
         assert_eq!(hint("rm: could not remove 'lib'"), None);
+        assert_eq!(hint("fatal: Unable to create '/p/.git/index.lock': Permission denied"), None);
     }
 
     #[test]

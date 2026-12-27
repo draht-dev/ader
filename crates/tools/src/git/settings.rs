@@ -2,6 +2,7 @@
 //! ignored everywhere, which attributes files have, how lines end and which hooks run. Never the whole file, as it can hold tokens
 //! (`url.<base>.insteadOf`, `http.extraHeader`).
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -13,6 +14,7 @@ use crate::gitconfig::{self, assignments};
 const MAX_INCLUDES: usize = 10;
 const MAX_CONFIG_BYTES: u64 = 1 << 20;
 const ATTRIBUTES: &str = "core.attributesFile";
+pub(super) const HOOKS: &str = "core.hooksPath";
 /// Who commits, and how lines end.
 const PLAIN: [&str; 9] = [
     "user.name",
@@ -45,7 +47,7 @@ const PROGRAMS: [(&str, &str); 7] = [
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct UserSettings {
     /// Key and value, as Git's configuration file for the program gets them.
-    pub values: Vec<(&'static str, String)>,
+    pub values: Vec<(String, String)>,
     /// The files outside the project they name: the lists of ignored files and of attributes, and the hooks.
     pub files: Vec<PathBuf>,
     /// The user has commits signed. Programs do not get the keys.
@@ -61,32 +63,38 @@ impl UserSettings {
         let last = |key: &str| raw.last(key);
         let mut out = Self { signs: last("commit.gpgsign").is_some_and(is_true), ..Self::default() };
         for key in PLAIN {
-            out.values.extend(last(&key.to_ascii_lowercase()).map(|value| (key, value.to_owned())));
+            out.values
+                .extend(last(&key.to_ascii_lowercase()).map(|value| (key.to_owned(), value.to_owned())));
         }
+        out.values.extend(raw.hooks().cloned());
+        let expand = |name: &str, value: &str| {
+            let unknown = || format!("{name} is `{value}` in the user's global Git configuration");
+            expand(value, home.as_deref()).ok_or_else(unknown)
+        };
 
         let default = |name: &str| {
             let set = env("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty()).map(PathBuf::from);
             Some(set.or_else(|| Some(home.as_ref()?.join(".config")))?.join(name))
         };
-        for (key, name, usual) in [
-            ("core.excludesfile", "core.excludesFile", "git/ignore"),
-            ("core.attributesfile", ATTRIBUTES, "git/attributes"),
-        ] {
-            let file = last(key).map_or_else(|| default(usual), |value| expand(value, home.as_deref()));
+        for (name, usual) in [("core.excludesFile", "git/ignore"), (ATTRIBUTES, "git/attributes")] {
+            let file = match last(&name.to_ascii_lowercase()) {
+                Some(value) => Some(expand(name, value)?),
+                None => default(usual),
+            };
             // One in the project, where Git starts to look.
             if let Some(file) = file.as_ref().filter(|file| file.is_relative()) {
-                out.values.push((name, text(file)?));
+                out.values.push((name.to_owned(), text(file)?));
             } else if let Some(file) =
                 file.and_then(|file| file.canonicalize().ok()).filter(|file| file.is_file())
             {
-                out.values.push((name, text(&file)?));
+                out.values.push((name.to_owned(), text(&file)?));
                 out.files.push(file);
             }
         }
 
-        if let Some(value) = last("core.hookspath").filter(|value| !value.is_empty()) {
-            let unknown = || format!("core.hooksPath is `{value}` in the user's global Git configuration");
-            let dir = expand(value, home.as_deref()).ok_or_else(unknown)?;
+        // Without a value Git runs none, also not those of the repository.
+        if let Some(value) = last("core.hookspath") {
+            let dir = expand(HOOKS, value)?;
             match dir.canonicalize() {
                 Ok(real) if dir.is_absolute() => {
                     // A hook is often a link to a file somewhere else.
@@ -94,14 +102,19 @@ impl UserSettings {
                     let links = hooks.filter(|path| path.is_symlink());
                     out.files
                         .extend(links.filter_map(|link| link.canonicalize().ok()).filter(|to| to.is_file()));
-                    out.values.push(("core.hooksPath", text(&real)?));
+                    out.values.push((HOOKS.to_owned(), text(&real)?));
                     out.files.push(real);
                 }
                 // One in the project, or none.
-                _ => out.values.push(("core.hooksPath", value.to_owned())),
+                _ => out.values.push((HOOKS.to_owned(), value.to_owned())),
             }
         }
         Ok(out)
+    }
+
+    /// What programs get as `key`.
+    pub fn value(&self, key: &str) -> Option<&str> {
+        self.values.iter().find(|(name, _)| name == key).map(|(_, value)| value.as_str())
     }
 
     /// As a configuration file.
@@ -117,16 +130,15 @@ impl UserSettings {
 
     /// The file outside the project that [`UserSettings::identity`] names.
     pub fn attributes(&self) -> Option<PathBuf> {
-        let file =
-            self.values.iter().find(|(key, _)| *key == ATTRIBUTES).map(|(_, file)| PathBuf::from(file));
-        file.filter(|file| file.is_absolute())
+        self.value(ATTRIBUTES).map(PathBuf::from).filter(|file| file.is_absolute())
     }
 
     fn lines(&self, wanted: &[&str]) -> String {
         let mut file = String::new();
         let wanted = |key: &str| wanted.iter().any(|start| key.starts_with(start));
         for (key, value) in self.values.iter().filter(|(key, _)| wanted(key)) {
-            let (section, name) = key.split_once('.').unwrap_or((key, ""));
+            // `core`, or `hook "name"`.
+            let (section, name) = key.rsplit_once('.').unwrap_or((key, ""));
             let value =
                 value.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\t', "\\t");
             file += &format!("[{section}]\n\t{name} = \"{value}\"\n");
@@ -191,6 +203,31 @@ impl<'a> Raw<'a> {
         self.found.iter().rev().find(|(name, _)| name == key).map(|(_, value)| value.as_str())
     }
 
+    /// The hooks that the settings define themselves, as Git can since version 2.54. One can have several events.
+    fn hooks(&self) -> impl Iterator<Item = &(String, String)> {
+        let first = |key: &str| key.split(|c: char| !c.is_ascii_alphanumeric()).next() == Some("hook");
+        self.found.iter().filter(move |(key, _)| first(key))
+    }
+
+    /// Their names.
+    pub fn hook_names(&self) -> BTreeSet<String> {
+        let name = |key: &str| {
+            let (section, _) = key.rsplit_once('.')?;
+            // `hook "name"`, or `hook.name` as it was written long ago.
+            let name = match section.split_once('"') {
+                Some((_, quoted)) => quoted.strip_suffix('"')?,
+                None => section.split_once('.')?.1,
+            };
+            let mut chars = name.chars();
+            let plain = std::iter::from_fn(|| match chars.next() {
+                Some('\\') => chars.next(),
+                other => other,
+            });
+            Some(plain.collect())
+        };
+        self.hooks().filter_map(|(key, _)| name(key)).collect()
+    }
+
     /// A file that is missing or cannot be read says nothing, as for Git.
     fn read(&mut self, file: &Path, depth: usize) {
         let Some(text) = fs::metadata(file)
@@ -200,7 +237,7 @@ impl<'a> Raw<'a> {
         else {
             return;
         };
-        for (section, key, value) in assignments(&String::from_utf8_lossy(&text)) {
+        for (section, key, value) in assignments(&joined(&String::from_utf8_lossy(&text))) {
             let value = unquoted(value);
             let base = file.parent().unwrap_or(Path::new("/"));
             let included = match section.split_once('"') {
@@ -275,6 +312,31 @@ fn name_matches(pattern: &[u8], name: &[u8]) -> bool {
         (Some((a, rest)), Some((b, others))) => a == b && name_matches(rest, others),
         _ => false,
     }
+}
+
+/// Every value in one line: a `\` at the end of a line, but not of a comment, goes on in the next one.
+fn joined(text: &str) -> String {
+    let (mut out, mut quoted) = (String::with_capacity(text.len()), false);
+    for line in text.lines() {
+        let mut chars = line.chars();
+        let goes_on = loop {
+            match chars.next() {
+                None => break false,
+                Some('#' | ';') if !quoted => break false,
+                Some('\\') if chars.as_str().is_empty() => break true,
+                Some('\\') => drop(chars.next()),
+                Some('"') => quoted = !quoted,
+                Some(_) => {}
+            }
+        };
+        if goes_on {
+            out.push_str(&line[..line.len() - 1]);
+        } else {
+            out.extend([line, "\n"]);
+            quoted = false;
+        }
+    }
+    out
 }
 
 /// A value as Git reads it: quotes can be anywhere in it, and a comment ends it.
@@ -355,8 +417,7 @@ mod tests {
         }
 
         fn value(&self, repository: &str, key: &str) -> Option<String> {
-            let read = self.read(repository).unwrap();
-            read.values.into_iter().rev().find(|(name, _)| *name == key).map(|(_, value)| value)
+            self.read(repository).unwrap().value(key).map(str::to_owned)
         }
     }
 
@@ -402,7 +463,7 @@ mod tests {
             Home::new(&[(".gitconfig", "[commit]\n\tgpgSign ; always\n[user]\n\tuseConfigOnly\n\n# x\n")]);
         let read = home.read("p/.git").unwrap();
         assert!(read.signs);
-        assert_eq!(read.values, [("user.useConfigOnly", "true".to_owned())]);
+        assert_eq!(read.values, [("user.useConfigOnly".to_owned(), "true".to_owned())]);
     }
 
     /// Git looks for it from the top of the working tree, whatever folder ader runs in.
@@ -412,15 +473,17 @@ mod tests {
             Home::new(&[(".gitconfig", "[core]\n excludesFile = ignored\n attributesFile = .attributes\n")]);
         let read = home.read("p/.git").unwrap();
         let expected = [("core.excludesFile", "ignored"), ("core.attributesFile", ".attributes")];
-        assert_eq!(read.values, expected.map(|(key, file)| (key, file.to_owned())));
+        assert_eq!(read.values, expected.map(|(key, file)| (key.to_owned(), file.to_owned())));
         assert_eq!((read.files.len(), read.attributes()), (0, None));
     }
 
     #[test]
     fn a_value_survives_the_way_into_the_file_for_the_program() {
         let odd = "a \"b\" \\c;#d\te";
-        let settings =
-            UserSettings { values: vec![("user.name", odd.to_owned())], ..UserSettings::default() };
+        let settings = UserSettings {
+            values: vec![("user.name".to_owned(), odd.to_owned())],
+            ..UserSettings::default()
+        };
         let file = settings.file();
         let (_, key, raw) = assignments(&file).next().unwrap();
         assert_eq!((key.as_str(), unquoted(raw).as_str()), ("name", odd));
@@ -474,9 +537,47 @@ mod tests {
         assert_eq!(relative.read("p/.git").unwrap().files, Vec::<PathBuf>::new());
         assert_eq!(relative.value("p/.git", "core.hooksPath").as_deref(), Some(".husky"));
 
-        // Nobody would notice that these do not run.
-        let other = Home::new(&[(".gitconfig", "[core]\n hooksPath = ~somebody/hooks\n")]);
-        assert!(other.read("p/.git").is_err());
+        // The user has those of the repository switched off.
+        let none = Home::new(&[(".gitconfig", "[core]\n hooksPath =\n")]);
+        assert_eq!(none.read("p/.git").unwrap().file(), "[core]\n\thooksPath = \"\"\n");
+
+        // Nobody would notice that these do not run, or that all files are added.
+        for key in ["hooksPath", "excludesFile"] {
+            let other = Home::new(&[(".gitconfig", &format!("[core]\n {key} = ~somebody/x\n"))]);
+            let why = other.read("p/.git").unwrap_err();
+            assert!(why.contains(&format!("core.{key} is `~somebody/x`")), "{why}");
+        }
+    }
+
+    /// Git can have them in its settings since version 2.54. A name can hold anything.
+    #[test]
+    fn hooks_that_the_settings_define_reach_a_program_in_their_order() {
+        let config = "[hook \"a.b\"]\n event = pre-commit\n event = commit-msg\n command = check \\\n  \"--all\" # x\n\
+                      [Hook \"say \\\"hi\\\"\"] enabled = false\n[hook.old]\n event = pre-push\n[hooks] x = y\n";
+        let home = Home::new(&[(".gitconfig", config)]);
+        assert_eq!(
+            home.read("p/.git").unwrap().file(),
+            "[hook \"a.b\"]\n\tevent = \"pre-commit\"\n[hook \"a.b\"]\n\tevent = \"commit-msg\"\n\
+             [hook \"a.b\"]\n\tcommand = \"check   --all\"\n[hook \"say \\\"hi\\\"\"]\n\tenabled = \"false\"\n\
+             [hook.old]\n\tevent = \"pre-push\"\n"
+        );
+        let file = home.path().join(".gitconfig");
+        let names = Raw::of(None, Path::new("/p"), &[file]).hook_names();
+        assert_eq!(names.into_iter().collect::<Vec<_>>(), ["a.b", "old", "say \"hi\""]);
+    }
+
+    #[test]
+    fn a_value_goes_on_in_the_next_line_unless_a_comment_ends_it() {
+        for (text, expected) in [
+            ("a = b \\\n c\nd = e\n", "a = b  c\nd = e\n"),
+            ("a = \"b;\\\n#c\"\nd = e\n", "a = \"b;#c\"\nd = e\n"),
+            ("a = b # c \\\nd = e\n", "a = b # c \\\nd = e\n"),
+            ("; c \\\nd = e\n", "; c \\\nd = e\n"),
+            ("a = b\\\\\nd = e\n", "a = b\\\\\nd = e\n"),
+            ("a = b\\", "a = b"),
+        ] {
+            assert_eq!(joined(text), expected);
+        }
     }
 
     #[test]

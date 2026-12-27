@@ -3,6 +3,9 @@
 
 mod common;
 
+use std::sync::Arc;
+
+use ader_tools::SeenFiles;
 use common::repo::{cannot_run, Repo};
 use common::*;
 
@@ -168,6 +171,14 @@ fn content_that_a_filter_of_the_user_should_have_changed_is_refused() {
     let result = repo.sh("echo raw > x.big; git add x.big");
     assert!(result["violation"].as_str().unwrap().contains("`large`"), "{result}");
     assert!(repo.listing() == before);
+
+    // Alone the object says nothing about a file, but it is there for the next prompt of the conversation.
+    let seen = Arc::new(SeenFiles::default());
+    let sh = |script| sh(&repo.host().with_seen_files(seen.clone()), script);
+    let result = sh("echo raw > x.bin; git add x.bin; git reset -q x.bin");
+    assert_eq!((code(&result), result.get("discarded_changes")), (0, None), "{result}");
+    let result = sh("git add x.bin");
+    assert!(result["violation"].as_str().unwrap().contains("`large`"), "{result}");
 }
 
 /// What is stored already and only moves, and a filter that is in the repository's settings.

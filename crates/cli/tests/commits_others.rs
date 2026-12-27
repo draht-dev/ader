@@ -4,12 +4,13 @@
 mod common;
 
 use std::fs;
+use std::process::Output;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use ader_engine::{CallContext, Host};
-use common::repo::{cannot_run, in_every_format, Repo};
+use common::repo::{cannot_run, git_in, in_every_format, Repo};
 use common::*;
 use serde_json::{json, Value};
 
@@ -143,6 +144,31 @@ fn a_branch_that_the_user_removes_while_a_program_goes_to_it_is_a_conflict() {
     });
 }
 
+/// Goes from `main` to `side` with the Git command `how`. The user runs `git` when the files are in place and all locks are
+/// taken: Git has to look at the content of the new file then, and waits for the user here.
+fn late(repo: &Repo, how: &[&str], git: &[&str]) -> (Value, Output) {
+    repo.git(&["switch", "-qc", "side"]);
+    repo.write("a.txt", "side\n");
+    repo.write(".gitattributes", "a.txt filter=slow\n");
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-qm", "side"]);
+    repo.git(&[how, &["main"]].concat());
+    repo.git(&["config", "filter.slow.clean", "until test -e .git/done; do sleep 0.02; done; cat"]);
+    let (host, script) = (repo.host(), format!("git -c filter.slow.clean=cat {} side", how.join(" ")));
+    thread::scope(|scope| {
+        let run = scope.spawn(|| sh(&host, &script));
+        let start = Instant::now();
+        while repo.read("a.txt") != "side\n" {
+            assert!(!run.is_finished() && start.elapsed() < Duration::from_secs(60));
+            thread::sleep(Duration::from_millis(2));
+        }
+        let theirs = git_in(&repo.root, git);
+        assert!(!run.is_finished());
+        fs::write(repo.root.join(".git/done"), "").unwrap();
+        (run.join().unwrap(), theirs)
+    })
+}
+
 /// From the moment ader looked at it until its last step.
 #[test]
 fn nobody_can_remove_the_branch_that_a_call_is_about_to_go_to() {
@@ -150,28 +176,29 @@ fn nobody_can_remove_the_branch_that_a_call_is_about_to_go_to() {
         return;
     }
     let repo = Repo::new(&[]);
-    repo.git(&["switch", "-qc", "side"]);
-    repo.write("a.txt", "side\n");
-    repo.write(".gitattributes", "a.txt filter=slow\n");
-    repo.git(&["add", "."]);
-    repo.git(&["commit", "-qm", "side"]);
-    repo.git(&["switch", "-q", "main"]);
-    // Git has to look at the content of the new file, with the files in place and all locks taken.
-    repo.git(&["config", "filter.slow.clean", "sleep 1; cat"]);
-    let host = repo.host();
-    let result = thread::scope(|scope| {
-        let run = scope.spawn(|| sh(&host, "git -c filter.slow.clean=cat switch -q side"));
-        let start = Instant::now();
-        while repo.read("a.txt") != "side\n" {
-            assert!(!run.is_finished() && start.elapsed() < Duration::from_secs(60));
-            thread::sleep(Duration::from_millis(2));
-        }
-        let removed = common::repo::git_in(&repo.root, &["branch", "-D", "side"]);
-        assert!(!run.is_finished() && !removed.status.success(), "{removed:?}");
-        run.join().unwrap()
-    });
+    let (result, removed) = late(&repo, &["switch", "-q"], &["branch", "-D", "side"]);
+    assert!(!removed.status.success(), "{removed:?}");
     assert_eq!((code(&result), result.get("discarded_changes")), (0, None), "{result}");
     assert_eq!((repo.log(), repo.status()), ("side first".into(), String::new()));
+}
+
+/// Git does not lock the index for that, which is all that ader holds here.
+#[test]
+fn a_head_without_a_branch_that_moves_at_the_last_moment_is_a_conflict() {
+    if cannot_run() {
+        return;
+    }
+    in_every_format(|repo| {
+        repo.git(&["checkout", "-q", "--detach"]);
+        repo.git(&["commit", "-q", "--allow-empty", "-m", "user"]);
+        repo.git(&["branch", "theirs"]);
+        repo.git(&["switch", "-q", "main"]);
+        let (result, moved) = late(repo, &["checkout", "-q", "--detach"], &["reset", "--soft", "theirs"]);
+        assert!(moved.status.success(), "{moved:?}");
+        conflict(&result, ".git/");
+        assert_eq!((repo.log(), repo.status()), ("user first".into(), String::new()));
+        assert_eq!(repo.read("a.txt"), "one\n");
+    });
 }
 
 /// What a program stages or takes back is meant for the commit it saw. The next commit would undo the user's.

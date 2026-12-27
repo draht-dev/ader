@@ -2,6 +2,7 @@
 //! same kind of sandbox as programs: without a network, with the system call filter, and with nothing of the project but
 //! the folder of the repository. The repository can say what it wants about hooks and helpers.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -27,8 +28,8 @@ const TICK: Timespec = Timespec { tv_sec: 0, tv_nsec: 20_000_000 };
 const GRACE: Duration = Duration::from_secs(10);
 /// More than any list of a repository needs. What a program left behind can be made to print anything.
 const MAX_OUTPUT: usize = 1 << 30;
-/// Of a message of Git, for the answer to the model.
-const MAX_MESSAGE: usize = 600;
+/// Of a message of Git, for the answer to the model. The reason comes last in it, after two long paths.
+const MAX_MESSAGE: usize = 2000;
 
 /// Stronger than what the repository says.
 const OWN: [(&str, &str); 9] = [
@@ -81,6 +82,8 @@ pub struct Runner {
     pub env: Vec<(OsString, OsString)>,
     /// [`super::UserSettings::identity`].
     pub identity: String,
+    /// [`super::Repositories::hooks`]. They ran with the program, where the files are that they need.
+    pub hooks: BTreeSet<String>,
     /// A folder of the call. Every process gets one in it.
     pub dir: PathBuf,
 }
@@ -175,7 +178,9 @@ impl<'a> Git<'a> {
         ];
         let mut env = self.runner.env.clone();
         env.extend(fixed.into_iter().map(|(name, value)| (name.into(), value)));
-        env.extend(numbered(0, OWN));
+        let hooks: Vec<String> =
+            self.runner.hooks.iter().map(|name| format!("hook.{name}.enabled")).collect();
+        env.extend(numbered(0, OWN.into_iter().chain(hooks.iter().map(|key| (key.as_str(), "false")))));
         env.extend(ask.index.map(|index| ("GIT_INDEX_FILE".into(), index.into())));
         // Without the files: a submodule's settings name a folder that is not there.
         env.extend(ask.project.is_none().then(|| ("GIT_WORK_TREE".into(), "/".into())));

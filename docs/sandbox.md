@@ -338,8 +338,8 @@ commit under `git_refs`. A new branch follows none of a remote yet, also not wit
 | `git mv` of a file | `git mv` of a folder | `mv`, then `git add -A <old> <new>` |
 | `merge`, `revert` and `cherry-pick` of one commit, also over several calls when there are conflicts | a rebase, `git am`, or a `cherry-pick` of several commits, that is left open | finish or abort it in the same call, for example with `sh -c`, or merge |
 | stage solved files in a rebase you have open | continue or abort it | do it yourself |
-| commits in a submodule | `submodule update`, `--recurse-submodules` | `git -C <submodule> checkout <commit>` |
-| | `git rm` of a submodule: it removes the files and then fails | do it yourself; `git -C <submodule> checkout .` brings the files back |
+| commits in a submodule | `submodule update`, `--recurse-submodules` | switch or merge without it, then `git -C <submodule> checkout <commit>` |
+| | `git rm` of a submodule: it removes the files and then fails | do it yourself; `git -C <submodule> checkout .` brings the files back that Git tracks |
 | `bisect run` with `bisect reset` in the same call | a `bisect` that is left open | do it yourself |
 | `status`, `diff`, `log`, `blame` | change settings, remotes, hooks, `.git/info` or notes; `gc`, `init`, `worktree add`, `submodule add`, `sparse-checkout` | do it yourself |
 | | `push` | do it yourself |
@@ -365,31 +365,33 @@ GIT_AUTHOR_NAME = "ader"
 GIT_AUTHOR_EMAIL = "ader@example.org"
 ```
 
-From your global Git configuration programs also get `core.excludesFile`, `core.attributesFile`, `core.autocrlf`, `core.eol`
-and `core.hooksPath`. They get nothing else, because it can hold credentials. ader reads neither the system configuration
-nor an `includeIf` with another condition.
+From your global Git configuration programs also get `core.excludesFile`, `core.attributesFile`, `core.autocrlf`,
+`core.eol`, `core.hooksPath` and the hooks that it defines itself (`hook.<name>.command`, since Git 2.54). They get nothing
+else, because it can hold credentials. ader reads neither the system configuration nor an `includeIf` with another
+condition.
 
 **Commits are not signed**, because programs have no access to your keys. If your global configuration asks for signatures,
 the result says that they are missing. `git rebase -f -S <commit>` signs what came after `<commit>`. If the repository's own
 configuration has `commit.gpgSign`, `git commit` fails and needs `--no-gpg-sign`.
 
 **Hooks run inside the sandbox**: without a network, with an empty home directory, and with the programs they
-[find there](#toolchains-and-package-caches-in-the-home-directory). ader skips none and runs none outside. A hook can stash
-files and restore them, as `lint-staged` and `lefthook` do.
+[find there](#toolchains-and-package-caches-in-the-home-directory). ader skips none and runs none outside. If a hook does not
+find a program that it needs, the commit fails as it would outside. A hook can stash files and restore them, as
+`lint-staged` and `lefthook` do.
 
 **Linked worktrees and submodules** work. For a linked worktree ader opens the main repository's `.git` to programs, so
 they can read its whole history. It needs no entry in `sandbox.read`. The main checkout and other worktrees keep their branch,
-index and settings. A program cannot see them, so `git worktree list` calls them `prunable` there. Up to 100 submodules that
-are set up take commits too.
+index and settings. A program does not see their files, so `git worktree list` calls other linked worktrees `prunable` there.
+Up to 100 submodules that are set up take commits too.
 
 `.git` stays read-only, and the `sandbox_hint` gives the reason, in these cases:
 
 - The project is a subfolder of a repository, or itself the checkout of a submodule.
 - `allow.read` does not cover `.git`.
 - Git is older than 2.33.1.
-- Programs cannot see a hook of the repository, or a file that its configuration names: `core.hooksPath`,
-  `core.excludesFile`, `core.attributesFile`, `include.path`, or a link in `.git`. Git would commit without it and say nothing.
-  List the place under [`sandbox.read`](#what-to-share). If the path starts with `~`, write it out in the configuration first,
+- Programs cannot see a hook, or a file that the configuration names: `core.hooksPath`, `core.excludesFile`,
+  `core.attributesFile`, `include.path`, or a link in `.git`. Git would commit without it and say nothing. List the place under
+  [`sandbox.read`](#what-to-share). If a path in the repository's configuration starts with `~`, write it out there first,
   because programs have an empty home directory.
 - Programs run under Landlock. They write in place there, so nobody could check the changes first. ader says that once per task.
 
@@ -421,6 +423,8 @@ After a program switched branches, files of Git LFS can be the small pointer fil
   `git add -N` stays untracked.
 - `.git/COMMIT_EDITMSG` keeps the text of your last commit, because you may have it open in an editor. The next call cannot use
   the text of a commit that a hook refused.
+- ader knows content that a program stored without a commit, for example with `git add` and `git reset`, only in the same
+  session. In a later one a program can add it to a file with a [filter](#files-with-a-filter).
 - In a sparse checkout, a merge or switch that changes files outside of it is refused.
 - A partial clone does not load missing objects. Objects in an `alternates` folder outside the project need an entry in
   [`sandbox.read`](#what-to-share).

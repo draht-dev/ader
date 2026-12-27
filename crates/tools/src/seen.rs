@@ -1,7 +1,7 @@
-//! File versions seen by one conversation. The project lock already serializes
+//! File versions seen by one conversation, and the Git objects its programs stored. The project lock already serializes
 //! changes in this host. A short directory lock also coordinates separate runs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, Read};
@@ -15,9 +15,13 @@ use ader_hooks::{open_regular, Violation, ViolationKind};
 use rustix::fs::{flock, FlockOperation, OFlags};
 use rustix::io::Errno;
 
-/// The versions scripts read or wrote, keyed by the paths resolved by the sandbox.
 #[derive(Debug, Default)]
-pub struct SeenFiles(Mutex<HashMap<PathBuf, Version>>);
+pub struct SeenFiles {
+    /// The versions scripts read or wrote, keyed by the paths resolved by the sandbox.
+    files: Mutex<HashMap<PathBuf, Version>>,
+    /// The names of all objects that ader stored in the user's repository for programs.
+    stored: Mutex<HashSet<String>>,
+}
 
 #[derive(Debug, Clone, Copy)]
 struct Version {
@@ -52,7 +56,11 @@ fn fingerprint(bytes: &[u8]) -> (u64, u64) {
 
 impl SeenFiles {
     fn files(&self) -> MutexGuard<'_, HashMap<PathBuf, Version>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.files.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn stored(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.stored.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn whole(&self, path: &Path, meta: Option<&Metadata>, bytes: &[u8]) {

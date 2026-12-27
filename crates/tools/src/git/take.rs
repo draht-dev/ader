@@ -57,6 +57,7 @@ pub struct Take<'a> {
     git: Git<'a>,
     parts: Vec<Part>,
     broken: Option<String>,
+    theirs: Vec<(PathBuf, String)>,
 }
 
 /// What it does in one repository.
@@ -155,7 +156,8 @@ impl Staged {
         let plans = self.look(&found, before, &git)?;
         let part = |plan| Part { plan, index: None, lock: None, refs: None, state: Vec::new(), began: false };
         let parts: Vec<Part> = plans.into_iter().map(part).collect();
-        Ok((!parts.is_empty()).then_some(Take { staged: self, before, git, parts, broken: None }))
+        let take = Take { staged: self, before, git, parts, broken: None, theirs: Vec::new() };
+        Ok((!take.parts.is_empty()).then_some(take))
     }
 }
 
@@ -204,6 +206,7 @@ impl Take<'_> {
     pub fn commit(&mut self) -> io::Result<()> {
         let done = self.fill().and_then(|()| {
             self.git.finish();
+            self.look_again()?;
             self.steps()
         });
         if done.is_err() {
@@ -216,6 +219,11 @@ impl Take<'_> {
     /// Why a repository could not be put back to where it was.
     pub fn broken(&self) -> Option<&str> {
         self.broken.as_deref()
+    }
+
+    /// What somebody else did after every lock was taken, if [`Take::commit`] failed because of that.
+    pub fn theirs(&self) -> &[(PathBuf, String)] {
+        &self.theirs
     }
 
     /// How many things change: each reference, `HEAD` and the index.
@@ -344,7 +352,8 @@ impl Take<'_> {
         let (repo, project) = (self.repo(&part.plan), &self.staged.repos.project);
         let place = self.staged.repos.files(repo).unwrap_or_else(|| project.clone());
         let index = part.index.as_ref().map(|index| &index.difference);
-        filters::check(&self.git, repo, project, &place, &part.plan, index)
+        let stored = self.staged.seen.stored();
+        filters::check(&self.git, repo, project, &place, &part.plan, &stored, index)
     }
 
     fn pack_file(&self, plan: &Plan) -> PathBuf {
@@ -369,7 +378,9 @@ impl Take<'_> {
         };
         let pack = self.pack_file(plan);
         let ask = Ask { input: Input::File(&pack), ..Ask::new(&self.repo(plan).own, Sees::Writable, args) };
-        self.git.ask(&ask).map(drop)
+        self.git.ask(&ask)?;
+        self.staged.seen.stored().extend(plan.objects.iter().cloned());
+        Ok(())
     }
 
     /// Takes the locks of one repository, the one of the index first, as Git does. Under them nobody else changes it.
@@ -466,6 +477,22 @@ impl Take<'_> {
         } else {
             Err(Halt::Theirs(theirs))
         }
+    }
+
+    /// Putting the files in place took a while, and no lock keeps somebody from moving a `HEAD` that leads to a commit, as
+    /// `git reset --soft` does.
+    fn look_again(&mut self) -> Result<(), String> {
+        for part in self.parts.iter().filter(|part| part.changes()) {
+            match self.nobody_else(part) {
+                Ok(()) => {}
+                Err(Halt::Theirs(theirs)) => {
+                    self.theirs = theirs;
+                    return Err("somebody else changed the repository".into());
+                }
+                Err(halt) => return Err(said(halt)),
+            }
+        }
+        Ok(())
     }
 
     /// Writes the new indexes into their locks. The files of the project are in place now, so Git can note which of them are
@@ -612,10 +639,13 @@ fn transaction(refs: &[RefChange]) -> String {
 /// before, and only in these words.
 fn move_head(git: &Git<'_>, own: &Path, from: &Head, to: &Head) -> Result<(), String> {
     let why = format!("checkout: moving from {} to {}", from.short(), to.short());
-    let args = match to {
+    let mut args = match to {
         Head::Branch(name) => ["symbolic-ref", "-m", &why, "HEAD", name].to_vec(),
         Head::Commit(object) => ["update-ref", "--no-deref", "-m", &why, "HEAD", object].to_vec(),
     };
+    if let (Head::Commit(old), Head::Commit(_)) = (from, to) {
+        args.push(old);
+    }
     git.ask(&Ask::new(own, Sees::Writable, &args)).map(drop).map_err(said)
 }
 
@@ -700,10 +730,18 @@ impl Drop for Lock {
 
 #[cfg(test)]
 mod tests {
+    use super::super::process::message;
     use super::*;
 
     #[test]
     fn a_full_disk_is_nobody_elses_work() {
+        // Git names the reason last.
+        let (name, folder) = ("n".repeat(250), "folder/".repeat(100));
+        let long = format!(
+            "fatal: prepare: cannot lock ref 'refs/heads/{name}': Unable to create '/{folder}.git/refs/heads/{name}.lock': \
+             No space left on device"
+        );
+        assert!(is_failure(&message(&["update-ref"], long.as_bytes())));
         for why in [
             "fatal: prepare: cannot lock ref 'refs/heads/a': Unable to create '/p/.git/refs/heads/a.lock': No space left on device",
             "fatal: prepare: cannot update ref 'refs/heads/a': couldn't write '/p/.git/refs/heads/a.lock'",

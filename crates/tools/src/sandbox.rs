@@ -20,7 +20,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Once, OnceLock};
+use std::sync::{Arc, Once, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ader_config::{GitAccess, SandboxBackend};
@@ -39,6 +39,7 @@ use crate::ownership;
 use crate::paths::Sandbox;
 use crate::refusal;
 use crate::reopen;
+use crate::seen::SeenFiles;
 use crate::stage::{self, remove_tree, CollectError, Home, Policy, Stop};
 use crate::toolchain::Toolchains;
 
@@ -95,6 +96,7 @@ pub struct SandboxRuntime {
     misses_commits: OnceLock<()>,
     /// What `git version` says, once somebody had to know.
     git_version: OnceLock<String>,
+    seen: Arc<SeenFiles>,
     reclaimed: Once,
 }
 
@@ -226,6 +228,7 @@ impl SandboxRuntime {
             fallback: OnceLock::new(),
             misses_commits: OnceLock::new(),
             git_version: OnceLock::new(),
+            seen: Arc::default(),
             reclaimed: Once::new(),
         }
     }
@@ -296,6 +299,11 @@ impl SandboxRuntime {
 
     pub fn set_scan_entries(&mut self, entries: usize) {
         self.scan_entries = entries;
+    }
+
+    /// What the conversation knows, which can have several of these one after the other.
+    pub fn set_seen(&mut self, seen: Arc<SeenFiles>) {
+        self.seen = seen;
     }
 
     pub fn set_landlock_abi_cap(&mut self, abi: u8) {
@@ -700,7 +708,7 @@ impl SandboxRuntime {
                         let upper = stage(&repos.top, "git")?;
                         repos.keep(&job.dir).map_err(|e| fail("the index of the repository", &e))?;
                         let why = git::log_message(run.argv0, run.args);
-                        Some(git::Staged { repos, upper, runner, why, signs })
+                        Some(git::Staged { repos, upper, runner, why, signs, seen: self.seen.clone() })
                     }
                     None => None,
                 };
@@ -744,7 +752,10 @@ impl SandboxRuntime {
         let repos = git::Repositories::find(sb).map_err(|unusable| unusable.why().to_owned())?;
         let settings = git::UserSettings::read(&repos.all[0].own, &|name| env::var_os(name))?;
         let home = env::var_os("HOME").filter(|home| !home.is_empty()).map(PathBuf::from);
-        let hidden = |path: &Path| self.toolchains.hidden(sb, Backend::Bwrap, path, &[&repos.top]);
+        // What a call shows them besides.
+        let also: Vec<&Path> =
+            [&repos.top].into_iter().chain(&settings.files).map(PathBuf::as_path).collect();
+        let hidden = |path: &Path| self.toolchains.hidden(sb, Backend::Bwrap, path, &also);
         if let Some(why) = git::unseen(&repos, &settings, home.as_deref(), &hidden) {
             return Err(why);
         }
@@ -767,6 +778,7 @@ impl SandboxRuntime {
             links: self.toolchains.links().iter().map(|(link, to)| (link.clone(), to.clone())).collect(),
             env,
             identity: settings.identity(),
+            hooks: repos.hooks(),
             dir: job.join("git"),
         };
         let version = match self.git_version.get() {
@@ -1017,6 +1029,14 @@ impl Job {
         refusal::hint(matches!(self.plan, Plan::Native { .. }), git, code, stderr)
     }
 
+    /// Why the program could not commit although the user allows it.
+    pub fn no_commit_hint(&self) -> Option<String> {
+        match &self.commits {
+            Commits::Impossible(why) => Some(refusal::no_commit(why)),
+            _ => None,
+        }
+    }
+
     /// After the program is gone, whichever way the call ended. Staged: checks every change
     /// against the protected-path policy and applies all or none (`apply` false: none, counted
     /// as discarded). Native: removes protected names that the program managed to create.
@@ -1265,6 +1285,7 @@ fn finish_staged(
         Ok(applied) => applied.count + in_git > 0,
         Err(e) => e.began,
     };
+    let theirs = take.as_ref().map_or(&[][..], git::Take::theirs);
     match result {
         Ok(applied) => Ok(Outcome {
             applied: applied.count + in_git,
@@ -1276,6 +1297,7 @@ fn finish_staged(
             ..Outcome::default()
         }),
         Err(e) if e.restored && !e.theirs.is_empty() => Ok(conflict(&e.theirs)),
+        Err(e) if e.restored && !theirs.is_empty() => Ok(conflict(theirs)),
         Err(e) if e.restored => match e.stopped {
             Some(stop) => stopped(stop, top),
             None => Err(not_applied(&e.message)),

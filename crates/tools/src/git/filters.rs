@@ -18,16 +18,18 @@ const FILTER: &str =
                       in the working tree and say that the user has to add it.";
 
 /// Refuses new content in the index or in a commit if a filter should have changed it that the program did not have.
-/// `place`: where the files of `repo` are. `index`: what the program changed there.
+/// `place`: where the files of `repo` are. `stored`: the objects of earlier calls, which nobody looked at as long as
+/// nothing referred to them. `index`: what the program changed there.
 pub fn check(
     git: &Git<'_>,
     repo: &Repository,
     project: &Path,
     place: &Path,
     plan: &Plan,
+    stored: &HashSet<String>,
     index: Option<&Difference>,
 ) -> Result<(), Halt> {
-    let new: HashSet<&str> = plan.objects.iter().map(String::as_str).collect();
+    let new: HashSet<&str> = plan.objects.iter().chain(stored).map(String::as_str).collect();
     if new.is_empty() {
         return Ok(());
     }
