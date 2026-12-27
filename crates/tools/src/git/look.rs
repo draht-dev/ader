@@ -90,6 +90,13 @@ pub struct Plan {
     pub objects: Vec<String>,
 }
 
+impl Plan {
+    /// Whether `HEAD` moves together with the references. Otherwise it follows them.
+    pub fn head_goes_along(&self) -> bool {
+        !self.went && matches!(self.head, Some((Head::Commit(_), Head::Commit(_))))
+    }
+}
+
 /// What a path in the folder of a repository is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Part {

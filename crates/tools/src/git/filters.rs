@@ -114,23 +114,23 @@ fn commits(git: &Git<'_>, repo: &Repository, plan: &Plan, new: &HashSet<&str>) -
     git.ask(&Ask::new(&repo.own, Sees::Changed, &args))
 }
 
-/// The filter of each path in `list` that has one, by what the program staged and by what is in the project.
+/// The filter of each path in `list` that has one, by what the program staged and by the files it left in the project.
 fn filters(
     git: &Git<'_>,
     repo: &Repository,
     project: &Path,
     list: &[u8],
 ) -> Result<BTreeMap<Vec<u8>, String>, Halt> {
-    let ask = |sees, args: &[&str], project| {
-        git.ask(&Ask { input: Input::Text(list), project, ..Ask::new(&repo.own, sees, args) })
+    let ask = |args: &[&str], project| {
+        git.ask(&Ask { input: Input::Text(list), project, ..Ask::new(&repo.own, Sees::Changed, args) })
     };
-    let (staged, live) = thread::scope(|scope| {
-        let live = scope.spawn(|| ask(Sees::Live, &["check-attr", "--stdin", "-z", "filter"], Some(project)));
-        let staged = ask(Sees::Changed, &["check-attr", "--cached", "--stdin", "-z", "filter"], None);
-        (staged, live.join().unwrap_or_else(|_| Err(Halt::broken())))
+    let (staged, left) = thread::scope(|scope| {
+        let left = scope.spawn(|| ask(&["check-attr", "--stdin", "-z", "filter"], Some(project)));
+        let staged = ask(&["check-attr", "--cached", "--stdin", "-z", "filter"], None);
+        (staged, left.join().unwrap_or_else(|_| Err(Halt::broken())))
     });
     let mut found = BTreeMap::new();
-    for list in [staged?, live?] {
+    for list in [staged?, left?] {
         // Path, name of the attribute, value.
         let mut words = list.split(|b| *b == 0);
         while let (Some(path), Some(_), Some(value)) = (words.next(), words.next(), words.next()) {

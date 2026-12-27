@@ -182,8 +182,8 @@ impl Repositories {
         if repo.own == self.all[0].own {
             return Some(self.project.clone());
         }
-        let read = |name| fs::read(repo.own.join(name)).unwrap_or_default();
-        let text = [read("config"), read("config.worktree")].concat();
+        let text: Vec<u8> =
+            repo.settings().iter().flat_map(|file| fs::read(file).unwrap_or_default()).collect();
         let text = String::from_utf8_lossy(&text);
         let named = assignments(&text).filter(|(section, key, _)| section == "core" && key == "worktree");
         let dir = repo.own.join(unquoted(named.last()?.2)).canonicalize().ok()?;

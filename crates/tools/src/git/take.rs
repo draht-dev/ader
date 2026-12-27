@@ -70,6 +70,10 @@ struct Part {
     state: Vec<(&'static str, Option<Vec<u8>>)>,
     /// Something changed, or may have.
     began: bool,
+    /// So may `HEAD`.
+    moved: bool,
+    /// How many of the merge files did.
+    written: usize,
 }
 
 impl Part {
@@ -151,10 +155,19 @@ impl Staged {
         let found = stage::collect(&self.repos.top, &self.upper, before, alive)?;
         // New objects can come as a pack.
         let fixed = self.repos.fixed.iter().filter(|path| !path.ends_with("objects/pack")).cloned().collect();
-        let git = Git::new(&self.runner, &self.repos.top, &self.upper, fixed, alive)
+        let git = Git::new(&self.runner, &self.repos.top, &self.upper, &self.files, fixed, alive)
             .map_err(|e| Halt::Failed(format!("cannot run git: {e}")))?;
         let plans = self.look(&found, before, &git)?;
-        let part = |plan| Part { plan, index: None, lock: None, refs: None, state: Vec::new(), began: false };
+        let part = |plan| Part {
+            plan,
+            index: None,
+            lock: None,
+            refs: None,
+            state: Vec::new(),
+            began: false,
+            moved: false,
+            written: 0,
+        };
         let parts: Vec<Part> = plans.into_iter().map(part).collect();
         let take = Take { staged: self, before, git, parts, broken: None, theirs: Vec::new() };
         Ok((!take.parts.is_empty()).then_some(take))
@@ -352,7 +365,7 @@ impl Take<'_> {
         let (repo, project) = (self.repo(&part.plan), &self.staged.repos.project);
         let place = self.staged.repos.files(repo).unwrap_or_else(|| project.clone());
         let index = part.index.as_ref().map(|index| &index.difference);
-        let stored = self.staged.seen.stored();
+        let stored = self.staged.seen.stored().get(&repo.common).cloned().unwrap_or_default();
         filters::check(&self.git, repo, project, &place, &part.plan, &stored, index)
     }
 
@@ -379,7 +392,8 @@ impl Take<'_> {
         let pack = self.pack_file(plan);
         let ask = Ask { input: Input::File(&pack), ..Ask::new(&self.repo(plan).own, Sees::Writable, args) };
         self.git.ask(&ask)?;
-        self.staged.seen.stored().extend(plan.objects.iter().cloned());
+        let mut stored = self.staged.seen.stored();
+        stored.entry(self.repo(plan).common.clone()).or_default().extend(plan.objects.iter().cloned());
         Ok(())
     }
 
@@ -399,7 +413,7 @@ impl Take<'_> {
         let part = &self.parts[i];
         let mut lines = transaction(&part.plan.refs);
         if let Some((Head::Commit(from), Head::Commit(to))) =
-            part.plan.head.as_ref().filter(|_| !part.plan.went)
+            part.plan.head.as_ref().filter(|_| part.plan.head_goes_along())
         {
             lines.push_str(&format!("option no-deref\nupdate HEAD {to} {from}\n"));
         }
@@ -456,7 +470,9 @@ impl Take<'_> {
             let head = fs::read_to_string(repo.own.join("HEAD")).unwrap_or_default();
             paths.extend(head.strip_prefix("ref: ").map(|name| repo.common.join(name.trim_end())));
         }
-        paths.extend(plan.refs.iter().map(|change| repo.common.join(&change.name)));
+        // Others, such as `ORIG_HEAD`, belong to one worktree. They are in the list.
+        let shared = plan.refs.iter().filter(|change| change.name.starts_with("refs/"));
+        paths.extend(shared.map(|change| repo.common.join(&change.name)));
         // The files and the index are what is between these two.
         for head in plan.head.iter().flat_map(|(from, to)| [from, to]) {
             if let Head::Branch(name) = head {
@@ -532,24 +548,23 @@ impl Take<'_> {
         for part in parts.iter_mut() {
             if let Some(mut refs) = part.refs.take() {
                 part.began = true;
+                part.moved = part.plan.head_goes_along();
                 refs.say(git, "commit\n", "commit").map_err(said)??;
                 refs.end();
             }
         }
         for part in parts.iter_mut() {
-            match &part.plan.head {
-                None => {}
-                Some((Head::Commit(_), Head::Commit(_))) if !part.plan.went => {}
-                Some((from, to)) => {
-                    part.began = true;
-                    move_head(git, own(&part.plan), from, to)?;
-                }
+            if let Some((from, to)) = part.plan.head.as_ref().filter(|_| !part.moved) {
+                part.began = true;
+                move_head(git, own(&part.plan), from, to)?;
+                part.moved = true;
             }
         }
         for part in parts.iter_mut() {
             for (name, text) in &part.plan.state {
                 part.began = true;
                 replace(&own(&part.plan).join(name), text.as_deref())?;
+                part.written += 1;
             }
         }
         for part in parts.iter_mut() {
@@ -579,15 +594,18 @@ impl Take<'_> {
             };
             back.map_err(|e| format!("cannot restore {}: {e}", path.display()))
         });
-        let state = part.state.iter().map(|(name, text)| replace(&own.join(name), text.as_deref()));
-        let refs = std::iter::once_with(|| self.undo_refs(&part.plan, own));
+        let state = part.state.iter().take(part.written);
+        let state = state.map(|(name, text)| replace(&own.join(name), text.as_deref()));
+        let refs = std::iter::once_with(|| self.undo_refs(part, own));
         index.chain(state).chain(refs).filter_map(Result::err).collect()
     }
 
-    /// It asks Git how far the changes got.
-    fn undo_refs(&self, plan: &Plan, own: &Path) -> Result<(), String> {
+    /// It asks Git how far the changes got. Somebody else can have moved `HEAD` to the same place just before, and then it
+    /// is not for ader to move it back.
+    fn undo_refs(&self, Part { plan, moved, .. }: &Part, own: &Path) -> Result<(), String> {
         let now = References::read(&self.git, own, Sees::Live).map_err(said)?;
-        if let Some((from, to)) = plan.head.as_ref().filter(|(_, to)| now.head.as_ref() == Some(to)) {
+        let there = |(_, to): &&(Head, Head)| *moved && now.head.as_ref() == Some(to);
+        if let Some((from, to)) = plan.head.as_ref().filter(there) {
             move_head(&self.git, own, to, from)?;
         }
         let moved = plan.refs.iter().filter(|change| now.object(&change.name) == change.new.as_deref());

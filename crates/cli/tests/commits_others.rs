@@ -366,6 +366,49 @@ fn a_failure_after_the_branches_moved_takes_everything_back() {
     });
 }
 
+/// `git reset --soft` of the user is on its way to the commit that the program checks out, too, and ends when the branches
+/// of the program are there already.
+#[test]
+fn what_the_user_did_in_the_last_moment_is_not_taken_back() {
+    if cannot_run() {
+        return;
+    }
+    let repo = Repo::new(&[]);
+    for name in ["side", "other"] {
+        repo.git(&["switch", "-qc", name, "main"]);
+        repo.write(name, "x\n");
+        repo.git(&["add", name]);
+        repo.git(&["commit", "-qm", name]);
+    }
+    repo.git(&["checkout", "-q", "--detach", "main"]);
+    let git = repo.root.join(".git");
+    let (lock, side) = (git.join("HEAD.lock"), repo.git(&["rev-parse", "side"]));
+    let done = AtomicBool::new(false);
+    let script = "git branch mark; git checkout -q --detach side; git merge -q --no-ff --no-commit other";
+    let result = thread::scope(|scope| {
+        let result = repo.during(script, || {
+            fs::write(&lock, format!("{side}\n")).unwrap();
+            scope.spawn(|| {
+                while !done.load(Ordering::SeqCst) && !git.join("refs/heads/mark").exists() {
+                    thread::yield_now();
+                }
+                fs::write(git.join("MERGE_MSG"), "of the user\n").unwrap();
+                fs::rename(&lock, git.join("HEAD")).unwrap();
+            });
+        });
+        done.store(true, Ordering::SeqCst);
+        result
+    });
+    assert!(result["violation"].as_str().unwrap().contains("nothing was changed"), "{result}");
+    assert_eq!(
+        (repo.git(&["rev-parse", "HEAD"]), repo.read(".git/MERGE_MSG")),
+        (side, "of the user\n".into())
+    );
+    assert_eq!(repo.git(&["branch", "--list", "mark"]), "");
+    assert!(!git.join("MERGE_HEAD").exists() && !repo.root.join("other").exists());
+    repo.is_sound();
+}
+
 /// Whenever the user stops a call, it is taken over as a whole or not at all, and no lock stays.
 #[test]
 fn a_cancelled_call_leaves_no_lock_and_no_half_of_a_commit() {

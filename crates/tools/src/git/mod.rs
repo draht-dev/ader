@@ -84,6 +84,8 @@ pub struct Staged {
     pub repos: Repositories,
     /// What the program changed below [`Repositories::top`].
     pub upper: PathBuf,
+    /// Each folder of the project that is staged, and what the program changed in it.
+    pub files: Vec<(PathBuf, PathBuf)>,
     pub runner: Runner,
     /// What the log of the references says about the call.
     pub why: String,

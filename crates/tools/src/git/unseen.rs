@@ -70,7 +70,15 @@ impl Look<'_> {
         // Git runs no other files.
         let runs = |path: &Path| fs::metadata(path).is_ok_and(|to| to.is_file() && to.mode() & 0o111 != 0);
         let entries = fs::read_dir(&dir).into_iter().flatten().flatten().map(|entry| entry.path());
-        let mut links = entries.filter(|path| path.is_symlink() && runs(path));
+        // Each hook of husky is a script that runs the one with the same name in the folder above, if there is one.
+        let husky = dir.parent().filter(|_| dir.ends_with("_"));
+        let mut links = entries
+            .flat_map(|path| {
+                let script = husky.and_then(|above| Some(above.join(path.file_name()?)));
+                [Some(path).filter(|path| runs(path)), script]
+            })
+            .flatten()
+            .filter(|path| path.is_symlink());
         why.or_else(|| links.find_map(|path| self.lost(&format!("the hook `{}`", path.display()), &path)))
     }
 
@@ -170,6 +178,33 @@ mod tests {
         ] {
             let why = link(to, at).unwrap_or_else(|| panic!("{at} to {to}"));
             assert!(why.contains(&format!("needs {to}, which")), "{at} to {to}: {why}");
+        }
+    }
+
+    /// Its hook ends without an error when the script is missing, and the script need not be executable.
+    #[test]
+    fn a_script_of_husky_that_programs_cannot_see_is_named() {
+        let with = |hooks: &'static str, script: &'static str, to: &'static str| {
+            check(move |top| {
+                for name in ["pre-commit", "commit-msg"] {
+                    fs::create_dir_all(top.join("p/.husky/_")).unwrap();
+                    fs::write(top.join("p/.husky/_").join(name), "").unwrap();
+                }
+                let config = format!("[core]\n\thooksPath = {hooks}\n");
+                fs::write(top.join("p/.git/config"), config).unwrap();
+                fs::set_permissions(top.join("other/check"), fs::Permissions::from_mode(0o644)).unwrap();
+                symlink(top.join(to), top.join("p/.husky").join(script)).unwrap();
+            })
+        };
+        let why = with(".husky/_", "commit-msg", "other/check").unwrap();
+        assert!(why.contains("the hook `p/.husky/commit-msg` needs other/check,"), "{why}");
+        for (hooks, script, to) in [
+            (".husky/_", "commit-msg", "p/tools/check"),
+            (".husky/_", "commit-msg", "nowhere"),
+            (".husky/_", "notes", "other/check"),
+            (".husky", "commit-msg", "other/check"),
+        ] {
+            assert_eq!(with(hooks, script, to), None, "{hooks} {script} {to}");
         }
     }
 
@@ -283,6 +318,9 @@ mod tests {
                 hidden(top, "p/.git/modules/lib/hooks/pre-commit");
                 let config = "[core]\n\tworktree = ../../../lib\n";
                 fs::write(top.join("p/.git/modules/lib/config"), config).unwrap();
+                // Git does not read this one here.
+                let old = "[core]\n\tworktree = ../../../old\n";
+                fs::write(top.join("p/.git/modules/lib/config.worktree"), old).unwrap();
                 fs::create_dir(top.join("p/lib")).unwrap();
                 if checked_out {
                     fs::write(top.join("p/lib/.git"), "gitdir: ../.git/modules/lib\n").unwrap();

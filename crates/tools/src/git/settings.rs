@@ -128,11 +128,6 @@ impl UserSettings {
         self.lines(&["user.", "committer.", ATTRIBUTES, "core.autocrlf", "core.eol"])
     }
 
-    /// The file outside the project that [`UserSettings::identity`] names.
-    pub fn attributes(&self) -> Option<PathBuf> {
-        self.value(ATTRIBUTES).map(PathBuf::from).filter(|file| file.is_absolute())
-    }
-
     fn lines(&self, wanted: &[&str]) -> String {
         let mut file = String::new();
         let wanted = |key: &str| wanted.iter().any(|start| key.starts_with(start));
@@ -474,7 +469,7 @@ mod tests {
         let read = home.read("p/.git").unwrap();
         let expected = [("core.excludesFile", "ignored"), ("core.attributesFile", ".attributes")];
         assert_eq!(read.values, expected.map(|(key, file)| (key.to_owned(), file.to_owned())));
-        assert_eq!((read.files.len(), read.attributes()), (0, None));
+        assert!(read.files.is_empty());
     }
 
     #[test]

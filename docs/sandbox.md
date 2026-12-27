@@ -376,8 +376,8 @@ configuration has `commit.gpgSign`, `git commit` fails and needs `--no-gpg-sign`
 
 **Hooks run inside the sandbox**: without a network, with an empty home directory, and with the programs they
 [find there](#toolchains-and-package-caches-in-the-home-directory). ader skips none and runs none outside. If a hook does not
-find a program that it needs, the commit fails as it would outside. A hook can stash files and restore them, as
-`lint-staged` and `lefthook` do.
+find a program that it needs, the commit fails as it would outside. A hook that is written to skip a check when a file or a
+program is missing skips it here, too. A hook can stash files and restore them, as `lint-staged` and `lefthook` do.
 
 **Linked worktrees and submodules** work. For a linked worktree ader opens the main repository's `.git` to programs, so
 they can read its whole history. It needs no entry in `sandbox.read`. The main checkout and other worktrees keep their branch,

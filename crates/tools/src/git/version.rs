@@ -18,7 +18,7 @@ pub fn ask(runner: &Runner, repo: &Path) -> Result<String, String> {
     let runner = Runner { dir: runner.dir.join("version"), ..runner.clone() };
     let until = Instant::now() + PATIENCE;
     let alive = || if Instant::now() < until { Ok(()) } else { Err(Stop::CommandTimeout) };
-    let git = Git::new(&runner, repo, repo, Vec::new(), &alive).map_err(|e| cannot(&e))?;
+    let git = Git::new(&runner, repo, repo, &[], Vec::new(), &alive).map_err(|e| cannot(&e))?;
     let said = git.ask(&Ask::new(repo, Sees::Live, &["version"])).map_err(|halt| match halt {
         Halt::Failed(why) => cannot(&why),
         _ => cannot(&"it did not end"),

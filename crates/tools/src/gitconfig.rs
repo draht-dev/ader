@@ -380,10 +380,12 @@ fn entries(config: &str) -> Vec<(String, String, String)> {
 /// has in quotes. A header may share its line with an assignment. A key by itself is one that is true.
 pub(crate) fn assignments(config: &str) -> impl Iterator<Item = (String, String, &str)> {
     let mut section = String::new();
-    config.lines().filter_map(move |line| {
+    // Git skips the mark that some editors write at the start.
+    config.strip_prefix('\u{feff}').unwrap_or(config).lines().filter_map(move |line| {
         let mut rest = line.trim();
         if let Some(header) = rest.strip_prefix('[') {
-            let (name, after) = header.split_once(']').unwrap_or((header, ""));
+            let (name, after) = header.split_at(header_end(header));
+            let after = after.strip_prefix(']').unwrap_or(after);
             let (name, quoted) = name.split_at(name.find('"').unwrap_or(name.len()));
             section = format!("{}{quoted}", name.trim_start().to_ascii_lowercase()).trim_end().to_owned();
             rest = after.trim();
@@ -394,6 +396,21 @@ pub(crate) fn assignments(config: &str) -> impl Iterator<Item = (String, String,
         };
         Some((section.clone(), key.trim().to_ascii_lowercase(), value))
     })
+}
+
+/// Where the `]` of a section's header is, or the end. A name in quotes can hold one, too.
+fn header_end(header: &str) -> usize {
+    let (mut quoted, mut escaped) = (false, false);
+    let ends = |(_, c): &(usize, char)| {
+        let plain = !std::mem::take(&mut escaped);
+        match c {
+            '\\' if quoted && plain => escaped = true,
+            '"' if plain => quoted = !quoted,
+            _ => {}
+        }
+        *c == ']' && !quoted
+    };
+    header.char_indices().find(ends).map_or(header.len(), |(at, _)| at)
 }
 
 /// Value of `core.hooksPath` in git config text; the last assignment wins.
@@ -434,6 +451,14 @@ mod tests {
         assert_eq!(hooks_path_setting(text).as_deref(), Some("tools/hooks"));
         assert_eq!(hooks_path_setting("[CORE] hookspath=a\n[core]\nhookspath = b;c\n").as_deref(), Some("b"));
         assert_eq!(hooks_path_setting("[core]\nbare = true\n"), None);
+    }
+
+    /// Git skips a mark at the start, and a `]` in quotes belongs to the name.
+    #[test]
+    fn the_name_of_a_section_can_hold_a_bracket() {
+        let text = "\u{feff}[core] a = 1\n[x \"b]\\\"]\"] c = 2\n\td = 3\n[Y ] e = 4\n[z \"open]\nf = 5\n";
+        let found: Vec<_> = assignments(text).map(|(section, key, _)| format!("{section}.{key}")).collect();
+        assert_eq!(found, ["core.a", "x \"b]\\\"]\".c", "x \"b]\\\"]\".d", "y.e", "z \"open].f"]);
     }
 
     #[test]

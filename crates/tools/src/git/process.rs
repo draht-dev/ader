@@ -50,7 +50,7 @@ const IDENTITY: &str = "user";
 /// Asked while a process runs: whether the call goes on.
 pub type Alive<'a> = &'a (dyn Fn() -> Result<(), Stop> + Sync);
 
-/// Which version of the repository's folder a process gets.
+/// Which version of the repository's folder a process gets, and of the project's if it gets that one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sees {
     /// As it is.
@@ -120,6 +120,8 @@ pub struct Git<'a> {
     runner: &'a Runner,
     top: &'a Path,
     upper: &'a Path,
+    /// [`super::Staged::files`].
+    files: &'a [(PathBuf, PathBuf)],
     /// What stays read-only for a process that writes.
     fixed: Vec<PathBuf>,
     alive: Alive<'a>,
@@ -133,13 +135,14 @@ impl<'a> Git<'a> {
         runner: &'a Runner,
         top: &'a Path,
         upper: &'a Path,
+        files: &'a [(PathBuf, PathBuf)],
         fixed: Vec<PathBuf>,
         alive: Alive<'a>,
     ) -> io::Result<Self> {
         DirBuilder::new().mode(0o700).recursive(true).create(runner.dir.join("scratch"))?;
         fs::write(runner.dir.join(IDENTITY), &runner.identity)?;
         let (late, started) = (AtomicBool::new(false), AtomicUsize::new(0));
-        Ok(Self { runner, top, upper, fixed, alive, late, started })
+        Ok(Self { runner, top, upper, files, fixed, alive, late, started })
     }
 
     /// Whether the call goes on.
@@ -192,7 +195,16 @@ impl<'a> Git<'a> {
         let (mut views, mut write, mut read_only) = (Vec::new(), Vec::new(), Vec::new());
         match ask.sees {
             Sees::Live => read.push(self.top.to_owned()),
-            Sees::Changed => views.push(View { dest: Os::new(self.top), upper: Os::new(self.upper) }),
+            Sees::Changed => {
+                let mut left = |dest: &Path, upper: &Path| {
+                    views.push(View { dest: Os::new(dest), upper: Os::new(upper) });
+                };
+                if ask.project.is_some() {
+                    self.files.iter().for_each(|(dest, upper)| left(dest, upper));
+                }
+                // The last one: it can be in the project.
+                left(self.top, self.upper);
+            }
             Sees::Writable => {
                 write.push(Os::new(self.top));
                 read_only.extend(self.fixed.iter().map(Os::new));

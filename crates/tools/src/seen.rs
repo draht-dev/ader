@@ -19,8 +19,8 @@ use rustix::io::Errno;
 pub struct SeenFiles {
     /// The versions scripts read or wrote, keyed by the paths resolved by the sandbox.
     files: Mutex<HashMap<PathBuf, Version>>,
-    /// The names of all objects that ader stored in the user's repository for programs.
-    stored: Mutex<HashSet<String>>,
+    /// The names of all objects that ader stored for programs, by the folder of the user's repository.
+    stored: Mutex<HashMap<PathBuf, HashSet<String>>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -59,7 +59,7 @@ impl SeenFiles {
         self.files.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn stored(&self) -> MutexGuard<'_, HashSet<String>> {
+    pub(crate) fn stored(&self) -> MutexGuard<'_, HashMap<PathBuf, HashSet<String>>> {
         self.stored.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

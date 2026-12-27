@@ -708,7 +708,8 @@ impl SandboxRuntime {
                         let upper = stage(&repos.top, "git")?;
                         repos.keep(&job.dir).map_err(|e| fail("the index of the repository", &e))?;
                         let why = git::log_message(run.argv0, run.args);
-                        Some(git::Staged { repos, upper, runner, why, signs, seen: self.seen.clone() })
+                        let (files, seen) = (staged.clone(), self.seen.clone());
+                        Some(git::Staged { repos, upper, files, runner, why, signs, seen })
                     }
                     None => None,
                 };
@@ -772,7 +773,7 @@ impl SandboxRuntime {
                 .toolchains
                 .programs()
                 .into_iter()
-                .chain(settings.attributes())
+                .chain(settings.files.iter().cloned())
                 .chain(repos.linked())
                 .collect(),
             links: self.toolchains.links().iter().map(|(link, to)| (link.clone(), to.clone())).collect(),

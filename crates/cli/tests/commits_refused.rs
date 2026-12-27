@@ -163,6 +163,7 @@ fn content_that_a_filter_of_the_user_should_have_changed_is_refused() {
                 "x.bin",
             ),
             ("echo '*.big filter=large' >> .gitattributes; echo raw > x.big; git add .", "x.big"),
+            ("echo '*.big filter=large' >> .gitattributes; echo raw > x.big; git add x.big", "x.big"),
         ],
     );
     // The user is about to start with it.
@@ -206,6 +207,30 @@ fn files_with_a_filter_are_no_problem_when_nothing_is_missing() {
     assert_eq!(repo.git(&["show", "HEAD:z.bin"]), "RAW2");
 }
 
+/// Only what the program left in the project counts, not what was there before.
+#[test]
+fn a_filter_that_a_program_takes_back_or_leaves_behind_is_none() {
+    if cannot_run() {
+        return;
+    }
+    let repo = Repo::new(&[]);
+    repo.git(&["switch", "-qc", "large"]);
+    repo.write(".gitattributes", "*.bin filter=large\n");
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-qm", "attributes"]);
+    let seen = Arc::new(SeenFiles::default());
+    let works = |script| {
+        let result = sh(&repo.host().with_seen_files(seen.clone()), script);
+        assert_eq!((code(&result), result.get("discarded_changes")), (0, None), "{script}: {result}");
+    };
+    works("git switch -q main; echo raw > x.bin; git add .; git commit -qm raw");
+    works("git switch -q large");
+    works("git switch -q main");
+    assert_eq!((repo.status(), repo.read("x.bin")), (String::new(), "raw\n".into()));
+    works("git switch -q large; git rm -q .gitattributes; echo other > y.bin; git add .; git commit -qm y");
+    assert_eq!((repo.status(), repo.git(&["show", "HEAD:y.bin"])), (String::new(), "other".into()));
+}
+
 /// `nbstripout --install --global` and others put the names of the files there.
 #[test]
 fn a_filter_of_the_users_own_list_of_attributes_counts() {
@@ -215,13 +240,25 @@ fn a_filter_of_the_users_own_list_of_attributes_counts() {
     let repo = Repo::with_identity();
     let home = tempfile::TempDir::new().unwrap();
     std::fs::create_dir_all(home.path().join(".config/git")).unwrap();
-    std::fs::write(home.path().join(".config/git/attributes"), "*.bin filter=large\n").unwrap();
-    let before = repo.listing();
-    let (result, _) = repo.binary_with("add", "sh", &["-c", "echo raw > x.bin; git add ."], "bwrap", |c| {
-        c.env("HOME", home.path()).env_remove("XDG_CONFIG_HOME");
-    });
-    assert!(result["violation"].as_str().unwrap().contains("`large`"), "{result}");
-    assert!(repo.listing() == before && !repo.root.join("x.bin").exists());
+    let list = home.path().join(".config/git/attributes");
+    std::fs::write(&list, "*.bin filter=large\n").unwrap();
+    let is_refused = || {
+        let before = repo.listing();
+        let (result, _) =
+            repo.binary_with("add", "sh", &["-c", "echo raw > x.bin; git add ."], "bwrap", |c| {
+                c.env("HOME", home.path()).env_remove("XDG_CONFIG_HOME");
+            });
+        assert!(result["violation"].as_str().unwrap().contains("`large`"), "{result}");
+        assert!(repo.listing() == before && !repo.root.join("x.bin").exists());
+    };
+    is_refused();
+    // The repository can name another file that programs see, here in the folder with the user's hooks.
+    let hooks = home.path().join("hooks");
+    std::fs::create_dir(&hooks).unwrap();
+    std::fs::rename(&list, hooks.join("list")).unwrap();
+    std::fs::write(home.path().join(".gitconfig"), "[core]\n\thooksPath = ~/hooks\n").unwrap();
+    repo.git(&["config", "core.attributesFile", hooks.join("list").to_str().unwrap()]);
+    is_refused();
 }
 
 /// They would look removed, and the next `git commit -a` would remove them.

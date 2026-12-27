@@ -6,6 +6,7 @@ mod common;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 
 use common::repo::{cannot_run, git, git_in, in_every_format, listing, Repo};
@@ -146,12 +147,14 @@ fn a_commit_in_the_main_checkout_is_no_conflict() {
     let result = thread::scope(|scope| {
         let run = scope.spawn(|| {
             let wait = format!("until grep -q '# go' {}; do sleep 0.02; done", release.display());
-            link.sh(&format!("echo i > i; git add i; git commit -qm inside; {wait}"))
+            link.sh(&format!("echo i > i; git add i; git commit -qm x; git reset -q --soft HEAD; git commit -q --amend -m inside; {wait}"))
         });
         thread::sleep(std::time::Duration::from_millis(300));
         main.write("m", "m\n");
         main.git(&["add", "m"]);
         main.git(&["commit", "-qm", "outside"]);
+        // Each has an `ORIG_HEAD` of its own.
+        main.git(&["reset", "-q", "--soft", "HEAD"]);
         fs::write(&release, "# go\n").unwrap();
         run.join().unwrap()
     });
@@ -229,6 +232,20 @@ fn a_submodule_and_the_project_get_their_commits_in_one_call() {
     assert_eq!(repo.status(), " M vendor/lib");
     let fsck = git_in(&lib, &["fsck", "--strict", "--no-dangling"]);
     assert!(fsck.status.success(), "{fsck:?}");
+
+    // What a program stored in one of them is known there, and says nothing about the files of the other.
+    repo.git(&["switch", "-qc", "large"]);
+    repo.write(".gitattributes", "*.bin filter=large\n");
+    repo.write("x.bin", "same\n");
+    repo.git(&["add", ".gitattributes", "x.bin"]);
+    repo.git(&["commit", "-qm", "large"]);
+    repo.git(&["switch", "-q", "main"]);
+    let host = repo.host().with_seen_files(Arc::default());
+    for script in ["cd vendor/lib; echo same > t; git add t; git reset -q t; rm t", "git switch -q large"] {
+        let result = sh(&host, script);
+        assert_eq!((code(&result), result.get("violation")), (0, None), "{script}: {result}");
+    }
+    assert_eq!((repo.read("x.bin"), repo.status()), ("same\n".into(), " M vendor/lib".into()));
 
     let before = repo.listing();
     for script in ["git config core.pager evil", "echo x > $(git rev-parse --git-dir)/hooks/pre-commit"] {
