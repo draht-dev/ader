@@ -158,13 +158,11 @@ pub struct Difference {
     pub text: Vec<u8>,
     /// The files that new entries name.
     pub objects: Vec<String>,
-    /// The paths of these entries, each with a zero after it.
-    pub paths: Vec<u8>,
 }
 
 /// `None` if they are the same.
 pub fn difference(from: &Entries, to: &Entries) -> Option<Difference> {
-    let Difference { mut text, mut objects, mut paths } = Difference::default();
+    let Difference { mut text, mut objects } = Difference::default();
     let changed = from.keys().chain(to.keys()).filter(|path| from.get(*path) != to.get(*path));
     let changed: std::collections::BTreeSet<_> = changed.collect();
     for path in changed {
@@ -176,10 +174,6 @@ pub fn difference(from: &Entries, to: &Entries) -> Option<Difference> {
         if let Some((_, object, _)) = from.get(path).and_then(|old| old.first()) {
             add(format!("0 {}\t", "0".repeat(object.len())));
         }
-        if to.contains_key(path) {
-            paths.extend_from_slice(path);
-            paths.push(0);
-        }
         for (mode, object, stage) in to.get(path).into_iter().flatten() {
             add(format!("{mode} {object} {stage}\t"));
             // The commit of a submodule is not in this repository.
@@ -188,7 +182,7 @@ pub fn difference(from: &Entries, to: &Entries) -> Option<Difference> {
             }
         }
     }
-    (!text.is_empty()).then_some(Difference { text, objects, paths })
+    (!text.is_empty()).then_some(Difference { text, objects })
 }
 
 #[cfg(test)]
@@ -214,10 +208,10 @@ mod tests {
         let entries = |list: &str| parse(list.replace('|', "\0").as_bytes()).unwrap().entries;
         let before = entries("100644 aa 0\tsame|100644 bb 0\tclash|100644 cc 0\tgone|");
         let after = entries("100644 aa 0\tsame|100644 d1 1\tclash|100644 d2 2\tclash|160000 ee 0\tsub|");
-        let Difference { text, objects, paths } = difference(&before, &after).unwrap();
+        let Difference { text, objects } = difference(&before, &after).unwrap();
         let expected = "0 00\tclash|100644 d1 1\tclash|100644 d2 2\tclash|0 00\tgone|160000 ee 0\tsub|";
         assert_eq!(String::from_utf8(text).unwrap().replace('\0', "|"), expected);
-        assert_eq!((objects, &paths[..]), (vec!["d1".into(), "d2".into()], &b"clash\0sub\0"[..]));
+        assert_eq!(objects, ["d1", "d2"]);
         assert!(difference(&before, &before).is_none());
     }
 }

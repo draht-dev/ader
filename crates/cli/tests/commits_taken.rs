@@ -187,7 +187,7 @@ fn git_knows_the_files_that_a_call_staged_without_a_status() {
     let repo = Repo::new(&[]);
     with_conflict(&repo);
     repo.git(&["switch", "-q", "other"]);
-    repo.works("echo c > clean; mkdir many; for i in $(seq 1200); do echo $i > many/$i; done; git add .; git commit -qm more");
+    repo.works("echo c > clean; git add .; git commit -qm more");
     repo.git(&["diff-index", "--quiet", "HEAD"]);
     repo.git(&["diff-files", "--quiet"]);
     repo.git(&["switch", "-q", "main"]);
@@ -201,6 +201,11 @@ fn git_knows_the_files_that_a_call_staged_without_a_status() {
         }
         assert_eq!((repo.log(), repo.status()), ("ours first".into(), String::new()));
     }
+    // A call without Git wrote a file again as it was. The next commit notes that, as it does without ader.
+    repo.works("cp dir/b.txt b; mv b dir/b.txt");
+    assert_eq!(repo.git(&["diff-files", "--name-only"]), "dir/b.txt");
+    repo.works("echo c >> clean; git add clean; git commit -qm c");
+    assert_eq!(repo.git(&["diff-files", "--name-only"]), "");
     // One that is staged in another version than the file has is not taken for the same.
     repo.works("echo staged > a.txt; git add a.txt; echo later > a.txt; echo n > n; git add n");
     assert_eq!(repo.git(&["diff-files", "--name-only"]), "a.txt");

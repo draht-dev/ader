@@ -2,7 +2,6 @@
 //! the index from a list of entries. All of it happens together with the project's files or not at all: every lock is held
 //! before the first file changes, and the references move after the last one.
 
-use std::collections::BTreeSet;
 use std::fs::{self, File, FileTimes, Metadata, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -24,8 +23,6 @@ use crate::stage::{self, untouched, Before, Change, Kind};
 const PATIENCE: Duration = Duration::from_secs(1);
 /// Up to so many objects become files of their own, as if the user had made the commit.
 const FEW: usize = 100;
-/// Git compares each of so many paths with each entry of the index. Beyond that it is faster to look at all files.
-const FEW_PATHS: usize = 1000;
 /// Characters of the name of a reference in the audit log, whose lines have a limit.
 const MAX_NAME: usize = 100;
 const INDEX: &str = "Stage the files again by their names in the project, with `git add`.";
@@ -69,8 +66,8 @@ struct Index {
     new: PathBuf,
     /// What is different in it. Nothing, if the program only wrote files again that are in it.
     difference: Difference,
-    /// The files in it that this call puts into the project.
-    files: BTreeSet<Vec<u8>>,
+    /// Whether this call puts files into the project that are in it.
+    files: bool,
     old: Option<(Vec<u8>, Metadata)>,
     /// All its entries, for the case that the user's index changes on the way.
     after: Entries,
@@ -79,9 +76,9 @@ struct Index {
 
 impl Index {
     /// `None` if the program changed no entry and none of the files.
-    fn new(snapshot: Snapshot, after: Entries, files: BTreeSet<Vec<u8>>) -> Option<Self> {
+    fn new(snapshot: Snapshot, after: Entries, files: bool) -> Option<Self> {
         let difference = index::difference(&snapshot.entries, &after);
-        let needed = difference.is_some() || !files.is_empty();
+        let needed = difference.is_some() || files;
         let difference = difference.unwrap_or_default();
         needed.then_some(Self {
             new: snapshot.file,
@@ -134,9 +131,8 @@ impl Take<'_> {
             let place = repos.files(&repos.all[part.plan.repo]);
             let written =
                 changes.iter().filter(|change| matches!(change.kind, Kind::File | Kind::Symlink(_)));
-            let below = written.filter_map(|change| change.path.strip_prefix(place.as_ref()?).ok());
-            let files = below.map(|path| path.as_os_str().as_bytes().to_vec());
-            let files = files.filter(|path| after.contains_key(path)).collect();
+            let mut below = written.filter_map(|change| change.path.strip_prefix(place.as_ref()?).ok());
+            let files = below.any(|path| after.contains_key(path.as_os_str().as_bytes()));
             part.index = Index::new(snapshot, after, files);
         }
         for part in &self.parts {
@@ -405,22 +401,15 @@ impl Take<'_> {
 
     /// Writes the new indexes into their locks. The files of the project are in place now, so Git can note which of them are
     /// what the entries say. Without that some of its commands refuse to work, such as `git merge --abort`, or take them for
-    /// changed ones, such as `git diff-index`. Files that the call only wrote again are other ones for Git, too.
+    /// changed ones, such as `git diff-index`. Files that this call or an earlier one only wrote again are other ones for Git,
+    /// too. Git looks at all files here, as it does for each `git commit`.
     fn fill(&mut self) -> Result<(), String> {
         for part in &mut self.parts {
             let (Some(index), Some(lock)) = (&part.index, &mut part.lock) else { continue };
-            let staged = index.difference.paths.split(|b| *b == 0).filter(|path| !path.is_empty());
-            let paths: BTreeSet<&[u8]> = staged.chain(index.files.iter().map(Vec::as_slice)).collect();
-            let all = paths.len() > FEW_PATHS;
-            let paths: Vec<u8> = paths.into_iter().flat_map(|path| [path, b"\0"].concat()).collect();
-            let (args, input): (&[&str], _) = if all {
-                (&["update-index", "-q", "--refresh"], Input::None)
-            } else {
-                (&["add", "--refresh", "--pathspec-from-file=-", "--pathspec-file-nul"], Input::Text(&paths))
-            };
             let own = &self.staged.repos.all[part.plan.repo].own;
             let project = Some(self.staged.repos.project.as_path());
-            let ask = Ask { input, index: Some(&index.new), project, ..Ask::new(own, Sees::Live, args) };
+            let args = &["update-index", "-q", "--refresh"];
+            let ask = Ask { index: Some(&index.new), project, ..Ask::new(own, Sees::Live, args) };
             // It complains about files that are not staged as they are. Without a time Git compares the content itself.
             let _ = self.git.run(&ask);
             let written =

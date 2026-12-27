@@ -398,6 +398,9 @@ After a program switched branches, files of Git LFS can be the small pointer fil
 - If ader is killed in the milliseconds in which it moves branches, a part of the moves can be missing, for example a new
   branch without the switch to it. `.git/index.lock` or the lock of a branch can stay behind. Git then names the file to
   remove.
+- Two marks that a program sets in the index do not arrive in yours: `git update-index --assume-unchanged` and
+  `--skip-worktree` could hide changes from you. The ones you set stay. A file that a program only announced with
+  `git add -N` stays untracked.
 - In a sparse checkout, a merge or switch that changes files outside of it is refused.
 - A partial clone does not load missing objects. Objects in an `alternates` folder outside the project need an entry in
   [`sandbox.read`](#what-to-share).
