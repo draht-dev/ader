@@ -98,6 +98,11 @@ Under bubblewrap a program can also connect to
 [servers it started itself](sandbox.md#tests-that-start-a-local-server), which nobody else can
 reach. This does not block ader's own model requests.
 
+`.git` is read-only for confined programs. With [`git = "commit"`](sandbox.md#commits-by-programs) in your global
+file, ader checks what a program did to the repository and takes over commits, new branches, new tags and staged
+files. Git settings, hooks and remotes stay as they are. Hooks run only inside the sandbox. ader does not judge what is
+in a commit: read it before you push it or run what it changed.
+
 **`off` runs commands with your user account's access.** ader warns when such a
 task can run programs, through `exec` or as [MCP servers](mcp.md). It still filters
 private environment variables. A program
