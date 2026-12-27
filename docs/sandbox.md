@@ -579,6 +579,12 @@ The host also reads `commondir`, the common configuration and `config.worktree`.
 Each symbolic link on the way to a hooks directory or included file is itself protected.
 Other files in the link's target keep their normal permissions.
 
+If `.git`, its `hooks` directory, a file in it or a configuration file is a symbolic link, what it leads to is
+protected. With `.git/hooks -> ../tools/hooks`, for example, nothing in `tools/hooks` can be changed, even while
+`core.hooksPath` names another directory. The global configuration is read through a link, too. A hooks directory
+can also hold a link to a directory. What is in that one stays free, as with everything else that a hook uses: Git
+itself runs no directory.
+
 A path can lead into a directory and out of it again, like `core.hooksPath = tools/sub/../hooks`.
 Such a directory keeps its place. It cannot be removed, moved or replaced, because a link in its
 place would send Git to other hooks. What is in it keeps its normal permissions. Under Landlock a

@@ -9,6 +9,8 @@
 //! `commondir` of that git directory with the config files there; the user's global config
 //! (`$GIT_CONFIG_GLOBAL`, else `$XDG_CONFIG_HOME/git/config` or `~/.config/git/config`, and
 //! `~/.gitconfig`); `include.path` entries, one level deep, relative to the including file.
+//! Git follows a link in the place of any of these, of the `hooks` directory or of a hook in it,
+//! so what it leads to counts, too.
 //!
 //! Known limits, not covered: `includeIf` sections; the system config (`/etc/gitconfig`,
 //! `$GIT_CONFIG_SYSTEM`); includes inside an included file; `GIT_CONFIG_COUNT` and the other
@@ -16,9 +18,11 @@
 //! `core.hooksPath` values that use `~user`; multi-line values (a backslash at the end of a
 //! line).
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
 use ader_hooks::{open_regular, Violation, ViolationKind};
@@ -32,16 +36,16 @@ pub(crate) const MAX_CONFIG_BYTES: u64 = 16 << 20;
 pub const SCAN_ENTRIES: usize = 1_000_000;
 
 /// What scripts must not change.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct GitPaths {
     /// Hooks directories and the directories that matter next to them: protected with
     /// everything below them.
-    pub dirs: Vec<PathBuf>,
+    pub dirs: BTreeSet<PathBuf>,
     /// Included files and each symbolic link on a lookup path (the link itself).
-    pub files: Vec<PathBuf>,
+    pub files: BTreeSet<PathBuf>,
     /// Directories that a lookup path enters and leaves again through `..`. What is in them is free, but
     /// with something else in the place of one, the same path would lead elsewhere.
-    pub crossed: Vec<PathBuf>,
+    pub crossed: BTreeSet<PathBuf>,
     /// What stopped parsing. Partial results must never authorize a change.
     pub incomplete: Option<&'static str>,
 }
@@ -57,17 +61,38 @@ impl GitPaths {
     /// Whether a write, removal or rename at `path` touches one of them: the path itself, what
     /// is below a directory, or a directory above (moving it away would free the name).
     pub fn touches(&self, path: &Path) -> bool {
-        let related = |p: &PathBuf| path.starts_with(p) || p.starts_with(path);
         self.incomplete.is_some()
-            || self.dirs.iter().any(related)
-            || self.files.iter().any(related)
-            || self.crossed.iter().any(|p| p.starts_with(path))
+            || covers(&self.dirs, path)
+            || covers(&self.files, path)
+            || self.crossed.contains(path)
+            || self.any_below(path)
+    }
+
+    /// Whether `path` is one of them, or in one of the directories.
+    pub fn hold(&self, path: &Path) -> bool {
+        covers(&self.dirs, path) || self.files.contains(path)
+    }
+
+    /// Whether one of them is below `dir`.
+    pub fn any_below(&self, dir: &Path) -> bool {
+        [&self.dirs, &self.files, &self.crossed].into_iter().any(|paths| first_below(paths, dir).is_some())
     }
 
     /// Whether nothing was found.
     pub fn is_empty(&self) -> bool {
         self.dirs.is_empty() && self.files.is_empty() && self.crossed.is_empty()
     }
+}
+
+/// Whether `path` is one of `paths` or below one.
+pub(crate) fn covers(paths: &BTreeSet<PathBuf>, path: &Path) -> bool {
+    path.ancestors().any(|above| paths.contains(above))
+}
+
+/// One of `paths` that is below `dir`. They are in the order of their components, so nothing comes between `dir` and those.
+pub(crate) fn first_below<'a>(paths: &'a BTreeSet<PathBuf>, dir: &Path) -> Option<&'a PathBuf> {
+    let mut after = paths.range::<Path, _>((Bound::Excluded(dir), Bound::Unbounded));
+    after.next().filter(|path| path.starts_with(dir))
 }
 
 /// Keep the owner of each set of paths for fs.rename. An ancestor of a repository can move
@@ -159,11 +184,13 @@ fn global_settings(sb: &Sandbox, env: &dyn Fn(&str) -> Option<OsString>) -> Sett
     global
 }
 
-/// One repository found during the sandbox's own walk, possibly outside the project root.
-pub fn repository(sb: &Sandbox, repo: &Path) -> GitPaths {
+/// The repository in one directory, if there is one, possibly outside the project root.
+pub fn repository(sb: &Sandbox, dir: &Path) -> GitPaths {
     let env = |name: &str| std::env::var_os(name);
     let mut found = GitPaths::default();
-    repo_paths(sb, repo, &global_settings(sb, &env), &env, &mut found, None);
+    if fs::symlink_metadata(dir.join(".git")).is_ok() {
+        repo_paths(sb, dir, &global_settings(sb, &env), &env, &mut found, None);
+    }
     found
 }
 
@@ -191,8 +218,8 @@ struct Settings<'a> {
     moved: Option<Relocation<'a>>,
     changed_external: bool,
     hooks: Vec<String>,
-    files: Vec<PathBuf>,
-    crossed: Vec<PathBuf>,
+    files: BTreeSet<PathBuf>,
+    crossed: BTreeSet<PathBuf>,
     incomplete: Option<&'static str>,
 }
 
@@ -216,9 +243,9 @@ fn repo_paths(
     let dot_git = repo.join(".git");
     let mut local = Settings { moved, ..Settings::default() };
     let git_dir = match fs::metadata(&dot_git) {
-        Ok(meta) if meta.is_dir() => Some(dot_git),
+        Ok(meta) if meta.is_dir() => local.lookup(sb, repo, Path::new(".git")),
         Ok(meta) if meta.is_file() => local
-            .read_text(&dot_git)
+            .read_text(sb, &dot_git)
             .as_deref()
             .and_then(gitdir_line)
             .and_then(|line| local.resolve(sb, repo, &line, env)),
@@ -228,7 +255,7 @@ fn repo_paths(
     };
     if let Some(dir) = git_dir {
         let common = local
-            .read_text(&dir.join("commondir"))
+            .read_text(sb, &dir.join("commondir"))
             .and_then(|text| text.lines().next().map(|l| l.trim().to_owned()))
             .filter(|line| !line.is_empty())
             .and_then(|line| local.resolve(sb, &dir, &line, env))
@@ -239,11 +266,18 @@ fn repo_paths(
         for config in [dir.join("config"), dir.join("config.worktree")] {
             scan_config(sb, &config, env, &mut local);
         }
+        if let Some(hooks) = local.lookup(sb, &common, Path::new("hooks")) {
+            local.follow_hooks(sb, &hooks);
+            // Without a link it is protected with the directory it is in.
+            if !hooks.starts_with(&common) && relevant(sb, &hooks) {
+                found.dirs.insert(hooks);
+            }
+        }
         if common != dir && relevant(sb, &common) {
-            found.dirs.push(common);
+            found.dirs.insert(common);
         }
         if relevant(sb, &dir) {
-            found.dirs.push(dir);
+            found.dirs.insert(dir);
         }
     }
     found.incomplete = found.incomplete.or(global.incomplete).or(local.incomplete);
@@ -252,9 +286,12 @@ fn repo_paths(
         let Some(dir) = local.resolve(sb, repo, value, env) else { continue };
         // husky keeps the hooks in `_` as stubs that run the scripts one level up.
         let parent = dir.parent().filter(|p| dir.file_name().is_some_and(|n| n == "_") && *p != repo);
+        for dir in std::iter::once(dir.as_path()).chain(parent) {
+            local.follow_hooks(sb, dir);
+        }
         found.dirs.extend(parent.filter(|p| relevant(sb, p)).map(Path::to_path_buf));
         if relevant(sb, &dir) {
-            found.dirs.push(dir);
+            found.dirs.insert(dir);
         }
     }
     found.files.extend(local.files);
@@ -268,16 +305,16 @@ fn repo_paths(
 /// Reads one config file: its hooks path, and the files it includes (one level deep: their own
 /// includes are not followed) with their hooks paths.
 fn scan_config(sb: &Sandbox, config: &Path, env: &dyn Fn(&str) -> Option<OsString>, out: &mut Settings) {
-    let Some(text) = out.read_text(config) else { return };
+    let Some(text) = out.read_text(sb, config) else { return };
     out.hooks.extend(hooks_path_setting(&text));
     let base = config.parent().unwrap_or(sb.root());
     for include in include_paths(&text) {
         let Some(target) = out.resolve(sb, base, &include, env) else { continue };
-        if let Some(text) = out.read_text(&target) {
+        if let Some(text) = out.read_text(sb, &target) {
             out.hooks.extend(hooks_path_setting(&text));
         }
         if relevant(sb, &target) {
-            out.files.push(target);
+            out.files.insert(target);
         }
     }
 }
@@ -294,8 +331,7 @@ pub(crate) fn global_configs(env: &dyn Fn(&str) -> Option<OsString>) -> Vec<Path
 }
 
 impl Settings<'_> {
-    /// Compare the same setting at both locations before filtering to writable paths. Relative
-    /// links within a moved tree travel too. A target that travels inside the tree is safe.
+    /// Where the value of a setting leads.
     fn resolve(
         &mut self,
         sb: &Sandbox,
@@ -307,12 +343,20 @@ impl Settings<'_> {
             Some(rest) => PathBuf::from(env("HOME").filter(|h| !h.is_empty())?).join(rest),
             None => PathBuf::from(value),
         };
-        let mut links = Vec::new();
-        let path = sb.root().join(base).join(&expanded);
-        let target = git_lookup(&path, None, &mut links, &mut self.crossed).ok();
+        self.lookup(sb, base, &expanded)
+    }
+
+    /// Where `path`, seen from `base`, leads. The links on the way are protected.
+    /// Compare the same path at both locations before filtering to writable paths. Relative
+    /// links within a moved tree travel too. A target that travels inside the tree is safe.
+    fn lookup(&mut self, sb: &Sandbox, base: &Path, path: &Path) -> Option<PathBuf> {
+        let (mut links, mut crossed) = (Vec::new(), Vec::new());
+        let before = sb.root().join(base).join(path);
+        let target = git_lookup(&before, None, &mut links, &mut crossed).ok();
+        self.crossed.extend(crossed);
         self.files.extend(links.into_iter().filter(|p| relevant(sb, p)));
         if let Some(m) = self.moved {
-            let after = m.destination(base).join(&expanded);
+            let after = m.destination(base).join(path);
             let mut crossed = Vec::new();
             let after = git_lookup(&after, Some(m), &mut Vec::new(), &mut crossed).ok();
             // Even an unchanged absolute name can become external if it stays behind.
@@ -325,9 +369,27 @@ impl Settings<'_> {
         target
     }
 
-    /// Missing and non-regular files (including FIFOs and final symlinks) are skipped as before.
+    /// Protects the files that the links in a hooks directory lead to, whatever their names are: the
+    /// `pre-commit` tool, for one, runs a `pre-commit.legacy`. Git runs no directory, so one that is
+    /// linked there stays free, like everything else that a hook uses.
+    fn follow_hooks(&mut self, sb: &Sandbox, dir: &Path) {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_symlink()) && !entry.path().is_dir() {
+                let target = self.lookup(sb, dir, Path::new(&entry.file_name()));
+                self.files.extend(target.filter(|target| relevant(sb, target)));
+            }
+        }
+    }
+
+    /// The text of the file that Git finds at `path`, which is protected if a link leads there.
+    /// Missing and non-regular files (including FIFOs) are skipped.
     /// Refuse a partial read instead of treating it as the entire configuration.
-    fn read_text(&mut self, path: &Path) -> Option<String> {
+    fn read_text(&mut self, sb: &Sandbox, path: &Path) -> Option<String> {
+        let target = self.lookup(sb, path.parent()?, Path::new(path.file_name()?))?;
+        if target != path && relevant(sb, &target) {
+            self.files.insert(target.clone());
+        }
+        let path = &target;
         let file = match open_regular(OpenOptions::new().read(true), path) {
             Ok(file) => file,
             Err(e)
@@ -504,6 +566,83 @@ mod tests {
                 );
                 assert!(!found.touches(&root.join(path).join("file")), "{setting}, in {path}: {found:?}");
             }
+        }
+    }
+
+    /// Git follows links wherever it reads or runs something.
+    #[test]
+    fn what_a_link_in_the_folder_of_a_repository_leads_to_is_protected() {
+        use std::os::unix::fs::symlink;
+        let check = |links: &[(&str, &str)], kept: &[&str]| {
+            let dir = tempfile::tempdir().unwrap();
+            let sb = sandbox(dir.path());
+            let root = sb.root();
+            for folder in [".git/hooks", ".husky/_", "tools/hooks", "tools/named", "tools/data", "real"] {
+                fs::create_dir_all(root.join(folder)).unwrap();
+            }
+            fs::write(root.join("tools/check"), "").unwrap();
+            fs::write(root.join("tools/settings"), "[core]\n hooksPath = tools/named\n").unwrap();
+            fs::write(root.join("tools/husky"), "[core]\n hooksPath = .husky/_\n").unwrap();
+            for (at, to) in links {
+                let _ = fs::remove_dir_all(root.join(at));
+                symlink(to, root.join(at)).unwrap();
+            }
+            let found = collect_for(&sb, &root.join("src/file"), &no_env);
+            let all = [
+                "tools/hooks/pre-commit",
+                "tools/check",
+                "tools/missing",
+                "tools/settings",
+                "tools/named/pre-commit",
+                "tools/data/x",
+                "tools/way",
+                "real/config",
+                "real/refs/heads/main",
+                "src/file",
+            ];
+            let touched: Vec<&str> = all.into_iter().filter(|path| found.touches(&root.join(path))).collect();
+            assert_eq!(touched, kept, "{links:?}");
+        };
+        check(&[], &[]);
+        check(&[(".git", "real")], &["real/config", "real/refs/heads/main"]);
+        check(&[(".git/config", "../tools/settings")], &["tools/settings", "tools/named/pre-commit"]);
+        check(
+            &[(".git/config", "../tools/settings"), ("tools/named/pre-commit", "../check")],
+            &["tools/check", "tools/settings", "tools/named/pre-commit"],
+        );
+        check(&[(".git/hooks", "../tools/hooks")], &["tools/hooks/pre-commit"]);
+        check(
+            &[(".git/hooks", "../tools/way"), ("tools/way", "hooks")],
+            &["tools/hooks/pre-commit", "tools/way"],
+        );
+        check(&[(".git/hooks/pre-commit", "../../tools/check")], &["tools/check"]);
+        check(&[(".git/hooks/pre-push", "../../tools/missing")], &["tools/missing"]);
+        // The `pre-commit` tool keeps the hook that was there before under this name and runs it.
+        check(&[(".git/hooks/pre-commit.legacy", "../../tools/check")], &["tools/check"]);
+        check(&[(".git/hooks/data", "../../tools/data")], &[]);
+        // husky's own scripts are one level up.
+        check(
+            &[(".git/config", "../tools/husky"), (".husky/pre-commit", "../tools/check")],
+            &["tools/check"],
+        );
+    }
+
+    /// Whoever manages dotfiles has a link there. What it includes is looked up beside the link.
+    #[test]
+    fn a_global_config_that_is_a_link_is_read() {
+        let outer = tempfile::tempdir().unwrap();
+        let (root, home) = (outer.path().join("proj"), outer.path().join("home"));
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let text = "[core]\n hooksPath = tools/hooks\n[include]\n path = more\n";
+        fs::write(outer.path().join("dotfile"), text).unwrap();
+        fs::write(home.join("more"), "[core]\n hooksPath = other\n").unwrap();
+        std::os::unix::fs::symlink("../dotfile", home.join(".gitconfig")).unwrap();
+        let sb = sandbox(&root);
+        let env = |name: &str| (name == "HOME").then(|| home.clone().into_os_string());
+        let found = collect_for(&sb, sb.root(), &env);
+        for hook in ["tools/hooks/pre-commit", "other/pre-commit"] {
+            assert!(found.touches(&sb.root().join(hook)), "{hook}: {found:?}");
         }
     }
 
