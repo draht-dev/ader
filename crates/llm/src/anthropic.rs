@@ -132,12 +132,15 @@ impl Anthropic {
                 credential,
             ],
             body: body.to_vec(),
+            provider: "anthropic",
+            // `eager` says that the base URL is Anthropic's own.
+            base_var: (!self.eager).then_some("ANTHROPIC_BASE_URL"),
         };
         let secrets = self.secrets();
         let chunks = Chunks::open(call, cancel, &|status, raw, retry_after, complete, json_type| {
             http_error(status, raw, retry_after, complete, json_type, &secrets)
         })?;
-        read_stream(&chunks, cancel, sink).map_err(Failure::from)
+        read_stream(&chunks, cancel, sink).map_err(|e| chunks.explain(e).into())
     }
 }
 

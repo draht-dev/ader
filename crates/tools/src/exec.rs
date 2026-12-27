@@ -244,6 +244,7 @@ pub fn body(
     let mut child =
         command.spawn().map_err(|e| HostError::new(format!("exec: cannot start `{}`: {e}", req.cmd)))?;
     held.spend(1);
+    env.sandbox.started(req.confinement.as_ref());
 
     let setup = |what: &str, e: io::Error| HostError::new(format!("exec: cannot set up {what}: {e}"));
     let mut stdin = match (req.stdin, child.stdin.take()) {
@@ -347,9 +348,11 @@ pub fn body(
             return Err(HostError::new(format!("exec: cannot start `{}`: {why}", req.cmd)));
         }
     }
+    // What a program that ader stopped would give says nothing about the program.
+    let stopped = timed_out || out.cap_hit || err.cap_hit;
+    let code = status.code().or_else(|| status.signal().map(|signal| 128 + signal)).filter(|_| !stopped);
     let mut outcome = sandbox::Outcome::default();
     if let Some(job) = &mut job {
-        let ended_normally = !timed_out && !out.cap_hit && !err.cap_hit;
         let alive = || {
             // Looked at while the changes are validated and prepared, never during the commit.
             if ctx.is_cancelled() {
@@ -362,7 +365,7 @@ pub fn body(
                 Ok(())
             }
         };
-        outcome = job.finish(ended_normally, status.code(), &err.head, &alive)?;
+        outcome = job.finish(!stopped, code, &err.head, &alive)?;
         timed_out |= outcome.timed_out;
         if status.code() != Some(0) && !timed_out {
             let missing = env.sandbox.toolchains.missing_cache(env.sb, &req.cmd, [&out.head, &err.head]);
@@ -375,7 +378,7 @@ pub fn body(
         .and_then(|()| err.seal())
         .map_err(|e| HostError::new(format!("exec: cannot save the program's output: {e}")))?;
     let mut result = Map::new();
-    result.insert("code".into(), json!(status.code()));
+    result.insert("code".into(), json!(code.filter(|_| !timed_out)));
     let (stdout, out_cut) = out.finish(env, "", &mut result);
     let (stderr, err_cut) = err.finish(env, "stderr_", &mut result);
     result.insert("stdout".into(), stdout.into());

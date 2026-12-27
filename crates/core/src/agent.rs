@@ -3,6 +3,7 @@
 //! The history is append-only. Dynamic information (violations, budget notes) only ever
 //! enters at its end, inside tool results, so the cached prefix stays valid.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,8 +20,8 @@ use ader_hooks::{
     StreamMasker, TokenBudget,
 };
 use ader_llm::{
-    Billing, Chain, LlmError, Message, Provider, Request, Response, StopReason, StreamEvent, SystemBlock,
-    Tool, ToolUse, Usage, UsageKnown,
+    Attempt, Billing, Chain, LlmError, Message, Provider, Request, Response, StopReason, StreamEvent,
+    SystemBlock, Tool, ToolUse, Usage, UsageKnown,
 };
 use ader_tools::{SanitizedCatalog, Source, ToolCatalog, ToolHost, ToolProvider};
 use serde_json::{json, Value};
@@ -40,6 +41,8 @@ const SCRIPT_OUTPUT_BYTES: usize = 40 * 1024;
 const SPILL_ALLOWANCE: u64 = 256 * 1024 * 1024;
 /// Consecutive `pause_turn` responses that are sent back before the task is given up.
 const MAX_PAUSE_RESENDS: u32 = 5;
+/// A wait before another attempt that is no longer than this is not reported.
+const SILENT_WAIT: Duration = Duration::from_secs(1);
 const EXPECTED_INPUT: &str = "call it with {\"code\": \"<JavaScript>\"}.";
 
 pub struct Task<'a> {
@@ -109,6 +112,18 @@ pub enum Event {
     },
     /// A model gave no answer and the next one of the role takes over the turn.
     ModelFallback(Fallback),
+    /// A request failed and is sent again to the same model after a wait of more than one second.
+    Retry {
+        turn: u32,
+        /// `provider/model-id`.
+        model: String,
+        /// [`LlmError::code`] of the failure.
+        reason: &'static str,
+        wait: Duration,
+        /// The attempt that comes next, from 2, and how many there are at most.
+        attempt: u32,
+        attempts: u32,
+    },
     /// A budget of the whole task is used up and the task ends.
     BudgetExceeded {
         /// `budget.tokens` (counted in tokens) or `budget.task_min` (in whole minutes).
@@ -185,6 +200,8 @@ pub struct Agent {
     providers: Vec<(Source, Arc<dyn ToolProvider>)>,
     project: ProjectContext,
     own_sessions: bool,
+    /// The user was told that programs run under Landlock in place of bubblewrap: once per agent, not per task.
+    fallback_told: AtomicBool,
 }
 
 struct Stats {
@@ -290,6 +307,7 @@ impl Agent {
             providers: Vec::new(),
             project: ProjectContext::default(),
             own_sessions: false,
+            fallback_told: AtomicBool::new(false),
         }
     }
 
@@ -543,6 +561,9 @@ impl Agent {
                 }
             }
             Event::ModelFallback(fallback) => Event::ModelFallback(fallback.masked(&mask)),
+            Event::Retry { turn, model, reason, wait, attempt, attempts } => {
+                Event::Retry { turn, model: mask(model), reason, wait, attempt, attempts }
+            }
             Event::ScriptFinished { index, ok, duration, error } => {
                 Event::ScriptFinished { index, ok, duration, error: error.map(mask) }
             }
@@ -893,18 +914,30 @@ impl Agent {
             let before = previous_last.replace(history.len() - 1);
             let mut streamed = String::new();
             let mut requests = Requests::default();
+            // The text and the retries of one call both go to `on_event`, one at a time.
+            let events = RefCell::new(&mut *on_event);
             let mut on_stream = |event: StreamEvent<'_>| {
                 if let StreamEvent::TextDelta(text) = event {
                     let safe = masker.push(text);
                     if !safe.is_empty() {
                         streamed.push_str(&safe);
-                        on_event(Event::TextDelta(safe));
+                        (events.borrow_mut())(Event::TextDelta(safe));
+                    }
+                }
+            };
+            let model = route.name();
+            let mut on_attempt = |a: Attempt| {
+                requests.note(a);
+                if let Attempt::Failed { outcome: reason, wait, next: attempt, of: attempts, .. } = a {
+                    if wait > SILENT_WAIT {
+                        let model = model.to_owned();
+                        (events.borrow_mut())(Event::Retry { turn, model, reason, wait, attempt, attempts });
                     }
                 }
             };
             let sent = match route.client() {
                 Ok(client) => clock.watch(cancel, |stop| {
-                    client.send_reporting(&outbound, stop, &mut on_stream, &mut |a| requests.note(a))
+                    client.send_reporting(&outbound, stop, &mut on_stream, &mut on_attempt)
                 }),
                 Err(e) => Ok(Err(e.clone())),
             };
@@ -1129,6 +1162,11 @@ impl Agent {
                     );
                     if let Some(warning) = host.take_git_warning() {
                         on_event(Event::SessionError(warning));
+                    }
+                    if let Some(warning) = host.sandbox_fallback() {
+                        if !self.fallback_told.swap(true, Ordering::SeqCst) {
+                            on_event(Event::SessionError(warning));
+                        }
                     }
                     let tokens = BudgetUse { rule: TOKENS, used: budget.used(), limit: budget.limit() };
                     result.content.push_str(&hints.due(tokens, host.budget_usage(), clock));

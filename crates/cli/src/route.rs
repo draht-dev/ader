@@ -3,10 +3,10 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use ader_config::{load_role, Config, ModelChoice};
+use ader_config::{load_role, Config, ModelChoice, ROUTER_FILE};
 use ader_core::{Agent, Fallback, ModelTurns, Report};
 use ader_engine::QuickJs;
-use ader_llm::{provider_from_env, Chain};
+use ader_llm::{configured_providers, provider_from_env, Chain, LlmError};
 use serde_json::{json, Value};
 
 use crate::args::Mode;
@@ -21,15 +21,38 @@ const MAX_ERROR_CHARS: usize = 300;
 pub fn agent(mode: Mode, config: &mut Config, root: &Path) -> Result<Agent, ExitCode> {
     let engine = Box::new(QuickJs);
     let Some(ModelChoice::Role(role)) = ModelChoice::parse(&config.model.use_) else {
-        let client = provider_from_env(&config.model.use_).map_err(|e| fail(mode, e))?;
+        let client = provider_from_env(&config.model.use_)
+            .map_err(|e| fail(mode, setup_error(&config.model.use_, &e)))?;
         return Ok(Agent::new(client, engine));
     };
-    let chain = load_role(root, role).map_err(|e| die(mode, 1, &e, &e))?;
+    let Some(chain) = load_role(root, role).map_err(|e| die(mode, 1, &e, &e))? else {
+        return Err(fail(
+            mode,
+            format!(
+                "the model `{role}` has no provider: a model is written provider/id, for example \
+                 anthropic/claude-haiku-5-5 (a name without `/` is a role of {ROUTER_FILE}, and there is no such file)"
+            ),
+        ));
+    };
     let clients = Chain::from_env(&chain.role, &chain.models).map_err(|e| fail(mode, e))?;
     if let Some(first) = chain.models.into_iter().next() {
         config.model.use_ = first;
     }
     Ok(Agent::with_chain(clients.with_warnings(chain.warnings), engine))
+}
+
+/// Why `model` cannot be used, and what to do when its provider has no key here.
+fn setup_error(model: &str, e: &LlmError) -> String {
+    if e.code() != "not_configured" {
+        return e.to_string();
+    }
+    let default = if model == Config::default().model.use_ { ", the default model" } else { "" };
+    let mut text = format!("{model}{default}: {e}. Or choose another model with --model provider/id");
+    let ready: Vec<String> = configured_providers().iter().map(|p| format!("{p}/<id>")).collect();
+    if !ready.is_empty() {
+        text.push_str(&format!("; this environment is set up for {}", ready.join(", ")));
+    }
+    text
 }
 
 pub fn models_json(models: &[ModelTurns]) -> Value {

@@ -58,23 +58,16 @@ pub struct RoleChain {
     pub warnings: Vec<String>,
 }
 
-/// Reads the chain of `role` from `<project_root>/.draht/router.json`. Only the entry of `role` has to be valid. A
-/// missing or unreadable file, an unknown role and an empty or malformed chain are errors that name the file and the
-/// field.
-pub fn load_role(project_root: &Path, role: &str) -> Result<RoleChain, ConfigError> {
+/// Reads the chain of `role` from `<project_root>/.draht/router.json`; `None` when there is no such file. Only the entry
+/// of `role` has to be valid. An unreadable file, an unknown role and an empty or malformed chain are errors that name
+/// the file and the field.
+pub fn load_role(project_root: &Path, role: &str) -> Result<Option<RoleChain>, ConfigError> {
     let label = Path::new(ROUTER_FILE);
     // `.draht` too: a link in a cloned project could lead to a file elsewhere on the machine.
     if fs::symlink_metadata(project_root.join(".draht")).is_ok_and(|m| m.is_symlink()) {
         return Err(error(None, ".draht is a symbolic link; refusing to follow it"));
     }
-    match read_file(&project_root.join(label), label)? {
-        Some(text) => parse_role(&text, role),
-        None => Err(error(
-            Some(role),
-            "model.use names a role (it has no `/`), and roles are read from this file, which does not exist; \
-             a model is written provider/model",
-        )),
-    }
+    read_file(&project_root.join(label), label)?.map(|text| parse_role(&text, role)).transpose()
 }
 
 fn parse_role(text: &str, role: &str) -> Result<RoleChain, ConfigError> {

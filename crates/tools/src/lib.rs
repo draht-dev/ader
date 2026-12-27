@@ -26,6 +26,7 @@ mod net_proxy;
 mod paths;
 mod prefix;
 mod ranking;
+mod refusal;
 mod render;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod reopen;
@@ -324,6 +325,18 @@ impl ToolHost {
             "the OS sandbox is off ([sandbox] backend = \"off\"): programs started by exec can read and \
              write whatever you can, use the network and outlive the call"
                 .to_owned()
+        })
+    }
+
+    /// Set once a program ran under Landlock although `auto` prefers bubblewrap: the reason, and what programs
+    /// cannot do therefore. The caller should show it to the user.
+    pub fn sandbox_fallback(&self) -> Option<String> {
+        self.confinement.fallback().map(|why| {
+            format!(
+                "programs run under Landlock and not in bubblewrap ({why}). They cannot create, rename or remove \
+                 entries directly in the project folder: \
+                 https://github.com/draht-dev/ader/blob/main/docs/sandbox.md"
+            )
         })
     }
 

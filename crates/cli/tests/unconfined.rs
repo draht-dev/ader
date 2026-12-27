@@ -47,7 +47,7 @@ fn a_program_gets_what_a_direct_start_gives_it() {
     assert_eq!(helped, direct);
     let out = helped["stdout"].as_str().unwrap();
     assert!(out.starts_with("show -c ") && out.contains("<><a b\n\"ü><-x>"), "{out}");
-    assert!(out.ends_with("input") && helped["code"].is_null(), "{helped}");
+    assert!(out.ends_with("input") && helped["code"] == 137, "{helped}");
 }
 
 #[test]

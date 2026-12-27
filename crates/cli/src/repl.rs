@@ -104,6 +104,7 @@ pub fn start(agent: Agent, config: &Config, root: &Path, session: bool, project:
     let mut conversation = Conversation::new();
     let mut input = Input { signals: &signals, pending: Vec::new() };
     let mut answer = AnswerStream::new(&signals.cancel);
+    let mut log_named = false;
     loop {
         let prompt = match input.next() {
             Entered::Prompt(text) => text,
@@ -120,7 +121,7 @@ pub fn start(agent: Agent, config: &Config, root: &Path, session: bool, project:
             Entered::End => return signals.leaving().unwrap_or(ExitCode::SUCCESS),
         };
         let task = Task { prompt: &prompt, project_root: root, config, session };
-        run(&agent, &mut conversation, &mut answer, &task, &signals);
+        run(&agent, &mut conversation, &mut answer, &task, &signals, &mut log_named);
         // A Ctrl+C that ended the task, or came just after it, is not meant for the next line.
         signals.take_interrupt();
         if let Some(code) = signals.leaving() {
@@ -136,9 +137,10 @@ fn run(
     answer: &mut AnswerStream,
     task: &Task,
     signals: &Signals,
+    log_named: &mut bool,
 ) {
     let before = conversation.messages();
-    let report = agent.run_in(conversation, task, &signals.cancel, &mut |event| match event {
+    let mut report = agent.run_in(conversation, task, &signals.cancel, &mut |event| match event {
         Event::TextDelta(text) => answer.push(&text),
         other => {
             answer.end();
@@ -167,8 +169,12 @@ fn run(
             say("ader: every request repeats the whole conversation; /new starts a fresh one");
         }
     }
-    let unknown_cost = if report.cost_usd.is_none() { ", cost unknown" } else { "" };
-    say(format_args!("{}{unknown_cost}", summary(&report)));
+    // Every prompt has a log of its own. The path of the first is enough: the others are next to it.
+    if *log_named {
+        report.session_path = None;
+    }
+    *log_named |= report.session_path.is_some();
+    say(summary(&report));
 }
 
 enum Entered {

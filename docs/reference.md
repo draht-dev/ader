@@ -57,14 +57,14 @@ the setting, `xhigh` and `max` map to `high`. OpenRouter maps `max` to `xhigh`.
 | --- | --- | --- | --- | --- |
 | `allow.read` | array of strings | `["."]` | `["src", "README.md"]` | Files and directory trees that tools may read or list. |
 | `allow.write` | array of strings | `["."]` | `["src", "tests"]` | Files and directory trees tools may create, change, move or remove. Protected paths remain off limits. |
-| `allow.exec` | array of strings | `[]` | `["git", "rg"]` | Bare program names that `tools.exec` may start. An empty list disables it. In the sandbox all of `.git/` is read-only. Git can show history and differences, but cannot stage, commit or merge. You commit the edits from the working tree. |
+| `allow.exec` | array of strings | `[]` | `["git", "rg"]` | Bare program names that `tools.exec` may start, without arguments. An empty list disables it. In the sandbox all of `.git/` is read-only. Git can show history and differences, but cannot stage, commit or merge. You commit the edits from the working tree. |
 | `allow.net` | array of strings | `[]` | `["docs.rs", "*.crates.io"]` | Hosts that `tools.net.fetch` and, through ader's proxy, programs may reach, on ports 443 and 80 or on the one named (`docs.rs:8443`). A project cannot open the network without the global file. See [network access](network.md). |
 
 Paths are relative to the project root. `.` covers the project. Entries name paths,
 without glob expansion. Absolute paths, parent components (`..`), backslashes, NUL
 and blank entries are invalid. A symlink named as a root grants its resolved target,
 which can be outside the project. Check the targets before granting access.
-Program names may contain neither path separators nor `..` nor NUL. See the
+Program names may contain neither white space nor path separators nor `..` nor NUL. See the
 [security model](security.md) for protected paths, exceptions and subprocess access.
 
 ## Budgets
@@ -105,7 +105,7 @@ describes what each budget counts and what happens at its limit.
 
 | Key | Type | Default | Example | Meaning |
 | --- | --- | --- | --- | --- |
-| `sandbox.backend` | string | `"auto"` | `"bwrap"` | How to confine programs. `auto` tries bubblewrap then Landlock. `bwrap` or `landlock` requires that backend. `off` runs programs unconfined. |
+| `sandbox.backend` | string | `"auto"` | `"bwrap"` | How to confine programs. `auto` tries bubblewrap then Landlock, and says why when it takes Landlock. `bwrap` or `landlock` requires that backend. `off` runs programs unconfined. |
 | `sandbox.bwrap_path` | string | unset | `"/usr/bin/bwrap"` | Global file only. Absolute path of the only bubblewrap executable to consider. By default ader checks fixed system locations and an optional build-time path. |
 | `sandbox.read` | array of paths | `[]` | `["~/.cargo/registry"]` | Global file only. Absolute or `~/` paths of directories and files that programs may also read and execute. An entry that does not exist is skipped. File tools do not see them. See [toolchains and package caches](sandbox.md#toolchains-and-package-caches-in-the-home-directory). |
 | `sandbox.env` | table of strings | `{}` | `{ CARGO_HOME = "~/.cargo" }` | Global file only. Fixed environment variables for programs, also with `backend = "off"`. A leading `~/` in a value is the home directory. Names of credentials and the variables the sandbox sets itself are refused. The values are not masked in logs and requests to the model, so they must not be secrets. |

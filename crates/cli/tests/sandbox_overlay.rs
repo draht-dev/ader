@@ -83,7 +83,7 @@ exit 91
             let req =
                 if timed_out { args("sleep 30", 1) } else { args("head -c 2048 /dev/zero; sleep 30", 20) };
             let r = call(&h, req).unwrap();
-            assert_eq!(code(&r), 143);
+            assert!(r["code"].is_null(), "{r}");
             assert_eq!(r["timed_out"], timed_out);
             assert_eq!(r.get("output_cap_hit").and_then(|v| v.as_bool()), (!timed_out).then_some(true));
             assert_eq!(r["discarded_changes"], 1);

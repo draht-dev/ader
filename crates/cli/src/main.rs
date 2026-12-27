@@ -9,7 +9,7 @@ mod sanitize;
 mod sink;
 
 use std::io::{self, IsTerminal, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -122,8 +122,20 @@ fn make_non_dumpable() {
 }
 
 fn usage_error(message: &str) -> ExitCode {
-    sink::say_usage(message, USAGE);
+    say(format_args!("ader: {message}; see `ader --help`"));
     ExitCode::from(USAGE_ERROR)
+}
+
+/// Why `root` cannot be the project folder, if it cannot.
+fn root_problem(root: &Path) -> Option<String> {
+    let why = match std::fs::metadata(root) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => "does not exist".to_owned(),
+        Err(e) => format!("cannot be opened: {e}"),
+        Ok(meta) if !meta.is_dir() => "is not a directory".to_owned(),
+        // Looks something up in it. ader needs no more: a folder may be one that cannot be listed.
+        Ok(_) => format!("cannot be opened: {}", std::fs::metadata(root.join(".")).err()?),
+    };
+    Some(format!("the project folder `{}` {why}", root.display()))
 }
 
 /// Ends the process before a task ran: the human line on stderr and, outside text mode, an
@@ -145,6 +157,11 @@ fn fail(mode: Mode, message: impl std::fmt::Display) -> ExitCode {
 
 fn run(options: Options) -> ExitCode {
     let mode = options.mode;
+    let root = options.root.unwrap_or_else(|| PathBuf::from("."));
+    if let Some(message) = root_problem(&root) {
+        return die(mode, USAGE_ERROR, format_args!("ader: {message}"), &message);
+    }
+    let root = std::path::absolute(&root).unwrap_or(root);
     let prompt = match options.task {
         Some(task) => task,
         None if matches!(mode, Mode::Rpc | Mode::Repl) => String::new(),
@@ -164,8 +181,6 @@ fn run(options: Options) -> ExitCode {
         return usage_error(message);
     }
 
-    let root = options.root.unwrap_or_else(|| PathBuf::from("."));
-    let root = std::path::absolute(&root).unwrap_or(root);
     let global = match ader_config::global_config_file(|name| std::env::var_os(name)) {
         Ok(global) => global,
         Err(e) => return die(mode, USAGE_ERROR, &e, &e),
@@ -272,6 +287,11 @@ fn progress(event: &Event) {
         }
         Event::SessionError(message) => say(format_args!("ader: warning: {message}")),
         Event::ModelFallback(fallback) => say(route::fallback_line(fallback)),
+        Event::Retry { model, reason, wait, attempt, attempts, .. } => say(format_args!(
+            "ader: {model}: {}; waiting {:.0} s for attempt {attempt} of {attempts}",
+            reason.replace('_', " "),
+            wait.as_secs_f64()
+        )),
         Event::TaskStarted { .. }
         | Event::TextDelta(_)
         | Event::ScriptStarted { .. }
@@ -302,10 +322,11 @@ fn summary(report: &Report) -> String {
     let (u, k) = (&report.usage, &report.usage_known);
     // A count the provider did not report is shown as ?, not as 0.
     let n = |known: bool, v: u64| if known { v.to_string() } else { "?".to_owned() };
+    let count = |n: u32, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
     let mut line = format!(
-        "{} turns, {} scripts ({} failed), tokens: input {} cache read {} cache write {} output {}",
-        report.turns,
-        report.scripts,
+        "{}, {} ({} failed), tokens: input {} cache read {} cache write {} output {}",
+        count(report.turns, "turn"),
+        count(report.scripts, "script"),
         report.scripts_failed,
         n(k.input, u.input),
         n(k.cache_read, u.cache_read),
@@ -315,9 +336,11 @@ fn summary(report: &Report) -> String {
     if let Some(rate) = report.cache_hit_rate {
         line.push_str(&format!(", cache hit {:.0}%", rate * 100.0));
     }
-    if let Some(cost) = report.cost_usd {
-        line.push_str(&format!(", cost ${cost:.4}"));
-    }
+    line.push_str(&match report.cost_usd.map(|cost| (cost, format!("{cost:.4}"))) {
+        Some((cost, shown)) if cost > 0.0 && shown == "0.0000" => ", cost <$0.0001".to_owned(),
+        Some((_, shown)) => format!(", cost ${shown}"),
+        None => ", cost unknown".to_owned(),
+    });
     line.push_str(&route::summary(report));
     if let Some(path) = &report.session_path {
         line.push_str(&format!(", session {}", path.display()));

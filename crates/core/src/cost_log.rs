@@ -45,7 +45,7 @@ impl Requests {
                 self.open = true;
                 self.answer_began |= answer_began;
             }
-            Attempt::Failed { outcome, billing } => self.end(outcome, billing),
+            Attempt::Failed { outcome, billing, .. } => self.end(outcome, billing),
         }
     }
 

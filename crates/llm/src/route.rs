@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -21,8 +22,9 @@ pub enum Attempt {
     /// A request went out and has ended. `answer_began`: content of an answer arrived for it, whether or not an event
     /// told of it. A request that a cancel stopped before it left is not reported.
     Sent { answer_began: bool },
-    /// That request failed and is sent again. `billing` is `None` when the provider reported no bill for it.
-    Failed { outcome: &'static str, billing: Option<Billing> },
+    /// That request failed and is sent again after `wait`, as attempt `next` (from 2) of at most `of`. `billing` is
+    /// `None` when the provider reported no bill for it.
+    Failed { outcome: &'static str, billing: Option<Billing>, wait: Duration, next: u32, of: u32 },
 }
 
 impl LlmError {

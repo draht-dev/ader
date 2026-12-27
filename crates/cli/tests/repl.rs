@@ -442,7 +442,7 @@ fn more_ctrl_c_during_the_cancel_leave_no_program_behind() {
         thread::sleep(Duration::from_millis(1));
     }
     t.until("end of the program", || !runs(&mark));
-    t.until("summary", || t.stderr().contains("1 turns"));
+    t.until("summary", || t.stderr().contains("1 turn,"));
     assert_eq!(t.child.try_wait().unwrap(), None, "ader ended\n{}", t.stderr());
     // One more on the idle prompt, then ader still works.
     t.ctrl_c();
@@ -569,9 +569,31 @@ fn ctrl_c_on_an_idle_prompt_discards_the_line_and_ctrl_d_ends_with_0() {
     t.ready();
     assert_eq!(t.requests().len(), 1);
     assert_eq!(last_text(&t.requests()[0]), "real prompt");
-    assert!(t.stderr().contains("1 turns, 0 scripts"), "{}", t.stderr());
+    assert!(t.stderr().contains("1 turn, 0 scripts"), "{}", t.stderr());
     t.press(CTRL_D);
     assert_eq!(t.exit_code(), Some(0));
+}
+
+#[test]
+fn a_session_names_its_log_and_an_unwanted_sandbox_once() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("home/.config/ader")).unwrap();
+    let global = "[sandbox]\nbwrap_path = \"/nonexistent/bwrap\"\n";
+    fs::write(dir.path().join("home/.config/ader/ader.toml"), global).unwrap();
+    fs::write(dir.path().join("ader.toml"), "[allow]\nexec = [\"true\"]\n").unwrap();
+    let exec = || scripts(&["return (await tools.exec({cmd: 'true'})).code"]);
+    let (url, bodies) = mock(vec![exec(), answer("one"), exec(), answer("two")]);
+    let mut cmd = ader(dir.path(), &url);
+    cmd.env("HOME", dir.path().join("home"));
+    let mut t = Terminal::attach(&cmd, bodies, Shows::Nothing, true);
+    t.enter("first");
+    t.enter("second");
+    t.ready();
+    let said = |what: &str| t.stderr().matches(what).count();
+    assert_eq!((said("tokens:"), said(".jsonl")), (2, 1), "{}", t.stderr());
+    if common::landlock_problem().is_none() {
+        assert_eq!(said("Landlock"), 1, "{}", t.stderr());
+    }
 }
 
 #[test]

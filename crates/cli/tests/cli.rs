@@ -45,7 +45,7 @@ fn version_and_help_exit_zero() {
 }
 
 #[test]
-fn usage_errors_exit_two_with_one_line_and_usage() {
+fn usage_errors_exit_two_with_one_line_that_names_the_help() {
     let dir = tempfile::tempdir().unwrap();
     let cases: [&[&str]; 5] =
         [&["--bogus"], &[], &["-p"], &["-p", "t", "extra"], &["-p", "t", "--effort", "wild"]];
@@ -54,7 +54,7 @@ fn usage_errors_exit_two_with_one_line_and_usage() {
         assert_eq!(out.status.code(), Some(2), "{args:?}");
         let err = stderr(&out);
         assert!(err.starts_with("ader: "), "{err}");
-        assert_eq!(err.lines().nth(1), Some("Usage: ader -p <task> [options]"), "{err}");
+        assert!(err.lines().count() == 1 && err.contains("ader --help"), "{err}");
         assert!(stdout(&out).is_empty());
     }
 }
@@ -211,7 +211,7 @@ fn end_to_end_one_script_against_a_mock_api() {
     assert!(err.contains("script 1 ok "), "{err}");
     let summary = err.lines().last().unwrap();
     for needle in
-        ["2 turns", "1 scripts (0 failed)", "input 270", "output 27", "cache hit", "cost $", ".jsonl"]
+        ["2 turns", "1 script (0 failed)", "input 270", "output 27", "cache hit", "cost <$0.0001", ".jsonl"]
     {
         assert!(summary.contains(needle), "missing `{needle}` in: {summary}");
     }
@@ -536,7 +536,7 @@ fn malformed_arguments_reach_the_model_as_a_failed_script() {
         with_openrouter(dir.path(), &api).args(["-p", "go", "--model", "openrouter/a/b"]).output().unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert!(stderr(&out).contains("script 1 failed"), "{}", stderr(&out));
-    assert!(stderr(&out).contains("1 scripts (1 failed)"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("1 script (1 failed)"), "{}", stderr(&out));
     let bodies = api.bodies.lock().unwrap();
     let tool = &bodies[1]["messages"].as_array().unwrap()[3];
     assert_eq!(tool["role"], "tool");

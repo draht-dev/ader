@@ -222,7 +222,7 @@ fn text_mode_names_the_models_and_the_reason_on_stderr_and_no_session_writes_no_
 fn a_role_without_a_usable_router_file_names_file_and_field_and_sends_nothing() {
     let model = r#"{"provider": "anthropic", "model": "m"}"#;
     let cases = [
-        (None, ".draht/router.json: implement: "),
+        (None, "`implement` has no provider"),
         (Some("{".to_owned()), ".draht/router.json:1"),
         (Some(format!(r#"{{"quick": {{"primary": {model}}}}}"#)), ".draht/router.json: implement: "),
         (Some(r#"{"implement": {"fallbacks": []}}"#.to_owned()), ".draht/router.json: implement.primary: "),
