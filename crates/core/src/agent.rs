@@ -596,7 +596,7 @@ impl Agent {
         let (catalog, catalog_error) = if cancel.load(Ordering::Relaxed) {
             (SanitizedCatalog::builtin(), None)
         } else {
-            match self.catalog.sanitized(&self.redactor) {
+            match self.catalog.for_config(task.config).and_then(|c| c.sanitized(&self.redactor)) {
                 Ok(catalog) => (Arc::new(catalog), None),
                 Err(e) => (SanitizedCatalog::builtin(), Some(e.to_string())),
             }

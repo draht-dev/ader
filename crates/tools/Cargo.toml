@@ -17,12 +17,15 @@ ader-engine.workspace = true
 ader-sandbox.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+httparse = "1"
 ignore = "0.4"
 percent-encoding = "2"
 unicode-normalization = "0.1"
 unicode-segmentation = "1"
-rustix = { version = "1", features = ["process", "fs", "event"] }
-
+rustix = { version = "1", features = ["process", "fs", "event", "net"] }
+# As in ader-llm: no aws-lc, ring installed by hand.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [dev-dependencies]
 tempfile = "3"

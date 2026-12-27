@@ -30,6 +30,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "toml_edit",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -115,14 +116,17 @@ dependencies = [
  "ader-engine",
  "ader-hooks",
  "ader-sandbox",
+ "httparse",
  "ignore",
  "percent-encoding",
  "rustix",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
  "unicode-normalization",
  "unicode-segmentation",
+ "ureq",
 ]
 
 [[package]]

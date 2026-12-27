@@ -2,6 +2,7 @@
 
 mod deny;
 mod layer;
+mod net;
 mod roles;
 mod task_budget;
 
@@ -20,6 +21,7 @@ use toml_edit::{Document, Item, TableLike};
 
 pub use deny::{CommandPattern, DenyPattern, DenyRule, PathPattern};
 pub use layer::global_config_file;
+pub use net::{parse_port, NetHost, NetRule, DEFAULT_PORTS};
 pub use roles::{load_role, ModelChoice, RoleChain, ROUTER_FILE};
 
 /// Name of the config file inside the project root.
@@ -29,7 +31,7 @@ const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
 const SECTIONS: &[&str] = &["model", "allow", "budget", "hooks", "sandbox"];
 const MODEL_KEYS: &[&str] = &["use", "effort", "max_tokens"];
-const ALLOW_KEYS: &[&str] = &["read", "write", "exec"];
+const ALLOW_KEYS: &[&str] = &["read", "write", "exec", "net"];
 const BUDGET_KEYS: &[&str] = &[
     "max_file_kb",
     "script_s",
@@ -53,7 +55,7 @@ const TRUNCATE_KB_LIMIT: u64 = 65_536;
 
 /// Keys that are on the roadmap. Rejected with a dedicated message so that a user who copies
 /// them from the plan is not told they are misspelled.
-const PLANNED_KEYS: &[&str] = &["allow.net", "budget.cost_usd"];
+const PLANNED_KEYS: &[&str] = &["budget.cost_usd"];
 
 /// A problem in `ader.toml`, located by line and field where the parser can tell.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +105,10 @@ pub struct Config {
     /// The global file this configuration was layered with, whether or not it exists. Whoever
     /// runs scripts must keep them from changing it (and its directory), however they name it.
     pub global_file: Option<PathBuf>,
+    /// The global file lists network hosts and the project's list is empty. Nothing can be reached
+    /// then, and whoever runs programs must hold them to that as it would to the list: a project cannot
+    /// lift a limit by emptying it.
+    pub net_emptied: bool,
 }
 
 /// The path rules of the global file, as written there.
@@ -133,6 +139,9 @@ pub struct Allow {
     pub write: Vec<String>,
     /// Program names `exec` may start. Empty: no program may run.
     pub exec: Vec<String>,
+    /// Hosts `net.fetch` and the programs of `exec` may reach. Empty: no network. The model provider's
+    /// own traffic is not bound by it.
+    pub net: Vec<NetRule>,
 }
 
 /// Budgets of one task (one `ader -p` run).
@@ -194,7 +203,12 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             model: Model { use_: "anthropic/claude-haiku-5-5".into(), effort: None, max_tokens: 32_000 },
-            allow: Allow { read: vec![".".into()], write: vec![".".into()], exec: Vec::new() },
+            allow: Allow {
+                read: vec![".".into()],
+                write: vec![".".into()],
+                exec: Vec::new(),
+                net: Vec::new(),
+            },
             budget: Budget {
                 max_file_kb: 1024,
                 script_s: 60,
@@ -209,6 +223,7 @@ impl Default for Config {
             sandbox: Sandbox { backend: SandboxBackend::Auto, bwrap_path: None },
             floor: None,
             global_file: None,
+            net_emptied: false,
         }
     }
 }
@@ -223,6 +238,7 @@ impl Config {
             Some(text) => {
                 let layer = Layer::parse(&text, label)?;
                 layer::check_project(&layer, label)?;
+                layer::check_net(None, None, &layer, label)?;
                 Ok(layer.config)
             }
             None => Ok(Config::default()),
@@ -253,6 +269,9 @@ impl Config {
             }
             None => None,
         };
+        if let Some(project) = &project {
+            layer::check_net(global.as_ref(), global_file, project, project_label)?;
+        }
         let mut config = match (global, project) {
             (Some(global), Some(project)) => {
                 let global_label = global_file.unwrap_or(project_label);
@@ -279,11 +298,19 @@ impl Config {
                 items.join(", ")
             }
         };
+        // Without a host nothing is said, so that such a task has the prefix it always had.
+        let hosts = if self.allow.net.is_empty() {
+            String::new()
+        } else {
+            let hosts: Vec<_> = self.allow.net.iter().map(NetRule::to_string).collect();
+            format!("- network hosts (tools.net.fetch; programs through HTTP_PROXY): {}\n", list(&hosts))
+        };
         format!(
             "Host limits for scripts (from ader.toml):\n\
              - readable paths: {}\n\
              - writable paths: {}\n\
              - programs exec may start: {}\n\
+             {hosts}\
              - max file size per read or write: {} KB\n\
              - max script run time: {} s\n\
              - token budget per task: {}\n\
@@ -504,6 +531,9 @@ impl Source<'_> {
         }
         if let Some(item) = table.get("exec") {
             out.exec = self.programs(item, "allow.exec")?;
+        }
+        if let Some(item) = table.get("net") {
+            out.net = self.hosts(item, "allow.net")?;
         }
         Ok(())
     }

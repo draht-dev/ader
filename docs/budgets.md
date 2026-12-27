@@ -18,7 +18,8 @@ deny = ["**/.env*", "git push*"]
 ```
 
 These are the defaults, except that `task_min` and `deny` are not set by default. A task is one
-`ader -p` run or one `prompt` in rpc mode; the next one starts with full budgets.
+`ader -p` run, one `prompt` in rpc mode or one prompt of the [line mode](repl.md); the next one starts
+with full budgets.
 
 ## What the budgets count
 
@@ -87,11 +88,12 @@ already sent is changed, so prompt caching is not affected.
 - **Many empty files.** `write_mb` counts bytes, not files or directories.
 - **ader's own files.** Cut output in `.ader/tmp/`, the audit log and the session log have limits
   of their own. Reading one with `fs.read` counts.
+- **The network.** What `tools.net.fetch` sends and receives is not counted and not matched by deny
+  patterns. It has [limits of its own](network.md).
 - **Tools that are not built in** (MCP, code graph) are not counted and not matched by deny
   patterns.
-- **A stopped model request** may still be billed. One that is stopped before the first byte of an
-  answer leaves the totals of the task as they were; one that is stopped during the answer makes
-  its cost unknown, and so the task's.
+- **A stopped model request** may still be billed. Once ader has handed all of it to the connection,
+  its cost is unknown, and so the task's. Stopped before that, it counts as nothing.
 
 ## Deny patterns
 

@@ -22,7 +22,7 @@ to stop it from:
 * reading anything but the `[allow] read` paths and the system files programs need to run
   (this includes other processes' `/proc/<pid>/environ` and `mem`, `~/.ssh`, `~/.config`);
 * seeing ader's environment (API key) or inheriting `PATH` with relative or project entries;
-* using the network (all of it, for now), which includes any daemon that is reachable through a
+* using the network, except through ader's proxy to the hosts in `[allow] net` ([network.md](network.md)); this includes any daemon that is reachable through a
   UNIX socket (Docker's, an ssh-agent): bubblewrap does not mount those, and native Landlock
   scopes them from ABI 9 on and, below it, refuses to create UNIX sockets at all (see the table
   and the known limits);
@@ -34,7 +34,7 @@ to stop it from:
 Out of scope: a kernel bug; a program that tricks the user outside ader; denial of service
 (CPU, memory, disk: see #16); what the program *prints* (redaction is separate, and output that
 is reshaped by a program, such as `rg -r`, is only partly covered; the read policy is what keeps
-secrets out of reach in the first place); a network proxy (#14).
+secrets out of reach in the first place).
 
 ## Process chain
 
@@ -90,7 +90,7 @@ not weaken `backend` (no `off` over an enforcing global value, no switch away fr
 | | native (`landlock`) | `bwrap` (staging) |
 |---|---|---|
 | file system | Landlock ruleset, ABI 3 required | empty mount namespace built by bubblewrap; the project is an overlay whose changes land in a staging directory and are applied after the call |
-| network | seccomp (no non-`AF_UNIX` sockets, and below Landlock ABI 9 no `socket(AF_UNIX)` either); Landlock TCP (ABI 4+) | `--unshare-net` plus the same seccomp filter |
+| network | seccomp (no non-`AF_UNIX` sockets, and below Landlock ABI 9 no `socket(AF_UNIX)` either); Landlock TCP (ABI 4+) | `--unshare-net` plus the same seccomp filter; with `allow.net` entries the filter also lets TCP through, and the namespace holds ader's proxy ([network.md](network.md)) |
 | processes | not isolated; Landlock signal scope (ABI 6+) | own PID namespace: nothing outside is visible, all die with the first process |
 | `/proc` | only a few harmless files and the program's own `/proc/<pid>` | a private `/proc` of the PID namespace |
 | pathname UNIX sockets | Landlock denies `connect` to them with ABI 9+; below it seccomp refuses `socket(AF_UNIX)` (`socketpair` stays allowed) | not mounted, unreachable |
@@ -113,7 +113,7 @@ helper that can start, user namespaces that are allowed, overlayfs in a user nam
 AppArmor policies that let `bwrap` run.
 
 **Mandatory isolation properties.** A backend is only selected if it gives all of: writes only
-in the allowed roots (no truncate or link escape), no network, no access to other processes'
+in the allowed roots (no truncate or link escape), no network but the proxy, no access to other processes'
 files, seccomp, a cleaned environment. For native this means Landlock **ABI >= 3**
 (truncate, refer); an older ABI is refused, not weakened, and then bubblewrap or a refusal
 follows. ABI 4, 6 and 9 add network, signal and UNIX-socket scoping on top, best effort.
@@ -187,11 +187,13 @@ number with bit 30 set (the x32 ABI, which shares the native architecture tag) i
 `EPERM` as well, so a denied call cannot be reached under its x32 number. Everything else is
 allowed, so git, cargo, rg and bun run.
 
-**Network**: none. The job carries `net: "none"`. For the proxy of #14 the job gets a mode with
-a port: Landlock then allows `ConnectTcp` to that one port, seccomp lets `AF_INET` sockets
-through, and the helper hands the proxy address to the program in its environment. Nothing in
-the chain assumes that there is no network except the one seccomp rule and the one Landlock
-handled right.
+**Network**: with an empty `allow.net` the job carries `net: "none"` and there is none. With entries it carries
+`net: { proxy: { handoff } }`, which only bubblewrap accepts. The helper inside the sandbox then listens on
+`127.0.0.1:3128` of the private network namespace and passes that socket to ader over the UNIX socket `handoff`
+(mounted for this alone, and closed by ader before the program starts); ader accepts connections on it from
+outside. seccomp then also lets `AF_INET` and `AF_INET6` sockets through, of type `SOCK_STREAM` with the
+protocol TCP only. The native backend refuses such a job: Landlock can limit the port of a connection, not the
+host, so `exec` is a `Violation` there. [network.md](network.md) describes the proxy.
 
 ## Protected paths inside a writable project
 
@@ -401,7 +403,8 @@ body, so a host-side edit cannot interleave with staging and its apply step. The
 
 ## Known limits
 
-* Network is all-or-nothing until #14.
+* The network proxy needs bubblewrap: with entries in `allow.net`, `exec` is refused under the native backend and
+  with `backend = "off"`. Its own limits are in [network.md](network.md#known-limits).
 * **Git discovery** stops at the project and the configured roots. A repository elsewhere on
   the machine can still point into a write root. Discovery looks for `.git` entries and skips
   the contents of `.git` and `.ader`. Repositories below a directory the host cannot list or

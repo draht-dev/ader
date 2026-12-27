@@ -37,7 +37,7 @@ pub struct Prefix {
 impl Prefix {
     /// The prefix of a task that has the built-in tools only.
     pub fn new(config: &Config) -> Self {
-        Self::with_catalog(config, &SanitizedCatalog::builtin())
+        Self::with_catalog(config, &SanitizedCatalog::builtin_for(config))
     }
 
     /// The prefix for `catalog`: byte-identical for the same tools, however they were registered.

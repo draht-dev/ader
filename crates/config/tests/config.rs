@@ -184,7 +184,7 @@ fn unknown_section_lists_the_valid_sections() {
 
 #[test]
 fn planned_keys_say_they_are_not_built_yet() {
-    let cases = [("allow", "net", "net = [\"example.com\"]"), ("budget", "cost_usd", "cost_usd = 1")];
+    let cases = [("budget", "cost_usd", "cost_usd = 1")];
     for (section, key, line) in cases {
         let field = format!("{section}.{key}");
         let msg = assert_at(&format!("[{section}]\n{line}\n"), Some(2), Some(field.as_str()));

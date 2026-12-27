@@ -26,7 +26,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ader_config::SandboxBackend;
 use ader_engine::HostError;
 use ader_hooks::{Violation, ViolationKind};
-use ader_sandbox::{Backend, Net, Os, Overlay, Spec, STATUS_FILE, SUPERVISE};
+use ader_sandbox::{Backend, Handoff, Net, Os, Overlay, Spec, PROXY_ADDR, STATUS_FILE, SUPERVISE};
 use rustix::fs::{flock, FlockOperation};
 
 use crate::gitconfig::{self, GitPaths};
@@ -37,6 +37,7 @@ use crate::stage::{self, remove_tree, CollectError, Home, Policy, Stop};
 /// Environment variables of ader that the program may inherit. Nothing else is: not `PATH`
 /// (rebuilt below), not `HOME`, and no name that could hold a secret.
 const INHERITED_ENV: &[&str] = &["LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "LC_COLLATE", "LC_TIME", "TZ"];
+const PROXY_VARS: [&str; 4] = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"];
 /// Words in a program's error output that mean "the sandbox said no".
 const DENIAL_WORDS: &[&str] = &["Permission denied", "Operation not permitted", "Read-only file system"];
 
@@ -66,6 +67,10 @@ pub struct SandboxRuntime {
     project_root: PathBuf,
     /// Absolute `PATH` entries outside the project, for the program's `PATH`.
     path_dirs: Vec<PathBuf>,
+    /// `allow.net` lists hosts: programs get ader's proxy as their network.
+    proxy: bool,
+    /// Only a sandbox can hold a program to what `allow.net` says.
+    net_limited: bool,
     scan_entries: usize,
     landlock_abi_cap: Option<u8>,
     landlock: OnceLock<Result<(), String>>,
@@ -90,6 +95,27 @@ fn violation(message: String, hint: &str) -> Violation {
         message,
         hint: hint.into(),
     }
+}
+
+/// The answer when `allow.net` lists hosts and nothing here can hold a program to them.
+fn no_proxy(why: &str) -> Violation {
+    violation(
+        format!("exec is refused: allow.net lists hosts, and programs cannot be held to them here ({why})"),
+        "A program may use the network only through ader's proxy, which needs the bubblewrap backend. Only the \
+         user can change this: `[sandbox] backend = \"bwrap\"` or \"auto\" with bubblewrap installed, or an \
+         empty `net` under [allow], which leaves programs without a network.",
+    )
+}
+
+/// The same with the sandbox off, where an empty list would not take the network away.
+fn no_net_limit() -> Violation {
+    violation(
+        "exec is refused: allow.net limits the network, and programs cannot be held to that here (the sandbox is \
+         off)"
+            .to_owned(),
+        "Only the user can change this: `[sandbox] backend = \"auto\"` or \"bwrap\" with bubblewrap installed. An \
+         empty `net` in the project does not help: without a sandbox a program has the whole network.",
+    )
 }
 
 /// Where staged changes and job files go: outside the project, as an overlay's upper directory
@@ -153,6 +179,8 @@ impl SandboxRuntime {
             stage_root: default_stage_root(&project_root),
             project_root,
             path_dirs,
+            proxy: false,
+            net_limited: false,
             scan_entries: gitconfig::SCAN_ENTRIES,
             landlock_abi_cap: None,
             landlock: OnceLock::new(),
@@ -160,6 +188,15 @@ impl SandboxRuntime {
             seq: AtomicU64::new(0),
             reclaimed: Once::new(),
         }
+    }
+
+    /// `proxy`: programs may use the network through ader's proxy, and only through it. `emptied`: they
+    /// may not use it at all, although the user's own file lists hosts. Both need a sandbox.
+    #[must_use]
+    pub fn with_net(mut self, proxy: bool, emptied: bool) -> Self {
+        self.proxy = proxy;
+        self.net_limited = proxy || emptied;
+        self
     }
 
     // The checks of `landlock_ready` and `bwrap_ready` are cached, so a setter that changes what they
@@ -208,6 +245,11 @@ impl SandboxRuntime {
         self.want.is_none()
     }
 
+    /// Whether `allow.net` says something about programs that only a sandbox can hold them to.
+    pub fn is_net_limited(&self) -> bool {
+        self.net_limited
+    }
+
     fn landlock_ready(&self) -> Result<(), String> {
         self.landlock.get_or_init(|| ader_sandbox::detect_landlock(&self.helper)).clone()
     }
@@ -253,13 +295,21 @@ impl SandboxRuntime {
     /// checked once by running them; if none can be used the answer is a violation, so `exec`
     /// fails closed.
     pub fn choose(&self, sb: &Sandbox) -> Result<Option<Chosen>, Violation> {
-        let Some(want) = self.want else { return Ok(None) };
+        let Some(want) = self.want else {
+            return if self.net_limited { Err(no_net_limit()) } else { Ok(None) };
+        };
         let mut reasons = Vec::new();
         if matches!(want, Want::Auto | Want::Bwrap) {
             match self.staging_fits(sb).and_then(|()| self.bwrap_ready()) {
                 Ok(path) => return Ok(Some(Chosen { backend: Backend::Bwrap, bwrap: Some(path) })),
                 Err(e) => reasons.push(e),
             }
+        }
+        if self.proxy {
+            if want != Want::Bwrap {
+                reasons.push("the native backend (Landlock) cannot limit the hosts of a connection".into());
+            }
+            return Err(no_proxy(&reasons.join("; ")));
         }
         if matches!(want, Want::Auto | Want::Landlock) {
             match self.landlock_ready() {
@@ -362,6 +412,7 @@ impl SandboxRuntime {
             lock,
             command: None,
             plan: Plan::Native { before: BTreeSet::new(), roots: Vec::new() },
+            handoff: None,
             finished: false,
             sb: sb.clone(),
         };
@@ -457,6 +508,15 @@ impl SandboxRuntime {
                 }
                 job.plan = Plan::Staged { overlays: staged, protected: found.independent };
             }
+        }
+        if self.proxy {
+            let handoff = Handoff::bind(&job.dir).map_err(|e| fail("network proxy", &e))?;
+            spec.net = Net::Proxy { handoff: Os::new(handoff.path()) };
+            let proxy = format!("http://{PROXY_ADDR}");
+            spec.env.extend(PROXY_VARS.iter().map(|name| (Os::new(name), Os::new(&proxy))));
+            // Empty, not unset: no host is reached without the proxy, not even one of this machine.
+            spec.env.extend(["NO_PROXY", "no_proxy"].map(|name| (Os::new(name), Os::new(""))));
+            job.handoff = Some(handoff);
         }
         let spec_file = job.dir.join("job.json");
         let text = serde_json::to_vec(&spec).map_err(|e| fail("job description", &e))?;
@@ -584,6 +644,8 @@ pub struct Job {
     lock: File,
     command: Option<Command>,
     plan: Plan,
+    /// The program's network: where the sandbox passes the proxy's listener out.
+    handoff: Option<Handoff>,
     finished: bool,
     sb: Sandbox,
 }
@@ -602,6 +664,10 @@ impl Job {
 
     pub fn command(&mut self) -> Command {
         self.command.take().unwrap_or_else(|| Command::new("false"))
+    }
+
+    pub fn take_handoff(&mut self) -> Option<Handoff> {
+        self.handoff.take()
     }
 
     /// Why the supervisor says the call failed (cleanup incomplete and the like), from the
@@ -1168,7 +1234,12 @@ mod tests {
     use ader_config::Allow;
 
     fn allow(write: &[&str]) -> Allow {
-        Allow { read: vec![".".into()], write: write.iter().map(|s| (*s).to_owned()).collect(), exec: vec![] }
+        Allow {
+            read: vec![".".into()],
+            write: write.iter().map(|s| (*s).to_owned()).collect(),
+            exec: vec![],
+            net: vec![],
+        }
     }
 
     #[test]

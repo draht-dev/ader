@@ -12,9 +12,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, LazyLock};
 
+use ader_config::Config;
 use ader_hooks::Redactor;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::discovery::fit_answer;
 use crate::names::to_identifier;
@@ -662,8 +663,12 @@ static BUILTIN_SANITIZED: LazyLock<Arc<SanitizedCatalog>> = LazyLock::new(|| {
 });
 
 fn builtin_entries() -> Vec<ToolEntry> {
+    parse_builtins(include_str!("builtins.json"))
+}
+
+fn parse_builtins(json: &str) -> Vec<ToolEntry> {
     let schemas: BTreeMap<String, Vec<Signature>> =
-        serde_json::from_str(include_str!("builtins.json")).expect("built-in tool schemas");
+        serde_json::from_str(json).expect("built-in tool schemas");
     schemas
         .into_iter()
         .map(|(name, mut signatures)| {
@@ -699,6 +704,24 @@ impl ToolCatalog {
         Arc::clone(&BUILTIN)
     }
 
+    /// The tools of a task with this configuration: these, and if `allow.net` lists a host, `net.fetch` and
+    /// what `exec` then reports of the network.
+    /// A function of the catalog and the configuration alone, so the prompt prefix stays one.
+    pub fn for_config(self: &Arc<Self>, config: &Config) -> Result<Arc<Self>, CatalogError> {
+        if config.allow.net.is_empty() || self.get("net.fetch").is_some() {
+            return Ok(Arc::clone(self));
+        }
+        let mut entries = self.entries.clone();
+        entries.extend(parse_builtins(include_str!("net.json")));
+        for exec in entries.iter_mut().filter(|e| e.source == Source::Builtin && e.key() == "exec") {
+            if let Some(properties) = exec.output_schema.as_mut().and_then(|s| s.get_mut("properties")) {
+                properties["net_refused"] = json!({ "type": "array", "items": { "type": "string" } });
+            }
+        }
+        let namespaces = self.namespaces.iter().map(|n| n.info.clone()).collect();
+        CatalogBuilder { entries, namespaces }.build().map(Arc::new)
+    }
+
     pub fn entries(&self) -> &[ToolEntry] {
         &self.entries
     }
@@ -729,6 +752,16 @@ impl SanitizedCatalog {
     /// The built-in tools, for a task without secrets.
     pub fn builtin() -> Arc<Self> {
         Arc::clone(&BUILTIN_SANITIZED)
+    }
+
+    /// The same for a task with this configuration; see [`ToolCatalog::for_config`].
+    pub fn builtin_for(config: &Config) -> Arc<Self> {
+        if config.allow.net.is_empty() {
+            return Self::builtin();
+        }
+        let catalog =
+            ToolCatalog::builtin().for_config(config).and_then(|c| c.sanitized(&Redactor::default()));
+        Arc::new(catalog.expect("built-in tool names are unique"))
     }
 
     /// Whether this catalog was sanitized for exactly `redactor`'s secrets.

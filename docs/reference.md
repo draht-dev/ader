@@ -58,6 +58,7 @@ the setting, `xhigh` and `max` map to `high`. OpenRouter maps `max` to `xhigh`.
 | `allow.read` | array of strings | `["."]` | `["src", "README.md"]` | Files and directory trees that tools may read or list. |
 | `allow.write` | array of strings | `["."]` | `["src", "tests"]` | Files and directory trees tools may create, change, move or remove. Protected paths remain off limits. |
 | `allow.exec` | array of strings | `[]` | `["git", "rg"]` | Bare program names that `tools.exec` may start. An empty list disables this function. |
+| `allow.net` | array of strings | `[]` | `["docs.rs", "*.crates.io"]` | Hosts that `tools.net.fetch` and, through ader's proxy, programs may reach, on ports 443 and 80 or on the one named (`docs.rs:8443`). A project cannot open the network without the global file. See [network access](network.md). |
 
 Paths are relative to the project root. `.` covers the project. Entries name paths,
 without glob expansion. Absolute paths, parent components (`..`), backslashes, NUL

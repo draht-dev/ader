@@ -10,6 +10,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
+use crate::net::hosts_within;
 use crate::{Config, ConfigError, Floor, Layer, SandboxBackend};
 
 const FILE_NAME: &str = "ader.toml";
@@ -59,6 +60,33 @@ pub(crate) fn check_project(project: &Layer, project_path: &Path) -> Result<(), 
     }
 }
 
+/// A project file never opens the network by itself, also where the global file does not mention
+/// `allow.net`: a cloned repository could have data sent to a host of its choice. Where the global
+/// file has a list, [`narrow`] compares the two.
+pub(crate) fn check_net(
+    global: Option<&Layer>,
+    global_path: Option<&Path>,
+    project: &Layer,
+    project_path: &Path,
+) -> Result<(), ConfigError> {
+    let listed = global.is_some_and(|g| g.set.contains_key("allow.net"));
+    match project.set.get("allow.net") {
+        Some(line) if !listed && !project.config.allow.net.is_empty() => Err(ConfigError {
+            path: project_path.to_path_buf(),
+            line: *line,
+            field: Some("allow.net".to_owned()),
+            message: format!(
+                "a project file cannot open the network by itself: list the hosts under [allow] net in the global \
+                 file{} too",
+                global_path.map_or(String::new(), |p| format!(" {}", p.display()))
+            ),
+            loosens: true,
+            global_lookup: false,
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// Merges two parsed files. Called only when both exist.
 pub(crate) fn narrow(
     global: &Layer,
@@ -87,6 +115,12 @@ pub(crate) fn narrow(
     if let Some(v) = m.pick("allow.exec", |c| &c.allow.exec, |g, p| programs_within(g, p))? {
         out.allow.exec = v;
     }
+    if let Some(v) = m.pick("allow.net", |c| &c.allow.net, |g, p| hosts_within(g, p))? {
+        out.allow.net = v;
+    }
+    // With the sandbox off, `exec` is refused because of this. When the global file names no hosts, a project's
+    // empty list closes the network for scripts, and for programs only where a sandbox confines them.
+    out.net_emptied = out.allow.net.is_empty() && !global.config.allow.net.is_empty();
     if let Some(v) = m.pick("budget.max_file_kb", |c| &c.budget.max_file_kb, at_most)? {
         out.budget.max_file_kb = v;
     }

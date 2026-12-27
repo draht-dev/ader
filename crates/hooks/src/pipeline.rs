@@ -274,6 +274,12 @@ impl Pipeline {
         outcome
     }
 
+    /// Logs something that happened inside a call and is not a call itself (a network connection), with a
+    /// number of its own. `args` are sanitized like those of a call.
+    pub fn record(&self, function: &str, args: Value, outcome: &Result<Value, HostError>, started: Instant) {
+        self.log_call(self.next_seq(), function, args, outcome, started);
+    }
+
     fn safe<'a>(&self, text: &'a str) -> Cow<'a, str> {
         self.redactor.redact_str(text)
     }
