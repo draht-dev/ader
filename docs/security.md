@@ -120,10 +120,12 @@ Do not enable it for untrusted code. If only one MCP server needs it, take
   after a successful apply can leave originals behind. Check the reported path
   before removing anything.
 - **Landlock** changes live files. It cannot prevent all metadata changes such as
-  `chmod` or timestamp updates, even outside write roots. It may forbid creating a
-  file next to a protected entry. In other directories it can only catch newly
-  created protected names after the call. A program might use them before removal,
-  and other edits can remain. Prefer a pinned `bwrap` if these differences matter.
+  `chmod` or timestamp updates, even outside write roots. If a program closes a file
+  that says where Git's hooks are, ader [refuses every change](sandbox.md#git-configuration)
+  until you open it. Landlock may forbid creating a file next to a protected entry. In
+  other directories it can only catch newly created protected names after the call. A
+  program might use them before removal, and other edits can remain. Prefer a pinned
+  `bwrap` if these differences matter.
 - Landlock does not give a private process namespace. Below ABI 6 a program may
   signal another process of the same user. Below ABI 9 native confinement blocks
   creation of UNIX sockets, which can break tools that rely on local daemons.

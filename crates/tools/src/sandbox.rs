@@ -623,7 +623,8 @@ impl SandboxRuntime {
                 // directory that cannot be had (a link, a file) is left to the scan, which protects it.
                 let _ = ader_hooks::state_dir(sb.root());
                 let found = settled_scan(sb, &mut roots, self.scan_entries, true, indexed);
-                if let Some(why) = found.incomplete {
+                let closed = || Some(gitconfig::how_to_open(sb, &sb.git.closed()?));
+                if let Some(why) = found.incomplete.or_else(closed) {
                     return Err(violation(
                         format!("exec is refused: the native sandbox cannot be used for this project ({why})"),
                         "The native sandbox grants write access per directory: it must find every protected path first, \
@@ -645,7 +646,7 @@ impl SandboxRuntime {
                 // This walk only adds read-only mounts. The batch is checked at apply even
                 // when the walk could not list every directory or ran out of entries.
                 let mut found = settled_scan(sb, &mut roots, 100_000, false, GitPaths::default());
-                if let Some(why) = found.git.incomplete {
+                if let Some(why) = &found.git.incomplete {
                     return Err(gitconfig::refused(why).into());
                 }
                 // Check these targets at apply, including ones that don't exist to bind yet.
@@ -1411,9 +1412,7 @@ fn scan_after(
     } else {
         first
     };
-    if let Some(why) = git.incomplete {
-        out.incomplete.get_or_insert_with(|| why.to_owned());
-    }
+    out.incomplete = out.incomplete.take().or_else(|| git.incomplete.clone());
     // A file with links that lie outside what was searched can be changed through them, and
     // Landlock cannot tell. Fail closed.
     for (path, nlink, seen) in links.into_iter().flat_map(HashMap::into_values) {

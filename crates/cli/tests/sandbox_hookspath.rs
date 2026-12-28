@@ -13,17 +13,21 @@ use serde_json::{json, Value};
 
 const OUT: &str = "area/transit/out";
 
+/// The host checks the whole project even when the program cannot read the repository.
+fn sibling_host(f: &Fixture, backend: SandboxBackend) -> ToolHost {
+    host(f.root(), backend, |c| {
+        c.allow.read = vec![OUT.into(), "src".into()];
+        c.allow.write = c.allow.read.clone();
+    })
+}
+
 fn sibling(backend: SandboxBackend, hooks: &str) -> (Fixture, ToolHost) {
     let f = Fixture::new();
     fs::create_dir_all(f.root().join(OUT)).unwrap();
     fs::create_dir_all(f.root().join("area/vendor/.git")).unwrap();
     fs::write(f.root().join("area/vendor/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
     fs::write(f.root().join("area/vendor/.git/config"), format!("[core]\n\thooksPath = {hooks}\n")).unwrap();
-    // The host checks the whole project even when the program cannot read the repository.
-    let h = host(f.root(), backend, |c| {
-        c.allow.read = vec![OUT.into(), "src".into()];
-        c.allow.write = c.allow.read.clone();
-    });
+    let h = sibling_host(&f, backend);
     (f, h)
 }
 
@@ -199,22 +203,47 @@ fn the_search_limit_reports_once_and_keeps_nearby_repositories() {
     }
 }
 
-fn unreadable(path: &str) {
+/// Both are a reason to look for oneself.
+#[test]
+fn the_search_limit_does_not_hide_a_closed_directory() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let f = Fixture::new();
+    for i in 0..50 {
+        fs::create_dir(f.outside().join(format!("d{i}"))).unwrap();
+    }
+    let locked = f.root().join("locked");
+    fs::create_dir(&locked).unwrap();
+    set_mode(&locked, 0o000);
+    let outside = f.outside().to_string_lossy().into_owned();
+    let h = host(f.root(), SandboxBackend::Bwrap, |c| c.allow.read.push(outside)).with_scan_entries(20);
+    let result = call_tool(&h, "fs.write", json!({"path":"src/a.txt","content":"changed"}));
+    set_mode(&locked, 0o755);
+    result.unwrap();
+    let notice = h.take_git_warning().unwrap();
+    assert!(notice.contains("reached 20 entries") && notice.contains("locked"), "{notice}");
+}
+
+fn set_mode(path: &std::path::Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[test]
+fn an_unreadable_directory_does_not_stop_writes() {
     if rustix::process::geteuid().is_root() {
         return;
     }
     let f = Fixture::new();
     fs::create_dir_all(f.root().join("data/pg")).unwrap();
-    fs::create_dir_all(f.root().join("vendor/.git")).unwrap();
-    fs::write(f.root().join("vendor/.git/config"), "[core]\n").unwrap();
     let h = host(f.root(), SandboxBackend::Bwrap, |_| {});
-    let locked = f.root().join(path);
-    let mode = fs::metadata(&locked).unwrap().permissions();
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let locked = f.root().join("data/pg");
+    set_mode(&locked, 0o000);
     let result = call_tool(&h, "fs.write", json!({"path":"src/a.txt","content":"changed"}));
     let ran = bwrap_problem().is_none().then(|| sh(&h, "echo ran > src/ran"));
-    fs::set_permissions(&locked, mode).unwrap();
+    set_mode(&locked, 0o755);
     result.unwrap();
+    assert!(h.take_git_warning().is_some_and(|notice| notice.contains("data/pg")));
     assert_eq!(f.read("src/a.txt"), "changed");
     if let Some(r) = ran {
         assert_eq!(code(&r), 0, "{r}");
@@ -222,14 +251,150 @@ fn unreadable(path: &str) {
     }
 }
 
+/// In a home directory, for one, there are many of them.
 #[test]
-fn an_unreadable_directory_does_not_stop_writes() {
-    unreadable("data/pg");
+fn a_closed_directory_outside_the_project_is_not_reported() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    each_backend(|backend| {
+        let f = Fixture::new();
+        let locked = f.outside().join("locked");
+        fs::create_dir(&locked).unwrap();
+        set_mode(&locked, 0o000);
+        let outside = f.outside().to_string_lossy().into_owned();
+        let h = host(f.root(), backend, |c| c.allow.read.push(outside.clone()));
+        let r = sh(&h, "echo ran > src/ran");
+        set_mode(&locked, 0o755);
+        assert_eq!(code(&r), 0, "{r}");
+        assert_eq!(h.take_git_warning(), None);
+    });
 }
 
+/// Its owner can open it while the task goes on. The repository in it was not known before.
 #[test]
-fn an_unreadable_git_config_does_not_stop_writes() {
-    unreadable("vendor/.git/config");
+fn a_directory_that_is_open_again_is_searched() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    each_backend(|backend| {
+        let f = Fixture::new();
+        for dir in ["libs/theirs/.git", "tools/theirs"] {
+            fs::create_dir_all(f.root().join(dir)).unwrap();
+        }
+        let settings = "[core]\n hooksPath = ../../tools/theirs\n";
+        fs::write(f.root().join("libs/theirs/.git/config"), settings).unwrap();
+        let libs = f.root().join("libs");
+        for closed in [0o000, 0o600, 0o300] {
+            let h = host(f.root(), backend, |c| c.allow.write = vec!["src".into(), "tools".into()]);
+            set_mode(&libs, closed);
+            let r = sh(&h, "echo ran > src/ran");
+            let notice = h.take_git_warning();
+            sh(&h, "true");
+            let again = h.take_git_warning();
+            set_mode(&libs, 0o755);
+            assert_eq!(code(&r) == 0, backend == SandboxBackend::Bwrap, "{closed:o}: {r}");
+            assert!(notice.as_ref().is_some_and(|notice| notice.contains("libs")), "{closed:o}: {notice:?}");
+            assert_eq!(again, None, "{closed:o}");
+            let r = sh(&h, "echo ran > src/ran");
+            assert_eq!(code(&r), 0, "{closed:o}: {r}");
+            protected(&h, "fs.write", json!({"path":"tools/theirs/pre-commit","content":"bad"}));
+            assert_eq!(h.take_git_warning(), None);
+        }
+    });
+}
+
+/// Landlock does not keep a program from changing the mode of what belongs to the user. It could close what
+/// ader has to read, plant a hook in the next call and open it again.
+#[test]
+fn a_program_cannot_hide_from_ader_where_the_hooks_are() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    // With 600 its names can be read, but nobody gets into a directory.
+    let cases = [
+        (".git", "000", "."),
+        (".git", "600", "."),
+        (".git/config", "000", "."),
+        ("conf/git", "000", "."),
+        ("libs", "000", "."),
+        ("libs", "600", "."),
+        ("libs", "600", "tools"),
+        ("libs/theirs", "600", "."),
+        ("libs/theirs/.git/config", "000", "."),
+    ];
+    each_backend(|backend| {
+        for (closed, shut, write) in cases {
+            let f = Fixture::new();
+            for dir in ["conf", "libs/theirs/.git", "tools/ours", "tools/theirs"] {
+                fs::create_dir_all(f.root().join(dir)).unwrap();
+            }
+            fs::write(f.root().join(".git/config"), "[include]\n path = ../conf/git\n").unwrap();
+            fs::write(f.root().join("conf/git"), "[core]\n hooksPath = tools/ours\n").unwrap();
+            let theirs = "[core]\n hooksPath = ../../tools/theirs\n";
+            fs::write(f.root().join("libs/theirs/.git/config"), theirs).unwrap();
+            let theirs = closed.starts_with("libs");
+            let hook = if theirs { "tools/theirs/pre-commit" } else { "tools/ours/pre-commit" };
+            // Each prompt has a host of its own, which looks for the repositories again.
+            let new = || host(f.root(), backend, |c| c.allow.write = vec![write.into()]);
+            let h = new();
+            let mode = fs::metadata(f.root().join(closed)).unwrap().permissions();
+            let r = sh(&h, &format!("chmod {shut} {closed}"));
+            let now = fs::metadata(f.root().join(closed)).unwrap().permissions();
+            assert_eq!(now != mode, backend == SandboxBackend::Landlock, "{closed} {shut} {write}: {r}");
+            for h in [h, new()] {
+                let r = sh(&h, &format!("chmod 755 {closed}; echo bad > {hook}"));
+                assert_ne!(code(&r), 0, "{closed} {shut} {write}: {r}");
+                if backend == SandboxBackend::Landlock {
+                    assert!(r["violation"].as_str().is_some_and(|why| why.contains(closed)), "{closed}: {r}");
+                }
+                assert!(!f.root().join(hook).exists(), "{closed} {shut} {write}: {r}");
+            }
+            fs::set_permissions(f.root().join(closed), mode).unwrap();
+            protected(&new(), "fs.write", json!({"path":hook,"content":"bad"}));
+        }
+    });
+}
+
+/// The search for repositories does not know this one. The walk before each program finds it.
+#[test]
+fn closed_settings_of_a_repository_that_came_later_stop_a_program() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    each_backend(|backend| {
+        let f = Fixture::new();
+        fs::create_dir(f.root().join("tools")).unwrap();
+        let h = host(f.root(), backend, |_| {});
+        let r = sh(&h, "echo ran > tools/ran");
+        assert_eq!(code(&r), 0, "{r}");
+        let config = f.root().join("late/.git/config");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(&config, "[core]\n hooksPath = ../tools\n").unwrap();
+        set_mode(&config, 0o000);
+        let r = sh(&h, "echo bad > tools/pre-commit");
+        set_mode(&config, 0o644);
+        assert_eq!(r["rule"], "sandbox", "{r}");
+        assert!(r["violation"].as_str().unwrap().contains("late/.git/config"), "{r}");
+        assert!(!f.root().join("tools/pre-commit").exists());
+    });
+}
+
+/// The message says what to open.
+#[test]
+fn settings_of_git_that_their_owner_cannot_read_stop_every_change() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let (f, h) = sibling(SandboxBackend::Auto, "../transit/out");
+    let config = f.root().join("area/vendor/.git/config");
+    set_mode(&config, 0o000);
+    let write = json!({"path":"src/a.txt","content":"changed"});
+    let e = call_tool(&h, "fs.write", write.clone()).unwrap_err();
+    assert_eq!(e.fields["rule"], "sandbox", "{e:?}");
+    assert!(e.message.contains("area/vendor/.git/config"), "{e:?}");
+    set_mode(&config, 0o644);
+    call_tool(&h, "fs.write", write).unwrap();
 }
 
 #[test]
