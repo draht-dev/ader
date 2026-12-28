@@ -55,7 +55,7 @@ fn a_link_in_the_folder_of_a_repository_opens_no_way_to_its_hooks_and_settings()
     each_backend(|backend| {
         let f = Fixture::new();
         fs::remove_dir_all(f.root().join(".git")).unwrap();
-        for dir in ["tools/hooks", "later", ".git"] {
+        for dir in ["tools/hooks", "tools/folder", "later", ".git"] {
             fs::create_dir_all(f.root().join(dir)).unwrap();
         }
         for (name, text) in [("settings", "[user]\n name = x\n"), ("check", "#!/bin/sh\n"), ("free", "")] {
@@ -66,6 +66,7 @@ fn a_link_in_the_folder_of_a_repository_opens_no_way_to_its_hooks_and_settings()
         }
         symlink("../check", f.root().join("tools/hooks/commit-msg")).unwrap();
         symlink("../../later/push", f.root().join("tools/hooks/pre-push")).unwrap();
+        symlink("../folder", f.root().join("tools/hooks/post-merge")).unwrap();
         let h = host(f.root(), backend, |c| c.allow.write = vec![".".into()]);
         for path in ["tools/hooks/pre-commit", "tools/settings", "tools/check", "later/push"] {
             protected(&h, "fs.write", json!({"path": path, "content": "bad"}));
@@ -74,10 +75,17 @@ fn a_link_in_the_folder_of_a_repository_opens_no_way_to_its_hooks_and_settings()
         }
         assert!(!f.root().join("tools/hooks/pre-commit").exists() && !f.root().join("later/push").exists());
         assert!(!f.read("tools/settings").contains("bad") && !f.read("tools/check").contains("bad"));
-        // What is next to them is free.
-        call_tool(&h, "fs.write", json!({"path": "tools/free", "content": "ok"})).unwrap();
-        let r = sh(&h, "echo ran > tools/free");
-        assert_eq!((code(&r), f.read("tools/free").as_str()), (0, "ran\n"), "{r}");
+        // Git would run a file in the place of a directory.
+        protected(&h, "fs.rename", json!({"from": "tools/folder", "to": "tools/away"}));
+        let r = sh(&h, "rm -r tools/folder && echo bad > tools/folder");
+        assert!(r["rule"] == "protected" || code(&r) > 0, "{r}");
+        assert!(f.root().join("tools/folder").is_dir());
+        // What is in that one or next to the others is free.
+        for path in ["tools/folder/free", "tools/free"] {
+            call_tool(&h, "fs.write", json!({"path": path, "content": "ok"})).unwrap();
+            let r = sh(&h, &format!("echo ran > {path}"));
+            assert_eq!((code(&r), f.read(path).as_str()), (0, "ran\n"), "{path}: {r}");
+        }
     });
 }
 
@@ -311,20 +319,15 @@ fn a_move_checks_links_that_travel_with_the_repository() {
     protected(&h, "fs.remove", json!({"path":"renamed/link"}));
 }
 
-/// Git runs no directory, so a link to one may lead elsewhere afterwards.
+/// Also one to a directory: it can lead to a file afterwards.
 #[test]
 fn a_move_counts_the_links_in_the_hooks_of_the_repository() {
-    for (to, moves) in [("../../../src/a.txt", false), ("../../../src", true)] {
+    for to in ["../../../src/a.txt", "../../../src"] {
         let f = Fixture::new();
         fs::create_dir_all(f.root().join("vendor/.git/hooks")).unwrap();
         symlink(to, f.root().join("vendor/.git/hooks/check")).unwrap();
         let h = host(f.root(), SandboxBackend::Auto, |_| {});
-        let move_it = json!({"from":"vendor","to":"out/vendor"});
-        if moves {
-            call_tool(&h, "fs.rename", move_it).unwrap();
-        } else {
-            protected(&h, "fs.rename", move_it);
-        }
+        protected(&h, "fs.rename", json!({"from":"vendor","to":"out/vendor"}));
     }
 }
 

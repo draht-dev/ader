@@ -581,25 +581,27 @@ Other files in the link's target keep their normal permissions.
 
 If `.git`, its `hooks` directory, a file in it or a configuration file is a symbolic link, what it leads to is
 protected. With `.git/hooks -> ../tools/hooks`, for example, nothing in `tools/hooks` can be changed, even while
-`core.hooksPath` names another directory. The global configuration is read through a link, too. A hooks directory
-can also hold a link to a directory. What is in that one stays free, as with everything else that a hook uses: Git
-itself runs no directory.
+`core.hooksPath` names another directory. The global configuration is read through a link, too.
 
-A path can lead into a directory and out of it again, like `core.hooksPath = tools/sub/../hooks`.
-Such a directory keeps its place. It cannot be removed, moved or replaced, because a link in its
-place would send Git to other hooks. What is in it keeps its normal permissions. Under Landlock a
-program cannot create or remove entries beside it either.
+Some directories only keep their place. They cannot be removed, moved or replaced, but what is in them keeps its
+normal permissions. Under Landlock a program cannot create or remove entries beside them either. There are two kinds:
+
+- A path can lead into a directory and out of it again, like `core.hooksPath = tools/sub/../hooks`. A link in the
+  place of `tools/sub` would send Git to other hooks.
+- A link in a hooks directory can lead to a directory. Git does not run that one, but it would run a file in its place.
+  What is in it is free, like everything else that a hook uses.
 
 A rename can move a repository with its hooks and includes. If moving it would change which
-external paths its settings name, or if such a path leads through the old place, `fs.rename`
-refuses the move. A successful move updates the index.
+external paths its settings name or its hooks link to, or if such a path leads through the old place,
+`fs.rename` refuses the move. A successful move updates the index.
 
 The search stops after 1,000,000 entries. The host keeps the repositories found so far and
 reports the incomplete search once per task, naming the root where it stopped. A directory
 that cannot be listed is still checked for `.git` by name. Entries that disappear and
 configuration files that this user cannot open for lack of permission are skipped. A readable
 Git configuration file larger than 16 MiB, including an included file, causes a `Violation`
-(rule `sandbox`) before a write or the start of a program.
+(rule `sandbox`) before a write or the start of a program. So does a hooks directory that this user
+can enter but not list.
 
 Each sandboxed program also has its own write-root walk. Landlock omits protected paths
 from its grants and refuses an incomplete walk (limit 1,000,000 entries). Bubblewrap uses

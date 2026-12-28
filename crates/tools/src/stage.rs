@@ -347,7 +347,7 @@ pub struct Policy<'a> {
     /// What the scan before the call found protected, wherever it is: a hooks directory that a
     /// repository beside the change names is not among the git configs of the change's own ancestors.
     protected: &'a BTreeSet<PathBuf>,
-    /// The same for the directories that a Git path only leads through, see [`GitPaths::crossed`].
+    /// The same for the directories that only keep their place, see [`GitPaths::crossed`].
     crossed: &'a BTreeSet<PathBuf>,
     git: RefCell<HashMap<PathBuf, Rc<GitPaths>>>,
     alive: &'a dyn Fn() -> Result<(), Stop>,
