@@ -374,6 +374,41 @@ fn one_directory_that_is_open_again_is_enough_for_a_new_search() {
     }
 }
 
+/// The one that is open again can hold so much that the new search stops before it gets to the other.
+#[test]
+fn a_new_search_that_stops_early_forgets_no_closed_directory() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    each_backend(|backend| {
+        let f = Fixture::new();
+        for dir in ["big", "deep/down/libs/theirs/.git", "tools/theirs"] {
+            fs::create_dir_all(f.root().join(dir)).unwrap();
+        }
+        for i in 0..100 {
+            fs::write(f.root().join(format!("big/{i}")), "").unwrap();
+        }
+        let settings = "[core]\n hooksPath = ../../../../tools/theirs\n";
+        fs::write(f.root().join("deep/down/libs/theirs/.git/config"), settings).unwrap();
+        let (big, libs) = (f.root().join("big"), f.root().join("deep/down/libs"));
+        let h = host(f.root(), backend, |c| c.allow.write = vec!["src".into(), "tools".into()])
+            .with_scan_entries(50);
+        set_mode(&big, 0o000);
+        set_mode(&libs, 0o000);
+        sh(&h, "true");
+        let first = h.take_git_warning();
+        set_mode(&big, 0o755);
+        let r = sh(&h, "true");
+        let second = h.take_git_warning();
+        set_mode(&libs, 0o755);
+        assert!(first.as_ref().is_some_and(|notice| !notice.contains("reached")), "{first:?}");
+        assert!(second.as_ref().is_some_and(|notice| notice.contains("reached 50 entries")), "{second:?}");
+        assert!(second.as_ref().is_some_and(|notice| notice.contains("libs")), "{second:?}");
+        assert_eq!(code(&r) == 0, backend == SandboxBackend::Bwrap, "{r}");
+        protected(&h, "fs.write", json!({"path":"tools/theirs/pre-commit","content":"bad"}));
+    });
+}
+
 /// Another directory can have been closed since the first search.
 #[test]
 fn a_new_search_forgets_no_repository() {

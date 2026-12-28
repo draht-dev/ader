@@ -614,7 +614,8 @@ call. So ader does not treat what it cannot open as missing:
   `sandbox`). The message names what is closed. `chmod u+rwX` usually opens it.
 - **Any other directory in the project or a write root that is closed to its owner:** there can be a repository in it.
   ader names one of them after the search. `tools.fs` and bubblewrap go on, but hooks and includes elsewhere that such
-  a repository names are not protected. The native backend starts no program until they are all open.
+  a repository names are not protected. The native backend starts no program until they are all open. What has been
+  opened is searched before the next write or start of a program.
 - **A closed directory in a read root outside these:** skipped without a notice, because home directories are full of
   them.
 - **Closed by somebody else:** skipped, because no program of this user can open it. If the path to hooks or settings
