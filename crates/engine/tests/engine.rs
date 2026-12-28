@@ -1,10 +1,11 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use ader_engine::{render, CallContext, Engine, ErrorKind, Host, HostError, Limits, Outcome, QuickJs, Store};
 use serde_json::{json, Map, Value};
+use tempfile::TempDir;
 
 /// Host fake that records every call.
 #[derive(Default)]
@@ -66,9 +67,13 @@ impl Host for Fake {
     }
 }
 
+thread_local! {
+    /// Each test has a thread of its own, so this goes with the test. Some leave 20 MB in it.
+    static SPILL: TempDir = tempfile::tempdir().expect("temp dir");
+}
+
 fn spill_dir() -> PathBuf {
-    static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
-    DIR.get_or_init(|| tempfile::tempdir().expect("temp dir")).path().to_path_buf()
+    SPILL.with(|dir| dir.path().to_path_buf())
 }
 
 fn limits() -> Limits {
@@ -904,12 +909,7 @@ fn a_huge_time_limit_does_not_overflow() {
 const ERROR_SLACK: usize = 1024 + 1024;
 
 fn small_cap() -> Limits {
-    Limits {
-        output_bytes: 4096,
-        memory_bytes: 512 << 20,
-        spill_dir: tempfile::tempdir().unwrap().keep(),
-        ..limits()
-    }
+    Limits { output_bytes: 4096, memory_bytes: 512 << 20, ..limits() }
 }
 
 /// Runs a failing script, checks the rendered bound and returns the outcome with the spill text.
