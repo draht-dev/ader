@@ -1511,8 +1511,12 @@ fn scan_after(
         }
     }
     // ader closes what it can neither move nor rename (see `leftovers`). A program could open it again, because Landlock
-    // does not forbid that.
-    let closed = |path: &&PathBuf| fs::symlink_metadata(path).is_ok_and(|meta| meta.mode() & 0o777 == 0);
+    // does not forbid that. It cannot open what belongs to somebody else, unless it runs as root.
+    let me = rustix::process::geteuid();
+    let ours = |uid: u32| me.is_root() || uid == me.as_raw();
+    let closed = |path: &&PathBuf| {
+        fs::symlink_metadata(path).is_ok_and(|meta| meta.mode() & 0o777 == 0 && ours(meta.uid()))
+    };
     if let Some(path) = out.names.iter().find(closed) {
         out.incomplete.get_or_insert(format!(
             "`{}` is closed (mode 000), and a program could open it: check it, and then open or delete it yourself",
@@ -1735,7 +1739,12 @@ impl Walk<'_> {
         if self.holds_git(dir) || self.sb.holds_config(dir) {
             whole = false;
         }
-        if whole && self.denied == 0 {
+        if self.denied > 0 {
+            // Nothing here is given, so nobody asks for the parts.
+            whole = false;
+            parts.clear();
+        }
+        if whole {
             vec![Part { path: dir.to_owned(), dir: Some(id) }]
         } else {
             self.withheld.insert(id);

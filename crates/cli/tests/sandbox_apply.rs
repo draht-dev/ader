@@ -640,6 +640,15 @@ fn a_directory_that_is_mounted_twice_is_not_given_if_it_holds_a_repository_in_on
             fs::create_dir(shared.join(".git")).unwrap();
             assert_eq!(run(&[(&shared, "one"), (&shared, "two"), (&repo, "two/sub")]), "nothing");
             assert_eq!(fs::read_dir(repo.join(".git/hooks")).unwrap().count(), 0);
+            // It can also be a part of a repository in one of them.
+            let hooks = f.outside().join("hooks");
+            for dir in [f.root().join("bare/hooks"), hooks.clone()] {
+                fs::create_dir_all(dir).unwrap();
+            }
+            fs::write(f.root().join("bare/HEAD"), "ref: refs/heads/main\n").unwrap();
+            let said = run(&[(&hooks, "one"), (&hooks, "bare/hooks")]);
+            assert!(said.contains("`one` is mounted in another place as well"), "{said}");
+            assert_eq!(fs::read_dir(&hooks).unwrap().count(), 0, "{said}");
         });
     });
 }
