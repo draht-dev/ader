@@ -232,8 +232,9 @@ connects nothing outside the program's own processes, and build tools use it); `
 `chroot` and the new mount API; `unshare`, `setns` and `clone` with a namespace flag;
 `init_module`, `finit_module`, `delete_module`, `kexec_*`; `add_key`, `request_key`, `keyctl`;
 `bpf`, `perf_event_open`, `userfaultfd`; `open_by_handle_at`, `name_to_handle_at`; `swapon`,
-`swapoff`, `reboot`, `acct`, `quotactl`, `vhangup`; `prlimit64` that sets a limit of another process
-(a program could keep ader from cleaning up after it), while its own limits and reading stay. Answered with `ENOSYS`: `clone3` (its flags
+`swapoff`, `reboot`, `acct`, `quotactl`, `vhangup`; `prlimit64` that sets a limit of a process it names by its
+number, because a program could keep ader from cleaning up after it (`ulimit`, `setrlimit` and `prlimit <command>`
+do not name one and work, and so does reading). Answered with `ENOSYS`: `clone3` (its flags
 cannot be inspected, libraries fall back to `clone`) and `io_uring_*`. On x86-64 every syscall
 number with bit 30 set (the x32 ABI, which shares the native architecture tag) is answered with
 `EPERM` as well, so a denied call cannot be reached under its x32 number. Everything else is
@@ -891,7 +892,8 @@ Native grants write-only rights for `[allow] write` paths that are not in `[allo
 `read = ["src"]`, `write = ["out"]` a program can create files in `out/` but not read or list
 them (`write_access_does_not_give_read_access`). The overlay of the staging backend shows the
 lower files, so staging cannot do this: such a config selects native under `auto`, and is a
-`Violation` ("without read access") when `backend = "bwrap"` is forced.
+`Violation` ("without read access") when `backend = "bwrap"` is forced. With hosts in
+`allow.net`, which only bubblewrap can enforce, `auto` refuses such a config as well.
 
 ### Project lock
 
