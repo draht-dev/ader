@@ -928,6 +928,8 @@ enum Plan {
 
 /// What a program that works directly in the write roots can write to.
 #[derive(Debug, Default)]
+// Only the search afterwards reads it, and other systems have none.
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 pub struct Native {
     pub roots: Vec<PathBuf>,
     /// Device and inode of the directories it was given, each with everything in it. No protected name was in there. Their
