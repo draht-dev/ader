@@ -608,6 +608,7 @@ impl SandboxRuntime {
             read: self.toolchains.read(sb).iter().map(Os::new).collect(),
             links: self.toolchains.links().iter().map(|(link, to)| (Os::new(link), Os::new(to))).collect(),
             write: Vec::new(),
+            write_dirs: HashSet::new(),
             overlays: Vec::new(),
             views: Vec::new(),
             read_only: Vec::new(),
@@ -641,7 +642,8 @@ impl SandboxRuntime {
                     .into());
                 }
                 spec.write = found.grants.iter().map(Os::new).collect();
-                job.plan = Plan::Native(Native::new(roots, found.grants));
+                spec.write_dirs = found.dirs.into_keys().collect();
+                job.plan = Plan::Native(Native { roots, dirs: spec.write_dirs.clone() });
             }
             Backend::Bwrap => {
                 for root in &roots {
@@ -928,25 +930,9 @@ enum Plan {
 #[derive(Debug, Default)]
 pub struct Native {
     pub roots: Vec<PathBuf>,
-    /// In order: files, and directories with everything in them. No protected name was in there.
-    grants: Vec<PathBuf>,
-    /// Device and inode of those directories.
-    dirs: HashSet<(u64, u64)>,
-}
-
-impl Native {
-    pub fn new(roots: Vec<PathBuf>, mut grants: Vec<PathBuf>) -> Self {
-        grants.sort();
-        let looked_at = grants.iter().filter_map(|path| fs::symlink_metadata(path).ok());
-        let dirs = looked_at.filter(fs::Metadata::is_dir).map(|meta| (meta.dev(), meta.ino())).collect();
-        Self { roots, grants, dirs }
-    }
-
-    /// Whether the program was given the directory `id` that is now at `path`. A right goes with the directory, also when
-    /// somebody moves it. The path counts because the right is given a moment after ader looked.
-    pub fn covers(&self, path: &Path, id: (u64, u64)) -> bool {
-        self.dirs.contains(&id) || self.grants.binary_search_by(|grant| grant.as_path().cmp(path)).is_ok()
-    }
+    /// Device and inode of the directories it was given, each with everything in it. No protected name was in there. Their
+    /// paths say nothing: a right goes with a directory that somebody moves, and what comes in its place has none.
+    pub dirs: HashSet<(u64, u64)>,
 }
 
 /// What came of a call's changes.
@@ -1381,6 +1367,8 @@ fn retained_hint(retained: &[(PathBuf, String)]) -> Option<String> {
 pub struct Scan {
     /// Paths that together cover the write roots minus the protected ones.
     pub grants: Vec<PathBuf>,
+    /// The directories among them, by device and inode.
+    pub dirs: HashMap<(u64, u64), PathBuf>,
     /// Existing protected paths: names, directories that hold a `HEAD`, what git config names.
     pub protected: Vec<PathBuf>,
     /// What is protected on its own account (names, git, the global config file), not only because the
@@ -1473,12 +1461,15 @@ fn scan_after(
             out: Scan::default(),
             links: check_links.then(HashMap::new),
             denied: 0,
+            withheld: HashSet::new(),
         };
         for root in roots {
             walk.root = root;
             let covers_project = sb.root().starts_with(root);
-            let parts = walk.split(root, covers_project);
-            walk.out.grants.extend(parts);
+            for Part { path, dir } in walk.split(root, covers_project) {
+                walk.out.dirs.extend(dir.map(|id| (id, path.clone())));
+                walk.out.grants.push(path);
+            }
         }
         walk
     };
@@ -1486,7 +1477,7 @@ fn scan_after(
     let grew = first.git.dirs.iter().any(|d| !initial.dirs.contains(d))
         || first.git.files.iter().any(|f| !initial.files.contains(f))
         || first.git.crossed.iter().any(|d| !initial.crossed.contains(d));
-    let Walk { git, mut out, links, .. } = if grew {
+    let Walk { git, mut out, links, withheld, .. } = if grew {
         let seen = first.out.names;
         let mut second = pass(first.git);
         // What the first walk found stays found, wherever the second one no longer looks.
@@ -1507,6 +1498,15 @@ fn scan_after(
                 sb.display(&path)
             ));
         }
+    }
+    // A right of Landlock belongs to the directory, not to the place. So it holds wherever the directory is mounted, also
+    // for a repository that is mounted below it in only one of those places.
+    let mounted = out.dirs.iter().filter(|(id, _)| withheld.contains(id));
+    if let Some(path) = mounted.map(|(_, path)| path).min() {
+        out.incomplete.get_or_insert(format!(
+            "`{}` is mounted in another place as well, and is protected there or holds something that is",
+            sb.display(path)
+        ));
     }
     let inside = |p: &&PathBuf| p.starts_with(sb.root()) && p.exists();
     out.protected.extend(git.dirs.iter().chain(&git.files).filter(inside).cloned());
@@ -1556,10 +1556,18 @@ struct Walk<'a> {
     /// Above zero while inside a directory that holds a `HEAD`: nothing there is granted, so a
     /// name there does not satisfy the link count of a file that is.
     denied: usize,
+    /// Device and inode of the directories that are not granted as a whole.
+    withheld: HashSet<(u64, u64)>,
+}
+
+/// Something to grant. A directory comes with its device and inode.
+struct Part {
+    path: PathBuf,
+    dir: Option<(u64, u64)>,
 }
 
 impl Walk<'_> {
-    fn incomplete(&mut self, why: String) -> Vec<PathBuf> {
+    fn incomplete(&mut self, why: String) -> Vec<Part> {
         self.out.incomplete.get_or_insert(why);
         Vec::new()
     }
@@ -1586,8 +1594,8 @@ impl Walk<'_> {
             || self.git.crossed.iter().any(below)
     }
 
-    /// The paths to grant for `dir`: `[dir]` when nothing in it is protected.
-    fn split(&mut self, dir: &Path, must_split: bool) -> Vec<PathBuf> {
+    /// What to grant for `dir`: only `dir` when nothing in it is protected.
+    fn split(&mut self, dir: &Path, must_split: bool) -> Vec<Part> {
         if too_deep(self.root, dir) {
             let dir = stage::short(self.sb, dir);
             return self.incomplete(format!("a directory is nested too deep to be searched: `{dir}`"));
@@ -1618,8 +1626,9 @@ impl Walk<'_> {
             if meta.is_file() {
                 self.count_link(dir, &meta);
             }
-            return vec![dir.to_owned()];
+            return vec![Part { path: dir.to_owned(), dir: None }];
         }
+        let id = (meta.dev(), meta.ino());
         // One more than allowed, to see that there are more.
         let all = fs::read_dir(dir)
             .and_then(|e| e.take(self.budget.saturating_add(1)).collect::<Result<Vec<_>, _>>());
@@ -1682,8 +1691,8 @@ impl Walk<'_> {
                 }
             } else if kind.is_dir() {
                 let sub = self.split(&path, false);
-                if sub.len() == 1 && sub[0] == path {
-                    parts.push(path);
+                if sub.len() == 1 && sub[0].path == path {
+                    parts.extend(sub);
                 } else {
                     whole = false;
                     parts.extend(sub);
@@ -1698,7 +1707,7 @@ impl Walk<'_> {
                         }
                     }
                 }
-                parts.push(path);
+                parts.push(Part { path, dir: None });
             }
             // A symlink is not granted: what it points to is decided by its own target's rules.
         }
@@ -1706,9 +1715,10 @@ impl Walk<'_> {
         if self.holds_git(dir) || self.sb.holds_config(dir) {
             whole = false;
         }
-        if whole {
-            vec![dir.to_owned()]
+        if whole && self.denied == 0 {
+            vec![Part { path: dir.to_owned(), dir: Some(id) }]
         } else {
+            self.withheld.insert(id);
             parts
         }
     }
@@ -1998,7 +2008,7 @@ mod tests {
             };
             let can_write = |d: &Path| found.grants.iter().any(|g| d.starts_with(g));
             let (writable, other): (Vec<_>, Vec<_>) = dirs.iter().partition(|d| can_write(d));
-            let given = Native::new(roots, found.grants.clone());
+            let given = Native { roots, dirs: found.dirs.into_keys().collect() };
             // What was there before stays, although nobody wrote down what that was.
             let planted = remove_planted(&sb, &given);
             assert_eq!((planted.count, &planted.incomplete), (0, &None), "{seed}: {planted:?}");

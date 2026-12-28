@@ -78,7 +78,7 @@ impl Search<'_> {
     }
 
     fn search(&mut self, dir: OwnedFd, writable: bool) -> Result<()> {
-        let writable = writable || self.given.covers(&self.path, id(&dir)?);
+        let writable = writable || self.given.dirs.contains(&id(&dir)?);
         let mut open = Open::new(dir)?;
         while let Some(entry) = open.entries.read() {
             let entry = entry?;
@@ -96,6 +96,8 @@ impl Search<'_> {
                     self.take(dir, name, "");
                 }
             } else if !self.sb.in_config(&self.path) {
+                #[cfg(test)]
+                tests::somebody_else_acts(name);
                 let inner = openat(dir, name, path_flags(), Mode::empty());
                 if inner.is_err() || !too_deep(self.root, &self.path) {
                     self.enter(inner, writable);
@@ -353,7 +355,7 @@ fn remove_in(mut dir: OwnedFd, name: &OsStr) -> io::Result<()> {
             return failed.map_or(Ok(()), |e| Err(e.into()));
         };
         #[cfg(test)]
-        tests::before_going_up(&level.name);
+        tests::somebody_else_acts(&level.name);
         let above = openat(&dir, "..", path_flags(), Mode::empty())?;
         // Whoever is still running can have moved it. Then `..` is a directory that nobody asked to empty.
         if id(&above)? != level.above {

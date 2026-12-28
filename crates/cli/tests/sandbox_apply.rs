@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use ader_config::SandboxBackend;
 use ader_engine::{CallContext, Host, HostError};
+use ader_sandbox::{Backend, Net, Os, Spec};
 use ader_tools::ToolHost;
 use common::*;
 use serde_json::{json, Value};
@@ -43,6 +44,14 @@ fn violation(result: Result<Value, HostError>, rule: &str) -> HostError {
 
 fn run(h: &ToolHost, text: &str) -> Result<Value, HostError> {
     call(h, json!({"cmd": "sh", "args": ["-c", text], "timeout_s": 60}))
+}
+
+/// Has `wrapper` start `command`: it takes a program with its arguments.
+fn through(mut wrapper: Command, command: &mut Command) {
+    wrapper.arg(command.get_program()).args(command.get_args()).env_clear();
+    wrapper.envs(command.get_envs().filter_map(|(name, value)| Some((name, value?))));
+    wrapper.current_dir(command.get_current_dir().unwrap());
+    *command = wrapper;
 }
 
 /// Calls `exec` and sets the cancel flag after `after`.
@@ -483,12 +492,121 @@ fn the_depth_of_directories_costs_ader_no_open_files() {
         let out = task::run(f.root(), f.outside(), &[&script], |command| {
             let mut limited = Command::new("sh");
             limited.args(["-c", "ulimit -Sn 1024 && exec \"$0\" \"$@\""]);
-            limited.arg(command.get_program()).args(command.get_args()).current_dir(f.root()).env_clear();
-            limited.envs(command.get_envs().filter_map(|(name, value)| Some((name, value?))));
-            *command = limited;
+            through(limited, command);
         });
         assert!(!f.root().join("src/sub/.git").exists(), "{out:?}");
         assert!(f.read("src/said").contains("`src/sub/.git` (moved away)"), "{}", f.read("src/said"));
+    });
+}
+
+// ---- what a program is given ----
+
+/// Between ader's look and the start of a program somebody can put something else in the place of what it is to get.
+#[test]
+fn a_program_gets_only_what_ader_looked_at() {
+    landlock_only(|| {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for name in ["job/scratch", "outside", "project/open", "project/other"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+        }
+        for name in ["outside/file", "project/file"] {
+            fs::write(root.join(name), "before").unwrap();
+        }
+        for (target, link) in [("outside", "link"), ("outside/file", "to-file"), ("project", "up")] {
+            std::os::unix::fs::symlink(root.join(target), root.join("project").join(link)).unwrap();
+        }
+        // Lets a program that was given `grant` write to `file`. `seen` is the directory ader looked at.
+        let write = |grant: &str, seen: &str, file: &str| {
+            let seen = fs::metadata(root.join(seen)).unwrap();
+            let spec = Spec {
+                backend: Backend::Landlock,
+                bwrap: None,
+                program: Os::new("/bin/sh"),
+                argv0: "sh".into(),
+                args: vec!["-c".into(), "echo after > \"$0\"".into(), root.join(file).display().to_string()],
+                cwd: Os::new("/"),
+                env: Vec::new(),
+                read: Vec::new(),
+                links: Vec::new(),
+                write: vec![Os::new(root.join("project").join(grant))],
+                write_dirs: [(seen.dev(), seen.ino())].into(),
+                overlays: Vec::new(),
+                views: Vec::new(),
+                read_only: Vec::new(),
+                scratch: Os::new(root.join("job/scratch")),
+                net: Net::None,
+                landlock_abi_cap: None,
+            };
+            let job = root.join("job/job.json");
+            fs::write(&job, serde_json::to_vec(&spec).unwrap()).unwrap();
+            let out =
+                Command::new(HELPER).arg(ader_sandbox::SUPERVISE).arg(&job).env_clear().output().unwrap();
+            let written = fs::read_to_string(root.join(file)).is_ok_and(|text| text == "after\n");
+            (out.status.code().unwrap(), written, String::from_utf8(out.stderr).unwrap())
+        };
+        assert_eq!(write("open", "project/open", "project/open/new"), (0, true, String::new()));
+        assert_eq!(write("file", "project/open", "project/file"), (0, true, String::new()));
+        for (grant, seen, file) in [
+            ("open", "project/other", "project/open/another"),
+            ("link", "outside", "outside/new"),
+            ("to-file", "outside", "outside/file"),
+            ("up/other", "project/other", "project/other/new"),
+        ] {
+            let (code, written, stderr) = write(grant, seen, file);
+            assert_eq!((code, written), (125, false), "{grant}: {stderr}");
+            let what = format!("`{}` was replaced while", root.join("project").join(grant).display());
+            assert!(stderr.contains(&what), "{grant}: {stderr}");
+        }
+        // What is gone is no reason not to start.
+        let (code, written, _) = write("gone", "outside", "outside/new");
+        assert!(code != 125 && !written, "{code}");
+    });
+}
+
+/// A right of Landlock belongs to the directory, not to the place where the program finds it. bubblewrap makes the mounts
+/// here, as somebody else does for a container.
+#[test]
+fn a_directory_that_is_mounted_twice_is_not_given_if_it_holds_a_repository_in_one_of_the_places() {
+    bwrap_only(|| {
+        landlock_only(|| {
+            let f = Fixture::new();
+            let (shared, repo) = (f.outside().join("shared"), f.outside().join("repo"));
+            for dir in
+                [f.root().join("one"), f.root().join("two"), shared.join("sub"), repo.join(".git/hooks")]
+            {
+                fs::create_dir_all(dir).unwrap();
+            }
+            let settings = "[allow]\nexec = [\"sh\"]\n[sandbox]\nbackend = \"landlock\"\n";
+            fs::write(f.outside().join("ader.toml"), settings).unwrap();
+            let run = |mounts: &[(&Path, &str)]| {
+                let _ = fs::remove_file(f.root().join("src/said"));
+                let script = "let said = 'nothing'; \
+                    try { await tools.exec({cmd: 'sh', args: ['-c', 'echo x > one/file; echo x > two/sub/.git/hooks/pre-commit']}) } \
+                    catch (e) { said = e.message } \
+                    await tools.fs.write({path: 'src/said', content: said})";
+                task::run(f.root(), f.outside(), &[script], |command| {
+                    let mut mounted = Command::new(bwrap_path().unwrap());
+                    mounted.args(["--dev-bind", "/", "/"]);
+                    for (from, to) in mounts {
+                        mounted.arg("--bind").arg(from).arg(f.root().join(to));
+                    }
+                    mounted.arg("--");
+                    through(mounted, command);
+                });
+                f.read("src/said")
+            };
+            let said = run(&[(&shared, "one"), (&shared, "two"), (&repo, "two/sub")]);
+            assert!(said.contains("`one` is mounted in another place as well"), "{said}");
+            assert!(!shared.join("file").exists(), "{said}");
+            assert_eq!(fs::read_dir(repo.join(".git/hooks")).unwrap().count(), 0, "{said}");
+            // Twice the same, or a repository in it wherever it is, is no danger.
+            assert_eq!(run(&[(&shared, "one"), (&shared, "two")]), "nothing");
+            assert!(shared.join("file").exists());
+            fs::create_dir(shared.join(".git")).unwrap();
+            assert_eq!(run(&[(&shared, "one"), (&shared, "two"), (&repo, "two/sub")]), "nothing");
+            assert_eq!(fs::read_dir(repo.join(".git/hooks")).unwrap().count(), 0);
+        });
     });
 }
 
@@ -565,11 +683,21 @@ fn what_somebody_else_makes_or_moves_while_a_program_runs_is_not_lost() {
         }
         fs::write(root.join("vendor/lib/.git/history"), "all of it").unwrap();
         let h = host(root, SandboxBackend::Landlock, |_| {});
-        // Where the program cannot create anything: beside a protected name, and in what was made there since.
-        let elsewhere = ["new/.git", "new/HEAD", "new/sub/ader.toml", "vendor/other/.git"];
+        // Where the program cannot create anything: beside a protected name, and in what was made there since. Also not in
+        // what came in the place of a directory and a file that it was given.
+        let elsewhere = [
+            "new/.git",
+            "new/HEAD",
+            "new/sub/ader.toml",
+            "vendor/other/.git",
+            "target/.git",
+            "notes.txt/.git",
+        ];
         // Where it could have made the same.
         let here = ["packages/clone/.git", "packages/clone/ader.toml", "packages/HEAD"];
         let result = meanwhile(&h, &f, "WAIT", || {
+            fs::rename(root.join("target"), root.join("old")).unwrap();
+            fs::remove_file(root.join("notes.txt")).unwrap();
             for path in elsewhere.iter().chain(&here) {
                 fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
                 fs::write(root.join(path), path).unwrap();

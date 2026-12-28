@@ -141,6 +141,7 @@ mod tests {
             read: vec![Os::new("/work/project")],
             links: Vec::new(),
             write: Vec::new(),
+            write_dirs: Default::default(),
             overlays: vec![Overlay {
                 dest: Os::new("/work/project"),
                 upper: Os::new("/cache/up"),
@@ -179,6 +180,7 @@ mod tests {
             read: vec![root("/p")],
             links: Vec::new(),
             write: Vec::new(),
+            write_dirs: Default::default(),
             overlays: ["/p/area", "/p/area/transit/out"]
                 .map(|d| Overlay {
                     dest: root(d),
@@ -213,6 +215,7 @@ mod tests {
             read: vec![Os::new("/usr/bin")],
             links: Vec::new(),
             write: vec![Os::new("/p/.git")],
+            write_dirs: Default::default(),
             overlays: Vec::new(),
             views: vec![View { dest: Os::new("/q/.git"), upper: Os::new("/c/up") }],
             read_only: vec![Os::new("/p/.git/config")],
@@ -247,6 +250,7 @@ mod tests {
                 link("/run/current-system", "/nix/store/system"),
             ],
             write: Vec::new(),
+            write_dirs: Default::default(),
             overlays: Vec::new(),
             views: Vec::new(),
             read_only: Vec::new(),

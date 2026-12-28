@@ -10,11 +10,12 @@ use super::*;
 type Step = Box<dyn FnMut(&OsStr)>;
 
 thread_local! {
-    /// What somebody else does when nothing is left in the directory of that name.
+    /// What somebody else does with the directory of that name: when the search has seen it and is about to open it, and when
+    /// the removal has emptied it.
     static MEANWHILE: RefCell<Option<Step>> = const { RefCell::new(None) };
 }
 
-pub(super) fn before_going_up(name: &OsStr) {
+pub(super) fn somebody_else_acts(name: &OsStr) {
     MEANWHILE.with(|step| {
         if let Some(step) = &mut *step.borrow_mut() {
             step(name);
@@ -51,13 +52,22 @@ fn sandbox(root: &Path, write: &str) -> Sandbox {
     Sandbox::new(root, &allow).unwrap()
 }
 
+/// What a program was given: all of `dirs`, with everything in them.
+fn given(roots: &[&Path], dirs: &[&Path]) -> Native {
+    let dirs = dirs.iter().map(|dir| fs::symlink_metadata(dir).unwrap()).filter(fs::Metadata::is_dir);
+    Native {
+        roots: roots.iter().map(|root| (*root).to_owned()).collect(),
+        dirs: dirs.map(|meta| (meta.dev(), meta.ino())).collect(),
+    }
+}
+
 /// The clean-up of the project `root` after a program that could write in all of `roots`. As always, it was given what is
 /// in the project's own directory, but not that directory itself.
 fn clean_roots(root: &Path, roots: &[&Path]) -> Planted {
-    let roots: Vec<PathBuf> = roots.iter().map(|root| (*root).to_owned()).collect();
-    let (project, mut given): (Vec<_>, Vec<_>) = roots.iter().cloned().partition(|dir| dir == root);
-    given.extend(project.iter().flat_map(|root| names(root).into_iter().map(|name| root.join(name))));
-    remove_planted(&sandbox(root, "."), &Native::new(roots, given))
+    let inside: Vec<PathBuf> = names(root).into_iter().map(|name| root.join(name)).collect();
+    let (project, mut dirs): (Vec<&Path>, Vec<&Path>) = roots.iter().partition(|dir| **dir == root);
+    dirs.extend(project.iter().flat_map(|_| &inside).map(PathBuf::as_path));
+    remove_planted(&sandbox(root, "."), &given(roots, &dirs))
 }
 
 fn clean(root: &Path) -> Planted {
@@ -133,7 +143,7 @@ fn a_closed_directory_above_the_project_does_not_keep_the_search_out() {
     fs::create_dir_all(root.join("src/.git")).unwrap();
     fs::create_dir(root.join(".ader")).unwrap();
     let src = root.join("src");
-    let (sb, given) = (sandbox(&root, "src"), Native::new(vec![src.clone()], vec![src.clone()]));
+    let (sb, given) = (sandbox(&root, "src"), given(&[&src], &[&src]));
     set(&above.join("parent"), 0o000);
     set(&above, 0o600);
     let planted = remove_planted(&sb, &given);
@@ -165,6 +175,26 @@ fn a_link_leads_the_search_nowhere() {
     set(&outside.join("closed"), 0o700);
 }
 
+/// Here it is no link yet when the search sees it.
+#[test]
+fn a_link_that_comes_during_the_search_leads_it_nowhere() {
+    let (_outside_dir, outside) = project();
+    fs::create_dir(outside.join(".git")).unwrap();
+    let (_dir, root) = project();
+    let sub = root.join("area/sub");
+    fs::create_dir_all(&sub).unwrap();
+    let (at, to) = (sub.clone(), outside.clone());
+    let step = move |name: &OsStr| {
+        if name == "sub" {
+            fs::remove_dir(&at).unwrap();
+            symlink(&to, &at).unwrap();
+        }
+    };
+    let planted = meanwhile(step, || clean(&root));
+    assert!(sub.join(".git").exists(), "{planted:?}");
+    assert_eq!((planted.count, planted.incomplete), (0, None));
+}
+
 /// Another program can put a link in the place of a directory after ader resolved the write roots.
 #[test]
 fn a_write_root_that_became_a_link_is_not_searched() {
@@ -173,7 +203,7 @@ fn a_write_root_that_became_a_link_is_not_searched() {
     let (_dir, root) = project();
     fs::create_dir_all(root.join("area/out")).unwrap();
     let out = root.join("area/out");
-    let (sb, given) = (sandbox(&root, "area/out"), Native::new(vec![out.clone()], vec![out]));
+    let (sb, given) = (sandbox(&root, "area/out"), given(&[&out], &[&out]));
     fs::remove_dir_all(root.join("area")).unwrap();
     symlink(&other, root.join("area")).unwrap();
     let planted = remove_planted(&sb, &given);
@@ -232,16 +262,21 @@ fn a_root_that_cannot_be_searched_is_reported() {
 #[test]
 fn what_is_new_where_the_program_could_not_write_stays() {
     let (_dir, root) = project();
-    for dir in ["open", "shut/open", "replaced"] {
-        fs::create_dir_all(root.join(dir)).unwrap();
-    }
-    let given = ["open", "shut/open", "replaced"].map(|dir| root.join(dir)).to_vec();
-    let (sb, given) = (sandbox(&root, "."), Native::new(vec![root.clone()], given));
-    // Somebody moves one of them, and puts another directory in the place of another one before the program gets it.
+    let open = ["open", "shut/open", "replaced"].map(|dir| root.join(dir));
+    open.iter().for_each(|dir| fs::create_dir_all(dir).unwrap());
+    let (sb, given) = (sandbox(&root, "."), given(&[&root], &open.each_ref().map(PathBuf::as_path)));
+    // Somebody moves one of them, and puts another directory in the place of another one.
     fs::rename(root.join("open"), root.join("shut/moved")).unwrap();
     fs::rename(root.join("replaced"), root.join("shut/old")).unwrap();
-    let theirs = ["HEAD", "new/.git/HEAD", "shut/.git", "shut/new/sub/ader.toml"];
-    let taken = ["replaced/sub/.git", "shut/moved/sub/HEAD", "shut/old/.git", "shut/open/.git"];
+    let theirs = [
+        "HEAD",
+        "new/.git/HEAD",
+        "replaced/.git",
+        "replaced/sub/HEAD",
+        "shut/.git",
+        "shut/new/sub/ader.toml",
+    ];
+    let taken = ["shut/moved/sub/HEAD", "shut/old/.git", "shut/open/.git"];
     for path in theirs.iter().chain(&taken) {
         fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
         fs::write(root.join(path), path).unwrap();
@@ -255,7 +290,7 @@ fn what_is_new_where_the_program_could_not_write_stays() {
     let mut found = listed(&planted);
     found.sort();
     assert_eq!(found, taken);
-    assert_eq!((planted.count, planted.incomplete), (4, None));
+    assert_eq!((planted.count, planted.incomplete), (3, None));
 }
 
 /// Nothing in it is given to a program. If it holds what ader cannot search, that is no reason to refuse every call.
@@ -271,7 +306,7 @@ fn the_configuration_of_ader_is_not_searched() {
     let changed = || fs::symlink_metadata(&closed).map(|meta| (meta.ctime(), meta.ctime_nsec())).unwrap();
     let before = changed();
     std::thread::sleep(std::time::Duration::from_millis(20));
-    let planted = remove_planted(&sb, &Native::new(vec![root.clone()], Vec::new()));
+    let planted = remove_planted(&sb, &given(&[&root], &[]));
     // The search would have opened and closed it.
     assert_eq!(changed(), before);
     assert_eq!((planted.count, planted.incomplete), (0, None));
