@@ -18,8 +18,8 @@ pub struct Index(Mutex<Option<Search>>);
 #[derive(Default)]
 struct Search {
     dirs: BTreeSet<PathBuf>,
-    /// A directory in the project or a write root that could not be searched, because it is closed to its owner.
-    closed: Option<PathBuf>,
+    /// The directories in the project or a write root that could not be searched, because they are closed to their owner.
+    closed: BTreeSet<PathBuf>,
     warning: Option<String>,
 }
 
@@ -30,7 +30,7 @@ impl Index {
 
     pub fn ensure(&self, sb: &Sandbox, ctx: &CallContext<'_>, function: &str) -> Result<(), HostError> {
         // What was closed can be open now, and nobody knows the repositories in it.
-        let done = |search: &Search| search.closed.as_deref().is_none_or(gitconfig::is_closed);
+        let done = |search: &Search| search.closed.iter().all(|dir| gitconfig::is_closed(dir));
         if sb.write_roots().is_empty() || self.lock().as_ref().is_some_and(done) {
             return Ok(());
         }
@@ -38,9 +38,12 @@ impl Index {
             Some(why) => Err(not_started(function, why)),
             None => Ok(()),
         };
-        let found = search(sb, check)?;
+        let mut found = search(sb, check)?;
         check()?;
-        *self.lock() = Some(found);
+        let mut known = self.lock();
+        // Another directory can have been closed since the last search.
+        found.dirs.extend(known.take().into_iter().flat_map(|before| before.dirs));
+        *known = Some(found);
         Ok(())
     }
 
@@ -50,7 +53,7 @@ impl Index {
 
     /// A directory that a program can have closed, so that nobody sees the repositories in it.
     pub fn closed(&self) -> Option<PathBuf> {
-        self.lock().as_ref()?.closed.clone()
+        self.lock().as_ref()?.closed.first().cloned()
     }
 
     pub fn renamed(&self, from: &Path, to: &Path) {
@@ -72,7 +75,7 @@ impl Index {
 
 impl Search {
     // A concurrent build can remove entries. What this user may not look into is passed over, and
-    // the first directory that a program can have closed is remembered. A directory without list
+    // the directories that a program can have closed are remembered. A directory without list
     // permission may still be searchable by name.
     fn available<T>(
         &mut self,
@@ -85,11 +88,8 @@ impl Search {
             Ok(value) => Ok(Some(value)),
             Err(e) if matches!(e.kind(), NotFound | NotADirectory | PermissionDenied) => {
                 // In a home directory, for one, they are common.
-                let near = || {
-                    dir.starts_with(sb.root()) || sb.write_roots().iter().any(|root| dir.starts_with(root))
-                };
-                if self.closed.is_none() && near() {
-                    self.closed = gitconfig::closed_to_owner(&e, dir);
+                if dir.starts_with(sb.root()) || sb.write_roots().iter().any(|root| dir.starts_with(root)) {
+                    self.closed.extend(gitconfig::closed_to_owner(&e, dir));
                 }
                 Ok(None)
             }
@@ -159,7 +159,7 @@ fn search(sb: &Sandbox, check: impl Fn() -> Result<(), HostError>) -> Result<Sea
             }
         }
     }
-    if let Some(dir) = &found.closed {
+    if let Some(dir) = found.closed.first() {
         notices.push(format!(
             "Git repository search could not look into {}, which is closed to its owner. \
              Hooks or includes of repositories in it may be writable.",

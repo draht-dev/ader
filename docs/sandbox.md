@@ -600,8 +600,8 @@ The search stops after 1,000,000 entries. The host keeps the repositories found 
 reports the incomplete search once per task, naming the root where it stopped. A directory
 that cannot be listed is still checked for `.git` by name. Entries that disappear are skipped. A
 Git configuration file larger than 16 MiB, including an included file, causes a `Violation`
-(rule `sandbox`) before a write or the start of a program. So does a hooks directory that this user
-can enter but not list.
+(rule `sandbox`) before a write or the start of a program. So do a hooks directory that this user
+can enter but not list, and an unexpected error, for example of a network drive.
 
 Under Landlock a program can take the permissions of the user's own files away and give them back in its next
 call. So ader does not treat what it cannot open as missing:
@@ -610,8 +610,10 @@ call. So ader does not treat what it cannot open as missing:
   hooks directory or a directory on the way to one of them. Every write and every start of a program is refused (rule
   `sandbox`). The message names what is closed. `chmod u+rwX` usually opens it.
 - **Any other directory in the project or a write root that is closed to its owner:** there can be a repository in it.
-  ader names the first one once per task. `tools.fs` and bubblewrap go on, but hooks and includes elsewhere that such
-  a repository names are not protected. The native backend starts no program until the directory is open.
+  ader names one of them after the search. `tools.fs` and bubblewrap go on, but hooks and includes elsewhere that such
+  a repository names are not protected. The native backend starts no program until they are all open.
+- **A closed directory in a read root outside these:** skipped without a notice, because home directories are full of
+  them.
 - **Closed by somebody else:** skipped, because no program of this user can open it.
 
 With bubblewrap a program cannot hide a repository this way: changes that would close a directory with something
