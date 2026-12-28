@@ -62,6 +62,11 @@ pub fn remove_planted(sb: &Sandbox, given: &Native, scratch: &Path) -> Planted {
         close(closed);
     }
     planted.doubts = shelf.leave();
+    if planted.count == 0 && !planted.doubts.is_empty() {
+        // Otherwise there would be nothing to report.
+        let why = || "the file system did not say what became of a name".to_owned();
+        planted.incomplete.get_or_insert_with(why);
+    }
     planted
 }
 
@@ -237,7 +242,7 @@ fn rename(dir: BorrowedFd<'_>, name: &OsStr) -> Result<String> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let was: String = name.to_string_lossy().trim_start_matches('.').chars().take(50).collect();
     let other = format!("ader-removed-{was}-{now}");
-    relocate(dir, name, dir, &other)?;
+    relocate(dir, name, None, &other)?;
     Ok(other)
 }
 
@@ -245,16 +250,18 @@ fn there(dir: BorrowedFd<'_>, name: impl Arg) -> Result<Stat> {
     statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
 }
 
-/// Moves `name` from `dir` to `to`, where it is called `other`. It keeps its mode, and what is there already stays.
-fn relocate(dir: BorrowedFd<'_>, name: &OsStr, to: BorrowedFd<'_>, other: &str) -> Result<()> {
+/// Moves `name` to the private shelf, or renames it in place if there is no shelf.
+fn relocate(dir: BorrowedFd<'_>, name: &OsStr, shelf: Option<BorrowedFd<'_>>, other: &str) -> Result<()> {
+    let to = shelf.unwrap_or(dir);
     // A directory that moves gets another `..`. For that its owner has to be allowed to write in it.
     let inner = openat(dir, name, path_flags(), Mode::empty()).ok();
     let closed = inner.as_ref().and_then(|inner| give_access(inner, 0o700));
     let moved = match renameat_with(dir, name, to, other, RenameFlags::NOREPLACE) {
-        // Not every file system can do that.
-        Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => match there(to, other) {
-            Ok(_) => Err(Errno::EXIST),
-            Err(_) => renameat(dir, name, to, other),
+        // Only the fresh, private shelf has a single writer. In the original directory somebody
+        // could create the destination between the check and an ordinary rename.
+        Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) if shelf.is_some() => match there(to, other) {
+            Err(Errno::NOENT) => renameat(dir, name, to, other),
+            _ => Err(Errno::EXIST),
         },
         moved => moved,
     };
@@ -266,7 +273,8 @@ fn relocate(dir: BorrowedFd<'_>, name: &OsStr, to: BorrowedFd<'_>, other: &str) 
     let done =
         |e| there(to, other).is_ok() || e != Errno::NOENT && matches!(there(dir, name), Err(Errno::NOENT));
     match moved {
-        Err(e) if e != Errno::EXIST && done(e) => Ok(()),
+        Err(Errno::EXIST | Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => moved,
+        Err(e) if done(e) => Ok(()),
         moved => moved,
     }
 }
@@ -310,7 +318,12 @@ struct Made {
     list: PathBuf,
     /// None if something wrong is in it that cannot be taken back.
     lines: Option<File>,
+    /// The number that was given last. None is given twice, because a name can be there without ader knowing it.
+    last: usize,
+    /// How many names were moved.
     count: usize,
+    /// Whether nobody knows if a name that is in the list was moved.
+    unsure: bool,
 }
 
 fn about(shelf: &str) -> String {
@@ -352,20 +365,26 @@ impl Shelf {
         let made = self.made.take().unwrap_or_else(|| self.make(now()));
         let made = self.made.insert(made).as_mut().map_err(|e| *e)?;
         let lines = made.lines.as_mut().ok_or(Errno::IO)?;
-        let number = (made.count + 1).to_string();
+        made.last += 1;
+        let number = made.last.to_string();
         // Written in one piece, and not every character on its own.
         let line = format!("{number}\t{}\n", escaped(was));
         let end = lines.metadata().map_err(|_| Errno::IO)?.len();
         // The line comes first: without room for it, the name must not move.
         let written = lines.write_all(line.as_bytes()).map_err(|_| Errno::IO);
-        if let Err(e) = written.and_then(|()| relocate(dir, name, made.dir.as_fd(), &number)) {
-            if lines.set_len(end).is_err() {
-                made.lines = None;
+        let moved = written.and_then(|()| relocate(dir, name, Some(made.dir.as_fd()), &number));
+        match moved {
+            Ok(()) => made.count += 1,
+            // Somebody was faster. Or a network file system moved it without knowing that, and then this line is all that
+            // says so.
+            Err(Errno::NOENT) => made.unsure = true,
+            Err(_) => {
+                if lines.set_len(end).is_err() {
+                    made.lines = None;
+                }
             }
-            return Err(e);
         }
-        made.count += 1;
-        Ok(made.list.clone())
+        moved.map(|()| made.list.clone())
     }
 
     fn make(&mut self, name: String) -> Result<Made> {
@@ -386,7 +405,7 @@ impl Shelf {
             let _ = unlinkat(&above, &name, AtFlags::REMOVEDIR);
         }
         let list = self.state.join("removed").join(list);
-        Ok(Made { name, above, dir, list, lines: Some(lines?), count: 0 })
+        Ok(Made { name, above, dir, list, lines: Some(lines?), last: 0, count: 0, unsure: false })
     }
 
     /// Makes the directory `name` in `dir` and opens it. If it is not to be `new`, it can be there already.
@@ -410,6 +429,8 @@ impl Shelf {
                 let _ = unlinkat(&made.above, format!("{}.txt", made.name), AtFlags::empty());
             } else {
                 let shelf = format!(".ader/removed/{}", made.name);
+                // As long as it can be listed.
+                let known = !made.unsure && count(&made.dir) == Ok(made.count);
                 if !shut(&made.dir) {
                     doubts.push(format!(
                         "`{shelf}` could not be closed: do not go into it, because Git runs commands from the settings of \
@@ -417,7 +438,8 @@ impl Shelf {
                     ));
                 }
                 // On a network there can be too little room without anybody having said so.
-                if made.count == 0 || !made.lines.is_some_and(|lines| lines.sync_all().is_ok()) {
+                let saved = made.lines.is_some_and(|lines| lines.sync_all().is_ok());
+                if !known || !saved {
                     doubts.push(format!(
                         "`{shelf}.txt` may lack something, or name something that is not there."
                     ));
@@ -512,6 +534,15 @@ fn path_flags() -> OFlags {
 
 fn list(dir: &OwnedFd) -> Result<Dir> {
     Dir::new(openat(dir, ".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?)
+}
+
+/// How many names are in `dir`.
+fn count(dir: &OwnedFd) -> Result<usize> {
+    let mut count = 0;
+    for entry in list(dir)? {
+        count += usize::from(!is_dots(entry?.file_name()));
+    }
+    Ok(count)
 }
 
 fn is_dots(name: &CStr) -> bool {

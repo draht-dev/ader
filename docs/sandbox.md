@@ -834,7 +834,7 @@ ader: warning: protected names appeared in the project while a program ran: `pac
 The directory is closed (mode 000). Git runs commands from the settings of a repository, for example
 `core.fsmonitor`, and many shell prompts run Git in every directory you enter. So do not go into it
 before you know what is there. The warning also says if closing it does not help, because you are root
-for example, or if ader could not save the whole list.
+for example, or if the list may be wrong, which can happen on a network drive.
 
 * **If one of them is yours, check it before you move it back.** The program could write in it and
   beside it. Read its `config` and `hooks` above all, and the hooks that `core.hooksPath` names. In

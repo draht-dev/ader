@@ -79,11 +79,16 @@ fn clean(root: &Path) -> Planted {
     clean_roots(root, &[root])
 }
 
+/// The number of each name in a list, and where it was.
+fn lines(list: &Path) -> Vec<(usize, String)> {
+    let text = fs::read_to_string(list).unwrap();
+    let lines = text.lines().filter_map(|line| line.split_once('\t'));
+    lines.map(|(number, was)| (number.parse().unwrap(), was.to_owned())).collect()
+}
+
 /// Where the names on the shelf were, in the order of their numbers.
 fn listed(planted: &Planted) -> Vec<String> {
-    let text = fs::read_to_string(planted.list.as_ref().unwrap()).unwrap();
-    let lines = text.lines().filter(|line| line.contains('\t')).enumerate();
-    lines.map(|(i, line)| line.strip_prefix(&format!("{}\t", i + 1)).unwrap().to_owned()).collect()
+    lines(planted.list.as_ref().unwrap()).into_iter().map(|(_, was)| was).collect()
 }
 
 fn mode(path: &Path) -> u32 {
@@ -500,6 +505,63 @@ fn a_shelf_that_turns_out_not_to_be_empty_is_closed() {
     assert_eq!(mode(&root.join(".ader/removed/now")), 0);
 }
 
+/// Such a file system can do so for one name of many. What it moved is there then, under a number that is taken.
+#[test]
+fn a_move_with_an_unknown_end_keeps_its_line_and_its_number() {
+    let (_dir, root) = project();
+    fs::write(root.join("HEAD"), "x").unwrap();
+    let dir = opened(&root);
+    let mut shelf = shelf(&root);
+    let mut take = |name: &str| shelf.take(dir.as_fd(), OsStr::new(name), Path::new(name));
+    assert_eq!(take("gone"), Err(Errno::NOENT));
+    let list = take("HEAD").unwrap();
+    assert_eq!(lines(&list), [(1, "gone".to_owned()), (2, "HEAD".to_owned())]);
+    assert_eq!(names(&list.with_extension("")), ["2"]);
+    let doubts = shelf.leave();
+    assert!(
+        doubts.last().is_some_and(|it| it.contains(".txt` may lack something, or name something")),
+        "{doubts:?}"
+    );
+}
+
+/// Otherwise nobody would hear of it.
+#[test]
+fn what_came_to_the_shelf_without_a_word_is_reported() {
+    for moved in [0, 1] {
+        let (_dir, root) = project();
+        for name in ["a/HEAD", "b/ader.toml", "c/gitdir"] {
+            fs::create_dir(root.join(name).parent().unwrap()).unwrap();
+            fs::write(root.join(name), name).unwrap();
+        }
+        let (at, mut seen) = (root.clone(), 0);
+        let step = move |name: &OsStr| {
+            let dir = match name.to_str() {
+                Some("HEAD") => "a",
+                Some("ader.toml") => "b",
+                Some("gitdir") => "c",
+                _ => return,
+            };
+            seen += 1;
+            let path = at.join(dir).join(name);
+            match seen {
+                1 if moved == 1 => {}
+                // It is on its way, but all that ader hears is that it is gone.
+                2 => {
+                    let made = fs::read_dir(at.join(".ader/removed")).unwrap().map(|e| e.unwrap().path());
+                    fs::rename(path, made.filter(|path| path.is_dir()).last().unwrap().join("9")).unwrap();
+                }
+                _ => fs::remove_file(path).unwrap(),
+            }
+        };
+        let planted = meanwhile(step, || clean(&root));
+        assert_eq!(planted.count, moved, "{planted:?}");
+        let said = planted.doubts.last().unwrap_or_else(|| panic!("{planted:?}"));
+        assert!(said.contains(".txt` may lack something, or name something"), "{said}");
+        // If there is nothing else to report, it has to be this.
+        assert_eq!(planted.incomplete.is_some(), moved == 0, "{planted:?}");
+    }
+}
+
 #[test]
 fn a_move_never_replaces_what_is_there() {
     let (_dir, root) = project();
@@ -507,7 +569,7 @@ fn a_move_never_replaces_what_is_there() {
         fs::write(root.join(name), name).unwrap();
     }
     let dir = opened(&root);
-    let to = |from: &str| relocate(dir.as_fd(), OsStr::new(from), dir.as_fd(), "to");
+    let to = |from: &str| relocate(dir.as_fd(), OsStr::new(from), None, "to");
     assert_eq!(to("from"), Err(Errno::EXIST));
     assert_eq!(["from", "to"].map(|name| fs::read_to_string(root.join(name)).unwrap()), ["from", "to"]);
     // What a network file system leaves that did it and lost the answer.
@@ -543,6 +605,7 @@ fn the_user_is_told_what_is_wrong_with_the_shelf() {
     let doubts = |spoil: &dyn Fn(&mut Made)| {
         let mut shelf = shelf(&root);
         let mut made = shelf.make(format!("{:?}", std::time::Instant::now())).unwrap();
+        mkdirat(&made.dir, "1", Mode::RWXU).unwrap();
         made.count = 1;
         spoil(&mut made);
         shelf.made = Some(Ok(made));
@@ -551,12 +614,14 @@ fn the_user_is_told_what_is_wrong_with_the_shelf() {
     // For root a closed directory is open.
     assert_eq!(doubts(&|_| {}).len(), usize::from(geteuid().is_root()));
     // Nobody can change the mode of this one, not even root.
-    let [open] = &doubts(&|made| made.dir = opened(Path::new("/proc/self/fd")))[..] else { panic!() };
+    let [open, ..] = &doubts(&|made| made.dir = opened(Path::new("/proc/self/fd")))[..] else { panic!() };
     assert!(open.contains("could not be closed: do not go into it"), "{open}");
     for lines in [None, Some("/dev/null")] {
         let doubts = doubts(&|made| made.lines = lines.map(|file| File::open(file).unwrap()));
         assert!(doubts.last().unwrap().contains(".txt` may lack something"), "{doubts:?}");
     }
+    let doubts = doubts(&|made| mkdirat(&made.dir, "2", Mode::RWXU).unwrap());
+    assert!(doubts.last().is_some_and(|it| it.contains(".txt` may lack something")), "{doubts:?}");
 }
 
 /// It goes with the call anyway, and it can be what fills the disk.
