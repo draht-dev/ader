@@ -23,6 +23,7 @@ use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::ops::Bound;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use ader_hooks::{open_regular, Violation, ViolationKind};
@@ -48,7 +49,7 @@ pub struct GitPaths {
     /// link leads to it from where Git takes a file.
     pub crossed: BTreeSet<PathBuf>,
     /// What stopped parsing. Partial results must never authorize a change.
-    pub incomplete: Option<&'static str>,
+    pub incomplete: Option<String>,
 }
 
 impl GitPaths {
@@ -56,7 +57,7 @@ impl GitPaths {
         self.dirs.extend(other.dirs);
         self.files.extend(other.files);
         self.crossed.extend(other.crossed);
-        self.incomplete = self.incomplete.or(other.incomplete);
+        self.incomplete = self.incomplete.take().or(other.incomplete);
     }
 
     /// Whether a write, removal or rename at `path` touches one of them: the path itself, what
@@ -126,6 +127,43 @@ pub(crate) fn refused(why: &str) -> Violation {
     }
 }
 
+/// What a program can have closed, if `e` says that this user may not use `path`: Landlock does not keep it from
+/// changing the mode of what belongs to them. Git cannot use it now, but the program can open it again.
+pub(crate) fn closed_to_owner(e: &io::Error, path: &Path) -> Option<PathBuf> {
+    // The error for a mode. macOS has another one (`EPERM`) for what its privacy settings keep from ader.
+    let denied = |e: &io::Error| e.raw_os_error() == Some(rustix::io::Errno::ACCESS.raw_os_error());
+    if !denied(e) {
+        return None;
+    }
+    for at in path.ancestors() {
+        match fs::symlink_metadata(at) {
+            Ok(meta) => return (meta.uid() == rustix::process::geteuid().as_raw()).then(|| at.to_owned()),
+            // Nothing can be looked at below a closed directory.
+            Err(e) if denied(&e) => {}
+            // Somebody has removed it in the meantime.
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+pub(crate) fn how_to_open(sb: &Sandbox, path: &Path) -> String {
+    format!("{} is closed to its owner, try `chmod u+rwX`", sb.display(path))
+}
+
+/// Whether its owner still cannot look at what is in `dir` or list it.
+pub(crate) fn is_closed(dir: &Path) -> bool {
+    let closed = |looked: io::Result<()>| looked.is_err_and(|e| closed_to_owner(&e, dir).is_some());
+    closed(fs::symlink_metadata(dir.join(".git")).map(drop))
+        || closed(fs::read_dir(dir).and_then(|mut entries| entries.try_for_each(|entry| entry.map(drop))))
+}
+
+/// Whether there is a `.git` in `dir`, or a program can have closed the way to it.
+fn has_git(dir: &Path) -> bool {
+    let dot_git = dir.join(".git");
+    fs::symlink_metadata(&dot_git).map_or_else(|e| closed_to_owner(&e, &dot_git).is_some(), |_| true)
+}
+
 /// Read the known repositories and also check the ancestors of the actual targets. A user
 /// can have added a repository there since the search, or the search may have hit its limit.
 pub fn indexed(
@@ -167,7 +205,7 @@ pub fn indexed(
                     .into(),
             });
         }
-        if let Some(why) = paths.incomplete {
+        if let Some(why) = &paths.incomplete {
             return Err(refused(why));
         }
         if !paths.is_empty() {
@@ -189,7 +227,7 @@ fn global_settings(sb: &Sandbox, env: &dyn Fn(&str) -> Option<OsString>) -> Sett
 pub fn repository(sb: &Sandbox, dir: &Path) -> GitPaths {
     let env = |name: &str| std::env::var_os(name);
     let mut found = GitPaths::default();
-    if fs::symlink_metadata(dir.join(".git")).is_ok() {
+    if has_git(dir) {
         repo_paths(sb, dir, &global_settings(sb, &env), &env, &mut found, None);
     }
     found
@@ -221,7 +259,7 @@ struct Settings<'a> {
     hooks: Vec<String>,
     files: BTreeSet<PathBuf>,
     crossed: BTreeSet<PathBuf>,
-    incomplete: Option<&'static str>,
+    incomplete: Option<String>,
 }
 
 /// A symlink in an allowlist can resolve to a write root outside the project. Its hooks may
@@ -245,7 +283,7 @@ fn repo_paths(
     let mut local = Settings { moved, ..Settings::default() };
     let git_dir = match fs::metadata(&dot_git) {
         Ok(meta) if meta.is_dir() => local.lookup(sb, repo, Path::new(".git")),
-        Err(_) if repo != sb.root() && fs::symlink_metadata(&dot_git).is_err() => return false,
+        Err(_) if repo != sb.root() && !has_git(repo) => return false,
         // Also a link that leads nowhere yet.
         _ => local
             .read_text(sb, &dot_git)
@@ -293,7 +331,7 @@ fn repo_paths(
             found.dirs.insert(dir);
         }
     }
-    found.incomplete = found.incomplete.or(global.incomplete).or(local.incomplete);
+    found.incomplete = found.incomplete.take().or_else(|| global.incomplete.clone()).or(local.incomplete);
     found.files.extend(local.files);
     // Nothing can take the place of one that holds the repository, because of the `.git` in it, or of one
     // that is in a `.git` itself.
@@ -350,7 +388,13 @@ impl Settings<'_> {
     fn lookup(&mut self, sb: &Sandbox, base: &Path, path: &Path) -> Option<PathBuf> {
         let (mut links, mut crossed) = (Vec::new(), Vec::new());
         let before = sb.root().join(base).join(path);
-        let target = git_lookup(&before, None, &mut links, &mut crossed).ok();
+        let target = match git_lookup(&before, None, &mut links, &mut crossed) {
+            Ok(target) => Some(target),
+            Err((entry, e)) => {
+                self.denied(sb, &e, &entry);
+                None
+            }
+        };
         self.crossed.extend(crossed);
         self.files.extend(links.into_iter().filter(|p| relevant(sb, p)));
         if let Some(m) = self.moved {
@@ -371,16 +415,27 @@ impl Settings<'_> {
     /// tool, for one, runs a `pre-commit.legacy`.
     fn follow_hooks(&mut self, sb: &Sandbox, dir: &Path) {
         let entries = fs::read_dir(dir).and_then(|entries| entries.collect::<io::Result<Vec<_>>>());
-        // Git finds a hook by its name. For that it only has to get into the directory.
-        if entries.is_err() && fs::metadata(dir.join(".")).is_ok() {
-            self.incomplete = Some("cannot list a Git hooks directory");
+        if let Err(e) = &entries {
+            // Git finds a hook by its name. For that it only has to get into the directory.
+            if fs::metadata(dir.join(".")).is_ok() {
+                self.incomplete = Some(format!("cannot list the Git hooks directory {}", sb.display(dir)));
+            }
+            self.denied(sb, e, dir);
         }
         for entry in entries.into_iter().flatten() {
-            if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+            if !entry.file_type().is_ok_and(|kind| !kind.is_symlink()) {
                 if let Some(target) = self.lookup(sb, dir, Path::new(&entry.file_name())) {
                     self.keep(sb, target);
                 }
             }
+        }
+    }
+
+    /// What this user may not use does not count, as Git cannot use it either. But a program must not be able
+    /// to bring that about.
+    fn denied(&mut self, sb: &Sandbox, e: &io::Error, path: &Path) {
+        if let Some(closed) = closed_to_owner(e, path) {
+            self.incomplete = Some(how_to_open(sb, &closed));
         }
     }
 
@@ -410,21 +465,23 @@ impl Settings<'_> {
                     io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::PermissionDenied
                 ) =>
             {
-                return None
+                self.denied(sb, &e, path);
+                return None;
             }
             Err(_) if fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) => return None,
             Err(_) => {
-                self.incomplete = Some("cannot open a Git configuration file");
+                self.incomplete =
+                    Some(format!("cannot open the Git configuration file {}", sb.display(path)));
                 return None;
             }
         };
         let mut bytes = Vec::new();
         if file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes).is_err() {
-            self.incomplete = Some("cannot read a Git configuration file");
+            self.incomplete = Some(format!("cannot read the Git configuration file {}", sb.display(path)));
             return None;
         }
         if bytes.len() as u64 > MAX_CONFIG_BYTES {
-            self.incomplete = Some("Git configuration file exceeds 16 MiB");
+            self.incomplete = Some(format!("the Git configuration file {} exceeds 16 MiB", sb.display(path)));
             return None;
         }
         Some(String::from_utf8_lossy(&bytes).into_owned())
@@ -648,28 +705,88 @@ mod tests {
         );
     }
 
-    /// Git finds a hook by its name, so it need not list them.
+    /// Git cannot use it either. But Landlock does not keep a program from closing it, planting a hook in the
+    /// next call and opening it again.
     #[test]
-    fn hooks_that_cannot_be_listed_stop_the_search() {
-        use std::os::unix::fs::PermissionsExt;
+    fn what_is_closed_to_its_owner_stops_the_search() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
         if rustix::process::geteuid().is_root() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
         let sb = sandbox(dir.path());
-        for folder in [".git/hooks", "tools/hooks"] {
-            fs::create_dir_all(sb.root().join(folder)).unwrap();
+        let root = sb.root();
+        for folder in [".git/hooks", "tools/hooks", "closed", "src/.git", "home"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
         }
-        fs::write(sb.root().join(".git/config"), "[core]\n hooksPath = tools/hooks\n").unwrap();
-        for folder in [".git/hooks", "tools/hooks"] {
-            // Nobody gets into the last one, Git neither.
-            for (mode, stops) in [(0o300, true), (0o700, false), (0o000, false)] {
-                fs::set_permissions(sb.root().join(folder), fs::Permissions::from_mode(mode)).unwrap();
-                let found = collect_for(&sb, &sb.root().join("src/file"), &no_env);
-                assert_eq!(found.incomplete.is_some(), stops, "{folder} {mode:o}");
-            }
-            fs::set_permissions(sb.root().join(folder), fs::Permissions::from_mode(0o700)).unwrap();
+        let settings = "[core]\n hooksPath = tools/hooks\n[include]\n path = ../more\n";
+        for (file, text) in
+            [(".git/config", settings), ("more", ""), ("src/.git/config", ""), ("home/.gitconfig", "")]
+        {
+            fs::write(root.join(file), text).unwrap();
         }
+        let env = |name: &str| (name == "HOME").then(|| root.join("home").into());
+        symlink("../../closed/check", root.join(".git/hooks/pre-commit")).unwrap();
+        let why = || collect_for(&sb, &root.join("src/file"), &env).incomplete;
+        assert_eq!(why(), None);
+        for (path, mode) in [
+            (".git", 0o000),
+            // Its names can be read, but nobody gets into it.
+            (".git", 0o600),
+            (".git/config", 0o200),
+            ("more", 0o000),
+            (".git/hooks", 0o000),
+            // Git finds a hook by its name, so it need not list them.
+            (".git/hooks", 0o300),
+            (".git/hooks", 0o600),
+            ("tools", 0o000),
+            ("tools/hooks", 0o000),
+            ("tools/hooks", 0o300),
+            ("closed", 0o600),
+            ("src", 0o600),
+            ("src/.git", 0o000),
+            ("src/.git/config", 0o000),
+            ("home", 0o600),
+            ("home/.gitconfig", 0o000),
+        ] {
+            let at = root.join(path);
+            let before = fs::metadata(&at).unwrap().permissions();
+            fs::set_permissions(&at, fs::Permissions::from_mode(mode)).unwrap();
+            let why = why();
+            fs::set_permissions(&at, before).unwrap();
+            let expected = format!("{path} is closed to its owner, try `chmod u+rwX`");
+            assert_eq!(why, Some(expected), "{path} {mode:o}");
+        }
+    }
+
+    #[test]
+    fn only_what_is_there_and_lacks_a_mode_is_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path();
+        let (denied, elsewhere) = (rustix::io::Errno::ACCESS.into(), rustix::io::Errno::PERM.into());
+        assert_eq!(closed_to_owner(&denied, here), Some(here.to_owned()));
+        // Somebody has cleaned up in the meantime. The directory it was in is open.
+        assert_eq!(closed_to_owner(&denied, &here.join("gone")), None);
+        // The privacy settings of macOS, for one. No program can bring it about.
+        assert_eq!(closed_to_owner(&elsewhere, here), None);
+    }
+
+    /// No program can open it, because it belongs to root.
+    #[test]
+    fn what_somebody_else_has_closed_is_passed_over() {
+        let denied = |e: io::Error| e.kind() == io::ErrorKind::PermissionDenied;
+        if !fs::File::open("/etc/shadow").is_err_and(denied) || !fs::metadata("/root/x").is_err_and(denied) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let sb = sandbox(dir.path());
+        fs::create_dir_all(sb.root().join(".git/hooks")).unwrap();
+        let settings = "[core]\n hooksPath = /root/hooks\n[include]\n path = /etc/shadow\n";
+        fs::write(sb.root().join(".git/config"), settings).unwrap();
+        std::os::unix::fs::symlink("/root/check", sb.root().join(".git/hooks/pre-commit")).unwrap();
+        assert_eq!(collect_for(&sb, &sb.root().join("src/file"), &no_env).incomplete, None);
+        // A repository that nobody can use has no hooks, not even those that the global configuration names.
+        assert!(!has_git(Path::new("/root")));
     }
 
     /// Whoever manages dotfiles has a link there. What it includes is looked up beside the link.

@@ -407,27 +407,32 @@ impl<'a> Policy<'a> {
             || covers(self.protected, path)
             || self.crossed.contains(path)
             || first_below(self.crossed, path).is_some()
-            || self.git_paths(path).touches(path)
         {
             return Ok(Some("protected".into()));
+        }
+        let git = self.git_paths(path);
+        if git.touches(path) {
+            return Ok(Some(git.incomplete.clone().unwrap_or_else(|| "protected".into())));
         }
         if change.inside {
             return Ok(None);
         }
         // Whatever the change removes of an existing directory goes with it: removal, a new
-        // opaque directory, a file or link in its place. Everything in it must be unprotected.
-        let live_dir = fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
-        let destroys = match change.kind {
-            Kind::Whiteout | Kind::File | Kind::Symlink(_) => true,
-            Kind::Dir => change.replaces,
-            Kind::Mode(_) => false,
-        };
-        if destroys && live_dir {
-            if let Some(inner) = first_below(self.protected, path) {
-                return Ok(Some(format!("it would remove the protected {}", self.sb.display(inner))));
-            }
-            if let Some(inner) = self.protected_inside(path)? {
-                return Ok(Some(format!("it would remove the protected {}", self.sb.display(&inner))));
+        // opaque directory, a file or link in its place. And the next search would not find what
+        // is in one that its owner may no longer list or enter. Everything in it must be unprotected.
+        let live = fs::symlink_metadata(path).ok().filter(fs::Metadata::is_dir);
+        let verb = live.and_then(|live| match change.kind {
+            Kind::Whiteout | Kind::File | Kind::Symlink(_) => Some("remove"),
+            Kind::Dir => change.replaces.then_some("remove"),
+            Kind::Mode(mode) => (live.mode() & !mode & 0o500 != 0).then_some("hide"),
+        });
+        if let Some(verb) = verb {
+            let inner = match first_below(self.protected, path) {
+                Some(inner) => Some(inner.to_owned()),
+                None => self.protected_inside(path)?,
+            };
+            if let Some(inner) = inner {
+                return Ok(Some(format!("it would {verb} the protected {}", self.sb.display(&inner))));
             }
         }
         // The parents must be the project's own directories, not links that lead elsewhere.
@@ -1537,6 +1542,58 @@ mod tests {
             let why = policy.refuse(&removal(path.clone())).unwrap();
             assert_eq!(why.as_deref(), protected.then_some("protected"), "{}", path.display());
         }
+    }
+
+    /// Before the next call nobody would find it.
+    #[test]
+    fn a_directory_with_something_protected_in_it_stays_open_to_its_owner() {
+        let p = project();
+        put(&p.root.join("libs/theirs/.git"), "gitdir: ../../.git/modules/theirs\n");
+        for dir in ["build", "other"] {
+            fs::create_dir(p.root.join(dir)).unwrap();
+        }
+        // Nobody gets into this one as it is.
+        let shut = p.root.join("shut");
+        put(&shut.join("x"), "");
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o400)).unwrap();
+        let allow = Allow { read: vec![".".into()], write: vec![".".into()], exec: vec![], net: vec![] };
+        let sb = Sandbox::new(&p.root, &allow).unwrap();
+        // The walk before the call can have stopped too early to know the submodule. The hooks are not there yet.
+        let (protected, none) = ([p.root.join("build/hooks")].into(), BTreeSet::new());
+        let policy = Policy::new(&sb, sb.write_roots(), &protected, &none, &alive);
+        for (path, mode, hidden) in [
+            ("libs", 0o000, Some("libs/theirs/.git")),
+            ("libs", 0o600, Some("libs/theirs/.git")),
+            ("libs", 0o300, Some("libs/theirs/.git")),
+            ("libs", 0o500, None),
+            ("libs", 0o2775, None),
+            ("build", 0o600, Some("build/hooks")),
+            ("other", 0o600, None),
+            ("shut", 0o600, None),
+        ] {
+            let change = Change { kind: Kind::Mode(mode), ..removal(p.root.join(path)) };
+            let expected = hidden.map(|inner| format!("it would hide the protected {inner}"));
+            assert_eq!(policy.refuse(&change).unwrap(), expected, "{path} {mode:o}");
+        }
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// Nobody sees whether there is a repository in it. The program can have opened it in its own view.
+    #[test]
+    fn a_change_in_a_directory_that_is_closed_to_its_owner_is_refused_with_the_reason() {
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let p = project();
+        put(&p.root.join("closed/x"), "");
+        let allow = Allow { read: vec![".".into()], write: vec![".".into()], exec: vec![], net: vec![] };
+        let sb = Sandbox::new(&p.root, &allow).unwrap();
+        let none = BTreeSet::new();
+        let policy = Policy::new(&sb, sb.write_roots(), &none, &none, &alive);
+        fs::set_permissions(p.root.join("closed"), fs::Permissions::from_mode(0o600)).unwrap();
+        let why = policy.refuse(&removal(p.root.join("closed/x"))).unwrap();
+        fs::set_permissions(p.root.join("closed"), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(why.as_ref().is_some_and(|why| why.starts_with("closed is closed to its owner")), "{why:?}");
     }
 
     #[test]

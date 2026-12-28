@@ -430,13 +430,19 @@ pub(crate) fn git_lookup(
     moved: Option<Relocation<'_>>,
     links: &mut Vec<PathBuf>,
     crossed: &mut Vec<PathBuf>,
-) -> io::Result<PathBuf> {
-    walk_links(path, moved, false, |entry, met| match met {
-        Met::Link => links.push(entry.to_owned()),
-        Met::Left => crossed.push(entry.to_owned()),
-        Met::Other => {}
+) -> Result<PathBuf, (PathBuf, io::Error)> {
+    let mut last = PathBuf::new();
+    walk_links(path, moved, false, |entry, met| {
+        // An absolute path takes the place of the one before.
+        last.push(entry);
+        match met {
+            Met::Link => links.push(entry.to_owned()),
+            Met::Left => crossed.push(entry.to_owned()),
+            Met::Other => {}
+        }
     })
     .map(|(resolved, _)| resolved)
+    .map_err(|e| (last, e))
 }
 
 /// What [`walk_links`] meets.

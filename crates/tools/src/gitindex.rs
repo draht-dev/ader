@@ -18,6 +18,8 @@ pub struct Index(Mutex<Option<Search>>);
 #[derive(Default)]
 struct Search {
     dirs: BTreeSet<PathBuf>,
+    /// A directory in the project or a write root that could not be searched, because it is closed to its owner.
+    closed: Option<PathBuf>,
     warning: Option<String>,
 }
 
@@ -27,7 +29,9 @@ impl Index {
     }
 
     pub fn ensure(&self, sb: &Sandbox, ctx: &CallContext<'_>, function: &str) -> Result<(), HostError> {
-        if sb.write_roots().is_empty() || self.lock().is_some() {
+        // What was closed can be open now, and nobody knows the repositories in it.
+        let done = |search: &Search| search.closed.as_deref().is_none_or(gitconfig::is_closed);
+        if sb.write_roots().is_empty() || self.lock().as_ref().is_some_and(done) {
             return Ok(());
         }
         let check = || match lock_refusal(ctx) {
@@ -42,6 +46,11 @@ impl Index {
 
     pub fn directories(&self) -> BTreeSet<PathBuf> {
         self.lock().as_ref().map(|s| s.dirs.clone()).unwrap_or_default()
+    }
+
+    /// A directory that a program can have closed, so that nobody sees the repositories in it.
+    pub fn closed(&self) -> Option<PathBuf> {
+        self.lock().as_ref()?.closed.clone()
     }
 
     pub fn renamed(&self, from: &Path, to: &Path) {
@@ -61,19 +70,37 @@ impl Index {
     }
 }
 
-// A concurrent build can remove entries. A denied lookup cannot yield a usable repository
-// for this user, but a directory without list permission may still be searchable by name.
-fn available<T>(result: io::Result<T>) -> Result<Option<T>, HostError> {
-    use io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(e) if matches!(e.kind(), NotFound | NotADirectory | PermissionDenied) => Ok(None),
-        Err(_) => Err(gitconfig::refused("cannot examine a directory entry").into()),
+impl Search {
+    // A concurrent build can remove entries. What this user may not look into is passed over, and
+    // the first directory that a program can have closed is remembered. A directory without list
+    // permission may still be searchable by name.
+    fn available<T>(
+        &mut self,
+        sb: &Sandbox,
+        dir: &Path,
+        result: io::Result<T>,
+    ) -> Result<Option<T>, HostError> {
+        use io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory | PermissionDenied) => {
+                // In a home directory, for one, they are common.
+                let near = || {
+                    dir.starts_with(sb.root()) || sb.write_roots().iter().any(|root| dir.starts_with(root))
+                };
+                if self.closed.is_none() && near() {
+                    self.closed = gitconfig::closed_to_owner(&e, dir);
+                }
+                Ok(None)
+            }
+            Err(_) => Err(gitconfig::refused("cannot examine a directory entry").into()),
+        }
     }
 }
 
 fn search(sb: &Sandbox, check: impl Fn() -> Result<(), HostError>) -> Result<Search, HostError> {
     let mut found = Search::default();
+    let mut notices = Vec::new();
     let mut left = sb.index_limit;
     let mut roots = vec![sb.root()];
     roots.extend(sb.write_roots().iter().map(PathBuf::as_path));
@@ -86,41 +113,43 @@ fn search(sb: &Sandbox, check: impl Fn() -> Result<(), HostError>) -> Result<Sea
     let mut seeded = BTreeSet::new();
     // Start the project and every write root together, even deeply nested write roots.
     // Finish them breadth-first before spending any of the remaining budget on read roots.
-    for batch in [roots, reads] {
+    'all: for batch in [roots, reads] {
         let mut queue = VecDeque::new();
         for root in batch {
-            if seeded.insert(root) && available(fs::symlink_metadata(root))?.is_some_and(|m| m.is_dir()) {
+            if seeded.insert(root)
+                && found.available(sb, root, fs::symlink_metadata(root))?.is_some_and(|m| m.is_dir())
+            {
                 queue.push_back((root.to_owned(), root));
             }
         }
         while let Some((dir, root)) = queue.pop_front() {
             check()?;
-            let Some(entries) = available(fs::read_dir(&dir))? else {
-                if available(fs::symlink_metadata(dir.join(".git")))?.is_some() {
+            let Some(entries) = found.available(sb, &dir, fs::read_dir(&dir))? else {
+                if found.available(sb, &dir, fs::symlink_metadata(dir.join(".git")))?.is_some() {
                     found.dirs.insert(dir);
                 }
                 continue;
             };
             for entry in entries {
                 if left == 0 {
-                    found.warning = Some(format!(
+                    notices.push(format!(
                         "Git repository search reached {} entries. Search incomplete under {}. \
                          Hooks or includes of unvisited repositories may be writable.",
                         sb.index_limit,
                         root.display()
                     ));
-                    return Ok(found);
+                    break 'all;
                 }
                 left -= 1;
                 if left.is_multiple_of(128) {
                     check()?;
                 }
-                let Some(entry) = available(entry)? else { continue };
+                let Some(entry) = found.available(sb, &dir, entry)? else { continue };
                 let name = entry.file_name();
                 if name.eq_ignore_ascii_case(".git") {
                     found.dirs.insert(dir.clone());
                 } else if !name.eq_ignore_ascii_case(".ader")
-                    && available(entry.file_type())?.is_some_and(|t| t.is_dir())
+                    && found.available(sb, &dir, entry.file_type())?.is_some_and(|t| t.is_dir())
                 {
                     let path = entry.path();
                     if !seeded.contains(path.as_path()) {
@@ -130,5 +159,13 @@ fn search(sb: &Sandbox, check: impl Fn() -> Result<(), HostError>) -> Result<Sea
             }
         }
     }
+    if let Some(dir) = &found.closed {
+        notices.push(format!(
+            "Git repository search could not look into {}, which is closed to its owner. \
+             Hooks or includes of repositories in it may be writable.",
+            dir.display()
+        ));
+    }
+    found.warning = (!notices.is_empty()).then(|| notices.join(" "));
     Ok(found)
 }
