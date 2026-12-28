@@ -8,9 +8,10 @@
 //! create it there.
 //!
 //! What cannot be moved there keeps its place. A program can bring that about, it only has to fill the disk. So nothing may
-//! be easier for it then: ader gives such a name another one and searches what is in it within the same limits as
-//! everything else, and closes what it does not search or cannot rename. Only a name that stands for something which stays
-//! is deleted then: a link, and one of several names of a file.
+//! be easier for it then. First ader deletes the program's own directory, which goes with the call anyway and can be what
+//! fills the disk. If that does not help, ader gives such a name another one and searches what is in it within the same
+//! limits as everything else, and closes what it does not search or cannot rename. Only a name that stands for something
+//! which stays is deleted then: a link, and one of several names of a file.
 //!
 //! ader keeps no list of the names that were there before. It could mislead: with two aders in one project, a program of
 //! one can put another directory in the place of one that held a repository.
@@ -47,10 +48,11 @@ use crate::stage::{short, without_middle};
 const NAMED: usize = 10;
 
 /// Takes the protected names out of what the program could write in. A directory that is [`too_deep`] goes as a whole:
-/// with one that was there before, the program would not have been started.
-pub fn remove_planted(sb: &Sandbox, given: &Native) -> Planted {
+/// with one that was there before, the program would not have been started. `scratch` is the program's own directory.
+pub fn remove_planted(sb: &Sandbox, given: &Native, scratch: &Path) -> Planted {
     let mut planted = Planted::default();
-    let mut shelf = Shelf { state: sb.root().join(".ader"), made: None, closed: Vec::new() };
+    let state = sb.root().join(".ader");
+    let mut shelf = Shelf { state, scratch: Some(scratch.to_owned()), made: None, closed: Vec::new() };
     for root in &given.roots {
         let mut closed = Vec::new();
         let dir = reach(root, &mut closed);
@@ -127,7 +129,7 @@ impl Search<'_> {
         let mut inner = None;
         let (gone, outcome) = match self.shelf.take(dir, name, was) {
             Ok(list) => {
-                self.planted.list.get_or_insert_with(|| list.to_owned());
+                self.planted.list.get_or_insert(list);
                 (true, "moved away".to_owned())
             }
             // From another file system, for example.
@@ -276,6 +278,8 @@ fn escaped(path: &Path) -> String {
 struct Shelf {
     /// The project's `.ader`.
     state: PathBuf,
+    /// The program's own directory, until ader deletes it.
+    scratch: Option<PathBuf>,
     made: Option<Result<Made>>,
     /// As in [`reach`].
     closed: Vec<(OwnedFd, u32)>,
@@ -310,7 +314,20 @@ fn about(shelf: &str) -> String {
 
 impl Shelf {
     /// Moves `name` from `dir` there and returns the path of the list. `was` is where it was.
-    fn take(&mut self, dir: BorrowedFd<'_>, name: &OsStr, was: &Path) -> Result<&Path> {
+    fn take(&mut self, dir: BorrowedFd<'_>, name: &OsStr, was: &Path) -> Result<PathBuf> {
+        let moved = self.put(dir, name, was);
+        if moved.is_ok() || there(dir, name).is_err() {
+            return moved;
+        }
+        let Some(scratch) = self.scratch.take() else { return moved };
+        // That can be what fills the disk. And a name in there would count as another one of a file (see [`disarm`]),
+        // although it goes with the call.
+        let _ = remove_tree(&scratch);
+        self.made.take_if(|made| made.is_err());
+        self.put(dir, name, was)
+    }
+
+    fn put(&mut self, dir: BorrowedFd<'_>, name: &OsStr, was: &Path) -> Result<PathBuf> {
         let now = || format!("{}-{}", now_rfc3339().replace(':', "-"), std::process::id());
         let made = self.made.take().unwrap_or_else(|| self.make(now()));
         let made = self.made.insert(made).as_mut().map_err(|e| *e)?;
@@ -328,7 +345,7 @@ impl Shelf {
             return Err(e);
         }
         made.count += 1;
-        Ok(&made.list)
+        Ok(made.list.clone())
     }
 
     fn make(&mut self, name: String) -> Result<Made> {

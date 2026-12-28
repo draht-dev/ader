@@ -67,7 +67,12 @@ fn clean_roots(root: &Path, roots: &[&Path]) -> Planted {
     let inside: Vec<PathBuf> = names(root).into_iter().map(|name| root.join(name)).collect();
     let (project, mut dirs): (Vec<&Path>, Vec<&Path>) = roots.iter().partition(|dir| **dir == root);
     dirs.extend(project.iter().flat_map(|_| &inside).map(PathBuf::as_path));
-    remove_planted(&sandbox(root, "."), &given(roots, &dirs))
+    remove_planted(&sandbox(root, "."), &given(roots, &dirs), &scratch(root))
+}
+
+/// The program's own directory. In most tests it is not there.
+fn scratch(root: &Path) -> PathBuf {
+    root.join(".ader/scratch")
 }
 
 fn clean(root: &Path) -> Planted {
@@ -146,7 +151,7 @@ fn a_closed_directory_above_the_project_does_not_keep_the_search_out() {
     let (sb, given) = (sandbox(&root, "src"), given(&[&src], &[&src]));
     set(&above.join("parent"), 0o000);
     set(&above, 0o600);
-    let planted = remove_planted(&sb, &given);
+    let planted = remove_planted(&sb, &given, &scratch(&root));
     assert_eq!(mode(&above), 0o600);
     set(&above, 0o700);
     assert_eq!(mode(&above.join("parent")), 0o000);
@@ -206,7 +211,7 @@ fn a_write_root_that_became_a_link_is_not_searched() {
     let (sb, given) = (sandbox(&root, "area/out"), given(&[&out], &[&out]));
     fs::remove_dir_all(root.join("area")).unwrap();
     symlink(&other, root.join("area")).unwrap();
-    let planted = remove_planted(&sb, &given);
+    let planted = remove_planted(&sb, &given, &scratch(&root));
     assert!(other.join("out/.git").exists());
     assert_eq!((planted.count, planted.incomplete), (0, None));
 }
@@ -282,7 +287,7 @@ fn what_is_new_where_the_program_could_not_write_stays() {
         fs::write(root.join(path), path).unwrap();
     }
     drop(nest(&root.join("shut"), "d", 300));
-    let planted = remove_planted(&sb, &given);
+    let planted = remove_planted(&sb, &given, &scratch(&root));
     for path in theirs {
         assert_eq!(fs::read_to_string(root.join(path)).unwrap(), path);
     }
@@ -306,7 +311,7 @@ fn the_configuration_of_ader_is_not_searched() {
     let changed = || fs::symlink_metadata(&closed).map(|meta| (meta.ctime(), meta.ctime_nsec())).unwrap();
     let before = changed();
     std::thread::sleep(std::time::Duration::from_millis(20));
-    let planted = remove_planted(&sb, &given(&[&root], &[]));
+    let planted = remove_planted(&sb, &given(&[&root], &[]), &scratch(&root));
     // The search would have opened and closed it.
     assert_eq!(changed(), before);
     assert_eq!((planted.count, planted.incomplete), (0, None));
@@ -439,7 +444,7 @@ fn what_cannot_be_moved_to_the_shelf_gets_another_name_in_its_place() {
 }
 
 fn shelf(root: &Path) -> Shelf {
-    Shelf { state: root.join(".ader"), made: None, closed: Vec::new() }
+    Shelf { state: root.join(".ader"), scratch: None, made: None, closed: Vec::new() }
 }
 
 fn opened(dir: &Path) -> OwnedFd {
@@ -554,6 +559,33 @@ fn the_user_is_told_what_is_wrong_with_the_shelf() {
     }
 }
 
+/// It goes with the call anyway, and it can be what fills the disk.
+#[test]
+fn the_programs_own_directory_goes_as_soon_as_a_name_cannot_be_moved() {
+    let (_dir, root) = project();
+    let own = TempDir::new().unwrap();
+    let scratch = own.path().join("scratch");
+    let clean = || remove_planted(&sandbox(&root, "."), &given(&[&root], &[&root.join("a")]), &scratch);
+    for name in [root.join("a/.git"), scratch.join("cache")] {
+        fs::create_dir_all(name).unwrap();
+    }
+    assert_eq!(listed(&clean()), ["a/.git"]);
+    assert!(scratch.exists(), "there was room");
+
+    fs::create_dir(root.join("a/.git")).unwrap();
+    let (state, away) = (root.join(".ader"), root.join("away"));
+    fs::rename(&state, &away).unwrap();
+    // Here there is room again when that is gone.
+    let step = move |name: &OsStr| {
+        if name == "cache" {
+            fs::rename(&away, &state).unwrap();
+        }
+    };
+    let planted = meanwhile(step, clean);
+    assert_eq!((listed(&planted), planted.in_place), (vec!["a/.git".to_owned()], false));
+    assert!(!scratch.exists());
+}
+
 /// Somebody has to delete it by hand then: no program under Landlock starts before.
 #[test]
 fn a_directory_that_no_search_reaches_is_closed_without_a_shelf() {
@@ -609,20 +641,23 @@ fn what_cannot_even_be_renamed_is_closed() {
         return;
     }
     let (_dir, root) = project();
-    for dir in ["a/.git/sub/.git", "b", "c/sub"] {
+    for dir in ["a/.git/sub/.git", "b", "c/sub", "d", ".ader/scratch"] {
         fs::create_dir_all(root.join(dir)).unwrap();
     }
     fs::write(root.join("b/.git"), "gitdir: ../elsewhere").unwrap();
+    // Its other name goes with the program's own directory, so this one must not be deleted.
+    fs::write(scratch(&root).join("new"), "ref: refs/heads/main").unwrap();
+    fs::hard_link(scratch(&root).join("new"), root.join("d/HEAD")).unwrap();
     fs::write(root.join("c/sub/HEAD"), "ref: refs/heads/main").unwrap();
     let at = root.clone();
     let step = move |name: &OsStr| {
         if protected_name(name) {
-            ["a", "b", "c/sub"].iter().for_each(|dir| set(&at.join(dir), 0o500));
+            ["a", "b", "c/sub", "d"].iter().for_each(|dir| set(&at.join(dir), 0o500));
         }
     };
     let mut planted = meanwhile(step, || clean(&root));
     planted.kept.sort();
-    let closed = ["a/.git", "b/.git", "c/sub/HEAD"].map(|name| root.join(name));
+    let closed = ["a/.git", "b/.git", "c/sub/HEAD", "d/HEAD"].map(|name| root.join(name));
     assert_eq!(
         planted.kept.iter().map(|(path, _)| path).collect::<Vec<_>>(),
         closed.iter().collect::<Vec<_>>()
@@ -631,7 +666,7 @@ fn what_cannot_even_be_renamed_is_closed() {
         assert!(how.starts_with("closed, because it cannot be moved: Permission denied"), "{how}");
         assert_eq!(mode(path), 0);
     }
-    assert_eq!((planted.count, planted.removed.len(), planted.list, planted.incomplete), (3, 0, None, None));
+    assert_eq!((planted.count, planted.removed.len(), planted.list, planted.incomplete), (4, 0, None, None));
     // Whoever opens it again has everything back.
     set(&closed[0], 0o700);
     assert!(closed[0].join("sub/.git").exists());

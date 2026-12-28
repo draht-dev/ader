@@ -594,7 +594,7 @@ impl SandboxRuntime {
         let fail = |what: &str, e: &dyn std::fmt::Display| {
             HostError::new(format!("exec: cannot prepare the sandbox ({what}: {e})"))
         };
-        let scratch = job.dir.join("scratch");
+        let scratch = job.scratch();
         DirBuilder::new().mode(0o700).create(&scratch).map_err(|e| fail("scratch directory", &e))?;
 
         let mut spec = Spec {
@@ -1088,9 +1088,15 @@ impl Job {
         }
     }
 
+    /// The program's own directory: its `HOME` and `TMPDIR`.
+    fn scratch(&self) -> PathBuf {
+        self.dir.join("scratch")
+    }
+
     /// Moves protected names away that are new.
     fn clean_up(&self, given: &Native) -> Result<(), HostError> {
-        let Some((notice, error)) = report(&self.sb, remove_planted(&self.sb, given)) else { return Ok(()) };
+        let planted = remove_planted(&self.sb, given, &self.scratch());
+        let Some((notice, error)) = report(&self.sb, planted) else { return Ok(()) };
         self.notices.lock().unwrap_or_else(PoisonError::into_inner).push(notice);
         Err(error)
     }
@@ -2065,7 +2071,8 @@ mod tests {
             let (writable, other): (Vec<_>, Vec<_>) = dirs.iter().partition(|d| can_write(d));
             let given = Native { roots, dirs: found.dirs.into_keys().collect() };
             // What was there before stays, although nobody wrote down what that was.
-            let planted = remove_planted(&sb, &given);
+            let clean = || remove_planted(&sb, &given, &root.join("nothing"));
+            let planted = clean();
             assert_eq!((planted.count, &planted.incomplete), (0, &None), "{seed}: {planted:?}");
             unchanged("nothing new", &planted);
 
@@ -2088,14 +2095,14 @@ mod tests {
             let [new, theirs] = new;
             planted_somewhere += new.len();
             left_somewhere += theirs.len();
-            let planted = remove_planted(&sb, &given);
+            let planted = clean();
             // What keeps its place is searched, too.
             let count = new.len() + if shelf { 0 } else { inside };
             assert_eq!((planted.count, &planted.incomplete), (count, &None), "{seed}: {planted:?}");
             assert!(new.iter().all(|path| fs::symlink_metadata(path).is_err()), "{seed}: {planted:?}");
             assert_eq!(planted.list.is_some(), shelf && count > 0, "{seed}: {planted:?}");
             if !shelf {
-                assert_eq!(remove_planted(&sb, &given).count, 0, "{seed}: what is left hinders nobody");
+                assert_eq!(clean().count, 0, "{seed}: what is left hinders nobody");
                 let mut left = Vec::new();
                 everything(&root, &mut left);
                 let renamed =
@@ -2184,6 +2191,47 @@ mod tests {
         );
     }
 
+    /// A call whose program can write in `dir`.
+    fn native(root: &Path, dir: &fs::Metadata) -> Job {
+        let job_dir = root.join("job");
+        fs::create_dir(&job_dir).unwrap();
+        Job {
+            lock: File::create(job_dir.join("lock")).unwrap(),
+            dir: job_dir,
+            command: None,
+            plan: Plan::Native(Native {
+                roots: vec![root.to_owned()],
+                dirs: [(dir.dev(), dir.ino())].into(),
+            }),
+            handoff: None,
+            running: false,
+            applied: false,
+            sb: Sandbox::new(root, &allow(&["."])).unwrap(),
+            commits: Commits::Off,
+            notices: Arc::default(),
+        }
+    }
+
+    /// It goes at the end of the call at the latest.
+    #[test]
+    fn what_the_program_keeps_for_itself_goes_first_if_a_name_cannot_be_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        let mut job = native(&root, &fs::metadata(root.join("src")).unwrap());
+        let mut clean = |shelf: bool| {
+            fs::create_dir_all(root.join("src/.git")).unwrap();
+            fs::create_dir_all(job.scratch().join("cache")).unwrap();
+            if shelf {
+                fs::create_dir(root.join(".ader")).unwrap();
+            }
+            assert!(job.finish(true, Some(0), b"", &|| Ok(())).is_err());
+            assert!(!root.join("src/.git").exists());
+            job.scratch().exists()
+        };
+        assert_eq!([false, true].map(&mut clean), [false, true]);
+    }
+
     /// Until then whatever is new is somebody else's.
     #[test]
     fn nothing_is_cleaned_up_after_a_program_that_was_never_started() {
@@ -2192,23 +2240,7 @@ mod tests {
         fs::create_dir_all(root.join("src/.git")).unwrap();
         let src = fs::metadata(root.join("src")).unwrap();
         for started in [false, true] {
-            let job_dir = root.join("job");
-            fs::create_dir(&job_dir).unwrap();
-            let mut job = Job {
-                lock: File::create(job_dir.join("lock")).unwrap(),
-                dir: job_dir,
-                command: None,
-                plan: Plan::Native(Native {
-                    roots: vec![root.clone()],
-                    dirs: [(src.dev(), src.ino())].into(),
-                }),
-                handoff: None,
-                running: false,
-                applied: false,
-                sb: Sandbox::new(&root, &allow(&["."])).unwrap(),
-                commits: Commits::Off,
-                notices: Arc::default(),
-            };
+            let mut job = native(&root, &src);
             let notices = job.notices.clone();
             if started {
                 job.command();

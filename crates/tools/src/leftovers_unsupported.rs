@@ -8,7 +8,7 @@ use std::path::Path;
 use crate::paths::Sandbox;
 use crate::sandbox::{Native, Planted};
 
-pub fn remove_planted(_sb: &Sandbox, _given: &Native) -> Planted {
+pub fn remove_planted(_sb: &Sandbox, _given: &Native, _scratch: &Path) -> Planted {
     Planted { incomplete: Some("this system has no Landlock".to_owned()), ..Planted::default() }
 }
 

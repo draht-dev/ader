@@ -851,11 +851,12 @@ for example, or if ader could not save the whole list.
   alone and does not mention it. One case it cannot see: if you, or a script of a second ader in the
   same project, move a directory there while the program is running, then what the program planted in
   it goes along and stays.
-* What cannot be moved there, from another file system for example or because the disk is full, gets
-  another name where it is (`ader-removed-git-<number>`), and so do the protected names in it. The list
-  does not have those, and the warning names only the first ten. `find <directory> -name 'ader-removed-*'`
-  finds them. Run it for every directory in `allow.write` that is outside the project, too. It does not
-  look into closed directories.
+* If a name cannot be moved there, ader first deletes what the program left in its `$TMPDIR`, which goes
+  with the call anyway, and tries again. Temporary files are often what fills a disk.
+* What still cannot be moved, from another file system for example, gets another name where it is
+  (`ader-removed-git-<number>`), and so do the protected names in it. The list does not have those, and the
+  warning names only the first ten. `find <directory> -name 'ader-removed-*'` finds them. Run it for every
+  directory in `allow.write` that is outside the project, too. It does not look into closed directories.
 * A directory that is nested too deep to be searched goes to `.ader/removed` as a whole. If it cannot be
   moved, ader closes it (mode 000) where it is.
 * On a full disk there can be too little room for another name as well. Then ader closes the protected
