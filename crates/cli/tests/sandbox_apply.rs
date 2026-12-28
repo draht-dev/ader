@@ -529,7 +529,7 @@ fn a_program_gets_only_what_ader_looked_at() {
     landlock_only(|| {
         let dir = TempDir::new().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        for name in ["job/scratch", "outside", "project/open", "project/other"] {
+        for name in ["job/scratch", "outside", "project/open", "project/other", "project/shut/in"] {
             fs::create_dir_all(root.join(name)).unwrap();
         }
         for name in ["outside/file", "project/file"] {
@@ -581,8 +581,20 @@ fn a_program_gets_only_what_ader_looked_at() {
             assert!(stderr.contains(&what), "{grant}: {stderr}");
         }
         // What is gone is no reason not to start.
-        let (code, written, _) = write("gone", "outside", "outside/new");
-        assert!(code != 125 && !written, "{code}");
+        for grant in ["gone", "file/gone"] {
+            let (code, written, stderr) = write(grant, "outside", "outside/new");
+            assert!(code != 125 && !written, "{grant}: {code} {stderr}");
+        }
+        // Anything else is: nobody would know why the program may not write there.
+        let shut = root.join("project/shut");
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+        let closed = fs::metadata(shut.join("in")).is_err();
+        let (code, written, stderr) = write("shut/in", "outside", "outside/new");
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o700)).unwrap();
+        if closed {
+            let what = format!("cannot open {}: Permission denied", shut.join("in").display());
+            assert!(code == 125 && !written && stderr.contains(&what), "{code} {stderr}");
+        }
     });
 }
 

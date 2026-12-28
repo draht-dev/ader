@@ -764,7 +764,8 @@ covers it minus the protected ones (`crates/tools/src/sandbox.rs`).
   follows no symlink then, and a directory has to be the one from the scan (device and inode). If
   somebody put another one there meanwhile, the program does not start and the call fails with
   "… was replaced while the program was being started. Run it again." A replaced file is no
-  problem, because many editors save that way.
+  problem, because many editors save that way. What is gone by then is left out. If ader cannot open
+  something for another reason, the program does not start either, and the error names the path.
 * **Mounted twice.** A Landlock right belongs to a directory and holds wherever that directory is
   mounted. If one is mounted in two places inside the write roots, and something in only one of
   them is protected, the call is refused (rule `sandbox`).

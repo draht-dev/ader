@@ -102,8 +102,10 @@ pub fn restrict(spec: &Spec) -> Result<ABI, String> {
         let fd = match openat2(CWD, &path, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS) {
             Ok(fd) => fd,
             Err(Errno::LOOP) => return Err(replaced()),
-            // As above.
-            Err(_) => continue,
+            // It is gone.
+            Err(Errno::NOENT | Errno::NOTDIR) => continue,
+            // Without the right the program would fail for no reason that anybody could see.
+            Err(e) => return Err(format!("cannot open {}: {e}", path.display())),
         };
         let stat = fstat(&fd).map_err(|e| format!("cannot examine {}: {e}", path.display()))?;
         #[allow(clippy::unnecessary_cast)]
