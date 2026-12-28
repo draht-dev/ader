@@ -43,8 +43,9 @@ pub struct GitPaths {
     pub dirs: BTreeSet<PathBuf>,
     /// Included files and each symbolic link on a lookup path (the link itself).
     pub files: BTreeSet<PathBuf>,
-    /// Directories that a lookup path enters and leaves again through `..`. What is in them is free, but
-    /// with something else in the place of one, the same path would lead elsewhere.
+    /// Directories that keep their place, while what is in them is free. A lookup path enters such a
+    /// one and leaves it again through `..`, so with something else there it would lead elsewhere. Or a
+    /// link leads to it from where Git takes a file.
     pub crossed: BTreeSet<PathBuf>,
     /// What stopped parsing. Partial results must never authorize a change.
     pub incomplete: Option<&'static str>,
@@ -244,14 +245,13 @@ fn repo_paths(
     let mut local = Settings { moved, ..Settings::default() };
     let git_dir = match fs::metadata(&dot_git) {
         Ok(meta) if meta.is_dir() => local.lookup(sb, repo, Path::new(".git")),
-        Ok(meta) if meta.is_file() => local
+        Err(_) if repo != sb.root() && fs::symlink_metadata(&dot_git).is_err() => return false,
+        // Also a link that leads nowhere yet.
+        _ => local
             .read_text(sb, &dot_git)
             .as_deref()
             .and_then(gitdir_line)
             .and_then(|line| local.resolve(sb, repo, &line, env)),
-        Ok(_) => None,
-        Err(_) if repo == sb.root() => None,
-        Err(_) => return false,
     };
     if let Some(dir) = git_dir {
         let common = local
@@ -280,7 +280,6 @@ fn repo_paths(
             found.dirs.insert(dir);
         }
     }
-    found.incomplete = found.incomplete.or(global.incomplete).or(local.incomplete);
     let hooks = std::mem::take(&mut local.hooks);
     for value in hooks.iter().chain(&global.hooks) {
         let Some(dir) = local.resolve(sb, repo, value, env) else { continue };
@@ -294,6 +293,7 @@ fn repo_paths(
             found.dirs.insert(dir);
         }
     }
+    found.incomplete = found.incomplete.or(global.incomplete).or(local.incomplete);
     found.files.extend(local.files);
     // Nothing can take the place of one that holds the repository, because of the `.git` in it, or of one
     // that is in a `.git` itself.
@@ -313,9 +313,7 @@ fn scan_config(sb: &Sandbox, config: &Path, env: &dyn Fn(&str) -> Option<OsStrin
         if let Some(text) = out.read_text(sb, &target) {
             out.hooks.extend(hooks_path_setting(&text));
         }
-        if relevant(sb, &target) {
-            out.files.insert(target);
-        }
+        out.keep(sb, target);
     }
 }
 
@@ -369,15 +367,29 @@ impl Settings<'_> {
         target
     }
 
-    /// Protects the files that the links in a hooks directory lead to, whatever their names are: the
-    /// `pre-commit` tool, for one, runs a `pre-commit.legacy`. Git runs no directory, so one that is
-    /// linked there stays free, like everything else that a hook uses.
+    /// Protects what the links in a hooks directory lead to, whatever their names are: the `pre-commit`
+    /// tool, for one, runs a `pre-commit.legacy`.
     fn follow_hooks(&mut self, sb: &Sandbox, dir: &Path) {
-        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-            if entry.file_type().is_ok_and(|kind| kind.is_symlink()) && !entry.path().is_dir() {
-                let target = self.lookup(sb, dir, Path::new(&entry.file_name()));
-                self.files.extend(target.filter(|target| relevant(sb, target)));
+        let entries = fs::read_dir(dir).and_then(|entries| entries.collect::<io::Result<Vec<_>>>());
+        // Git finds a hook by its name. For that it only has to get into the directory.
+        if entries.is_err() && fs::metadata(dir.join(".")).is_ok() {
+            self.incomplete = Some("cannot list a Git hooks directory");
+        }
+        for entry in entries.into_iter().flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+                if let Some(target) = self.lookup(sb, dir, Path::new(&entry.file_name())) {
+                    self.keep(sb, target);
+                }
             }
+        }
+    }
+
+    /// Protects what a link or a setting leads to where Git takes a file. A directory does nothing there,
+    /// so what is in it stays free. It only keeps its place, because Git would take a file that is there.
+    fn keep(&mut self, sb: &Sandbox, target: PathBuf) {
+        if relevant(sb, &target) {
+            let paths = if target.is_dir() { &mut self.crossed } else { &mut self.files };
+            paths.insert(target);
         }
     }
 
@@ -386,8 +398,8 @@ impl Settings<'_> {
     /// Refuse a partial read instead of treating it as the entire configuration.
     fn read_text(&mut self, sb: &Sandbox, path: &Path) -> Option<String> {
         let target = self.lookup(sb, path.parent()?, Path::new(path.file_name()?))?;
-        if target != path && relevant(sb, &target) {
-            self.files.insert(target.clone());
+        if target != path {
+            self.keep(sb, target.clone());
         }
         let path = &target;
         let file = match open_regular(OpenOptions::new().read(true), path) {
@@ -577,12 +589,15 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let sb = sandbox(dir.path());
             let root = sb.root();
-            for folder in [".git/hooks", ".husky/_", "tools/hooks", "tools/named", "tools/data", "real"] {
+            for folder in
+                [".git/hooks", ".husky/_", "tools/hooks", "tools/named", "tools/data", "real", "src"]
+            {
                 fs::create_dir_all(root.join(folder)).unwrap();
             }
             fs::write(root.join("tools/check"), "").unwrap();
             fs::write(root.join("tools/settings"), "[core]\n hooksPath = tools/named\n").unwrap();
             fs::write(root.join("tools/husky"), "[core]\n hooksPath = .husky/_\n").unwrap();
+            fs::write(root.join("tools/include"), "[include]\n path = ../tools/data\n").unwrap();
             for (at, to) in links {
                 let _ = fs::remove_dir_all(root.join(at));
                 symlink(to, root.join(at)).unwrap();
@@ -594,6 +609,7 @@ mod tests {
                 "tools/missing",
                 "tools/settings",
                 "tools/named/pre-commit",
+                "tools/data",
                 "tools/data/x",
                 "tools/way",
                 "real/config",
@@ -605,6 +621,8 @@ mod tests {
         };
         check(&[], &[]);
         check(&[(".git", "real")], &["real/config", "real/refs/heads/main"]);
+        check(&[(".git", "tools/missing")], &["tools/missing"]);
+        check(&[("src/.git", "../tools/missing")], &["tools/missing"]);
         check(&[(".git/config", "../tools/settings")], &["tools/settings", "tools/named/pre-commit"]);
         check(
             &[(".git/config", "../tools/settings"), ("tools/named/pre-commit", "../check")],
@@ -619,12 +637,39 @@ mod tests {
         check(&[(".git/hooks/pre-push", "../../tools/missing")], &["tools/missing"]);
         // The `pre-commit` tool keeps the hook that was there before under this name and runs it.
         check(&[(".git/hooks/pre-commit.legacy", "../../tools/check")], &["tools/check"]);
-        check(&[(".git/hooks/data", "../../tools/data")], &[]);
+        // Git would take a file in the place of a directory. What is in it is free.
+        check(&[(".git/hooks/data", "../../tools/data")], &["tools/data"]);
+        check(&[(".git/config", "../tools/data")], &["tools/data"]);
+        check(&[(".git/config", "../tools/include")], &["tools/data"]);
         // husky's own scripts are one level up.
         check(
             &[(".git/config", "../tools/husky"), (".husky/pre-commit", "../tools/check")],
             &["tools/check"],
         );
+    }
+
+    /// Git finds a hook by its name, so it need not list them.
+    #[test]
+    fn hooks_that_cannot_be_listed_stop_the_search() {
+        use std::os::unix::fs::PermissionsExt;
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let sb = sandbox(dir.path());
+        for folder in [".git/hooks", "tools/hooks"] {
+            fs::create_dir_all(sb.root().join(folder)).unwrap();
+        }
+        fs::write(sb.root().join(".git/config"), "[core]\n hooksPath = tools/hooks\n").unwrap();
+        for folder in [".git/hooks", "tools/hooks"] {
+            // Nobody gets into the last one, Git neither.
+            for (mode, stops) in [(0o300, true), (0o700, false), (0o000, false)] {
+                fs::set_permissions(sb.root().join(folder), fs::Permissions::from_mode(mode)).unwrap();
+                let found = collect_for(&sb, &sb.root().join("src/file"), &no_env);
+                assert_eq!(found.incomplete.is_some(), stops, "{folder} {mode:o}");
+            }
+            fs::set_permissions(sb.root().join(folder), fs::Permissions::from_mode(0o700)).unwrap();
+        }
     }
 
     /// Whoever manages dotfiles has a link there. What it includes is looked up beside the link.
