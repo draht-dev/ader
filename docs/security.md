@@ -132,6 +132,9 @@ Do not enable it for untrusted code. If only one MCP server needs it, take
 - ader reads the [Git configuration](sandbox.md#git-configuration) of repositories in the
   project and under the allowed roots. A repository elsewhere on the machine can still name
   a hooks directory inside a writable tree.
+- Do not let two aders work in the same directory, or in one inside the other. A
+  malicious program that one of them runs can make the other one read, write or remove
+  files [outside the project](sandbox.md#project-lock). A single ader is not affected.
 - Avoid simultaneous edits by other processes. The [project lock](tools.md#implementing-a-tool-provider)
   coordinates hosts using the same project root in one process. Across processes,
   ader checks [file changes](tools.md#file-changes) and tries to lock the destination

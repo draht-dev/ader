@@ -759,6 +759,14 @@ covers it minus the protected ones (`crates/tools/src/sandbox.rs`).
   bytes. If there is more, or a directory cannot be read, the call is **refused** with
   `Violation` rule `sandbox`; a subtree that was not examined is never granted. Hardly any
   project comes near the depth. One that does needs bubblewrap.
+* **A program gets only what the scan looked at.** The helper opens the granted paths a moment later. It
+  follows no symlink then, and a directory has to be the one from the scan (device and inode). If
+  somebody put another one there meanwhile, the program does not start and the call fails with
+  "… was replaced while the program was being started. Run it again." A replaced file is no
+  problem, because many editors save that way.
+* **Mounted twice.** A Landlock right belongs to a directory and holds wherever that directory is
+  mounted. If one is mounted in two places inside the write roots, and something in only one of
+  them is protected, the call is refused (rule `sandbox`).
 * **Hard links.** Landlock cannot tell a file from its other names, so a regular file inside
   a write root, or a file that is a write root by itself (`allow.write = ["a"]`), with more links than the scan finds inside the write roots (a link to a file
   outside them, or inside `.git`) would let a program change that other file. The native
@@ -821,7 +829,8 @@ ader: warning: protected names appeared in the project while a program ran: `pac
 
 The directory is closed (mode 000). Git runs commands from the settings of a repository, for example
 `core.fsmonitor`, and many shell prompts run Git in every directory you enter. So do not go into it
-before you know what is there.
+before you know what is there. The warning also says if ader could not close it, or could not save
+the whole list.
 
 * **If one of them is yours, check it before you move it back.** The program could write in it and
   beside it. Read its `config` and `hooks` above all, and the hooks that `core.hooksPath` names. In
@@ -840,7 +849,10 @@ before you know what is there.
   same project, move a directory there while the program is running, then what the program planted in
   it goes along and stays.
 * What cannot be moved there, from another file system for example, gets another name where it is
-  (`ader-removed-git-<number>`), and so do the protected names in it.
+  (`ader-removed-git-<number>`), and so do the protected names in it. The list does not have those, and
+  the warning names only the first ten. `find . -name 'ader-removed-*'` finds them all.
+* The case of the letters does not matter. A build that writes a file `out/head` gets the warning every
+  time, and each time the file ends up in `.ader/removed`.
 * ader never empties `.ader/removed`. When you need nothing from it any more, delete it:
   `chmod -R u+rwX .ader/removed && rm -r .ader/removed`. Do that also before you delete the project or
   its worktree, because `rm -r` and `git worktree remove` stop at the closed directory. A tool that
@@ -865,6 +877,11 @@ lower files, so staging cannot do this: such a config selects native under `auto
 for the rest, waiting is cancel- and deadline-aware), from the policy check to the end of the
 body, so a host-side edit cannot interleave with staging and its apply step. The lock is per
 `ToolHost` in one process; another ader process or the user's editor is not excluded.
+
+**Do not let two aders work in the same directory.** ader checks a path and uses it a moment later. In
+between, a program of the other ader can put a symlink in the place of a directory. So `tools.fs.*`
+can be led to read, write or remove outside the project, and the apply step of bubblewrap to write
+there (#98). Give each ader a worktree of its own that does not lie inside the other's directory.
 
 ## Known limits
 
