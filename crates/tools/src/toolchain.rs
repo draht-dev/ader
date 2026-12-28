@@ -53,6 +53,11 @@ pub struct Toolchains {
     path_dirs: Vec<PathBuf>,
 }
 
+/// A script can put a link in the place of a directory it may change, and a grant follows links.
+fn unmoved(dir: &&PathBuf) -> bool {
+    dir.canonicalize().map_or(true, |now| now == **dir)
+}
+
 /// The symbolic links on the way to `path`, and its end.
 fn way(path: &Path) -> Option<(Vec<PathBuf>, PathBuf)> {
     let mut links = Vec::new();
@@ -91,9 +96,12 @@ impl Toolchains {
 
     /// Everything programs may read besides the system files.
     pub fn read(&self, sb: &Sandbox) -> Vec<PathBuf> {
-        // A script can put a link in the place of a directory it may change, and a grant follows links.
-        let unmoved = |dir: &&PathBuf| dir.canonicalize().map_or(true, |now| now == **dir);
-        sb.read_roots().iter().chain(&self.path_dirs).chain(&self.read).filter(unmoved).cloned().collect()
+        sb.read_roots().iter().filter(unmoved).cloned().chain(self.programs()).collect()
+    }
+
+    /// The same without the project: where programs are, and what they need to start.
+    pub fn programs(&self) -> Vec<PathBuf> {
+        self.path_dirs.iter().chain(&self.read).filter(unmoved).cloned().collect()
     }
 
     pub(crate) fn shows(&self, sb: &Sandbox, path: &Path) -> bool {
@@ -102,18 +110,26 @@ impl Toolchains {
     }
 
     /// The first place on the way to `path` that programs cannot see, in words. Landlock asks only about
-    /// the end of the way; in bubblewrap's mount table a link has to be there, too.
-    fn hidden(&self, sb: &Sandbox, backend: Backend, path: &Path) -> Option<String> {
+    /// the end of the way; in bubblewrap's mount table a link has to be there, too. `also`: folders that this call
+    /// shows them besides.
+    pub(crate) fn hidden(
+        &self,
+        sb: &Sandbox,
+        backend: Backend,
+        path: &Path,
+        also: &[&Path],
+    ) -> Option<String> {
         let (links, end) = way(path)?;
+        let shown = |path: &Path| self.shows(sb, path) || also.iter().any(|dir| path.starts_with(dir));
         let missing = |link: &&PathBuf| {
             backend == Backend::Bwrap
-                && !self.shows(sb, link)
+                && !shown(link)
                 && !self.links.contains_key(*link)
                 && !SYSTEM_READ.iter().any(|dir| Path::new(dir).starts_with(link))
         };
         match links.iter().find(missing) {
             Some(link) => Some(format!("{} (a link on the way to {})", link.display(), end.display())),
-            None => (!self.shows(sb, &end)).then(|| end.display().to_string()),
+            None => (!shown(&end)).then(|| end.display().to_string()),
         }
     }
 
@@ -130,9 +146,9 @@ impl Toolchains {
                 dir.display()
             ));
         }
-        let hidden = self.hidden(sb, backend, program).or_else(|| {
+        let hidden = self.hidden(sb, backend, program, &[]).or_else(|| {
             let interpreter = interpreter(&real).filter(|path| path.is_absolute() && path.exists())?;
-            self.hidden(sb, backend, &interpreter)
+            self.hidden(sb, backend, &interpreter, &[])
         })?;
         Some(format!(
             "it needs {hidden}, which programs cannot see. Only the user can change this: list that, or the \

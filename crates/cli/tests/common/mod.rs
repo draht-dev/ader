@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+pub mod repo;
 pub mod task;
 
 use std::ffi::OsStr;
@@ -154,6 +155,10 @@ impl Fixture {
 pub fn host(dir: &Path, backend: SandboxBackend, tweak: impl FnOnce(&mut Config)) -> ToolHost {
     let mut config = Config::default();
     config.sandbox.backend = backend;
+    // A test that starts its own test program again, to see that everything holds with commits as well.
+    if std::env::var_os("ADER_TEST_COMMITS").is_some() {
+        config.sandbox.git = ader_config::GitAccess::Commit;
+    }
     config.allow.exec = vec!["sh".into()];
     tweak(&mut config);
     tool_host(dir, &config, Redactor::default(), None)

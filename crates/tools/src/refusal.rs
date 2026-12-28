@@ -11,12 +11,51 @@ const CREATION_WORDS: [&str; 6] = ["creat", "mkdir", "touch", "open", "writ", "r
 const GIT: &str =
     "`.git` is read-only for programs, so staging, committing and merging do not work here. Leave the \
                    changes in the working tree and say so.";
+const GIT_SETTINGS: &str =
+    "Programs can commit here, but the settings, hooks, remotes, packs and other worktrees of the repository are \
+                            read-only for them. Leave those as they are and say what is to be changed there.";
+/// Git writes a setting or the `.git` file of a submodule again, although nothing in it changes.
+const SUBMODULE_WORDS: [&str; 2] = ["could not set 'core.worktree'", "/.git' for writing"];
+const GIT_SUBMODULE: &str =
+    "`git submodule update` and `--recurse-submodules` do not work here. Switch or merge without that option first, then \
+                             use `git -C <submodule> checkout <commit>` with the commit that `git ls-files -s <submodule>` \
+                             names.";
+/// `git rm` says so of a submodule only, when the files in it are gone already.
+const GONE_WORDS: &str = "fatal: could not remove '";
+const GIT_GONE: &str =
+    "A program cannot remove a submodule, because the `.git` in it stays, but the files in it are gone now. `git -C \
+                        <submodule> checkout .` brings back those that Git tracks, not the ignored ones. Say that the user \
+                        should run `git rm <submodule>`.";
+/// What a program writes first when it stages or commits. In a repository it may commit to, this is never read-only.
+const LOCK_WORDS: &str = "index.lock'";
+const GIT_OTHER: &str =
+    "Programs can commit to the project's repository, but the one that this is about is read-only for them. Leave the \
+                         changes in its working tree and say so.";
+const GIT_AUTHOR: &str =
+    "Git does not know in whose name to commit. The user can say so with `git config --global user.name` and \
+                          `user.email` outside of ader. Tell the user, and do not make up an author.";
+/// What an overlay says of a folder that was there before the program, and any system of a move to another one.
+const MOVE_WORDS: &str = "cross-device link";
+const MOVE: &str =
+    "This cannot be moved in one step here. `mv` copies it instead, and tools.fs.rename moves files and \
+                    folders of the project.";
+const GIT_MOVE: &str =
+    "`git mv` cannot move a folder here. Use `mv <old> <new>` and then `git add -A <old> <new>`.";
 const REMOVE: &str = "Under the native sandbox a program cannot remove entries directly in a directory that holds a \
                       protected entry (the project root, a nested repository): remove them with tools.fs.remove.";
 const CREATE: &str = "The program was refused somewhere. Under the native sandbox a program cannot create, rename or \
                       remove entries directly in a directory that holds a protected entry (the project root, a \
                       nested repository): create the directory once with tools.fs.write (for example \
                       `target/.keep`) and run again, and remove entries with tools.fs.remove.";
+
+/// What a program may do in the project's repository.
+#[derive(Debug, Clone, Copy)]
+pub enum Git<'a> {
+    Read,
+    Commit,
+    /// Why it cannot commit although the user allows it.
+    NoCommit(&'a str),
+}
 
 /// How much is kept of one line. No further line is kept once all together have as much.
 const KEPT_BYTES: usize = 2048;
@@ -39,7 +78,8 @@ impl Refusals {
             self.line.extend_from_slice(&text[..room]);
             if whole.is_some() {
                 let line = std::mem::take(&mut self.line);
-                if self.lines.len() < KEPT_BYTES && denied(&String::from_utf8_lossy(&line).to_lowercase()) {
+                let text = String::from_utf8_lossy(&line).to_lowercase();
+                if self.lines.len() < KEPT_BYTES && (denied(&text) || text.contains(MOVE_WORDS)) {
                     self.lines.extend(line);
                     self.lines.push(b'\n');
                 }
@@ -53,6 +93,11 @@ impl Refusals {
     }
 }
 
+/// Why programs cannot commit although the user allows it.
+pub fn no_commit(why: &str) -> String {
+    format!("The user lets programs commit, but that is not possible here: {why}.")
+}
+
 /// Whether `line`, in lower case, says that a change was refused. git reports a `.git` it cannot read as "denied":
 /// `outer_repository` speaks of that.
 fn denied(line: &str) -> bool {
@@ -60,15 +105,45 @@ fn denied(line: &str) -> bool {
 }
 
 /// `native`: the program wrote in place, under Landlock.
-pub fn hint(native: bool, code: Option<i32>, stderr: &[u8]) -> Option<String> {
+pub fn hint(native: bool, git: Git<'_>, code: Option<i32>, stderr: &[u8]) -> Option<String> {
     if code == Some(0) {
         return None;
     }
     let text = String::from_utf8_lossy(stderr).to_lowercase();
+    let no_commit = match git {
+        Git::NoCommit(why) => format!("{GIT} {}", no_commit(why)),
+        _ => String::new(),
+    };
+    let in_submodule = SUBMODULE_WORDS.iter().any(|words| text.contains(words));
     let mut hints: Vec<&str> = Vec::new();
-    for line in text.lines().filter(|line| denied(line)) {
-        let hint = if line.split(|c: char| "/'\"`‘’ :".contains(c)).any(|part| part == ".git") {
-            GIT
+    for line in text.lines() {
+        let in_git = line.split(|c: char| "/'\"`‘’ :".contains(c)).any(|part| part == ".git");
+        // Git renames a new file over the old one, which cannot be replaced if it alone is read-only.
+        let kept = in_git && matches!(git, Git::Commit) && line.contains("device or resource busy");
+        let nameless = matches!(git, Git::Commit) && line.contains("identity unknown");
+        let moved = line.contains(MOVE_WORDS);
+        let gone = matches!(git, Git::Commit) && line.starts_with(GONE_WORDS);
+        if !denied(line) && !kept && !nameless && !moved && !gone {
+            continue;
+        }
+        let hint = if moved && line.starts_with("fatal: renaming ") {
+            GIT_MOVE
+        } else if moved {
+            MOVE
+        } else if nameless {
+            GIT_AUTHOR
+        } else if gone {
+            GIT_GONE
+        } else if in_git {
+            match git {
+                Git::Read => GIT,
+                // Only the owner of the files can help there: what the sandbox closes is a read-only file system.
+                Git::Commit if line.contains("permission denied") => continue,
+                Git::Commit if in_submodule => GIT_SUBMODULE,
+                Git::Commit if line.contains(LOCK_WORDS) => GIT_OTHER,
+                Git::Commit => GIT_SETTINGS,
+                Git::NoCommit(_) => &no_commit,
+            }
         } else if !native {
             continue;
         } else if is_removal(line) {
@@ -121,6 +196,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_folder_that_cannot_be_moved_can_be_copied() {
+        let hint = |git, text: &str| hint(false, git, Some(1), text.as_bytes());
+        let of_git = "fatal: renaming 'src/a' failed: Invalid cross-device link\n";
+        assert_eq!(hint(Git::Commit, of_git).as_deref(), Some(GIT_MOVE));
+        let of_node = "Error: EXDEV: cross-device link not permitted, rename 'src/a' -> 'src/b'\n";
+        assert_eq!(hint(Git::Read, of_node).as_deref(), Some(MOVE));
+    }
+
+    #[test]
+    fn what_stays_read_only_for_a_program_that_may_commit_is_named() {
+        let hint = |text: &str| hint(false, Git::Commit, Some(128), text.as_bytes());
+        for (text, expected) in [
+            ("error: could not lock config file .git/config: Read-only file system", GIT_SETTINGS),
+            ("error: could not write config file .git/config: Device or resource busy", GIT_SETTINGS),
+            ("fatal: Unable to create '/p/nested/.git/index.lock': Read-only file system", GIT_OTHER),
+            ("fatal: could not open '/p/lib/.git' for writing: Read-only file system", GIT_SUBMODULE),
+            ("fatal: could not remove 'lib'", GIT_GONE),
+        ] {
+            assert_eq!(hint(text).as_deref(), Some(expected), "{text}");
+        }
+        assert_eq!(hint("rm: could not remove 'lib'"), None);
+        assert_eq!(hint("fatal: Unable to create '/p/.git/index.lock': Permission denied"), None);
+    }
+
+    #[test]
     fn a_refusal_outlives_what_is_written_after_it_and_the_kept_text_stays_small() {
         let refused = b"EACCES: Permission denied, mkdir '/home/x'\n";
         let mut refusals = Refusals::default();
@@ -132,6 +232,9 @@ mod tests {
         assert_eq!(refusals.text(), refused);
         refusals.read(b"no line end: read-only file system");
         assert_eq!(refusals.text(), [&refused[..], b"no line end: read-only file system"].concat());
+        let mut moved = Refusals::default();
+        moved.read(b"Error: EXDEV: cross-device link not permitted, rename 'a' -> 'b'\nbye\n");
+        assert_eq!(hint(false, Git::Read, Some(1), &moved.text()).as_deref(), Some(MOVE));
 
         let mut long = Refusals::default();
         for _ in 0..1000 {

@@ -1,6 +1,6 @@
 //! `exec`: run an allowed program without a shell.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -194,13 +194,14 @@ pub fn budget<'m>(task: &'m Meter, req: &ExecReq) -> Result<Reservation<'m>, Hos
 /// itself, the leader of a process group.
 ///
 /// `proxy`: the caller takes the job's handoff and runs the proxy to the hosts of `allow.net`. Without it
-/// a sandboxed program has no network, whatever is listed there.
+/// a sandboxed program has no network, whatever is listed there. `git`: it may commit, if the user allows that.
 pub fn command_for(
     req: &ExecReq,
     sb: &Sandbox,
     sandbox: &SandboxRuntime,
     extra: &[(String, String)],
     proxy: bool,
+    git: bool,
 ) -> Result<(Command, Option<Job>), HostError> {
     let Some(available) = &req.confinement else {
         let mut command = match sandbox.starter() {
@@ -222,8 +223,15 @@ pub fn command_for(
         command.envs(listed.map(|(name, value)| (name, value)));
         return Ok((command, None));
     };
-    let run =
-        Run { program: &req.program, argv0: &req.cmd, args: &req.args, cwd: &req.cwd, env: extra, proxy };
+    let run = Run {
+        program: &req.program,
+        argv0: &req.cmd,
+        args: &req.args,
+        cwd: &req.cwd,
+        env: extra,
+        proxy,
+        git,
+    };
     let mut job = sandbox.prepare(sb, available, &run)?;
     Ok((job.command(), Some(job)))
 }
@@ -242,6 +250,8 @@ pub struct ExecEnv<'a> {
     pub record: &'a dyn Fn(Record),
     /// Set when the call may have changed the project.
     pub changed: &'a Cell<bool>,
+    /// More for the audit log.
+    pub noted: &'a RefCell<Map<String, Value>>,
 }
 
 /// Runs the program on this thread: one poll loop feeds stdin and drains both pipes. Only
@@ -263,7 +273,7 @@ pub fn body(
     if start >= deadline {
         return Err(HostError::new("exec: the script's time limit is already over"));
     }
-    let (mut command, mut job) = command_for(&req, env.sb, env.sandbox, &[], true)?;
+    let (mut command, mut job) = command_for(&req, env.sb, env.sandbox, &[], true, true)?;
     // Ends with the call, however that ends.
     let mut network =
         job.as_mut().and_then(|job| job.take_handoff()).map(|h| ExecNet::new(h, env.net, env.record));
@@ -402,6 +412,10 @@ pub fn body(
         env.changed.set(job.changed_project());
         outcome = finished?;
         timed_out |= outcome.timed_out;
+        if !outcome.refs.is_empty() {
+            let refs: Vec<_> = outcome.refs.iter().map(|moved| moved.masked(env.redactor)).collect();
+            env.noted.borrow_mut().insert("git_refs".into(), refs.into());
+        }
         if status.code() != Some(0) {
             let (output, toolchains) = ([&out.head[..], &err.head], &env.sandbox.toolchains);
             let mut hints: Vec<String> = outcome.hint.take().into_iter().collect();
@@ -410,7 +424,10 @@ pub fn body(
             hints.extend(ownership::hint(output).filter(|_| !native));
             if !timed_out {
                 hints.extend(toolchains.missing_cache(env.sb, &req.cmd, output));
-                hints.extend(outer_repository::hint(env.sb, toolchains, &err.head));
+                if let Some(hint) = outer_repository::hint(env.sb, toolchains, &err.head) {
+                    hints.push(hint);
+                    hints.extend(job.no_commit_hint());
+                }
             }
             outcome.hint = (!hints.is_empty()).then(|| hints.join(" "));
         }

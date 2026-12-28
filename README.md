@@ -119,19 +119,21 @@ its `ader.toml` and set your own limits in the global file (usually
 - [Linux sandbox](docs/sandbox.md) covers bubblewrap, Landlock and seccomp. On macOS
   the default sandbox refuses commands. File tools still work.
 
-**You commit the changes.** ader leaves edits in the working tree. You can keep editing
-while a task runs. ader's own file tools do not overwrite a [file that changed](docs/tools.md#file-changes)
-since the model last read it. With bubblewrap the changes of a command arrive when it ends.
-If [you changed the same files meanwhile](docs/sandbox.md#bwrap-staging), none of them is
+**You commit the changes**, unless you [let ader do it](docs/sandbox.md#commits-by-programs)
+with `git = "commit"` under `[sandbox]` in your global file. ader leaves edits in the working
+tree. You can keep editing while a task runs. ader's own file tools do not overwrite a
+[file that changed](docs/tools.md#file-changes) since the model last read it. With bubblewrap
+the changes of a command arrive when it ends. If
+[you changed the same files meanwhile](docs/sandbox.md#bwrap-staging), none of them is
 applied. With Landlock a command writes to the files directly, so a formatter can overwrite
 an edit.
 
 When you allow `git`, start ader at the repository root for history and diffs.
 In a [subfolder or linked worktree](docs/sandbox.md#git-in-subfolders-and-linked-worktrees)
 you may need to grant access to the main repository's `.git` directory.
-That exposes the whole history to sandboxed programs. They cannot stage, commit
-or merge because `.git` is read-only. Git hooks and included Git configuration
-files are also protected from changes.
+That exposes the whole history to sandboxed programs. By default they cannot stage,
+commit or merge, because `.git` is read-only. Git hooks and included Git configuration
+files are always protected from changes.
 
 ### Running commands on Linux
 

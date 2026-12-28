@@ -20,16 +20,18 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Once, OnceLock};
+use std::sync::{Arc, Once, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ader_config::SandboxBackend;
+use ader_config::{GitAccess, SandboxBackend};
 use ader_engine::HostError;
 use ader_hooks::{Violation, ViolationKind};
 use ader_sandbox::{Backend, Handoff, Net, Os, Overlay, Spec, PROXY_ADDR, STATUS_FILE, SUPERVISE};
 use rustix::fs::{flock, FlockOperation};
 
 use crate::bwrap_advice::BwrapAdvice;
+use crate::exec;
+use crate::git::{self, Halt};
 use crate::gitconfig::{self, GitPaths};
 use crate::net::Net as NetHosts;
 use crate::offline::no_retries;
@@ -37,6 +39,7 @@ use crate::ownership;
 use crate::paths::Sandbox;
 use crate::refusal;
 use crate::reopen;
+use crate::seen::SeenFiles;
 use crate::stage::{self, remove_tree, CollectError, Home, Policy, Stop};
 use crate::toolchain::Toolchains;
 
@@ -81,12 +84,19 @@ pub struct SandboxRuntime {
     no_proxy: &'static str,
     /// Only a sandbox can hold a program to what `allow.net` says.
     net_limited: bool,
+    /// Whether programs may commit, where they can.
+    git: GitAccess,
     scan_entries: usize,
     landlock_abi_cap: Option<u8>,
     landlock: OnceLock<Result<(), String>>,
     bwrap: OnceLock<Result<PathBuf, NoBwrap>>,
     /// Why `auto` took Landlock, once it did.
     fallback: OnceLock<String>,
+    /// A program ran under Landlock although programs may commit.
+    misses_commits: OnceLock<()>,
+    /// What `git version` says, once somebody had to know.
+    git_version: OnceLock<String>,
+    seen: Arc<SeenFiles>,
     reclaimed: Once,
 }
 
@@ -210,11 +220,15 @@ impl SandboxRuntime {
             proxy: false,
             no_proxy: "",
             net_limited: false,
+            git: GitAccess::Read,
             scan_entries: gitconfig::SCAN_ENTRIES,
             landlock_abi_cap: None,
             landlock: OnceLock::new(),
             bwrap: OnceLock::new(),
             fallback: OnceLock::new(),
+            misses_commits: OnceLock::new(),
+            git_version: OnceLock::new(),
+            seen: Arc::default(),
             reclaimed: Once::new(),
         }
     }
@@ -228,6 +242,12 @@ impl SandboxRuntime {
         // machine is behind the proxy: if one is listed, the program has to ask there.
         self.no_proxy = if net.lists_loopback() { "" } else { "localhost,127.0.0.1,::1,[::1]" };
         self.net_limited = self.proxy || emptied;
+        self
+    }
+
+    #[must_use]
+    pub fn with_git(mut self, git: GitAccess) -> Self {
+        self.git = git;
         self
     }
 
@@ -281,6 +301,11 @@ impl SandboxRuntime {
         self.scan_entries = entries;
     }
 
+    /// What the conversation knows, which can have several of these one after the other.
+    pub fn set_seen(&mut self, seen: Arc<SeenFiles>) {
+        self.seen = seen;
+    }
+
     pub fn set_landlock_abi_cap(&mut self, abi: u8) {
         self.landlock_abi_cap = Some(abi);
     }
@@ -300,6 +325,14 @@ impl SandboxRuntime {
         if let Some(why) = chosen.and_then(|chosen| chosen.fallback.as_ref()) {
             self.fallback.get_or_init(|| why.clone());
         }
+        if self.git == GitAccess::Commit && chosen.is_some_and(|chosen| chosen.backend == Backend::Landlock) {
+            self.misses_commits.get_or_init(|| ());
+        }
+    }
+
+    /// Whether a program ran where it cannot commit, although the user allows it.
+    pub fn misses_commits(&self) -> bool {
+        self.misses_commits.get().is_some()
     }
 
     /// Why programs run under Landlock although `auto` prefers bubblewrap, once one did.
@@ -548,6 +581,7 @@ impl SandboxRuntime {
             finished: false,
             applied: false,
             sb: sb.clone(),
+            commits: Commits::Off,
         };
         let fail = |what: &str, e: &dyn std::fmt::Display| {
             HostError::new(format!("exec: cannot prepare the sandbox ({what}: {e})"))
@@ -567,6 +601,7 @@ impl SandboxRuntime {
             links: self.toolchains.links().iter().map(|(link, to)| (Os::new(link), Os::new(to))).collect(),
             write: Vec::new(),
             overlays: Vec::new(),
+            views: Vec::new(),
             read_only: Vec::new(),
             scratch: Os::new(&scratch),
             net: Net::None,
@@ -575,8 +610,14 @@ impl SandboxRuntime {
         let mut roots = write_roots(sb);
         // A repository outside the write-root walk can name a write root, too.
         let indexed = gitconfig::indexed(sb, &[], None)?.into_paths();
+        let may_commit = run.git && self.git == GitAccess::Commit;
         match chosen.backend {
             Backend::Landlock => {
+                if may_commit {
+                    job.commits = Commits::Impossible(
+                        "commits need bubblewrap, and this program ran without it".into(),
+                    );
+                }
                 // Before the scan: a `.ader` that appears during the call is taken for one the program
                 // planted. The first spill of a host whose state was not set up would be that. A state
                 // directory that cannot be had (a link, a file) is left to the scan, which protects it.
@@ -611,19 +652,38 @@ impl SandboxRuntime {
                 found.independent.extend(indexed.dirs);
                 found.independent.extend(indexed.files);
                 found.git.crossed.extend(indexed.crossed);
+                let (mut repos, mut signs) = (None, false);
+                if may_commit {
+                    match self.repositories(sb, chosen, &job.dir) {
+                        Ok((found, settings, runner)) => {
+                            signs = settings.signs;
+                            let config = scratch.join(".gitconfig");
+                            git::write(&config, &settings, &found).map_err(|e| fail("Git settings", &e))?;
+                            let vars = git::environment(&config, self.toolchains.env());
+                            spec.env.extend(vars.iter().map(|(k, v)| (Os::new(k), Os::new(v))));
+                            spec.read.extend(settings.files.iter().map(Os::new));
+                            repos = Some((found, runner));
+                            job.commits = Commits::On;
+                        }
+                        Err(why) => job.commits = Commits::Impossible(why),
+                    }
+                }
                 // Only what lies in a write root is mounted again, read-only, over its overlay: that
                 // is readable already. Anything else would widen what the program may read.
-                spec.read_only = found
+                let protected = found
                     .protected
                     .iter()
                     // A bind follows a symbolic link and would cover unrelated target files.
-                    .filter(|p| roots.iter().any(|r| p.starts_with(r)) && !p.is_symlink())
-                    .map(Os::new)
-                    .collect();
-                let mut staged = Vec::new();
-                for (i, dest) in roots.iter().enumerate() {
+                    .filter(|p| roots.iter().any(|r| p.starts_with(r)) && !p.is_symlink());
+                spec.read_only = match &repos {
+                    Some((repos, _)) => {
+                        git::read_only(repos, protected.map(PathBuf::as_path)).iter().map(Os::new).collect()
+                    }
+                    None => protected.map(Os::new).collect(),
+                };
+                let mut stage = |dest: &Path, name: &str| -> Result<PathBuf, HostError> {
                     let (upper, work) =
-                        (job.dir.join(format!("upper-{i}")), job.dir.join(format!("work-{i}")));
+                        (job.dir.join(format!("upper-{name}")), job.dir.join(format!("work-{name}")));
                     for d in [&upper, &work] {
                         DirBuilder::new().mode(0o700).create(d).map_err(|e| fail("overlay directory", &e))?;
                     }
@@ -637,12 +697,27 @@ impl SandboxRuntime {
                         upper: Os::new(&upper),
                         work: Os::new(&work),
                     });
-                    staged.push((dest.clone(), upper));
+                    Ok(upper)
+                };
+                let mut staged = Vec::new();
+                for (i, dest) in roots.iter().enumerate() {
+                    staged.push((dest.clone(), stage(dest, &i.to_string())?));
                 }
+                let git = match repos {
+                    Some((mut repos, runner)) => {
+                        let upper = stage(&repos.top, "git")?;
+                        repos.keep(&job.dir).map_err(|e| fail("the index of the repository", &e))?;
+                        let why = git::log_message(run.argv0, run.args);
+                        let (files, seen) = (staged.clone(), self.seen.clone());
+                        Some(git::Staged { repos, upper, files, runner, why, signs, seen })
+                    }
+                    None => None,
+                };
                 let before = stage::Before::now(sb.root(), &job.dir, &roots, found.listed)
                     .map_err(|e| fail("filesystem clock", &e))?;
                 let (protected, crossed) = (found.independent, found.git.crossed);
-                job.plan = Plan::Staged(Staged { overlays: staged, protected, crossed, before });
+                let overlays = staged;
+                job.plan = Plan::Staged(Box::new(Staged { overlays, protected, crossed, before, git }));
             }
         }
         if self.proxy && run.proxy {
@@ -666,6 +741,56 @@ impl SandboxRuntime {
         command.arg(SUPERVISE).arg(&spec_file).env_clear();
         job.command = Some(command);
         Ok(job)
+    }
+
+    /// The repository programs may commit to, with what they get of the user's settings, or why they cannot.
+    fn repositories(
+        &self,
+        sb: &Sandbox,
+        chosen: &Chosen,
+        job: &Path,
+    ) -> Result<(git::Repositories, git::UserSettings, git::Runner), String> {
+        let repos = git::Repositories::find(sb).map_err(|unusable| unusable.why().to_owned())?;
+        let settings = git::UserSettings::read(&repos.all[0].own, &|name| env::var_os(name))?;
+        let home = env::var_os("HOME").filter(|home| !home.is_empty()).map(PathBuf::from);
+        // What a call shows them besides.
+        let also: Vec<&Path> =
+            [&repos.top].into_iter().chain(&settings.files).map(PathBuf::as_path).collect();
+        let hidden = |path: &Path| self.toolchains.hidden(sb, Backend::Bwrap, path, &also);
+        if let Some(why) = git::unseen(&repos, &settings, home.as_deref(), &hidden) {
+            return Err(why);
+        }
+        let program = exec::resolve_programs(&["git".to_owned()], &self.path_dirs, sb.root()).remove(0).path;
+        let committer = |name: &str| name == "GIT_COMMITTER_NAME" || name == "GIT_COMMITTER_EMAIL";
+        let given = self.toolchains.env().iter().filter(|(name, _)| committer(name));
+        let mut env: Vec<(OsString, OsString)> = given.map(|(k, v)| (k.into(), v.into())).collect();
+        env.extend(env::join_paths(&self.path_dirs).map(|path| ("PATH".into(), path)));
+        let runner = git::Runner {
+            helper: self.helper.clone(),
+            bwrap: chosen.bwrap.clone().ok_or("there is no bubblewrap")?,
+            git: program.ok_or("`git` was not found on PATH")?,
+            read: self
+                .toolchains
+                .programs()
+                .into_iter()
+                .chain(settings.files.iter().cloned())
+                .chain(repos.linked())
+                .collect(),
+            links: self.toolchains.links().iter().map(|(link, to)| (link.clone(), to.clone())).collect(),
+            env,
+            identity: settings.identity(),
+            hooks: repos.hooks(),
+            dir: job.join("git"),
+        };
+        let version = match self.git_version.get() {
+            Some(version) => version,
+            None => {
+                let version = git::version::ask(&runner, &repos.top)?;
+                self.git_version.get_or_init(|| version)
+            }
+        };
+        git::version::check(version)?;
+        Ok((repos, settings, runner))
     }
 
     fn environment(&self, scratch: &Path, run: &Run<'_>) -> Vec<(Os, Os)> {
@@ -765,6 +890,8 @@ pub struct Run<'a> {
     pub env: &'a [(String, String)],
     /// Whether somebody will run the proxy for it, see [`Job::take_handoff`]. If not, it has no network.
     pub proxy: bool,
+    /// Whether it may commit, if the user allows that.
+    pub git: bool,
 }
 
 struct Staged {
@@ -772,10 +899,20 @@ struct Staged {
     protected: Vec<PathBuf>,
     crossed: Vec<PathBuf>,
     before: stage::Before,
+    git: Option<git::Staged>,
+}
+
+/// Whether the program can commit.
+enum Commits {
+    /// The user does not allow it, or it is none of the programs that may.
+    Off,
+    On,
+    /// Why it cannot although the user allows it.
+    Impossible(String),
 }
 
 enum Plan {
-    Staged(Staged),
+    Staged(Box<Staged>),
     Native { before: BTreeSet<PathBuf>, roots: Vec<PathBuf> },
 }
 
@@ -794,6 +931,8 @@ pub struct Outcome {
     /// `sandbox_hint`.
     pub conflict: Option<String>,
     pub hint: Option<String>,
+    /// The references that moved, for the audit log.
+    pub refs: Vec<git::Moved>,
 }
 
 /// One sandboxed call: its private directory (removed on drop) and what to do afterwards.
@@ -824,6 +963,7 @@ pub struct Job {
     /// Whether staged changes were applied, or applying them failed.
     applied: bool,
     sb: Sandbox,
+    commits: Commits,
 }
 
 impl Job {
@@ -864,12 +1004,14 @@ impl Job {
     /// look at the upper directories, which hold an entry for every change. Native: always, as nothing
     /// short of `finish` can tell.
     pub fn touched(&self) -> bool {
-        let Plan::Staged(Staged { overlays, .. }) = &self.plan else { return true };
+        let Plan::Staged(staged) = &self.plan else { return true };
+        let Staged { overlays, git, .. } = &**staged;
         let mode = |path: &Path| fs::symlink_metadata(path).map(|m| m.mode()).ok();
-        overlays.iter().any(|(live, upper)| {
+        let changed = overlays.iter().any(|(live, upper)| {
             mode(live) != mode(upper)
                 || fs::read_dir(upper).map_or(true, |mut entries| entries.next().is_some())
-        })
+        });
+        changed || git.as_ref().is_some_and(git::Staged::touched)
     }
 
     /// Whether the call may have changed the project so far. Staged: not before [`Job::finish`] applies something.
@@ -880,7 +1022,20 @@ impl Job {
 
     /// What to say of a refusal the program reported before it ended with `code`.
     pub fn refusal_hint(&self, code: Option<i32>, stderr: &[u8]) -> Option<String> {
-        refusal::hint(matches!(self.plan, Plan::Native { .. }), code, stderr)
+        let git = match &self.commits {
+            Commits::Off => refusal::Git::Read,
+            Commits::On => refusal::Git::Commit,
+            Commits::Impossible(why) => refusal::Git::NoCommit(why),
+        };
+        refusal::hint(matches!(self.plan, Plan::Native { .. }), git, code, stderr)
+    }
+
+    /// Why the program could not commit although the user allows it.
+    pub fn no_commit_hint(&self) -> Option<String> {
+        match &self.commits {
+            Commits::Impossible(why) => Some(refusal::no_commit(why)),
+            _ => None,
+        }
     }
 
     /// After the program is gone, whichever way the call ended. Staged: checks every change
@@ -1002,7 +1157,7 @@ fn finish_staged(
     alive: &(dyn Fn() -> Result<(), Stop> + Sync),
     touched: &mut bool,
 ) -> Result<Outcome, HostError> {
-    let Staged { overlays, protected, crossed, before } = plan;
+    let Staged { overlays, protected, crossed, before, git } = plan;
     let not_applied = |why: &str| {
         HostError::new(format!(
             "exec: the program's changes were NOT applied ({why}); nothing was changed in the project"
@@ -1030,7 +1185,8 @@ fn finish_staged(
             }
         }
     }
-    let top = changes.iter().filter(|c| !c.inside).count();
+    let in_git = usize::from(git.as_ref().is_some_and(git::Staged::touched));
+    let top = changes.iter().filter(|c| !c.inside).count() + in_git;
     if !apply {
         return Ok(Outcome { discarded: top + refused.len(), ..Outcome::default() });
     }
@@ -1051,6 +1207,46 @@ fn finish_staged(
             Err(stop) => return stopped(stop, top),
         }
     }
+    // The way out, as far as the rules for the project do not say it.
+    let mut instead: Vec<&str> = Vec::new();
+    if !refused.is_empty() {
+        instead.push(
+            "A program may not change protected paths (`.git`, `.ader`, `ader.toml`, git hooks and included git \
+             config with the links and directories on the way to them, `commondir`, `gitdir`, entries named \
+             `HEAD`) or anything outside allow.write. Run it again without touching them; change those by hand.",
+        );
+    }
+    let conflict = |theirs: &[(PathBuf, String)]| Outcome {
+        discarded: top,
+        conflict: Some(format!(
+            "Nothing this program changed was applied. Somebody else worked in the same place while it was \
+             running, and their version stays: {}. If you still need the program's changes, look at what is \
+             there now and run it again.",
+            stage::list(sb, theirs)
+        )),
+        ..Outcome::default()
+    };
+    let mut take = None;
+    let looked = git.as_ref().map_or(Ok(None), |git| git.take(before, alive)).and_then(|found| {
+        take = found;
+        // Nothing gets into the repository of a call that is refused anyway.
+        take.as_mut().filter(|_| refused.is_empty()).map_or(Ok(()), |take| take.lock(&changes))
+    });
+    match looked {
+        Ok(()) => {}
+        Err(Halt::Refused(found)) => {
+            for refusal in found {
+                refused.push((refusal.path, refusal.why));
+                if !instead.contains(&refusal.instead) {
+                    instead.push(refusal.instead);
+                }
+            }
+        }
+        Err(Halt::Theirs(theirs)) if refused.is_empty() => return Ok(conflict(&theirs)),
+        Err(Halt::Theirs(_)) => {}
+        Err(Halt::Stop(stop)) => return stopped(stop, top),
+        Err(Halt::Failed(why)) => return Err(not_applied(&why)),
+    }
     if !refused.is_empty() {
         refused.sort();
         return Err(protected_violation(
@@ -1058,9 +1254,7 @@ fn finish_staged(
                 "the program's changes were NOT applied (nothing was changed in the project): {}",
                 stage::list(sb, &refused)
             ),
-            "A program may not change protected paths (`.git`, `.ader`, `ader.toml`, git hooks and included git \
-             config with the links and directories on the way to them, `commondir`, `gitdir`, entries named \
-             `HEAD`) or anything outside allow.write. Run it again without touching them; change those by hand.",
+            &instead.join(" "),
         ));
     }
     // New content and replaced originals go to a directory on the roots' own file system.
@@ -1076,38 +1270,51 @@ fn finish_staged(
             Home { root: root.clone(), base, dir }
         })
         .collect();
-    let result = stage::apply(&changes, &homes, before, alive);
+    let in_git = take.as_ref().map_or(0, git::Take::count);
+    let mut last = || take.as_mut().map_or(Ok(()), git::Take::commit);
+    let result = stage::apply_and(&changes, &homes, before, alive, &mut last);
+    if let (Err(e), Some(broken)) = (&result, take.as_ref().and_then(git::Take::broken)) {
+        *touched = true;
+        let aside = if e.kept.is_empty() { String::new() } else { format!(". {}", originals(&e.kept)) };
+        return Err(HostError::new(format!(
+            "exec: applying the program's changes failed ({}), and the repository could not be put back: {broken}{aside}",
+            e.message
+        )));
+    }
     // Also changes that were undone: somebody may have seen them.
     *touched = match &result {
-        Ok(applied) => applied.count > 0,
+        Ok(applied) => applied.count + in_git > 0,
         Err(e) => e.began,
     };
+    let theirs = take.as_ref().map_or(&[][..], git::Take::theirs);
     match result {
         Ok(applied) => Ok(Outcome {
-            applied: applied.count,
-            hint: retained_hint(&applied.retained),
+            applied: applied.count + in_git,
+            hint: [retained_hint(&applied.retained), take.as_ref().and_then(git::Take::hint)]
+                .into_iter()
+                .flatten()
+                .reduce(|a, b| a + " " + &b),
+            refs: take.as_ref().map(git::Take::moved).unwrap_or_default(),
             ..Outcome::default()
         }),
-        Err(e) if e.restored && !e.theirs.is_empty() => Ok(Outcome {
-            discarded: top,
-            conflict: Some(format!(
-                "Nothing this program changed was applied. Somebody else worked in the same place while it was \
-                 running, and their version stays: {}. If you still need the program's changes, look at what is \
-                 there now and run it again.",
-                stage::list(sb, &e.theirs)
-            )),
-            ..Outcome::default()
-        }),
+        Err(e) if e.restored && !e.theirs.is_empty() => Ok(conflict(&e.theirs)),
+        Err(e) if e.restored && !theirs.is_empty() => Ok(conflict(theirs)),
         Err(e) if e.restored => match e.stopped {
             Some(stop) => stopped(stop, top),
             None => Err(not_applied(&e.message)),
         },
         Err(e) => Err(HostError::new(format!(
-            "exec: applying the program's changes failed and could not be undone: {}. Moved-aside originals are in: {}",
+            "exec: applying the program's changes failed and could not be undone: {}. {}",
             e.message,
-            e.kept.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+            originals(&e.kept)
         ))),
     }
+}
+
+/// Where files are that could not be put back.
+fn originals(kept: &[PathBuf]) -> String {
+    let kept: Vec<String> = kept.iter().map(|dir| dir.display().to_string()).collect();
+    format!("Moved-aside originals are in: {}", kept.join(", "))
 }
 
 /// What to tell about leftovers of a commit that went through: the changes are applied, but the
@@ -1484,7 +1691,7 @@ mod tests {
         let overlays = vec![(root.clone(), upper)];
         let mut applied = false;
         let before = stage::Before::now(&root, &job, &[], stage::Listed::default()).unwrap();
-        let plan = Staged { overlays, protected: vec![], crossed: vec![], before };
+        let plan = Staged { overlays, protected: vec![], crossed: vec![], before, git: None };
         let mut finish = |stop| finish_staged(&sb, &plan, &job, true, &|| Err(stop), &mut applied);
         let outcome = finish(Stop::CommandTimeout).unwrap();
         assert!(outcome.timed_out && outcome.applied == 0, "{outcome:?}");

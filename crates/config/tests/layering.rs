@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ader_config::{global_config_file, Config, ConfigError, SandboxBackend};
+use ader_config::{global_config_file, Config, ConfigError, GitAccess, SandboxBackend};
 
 /// A global and a project file on disk.
 struct Setup {
@@ -187,6 +187,13 @@ const CASES: &[Case] = &[
         loosening: "[sandbox]\nbackend = \"auto\"\n",
         narrowing: "[sandbox]\nbackend = \"bwrap\"\n",
         check: |c| assert_eq!(c.sandbox.backend, SandboxBackend::Bwrap),
+    },
+    Case {
+        field: "sandbox.git",
+        global: "[sandbox]\ngit = \"read\"\n",
+        loosening: "[sandbox]\ngit = \"commit\"\n",
+        narrowing: "[sandbox]\ngit = \"read\"\n",
+        check: |c| assert_eq!(c.sandbox.git, GitAccess::Read),
     },
     Case {
         field: "hooks.log",

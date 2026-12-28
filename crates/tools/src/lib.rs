@@ -16,6 +16,7 @@ mod deny;
 mod discovery;
 mod exec;
 mod fs;
+mod git;
 mod gitconfig;
 mod gitindex;
 mod late;
@@ -286,6 +287,7 @@ impl ToolHost {
                     dirs,
                 )
                 .with_net(&net, config.net_emptied)
+                .with_git(config.sandbox.git)
                 .with_advice(BwrapAdvice::new(config.global_file.as_deref(), search_path))
                 .with_toolchains(toolchains),
             ),
@@ -326,6 +328,7 @@ impl ToolHost {
     /// Share the file versions already seen by this conversation across tasks.
     #[must_use]
     pub fn with_seen_files(mut self, seen: Arc<SeenFiles>) -> Self {
+        self.confinement_mut().set_seen(seen.clone());
         self.seen = seen;
         self
     }
@@ -420,13 +423,26 @@ impl ToolHost {
     /// Set once a program ran under Landlock although `auto` prefers bubblewrap: the reason, and what programs
     /// cannot do therefore. The caller should show it to the user.
     pub fn sandbox_fallback(&self) -> Option<String> {
-        self.confinement.fallback().map(|why| {
-            format!(
-                "programs run under Landlock and not in bubblewrap ({why}). They cannot create, rename or remove \
-                 entries directly in the project folder: \
-                 https://github.com/draht-dev/ader/blob/main/docs/sandbox.md"
-            )
-        })
+        const GUIDE: &str = "https://github.com/draht-dev/ader/blob/main/docs/sandbox.md";
+        let commits = if self.confinement.misses_commits() {
+            "They cannot commit either, although [sandbox] git is \"commit\": that takes bubblewrap"
+        } else {
+            ""
+        };
+        match self.confinement.fallback() {
+            Some(why) => {
+                let and = if commits.is_empty() { "" } else { ". " };
+                Some(format!(
+                    "programs run under Landlock and not in bubblewrap ({why}). They cannot create, rename or remove \
+                     entries directly in the project folder{and}{commits}: {GUIDE}"
+                ))
+            }
+            None if commits.is_empty() => None,
+            None => Some(format!(
+                "programs run under Landlock and cannot commit, although [sandbox] git is \"commit\": that takes \
+                 bubblewrap: {GUIDE}"
+            )),
+        }
     }
 
     /// Checks `config.floor` against the resolved `allow` roots, as [`ToolHost::new`] does for
@@ -752,11 +768,27 @@ impl ToolHost {
         deny: impl FnOnce(&P) -> Result<(), HostError>,
         body: impl FnOnce(P, R) -> Result<Value, HostError>,
     ) -> Result<Value, HostError> {
+        self.run_noted(ctx, call, &RefCell::default(), policy, budget, deny, body)
+    }
+
+    /// `noted`: see [`Pipeline::run_noted`].
+    #[allow(clippy::too_many_arguments)]
+    fn run_noted<P, R>(
+        &self,
+        ctx: &CallContext<'_>,
+        call: &Call<'_>,
+        noted: &RefCell<serde_json::Map<String, Value>>,
+        policy: impl FnOnce() -> Result<P, HostError>,
+        budget: impl FnOnce(&P) -> Result<R, HostError>,
+        deny: impl FnOnce(&P) -> Result<(), HostError>,
+        body: impl FnOnce(P, R) -> Result<Value, HostError>,
+    ) -> Result<Value, HostError> {
         let function = call.function;
         let held = RefCell::new(None);
-        self.pipeline.run_numbered(
+        self.pipeline.run_noted(
             ctx.seq,
             call,
+            noted,
             || {
                 if matches!(function, "fs.write" | "fs.remove" | "fs.rename") {
                     self.sandbox.git.ensure(&self.sandbox, ctx, function)?;
@@ -868,6 +900,7 @@ impl ToolHost {
                 },
             ),
             "exec" => {
+                let noted = RefCell::default();
                 let env = ExecEnv {
                     files: self.spills(),
                     redactor: self.pipeline.redactor(),
@@ -878,10 +911,12 @@ impl ToolHost {
                     net: &self.net,
                     record: &record,
                     changed,
+                    noted: &noted,
                 };
-                self.run(
+                self.run_noted(
                     ctx,
                     &call(&exec::EXEC, &EXEC_TRUNCATE),
+                    &noted,
                     || {
                         let req = exec::policy(sb, &self.programs, &self.confinement, &args)?;
                         if !self.confinement.is_off() {

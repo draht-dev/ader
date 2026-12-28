@@ -103,7 +103,7 @@ impl Launcher {
         let unseen = self.confinement.toolchains.out_of_reach(&self.sb, backend, &req.program);
         // Read before the mount: a change after it must not be missed.
         let seen = self.changes.load(Ordering::SeqCst);
-        let (mut command, job) = command_for(&req, &self.sb, &self.confinement, env, false)?;
+        let (mut command, job) = command_for(&req, &self.sb, &self.confinement, env, false, false)?;
         if let Some(own) = &own_dir {
             self.hide_project(&mut command, &own.cwd, env);
         }

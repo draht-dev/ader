@@ -16,6 +16,7 @@ Every key must also be at least 16 bytes after trimming. See
 - `anthropic-claude-v1`
 - `authentication_error`
 - `azure-openai-responses-v1`
+- `branch.autoSetupMerge`
 - `budget.declaration_tokens`
 - `budget.max_file_kb`
 - `cache_creation_input_tokens`
@@ -29,6 +30,11 @@ Every key must also be at least 16 bytes after trimming. See
 - `content_block_delta`
 - `content_block_start`
 - `content_block_stop`
+- `core.attributesFile`
+- `core.attributesfile`
+- `core.excludesFile`
+- `core.excludesfile`
+- `core.logAllRefUpdates`
 - `cost_unknown_calls`
 - `coverage_incomplete`
 - `declaration_tokens`
@@ -50,6 +56,8 @@ Every key must also be at least 16 bytes after trimming. See
 - `input_json_delta`
 - `insufficient_quota`
 - `invalid_request_error`
+- `log.showSignature`
+- `maintenance.auto`
 - `max_completion_tokens`
 - `max_output_tokens`
 - `model.max_tokens`
@@ -86,4 +94,5 @@ Every key must also be at least 16 bytes after trimming. See
 - `upstream_inference_completions_cost`
 - `upstream_inference_cost`
 - `upstream_inference_prompt_cost`
+- `user.useConfigOnly`
 - `xai-responses-v1`

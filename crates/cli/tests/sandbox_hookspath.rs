@@ -4,6 +4,7 @@ mod common;
 
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
+use std::process::Command;
 
 use ader_config::SandboxBackend;
 use ader_tools::ToolHost;
@@ -573,4 +574,14 @@ fn measure_repository_search() {
     let mut subsequent = (0..9).map(|_| write(&h)).collect::<Vec<_>>();
     subsequent.sort();
     eprintln!("same task median {:?} of {subsequent:?}", subsequent[4]);
+}
+
+#[test]
+fn all_of_this_holds_when_programs_may_commit() {
+    if std::env::var_os("ADER_TEST_COMMITS").is_some() {
+        return;
+    }
+    let again =
+        Command::new(std::env::current_exe().unwrap()).env("ADER_TEST_COMMITS", "1").output().unwrap();
+    assert!(again.status.success(), "{}", String::from_utf8_lossy(&again.stdout));
 }

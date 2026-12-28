@@ -1,6 +1,7 @@
 //! `ader.toml`. Every key has a default, so ader runs without a file. See draht-dev/ader#1.
 
 mod deny;
+mod git;
 mod layer;
 mod mcp;
 mod net;
@@ -27,6 +28,7 @@ use toml_edit::{Document, Item, TableLike};
 use crate::toolchain::Places;
 
 pub use deny::{CommandPattern, DenyPattern, DenyRule, PathPattern};
+pub use git::GitAccess;
 pub use layer::global_config_file;
 pub use mcp::{Mcp, McpHost, McpServer, McpTransport, McpUrl, Part, Template};
 pub use net::{parse_port, NetHost, NetRule, DEFAULT_PORTS};
@@ -53,7 +55,7 @@ const BUDGET_KEYS: &[&str] = &[
 ];
 const HOOKS_KEYS: &[&str] = &["log", "truncate_kb", "hint", "deny"];
 const CODE_KEYS: &[&str] = &["graph"];
-const SANDBOX_KEYS: &[&str] = &["backend", "bwrap_path", "read", "env"];
+const SANDBOX_KEYS: &[&str] = &["backend", "bwrap_path", "read", "env", "git"];
 /// Valid values of `sandbox.backend`.
 pub const SANDBOX_BACKENDS: [&str; 4] = ["auto", "landlock", "bwrap", "off"];
 /// Valid values of `model.effort`.
@@ -209,6 +211,7 @@ pub struct Sandbox {
     pub read: Vec<ReadGrant>,
     /// Variables programs get on top of the ones the sandbox sets.
     pub env: Vec<(String, String)>,
+    pub git: GitAccess,
 }
 
 /// Which mechanism confines `exec`'d programs. `Off` is the only value that lets a program run
@@ -250,6 +253,7 @@ impl Default for Config {
                 bwrap_path: None,
                 read: Vec::new(),
                 env: Vec::new(),
+                git: GitAccess::Read,
             },
             mcp: Mcp::default(),
             floor: None,
@@ -270,6 +274,7 @@ impl Config {
                 let layer = Layer::parse(&text, label, None)?;
                 layer::check_project(&layer, label, None)?;
                 layer::check_net(None, None, &layer, label)?;
+                git::check(None, None, &layer, label)?;
                 let mcp = mcp::merge(None, Some(&layer), layer.config.sandbox.backend)?;
                 Ok(Config { mcp, ..layer.config })
             }
@@ -304,6 +309,7 @@ impl Config {
         };
         if let Some(project) = &project {
             layer::check_net(global.as_ref(), global_file, project, project_label)?;
+            git::check(global.as_ref(), global_file, project, project_label)?;
         }
         let mut config = match (&global, &project) {
             (Some(global), Some(project)) => {
@@ -339,12 +345,14 @@ impl Config {
             let hosts: Vec<_> = self.allow.net.iter().map(NetRule::to_string).collect();
             format!("- network hosts (tools.net.fetch; programs through HTTP_PROXY): {}\n", list(&hosts))
         };
+        let git = git::prompt_line(self);
         format!(
             "Host limits for scripts (from ader.toml):\n\
              - readable paths: {}\n\
              - writable paths: {}\n\
              - programs exec may start: {}\n\
              {hosts}\
+             {git}\
              - max file size per read or write: {} KB\n\
              - max script run time: {} s\n\
              - token budget per task: {}\n\
@@ -667,6 +675,9 @@ impl Source<'_> {
         }
         if let (Some(places), Some(item)) = (self.places, table.get("env")) {
             out.env = self.sandbox_env(places, item)?;
+        }
+        if let Some(item) = table.get("git") {
+            out.git = self.sandbox_git(item)?;
         }
         Ok(())
     }

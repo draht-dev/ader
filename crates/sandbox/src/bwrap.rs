@@ -41,6 +41,14 @@ pub fn args(spec: &Spec, helper: &Path, spec_file: Option<&Path>) -> Vec<OsStrin
         mount(&mut a, "--ro-bind-try", path);
     }
     let read_only: Vec<PathBuf> = spec.read_only.iter().map(|p| p.to_path()).collect();
+    for view in &spec.views {
+        let dest = view.dest.to_os_string();
+        a.extend(["--overlay-src".into(), dest.clone(), "--overlay-src".into(), view.upper.to_os_string()]);
+        a.extend(["--ro-overlay".into(), dest]);
+    }
+    for path in &spec.write {
+        mount(&mut a, "--bind", &path.to_path());
+    }
     // A write root inside a read-only path (a directory the global lookup only walks through, with a
     // grant of its own below it) is mounted after the read-only mounts, or they would cover it.
     let below_read_only = |dest: &Path| read_only.iter().any(|p| dest.starts_with(p) && dest != p.as_path());
@@ -114,7 +122,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::spec::{Backend, Os};
+    use crate::spec::{Backend, Os, View};
 
     fn position(args: &[OsString], flag: &str, path: &str) -> Option<usize> {
         args.windows(2).position(|w| w[0] == flag && w[1] == path)
@@ -138,6 +146,7 @@ mod tests {
                 upper: Os::new("/cache/up"),
                 work: Os::new("/cache/work"),
             }],
+            views: Vec::new(),
             read_only: vec![Os::new("/work/project/.git")],
             scratch: Os::new("/cache/scratch"),
             net: Net::None,
@@ -177,6 +186,7 @@ mod tests {
                     work: root(&format!("/c/work{d}")),
                 })
                 .into(),
+            views: Vec::new(),
             read_only: vec![root("/p/area/transit")],
             scratch: root("/c/scratch"),
             net: Net::None,
@@ -187,6 +197,34 @@ mod tests {
             |dest: &str| a.windows(2).position(|w| w[0] == "--overlay-src" && w[1] == dest).unwrap();
         let read_only = position(&a, "--ro-bind-try", "/p/area/transit").unwrap();
         assert!(overlay_at("/p/area") < read_only && read_only < overlay_at("/p/area/transit/out"));
+    }
+
+    /// For ader's own Git processes: what the repository's settings are in stays read-only in a folder they write to.
+    #[test]
+    fn a_folder_written_in_place_is_mounted_before_what_stays_read_only_in_it() {
+        let spec = Spec {
+            backend: Backend::Bwrap,
+            bwrap: None,
+            program: Os::new("/bin/true"),
+            argv0: "true".into(),
+            args: Vec::new(),
+            cwd: Os::new("/"),
+            env: Vec::new(),
+            read: vec![Os::new("/usr/bin")],
+            links: Vec::new(),
+            write: vec![Os::new("/p/.git")],
+            overlays: Vec::new(),
+            views: vec![View { dest: Os::new("/q/.git"), upper: Os::new("/c/up") }],
+            read_only: vec![Os::new("/p/.git/config")],
+            scratch: Os::new("/c/scratch"),
+            net: Net::None,
+            landlock_abi_cap: None,
+        };
+        let a = args(&spec, Path::new("/opt/ader"), None);
+        let written = position(&a, "--bind", "/p/.git").unwrap();
+        assert!(written < position(&a, "--ro-bind-try", "/p/.git/config").unwrap());
+        let view = position(&a, "--ro-overlay", "/q/.git").unwrap();
+        assert_eq!(a[view - 4..view], ["--overlay-src", "/q/.git", "--overlay-src", "/c/up"]);
     }
 
     /// bubblewrap ends with an error when something is in the place of a link already.
@@ -210,6 +248,7 @@ mod tests {
             ],
             write: Vec::new(),
             overlays: Vec::new(),
+            views: Vec::new(),
             read_only: Vec::new(),
             scratch: Os::new("/c/scratch"),
             net: Net::None,

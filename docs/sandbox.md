@@ -18,7 +18,8 @@ to stop it from:
   protected the same way wherever the project is and whatever `allow.write` says, also when the
   project reaches it through a symlink. A repository elsewhere in the project or under
   `allow.read` can also name a protected path inside a write root
-  (see [Git configuration](#git-configuration)).
+  (see [Git configuration](#git-configuration)). If the user [lets programs commit](#commits-by-programs), ader takes
+  over what makes up a commit from `.git/` and refuses the rest;
 * reading anything but the `[allow] read` paths, what the user lists in `sandbox.read`, and the system files programs need to run
   (this includes other processes' `/proc/<pid>/environ` and `mem`, `~/.ssh`, `~/.config`);
 * seeing ader's environment (API key) or inheriting `PATH` with relative or project entries;
@@ -237,9 +238,10 @@ number with bit 30 set (the x32 ABI, which shares the native architecture tag) i
 `EPERM` as well, so a denied call cannot be reached under its x32 number. Everything else is
 allowed, so Git, Cargo, rg and Bun can run.
 
-Even when `allow.exec` includes `git`, all of `.git/` is read-only for sandboxed
+Even when `allow.exec` includes `git`, all of `.git/` is by default read-only for sandboxed
 programs. Git can show history and differences [when it can find the repository](#git-in-subfolders-and-linked-worktrees).
-It cannot stage, commit or merge. ader leaves the edits in the working tree for you to review and commit.
+It cannot stage, commit or merge unless you [switch that on](#commits-by-programs). ader leaves the edits in the working
+tree for you to review and commit.
 
 **Programs have no network by default.** Run `npm install`, `cargo fetch` or `pip install` yourself outside
 ader. To let a program download packages instead, use bubblewrap and list the registry hosts in
@@ -297,11 +299,144 @@ The variable lets Git look above the mount point of the project. Use `git diff -
 outside it as deleted or modified, or fail with a permission error.
 
 At the root of a **linked worktree**, `.git` is a file. Use just the `[sandbox]` and `read` lines
-above, pointing to the **main repository's** `.git` directory.
+above, pointing to the **main repository's** `.git` directory. With [`git = "commit"`](#commits-by-programs) you need neither.
 
 In either case, `sandbox.read` lets **every sandboxed program** read the whole Git history, including committed
 files outside the project. The permission applies across projects while it is in your global file.
 Remove it when you no longer need it.
+
+## Commits by programs
+
+By default ader leaves its edits in the working tree and you commit them. If you want tasks to commit, add this to
+your [global file](config.md):
+
+```toml
+[allow]
+exec = ["git"]
+
+[sandbox]
+git = "commit"
+```
+
+It needs [bubblewrap](#where-bubblewrap-comes-from) and Git 2.33.1 or newer. The model is told to commit only when the
+task or the project's instructions ask for it. A project's `ader.toml` can switch it off with `git = "read"`, but never on.
+The setting holds for every program in `allow.exec`, for example for a release script.
+
+**What you get.** Programs work on a private view of the project's `.git`. When the program has ended, ader looks at what
+it changed there. It takes over new commits, branches, tags and staged files together with the files of the project: all of
+it or nothing. `applied_changes` counts each branch, each tag, `HEAD` and the index as one. Each move of a branch is in
+the reflog, as `ader: ` and the first two words of the command, so `git reset main@{1}` takes you back, and
+`git switch -` finds the branch you were on. The [audit log](security.md#local-files) lists the moves with the old and new
+commit under `git_refs`. A new branch follows none of a remote yet, also not with `--track`: `git push -u` sets that.
+
+| Works | Does not work | Do this instead |
+|---|---|---|
+| `add`, `restore`, `rm`, `commit`, `commit --amend`, `reset` | a stash that lasts longer than the call | commit on a branch of its own |
+| `stash apply` of a stash you have | `stash pop` or `drop` of it | do it yourself |
+| create branches, `switch`, `checkout` | remove or rename a branch | do it yourself |
+| create tags | move or remove a tag | do it yourself |
+| `git mv` of a file | `git mv` of a folder | `mv`, then `git add -A <old> <new>` |
+| `merge`, `revert` and `cherry-pick` of one commit, also over several calls when there are conflicts | a rebase, `git am`, or a `cherry-pick` of several commits, that is left open | finish or abort it in the same call, for example with `sh -c`, or merge |
+| stage solved files in a rebase you have open | continue or abort it | do it yourself |
+| commits in a submodule | `submodule update`, `--recurse-submodules` | switch or merge without it, then `git -C <submodule> checkout <commit>` |
+| | `git rm` of a submodule: it removes the files and then fails | do it yourself; `git -C <submodule> checkout .` brings the files back that Git tracks |
+| `bisect run` with `bisect reset` in the same call | a `bisect` that is left open | do it yourself |
+| `status`, `diff`, `log`, `blame` | change settings, remotes, hooks, `.git/info` or notes; `gc`, `init`, `worktree add`, `submodule add`, `sparse-checkout` | do it yourself |
+| | `push` | do it yourself |
+| | add files over 512 MB, or files with a [filter](#files-with-a-filter) such as Git LFS | add them yourself |
+
+If a program does something that does not work, it fails, or the call is a `Violation` that names the place. After a
+`Violation` the repository and the project's files are as they were before the call.
+
+**While you work in the same repository**, your version stays. If you commit on the same branch, switch branches, stage
+something or end a merge while a program stages or commits, nothing of the call is applied and the result says so. The same
+holds if you move or remove the branch it goes to. A `git status` or a commit on another branch is no conflict. In a
+repository with the `reftable` format every new commit or branch of yours is one. ader compares what the program changed, not
+what it read: a merge has the commits its branch had when the call started, also if you move that branch meanwhile.
+
+**The author** is the `user.name` and `user.email` of the repository or of your global Git configuration, also from an
+`includeIf "gitdir:…"`. `author.*`, `committer.*` and `user.useConfigOnly` count as well. If you have no address there, a commit
+fails, and the model is told to ask you and not to make one up. Outside ader, Git would try to build one from the names of
+your account and your computer. To mark what programs commit, set the author in your global file:
+
+```toml
+[sandbox.env]
+GIT_AUTHOR_NAME = "ader"
+GIT_AUTHOR_EMAIL = "ader@example.org"
+```
+
+From your global Git configuration programs also get `core.excludesFile`, `core.attributesFile`, `core.autocrlf`,
+`core.eol`, `core.hooksPath` and the hooks that it defines itself (`hook.<name>.command`, since Git 2.54). They get nothing
+else, because it can hold credentials. ader reads neither the system configuration nor an `includeIf` with another
+condition. It compares a `gitdir:` with the project's repository only, and what comes from there holds for the submodules, too.
+
+**Commits are not signed**, because programs have no access to your keys. If your global configuration asks for signatures,
+the result says that they are missing. `git rebase -f -S <commit>` signs what came after `<commit>`. If the repository's own
+configuration has `commit.gpgSign`, `git commit` fails and needs `--no-gpg-sign`.
+
+**Hooks run inside the sandbox**: without a network, with an empty home directory, and with the programs they
+[find there](#toolchains-and-package-caches-in-the-home-directory). ader skips none and runs none outside. A hook that does not
+find a program it needs fails as it would outside, and stops the commit if it runs before it. A hook that is written to skip
+a check when a file or a program is missing skips it here, too. A hook can stash files and restore them, as `lint-staged` and
+`lefthook` do.
+
+**Linked worktrees and submodules** work. For a linked worktree ader opens the main repository's `.git` to programs, so
+they can read its whole history. It needs no entry in `sandbox.read`. The main checkout and other worktrees keep their branch,
+index and settings. A program does not see their files, so `git worktree list` calls other linked worktrees `prunable` there.
+Up to 100 submodules that are set up take commits too.
+
+`.git` stays read-only, and the `sandbox_hint` gives the reason, in these cases:
+
+- The project is a subfolder of a repository, or itself the checkout of a submodule.
+- `allow.read` does not cover `.git`.
+- Git is older than 2.33.1.
+- Programs cannot see a hook, or a file that the configuration names: `core.hooksPath`, `core.excludesFile`,
+  `core.attributesFile`, `include.path`, or a link in `.git`. Git would commit without it and say nothing. List the place under
+  [`sandbox.read`](#what-to-share). If a path in the repository's configuration starts with `~`, write it out there first,
+  because programs have an empty home directory.
+- ader cannot read your global Git configuration or the repository's as Git does, because an `includeIf "gitdir:…"` has a `[`
+  or a `\` in its pattern, or because a file is larger than 16 MiB. A commit could have the wrong author.
+- Programs run under Landlock. They write in place there, so nobody could check the changes first. ader says that once per task.
+
+It also stays read-only for a repository nested in the project that is no submodule, and for [MCP servers](mcp.md).
+
+**Speed.** A call that leaves Git alone takes as long as before. `git add` and `git commit` take
+[some tenths of a second](#other-costs).
+
+### Files with a filter
+
+Some files go through a filter before Git stores them (`filter=…` in `.gitattributes`): Git LFS keeps their content elsewhere,
+other tools encrypt it. The command is mostly in your global or system configuration, which programs do not see. Git would
+then add the content as it is, without a word. So ader refuses new content for such files unless the repository's own
+configuration defines the filter. The program then needs to find the command in the sandbox.
+
+What counts is the `.gitattributes` in each new commit, the staged one, and the one in the working tree when the program ends.
+So a commit on a branch without the filter and a switch to a branch with it need two calls.
+
+After a program switched branches, files of Git LFS can be the small pointer files. `git lfs checkout` puts the content back.
+
+### Limits of commits
+
+- If a call meets a conflict at the last moment, new objects can stay in `.git/objects`. Nothing refers to them. `git gc`
+  removes them later.
+- If ader is killed in the milliseconds in which it takes over what a program did, a part can be missing, for example the
+  switch to a new branch, or a commit whose files are in the project already. `.git/index.lock` or the lock of a branch can
+  stay behind. Git then names the file to remove.
+- What you do in the last milliseconds of a call can be too late for it to notice. If you move a branch just when a program's
+  switch to it arrives, `HEAD` is on your commit and the files are those of the one before, as with two `git` commands at once.
+- With the `reftable` format and a disk that is full to the last few kilobytes, a new branch can stay after an error. The
+  message says that the repository could not be put back, and your files are as before.
+- Two marks that a program sets in the index do not arrive in yours: `git update-index --assume-unchanged` and
+  `--skip-worktree` could hide changes from you. The ones you set stay. A file that a program only announced with
+  `git add -N` stays untracked.
+- `.git/COMMIT_EDITMSG` keeps the text of your last commit, because you may have it open in an editor. The next call cannot use
+  the text of a commit that a hook refused.
+- ader knows content that a program stored without a commit, for example with `git add` and `git reset`, only in the same
+  session. In a later one a program can add it to a file with a [filter](#files-with-a-filter).
+- In a sparse checkout, a merge or switch that changes files outside of it is refused.
+- A partial clone does not load missing objects. Objects in an `alternates` folder outside the project need an entry in
+  [`sandbox.read`](#what-to-share).
+- In the `reftable` format ader does not notice when a program drops one of your older stashes. It stays in the repository.
 
 ## Toolchains and package caches in the home directory
 
@@ -474,7 +609,9 @@ Links themselves are checked at apply. Mounting a link read-only would also cove
    directory is created if missing, refused if it is a symbolic link or belongs to another
    user, and only then set to 0700 through the checked descriptor. Existing protected paths found
    by the write-root walk are bound read-only over the overlay, so `git status` and friends see them but
-   cannot change them. Nothing outside the write roots is mounted again: staging shows no more
+   cannot change them. With [`git = "commit"`](#commits-by-programs) the project's `.git` gets an overlay of its own
+   instead, with settings, hooks, remotes and packs read-only in it. In step 2 ader's own Git processes look at it, in a
+   sandbox as well. Nothing outside the write roots is mounted again: staging shows no more
    than `allow.read` (a `.git/config` outside the read paths does not exist for the program). A
    write root that does not exist is not staged (the call is refused, `auto` falls back to
    native): ader never creates one in the live project before the changes are validated.
@@ -574,7 +711,8 @@ Links themselves are checked at apply. Mounting a link read-only would also cove
    the paths and says "NOT applied", or a host error says that nothing was changed (or what
    could not be restored). The staging directory is removed in every case.
 
-A call's result carries `applied_changes` (when > 0). A call that timed out, hit the output
+A call's result carries `applied_changes` (when > 0). Of a [commit](#commits-by-programs) each branch, each tag, `HEAD` and
+the index count as one. A call that timed out, hit the output
 cap or met a conflict applies nothing and says `discarded_changes`. The call holds the project lock (below) from
 start to the end of the apply.
 
@@ -607,7 +745,7 @@ never removed automatically: after a crash in the middle of a commit they may ho
 of an original.
 
 Consequences: a program that creates `sub/.git` or `sub/HEAD` anywhere gets nothing applied;
-`git init` in a subdirectory is refused too; `mkdir .git2` (not protected) and `cargo build`
+`git init` in a subdirectory is refused too, also with `git = "commit"`; `mkdir .git2` (not protected) and `cargo build`
 into a missing `target/` work. The cost of the initial search depends on tree size. The
 cost of applying the batch depends on what changed (measured below).
 
@@ -641,7 +779,7 @@ covers it minus the protected ones (`crates/tools/src/sandbox.rs`).
   permission error the result has a `sandbox_hint` saying to create the directory once with
   `tools.fs.write` (for example `target/.keep`), which is not sandboxed. A program cannot remove
   entries there either; after a refused removal the hint names `tools.fs.remove`.
-* **`.git` is read-only for programs, with bubblewrap as well**: `git status` and `git diff` work, `git add`,
+* **`.git` is read-only for programs, with bubblewrap as well** unless you [let them commit](#commits-by-programs): `git status` and `git diff` work, `git add`,
   `git commit` and `git merge` do not. In both backends the `sandbox_hint` then says to leave the changes in the
   working tree. A hint is read from the program's error output, so a program that does not name the path or
   hides the error gets another hint or none.
@@ -838,6 +976,16 @@ binaries, bubblewrap staging:
 | fresh `cargo build --offline` (path dependency, no `target/`) | | | 333 ms |
 | `npm ci --offline` (`file:` dependency, no `node_modules/`) | | | 263 ms |
 | `bun install --frozen-lockfile` (same) | | | 56 ms |
+
+With [`git = "commit"`](#commits-by-programs), also a debug build and a loaded machine, median of 15 calls after a `sync`:
+
+| | 2 files | 40,002 files |
+|---|---|---|
+| `true`, `git = "read"` | 19 to 32 ms | 66 to 70 ms |
+| `true`, `git = "commit"` | 19 to 25 ms | 66 to 76 ms |
+| `git add` of one file | 0.11 to 0.15 s | 0.37 to 0.48 s |
+| `git commit -a` of one file | 0.15 to 0.22 s | 0.45 to 0.47 s |
+| the same commit without ader | 4 to 8 ms | 39 to 85 ms |
 
 In this benchmark `ader --version` took about 1.1 ms
 (previously about 1.13 ms). The same cargo, npm and bun runs also work under staging with no

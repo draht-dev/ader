@@ -26,7 +26,7 @@ use ader_hooks::{open_regular, Violation, ViolationKind};
 use crate::paths::{git_lookup, Relocation, Sandbox};
 
 /// A larger config file makes the search incomplete. A hook setting may follow the limit.
-const MAX_CONFIG_BYTES: u64 = 16 << 20;
+pub(crate) const MAX_CONFIG_BYTES: u64 = 16 << 20;
 
 /// The repository search shares the native sandbox's default bound.
 pub const SCAN_ENTRIES: usize = 1_000_000;
@@ -282,7 +282,7 @@ fn scan_config(sb: &Sandbox, config: &Path, env: &dyn Fn(&str) -> Option<OsStrin
     }
 }
 
-fn global_configs(env: &dyn Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+pub(crate) fn global_configs(env: &dyn Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     let set = |name: &str| env(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     if let Some(path) = env("GIT_CONFIG_GLOBAL") {
         // Set but empty means "no global config".
@@ -362,28 +362,53 @@ pub(crate) fn gitdir_line(text: &str) -> Option<String> {
     (!line.is_empty()).then(|| line.to_owned())
 }
 
-/// `(section, key, value)` of every assignment, lowercase section and key. Parsed textually:
-/// names are case-insensitive, `#` and `;` start comments, quotes around a value are dropped.
-/// A section header may share its line with an assignment.
+/// `(section, key, value)` of every assignment. Parsed textually: `#` and `;` start comments, quotes around a value are
+/// dropped.
 fn entries(config: &str) -> Vec<(String, String, String)> {
+    let value = |raw: &str| {
+        let raw = raw.trim();
+        let value = match raw.strip_prefix('"') {
+            Some(quoted) => quoted.split('"').next().unwrap_or(""),
+            None => raw.split(['#', ';']).next().unwrap_or("").trim(),
+        };
+        value.to_owned()
+    };
+    assignments(config).map(|(section, key, raw)| (section, key, value(raw))).collect()
+}
+
+/// The same with the value as written. The names are case-insensitive, and lowercase here, but not what a section header
+/// has in quotes. A header may share its line with an assignment. A key by itself is one that is true.
+pub(crate) fn assignments(config: &str) -> impl Iterator<Item = (String, String, &str)> {
     let mut section = String::new();
-    let mut out = Vec::new();
-    for line in config.lines() {
+    // Git skips the mark that some editors write at the start.
+    config.strip_prefix('\u{feff}').unwrap_or(config).lines().filter_map(move |line| {
         let mut rest = line.trim();
         if let Some(header) = rest.strip_prefix('[') {
-            let (name, after) = header.split_once(']').unwrap_or((header, ""));
-            section = name.trim().to_ascii_lowercase();
+            let (name, after) = header.split_at(header_end(header));
+            let after = after.strip_prefix(']').unwrap_or(after);
+            let (name, quoted) = name.split_at(name.find('"').unwrap_or(name.len()));
+            section = format!("{}{quoted}", name.trim_start().to_ascii_lowercase()).trim_end().to_owned();
             rest = after.trim();
         }
-        let Some((key, value)) = rest.split_once('=') else { continue };
-        let value = value.trim();
-        let value = match value.strip_prefix('"') {
-            Some(quoted) => quoted.split('"').next().unwrap_or(""),
-            None => value.split(['#', ';']).next().unwrap_or("").trim(),
-        };
-        out.push((section.clone(), key.trim().to_ascii_lowercase(), value.to_owned()));
-    }
-    out
+        let (key, after) = rest.split_at(rest.find(['=', '#', ';']).unwrap_or(rest.len()));
+        let value = after.strip_prefix('=').unwrap_or("true");
+        (!key.is_empty()).then(|| (section.clone(), key.trim().to_ascii_lowercase(), value))
+    })
+}
+
+/// Where the `]` of a section's header is, or the end. A name in quotes can hold one, too.
+fn header_end(header: &str) -> usize {
+    let (mut quoted, mut escaped) = (false, false);
+    let ends = |(_, c): &(usize, char)| {
+        let plain = !std::mem::take(&mut escaped);
+        match c {
+            '\\' if quoted && plain => escaped = true,
+            '"' if plain => quoted = !quoted,
+            _ => {}
+        }
+        *c == ']' && !quoted
+    };
+    header.char_indices().find(ends).map_or(header.len(), |(at, _)| at)
 }
 
 /// Value of `core.hooksPath` in git config text; the last assignment wins.
@@ -424,6 +449,14 @@ mod tests {
         assert_eq!(hooks_path_setting(text).as_deref(), Some("tools/hooks"));
         assert_eq!(hooks_path_setting("[CORE] hookspath=a\n[core]\nhookspath = b;c\n").as_deref(), Some("b"));
         assert_eq!(hooks_path_setting("[core]\nbare = true\n"), None);
+    }
+
+    /// Git skips a mark at the start, and a `]` in quotes belongs to the name.
+    #[test]
+    fn the_name_of_a_section_can_hold_a_bracket() {
+        let text = "\u{feff}[core] a = 1\n[x \"b]\\\"]\"] c = 2\n\td = 3\n[Y ] e = 4\n[z \"open]\nf = 5\n";
+        let found: Vec<_> = assignments(text).map(|(section, key, _)| format!("{section}.{key}")).collect();
+        assert_eq!(found, ["core.a", "x \"b]\\\"]\".c", "x \"b]\\\"]\".d", "y.e", "z \"open].f"]);
     }
 
     #[test]
