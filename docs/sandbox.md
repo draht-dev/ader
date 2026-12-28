@@ -855,9 +855,10 @@ for example, or if ader could not save the whole list.
   them all. What is nested too deep in there to be searched is closed (mode 000).
 * On a full disk there can be too little room for another name as well. Then ader closes the protected
   name where it is. A symlink cannot be closed, so it is deleted, and the warning says where it led.
-  Check what is closed before you open it with `chmod u+rwX`, or delete it. As long as it is there,
-  ader can refuse to change files or to start programs under Landlock. If closing does not help, the
-  warning says that the name could not be removed. Then do not run Git there before you have deleted it.
+  Check what is closed before you open it with `chmod u+rwX`, or delete it. As long as it is there, no
+  program starts under Landlock, because it could open the name again. If closing does not help, as
+  root for example, the warning says that the name could not be removed. Then do not run Git there
+  before you have deleted it.
 * The case of the letters does not matter. A build that writes a file `out/head` gets the warning every
   time, and each time the file ends up in `.ader/removed`.
 * ader never empties `.ader/removed`. When you need nothing from it any more, delete it:

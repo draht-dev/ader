@@ -1508,6 +1508,15 @@ fn scan_after(
             ));
         }
     }
+    // ader closes what it can neither move nor rename (see `leftovers`). A program could open it again, because Landlock
+    // does not forbid that.
+    let closed = |path: &&PathBuf| fs::symlink_metadata(path).is_ok_and(|meta| meta.mode() & 0o777 == 0);
+    if let Some(path) = out.names.iter().find(closed) {
+        out.incomplete.get_or_insert(format!(
+            "`{}` is closed (mode 000), and a program could open it: check it, and then open or delete it yourself",
+            sb.display(path)
+        ));
+    }
     // A right of Landlock belongs to the directory, not to the place. So it holds wherever the directory is mounted, also
     // for a repository that is mounted below it in only one of those places.
     let mounted = out.dirs.iter().filter(|(id, _)| withheld.contains(id));
@@ -1951,6 +1960,28 @@ mod tests {
         assert!(search(&sb).incomplete.unwrap().contains("nested too deep"));
         fs::remove_dir(&longest).unwrap();
         assert_eq!(search(&sb).incomplete, None);
+    }
+
+    /// ader closes what it can neither move nor rename. A later program could open that again.
+    #[test]
+    fn a_closed_protected_name_makes_the_search_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("a/b/.git")).unwrap();
+        fs::create_dir_all(root.join("c")).unwrap();
+        fs::write(root.join("c/HEAD"), "").unwrap();
+        std::os::unix::fs::symlink("nowhere", root.join("a/HEAD")).unwrap();
+        let sb = Sandbox::new(&root, &allow(&["."])).unwrap();
+        let why = || scan(&sb, sb.write_roots(), 1000, false).incomplete;
+        assert_eq!(why(), None);
+        for name in ["a/b/.git", "c/HEAD"] {
+            let set = |mode| fs::set_permissions(root.join(name), fs::Permissions::from_mode(mode)).unwrap();
+            set(0);
+            let closed = why().unwrap();
+            set(0o700);
+            assert!(closed.contains(name) && closed.contains(" is closed "), "{closed}");
+            assert_eq!(why(), None, "{name}");
+        }
     }
 
     /// Everything in `dir`, without following links.

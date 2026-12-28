@@ -437,6 +437,28 @@ fn a_project_with_directories_too_deep_to_be_searched_needs_bubblewrap() {
     });
 }
 
+/// Landlock does not forbid `chmod`, so no program may start there. With bubblewrap it works on a copy.
+#[test]
+fn no_program_opens_a_protected_name_that_ader_closed() {
+    each_backend(|backend| {
+        let f = Fixture::new();
+        let git = f.root().join("src/sub/.git");
+        fs::create_dir_all(&git).unwrap();
+        fs::set_permissions(&git, fs::Permissions::from_mode(0o000)).unwrap();
+        let h = host(f.root(), backend, |_| {});
+        let result = run(&h, "chmod 755 src/sub/.git; echo ran > src/ran");
+        let mode = fs::metadata(&git).unwrap().permissions().mode() & 0o777;
+        fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(mode, 0, "{backend:?}: {result:?}");
+        if backend == SandboxBackend::Landlock {
+            let e = violation(result, "sandbox");
+            assert!(e.message.contains("src/sub/.git") && e.message.contains(" is closed "), "{}", e.message);
+            assert!(!f.root().join("src/ran").exists());
+            run(&h, "echo ran > src/ran").unwrap();
+        }
+    });
+}
+
 #[test]
 fn a_closed_directory_above_the_project_does_not_keep_a_planted_name() {
     if rustix::process::geteuid().is_root() {
