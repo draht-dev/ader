@@ -52,6 +52,11 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
 }
 
+/// As a word of a shell script.
+fn quoted(path: &Path) -> String {
+    format!("'{}'", path.to_str().unwrap().replace('\'', r"'\''"))
+}
+
 /// For the user and for programs: whoever runs the tests may have no name in their settings.
 fn identity() -> Vec<(String, String)> {
     let name = |who: &str, what: &str, value: &str| (format!("GIT_{who}_{what}"), value.to_owned());
@@ -140,8 +145,7 @@ impl Repo {
     pub fn host_with_git(&self, dir: &Path, script: &str) -> ToolHost {
         let path = env::var_os("PATH").unwrap();
         let real = env::split_paths(&path).map(|dir| dir.join("git")).find(|git| git.is_file()).unwrap();
-        let real = real.to_str().unwrap().replace('\'', r"'\''");
-        let script = format!("#!/bin/sh\nreal() {{ '{real}' \"$@\"; }}\n{script}\n");
+        let script = format!("#!/bin/sh\nreal() {{ {} \"$@\"; }}\n{script}\n", quoted(&real));
         // Not written here: a program that another test starts at this moment would have it open, and then it cannot run.
         let write = ["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh", &script];
         assert!(Command::new("sh").args(write).arg(dir.join("git")).status().unwrap().success());
@@ -179,7 +183,7 @@ impl Repo {
         // Programs see this file as it is outside.
         let release = common.join("info/exclude");
         let wait = "touch ready.lock; until grep -q '# go' info/exclude; do sleep 0.02; done";
-        let wait = format!("cd '{}'; {wait}", common.display());
+        let wait = format!("cd {}; {wait}", quoted(common));
         thread::scope(|scope| {
             let run = scope.spawn(|| super::sh(&host, &format!("{script}\n{wait}")));
             let start = Instant::now();
