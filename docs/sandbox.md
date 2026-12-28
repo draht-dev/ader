@@ -817,7 +817,8 @@ covers it minus the protected ones (`crates/tools/src/sandbox.rs`).
   the search cannot be completed (a directory of another owner), the call fails with a
   `Violation` and is never reported as a success.
 * Search cost is paid on every call (see below). Symlinks are not granted; their targets follow
-  the rules for the target. The scratch directory is the one writable place below `.ader`.
+  the rules for the target. Programs cannot write in `.ader`. Each call gets its own scratch directory
+  under the staging root, normally in the user's cache.
 
 ### Names that ader moved away
 
@@ -859,19 +860,24 @@ for example, or if ader could not save the whole list.
   directory in `allow.write` that is outside the project, too. It does not look into closed directories.
 * A directory that is nested too deep to be searched goes to `.ader/removed` as a whole. If it cannot be
   moved, ader closes it (mode 000) where it is.
-* On a full disk there can be too little room for another name as well. Then ader closes the protected
+* On a full disk there can be too little room for another name as well. Some file systems also lack
+  the option to rename a file without replacing an existing one. In either case ader closes the protected
   name where it is. Check what is closed before you open it with `chmod u+rwX`, or delete it. As long as
   it is there, no program starts under Landlock, because it could open the name again. If closing does not
   help, as root for example, the warning says that the name could not be removed. Then do not run Git
   there before you have deleted it.
-* Two kinds of names are deleted in that case, and what they stand for stays. One is a symlink, which has no
-  mode of its own. The warning says where it led. The other is one of several names of a file (hard links).
-  Its mode is the same under all of them, so ader would close a file that you may use. The warning gives the
-  inode, and `find . -inum <number>` finds the other names.
+* Two kinds of names are deleted in that case. A symlink has no mode of its own. Hard links share
+  permissions, so closing one would close a file you may use. If ader cannot check the link count or
+  clear the temporary directory, it leaves the hard link alone and warns you.
+* For the first ten names shown, the warning gives the symlink target (long targets can be shortened)
+  or the file's device and inode numbers. Another hard link can be outside the project. On Linux, check
+  the device with `stat -c %d <directory>` and run `find <directory> -xdev -inum <inode>` on that device.
+  The same inode number on a different device identifies a different file.
 * The case of the letters does not matter. A build that writes a file `out/head` gets the warning every
   time, and each time ader takes the file away.
-* ader never empties `.ader/removed`. When you need nothing from it any more, open the directories in it and
-  delete it:
+* ader never empties `.ader/removed`. When you no longer need its contents, check for mounts inside it,
+  including bind mounts. **Unmount them first.** Both commands below descend into mounted directories
+  and could change permissions or delete files there. After unmounting, run these commands in the project.
 
   ```sh
   find .ader/removed -type d -exec chmod u+rwx {} \;

@@ -444,7 +444,7 @@ fn what_cannot_be_moved_to_the_shelf_gets_another_name_in_its_place() {
 }
 
 fn shelf(root: &Path) -> Shelf {
-    Shelf { state: root.join(".ader"), scratch: None, made: None, closed: Vec::new() }
+    Shelf { state: root.join(".ader"), scratch: Scratch::Gone, made: None, closed: Vec::new() }
 }
 
 fn opened(dir: &Path) -> OwnedFd {
@@ -452,7 +452,7 @@ fn opened(dir: &Path) -> OwnedFd {
 }
 
 fn disarmed(dir: &Path, name: &str) -> (bool, String) {
-    disarm(opened(dir).as_fd(), OsStr::new(name), Errno::NOSPC)
+    disarm(opened(dir).as_fd(), OsStr::new(name), Errno::NOSPC, &Scratch::Gone)
 }
 
 /// Two aders in two containers can have the same process number, at the same moment.
@@ -686,10 +686,12 @@ fn a_link_that_cannot_be_moved_is_deleted() {
     assert_eq!((names(&root), mode(&root.join("data")) & 0o700), (vec!["data".to_owned()], 0o700));
     // The user has to be able to make it again: every byte counts, and what does not fit is seen to be missing.
     let (data, long) = (root.join("data"), "x".repeat(1000));
-    let targets: [(&[u8], &str); 4] = [
+    let escaped_target = format!("{}\\", &long[..299]);
+    let targets: [(&[u8], &str); 5] = [
         (data.as_os_str().as_bytes(), &data.display().to_string()),
         (b"a\xffb\n", "a\\xffb\\n"),
         (&long.as_bytes()[..300], &long[..300]),
+        (escaped_target.as_bytes(), &format!("{escaped_target}\\")),
         (long.as_bytes(), &format!("{}…{}", &long[..200], &long[..50])),
     ];
     for (target, shown) in targets {
@@ -715,9 +717,10 @@ fn a_file_with_other_names_that_cannot_be_moved_only_loses_this_one() {
     for name in ["HEAD", "ader.toml"] {
         fs::hard_link(&notes, root.join(name)).unwrap();
         let (gone, how) = disarmed(&root, name);
-        let inode = fs::metadata(&notes).unwrap().ino();
+        let meta = fs::metadata(&notes).unwrap();
+        let (device, inode) = (meta.dev(), meta.ino());
         let expected = format!(
-            "another name of the file with inode {inode}, deleted, because it cannot be moved: No space"
+            "another name of the file with inode {inode} on device {device}, deleted, because it cannot be moved: No space"
         );
         assert!(gone && how.starts_with(&expected), "{how}");
         assert_eq!((names(&root), mode(&notes)), (vec!["notes".to_owned()], 0o640));
@@ -726,6 +729,32 @@ fn a_file_with_other_names_that_cannot_be_moved_only_loses_this_one() {
     // This is its last name.
     let (gone, _) = disarmed(&root, "notes");
     assert_eq!((gone, names(&root), mode(&notes)), (false, vec!["notes".to_owned()], 0));
+}
+
+#[test]
+fn a_link_in_scratch_does_not_count_if_removing_scratch_failed() {
+    let (_dir, root) = project();
+    let scratch = scratch(&root);
+    fs::create_dir(&scratch).unwrap();
+    fs::write(root.join("HEAD"), "keep").unwrap();
+    let mut shelf = shelf(&root);
+    shelf.scratch = Scratch::Pending(scratch.clone());
+    shelf.state = root.join("missing");
+    let dir = opened(&root);
+    // The directory is no longer empty when removal reaches it.
+    let at = root.clone();
+    let step = move |name: &OsStr| {
+        if name == "scratch" {
+            fs::hard_link(at.join("HEAD"), at.join(".ader/scratch/copy")).unwrap();
+        }
+    };
+    let name = OsStr::new("HEAD");
+    let moved = meanwhile(step, || shelf.take(dir.as_fd(), name, Path::new(name)));
+    assert!(moved.is_err() && scratch.join("copy").exists());
+    let (gone, how) = disarm(dir.as_fd(), name, Errno::NOSPC, &shelf.scratch);
+    assert!(!gone && how.contains("could NOT be removed"), "{how}");
+    remove_tree(&scratch).unwrap();
+    assert_eq!(fs::read_to_string(root.join("HEAD")).unwrap(), "keep");
 }
 
 /// Somebody else's directory can be closed to this user already. They could open it again.

@@ -52,7 +52,8 @@ const NAMED: usize = 10;
 pub fn remove_planted(sb: &Sandbox, given: &Native, scratch: &Path) -> Planted {
     let mut planted = Planted::default();
     let state = sb.root().join(".ader");
-    let mut shelf = Shelf { state, scratch: Some(scratch.to_owned()), made: None, closed: Vec::new() };
+    let mut shelf =
+        Shelf { state, scratch: Scratch::Pending(scratch.to_owned()), made: None, closed: Vec::new() };
     for root in &given.roots {
         let mut closed = Vec::new();
         let dir = reach(root, &mut closed);
@@ -157,7 +158,7 @@ impl Search<'_> {
                         }
                         // Somebody was faster.
                         Err(Errno::NOENT) => return,
-                        Err(e) => disarm(dir, name, e),
+                        Err(e) => disarm(dir, name, e, &self.shelf.scratch),
                     }
                 };
                 self.planted.in_place = true;
@@ -195,19 +196,28 @@ impl Search<'_> {
 
 /// Makes `name` in `dir` harmless, which can be neither moved nor renamed because of `e`. On a full disk a full directory
 /// has no room for another name. Returns whether it is gone, and what became of it.
-fn disarm(dir: BorrowedFd<'_>, name: &OsStr, e: Errno) -> (bool, String) {
+fn disarm(dir: BorrowedFd<'_>, name: &OsStr, e: Errno, scratch: &Scratch) -> (bool, String) {
     let because = format!("because it cannot be moved: {e}");
     // A link has no permissions of its own, and a file has the same ones under all its names. So whoever closes them can hit
     // what came with the project, or what the user works with. That stays, and this is only one way to it.
     let one_of_several = match (readlinkat(dir, name, Vec::new()), there(dir, name)) {
         (Ok(target), _) => {
-            let target = escaped(Path::new(OsStr::from_bytes(target.as_bytes())));
-            Some(format!("a link to `{}`", without_middle(&target)))
+            let path = Path::new(OsStr::from_bytes(target.as_bytes()));
+            let shown = escaped(path);
+            // Escaping even one backslash can push a short target over the message limit.
+            let shown =
+                if path.to_string_lossy().chars().count() <= 300 { shown } else { without_middle(&shown) };
+            Some(format!("a link to `{shown}`"))
         }
         (_, Ok(it)) if it.st_nlink > 1 && FileType::from_raw_mode(it.st_mode) != FileType::Directory => {
-            Some(format!("another name of the file with inode {}", it.st_ino))
+            if !matches!(scratch, Scratch::Gone) {
+                return (false, format!("could NOT be removed: another name may be temporary ({e})"));
+            }
+            Some(format!("another name of the file with inode {} on device {}", it.st_ino, it.st_dev))
         }
-        _ => None,
+        (_, Ok(_)) => None,
+        // Then nobody knows whether it has others.
+        (_, Err(_)) => return (false, format!("could NOT be removed: {e}")),
     };
     if let Some(what) = one_of_several {
         if unlinkat(dir, name, AtFlags::empty()).is_ok() {
@@ -279,10 +289,16 @@ struct Shelf {
     /// The project's `.ader`.
     state: PathBuf,
     /// The program's own directory, until ader deletes it.
-    scratch: Option<PathBuf>,
+    scratch: Scratch,
     made: Option<Result<Made>>,
     /// As in [`reach`].
     closed: Vec<(OwnedFd, u32)>,
+}
+
+enum Scratch {
+    Pending(PathBuf),
+    Gone,
+    Failed,
 }
 
 struct Made {
@@ -305,8 +321,9 @@ fn about(shelf: &str) -> String {
          repository, and a program may have put some there. Many shell prompts run Git in every directory that you enter.\n\n\
          If one of them is yours: chmod 700 the directory, read `config` and `hooks` without going there, and move it\n\
          back.\n\n\
-         To delete the others, run this in the project. It opens directories only, because a file in there can be another\n\
-         name of one that you use.\n\n\
+         Before deleting the others, check for mounts inside this directory, including bind mounts. Unmount them first.\n\
+         Then run these commands in the project. Only change permissions on directories. A file can have another name\n\
+         that you use.\n\n\
          find .ader/removed/{shelf} -type d -exec chmod u+rwx {{}} \\;\n\
          rm -rf .ader/removed/{shelf}\n\n"
     )
@@ -316,13 +333,16 @@ impl Shelf {
     /// Moves `name` from `dir` there and returns the path of the list. `was` is where it was.
     fn take(&mut self, dir: BorrowedFd<'_>, name: &OsStr, was: &Path) -> Result<PathBuf> {
         let moved = self.put(dir, name, was);
-        if moved.is_ok() || there(dir, name).is_err() {
+        if moved.is_ok() || matches!(there(dir, name), Err(Errno::NOENT)) {
             return moved;
         }
-        let Some(scratch) = self.scratch.take() else { return moved };
+        let Scratch::Pending(scratch) = &self.scratch else { return moved };
         // That can be what fills the disk. And a name in there would count as another one of a file (see [`disarm`]),
         // although it goes with the call.
-        let _ = remove_tree(&scratch);
+        self.scratch = match remove_tree(scratch) {
+            Ok(()) => Scratch::Gone,
+            Err(_) => Scratch::Failed,
+        };
         self.made.take_if(|made| made.is_err());
         self.put(dir, name, was)
     }
