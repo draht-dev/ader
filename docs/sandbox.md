@@ -592,6 +592,9 @@ normal permissions. Under Landlock a program cannot create or remove entries bes
 - A link in a hooks directory can lead to a directory. Git does not run that one, but it would run a file in its place.
   What is in it is free, like everything else that a hook uses.
 
+A regular file can be in the way of hooks or settings, like `tools/file` with `core.hooksPath = tools/file/hooks`. Git
+finds nothing there until a directory takes the place of the file. So the file is protected, too.
+
 A rename can move a repository with its hooks and includes. If moving it would change which
 external paths its settings name or its hooks link to, or if such a path leads through the old place,
 `fs.rename` refuses the move. A successful move updates the index.
@@ -614,7 +617,8 @@ call. So ader does not treat what it cannot open as missing:
   a repository names are not protected. The native backend starts no program until they are all open.
 - **A closed directory in a read root outside these:** skipped without a notice, because home directories are full of
   them.
-- **Closed by somebody else:** skipped, because no program of this user can open it.
+- **Closed by somebody else:** skipped, because no program of this user can open it. If the path to hooks or settings
+  leads into such a directory, it keeps its place.
 
 With bubblewrap a program cannot hide a repository this way: changes that would close a directory with something
 protected in it to its owner are refused.
