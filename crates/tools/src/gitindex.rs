@@ -38,7 +38,8 @@ impl Index {
             Some(why) => Err(not_started(function, why)),
             None => Ok(()),
         };
-        let mut found = search(sb, check)?;
+        let closed = self.lock().as_ref().map(|search| search.closed.clone()).unwrap_or_default();
+        let mut found = search(sb, &closed, check)?;
         check()?;
         let mut known = self.lock();
         // Another directory can have been closed since the last search.
@@ -98,8 +99,15 @@ impl Search {
     }
 }
 
-fn search(sb: &Sandbox, check: impl Fn() -> Result<(), HostError>) -> Result<Search, HostError> {
-    let mut found = Search::default();
+/// `closed` is what the last search could not look into.
+fn search(
+    sb: &Sandbox,
+    closed: &BTreeSet<PathBuf>,
+    check: impl Fn() -> Result<(), HostError>,
+) -> Result<Search, HostError> {
+    // This search can reach its limit before it gets to them.
+    let still = closed.iter().filter(|dir| gitconfig::is_closed(dir)).cloned().collect();
+    let mut found = Search { closed: still, ..Search::default() };
     let mut notices = Vec::new();
     let mut left = sb.index_limit;
     let mut roots = vec![sb.root()];
@@ -111,9 +119,11 @@ fn search(sb: &Sandbox, check: impl Fn() -> Result<(), HostError>) -> Result<Sea
         .filter(|read| !roots.iter().any(|root| read.starts_with(root)))
         .collect();
     let mut seeded = BTreeSet::new();
+    // Nobody has seen what was closed, while the rest is known from the last search.
+    let unseen = closed.iter().map(PathBuf::as_path).collect();
     // Start the project and every write root together, even deeply nested write roots.
     // Finish them breadth-first before spending any of the remaining budget on read roots.
-    'all: for batch in [roots, reads] {
+    'all: for batch in [unseen, roots, reads] {
         let mut queue = VecDeque::new();
         for root in batch {
             if seeded.insert(root)
