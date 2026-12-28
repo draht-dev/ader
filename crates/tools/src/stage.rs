@@ -1046,14 +1046,19 @@ pub fn list_first(sb: &Sandbox, items: &[(PathBuf, String)], count: usize) -> St
     text.join(", ")
 }
 
-/// `path` for a message, relative to the project. A program can make one of any length.
+/// `path` for a message, relative to the project and on one line.
 pub fn short(sb: &Sandbox, path: &Path) -> String {
-    let text: Vec<char> = sb.display(path).chars().collect();
-    let part = |chars: &[char]| chars.iter().collect::<String>().escape_debug().to_string();
-    if text.len() <= 300 {
-        return part(&text);
+    without_middle(&sb.display(path).escape_debug().to_string())
+}
+
+/// A program can make a path of any length. For a message the beginning and the end of a long one are enough.
+pub fn without_middle(path: &str) -> String {
+    let count = path.chars().count();
+    if count <= 300 {
+        return path.to_owned();
     }
-    format!("{}…{}", part(&text[..200]), part(&text[text.len() - 50..]))
+    let first: String = path.chars().take(200).collect();
+    first + "…" + &path.chars().skip(count - 50).collect::<String>()
 }
 
 #[cfg(test)]

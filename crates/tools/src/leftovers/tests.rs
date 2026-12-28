@@ -445,6 +445,10 @@ fn opened(dir: &Path) -> OwnedFd {
     openat(CWD, dir, path_flags(), Mode::empty()).unwrap()
 }
 
+fn disarmed(dir: &Path, name: &str) -> (bool, String) {
+    disarm(opened(dir).as_fd(), OsStr::new(name), Errno::NOSPC)
+}
+
 /// Two aders in two containers can have the same process number, at the same moment.
 #[test]
 fn a_shelf_that_is_there_already_is_not_touched() {
@@ -459,6 +463,35 @@ fn a_shelf_that_is_there_already_is_not_touched() {
     assert!(shelf.leave().is_empty());
     assert_eq!(names(&root.join(".ader/removed")), ["now"]);
     assert_eq!((names(&other), mode(&other) & 0o700), (vec!["1".to_owned()], 0o700));
+}
+
+#[test]
+fn without_a_list_there_is_no_shelf() {
+    let (_dir, root) = project();
+    let removed = root.join(".ader/removed");
+    fs::create_dir(&removed).unwrap();
+    fs::write(removed.join("now.txt"), "of the other one").unwrap();
+    let mut shelf = shelf(&root);
+    let made = shelf.make("now".into());
+    assert_eq!(made.as_ref().err(), Some(&Errno::EXIST));
+    shelf.made = Some(made);
+    assert!(shelf.leave().is_empty());
+    assert_eq!(names(&removed), ["now.txt"]);
+    assert_eq!(fs::read_to_string(removed.join("now.txt")).unwrap(), "of the other one");
+}
+
+/// A network file system can say that a move failed, and not even say where the name is now.
+#[test]
+fn a_shelf_that_turns_out_not_to_be_empty_is_closed() {
+    let (_dir, root) = project();
+    let mut shelf = shelf(&root);
+    let made = shelf.make("now".into()).unwrap();
+    fs::create_dir(root.join(".ader/removed/now/1")).unwrap();
+    shelf.made = Some(Ok(made));
+    let doubts = shelf.leave();
+    assert!(doubts.last().unwrap().starts_with("`.ader/removed/now.txt` may lack something"), "{doubts:?}");
+    assert_eq!(names(&root.join(".ader/removed")), ["now", "now.txt"]);
+    assert_eq!(mode(&root.join(".ader/removed/now")), 0);
 }
 
 #[test]
@@ -527,16 +560,16 @@ fn a_directory_that_no_search_reaches_is_closed_without_a_shelf() {
     fs::remove_dir(root.join(".ader")).unwrap();
     drop(nest(&root, "d", 300));
     let planted = clean(&root);
-    let [(path, how)] = &planted.removed[..] else { panic!("{planted:?}") };
+    let [(path, how)] = &planted.kept[..] else { panic!("{planted:?}") };
     assert_eq!(path.strip_prefix(&root).unwrap().components().count(), 257);
-    assert!(how.starts_with("nested too deep, renamed to `ader-removed-d-"), "{how}");
-    let above = path.parent().unwrap();
-    assert_eq!(mode(&above.join(&names(above)[0])), 0);
-    assert_eq!(planted.count, 1);
+    // Under its own name, which does no harm: another one could come up in the list that ader is reading.
+    assert_eq!((names(path.parent().unwrap()), mode(path)), (vec!["d".to_owned()], 0));
+    assert_eq!((planted.count, planted.removed.len()), (1, 0));
     // For root a closed directory is open. Then nobody knows what is in there, and ader says so.
     let open =
         planted.incomplete.is_some_and(|why| why.ends_with("` is nested too deep, and could not be closed"));
-    assert_eq!((open, how.ends_with("` and closed")), (geteuid().is_root(), !geteuid().is_root()), "{how}");
+    let closed = how.starts_with("nested too deep, closed, because it cannot be moved: ");
+    assert_eq!((open, closed), (geteuid().is_root(), !geteuid().is_root()), "{how}");
 }
 
 /// A program can fill the disk, and then there is no shelf. This must not become a way to stop the search.
@@ -609,20 +642,63 @@ fn a_link_that_cannot_be_moved_is_deleted() {
     let (_dir, root) = project();
     fs::create_dir(root.join("data")).unwrap();
     symlink("data", root.join(".git")).unwrap();
-    let sb = sandbox(&root, ".");
-    let disarmed = |dir: &Path, name: &str| disarm(&sb, opened(dir).as_fd(), OsStr::new(name), Errno::NOSPC);
     let (gone, how) = disarmed(&root, ".git");
     assert!(
         gone && how.starts_with("a link to `data`, deleted, because it cannot be moved: No space"),
         "{how}"
     );
     assert_eq!((names(&root), mode(&root.join("data")) & 0o700), (vec!["data".to_owned()], 0o700));
+    // The user has to be able to make it again: every byte counts, and what does not fit is seen to be missing.
+    let (data, long) = (root.join("data"), "x".repeat(1000));
+    let targets: [(&[u8], &str); 4] = [
+        (data.as_os_str().as_bytes(), &data.display().to_string()),
+        (b"a\xffb\n", "a\\xffb\\n"),
+        (&long.as_bytes()[..300], &long[..300]),
+        (long.as_bytes(), &format!("{}…{}", &long[..200], &long[..50])),
+    ];
+    for (target, shown) in targets {
+        symlink(OsStr::from_bytes(target), root.join(".git")).unwrap();
+        let (gone, how) = disarmed(&root, ".git");
+        assert!(gone && how.starts_with(&format!("a link to `{shown}`, deleted, ")), "{how}");
+    }
     // Here nobody can delete the link or close the directory, not even root.
     let own = Path::new("/proc").join(std::process::id().to_string());
     for name in ["cwd", "fd"] {
         let (gone, how) = disarmed(&own, name);
         assert!(!gone && how.starts_with("could NOT be removed: No space"), "{name}: {how}");
     }
+}
+
+/// Whoever closes a file closes it under all its names, and one of them can be the user's.
+#[test]
+fn a_file_with_other_names_that_cannot_be_moved_only_loses_this_one() {
+    let (_dir, root) = project();
+    let notes = root.join("notes");
+    fs::write(&notes, "keep").unwrap();
+    set(&notes, 0o640);
+    for name in ["HEAD", "ader.toml"] {
+        fs::hard_link(&notes, root.join(name)).unwrap();
+        let (gone, how) = disarmed(&root, name);
+        let inode = fs::metadata(&notes).unwrap().ino();
+        let expected = format!(
+            "another name of the file with inode {inode}, deleted, because it cannot be moved: No space"
+        );
+        assert!(gone && how.starts_with(&expected), "{how}");
+        assert_eq!((names(&root), mode(&notes)), (vec!["notes".to_owned()], 0o640));
+        assert_eq!(fs::read_to_string(&notes).unwrap(), "keep");
+    }
+    // This is its last name.
+    let (gone, _) = disarmed(&root, "notes");
+    assert_eq!((gone, names(&root), mode(&notes)), (false, vec!["notes".to_owned()], 0));
+}
+
+/// Somebody else's directory can be closed to this user already. They could open it again.
+#[test]
+fn only_what_ader_closed_counts_as_closed() {
+    // Nobody can change the mode of this one, and only its owner and root may read it.
+    assert!(!shut(&opened(Path::new("/proc/1/fd"))));
+    let (_dir, root) = project();
+    assert_eq!(shut(&opened(&root.join(".ader"))), !geteuid().is_root());
 }
 
 // ---- deleting ader's own directory of a call ----

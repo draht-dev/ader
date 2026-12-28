@@ -9,7 +9,8 @@
 //!
 //! What cannot be moved there keeps its place. A program can bring that about, it only has to fill the disk. So nothing may
 //! be easier for it then: ader gives such a name another one and searches what is in it within the same limits as
-//! everything else, and closes what it does not search or cannot rename.
+//! everything else, and closes what it does not search or cannot rename. Only a name that stands for something which stays
+//! is deleted then: a link, and one of several names of a file.
 //!
 //! ader keeps no list of the names that were there before. It could mislead: with two aders in one project, a program of
 //! one can put another directory in the place of one that held a repository.
@@ -32,14 +33,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ader_hooks::now_rfc3339;
 use rustix::fs::{
     chmod, fstat, mkdirat, openat, openat2, readlinkat, renameat, renameat_with, statat, unlinkat, AtFlags,
-    Dir, FileType, Mode, OFlags, RenameFlags, ResolveFlags, CWD,
+    Dir, FileType, Mode, OFlags, RenameFlags, ResolveFlags, Stat, CWD,
 };
 use rustix::io::{Errno, Result};
+use rustix::path::Arg;
 use rustix::process::geteuid;
 
 use crate::paths::Sandbox;
 use crate::sandbox::{protected_name, too_deep, Native, Planted};
-use crate::stage::short;
+use crate::stage::{short, without_middle};
 
 /// How many paths are kept for the message.
 const NAMED: usize = 10;
@@ -99,7 +101,7 @@ impl Search<'_> {
             // In the order of the search before the program, which gives nothing that it passes over.
             if protected {
                 if writable {
-                    self.take(dir, name, "");
+                    self.take(dir, name, false);
                 }
             } else if !self.sb.in_config(&self.path) {
                 #[cfg(test)]
@@ -108,7 +110,7 @@ impl Search<'_> {
                 if inner.is_err() || !too_deep(self.root, &self.path) {
                     self.enter(inner, writable);
                 } else if writable {
-                    self.take(dir, name, "nested too deep, ");
+                    self.take(dir, name, true);
                 }
             }
             self.path.pop();
@@ -116,8 +118,9 @@ impl Search<'_> {
         Ok(())
     }
 
-    /// Takes `name`, which is at `self.path`, out of `dir`.
-    fn take(&mut self, dir: BorrowedFd<'_>, name: &OsStr, why: &str) {
+    /// Takes `name`, which is at `self.path`, out of `dir`. `deep`: the name itself does no harm, but the directory is
+    /// too deep to be searched.
+    fn take(&mut self, dir: BorrowedFd<'_>, name: &OsStr, deep: bool) {
         #[cfg(test)]
         tests::somebody_else_acts(name);
         let was = self.path.strip_prefix(self.sb.root()).unwrap_or(&self.path);
@@ -128,29 +131,32 @@ impl Search<'_> {
                 (true, "moved away".to_owned())
             }
             // From another file system, for example.
-            Err(_) => {
-                let (gone, outcome) = match rename(dir, name) {
-                    Ok(other) => {
-                        let mut outcome = format!("renamed to `{other}`");
-                        let opened = openat(dir, &other, path_flags(), Mode::empty());
-                        let path = self.path.with_file_name(other);
-                        match opened {
-                            Ok(dir) if too_deep(self.root, &path) => {
-                                if shut(&dir) {
-                                    outcome += " and closed";
-                                } else {
-                                    let path = short(self.sb, &path);
-                                    let why = format!("`{path}` is nested too deep, and could not be closed");
-                                    self.planted.incomplete.get_or_insert(why);
-                                }
-                            }
-                            opened => inner = Some((path, opened)),
-                        }
-                        (true, outcome)
+            Err(e) => {
+                let here = self.path.clone();
+                let (gone, outcome) = if deep {
+                    // Another name would not help. And some file systems name what was renamed again in the list of `dir`,
+                    // which ader is still reading, so this could go on without end.
+                    match self.close_deep(dir, name, &here) {
+                        Some(true) => (false, format!("closed, because it cannot be moved: {e}")),
+                        Some(false) => (false, format!("could NOT be removed: {e}")),
+                        None => return,
                     }
-                    // Somebody was faster.
-                    Err(Errno::NOENT) => return,
-                    Err(e) => disarm(self.sb, dir, name, e),
+                } else {
+                    match rename(dir, name) {
+                        Ok(other) => {
+                            let path = here.with_file_name(&other);
+                            let mut outcome = format!("renamed to `{other}`");
+                            if !too_deep(self.root, &path) {
+                                inner = Some((path, openat(dir, &other, path_flags(), Mode::empty())));
+                            } else if self.close_deep(dir, OsStr::new(&other), &path) == Some(true) {
+                                outcome += " and closed";
+                            }
+                            (true, outcome)
+                        }
+                        // Somebody was faster.
+                        Err(Errno::NOENT) => return,
+                        Err(e) => disarm(dir, name, e),
+                    }
                 };
                 self.planted.in_place = true;
                 (gone, outcome)
@@ -159,6 +165,7 @@ impl Search<'_> {
         self.planted.count += 1;
         let list = if gone { &mut self.planted.removed } else { &mut self.planted.kept };
         if list.len() < NAMED {
+            let why = if deep { "nested too deep, " } else { "" };
             list.push((self.path.clone(), format!("{why}{outcome}")));
         }
         // It stays where programs work. With a `HEAD` in it, they could create nothing beside it any more.
@@ -167,17 +174,42 @@ impl Search<'_> {
             self.enter(dir, true);
         }
     }
+
+    /// Closes the directory `name` in `dir`, which is at `path` and too deep to be searched. Returns whether that helped,
+    /// and None if it is gone or no directory.
+    fn close_deep(&mut self, dir: BorrowedFd<'_>, name: &OsStr, path: &Path) -> Option<bool> {
+        let closed = match openat(dir, name, path_flags(), Mode::empty()) {
+            Err(Errno::NOENT | Errno::NOTDIR) => return None,
+            it => it.is_ok_and(|it| shut(&it)),
+        };
+        if !closed {
+            let path = short(self.sb, path);
+            let why = format!("`{path}` is nested too deep, and could not be closed");
+            self.planted.incomplete.get_or_insert(why);
+        }
+        Some(closed)
+    }
 }
 
 /// Makes `name` in `dir` harmless, which can be neither moved nor renamed because of `e`. On a full disk a full directory
 /// has no room for another name. Returns whether it is gone, and what became of it.
-fn disarm(sb: &Sandbox, dir: BorrowedFd<'_>, name: &OsStr, e: Errno) -> (bool, String) {
+fn disarm(dir: BorrowedFd<'_>, name: &OsStr, e: Errno) -> (bool, String) {
     let because = format!("because it cannot be moved: {e}");
-    // A link has no permissions, and can lead to a repository that came with the project. It is only a path.
-    if let Ok(target) = readlinkat(dir, name, Vec::new()) {
+    // A link has no permissions of its own, and a file has the same ones under all its names. So whoever closes them can hit
+    // what came with the project, or what the user works with. That stays, and this is only one way to it.
+    let one_of_several = match (readlinkat(dir, name, Vec::new()), there(dir, name)) {
+        (Ok(target), _) => {
+            let target = escaped(Path::new(OsStr::from_bytes(target.as_bytes())));
+            Some(format!("a link to `{}`", without_middle(&target)))
+        }
+        (_, Ok(it)) if it.st_nlink > 1 && FileType::from_raw_mode(it.st_mode) != FileType::Directory => {
+            Some(format!("another name of the file with inode {}", it.st_ino))
+        }
+        _ => None,
+    };
+    if let Some(what) = one_of_several {
         if unlinkat(dir, name, AtFlags::empty()).is_ok() {
-            let target = short(sb, Path::new(OsStr::from_bytes(target.as_bytes())));
-            return (true, format!("a link to `{target}`, deleted, {because}"));
+            return (true, format!("{what}, deleted, {because}"));
         }
     } else {
         let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -197,6 +229,10 @@ fn rename(dir: BorrowedFd<'_>, name: &OsStr) -> Result<String> {
     Ok(other)
 }
 
+fn there(dir: BorrowedFd<'_>, name: impl Arg) -> Result<Stat> {
+    statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
+}
+
 /// Moves `name` from `dir` to `to`, where it is called `other`. It keeps its mode, and what is there already stays.
 fn relocate(dir: BorrowedFd<'_>, name: &OsStr, to: BorrowedFd<'_>, other: &str) -> Result<()> {
     // A directory that moves gets another `..`. For that its owner has to be allowed to write in it.
@@ -204,15 +240,21 @@ fn relocate(dir: BorrowedFd<'_>, name: &OsStr, to: BorrowedFd<'_>, other: &str) 
     let closed = inner.as_ref().and_then(|inner| give_access(inner, 0o700));
     let moved = match renameat_with(dir, name, to, other, RenameFlags::NOREPLACE) {
         // Not every file system can do that.
-        Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => renameat(dir, name, to, other),
+        Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => match there(to, other) {
+            Ok(_) => Err(Errno::EXIST),
+            Err(_) => renameat(dir, name, to, other),
+        },
         moved => moved,
     };
     if let Some((inner, mode)) = inner.zip(closed) {
         set_mode(&inner, mode);
     }
+    // A network file system can report that it failed although it did it, and then not find it either. What is no longer where
+    // it was counts as moved, or nobody would hear of it.
+    let done =
+        |e| there(to, other).is_ok() || e != Errno::NOENT && matches!(there(dir, name), Err(Errno::NOENT));
     match moved {
-        // A network file system can report that it failed although it did it.
-        Err(e) if e != Errno::EXIST && statat(to, other, AtFlags::SYMLINK_NOFOLLOW).is_ok() => Ok(()),
+        Err(e) if e != Errno::EXIST && done(e) => Ok(()),
         moved => moved,
     }
 }
@@ -255,10 +297,14 @@ fn about(shelf: &str) -> String {
     format!(
         "These names were new after a program ran under Landlock. ader cannot tell who made them, so it moved them to\n\
          the directory `{shelf}`, each under its number.\n\n\
-         ader closed the directory (mode 000), because Git runs commands from the settings of a repository, and a program\n\
-         may have put some there. Many shell prompts run Git in every directory that you enter.\n\n\
+         ader closes the directory (mode 000) when the call ends, because Git runs commands from the settings of a\n\
+         repository, and a program may have put some there. Many shell prompts run Git in every directory that you enter.\n\n\
          If one of them is yours: chmod 700 the directory, read `config` and `hooks` without going there, and move it\n\
-         back. If none is: chmod -R u+rwX the directory and delete it.\n\n"
+         back.\n\n\
+         To delete the others, run this in the project. It opens directories only, because a file in there can be another\n\
+         name of one that you use.\n\n\
+         find .ader/removed/{shelf} -type d -exec chmod u+rwx {{}} \\;\n\
+         rm -rf .ader/removed/{shelf}\n\n"
     )
 }
 
@@ -291,10 +337,19 @@ impl Shelf {
         let dir = self.step(above.try_clone().map_err(|_| Errno::MFILE)?, &name, true)?;
         let list = format!("{name}.txt");
         let flags = OFlags::WRONLY | OFlags::APPEND | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
-        let mut lines = File::from(openat(&above, &list, flags, Mode::RUSR | Mode::WUSR)?);
-        lines.write_all(about(&name).as_bytes()).map_err(|_| Errno::IO)?;
+        let lines =
+            openat(&above, &list, flags, Mode::RUSR | Mode::WUSR).map(File::from).and_then(|mut lines| {
+                // On a full disk.
+                lines.write_all(about(&name).as_bytes()).map(|()| lines).map_err(|_| {
+                    let _ = unlinkat(&above, &list, AtFlags::empty());
+                    Errno::IO
+                })
+            });
+        if lines.is_err() {
+            let _ = unlinkat(&above, &name, AtFlags::REMOVEDIR);
+        }
         let list = self.state.join("removed").join(list);
-        Ok(Made { name, above, dir, list, lines: Some(lines), count: 0 })
+        Ok(Made { name, above, dir, list, lines: Some(lines?), count: 0 })
     }
 
     /// Makes the directory `name` in `dir` and opens it. If it is not to be `new`, it can be there already.
@@ -312,8 +367,11 @@ impl Shelf {
     /// Leaves everything as it was, but for the names that are there now. Returns what the user has to know about those.
     fn leave(self) -> Vec<String> {
         let mut doubts = Vec::new();
-        match self.made {
-            Some(Ok(made)) if made.count > 0 => {
+        if let Some(Ok(made)) = self.made {
+            // If it is not empty after all, a network file system was wrong about a move.
+            if made.count == 0 && unlinkat(&made.above, &made.name, AtFlags::REMOVEDIR).is_ok() {
+                let _ = unlinkat(&made.above, format!("{}.txt", made.name), AtFlags::empty());
+            } else {
                 let shelf = format!(".ader/removed/{}", made.name);
                 if !shut(&made.dir) {
                     doubts.push(format!(
@@ -322,15 +380,12 @@ impl Shelf {
                     ));
                 }
                 // On a network there can be too little room without anybody having said so.
-                if !made.lines.is_some_and(|lines| lines.sync_all().is_ok()) {
-                    doubts.push(format!("`{shelf}.txt` may lack something."));
+                if made.count == 0 || !made.lines.is_some_and(|lines| lines.sync_all().is_ok()) {
+                    doubts.push(format!(
+                        "`{shelf}.txt` may lack something, or name something that is not there."
+                    ));
                 }
             }
-            Some(Ok(made)) => {
-                let _ = unlinkat(&made.above, format!("{}.txt", made.name), AtFlags::empty());
-                let _ = unlinkat(&made.above, made.name, AtFlags::REMOVEDIR);
-            }
-            _ => {}
         }
         close(self.closed);
         doubts
@@ -394,7 +449,9 @@ fn give_access(dir: &OwnedFd, bits: u32) -> Option<u32> {
 /// Takes everybody's permissions on `it` away, so that nothing in it is used by accident. Returns whether that helps, which
 /// only a try can tell: root needs no permission, and some file systems have none or ask for none.
 fn shut(it: &OwnedFd) -> bool {
-    set_mode(it, 0);
+    if !set_mode(it, 0) {
+        return false;
+    }
     let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
     let read = openat(CWD, through(it), flags, Mode::empty());
     // Whoever may not list a directory can still have the right to use what is in it.
@@ -504,10 +561,10 @@ fn empty(
     let mut dirs = Vec::new();
     for entry in list(&inner)? {
         let entry = entry?;
-        // Asked for, because not every file system says it in the list.
-        let is_file = |name| {
-            let stat = statat(&inner, name, AtFlags::SYMLINK_NOFOLLOW);
-            stat.is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile)
+        // Asked for, because not every file system says it in the list. If nobody can say it, the name stays.
+        let is_file = |name| match there(inner.as_fd(), name) {
+            Ok(it) => FileType::from_raw_mode(it.st_mode) == FileType::RegularFile,
+            Err(_) => true,
         };
         let kept = Some(entry.file_name()) == keep && is_file(entry.file_name());
         if is_dots(entry.file_name()) || kept {

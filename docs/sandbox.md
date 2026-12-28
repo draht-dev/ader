@@ -821,9 +821,9 @@ covers it minus the protected ones (`crates/tools/src/sandbox.rs`).
 ### Names that ader moved away
 
 ader cannot tell who made a protected name that is new after a program under Landlock. It can be
-yours: a repository that you created, cloned or moved while the program was running. So ader deletes
-none of them. It moves them to a directory of the call, `.ader/removed/<time>-<pid>`, and numbers
-them. The `.txt` file beside it says where each one was. You get a warning, also after a cancel:
+yours: a repository that you created, cloned or moved while the program was running. So ader does not
+delete what is there. It moves such names to a directory of the call, `.ader/removed/<time>-<pid>`, and
+numbers them. The `.txt` file beside it says where each one was. You get a warning, also after a cancel:
 
 ```text
 ader: warning: protected names appeared in the project while a program ran: `packages/lib/.git` (moved away). `.ader/removed/2026-12-28T07-49-12.345Z-4711.txt` says where to find what was moved, and how to get it back if it is yours.
@@ -852,21 +852,35 @@ for example, or if ader could not save the whole list.
   it goes along and stays.
 * What cannot be moved there, from another file system for example or because the disk is full, gets
   another name where it is (`ader-removed-git-<number>`), and so do the protected names in it. The list
-  does not have those, and the warning names only the first ten. `find . -name 'ader-removed-*'` finds
-  them all. What is nested too deep in there to be searched is closed (mode 000).
+  does not have those, and the warning names only the first ten. `find <directory> -name 'ader-removed-*'`
+  finds them. Run it for every directory in `allow.write` that is outside the project, too. It does not
+  look into closed directories.
+* A directory that is nested too deep to be searched goes to `.ader/removed` as a whole. If it cannot be
+  moved, ader closes it (mode 000) where it is.
 * On a full disk there can be too little room for another name as well. Then ader closes the protected
-  name where it is. A symlink cannot be closed, so it is deleted, and the warning says where it led.
-  Check what is closed before you open it with `chmod u+rwX`, or delete it. As long as it is there, no
-  program starts under Landlock, because it could open the name again. If closing does not help, as
-  root for example, the warning says that the name could not be removed. Then do not run Git there
-  before you have deleted it.
+  name where it is. Check what is closed before you open it with `chmod u+rwX`, or delete it. As long as
+  it is there, no program starts under Landlock, because it could open the name again. If closing does not
+  help, as root for example, the warning says that the name could not be removed. Then do not run Git
+  there before you have deleted it.
+* Two kinds of names are deleted in that case, and what they stand for stays. One is a symlink, which has no
+  mode of its own. The warning says where it led. The other is one of several names of a file (hard links).
+  Its mode is the same under all of them, so ader would close a file that you may use. The warning gives the
+  inode, and `find . -inum <number>` finds the other names.
 * The case of the letters does not matter. A build that writes a file `out/head` gets the warning every
-  time, and each time the file ends up in `.ader/removed`.
-* ader never empties `.ader/removed`. When you need nothing from it any more, delete it:
-  `chmod -R u+rwX .ader/removed && rm -r .ader/removed`. Do that also before you delete the project or
-  its worktree, because `rm -r` and `git worktree remove` stop at the closed directory. A tool that
-  copies the whole project, such as `tar` or `rsync`, ends with an error there, unless you leave
-  `.ader` out. Tools that follow `.gitignore` do not notice it.
+  time, and each time ader takes the file away.
+* ader never empties `.ader/removed`. When you need nothing from it any more, open the directories in it and
+  delete it:
+
+  ```sh
+  find .ader/removed -type d -exec chmod u+rwx {} \;
+  rm -rf .ader/removed
+  ```
+
+  Do not use `chmod -R`. A file in there can be another name of one that you use, for example an object that
+  a local `git clone` shares with its origin, and would change there as well. Empty `.ader/removed` also
+  before you delete the project or its worktree, because `rm -r` and `git worktree remove` stop at a closed
+  directory. A tool that copies the whole project, such as `tar` or `rsync`, ends with an error there,
+  unless you leave `.ader` out. Tools that follow `.gitignore` do not notice it.
 
 With bubblewrap this does not happen. A program works on a copy there, so ader knows its changes from
 everybody else's.
