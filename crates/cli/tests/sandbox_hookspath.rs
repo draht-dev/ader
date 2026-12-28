@@ -93,6 +93,44 @@ fn a_link_in_the_folder_of_a_repository_opens_no_way_to_its_hooks_and_settings()
     });
 }
 
+/// Git finds nothing behind a file, until a directory is in its place.
+#[test]
+fn no_directory_takes_the_place_of_a_file_that_is_in_the_way_of_hooks() {
+    type Put = fn(&std::path::Path);
+    let ways: [Put; 3] = [
+        |git| symlink("../../tools/file/run", git.join("hooks/pre-commit")).unwrap(),
+        |git| fs::write(git.join("config"), "[core]\n hooksPath = tools/file/run\n").unwrap(),
+        |git| fs::write(git.join("config"), "[include]\n path = ../tools/file/run\n").unwrap(),
+    ];
+    each_backend(|backend| {
+        for (way, put) in ways.iter().enumerate() {
+            let f = Fixture::new();
+            for dir in ["tools", "src/new"] {
+                fs::create_dir_all(f.root().join(dir)).unwrap();
+            }
+            for file in ["tools/file", "src/new/run"] {
+                fs::write(f.root().join(file), "").unwrap();
+            }
+            put(&f.root().join(".git"));
+            let h = host(f.root(), backend, |c| c.allow.write = vec![".".into()]);
+            for change in [
+                "mkdir tools/file && echo bad > tools/file/run",
+                "ln -s ../src/new tools/file",
+                "mv src/new tools/file",
+            ] {
+                let r = sh(&h, &format!("rm tools/file && {change}"));
+                assert!(r["rule"] == "protected" || code(&r) > 0, "{way}, {change}: {r}");
+                let there = fs::symlink_metadata(f.root().join("tools/file")).unwrap();
+                assert!(there.is_file(), "{way}, {change}");
+            }
+            protected(&h, "fs.remove", json!({"path": "tools/file"}));
+            protected(&h, "fs.rename", json!({"from": "tools/file", "to": "src/file"}));
+            let r = sh(&h, "echo ran > src/new/run");
+            assert_eq!((code(&r), f.read("src/new/run").as_str()), (0, "ran\n"), "{way}: {r}");
+        }
+    });
+}
+
 #[test]
 fn missing_hooks_stop_creation_and_staged_apply() {
     each_backend(|backend| {
@@ -377,7 +415,7 @@ fn a_repository_cannot_move_to_where_its_hook_leads_into_a_closed_directory() {
     set_mode(&tools, 0o600);
     let moved = call_tool(&h, "fs.rename", json!({"from":"a/repo","to":"b/repo"}));
     set_mode(&tools, 0o755);
-    assert!(format!("{moved:?}").contains("b/tools is closed to its owner"), "{moved:?}");
+    assert!(format!("{moved:?}").contains("would change an external path"), "{moved:?}");
     call_tool(&h, "fs.rename", json!({"from":"a/repo","to":"a/moved"})).unwrap();
 }
 
