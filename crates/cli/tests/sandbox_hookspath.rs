@@ -311,7 +311,7 @@ fn a_move_checks_links_that_travel_with_the_repository() {
     protected(&h, "fs.remove", json!({"path":"renamed/link"}));
 }
 
-/// Git runs no directory, so one that is linked there may lead elsewhere afterwards.
+/// Git runs no directory, so a link to one may lead elsewhere afterwards.
 #[test]
 fn a_move_counts_the_links_in_the_hooks_of_the_repository() {
     for (to, moves) in [("../../../src/a.txt", false), ("../../../src", true)] {
