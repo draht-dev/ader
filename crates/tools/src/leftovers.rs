@@ -27,7 +27,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ader_hooks::now_rfc3339;
 use rustix::fs::{
-    chmod, fstat, mkdirat, openat, renameat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags, CWD,
+    chmod, fstat, mkdirat, openat, openat2, renameat, renameat_with, statat, unlinkat, AtFlags, Dir,
+    FileType, Mode, OFlags, RenameFlags, ResolveFlags, CWD,
 };
 use rustix::io::{Errno, Result};
 use rustix::process::geteuid;
@@ -50,7 +51,7 @@ pub fn remove_planted(sb: &Sandbox, given: &Native) -> Planted {
         Search { sb, given, root, path, planted: &mut planted, shelf: &mut shelf }.enter(dir, false);
         close(closed);
     }
-    shelf.leave();
+    planted.doubts = shelf.leave();
     planted
 }
 
@@ -113,7 +114,8 @@ impl Search<'_> {
     /// Takes `name` out of `dir`.
     fn take(&mut self, dir: BorrowedFd<'_>, name: &OsStr, why: &str) {
         let mut renamed = None;
-        let (list, outcome) = match self.shelf.take(dir, name, &self.sb.display(&self.path)) {
+        let was = self.path.strip_prefix(self.sb.root()).unwrap_or(&self.path);
+        let (list, outcome) = match self.shelf.take(dir, name, was) {
             Ok(list) => {
                 self.planted.list.get_or_insert_with(|| list.to_owned());
                 (&mut self.planted.removed, "moved away".to_owned())
@@ -141,10 +143,40 @@ impl Search<'_> {
 /// Gives `name` in `dir` a name under which it does no harm.
 fn rename(dir: BorrowedFd<'_>, name: &OsStr) -> Result<String> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let was: String = name.to_string_lossy().trim_start_matches('.').chars().take(20).collect();
+    let was: String = name.to_string_lossy().trim_start_matches('.').chars().take(50).collect();
     let other = format!("ader-removed-{was}-{now}");
-    renameat(dir, name, dir, &other)?;
+    relocate(dir, name, dir, &other)?;
     Ok(other)
+}
+
+/// Moves `name` from `dir` to `to`, where it is called `other`. It keeps its mode, and what is there already stays.
+fn relocate(dir: BorrowedFd<'_>, name: &OsStr, to: BorrowedFd<'_>, other: &str) -> Result<()> {
+    // A directory that moves gets another `..`. For that its owner has to be allowed to write in it.
+    let inner = openat(dir, name, path_flags(), Mode::empty()).ok();
+    let closed = inner.as_ref().and_then(|inner| give_access(inner, 0o700));
+    let moved = match renameat_with(dir, name, to, other, RenameFlags::NOREPLACE) {
+        // Not every file system can do that.
+        Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => renameat(dir, name, to, other),
+        moved => moved,
+    };
+    if let Some((inner, mode)) = inner.zip(closed) {
+        set_mode(&inner, mode);
+    }
+    match moved {
+        // A network file system can report that it failed although it did it.
+        Err(e) if e != Errno::EXIST && statat(to, other, AtFlags::SYMLINK_NOFOLLOW).is_ok() => Ok(()),
+        moved => moved,
+    }
+}
+
+/// On one line. What is no valid text shows its bytes, or two names could look the same.
+fn escaped(path: &Path) -> String {
+    let mut text = String::new();
+    for chunk in path.as_os_str().as_bytes().utf8_chunks() {
+        text.extend(chunk.valid().escape_debug());
+        text.extend(chunk.invalid().escape_ascii().map(char::from));
+    }
+    text
 }
 
 /// `.ader/removed/<time>` in the project, where ader puts what it takes away. It is made for the first name.
@@ -166,7 +198,8 @@ struct Made {
     dir: OwnedFd,
     /// The file beside it, which says where each name was.
     list: PathBuf,
-    lines: File,
+    /// None if something wrong is in it that cannot be taken back.
+    lines: Option<File>,
     count: usize,
 }
 
@@ -174,7 +207,7 @@ fn about(shelf: &str) -> String {
     format!(
         "These names were new after a program ran under Landlock. ader cannot tell who made them, so it moved them to\n\
          the directory `{shelf}`, each under its number.\n\n\
-         The directory is closed (mode 000), because Git runs commands from the settings of a repository, and a program\n\
+         ader closed the directory (mode 000), because Git runs commands from the settings of a repository, and a program\n\
          may have put some there. Many shell prompts run Git in every directory that you enter.\n\n\
          If one of them is yours: chmod 700 the directory, read `config` and `hooks` without going there, and move it\n\
          back. If none is: chmod -R u+rwX the directory and delete it.\n\n"
@@ -183,56 +216,69 @@ fn about(shelf: &str) -> String {
 
 impl Shelf {
     /// Moves `name` from `dir` there and returns the path of the list. `was` is where it was.
-    fn take(&mut self, dir: BorrowedFd<'_>, name: &OsStr, was: &str) -> Result<&Path> {
-        let made = self.made.take().unwrap_or_else(|| self.make());
+    fn take(&mut self, dir: BorrowedFd<'_>, name: &OsStr, was: &Path) -> Result<&Path> {
+        let now = || format!("{}-{}", now_rfc3339().replace(':', "-"), std::process::id());
+        let made = self.made.take().unwrap_or_else(|| self.make(now()));
         let made = self.made.insert(made).as_mut().map_err(|e| *e)?;
-        // A directory that moves gets another `..`. For that its owner has to be allowed to write in it.
-        if let Ok(inner) = openat(dir, name, path_flags(), Mode::empty()) {
-            give_access(&inner, 0o700);
-        }
-        let number = made.count + 1;
-        // Written in one piece. By itself `escape_debug` would write every character on its own.
-        let line = format!("{number}\t{}\n", was.escape_debug());
-        let end = made.lines.metadata().map_err(|_| Errno::IO)?.len();
+        let lines = made.lines.as_mut().ok_or(Errno::IO)?;
+        let number = (made.count + 1).to_string();
+        // Written in one piece, and not every character on its own.
+        let line = format!("{number}\t{}\n", escaped(was));
+        let end = lines.metadata().map_err(|_| Errno::IO)?.len();
         // The line comes first: without room for it, the name must not move.
-        let written = made.lines.write_all(line.as_bytes()).map_err(|_| Errno::IO);
-        if let Err(e) = written.and_then(|()| renameat(dir, name, &made.dir, number.to_string())) {
-            let _ = made.lines.set_len(end);
+        let written = lines.write_all(line.as_bytes()).map_err(|_| Errno::IO);
+        if let Err(e) = written.and_then(|()| relocate(dir, name, made.dir.as_fd(), &number)) {
+            if lines.set_len(end).is_err() {
+                made.lines = None;
+            }
             return Err(e);
         }
-        made.count = number;
+        made.count += 1;
         Ok(&made.list)
     }
 
-    fn make(&mut self) -> Result<Made> {
+    fn make(&mut self, name: String) -> Result<Made> {
         let state = reach(&self.state, &mut self.closed)?;
-        let above = self.step(state, "removed")?;
-        let name = format!("{}-{}", now_rfc3339().replace(':', "-"), std::process::id());
-        let dir = self.step(above.try_clone().map_err(|_| Errno::MFILE)?, &name)?;
+        let above = self.step(state, "removed", false)?;
+        let dir = self.step(above.try_clone().map_err(|_| Errno::MFILE)?, &name, true)?;
         let list = format!("{name}.txt");
         let flags = OFlags::WRONLY | OFlags::APPEND | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
         let mut lines = File::from(openat(&above, &list, flags, Mode::RUSR | Mode::WUSR)?);
         lines.write_all(about(&name).as_bytes()).map_err(|_| Errno::IO)?;
         let list = self.state.join("removed").join(list);
-        Ok(Made { name, above, dir, list, lines, count: 0 })
+        Ok(Made { name, above, dir, list, lines: Some(lines), count: 0 })
     }
 
-    /// Opens the directory `name` in `dir`. It is made if it is missing.
-    fn step(&mut self, dir: OwnedFd, name: &str) -> Result<OwnedFd> {
+    /// Makes the directory `name` in `dir` and opens it. If it is not to be `new`, it can be there already.
+    fn step(&mut self, dir: OwnedFd, name: &str, new: bool) -> Result<OwnedFd> {
         let mode = give_access(&dir, 0o700);
         let made = match mkdirat(&dir, name, Mode::RWXU) {
-            Ok(()) | Err(Errno::EXIST) => openat(&dir, name, path_flags(), Mode::empty()),
-            Err(e) => Err(e),
+            Err(Errno::EXIST) if !new => Ok(()),
+            made => made,
         };
+        let opened = made.and_then(|()| openat(&dir, name, path_flags(), Mode::empty()));
         self.closed.extend(mode.map(|mode| (dir, mode)));
-        made
+        opened
     }
 
-    /// Leaves everything as it was, but for the names that are there now.
-    fn leave(self) {
+    /// Leaves everything as it was, but for the names that are there now. Returns what the user has to know about those.
+    fn leave(self) -> Vec<String> {
+        let mut doubts = Vec::new();
         match self.made {
             Some(Ok(made)) if made.count > 0 => {
+                let shelf = format!(".ader/removed/{}", made.name);
                 set_mode(&made.dir, 0);
+                // Some file systems have no permissions, and do not say so.
+                if !fstat(&made.dir).is_ok_and(|stat| stat.st_mode & 0o777 == 0) {
+                    doubts.push(format!(
+                        "`{shelf}` could not be closed: do not go into it, because Git runs commands from the settings of \
+                         a repository."
+                    ));
+                }
+                // On a network there can be too little room without anybody having said so.
+                if !made.lines.is_some_and(|lines| lines.sync_all().is_ok()) {
+                    doubts.push(format!("`{shelf}.txt` may lack something."));
+                }
             }
             Some(Ok(made)) => {
                 let _ = unlinkat(&made.above, format!("{}.txt", made.name), AtFlags::empty());
@@ -241,6 +287,7 @@ impl Shelf {
             _ => {}
         }
         close(self.closed);
+        doubts
     }
 }
 
@@ -316,12 +363,15 @@ fn is_dots(name: &CStr) -> bool {
     matches!(name.to_bytes(), b"." | b"..")
 }
 
-/// Deletes a directory of ader with everything that programs made in it.
+/// Deletes a directory of ader with everything that programs made in it. A file `lock` in it goes last: only by that can a
+/// later ader tell that somebody died or failed here, and go on.
 pub fn remove_tree(path: &Path) -> io::Result<()> {
     let (above, name) = path.parent().zip(path.file_name()).ok_or(io::ErrorKind::InvalidInput)?;
     let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
     remove_in(openat(CWD, above, flags, Mode::empty())?, name)
 }
+
+const LOCK: &CStr = c"lock";
 
 /// A directory on the way down.
 struct Level {
@@ -339,7 +389,8 @@ fn remove_in(mut dir: OwnedFd, name: &OsStr) -> io::Result<()> {
     let mut rest = vec![name.to_owned()];
     loop {
         if let Some(name) = rest.pop() {
-            match empty(&dir, &name, &mut failed) {
+            let keep = way.is_empty().then_some(LOCK);
+            match empty(&dir, &name, keep, &mut failed) {
                 Ok((inner, dirs)) => {
                     way.push(Level { name, above: id(&dir)?, rest: std::mem::replace(&mut rest, dirs) });
                     dir = inner;
@@ -361,6 +412,9 @@ fn remove_in(mut dir: OwnedFd, name: &OsStr) -> io::Result<()> {
         if id(&above)? != level.above {
             return Err(io::Error::other("a directory in it was moved away meanwhile"));
         }
+        if way.is_empty() && failed.is_none() {
+            let _ = unlinkat(&dir, LOCK, AtFlags::empty());
+        }
         match unlinkat(&above, &level.name, AtFlags::REMOVEDIR) {
             Ok(()) | Err(Errno::NOENT) => {}
             Err(e) => {
@@ -371,14 +425,26 @@ fn remove_in(mut dir: OwnedFd, name: &OsStr) -> io::Result<()> {
     }
 }
 
-/// Opens the directory `name` in `dir` and removes everything in it but directories. Returns their names.
-fn empty(dir: &OwnedFd, name: &OsStr, failed: &mut Option<Errno>) -> Result<(OwnedFd, Vec<OsString>)> {
-    let inner = openat(dir, name, path_flags(), Mode::empty())?;
+/// Opens the directory `name` in `dir` and removes everything in it but directories and the file `keep`. Returns the names
+/// of the directories.
+fn empty(
+    dir: &OwnedFd,
+    name: &OsStr,
+    keep: Option<&CStr>,
+    failed: &mut Option<Errno>,
+) -> Result<(OwnedFd, Vec<OsString>)> {
+    // Not where something else is mounted: that is not ader's.
+    let inner = match openat2(dir, name, path_flags(), Mode::empty(), ResolveFlags::NO_XDEV) {
+        // An old system, or a container that lets nobody ask.
+        Err(Errno::NOSYS | Errno::PERM) => openat(dir, name, path_flags(), Mode::empty())?,
+        inner => inner?,
+    };
     give_access(&inner, 0o700);
     let mut dirs = Vec::new();
     for entry in list(&inner)? {
         let entry = entry?;
-        if is_dots(entry.file_name()) {
+        let kept = entry.file_type() == FileType::RegularFile && Some(entry.file_name()) == keep;
+        if is_dots(entry.file_name()) || kept {
             continue;
         }
         match unlinkat(&inner, entry.file_name(), AtFlags::empty()) {

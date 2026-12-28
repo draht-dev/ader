@@ -855,6 +855,42 @@ fn staging_directories_of_dead_calls_are_reclaimed_and_live_ones_are_kept() {
 
 // ---- packaging ----
 
+/// What is mounted in there is not ader's. As above, bubblewrap makes the mount.
+#[test]
+fn what_is_mounted_in_the_directory_of_a_dead_call_is_not_deleted_with_it() {
+    bwrap_only(|| {
+        landlock_only(|| {
+            let f = Fixture::new();
+            let (dead, volume) =
+                (f.outside().join("cache/ader/stage/call-1-0-0"), f.outside().join("volume"));
+            for dir in [dead.join("scratch/old"), dead.join("scratch/volume"), volume.join("sub")] {
+                fs::create_dir_all(dir).unwrap();
+            }
+            fs::set_permissions(dead.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(dead.join("lock"), "").unwrap();
+            fs::write(volume.join("sub/file"), "keep").unwrap();
+            let settings = "[allow]\nexec = [\"sh\"]\n[sandbox]\nbackend = \"landlock\"\n";
+            fs::write(f.outside().join("ader.toml"), settings).unwrap();
+            let script = "await tools.exec({cmd: 'sh', args: ['-c', 'echo ran > src/ran']})";
+            let out = task::run(f.root(), f.outside(), &[script], |command| {
+                command.env("XDG_CACHE_HOME", f.outside().join("cache"));
+                let mut mounted = Command::new(bwrap_path().unwrap());
+                mounted
+                    .args(["--dev-bind", "/", "/", "--bind"])
+                    .arg(&volume)
+                    .arg(dead.join("scratch/volume"));
+                mounted.arg("--");
+                through(mounted, command);
+            });
+            assert_eq!(f.read("src/ran"), "ran\n", "{out:?}");
+            assert_eq!(fs::read_to_string(volume.join("sub/file")).unwrap(), "keep");
+            assert!(!dead.join("scratch/old").exists(), "the rest goes");
+            // The mount kept it there. Once that is gone, the next ader can remove it.
+            assert!(dead.join("lock").exists());
+        });
+    });
+}
+
 #[test]
 fn auto_finds_the_compiled_in_bubblewrap_and_stages_without_any_path_help() {
     let f = Fixture::new();

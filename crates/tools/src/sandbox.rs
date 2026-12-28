@@ -585,7 +585,7 @@ impl SandboxRuntime {
             command: None,
             plan: Plan::Native(Native::default()),
             handoff: None,
-            finished: false,
+            running: false,
             applied: false,
             sb: sb.clone(),
             commits: Commits::Off,
@@ -978,7 +978,8 @@ pub struct Job {
     plan: Plan,
     /// The program's network: where the sandbox passes the proxy's listener out.
     handoff: Option<Handoff>,
-    finished: bool,
+    /// Whether a program may have been started that was not cleaned up after.
+    running: bool,
     /// Whether staged changes were applied, or applying them failed.
     applied: bool,
     sb: Sandbox,
@@ -999,6 +1000,7 @@ impl Job {
     }
 
     pub fn command(&mut self) -> Command {
+        self.running = true;
         self.command.take().unwrap_or_else(|| Command::new("false"))
     }
 
@@ -1069,7 +1071,7 @@ impl Job {
         stderr: &[u8],
         alive: &(dyn Fn() -> Result<(), Stop> + Sync),
     ) -> Result<Outcome, HostError> {
-        self.finished = true;
+        self.running = false;
         let hint = self.refusal_hint(code, stderr);
         match &self.plan {
             Plan::Staged(plan) => {
@@ -1095,7 +1097,7 @@ impl Job {
 /// What to say of protected names that were new after a program: to the user, and to the script. The script is told that
 /// its program made them. Only the user can know if it was somebody else.
 fn report(sb: &Sandbox, planted: Planted) -> Option<(String, HostError)> {
-    let Planted { kept, removed, count, list: file, incomplete } = planted;
+    let Planted { kept, removed, count, list: file, doubts, incomplete } = planted;
     if count == 0 && incomplete.is_none() {
         return None;
     }
@@ -1116,6 +1118,7 @@ fn report(sb: &Sandbox, planted: Planted) -> Option<(String, HostError)> {
             "If one of them is yours, check it and give it its name back (docs/sandbox.md).".to_owned(),
         );
     }
+    notice.extend(doubts);
     if let Some(why) = &incomplete {
         notice.push(format!(
             "ader cannot search the whole project for what a program may have planted ({why}). Check it by hand."
@@ -1133,8 +1136,9 @@ fn report(sb: &Sandbox, planted: Planted) -> Option<(String, HostError)> {
             format!("the program created protected paths, which are not allowed: {list}"),
             &format!(
                 "`.git`, `.ader`, `ader.toml`, `commondir`, `gitdir` and entries named `HEAD` cannot be created by a \
-                 program. Under the native sandbox this is detected after the call, and the paths are moved out of the way. \
-                 So are directories that are nested too deep to be searched (more than {MAX_DEPTH} levels)."
+                 program, whatever the case of their letters. Under the native sandbox this is detected after the call, and \
+                 ader moves them out of the way if it can. The same goes for directories that are nested too deep to be \
+                 searched (more than {MAX_DEPTH} levels, or a path of more than {MAX_PATH} bytes)."
             ),
         ),
     };
@@ -1145,7 +1149,7 @@ impl Drop for Job {
     fn drop(&mut self) {
         // A call that ended without `finish` (cancelled, an error on the way) must not leave
         // what the program planted either.
-        if !self.finished {
+        if self.running {
             if let Plan::Native(given) = &self.plan {
                 let _ = self.clean_up(given);
             }
@@ -1164,6 +1168,8 @@ pub struct Planted {
     pub count: usize,
     /// The file that says where to find those that were moved.
     pub list: Option<PathBuf>,
+    /// What the user has to know about the place where they are now.
+    pub doubts: Vec<String>,
     /// Why there can be more of them.
     pub incomplete: Option<String>,
 }
@@ -2070,7 +2076,9 @@ mod tests {
         // What is still there comes first.
         let (kept, removed) = (names("a", "could NOT be removed: busy"), names("b", "moved away"));
         let list = Some(root.join(".ader/removed/now.txt"));
-        let (notice, error) = say(Planted { kept, removed, count: 25, list, incomplete: None });
+        let doubts = vec!["It is open.".to_owned()];
+        let (notice, error) = say(Planted { kept, removed, count: 25, list, doubts, incomplete: None });
+        assert!(notice.ends_with(" It is open.") && !error.contains("open"), "{notice}");
         for text in [&notice, &error] {
             assert!(text.contains(": `a/0/.git` (could NOT be removed: busy), "), "{text}");
             assert!(text.contains("`a/9/.git` (could NOT be removed: busy), and 15 more"), "{text}");
@@ -2093,6 +2101,42 @@ mod tests {
             assert!(text.contains("cannot search /root"), "{text}");
         }
         assert!(!notice.contains(".txt") && notice.contains("If one of them is yours"), "{notice}");
+    }
+
+    /// Until then whatever is new is somebody else's.
+    #[test]
+    fn nothing_is_cleaned_up_after_a_program_that_was_never_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("src/.git")).unwrap();
+        let src = fs::metadata(root.join("src")).unwrap();
+        for started in [false, true] {
+            let job_dir = root.join("job");
+            fs::create_dir(&job_dir).unwrap();
+            let mut job = Job {
+                lock: File::create(job_dir.join("lock")).unwrap(),
+                dir: job_dir,
+                command: None,
+                plan: Plan::Native(Native {
+                    roots: vec![root.clone()],
+                    dirs: [(src.dev(), src.ino())].into(),
+                }),
+                handoff: None,
+                running: false,
+                applied: false,
+                sb: Sandbox::new(&root, &allow(&["."])).unwrap(),
+                commits: Commits::Off,
+                notices: Arc::default(),
+            };
+            let notices = job.notices.clone();
+            if started {
+                job.command();
+            }
+            drop(job);
+            assert_eq!(root.join("src/.git").exists(), !started);
+            assert_eq!(notices.lock().unwrap().len(), usize::from(started));
+            assert!(!root.join("job").exists());
+        }
     }
 
     #[test]

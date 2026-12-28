@@ -321,8 +321,9 @@ fn what_is_taken_away_is_kept_with_a_note_where_it_was() {
     fs::write(root.join("a/.git/objects/history"), "all of it").unwrap();
     // Its own mode does not keep it there, and what a program calls its directories does not forge a line.
     set(&root.join("a/.git"), 0o000);
-    fs::create_dir(root.join("b\n7\tc")).unwrap();
-    fs::write(root.join("b\n7\tc/HEAD"), "mine").unwrap();
+    let odd = root.join("a").join(OsStr::from_bytes(b"b\n7\tc\xe9"));
+    fs::create_dir(&odd).unwrap();
+    fs::write(odd.join("HEAD"), "mine").unwrap();
     symlink("nowhere", root.join("a/HEAD")).unwrap();
     let planted = clean(&root);
     assert!(planted.removed.iter().all(|(_, how)| how == "moved away"), "{planted:?}");
@@ -339,8 +340,10 @@ fn what_is_taken_away_is_kept_with_a_note_where_it_was() {
     assert_eq!(names(shelf), ["1", "2", "3"]);
     let place =
         |was: &str| shelf.join((listed(&planted).iter().position(|p| p == was).unwrap() + 1).to_string());
+    assert_eq!(mode(&place("a/.git")), 0);
+    set(&place("a/.git"), 0o700);
     assert_eq!(fs::read_to_string(place("a/.git").join("objects/history")).unwrap(), "all of it");
-    assert_eq!(fs::read_to_string(place("b\\n7\\tc/HEAD")).unwrap(), "mine");
+    assert_eq!(fs::read_to_string(place("a/b\\n7\\tc\\xe9/HEAD")).unwrap(), "mine");
     assert_eq!(fs::read_link(place("a/HEAD")).unwrap(), Path::new("nowhere"));
     // Another call has a place of its own.
     fs::write(root.join("a/HEAD"), "second").unwrap();
@@ -406,6 +409,7 @@ fn what_cannot_be_moved_to_the_shelf_gets_another_name_in_its_place() {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, text).unwrap();
         }
+        set(&area.join("repo/.git"), 0o500);
         let planted = clean_roots(&root, &[&area]);
         assert_eq!((planted.count, planted.kept.len(), &planted.list), (3, 0, &None), "{what}: {planted:?}");
         let first = &planted.removed[0];
@@ -413,6 +417,7 @@ fn what_cannot_be_moved_to_the_shelf_gets_another_name_in_its_place() {
         assert!(first.1.starts_with("renamed to `ader-removed-git-"), "{what}: {}", first.1);
         let [git] = &names(&area.join("repo"))[..] else { panic!("{what}: {planted:?}") };
         let git = area.join("repo").join(git);
+        assert_eq!(mode(&git), 0o500, "{what}");
         let mut texts: Vec<_> = renamed(&git).iter().map(|p| fs::read_to_string(p).unwrap()).collect();
         texts.sort();
         assert_eq!(texts, ["log", "main"], "{what}");
@@ -428,6 +433,90 @@ fn what_cannot_be_moved_to_the_shelf_gets_another_name_in_its_place() {
             let planted = clean_roots(&root, &[&area, &root]);
             assert_eq!((planted.count, listed(&planted)), (2, vec!["new/.git".to_owned()]));
         }
+    }
+}
+
+fn shelf(root: &Path) -> Shelf {
+    Shelf { state: root.join(".ader"), made: None, closed: Vec::new() }
+}
+
+fn opened(dir: &Path) -> OwnedFd {
+    openat(CWD, dir, path_flags(), Mode::empty()).unwrap()
+}
+
+/// Two aders in two containers can have the same process number, at the same moment.
+#[test]
+fn a_shelf_that_is_there_already_is_not_touched() {
+    let (_dir, root) = project();
+    let other = root.join(".ader/removed/now");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("1"), "of the other one").unwrap();
+    let mut shelf = shelf(&root);
+    let made = shelf.make("now".into());
+    assert_eq!(made.as_ref().err(), Some(&Errno::EXIST));
+    shelf.made = Some(made);
+    assert!(shelf.leave().is_empty());
+    assert_eq!(names(&root.join(".ader/removed")), ["now"]);
+    assert_eq!((names(&other), mode(&other) & 0o700), (vec!["1".to_owned()], 0o700));
+}
+
+#[test]
+fn a_move_never_replaces_what_is_there() {
+    let (_dir, root) = project();
+    for name in ["from", "to"] {
+        fs::write(root.join(name), name).unwrap();
+    }
+    let dir = opened(&root);
+    let to = |from: &str| relocate(dir.as_fd(), OsStr::new(from), dir.as_fd(), "to");
+    assert_eq!(to("from"), Err(Errno::EXIST));
+    assert_eq!(["from", "to"].map(|name| fs::read_to_string(root.join(name)).unwrap()), ["from", "to"]);
+    // What a network file system leaves that did it and lost the answer.
+    assert_eq!(to("gone"), Ok(()));
+}
+
+/// Without the line nobody would know where it was.
+#[test]
+fn what_cannot_be_written_down_does_not_go_to_the_shelf() {
+    let (_dir, root) = project();
+    for name in ["a/.git", "b/.git"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+    }
+    let mut shelf = shelf(&root);
+    let mut made = shelf.make("now".into()).unwrap();
+    // Writing to it fails, and cutting it back, too.
+    made.lines = Some(File::options().write(true).open("/dev/full").unwrap());
+    shelf.made = Some(Ok(made));
+    for name in ["a", "b"] {
+        let dir = opened(&root.join(name));
+        assert!(shelf.take(dir.as_fd(), OsStr::new(".git"), Path::new("x")).is_err());
+        assert_eq!(names(&root.join(name)), [".git"]);
+        // From then on nobody can tell which lines are right.
+        assert!(matches!(&shelf.made, Some(Ok(Made { lines: None, count: 0, .. }))));
+    }
+    assert!(shelf.leave().is_empty());
+    assert!(names(&root.join(".ader/removed")).is_empty());
+}
+
+#[test]
+fn the_user_is_told_what_is_wrong_with_the_shelf() {
+    let (_dir, root) = project();
+    let doubts = |spoil: &dyn Fn(&mut Made)| {
+        let mut shelf = shelf(&root);
+        let mut made = shelf.make(format!("{:?}", std::time::Instant::now())).unwrap();
+        made.count = 1;
+        spoil(&mut made);
+        shelf.made = Some(Ok(made));
+        shelf.leave()
+    };
+    assert!(doubts(&|_| {}).is_empty());
+    // Nobody can change the mode of this one, not even root.
+    let [open] = &doubts(&|made| made.dir = opened(Path::new("/proc/self/fd")))[..] else { panic!() };
+    assert!(open.contains("could not be closed: do not go into it"), "{open}");
+    for lines in [None, Some("/dev/null")] {
+        let [list] = &doubts(&|made| made.lines = lines.map(|file| File::open(file).unwrap()))[..] else {
+            panic!()
+        };
+        assert!(list.contains(".txt` may lack something"), "{list}");
     }
 }
 
@@ -515,6 +604,29 @@ fn what_was_moved_away_meanwhile_does_not_lead_the_removal_elsewhere() {
     }
 }
 
+/// Whoever finds it knows that nobody works in there any more.
+#[test]
+fn the_lock_goes_last() {
+    let (_dir, root) = project();
+    let tree = root.join("tree");
+    for dir in ["a/b", "c", "lock"] {
+        fs::create_dir_all(tree.join(dir)).unwrap();
+    }
+    fs::write(tree.join("a/lock"), "").unwrap();
+    // Here it is a directory like any other.
+    remove_tree(&tree).unwrap();
+    assert!(names(&root).is_empty());
+
+    fs::create_dir_all(tree.join("a/b")).unwrap();
+    fs::write(tree.join("lock"), "").unwrap();
+    let (at, seen) = (tree.clone(), std::rc::Rc::new(RefCell::new(Vec::new())));
+    let noted = seen.clone();
+    let step = move |name: &OsStr| noted.borrow_mut().push((name.to_owned(), at.join("lock").exists()));
+    meanwhile(step, || remove_tree(&tree)).unwrap();
+    assert_eq!(*seen.borrow(), ["b", "a", "tree"].map(|name| (OsString::from(name), true)));
+    assert!(names(&root).is_empty());
+}
+
 /// The rest goes, and the caller hears of it.
 #[test]
 fn what_cannot_be_deleted_stops_nothing_else() {
@@ -523,6 +635,7 @@ fn what_cannot_be_deleted_stops_nothing_else() {
     for i in 0..5 {
         fs::create_dir_all(tree.join(format!("{i}/pack-{i}"))).unwrap();
     }
+    fs::write(tree.join("lock"), "").unwrap();
     let (mut first, at) = (true, tree.clone());
     // Somebody writes into the first directory that was just emptied.
     let step = move |name: &OsStr| {
@@ -533,6 +646,8 @@ fn what_cannot_be_deleted_stops_nothing_else() {
     };
     let e = meanwhile(step, || remove_tree(&tree)).unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::DirectoryNotEmpty);
-    let [i] = &names(&tree)[..] else { panic!("{:?}", names(&tree)) };
+    // With the lock a later ader tries again.
+    let [i, lock] = &names(&tree)[..] else { panic!("{:?}", names(&tree)) };
+    assert_eq!(lock, "lock");
     assert_eq!(names(&tree.join(i).join(format!("pack-{i}"))), ["new"]);
 }
