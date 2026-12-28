@@ -1693,7 +1693,9 @@ impl Walk<'_> {
             }
             return Vec::new();
         }
-        let mut whole = !must_split;
+        // Below a protected name nothing is given, so nobody asks for the parts.
+        let given = self.denied == 0;
+        let mut whole = given && !must_split;
         let mut parts = Vec::new();
         for entry in entries {
             let path = entry.path();
@@ -1737,18 +1739,15 @@ impl Walk<'_> {
                         }
                     }
                 }
-                parts.push(Part { path, dir: None });
+                if given {
+                    parts.push(Part { path, dir: None });
+                }
             }
             // A symlink is not granted: what it points to is decided by its own target's rules.
         }
         // A grant of the directory would let a program remove or replace what the config needs below it.
         if self.holds_git(dir) || self.sb.holds_config(dir) {
             whole = false;
-        }
-        if self.denied > 0 {
-            // Nothing here is given, so nobody asks for the parts.
-            whole = false;
-            parts.clear();
         }
         if whole {
             vec![Part { path: dir.to_owned(), dir: Some(id) }]

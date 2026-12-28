@@ -193,6 +193,10 @@ set-group-ID bit.
 | `bwrap` backend | bubblewrap with `--overlay` and `--overlay-src` (added in [0.11.0](https://github.com/containers/bubblewrap/releases/tag/v0.11.0), tested with 0.11.2 and 0.13.1), unprivileged user namespaces, overlayfs usable in a user namespace (Linux 5.11+) |
 | seccomp filters | x86_64, aarch64 or riscv64 |
 
+In a container, the native backend also needs `openat2` for project write access. The readiness
+check tests Landlock separately. If the container blocks `openat2`, the check can pass and a call
+with write access can still fail before the program starts. The error names the path it could not open.
+
 Other architectures have no backend, so `exec` is refused there unless `backend = "off"`. On
 other operating systems the `ader-sandbox` crate compiles and reports "unsupported platform";
 `exec` is refused the same way. Only the Linux build was run; the Darwin build was checked by
