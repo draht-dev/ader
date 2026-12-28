@@ -419,9 +419,9 @@ After a program switched branches, files of Git LFS can be the small pointer fil
 
 - If a call meets a conflict at the last moment, new objects can stay in `.git/objects`. Nothing refers to them. `git gc`
   removes them later.
-- If ader is killed in the milliseconds in which it moves branches, a part of the moves can be missing, for example a new
-  branch without the switch to it. `.git/index.lock` or the lock of a branch can stay behind. Git then names the file to
-  remove.
+- If ader is killed in the milliseconds in which it takes over what a program did, a part can be missing, for example the
+  switch to a new branch, or a commit whose files are in the project already. `.git/index.lock` or the lock of a branch can
+  stay behind. Git then names the file to remove.
 - What you do in the last milliseconds of a call can be too late for it to notice. If you move a branch just when a program's
   switch to it arrives, `HEAD` is on your commit and the files are those of the one before, as with two `git` commands at once.
 - With the `reftable` format and a disk that is full to the last few kilobytes, a new branch can stay after an error. The
