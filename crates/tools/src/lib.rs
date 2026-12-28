@@ -20,6 +20,11 @@ mod git;
 mod gitconfig;
 mod gitindex;
 mod late;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod leftovers;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[path = "leftovers_unsupported.rs"]
+mod leftovers;
 mod lock;
 mod names;
 mod net;
@@ -34,11 +39,6 @@ mod prefix;
 mod ranking;
 mod refusal;
 mod render;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-mod reopen;
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-#[path = "reopen_unsupported.rs"]
-mod reopen;
 mod sandbox;
 mod schema;
 mod seen;

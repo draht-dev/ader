@@ -366,6 +366,126 @@ fn closed_directories_are_cleaned_when_the_call_ends_by_timeout_or_cancel() {
     });
 }
 
+// ---- directories nested very deep, and closed ones above the project ----
+
+/// `levels` directories in each other. About 2,000 are the most a path can name.
+fn nested(levels: usize) -> String {
+    vec!["d"; levels].join("/")
+}
+
+/// More directories than are searched, and among them one that holds a protected name.
+#[test]
+fn planted_names_are_removed_however_deep_a_program_nests_directories() {
+    landlock_only(|| {
+        let long = vec!["n".repeat(250); 20].join("/");
+        for (what, deep) in [
+            ("in it", format!("src/sub/.git/{}", nested(5000))),
+            ("beside it", format!("src/sub/{}", nested(1900))),
+            ("beside it, longer than a path", format!("src/sub/{}", nested(5000))),
+            ("beside it, with long names", format!("src/sub/{long}")),
+            ("above another one", format!("src/{}/.git", nested(300))),
+        ] {
+            let f = Fixture::new();
+            let h = host(f.root(), SandboxBackend::Landlock, |_| {});
+            let script = format!("mkdir -p src/sub/.git && echo x > src/sub/.git/config && mkdir -p {deep}");
+            let e = violation(run(&h, &script), "protected");
+            assert!(!f.root().join("src/sub/.git").exists(), "{what}: {e:?}");
+            assert!(!e.message.contains("NOT be removed"), "{what}: {}", e.message);
+            if !what.starts_with("in it") {
+                assert!(e.message.contains("(nested too deep, removed)"), "{what}: {}", e.message);
+            }
+            assert!(e.message.len() < 1000, "{what}: {} characters", e.message.len());
+            // What is left can be searched, so the next program starts.
+            assert_eq!(run(&h, "echo ok").unwrap()["stdout"], "ok\n", "{what}");
+        }
+    });
+}
+
+#[test]
+fn a_project_with_directories_too_deep_to_be_searched_needs_bubblewrap() {
+    each_backend(|backend| {
+        let f = Fixture::new();
+        // `src` is the first level.
+        fs::create_dir_all(f.root().join("src").join(nested(255))).unwrap();
+        let h = host(f.root(), backend, |_| {});
+        run(&h, "echo one > src/new").unwrap();
+        fs::create_dir(f.root().join("src").join(nested(256))).unwrap();
+        let result = run(&h, "echo two > src/new");
+        if backend == SandboxBackend::Landlock {
+            let e = violation(result, "sandbox");
+            assert!(e.message.contains("nested too deep to be searched: `src/d/d/d/"), "{}", e.message);
+            assert_eq!(f.read("src/new"), "one\n");
+            assert!(f.root().join("src").join(nested(256)).exists(), "what was there before stays");
+        } else {
+            result.unwrap();
+            assert_eq!(f.read("src/new"), "two\n");
+        }
+    });
+}
+
+#[test]
+fn a_closed_directory_above_the_project_does_not_keep_a_planted_name() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    landlock_only(|| {
+        let dir = TempDir::new().unwrap();
+        let above = dir.path().join("above");
+        let root = above.join("project");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let h = host(&root, SandboxBackend::Landlock, |_| {});
+        let result = run(&h, "mkdir -p src/sub/.git && chmod 000 ..");
+        let mode = fs::metadata(&above).unwrap().permissions().mode() & 0o777;
+        fs::set_permissions(&above, fs::Permissions::from_mode(0o700)).unwrap();
+        let e = violation(result, "protected");
+        assert!(root.join("src/sub").exists() && !root.join("src/sub/.git").exists(), "{e:?}");
+        assert_eq!(mode, 0, "the mode the program chose stays");
+    });
+}
+
+#[test]
+fn a_program_can_nest_directories_in_its_scratch_directory_as_deep_as_it_likes() {
+    each_backend(|backend| {
+        let f = Fixture::new();
+        let stage = f.outside().join("stage");
+        let h = host(f.root(), backend, |_| {}).with_stage_root(stage.clone());
+        let r = run(&h, &format!("cd \"$TMPDIR\" && mkdir -p {} && echo ok", nested(5000))).unwrap();
+        assert_eq!(r["stdout"], "ok\n", "{backend:?}: {r}");
+        let left: Vec<_> = fs::read_dir(&stage).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(
+            left.iter().all(|name| !name.to_string_lossy().starts_with("call-")),
+            "{backend:?}: {left:?}"
+        );
+    });
+}
+
+/// A process may usually have 1,024 files open.
+#[test]
+fn the_depth_of_directories_costs_ader_no_open_files() {
+    landlock_only(|| {
+        let f = Fixture::new();
+        fs::write(
+            f.outside().join("ader.toml"),
+            "[allow]\nexec = [\"sh\"]\n[sandbox]\nbackend = \"landlock\"\n",
+        )
+        .unwrap();
+        let text = format!("mkdir -p src/sub/.git/{} && echo planted", nested(1100));
+        let script = format!(
+            "try {{ await tools.exec({}) }} catch (e) {{ await tools.fs.write({{path: 'src/said', content: e.message}}) }}",
+            json!({"cmd": "sh", "args": ["-c", text]})
+        );
+        let out = task::run(f.root(), f.outside(), &[&script], |command| {
+            let mut limited = Command::new("sh");
+            limited.args(["-c", "ulimit -Sn 1024 && exec \"$0\" \"$@\""]);
+            limited.arg(command.get_program()).args(command.get_args()).current_dir(f.root()).env_clear();
+            limited.envs(command.get_envs().filter_map(|(name, value)| Some((name, value?))));
+            *command = limited;
+        });
+        assert!(!f.root().join("src/sub/.git").exists(), "{out:?}");
+        assert!(f.read("src/said").contains("`src/sub/.git` (removed)"), "{}", f.read("src/said"));
+    });
+}
+
 // ---- the supervisor's status channel ----
 
 #[test]

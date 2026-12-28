@@ -33,14 +33,14 @@ use crate::bwrap_advice::BwrapAdvice;
 use crate::exec;
 use crate::git::{self, Halt};
 use crate::gitconfig::{self, GitPaths};
+use crate::leftovers::{remove_planted, remove_tree};
 use crate::net::Net as NetHosts;
 use crate::offline::no_retries;
 use crate::ownership;
 use crate::paths::Sandbox;
 use crate::refusal;
-use crate::reopen;
 use crate::seen::SeenFiles;
-use crate::stage::{self, remove_tree, CollectError, Home, Policy, Stop};
+use crate::stage::{self, CollectError, Home, Policy, Stop};
 use crate::toolchain::Toolchains;
 
 /// Environment variables of ader that the program may inherit. Nothing else is: not `PATH`
@@ -1058,22 +1058,29 @@ impl Job {
                 Ok(outcome)
             }
             Plan::Native { before, roots } => {
-                let removed = remove_planted(&self.sb, roots, before).map_err(|why| {
-                    HostError::from(violation(
+                let Planted { kept, removed, count, incomplete } = remove_planted(&self.sb, roots, before);
+                let found: Vec<_> = kept.into_iter().chain(removed).collect();
+                let list = stage::list_first(&self.sb, &found, count);
+                if let Some(mut why) = incomplete {
+                    if count > 0 {
+                        why += &format!("; protected paths that were found nevertheless: {list}");
+                    }
+                    return Err(violation(
                         format!("the project cannot be searched for protected paths the program may have created ({why})"),
                         "Check the project by hand.",
-                    ))
-                })?;
-                if removed.is_empty() {
+                    )
+                    .into());
+                }
+                if count == 0 {
                     return Ok(Outcome { hint, ..Outcome::default() });
                 }
                 Err(protected_violation(
-                    format!(
-                        "the program created protected paths, which are not allowed: {}",
-                        stage::list(&self.sb, &removed)
+                    format!("the program created protected paths, which are not allowed: {list}"),
+                    &format!(
+                        "`.git`, `.ader`, `ader.toml`, `commondir`, `gitdir` and entries named `HEAD` cannot be created by \
+                         a program. Under the native sandbox this is detected after the call and the paths are removed. So are \
+                         directories that are nested too deep to be searched (more than {MAX_DEPTH} levels)."
                     ),
-                    "`.git`, `.ader`, `ader.toml`, `commondir`, `gitdir` and entries named `HEAD` cannot be created by \
-                     a program. Under the native sandbox this is detected after the call and the paths are removed.",
                 ))
             }
         }
@@ -1086,55 +1093,23 @@ impl Drop for Job {
         // what the program planted either.
         if !self.finished {
             if let Plan::Native { before, roots } = &self.plan {
-                let _ = remove_planted(&self.sb, roots, before);
+                remove_planted(&self.sb, roots, before);
             }
         }
         let _ = remove_tree(&self.dir);
     }
 }
 
-/// Removes the protected names that exist now and did not before. All of them: the inspection
-/// is exhaustive and does not depend on the grants. The removed paths, or why the search could
-/// not be completed. Directories the program closed with `chmod` are opened for the search and
-/// left as the program set them.
-fn remove_planted(
-    sb: &Sandbox,
-    roots: &[PathBuf],
-    before: &BTreeSet<PathBuf>,
-) -> Result<Vec<(PathBuf, String)>, String> {
-    // No entry budget here: the budget of the preflight protects against a project too big to
-    // grant, but the program may have grown the tree since, and the cleanup has to finish.
-    let closed = reopen::open_up(roots, usize::MAX);
-    let result = remove_names(sb, roots, before);
-    reopen::close_again(closed);
-    result
-}
-
-fn remove_names(
-    sb: &Sandbox,
-    roots: &[PathBuf],
-    before: &BTreeSet<PathBuf>,
-) -> Result<Vec<(PathBuf, String)>, String> {
-    let after = scan(sb, roots, usize::MAX, false);
-    let mut removed = Vec::new();
-    for path in after.names.difference(before) {
-        let gone = match fs::symlink_metadata(path) {
-            Ok(m) if m.is_dir() => remove_tree(path),
-            Ok(_) => fs::remove_file(path),
-            Err(_) => Ok(()),
-        };
-        removed
-            .push((path.clone(), if gone.is_ok() { "removed" } else { "could NOT be removed" }.to_owned()));
-    }
-    // What was found is removed first; an incomplete search is reported as well, with it.
-    if let Some(why) = after.incomplete {
-        return Err(if removed.is_empty() {
-            why
-        } else {
-            format!("{why}; protected paths found and handled before that: {}", stage::list(sb, &removed))
-        });
-    }
-    Ok(removed)
+/// The protected names that a program left behind.
+#[derive(Debug, Default)]
+pub struct Planted {
+    /// The first ones that could not be removed, with the reason.
+    pub kept: Vec<(PathBuf, String)>,
+    /// The first ones that were removed.
+    pub removed: Vec<(PathBuf, String)>,
+    pub count: usize,
+    /// Why there can be more of them.
+    pub incomplete: Option<String>,
 }
 
 fn protected_violation(message: String, hint: &str) -> HostError {
@@ -1351,8 +1326,19 @@ pub struct Scan {
     pub listed: stage::Listed,
 }
 
-fn protected_name(name: &OsStr) -> bool {
+pub fn protected_name(name: &OsStr) -> bool {
     [".git", ".ader", "ader.toml", "commondir", "gitdir", "HEAD"].iter().any(|p| name.eq_ignore_ascii_case(p))
+}
+
+/// How many levels below a write root are searched for protected names, and how long the path of a directory may be. The
+/// system takes 4,095 bytes, and something is added to look into the directory. No real project comes near these limits.
+/// Without them a program could nest directories until a search has no stack or no open files left.
+const MAX_DEPTH: usize = 256;
+const MAX_PATH: usize = 4000;
+
+/// Whether the directory `dir` in the write root `root` is beyond what is searched, before a program and after it.
+pub fn too_deep(root: &Path, dir: &Path) -> bool {
+    dir.components().count() > root.components().count() + MAX_DEPTH || dir.as_os_str().len() > MAX_PATH
 }
 
 /// Landlock and mount grants are additive: a writable directory makes everything below it
@@ -1361,13 +1347,10 @@ fn protected_name(name: &OsStr) -> bool {
 /// of paths that covers the write roots minus the protected paths. The project root is always
 /// split, so a program cannot create `ader.toml` or `.git` there.
 ///
-/// The search has no depth limit. If it cannot finish (more than `budget` entries, a directory
-/// that cannot be listed) `incomplete` says why and nothing unexamined is granted.
-pub fn scan(sb: &Sandbox, roots: &[PathBuf], budget: usize, check_links: bool) -> Scan {
-    scan_after(sb, roots, budget, check_links, GitPaths::default(), None)
-}
-
-/// [`scan`], continuing from `before`, the result of a scan over more roots: what it found (git paths,
+/// If the search cannot finish (more than `budget` entries, a directory that cannot be listed or
+/// is [`too_deep`]) `incomplete` says why and nothing unexamined is granted.
+///
+/// It continues from `before`, the result of a scan over more roots: what that found (git paths,
 /// protected names, protections, a failure to complete) stays found when a root is left out now, and the
 /// grants are computed against all of it. A protection is only ever added, never forgotten.
 fn scan_after(
@@ -1412,9 +1395,17 @@ fn scan_after(
     // repeated with everything the first one learned. The second finds nothing new: it looks
     // at the same directories.
     let pass = |git: GitPaths| {
-        let mut walk =
-            Walk { sb, git, budget, out: Scan::default(), links: check_links.then(HashMap::new), denied: 0 };
+        let mut walk = Walk {
+            sb,
+            root: sb.root(),
+            git,
+            budget,
+            out: Scan::default(),
+            links: check_links.then(HashMap::new),
+            denied: 0,
+        };
         for root in roots {
+            walk.root = root;
             let covers_project = sb.root().starts_with(root);
             let parts = walk.split(root, covers_project);
             walk.out.grants.extend(parts);
@@ -1485,6 +1476,8 @@ type LinkCount = (PathBuf, u64, u64);
 
 struct Walk<'a> {
     sb: &'a Sandbox,
+    /// The write root that is searched.
+    root: &'a Path,
     git: GitPaths,
     budget: usize,
     out: Scan,
@@ -1525,6 +1518,10 @@ impl Walk<'_> {
 
     /// The paths to grant for `dir`: `[dir]` when nothing in it is protected.
     fn split(&mut self, dir: &Path, must_split: bool) -> Vec<PathBuf> {
+        if too_deep(self.root, dir) {
+            let dir = stage::short(self.sb, dir);
+            return self.incomplete(format!("a directory is nested too deep to be searched: `{dir}`"));
+        }
         let meta = match fs::symlink_metadata(dir) {
             Ok(meta) => meta,
             // A write root that does not exist grants nothing.
@@ -1679,6 +1676,10 @@ mod tests {
         }
     }
 
+    fn scan(sb: &Sandbox, roots: &[PathBuf], budget: usize, check_links: bool) -> Scan {
+        scan_after(sb, roots, budget, check_links, GitPaths::default(), None)
+    }
+
     #[test]
     fn a_command_timeout_before_the_commit_is_a_result_and_the_other_stops_are_errors() {
         let dir = tempfile::tempdir().unwrap();
@@ -1700,25 +1701,6 @@ mod tests {
             assert!(e.message.contains("NOT applied"), "{e:?}");
         }
         assert!(!applied && !root.join("new").exists());
-    }
-
-    #[test]
-    fn cleanup_removes_what_it_found_before_it_reports_an_incomplete_search() {
-        if rustix::process::geteuid().is_root() {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        fs::create_dir_all(root.join("a/.git")).unwrap();
-        fs::create_dir_all(root.join("b")).unwrap();
-        fs::set_permissions(root.join("b"), fs::Permissions::from_mode(0o000)).unwrap();
-        let sb = Sandbox::new(&root, &allow(&["a", "b"])).unwrap();
-        let roots = vec![root.join("a"), root.join("b")];
-        let result = remove_names(&sb, &roots, &BTreeSet::new());
-        fs::set_permissions(root.join("b"), fs::Permissions::from_mode(0o755)).unwrap();
-        let why = result.unwrap_err();
-        assert!(!root.join("a/.git").exists(), "found, but left behind");
-        assert!(why.contains("handled before that"), "{why}");
     }
 
     #[test]
@@ -1852,6 +1834,120 @@ mod tests {
             found.grants,
             [root.join("deep/a/b/c/d/e/f/x"), root.join("vendor/lib/a.c"), root.join("vendor/other")]
         );
+    }
+
+    #[test]
+    fn a_directory_beyond_the_limits_of_the_search_makes_it_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let sb = Sandbox::new(&root, &allow(&["."])).unwrap();
+        let search = |sb: &Sandbox| scan(sb, sb.write_roots(), 1000, false);
+        let mut deepest = root.clone();
+        deepest.extend(std::iter::repeat_n("d", MAX_DEPTH));
+        fs::create_dir_all(&deepest).unwrap();
+        assert_eq!((search(&sb).incomplete, search(&sb).grants), (None, vec![root.join("d")]));
+        fs::create_dir(deepest.join("d")).unwrap();
+        let why = search(&sb).incomplete.unwrap();
+        assert!(why.starts_with("a directory is nested too deep to be searched: `d/d/d/"), "{why}");
+        assert!(why.len() < 350, "{why}");
+        // The levels count from the write root.
+        assert_eq!(search(&Sandbox::new(&root, &allow(&["d/d"])).unwrap()).incomplete, None);
+        fs::remove_dir_all(root.join("d")).unwrap();
+
+        let mut longest = root.clone();
+        while longest.as_os_str().len() <= MAX_PATH {
+            longest.push("n".repeat(50));
+        }
+        fs::create_dir_all(&longest).unwrap();
+        assert!(search(&sb).incomplete.unwrap().contains("nested too deep"));
+        fs::remove_dir(&longest).unwrap();
+        assert_eq!(search(&sb).incomplete, None);
+    }
+
+    /// Everything in `dir`, without following links.
+    fn everything(dir: &Path, all: &mut Vec<(PathBuf, u32)>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            all.push((entry.path(), entry.metadata().unwrap().mode()));
+            if entry.file_type().unwrap().is_dir() {
+                everything(&entry.path(), all);
+            }
+        }
+        all.sort();
+    }
+
+    /// The search after a program has to agree with the one before it, or it removes what is not the program's.
+    #[test]
+    fn only_what_came_after_the_first_search_is_removed() {
+        const NAMES: [&str; 12] =
+            ["a", "b", "c", "d", "cfg", ".git", ".GIT", "HEAD", ".ader", "ader.toml", "commondir", "gitdir"];
+        let mut planted_somewhere = 0;
+        for seed in 1..=150_u64 {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut below = |n: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % n as u64) as usize
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let mut dirs = vec![root.clone(), root.join("a"), root.join("b")];
+            dirs.iter().skip(1).for_each(|d| fs::create_dir(d).unwrap());
+            for _ in 0..40 {
+                let path = dirs[below(dirs.len())].join(NAMES[below(NAMES.len())]);
+                // It may be there already.
+                match below(10) {
+                    0..=5 if fs::create_dir(&path).is_ok() => dirs.push(path),
+                    6 => drop(std::os::unix::fs::symlink(&dirs[below(dirs.len())], &path)),
+                    _ => drop(fs::OpenOptions::new().write(true).create_new(true).open(&path)),
+                }
+            }
+            // One of the directories holds the user's settings, one is named as a place for hooks.
+            let hooks = dirs[below(dirs.len())].clone();
+            let settings = format!("[core]\n\thooksPath = {}\n", hooks.display());
+            let _ = fs::create_dir(root.join(".git"));
+            let _ = fs::write(root.join(".git/config"), settings);
+            let config = dirs[below(dirs.len())].join("ader.toml");
+            let write = [&["."] as &[&str], &["a", "b"], &["a", "."]][below(3)];
+            let mut sb = Sandbox::new(&root, &allow(write)).unwrap();
+            if config != root.join("ader.toml") && config.is_file() {
+                sb.protect_global_config(&config).unwrap();
+            }
+            let mut roots = write_roots(&sb);
+            let found = settled_scan(&sb, &mut roots, 10_000, true, GitPaths::default());
+            assert_eq!(found.incomplete, None, "{seed}");
+            let mut before = Vec::new();
+            everything(&root, &mut before);
+            let unchanged = |what: &str, planted: &Planted| {
+                let mut after = Vec::new();
+                everything(&root, &mut after);
+                assert_eq!(before, after, "{seed}, {what}: {planted:?}");
+            };
+            let planted = remove_planted(&sb, &roots, &found.names);
+            assert_eq!((planted.count, &planted.incomplete), (0, &None), "{seed}: {planted:?}");
+            unchanged("nothing new", &planted);
+
+            // What a program can create: in the directories it may write to.
+            let writable: Vec<_> =
+                dirs.iter().filter(|d| found.grants.iter().any(|g| d.starts_with(g))).collect();
+            let mut new = BTreeSet::new();
+            for _ in 0..if writable.is_empty() { 0 } else { 5 } {
+                let path = writable[below(writable.len())].join([".git", "HEAD", "ader.toml"][below(3)]);
+                if new.insert(path.clone()) {
+                    if below(2) == 0 {
+                        fs::create_dir_all(path.join("sub/HEAD")).unwrap();
+                    } else {
+                        fs::write(&path, "x").unwrap();
+                    }
+                }
+            }
+            planted_somewhere += new.len();
+            let planted = remove_planted(&sb, &roots, &found.names);
+            assert_eq!((planted.count, &planted.incomplete), (new.len(), &None), "{seed}: {planted:?}");
+            unchanged("something new", &planted);
+        }
+        assert!(planted_somewhere > 100, "{planted_somewhere}");
     }
 
     #[test]
