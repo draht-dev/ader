@@ -122,8 +122,10 @@ Do not enable it for untrusted code. If only one MCP server needs it, take
 - **Landlock** changes live files. It cannot prevent all metadata changes such as
   `chmod` or timestamp updates, even outside write roots. It may forbid creating a
   file next to a protected entry. In other directories it can only catch newly
-  created protected names after the call. A program might use them before removal,
-  and other edits can remain. Prefer a pinned `bwrap` if these differences matter.
+  created protected names after the call. A program might use them before that,
+  and other edits can remain. ader [moves such names away](sandbox.md#names-that-ader-moved-away),
+  also a repository that you create or move there while a program runs.
+  Prefer a pinned `bwrap` if these differences matter.
 - Landlock does not give a private process namespace. Below ABI 6 a program may
   signal another process of the same user. Below ABI 9 native confinement blocks
   creation of UNIX sockets, which can break tools that rely on local daemons.
@@ -193,6 +195,7 @@ Files inside readable roots can be read by tools.
 | `.ader/audit.jsonl` | Host calls with compact arguments, outcome, rule, size and timing. File contents are omitted but paths and arguments can be sensitive. Enabled by `hooks.log`. The 8 MiB cap ends logging with a `log_full` record. |
 | `.ader/costs.jsonl` | One line per model request with model, tokens and cost, without any text of the task. Written unless `--no-session` is set. See [cost log](router.md#cost-log). |
 | `.ader/code-seen.json` | Names, hashes and times of the sources that `tools.code.*` read. Only in projects with a [code graph](code.md). |
+| `.ader/removed/` | Protected names that were new after a program under Landlock, such as a `.git`, with everything in them. Each call has a closed directory and a text file beside it. ader never deletes them. See [names that ader moved away](sandbox.md#names-that-ader-moved-away). |
 | `.ader/tmp/` | Temporary output too large to return inline and staging work files. Scripts can read regular, single-link spill files even with restricted `allow.read`. Task output cleanup can leave files after a crash or a reported cleanup failure. |
 
 Before each line in `.ader/audit.jsonl` or `.ader/costs.jsonl`, ader checks the open file.

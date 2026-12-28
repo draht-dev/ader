@@ -152,6 +152,20 @@ impl Fixture {
     }
 }
 
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        open_removed(self.root());
+    }
+}
+
+/// Opens what ader took away and closed. Otherwise the project cannot be deleted.
+pub fn open_removed(root: &Path) {
+    let removed = root.join(".ader/removed");
+    if removed.exists() {
+        let _ = std::process::Command::new("chmod").args(["-R", "u+rwX"]).arg(removed).status();
+    }
+}
+
 pub fn host(dir: &Path, backend: SandboxBackend, tweak: impl FnOnce(&mut Config)) -> ToolHost {
     let mut config = Config::default();
     config.sandbox.backend = backend;

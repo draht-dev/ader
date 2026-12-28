@@ -47,10 +47,15 @@ fn run(h: &ToolHost, text: &str) -> Result<Value, HostError> {
 
 /// Calls `exec` and sets the cancel flag after `after`.
 fn run_cancelled(h: &ToolHost, text: &str, after: Duration) -> Result<Value, HostError> {
+    run_until(h, text, || std::thread::sleep(after))
+}
+
+/// Calls `exec` and sets the cancel flag when `wait` returns.
+fn run_until(h: &ToolHost, text: &str, wait: impl FnOnce() + Send) -> Result<Value, HostError> {
     let cancel = AtomicBool::new(false);
     std::thread::scope(|s| {
         s.spawn(|| {
-            std::thread::sleep(after);
+            wait();
             cancel.store(true, Ordering::SeqCst);
         });
         let ctx = CallContext::new(Instant::now() + Duration::from_secs(60), &cancel);
@@ -392,7 +397,7 @@ fn planted_names_are_removed_however_deep_a_program_nests_directories() {
             assert!(!f.root().join("src/sub/.git").exists(), "{what}: {e:?}");
             assert!(!e.message.contains("NOT be removed"), "{what}: {}", e.message);
             if !what.starts_with("in it") {
-                assert!(e.message.contains("(nested too deep, removed)"), "{what}: {}", e.message);
+                assert!(e.message.contains("(nested too deep, moved away)"), "{what}: {}", e.message);
             }
             assert!(e.message.len() < 1000, "{what}: {} characters", e.message.len());
             // What is left can be searched, so the next program starts.
@@ -437,6 +442,7 @@ fn a_closed_directory_above_the_project_does_not_keep_a_planted_name() {
         let result = run(&h, "mkdir -p src/sub/.git && chmod 000 ..");
         let mode = fs::metadata(&above).unwrap().permissions().mode() & 0o777;
         fs::set_permissions(&above, fs::Permissions::from_mode(0o700)).unwrap();
+        open_removed(&root);
         let e = violation(result, "protected");
         assert!(root.join("src/sub").exists() && !root.join("src/sub/.git").exists(), "{e:?}");
         assert_eq!(mode, 0, "the mode the program chose stays");
@@ -482,7 +488,202 @@ fn the_depth_of_directories_costs_ader_no_open_files() {
             *command = limited;
         });
         assert!(!f.root().join("src/sub/.git").exists(), "{out:?}");
-        assert!(f.read("src/said").contains("`src/sub/.git` (removed)"), "{}", f.read("src/said"));
+        assert!(f.read("src/said").contains("`src/sub/.git` (moved away)"), "{}", f.read("src/said"));
+    });
+}
+
+// ---- what somebody else makes while a program runs ----
+
+/// Runs `script` in the project. It has to make `src/started` and to end once `src/go` is there; `edit` comes between.
+fn meanwhile(h: &ToolHost, f: &Fixture, script: &str, edit: impl FnOnce()) -> Result<Value, HostError> {
+    let wait = ": > src/started; until [ -e src/go ]; do sleep 0.01; done";
+    std::thread::scope(|s| {
+        let program = s.spawn(|| run(h, &script.replace("WAIT", wait)));
+        while !f.root().join("src/started").exists() {
+            assert!(!program.is_finished(), "{:?}", program.join());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        edit();
+        fs::write(f.root().join("src/go"), "").unwrap();
+        program.join().unwrap()
+    })
+}
+
+/// What ader took out of the project: where it was, and what is in it if it is a file.
+fn taken(root: &Path) -> Vec<(String, Option<String>)> {
+    let Ok(calls) = fs::read_dir(root.join(".ader/removed")) else { return Vec::new() };
+    let lists =
+        calls.map(|call| call.unwrap().path()).filter(|path| path.extension() == Some("txt".as_ref()));
+    let mut all = Vec::new();
+    for list in lists {
+        let dir = list.with_extension("");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        for line in fs::read_to_string(&list).unwrap().lines().filter(|line| line.contains('\t')) {
+            let (number, path) = line.split_once('\t').unwrap();
+            assert!(fs::symlink_metadata(dir.join(number)).is_ok(), "{line}");
+            all.push((path.to_owned(), fs::read_to_string(dir.join(number)).ok()));
+        }
+    }
+    all.sort();
+    all
+}
+
+/// What ader has to tell the user.
+fn told(h: &ToolHost) -> String {
+    h.take_notices().join("\n")
+}
+
+/// Runs each of `scripts` in one task of the binary, and returns what that told its user.
+fn warnings(f: &Fixture, scripts: &[&str]) -> Vec<String> {
+    let settings = "[allow]\nexec = [\"sh\"]\n[sandbox]\nbackend = \"landlock\"\n";
+    fs::write(f.outside().join("ader.toml"), settings).unwrap();
+    let script = |text: &&str| {
+        format!("try {{ await tools.exec({}) }} catch {{}}", json!({"cmd": "sh", "args": ["-c", text]}))
+    };
+    let scripts: Vec<String> = scripts.iter().map(script).collect();
+    let scripts: Vec<&str> = scripts.iter().map(String::as_str).collect();
+    let out = task::run(f.root(), f.outside(), &scripts, |_| {});
+    let warnings = task::events(&out, "warning");
+    warnings.iter().map(|warning| warning["message"].as_str().unwrap().to_owned()).collect()
+}
+
+/// Waits for what another thread or a program does.
+fn until(done: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while !done() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn what_somebody_else_makes_or_moves_while_a_program_runs_is_not_lost() {
+    landlock_only(|| {
+        let f = Fixture::new();
+        let root = f.root();
+        for dir in ["vendor/lib/.git", "packages"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("vendor/lib/.git/history"), "all of it").unwrap();
+        let h = host(root, SandboxBackend::Landlock, |_| {});
+        // Where the program cannot create anything: beside a protected name, and in what was made there since.
+        let elsewhere = ["new/.git", "new/HEAD", "new/sub/ader.toml", "vendor/other/.git"];
+        // Where it could have made the same.
+        let here = ["packages/clone/.git", "packages/clone/ader.toml", "packages/HEAD"];
+        let result = meanwhile(&h, &f, "WAIT", || {
+            for path in elsewhere.iter().chain(&here) {
+                fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+                fs::write(root.join(path), path).unwrap();
+            }
+            fs::rename(root.join("vendor/lib"), root.join("packages/lib")).unwrap();
+        });
+        let e = violation(result, "protected");
+        for path in elsewhere {
+            assert_eq!(f.read(path), path);
+            assert!(!e.message.contains(path), "{path}: {}", e.message);
+        }
+        let mut expected: Vec<_> = here.iter().map(|p| ((*p).to_owned(), Some((*p).to_owned()))).collect();
+        expected.push(("packages/lib/.git".into(), None));
+        expected.sort();
+        assert_eq!(taken(root), expected);
+        let calls = fs::read_dir(root.join(".ader/removed")).unwrap().map(|entry| entry.unwrap().path());
+        let calls: Vec<_> = calls.filter(|path| path.is_dir()).collect();
+        let [call] = &calls[..] else { panic!("{calls:?}") };
+        let moved = (1..=4).map(|n| call.join(n.to_string()).join("history")).find(|p| p.exists());
+        assert_eq!(fs::read_to_string(moved.unwrap()).unwrap(), "all of it");
+        // The user has to know, because the model cannot.
+        let said = told(&h);
+        assert!(said.contains("`packages/lib/.git` (moved away)"), "{said}");
+        assert!(
+            said.contains(&format!(".ader/removed/{}.txt`", call.file_name().unwrap().display())),
+            "{said}"
+        );
+        assert_eq!(told(&h), "", "once is enough");
+    });
+}
+
+#[test]
+fn a_program_is_not_blamed_for_what_it_could_not_have_made() {
+    landlock_only(|| {
+        let f = Fixture::new();
+        fs::create_dir_all(f.root().join("trees/one/.git")).unwrap();
+        let h = host(f.root(), SandboxBackend::Landlock, |_| {});
+        let r = meanwhile(&h, &f, "WAIT; echo ok", || {
+            fs::create_dir(f.root().join("trees/two")).unwrap();
+            fs::write(f.root().join("trees/two/.git"), "gitdir: elsewhere").unwrap();
+        });
+        assert_eq!(r.unwrap()["stdout"], "ok\n");
+        assert_eq!(f.read("trees/two/.git"), "gitdir: elsewhere");
+        assert_eq!((taken(f.root()), told(&h)), (vec![], String::new()));
+    });
+}
+
+/// Landlock gives rights to a directory, not to a path.
+#[test]
+fn a_program_can_still_write_in_a_directory_that_somebody_moves() {
+    landlock_only(|| {
+        let f = Fixture::new();
+        fs::create_dir_all(f.root().join("area/sub")).unwrap();
+        let h = host(f.root(), SandboxBackend::Landlock, |_| {});
+        let script = "top=$PWD; cd area/sub; : > \"$top/src/started\"; \
+                      until [ -e \"$top/src/go\" ]; do sleep 0.01; done; mkdir .git && echo made";
+        let result = meanwhile(&h, &f, script, || {
+            fs::rename(f.root().join("area"), f.root().join("other")).unwrap();
+        });
+        let e = violation(result, "protected");
+        assert!(!f.root().join("other/sub/.git").exists(), "{e:?}");
+        assert_eq!(taken(f.root()), [("other/sub/.git".to_owned(), None)]);
+    });
+}
+
+/// What was there before the program of one ader can be the work of the other one's.
+#[test]
+fn programs_of_two_aders_cannot_plant_a_name_together() {
+    landlock_only(|| {
+        let f = Fixture::new();
+        let root = f.root();
+        for dir in ["src/repo", "src/other"] {
+            fs::create_dir(root.join(dir)).unwrap();
+        }
+        let wait = |file: &str| format!("for i in $(seq 1000); do [ -e {file} ] && break; sleep 0.01; done");
+        // It plants a repository and waits until the second one is there. That one may write in `src/other`, and goes on
+        // doing so when the directory gets the place where its ader saw the repository.
+        let plant = "mkdir src/repo/.git; : > src/planted";
+        let one = format!("{plant}; {}; mv src/repo src/old; mv src/other src/repo", wait("src/other/runs"));
+        let two = format!("cd src/other; : > runs; {}; mkdir .git", wait("go"));
+        let said = std::thread::scope(|s| {
+            let one = s.spawn(|| warnings(&f, &[&one]));
+            until(|| root.join("src/planted").exists());
+            let two = s.spawn(|| warnings(&f, &[&two]));
+            let one = one.join().unwrap();
+            fs::write(root.join("src/repo/go"), "").unwrap();
+            [one, two.join().unwrap()].map(|said| said.join("\n"))
+        });
+        assert!(said[0].contains("`src/old/.git` (moved away)"), "{said:?}");
+        assert!(said[1].contains("`src/repo/.git` (moved away)"), "{said:?}");
+        assert!(!root.join("src/repo/.git").exists());
+    });
+}
+
+#[test]
+fn the_user_is_told_also_when_the_call_was_cancelled() {
+    landlock_only(|| {
+        let f = Fixture::new();
+        let h = host(f.root(), SandboxBackend::Landlock, |_| {});
+        let planted = f.root().join("src/sub/.git");
+        let e = run_until(&h, "mkdir -p src/sub/.git; sleep 30", || until(|| planted.exists())).unwrap_err();
+        assert!(e.message.contains("cancelled"), "{e:?}");
+        let said = told(&h);
+        assert!(said.contains("`src/sub/.git` (moved away)"), "{said:?}");
+        assert_eq!(taken(f.root()), [("src/sub/.git".to_owned(), None)]);
+    });
+}
+
+#[test]
+fn the_warning_reaches_whoever_started_ader() {
+    landlock_only(|| {
+        let warnings = warnings(&Fixture::new(), &["true", "mkdir -p src/sub/.git", "true"]);
+        let [text] = &warnings[..] else { panic!("{warnings:?}") };
+        assert!(text.contains("`src/sub/.git` (moved away)") && text.contains(".ader/removed/"), "{text}");
     });
 }
 

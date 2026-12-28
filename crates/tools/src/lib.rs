@@ -502,6 +502,12 @@ impl ToolHost {
         self.sandbox.git.take_warning().map(|w| self.pipeline.redactor().redact_str(&w).into_owned())
     }
 
+    /// What the user has to know about the programs that ran since the last call.
+    pub fn take_notices(&self) -> Vec<String> {
+        let mask = |text: String| self.pipeline.redactor().redact_str(&text).into_owned();
+        self.confinement.take_notices().into_iter().map(mask).collect()
+    }
+
     /// The host calls finished since the last call, and how many more were not kept.
     pub fn take_calls(&self) -> (Vec<HostCall>, u64) {
         self.pipeline.take_calls()

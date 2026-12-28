@@ -84,7 +84,7 @@ fn a_program_that_creates_a_protected_name_gets_a_violation_and_leaves_none_behi
                 assert!(!f.root().join("src/ok.txt").exists(), "{create}");
                 assert!(e.message.contains("NOT applied"), "{}", e.message);
             } else {
-                assert!(e.message.contains("removed"), "{}", e.message);
+                assert!(e.message.contains("(moved away)"), "{}", e.message);
             }
         }
     });

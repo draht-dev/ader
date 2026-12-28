@@ -159,8 +159,8 @@ an existing writable subdirectory or [use bubblewrap](sandbox.md#where-bubblewra
 They may change the project where `exec` may, so their calls hold the project lock for writing and take turns
 with `fs` and `exec`. With bubblewrap the changes of a call are applied or refused as a whole. If somebody else
 [changed the same files meanwhile](sandbox.md#bwrap-staging), none is applied and the call ends with an error that
-names them. With Landlock the program works in the project itself: if a call creates a protected path, that path is removed and
-the call refused, but its other changes stay. Changes can be checked only when the program has ended, so:
+names them. With Landlock the program works in the project itself: if a call creates a protected path, that path is
+[moved away](sandbox.md#names-that-ader-moved-away) and the call refused, but its other changes stay. Changes can be checked only when the program has ended, so:
 
 - with bubblewrap a server runs on until a call changes the project; then it is ended and started again
   for the next call. It is also started again after ader changed the project, because it would see old files;

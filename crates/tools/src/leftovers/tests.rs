@@ -1,9 +1,8 @@
 use std::cell::RefCell;
 use std::fs;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 
 use ader_config::Allow;
-use rustix::fs::mkdirat;
 use tempfile::TempDir;
 
 use super::*;
@@ -30,17 +29,46 @@ fn meanwhile<T>(step: impl FnMut(&OsStr) + 'static, body: impl FnOnce() -> T) ->
     result
 }
 
-fn project() -> (TempDir, PathBuf) {
-    let dir = TempDir::new().unwrap();
-    let root = dir.path().canonicalize().unwrap();
-    (dir, root)
+/// Goes with everything in it, also with what ader closed.
+struct Gone(TempDir);
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        let _ = remove_tree(self.0.path());
+    }
 }
 
-/// The clean-up of a project where programs may write everything and nothing protected was there before.
+/// A directory with an `.ader`, as every project has it before a program starts.
+fn project() -> (Gone, PathBuf) {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::create_dir(root.join(".ader")).unwrap();
+    (Gone(dir), root)
+}
+
+fn sandbox(root: &Path, write: &str) -> Sandbox {
+    let allow = Allow { read: vec![".".into()], write: vec![write.into()], exec: vec![], net: vec![] };
+    Sandbox::new(root, &allow).unwrap()
+}
+
+/// The clean-up of the project `root` after a program that could write in all of `roots`. As always, it was given what is
+/// in the project's own directory, but not that directory itself.
+fn clean_roots(root: &Path, roots: &[&Path]) -> Planted {
+    let roots: Vec<PathBuf> = roots.iter().map(|root| (*root).to_owned()).collect();
+    let (project, mut given): (Vec<_>, Vec<_>) = roots.iter().cloned().partition(|dir| dir == root);
+    given.extend(project.iter().flat_map(|root| names(root).into_iter().map(|name| root.join(name))));
+    remove_planted(&sandbox(root, "."), &Native::new(roots, given))
+}
+
 fn clean(root: &Path) -> Planted {
-    let allow = Allow { read: vec![".".into()], write: vec![".".into()], exec: vec![], net: vec![] };
-    let sb = Sandbox::new(root, &allow).unwrap();
-    remove_planted(&sb, &[root.to_owned()], &BTreeSet::new())
+    clean_roots(root, &[root])
+}
+
+/// Where the names on the shelf were, in the order of their numbers.
+fn listed(planted: &Planted) -> Vec<String> {
+    let text = fs::read_to_string(planted.list.as_ref().unwrap()).unwrap();
+    let lines = text.lines().filter(|line| line.contains('\t')).enumerate();
+    lines.map(|(i, line)| line.strip_prefix(&format!("{}\t", i + 1)).unwrap().to_owned()).collect()
 }
 
 fn mode(path: &Path) -> u32 {
@@ -51,7 +79,7 @@ fn set(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
-/// Nests directories called \`name\` in \`dir\`, more than a path can name. Returns the innermost one.
+/// Nests directories called `name` in `dir`, more than a path can name. Returns the innermost one.
 fn nest(dir: &Path, name: &str, levels: usize) -> OwnedFd {
     let mut at = openat(CWD, dir, path_flags(), Mode::empty()).unwrap();
     for _ in 0..levels {
@@ -61,9 +89,11 @@ fn nest(dir: &Path, name: &str, levels: usize) -> OwnedFd {
     at
 }
 
+/// Without `.ader`.
 fn names(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> =
         fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    names.retain(|name| name != ".ader");
     names.sort();
     names
 }
@@ -101,17 +131,18 @@ fn a_closed_directory_above_the_project_does_not_keep_the_search_out() {
     let above = base.join("above");
     let root = above.join("parent/project");
     fs::create_dir_all(root.join("src/.git")).unwrap();
-    let allow = Allow { read: vec![".".into()], write: vec!["src".into()], exec: vec![], net: vec![] };
-    let sb = Sandbox::new(&root, &allow).unwrap();
+    fs::create_dir(root.join(".ader")).unwrap();
+    let src = root.join("src");
+    let (sb, given) = (sandbox(&root, "src"), Native::new(vec![src.clone()], vec![src.clone()]));
     set(&above.join("parent"), 0o000);
     set(&above, 0o600);
-    let planted = remove_planted(&sb, &[root.join("src")], &BTreeSet::new());
+    let planted = remove_planted(&sb, &given);
     assert_eq!(mode(&above), 0o600);
     set(&above, 0o700);
     assert_eq!(mode(&above.join("parent")), 0o000);
     set(&above.join("parent"), 0o700);
-    assert!(names(&root.join("src")).is_empty(), "{planted:?}");
-    assert_eq!(planted.incomplete, None);
+    assert!(names(&src).is_empty(), "{planted:?}");
+    assert_eq!((listed(&planted), planted.incomplete), (vec!["src/.git".to_owned()], None));
 }
 
 #[test]
@@ -124,9 +155,10 @@ fn a_link_leads_the_search_nowhere() {
     symlink(outside.join("closed"), root.join("closed")).unwrap();
     symlink(&outside, root.join("up")).unwrap();
     // This one is new itself.
-    symlink(outside.join("repo/.git"), root.join(".git")).unwrap();
+    fs::create_dir(root.join("sub")).unwrap();
+    symlink(outside.join("repo/.git"), root.join("sub/.git")).unwrap();
     let planted = clean(&root);
-    assert_eq!(names(&root), ["closed", "up"]);
+    assert!(names(&root.join("sub")).is_empty(), "{planted:?}");
     assert_eq!((planted.count, planted.incomplete), (1, None));
     assert!(outside.join("repo/.git").exists());
     assert_eq!(mode(&outside.join("closed")), 0o000);
@@ -140,11 +172,11 @@ fn a_write_root_that_became_a_link_is_not_searched() {
     fs::create_dir_all(other.join("out/.git")).unwrap();
     let (_dir, root) = project();
     fs::create_dir_all(root.join("area/out")).unwrap();
-    let allow = Allow { read: vec![".".into()], write: vec!["area/out".into()], exec: vec![], net: vec![] };
-    let sb = Sandbox::new(&root, &allow).unwrap();
+    let out = root.join("area/out");
+    let (sb, given) = (sandbox(&root, "area/out"), Native::new(vec![out.clone()], vec![out]));
     fs::remove_dir_all(root.join("area")).unwrap();
     symlink(&other, root.join("area")).unwrap();
-    let planted = remove_planted(&sb, &[root.join("area/out")], &BTreeSet::new());
+    let planted = remove_planted(&sb, &given);
     assert!(other.join("out/.git").exists());
     assert_eq!((planted.count, planted.incomplete), (0, None));
 }
@@ -160,7 +192,7 @@ fn a_directory_that_no_search_reaches_goes_as_a_whole() {
     drop(nest(&root, &name, 20));
     let planted = clean(&root);
     assert_eq!((planted.count, &planted.incomplete), (2, &None));
-    assert!(planted.removed.iter().all(|(_, why)| why == "nested too deep, removed"), "{planted:?}");
+    assert!(planted.removed.iter().all(|(_, why)| why == "nested too deep, moved away"), "{planted:?}");
     assert_eq!(names(&root.join(&deepest)), ["file"], "the limit itself is searched");
     let long: PathBuf = std::iter::repeat_n(&name, 15).collect();
     assert!(root.join(long).exists());
@@ -191,15 +223,193 @@ fn a_root_that_cannot_be_searched_is_reported() {
         return;
     }
     let (_dir, root) = project();
-    fs::create_dir_all(root.join(".git")).unwrap();
-    let allow = Allow { read: vec![".".into()], write: vec![".".into()], exec: vec![], net: vec![] };
-    let sb = Sandbox::new(&root, &allow).unwrap();
-    let planted = remove_planted(&sb, &[closed.to_owned(), root.clone()], &BTreeSet::new());
+    fs::create_dir_all(root.join("a/.git")).unwrap();
+    let planted = clean_roots(&root, &[closed, &root]);
     assert_eq!(planted.count, 1);
     assert_eq!(planted.incomplete.unwrap(), "cannot search /root: Permission denied (os error 13)");
 }
 
-// ---- the removal ----
+#[test]
+fn what_is_new_where_the_program_could_not_write_stays() {
+    let (_dir, root) = project();
+    for dir in ["open", "shut/open", "replaced"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    let given = ["open", "shut/open", "replaced"].map(|dir| root.join(dir)).to_vec();
+    let (sb, given) = (sandbox(&root, "."), Native::new(vec![root.clone()], given));
+    // Somebody moves one of them, and puts another directory in the place of another one before the program gets it.
+    fs::rename(root.join("open"), root.join("shut/moved")).unwrap();
+    fs::rename(root.join("replaced"), root.join("shut/old")).unwrap();
+    let theirs = ["HEAD", "new/.git/HEAD", "shut/.git", "shut/new/sub/ader.toml"];
+    let taken = ["replaced/sub/.git", "shut/moved/sub/HEAD", "shut/old/.git", "shut/open/.git"];
+    for path in theirs.iter().chain(&taken) {
+        fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+        fs::write(root.join(path), path).unwrap();
+    }
+    drop(nest(&root.join("shut"), "d", 300));
+    let planted = remove_planted(&sb, &given);
+    for path in theirs {
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), path);
+    }
+    assert!(root.join("shut").join("d/".repeat(300)).exists());
+    let mut found = listed(&planted);
+    found.sort();
+    assert_eq!(found, taken);
+    assert_eq!((planted.count, planted.incomplete), (4, None));
+}
+
+/// Nothing in it is given to a program. If it holds what ader cannot search, that is no reason to refuse every call.
+#[test]
+fn the_configuration_of_ader_is_not_searched() {
+    let (_dir, root) = project();
+    let closed = root.join("area/settings/closed");
+    fs::create_dir_all(&closed).unwrap();
+    fs::write(root.join("area/settings/ader.toml"), "").unwrap();
+    let mut sb = sandbox(&root, ".");
+    sb.protect_global_config(&root.join("area/settings/ader.toml")).unwrap();
+    set(&closed, 0);
+    let changed = || fs::symlink_metadata(&closed).map(|meta| (meta.ctime(), meta.ctime_nsec())).unwrap();
+    let before = changed();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let planted = remove_planted(&sb, &Native::new(vec![root.clone()], Vec::new()));
+    // The search would have opened and closed it.
+    assert_eq!(changed(), before);
+    assert_eq!((planted.count, planted.incomplete), (0, None));
+}
+
+// ---- where the names go ----
+
+#[test]
+fn what_is_taken_away_is_kept_with_a_note_where_it_was() {
+    let (_dir, root) = project();
+    fs::create_dir_all(root.join("a/.git/objects")).unwrap();
+    fs::write(root.join("a/.git/objects/history"), "all of it").unwrap();
+    // Its own mode does not keep it there, and what a program calls its directories does not forge a line.
+    set(&root.join("a/.git"), 0o000);
+    fs::create_dir(root.join("b\n7\tc")).unwrap();
+    fs::write(root.join("b\n7\tc/HEAD"), "mine").unwrap();
+    symlink("nowhere", root.join("a/HEAD")).unwrap();
+    let planted = clean(&root);
+    assert!(planted.removed.iter().all(|(_, how)| how == "moved away"), "{planted:?}");
+    assert_eq!((planted.count, planted.kept.len()), (3, 0));
+    let list = planted.list.as_ref().unwrap();
+    let shelf = &list.with_extension("");
+    assert_eq!(names(&root.join(".ader/removed")).len(), 2);
+    assert_eq!((list.parent().unwrap(), mode(list)), (&*root.join(".ader/removed"), 0o600));
+    let name = shelf.file_name().unwrap().to_str().unwrap();
+    assert!(fs::read_to_string(list).unwrap().contains(&format!("the directory `{name}`, each")));
+    // A prompt that runs Git would run commands from the settings in there.
+    assert_eq!(mode(shelf), 0);
+    set(shelf, 0o700);
+    assert_eq!(names(shelf), ["1", "2", "3"]);
+    let place =
+        |was: &str| shelf.join((listed(&planted).iter().position(|p| p == was).unwrap() + 1).to_string());
+    assert_eq!(fs::read_to_string(place("a/.git").join("objects/history")).unwrap(), "all of it");
+    assert_eq!(fs::read_to_string(place("b\\n7\\tc/HEAD")).unwrap(), "mine");
+    assert_eq!(fs::read_link(place("a/HEAD")).unwrap(), Path::new("nowhere"));
+    // Another call has a place of its own.
+    fs::write(root.join("a/HEAD"), "second").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let second = clean(&root);
+    assert_ne!(second.list, planted.list);
+    assert_eq!(listed(&second), ["a/HEAD"]);
+}
+
+/// Landlock does not keep a program from changing the mode of ader's own directory.
+#[test]
+fn a_closed_state_directory_is_no_obstacle() {
+    let (_dir, root) = project();
+    let removed = root.join(".ader/removed");
+    fs::create_dir_all(&removed).unwrap();
+    fs::create_dir_all(root.join("a/.git")).unwrap();
+    set(&removed, 0o000);
+    set(&root.join(".ader"), 0o000);
+    let planted = clean(&root);
+    assert_eq!(mode(&root.join(".ader")), 0o000);
+    set(&root.join(".ader"), 0o700);
+    assert_eq!(mode(&removed), 0o000);
+    set(&removed, 0o700);
+    assert_eq!(listed(&planted), ["a/.git"]);
+}
+
+/// The names in `dir` and below that nobody but ader gives.
+fn renamed(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().unwrap().to_str().unwrap().starts_with("ader-removed-") {
+            found.push(path.clone());
+        }
+        if fs::symlink_metadata(&path).unwrap().is_dir() {
+            found.extend(renamed(&path));
+        }
+    }
+    found
+}
+
+/// Nothing is deleted then either, and what is left hinders no later program.
+#[test]
+fn what_cannot_be_moved_to_the_shelf_gets_another_name_in_its_place() {
+    let shared = TempDir::new_in("/dev/shm").ok();
+    for what in ["no directory of ader", "a file in its place", "another file system"] {
+        let (_dir, root) = project();
+        let (state, mut area) = (root.join(".ader"), root.join("area"));
+        if what == "another file system" {
+            let device = |path: &Path| fs::metadata(path).unwrap().dev();
+            let Some(other) = shared.as_ref().filter(|other| device(other.path()) != device(&root)) else {
+                continue;
+            };
+            area = other.path().canonicalize().unwrap();
+        } else {
+            fs::remove_dir(&state).unwrap();
+        }
+        if what == "a file in its place" {
+            fs::write(&state, "of the user").unwrap();
+        }
+        for (path, text) in [("HEAD", "main"), ("logs/HEAD", "log"), ("config", "settings"), ("sub/x", "x")] {
+            let path = area.join("repo/.git").join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let planted = clean_roots(&root, &[&area]);
+        assert_eq!((planted.count, planted.kept.len(), &planted.list), (3, 0, &None), "{what}: {planted:?}");
+        let first = &planted.removed[0];
+        assert_eq!(first.0, area.join("repo/.git"), "{what}");
+        assert!(first.1.starts_with("renamed to `ader-removed-git-"), "{what}: {}", first.1);
+        let [git] = &names(&area.join("repo"))[..] else { panic!("{what}: {planted:?}") };
+        let git = area.join("repo").join(git);
+        let mut texts: Vec<_> = renamed(&git).iter().map(|p| fs::read_to_string(p).unwrap()).collect();
+        texts.sort();
+        assert_eq!(texts, ["log", "main"], "{what}");
+        assert_eq!(fs::read_to_string(git.join("config")).unwrap(), "settings", "{what}");
+        assert_eq!(fs::read_to_string(git.join("sub/x")).unwrap(), "x", "{what}");
+        assert_eq!(clean_roots(&root, &[&area]).count, 0, "{what}");
+        if what == "another file system" {
+            assert!(names(&state.join("removed")).is_empty(), "an empty shelf is of no use");
+            // The list has only what is there.
+            for dir in [&area, &root] {
+                fs::create_dir_all(dir.join("new/.git")).unwrap();
+            }
+            let planted = clean_roots(&root, &[&area, &root]);
+            assert_eq!((planted.count, listed(&planted)), (2, vec!["new/.git".to_owned()]));
+        }
+    }
+}
+
+/// Somebody has to delete it by hand then: no program under Landlock starts before.
+#[test]
+fn a_directory_that_no_search_reaches_is_not_searched_without_a_shelf_either() {
+    let (_dir, root) = project();
+    fs::remove_dir(root.join(".ader")).unwrap();
+    drop(nest(&root, "d", 300));
+    let planted = clean(&root);
+    let [(path, how)] = &planted.removed[..] else { panic!("{planted:?}") };
+    assert_eq!(path.strip_prefix(&root).unwrap().components().count(), 257);
+    assert!(how.starts_with("nested too deep, renamed to `ader-removed-d-"), "{how}");
+    assert_eq!((planted.count, planted.incomplete), (1, None));
+}
+
+// ---- deleting ader's own directory of a call ----
 
 /// On a small stack, so that a step per level would not fit.
 fn remove_on_a_small_stack(path: &Path) -> io::Result<()> {
@@ -270,32 +480,24 @@ fn what_was_moved_away_meanwhile_does_not_lead_the_removal_elsewhere() {
     }
 }
 
+/// The rest goes, and the caller hears of it.
 #[test]
-fn what_cannot_be_removed_loses_its_name_and_the_rest_goes() {
+fn what_cannot_be_deleted_stops_nothing_else() {
     let (_dir, root) = project();
-    let sub = root.join("sub");
-    for name in ["objects/pack", "refs"] {
-        fs::create_dir_all(sub.join(".git").join(name)).unwrap();
+    let tree = root.join("tree");
+    for i in 0..5 {
+        fs::create_dir_all(tree.join(format!("{i}/pack-{i}"))).unwrap();
     }
-    fs::write(sub.join(".git/config"), "x").unwrap();
-    for i in 0..20 {
-        fs::create_dir_all(root.join(format!("more/{i}/.git"))).unwrap();
-    }
-    let at = sub.clone();
-    // Somebody writes into the directory that was just emptied.
+    let (mut first, at) = (true, tree.clone());
+    // Somebody writes into the first directory that was just emptied.
     let step = move |name: &OsStr| {
-        if name == "pack" {
-            let git = fs::read_dir(&at).unwrap().next().unwrap().unwrap().path();
-            fs::write(git.join("objects/pack/new"), "x").unwrap();
+        let name = name.to_str().unwrap();
+        if let Some(i) = name.strip_prefix("pack-").filter(|_| std::mem::take(&mut first)) {
+            fs::write(at.join(i).join(name).join("new"), "x").unwrap();
         }
     };
-    let planted = meanwhile(step, || clean(&root));
-    let left = names(&sub);
-    assert!(left.len() == 1 && left[0].starts_with("ader-removed-"), "{left:?}");
-    assert_eq!(names(&sub.join(&left[0])), ["objects"], "the rest is gone");
-    // It is not lost among the others.
-    let [(path, why)] = &planted.kept[..] else { panic!("{planted:?}") };
-    assert_eq!(path, &sub.join(".git"));
-    assert!(why.starts_with("could NOT be removed: ") && why.contains(&left[0]), "{why}");
-    assert_eq!((planted.removed.len(), planted.count), (NAMED, 21));
+    let e = meanwhile(step, || remove_tree(&tree)).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::DirectoryNotEmpty);
+    let [i] = &names(&tree)[..] else { panic!("{:?}", names(&tree)) };
+    assert_eq!(names(&tree.join(i).join(format!("pack-{i}"))), ["new"]);
 }

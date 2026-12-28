@@ -755,9 +755,10 @@ Landlock grants are additive, so a protected entry cannot be carved out of a wri
 the writable directory is not granted; each write root becomes the smallest list of paths that
 covers it minus the protected ones (`crates/tools/src/sandbox.rs`).
 
-* The scan has **no depth limit**. It has an entry budget (1,000,000). If the budget is used up
-  or a directory cannot be read, the call is **refused** with `Violation` rule `sandbox`; a
-  subtree that was not examined is never granted.
+* The scan has limits: 1,000,000 entries, 256 levels below a write root, and paths of 4,000
+  bytes. If there is more, or a directory cannot be read, the call is **refused** with
+  `Violation` rule `sandbox`; a subtree that was not examined is never granted. Hardly any
+  project comes near the depth. One that does needs bubblewrap.
 * **Hard links.** Landlock cannot tell a file from its other names, so a regular file inside
   a write root, or a file that is a write root by itself (`allow.write = ["a"]`), with more links than the scan finds inside the write roots (a link to a file
   outside them, or inside `.git`) would let a program change that other file. The native
@@ -784,26 +785,70 @@ covers it minus the protected ones (`crates/tools/src/sandbox.rs`).
   working tree. A hint is read from the program's error output, so a program that does not name the path or
   hides the error gets another hint or none.
 * **Protected paths are searched too.** The scan starts from what git says about every write root, including repositories *above* it (a nested repo at `packages/app` with `core.hooksPath` inside a root `packages/app/work`), and a write root that is itself a protected path is not granted. The walk descends into git-configured directories only to find planted protected names (nothing there is granted), and the repeated walk keeps the names of the first.
-* **Protected entries beside new ones (global config lookup).** Landlock refuses creating new entries directly in a directory next to protected entries (the lookup chain of the global config file): it can only deny a right for a whole directory. An explicitly granted descendant of a directory that is protected only for traversal stays writable on both backends; lookup integrity does not depend on it. This holds also when a larger grant encloses it (`["area", "area/transit/out"]`): the nested root is kept. Protection beats a nested grant: a nested root is dropped, as it was before it was kept, when something else is protected at it, above it or between it and the enclosing root (a git hooks directory that a repository beside it names, say); protected paths strictly below a kept root stay read-only. With bubblewrap a protected change that no read-only mount stops (a new `ader.toml`) is rejected when the staged changes are checked after the call, all or none, against everything the scan found protected; with Landlock the operation itself is refused (or, for a created protected name, removed after the call) and what the program did before it stays. With bubblewrap, a `mv` of a protected source can fail after the copy to a permitted destination was made (a move across the overlay is copy then remove); the source stays intact and a copy may be left at the destination.
+* **Protected entries beside new ones (global config lookup).** Landlock refuses creating new entries directly in a directory next to protected entries (the lookup chain of the global config file): it can only deny a right for a whole directory. An explicitly granted descendant of a directory that is protected only for traversal stays writable on both backends; lookup integrity does not depend on it. This holds also when a larger grant encloses it (`["area", "area/transit/out"]`): the nested root is kept. Protection beats a nested grant: a nested root is dropped, as it was before it was kept, when something else is protected at it, above it or between it and the enclosing root (a git hooks directory that a repository beside it names, say); protected paths strictly below a kept root stay read-only. With bubblewrap a protected change that no read-only mount stops (a new `ader.toml`) is rejected when the staged changes are checked after the call, all or none, against everything the scan found protected; with Landlock the operation itself is refused (or, for a created protected name, [moved away](#names-that-ader-moved-away) after the call) and what the program did before it stays. With bubblewrap, a `mv` of a protected source can fail after the copy to a permitted destination was made (a move across the overlay is copy then remove); the source stays intact and a copy may be left at the destination.
 * **A program can create a protected name** (`sub/.git`, `sub/ader.toml`) in a directory that
   has none, because Landlock cannot forbid a name. This is *detection after the fact*, and weaker
-  than staging: after the call ader inspects the write roots exhaustively (not the grants: every
-  directory, including those that hold a `HEAD`), removes **every** protected name that did not
-  exist before and returns a `Violation` (rule `protected`) listing them. The inspection runs on
-  every way a call can end: success, failure, timeout, output cap and cancel (the latter two
-  silently, as the call returns its own error). Between creation and removal the program itself
-  could have used them (a hook that it started in the same call). Use bubblewrap where that
-  matters.
-* **Permission changes do not hide planted names.** A program can create protected names and then
-  `chmod 000`, `500` or `444` the directory that holds them, or a parent. Before the inspection ader
-  gives the owner back read, write and search permission on directories inside the write roots that
-  lack it (only directories owned by the running user, through descriptors opened without
-  following symlinks), removes the names, and sets those directories back to the mode the program
-  left, so nothing else changes. If the inspection or removal still cannot complete (a directory
-  of another owner), the call fails with a `Violation` and is never reported as
-  a success. After a cancel the call fails anyway, so a cleanup failure there is not reported.
+  than staging: after the call ader searches the write roots again. It
+  [moves away](#names-that-ader-moved-away) **every** protected name that is new in a directory the
+  program could write in, and returns a `Violation` (rule `protected`) that counts them and lists
+  the first ten. The search runs on every way a call can end: success, failure, timeout, output cap
+  and cancel. Before it, the program itself could have used the names (a hook that it started in the
+  same call). They stay if ader is killed before the search is over, which a program can do itself
+  below Landlock ABI 6. Use bubblewrap where that matters.
+* **A program cannot hide what it planted.** It can take away the permissions of the directory that
+  holds a protected name, or of one above it, also above the project. It can nest directories
+  deeper than a path can be long, or plant names by the hundred thousand. The search
+  (`crates/tools/src/leftovers.rs`) goes from one open directory to the next and follows no
+  symlink. It gives the owner back the permissions it needs (only on directories of the running
+  user), and sets each directory back to the mode the program left. It reads no file and keeps no
+  list, so its cost only grows with the number of entries. A directory beyond the limits of the
+  first scan is moved away as a whole: the program made it, or the call would have been refused. If
+  the search cannot be completed (a directory of another owner), the call fails with a
+  `Violation` and is never reported as a success.
 * Search cost is paid on every call (see below). Symlinks are not granted; their targets follow
   the rules for the target. The scratch directory is the one writable place below `.ader`.
+
+### Names that ader moved away
+
+ader cannot tell who made a protected name that is new after a program under Landlock. It can be
+yours: a repository that you created, cloned or moved while the program was running. So ader deletes
+none of them. It moves them to a directory of the call, `.ader/removed/<time>-<pid>`, and numbers
+them. The `.txt` file beside it says where each one was. You get a warning, also after a cancel:
+
+```text
+ader: warning: protected names appeared in the project while a program ran: `packages/lib/.git` (moved away). `.ader/removed/2026-12-28T07-49-12.345Z-4711.txt` says where to find what was moved, and how to get it back if it is yours.
+```
+
+The directory is closed (mode 000). Git runs commands from the settings of a repository, for example
+`core.fsmonitor`, and many shell prompts run Git in every directory you enter. So do not go into it
+before you know what is there.
+
+* **If one of them is yours, check it before you move it back.** The program could write in it and
+  beside it. Read its `config` and `hooks` above all, and the hooks that `core.hooksPath` names. In
+  this example:
+
+  ```sh
+  chmod 700 .ader/removed/2026-12-28T07-49-12.345Z-4711
+  cat .ader/removed/2026-12-28T07-49-12.345Z-4711/1/config
+  ls .ader/removed/2026-12-28T07-49-12.345Z-4711/1/hooks
+  mv .ader/removed/2026-12-28T07-49-12.345Z-4711/1 packages/lib/.git
+  ```
+
+  Until then Git commands in `packages/lib` act on the repository around it.
+* What is new in a directory that the program could not write in is not the program's. ader leaves it
+  alone and does not mention it. One case it cannot see: if you, or a script of a second ader in the
+  same project, move a directory there while the program is running, then what the program planted in
+  it goes along and stays.
+* What cannot be moved there, from another file system for example, gets another name where it is
+  (`ader-removed-git-<number>`), and so do the protected names in it.
+* ader never empties `.ader/removed`. When you need nothing from it any more, delete it:
+  `chmod -R u+rwX .ader/removed && rm -r .ader/removed`. Do that also before you delete the project or
+  its worktree, because `rm -r` and `git worktree remove` stop at the closed directory. A tool that
+  copies the whole project, such as `tar` or `rsync`, ends with an error there, unless you leave
+  `.ader` out. Tools that follow `.gitignore` do not notice it.
+
+With bubblewrap this does not happen. A program works on a copy there, so ader knows its changes from
+everybody else's.
 
 ### Write does not imply read
 

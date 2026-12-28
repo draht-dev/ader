@@ -1194,7 +1194,7 @@ impl Agent {
                         clock,
                         on_event,
                     );
-                    if let Some(warning) = host.take_git_warning() {
+                    for warning in host.take_notices().into_iter().chain(host.take_git_warning()) {
                         on_event(Event::SessionError(warning));
                     }
                     if let Some(warning) = host.sandbox_fallback() {
