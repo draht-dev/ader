@@ -327,7 +327,7 @@ fn what_is_taken_away_is_kept_with_a_note_where_it_was() {
     symlink("nowhere", root.join("a/HEAD")).unwrap();
     let planted = clean(&root);
     assert!(planted.removed.iter().all(|(_, how)| how == "moved away"), "{planted:?}");
-    assert_eq!((planted.count, planted.kept.len()), (3, 0));
+    assert_eq!((planted.count, planted.kept.len(), planted.in_place), (3, 0, false));
     let list = planted.list.as_ref().unwrap();
     let shelf = &list.with_extension("");
     assert_eq!(names(&root.join(".ader/removed")).len(), 2);
@@ -413,6 +413,7 @@ fn what_cannot_be_moved_to_the_shelf_gets_another_name_in_its_place() {
         set(&area.join("repo/.git"), 0o500);
         let planted = clean_roots(&root, &[&area]);
         assert_eq!((planted.count, planted.kept.len(), &planted.list), (3, 0, &None), "{what}: {planted:?}");
+        assert!(planted.in_place, "{what}: nobody would say what to do with them");
         let first = &planted.removed[0];
         assert_eq!(first.0, area.join("repo/.git"), "{what}");
         assert!(first.1.starts_with("renamed to `ader-removed-git-"), "{what}: {}", first.1);
