@@ -158,10 +158,22 @@ pub(crate) fn is_closed(dir: &Path) -> bool {
         || closed(fs::read_dir(dir).and_then(|mut entries| entries.try_for_each(|entry| entry.map(drop))))
 }
 
-/// Whether there is a `.git` in `dir`, or a program can have closed the way to it.
-fn has_git(dir: &Path) -> bool {
+/// Why nobody knows what Git finds at `path`, where ader got `e`. Nothing if Git finds nothing there either and no
+/// program can change that: the file is missing, somebody else has closed it, or links lead in a circle.
+fn doubt(sb: &Sandbox, e: &io::Error, path: &Path) -> Option<String> {
+    // `Other` comes from the lookup of links. The standard library does not use it.
+    use io::ErrorKind::{NotADirectory, NotFound, Other, PermissionDenied};
+    if let Some(closed) = closed_to_owner(e, path) {
+        return Some(how_to_open(sb, &closed));
+    }
+    let nothing = matches!(e.kind(), NotFound | NotADirectory | PermissionDenied | Other);
+    (!nothing).then(|| format!("cannot examine {}", sb.display(path)))
+}
+
+/// Whether there is a `.git` in `dir`, or nobody knows.
+fn has_git(sb: &Sandbox, dir: &Path) -> bool {
     let dot_git = dir.join(".git");
-    fs::symlink_metadata(&dot_git).map_or_else(|e| closed_to_owner(&e, &dot_git).is_some(), |_| true)
+    fs::symlink_metadata(&dot_git).map_or_else(|e| doubt(sb, &e, &dot_git).is_some(), |_| true)
 }
 
 /// Read the known repositories and also check the ancestors of the actual targets. A user
@@ -227,7 +239,7 @@ fn global_settings(sb: &Sandbox, env: &dyn Fn(&str) -> Option<OsString>) -> Sett
 pub fn repository(sb: &Sandbox, dir: &Path) -> GitPaths {
     let env = |name: &str| std::env::var_os(name);
     let mut found = GitPaths::default();
-    if has_git(dir) {
+    if has_git(sb, dir) {
         repo_paths(sb, dir, &global_settings(sb, &env), &env, &mut found, None);
     }
     found
@@ -283,7 +295,7 @@ fn repo_paths(
     let mut local = Settings { moved, ..Settings::default() };
     let git_dir = match fs::metadata(&dot_git) {
         Ok(meta) if meta.is_dir() => local.lookup(sb, repo, Path::new(".git")),
-        Err(_) if repo != sb.root() && !has_git(repo) => return false,
+        Err(_) if repo != sb.root() && !has_git(sb, repo) => return false,
         // Also a link that leads nowhere yet.
         _ => local
             .read_text(sb, &dot_git)
@@ -388,19 +400,15 @@ impl Settings<'_> {
     fn lookup(&mut self, sb: &Sandbox, base: &Path, path: &Path) -> Option<PathBuf> {
         let (mut links, mut crossed) = (Vec::new(), Vec::new());
         let before = sb.root().join(base).join(path);
-        let target = match git_lookup(&before, None, &mut links, &mut crossed) {
-            Ok(target) => Some(target),
-            Err((entry, e)) => {
-                self.denied(sb, &e, &entry);
-                None
-            }
-        };
+        let target = git_lookup(&before, None, &mut links, &mut crossed);
+        let target = target.map_err(|(entry, e)| self.failed(sb, &e, &entry)).ok();
         self.crossed.extend(crossed);
         self.files.extend(links.into_iter().filter(|p| relevant(sb, p)));
         if let Some(m) = self.moved {
             let after = m.destination(base).join(path);
             let mut crossed = Vec::new();
-            let after = git_lookup(&after, Some(m), &mut Vec::new(), &mut crossed).ok();
+            let after = git_lookup(&after, Some(m), &mut Vec::new(), &mut crossed);
+            let after = after.map_err(|(entry, e)| self.failed(sb, &e, &entry)).ok();
             // Even an unchanged absolute name can become external if it stays behind.
             let old_external = target.as_ref().filter(|p| !p.starts_with(m.from));
             let new_external = after.as_ref().filter(|p| !p.starts_with(m.to));
@@ -420,7 +428,7 @@ impl Settings<'_> {
             if fs::metadata(dir.join(".")).is_ok() {
                 self.incomplete = Some(format!("cannot list the Git hooks directory {}", sb.display(dir)));
             }
-            self.denied(sb, e, dir);
+            self.failed(sb, e, dir);
         }
         for entry in entries.into_iter().flatten() {
             if !entry.file_type().is_ok_and(|kind| !kind.is_symlink()) {
@@ -431,11 +439,9 @@ impl Settings<'_> {
         }
     }
 
-    /// What this user may not use does not count, as Git cannot use it either. But a program must not be able
-    /// to bring that about.
-    fn denied(&mut self, sb: &Sandbox, e: &io::Error, path: &Path) {
-        if let Some(closed) = closed_to_owner(e, path) {
-            self.incomplete = Some(how_to_open(sb, &closed));
+    fn failed(&mut self, sb: &Sandbox, e: &io::Error, path: &Path) {
+        if let Some(why) = doubt(sb, e, path) {
+            self.incomplete = Some(why);
         }
     }
 
@@ -465,7 +471,7 @@ impl Settings<'_> {
                     io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::PermissionDenied
                 ) =>
             {
-                self.denied(sb, &e, path);
+                self.failed(sb, &e, path);
                 return None;
             }
             Err(_) if fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) => return None,
@@ -786,7 +792,30 @@ mod tests {
         std::os::unix::fs::symlink("/root/check", sb.root().join(".git/hooks/pre-commit")).unwrap();
         assert_eq!(collect_for(&sb, &sb.root().join("src/file"), &no_env).incomplete, None);
         // A repository that nobody can use has no hooks, not even those that the global configuration names.
-        assert!(!has_git(Path::new("/root")));
+        assert!(!has_git(&sb, Path::new("/root")));
+    }
+
+    /// A disk or a network drive can fail. Here a name is too long, which is easier to get.
+    #[test]
+    fn after_an_unexpected_error_nobody_knows_where_the_hooks_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let sb = sandbox(dir.path());
+        let long = "x".repeat(300);
+        fs::create_dir_all(sb.root().join(".git/hooks")).unwrap();
+        let why = |settings: &str| {
+            fs::write(sb.root().join(".git/config"), settings).unwrap();
+            collect_for(&sb, &sb.root().join("src/file"), &no_env).incomplete
+        };
+        for settings in [format!("[core]\n hooksPath = {long}\n"), format!("[include]\n path = ../{long}\n")]
+        {
+            assert_eq!(why(&settings), Some(format!("cannot examine {long}")), "{settings}");
+        }
+        assert!(repository(&sb, &sb.root().join(&long)).incomplete.is_some());
+        // Links in a circle lead nowhere, and each of them is protected.
+        for (link, target) in [("a", "b"), ("b", "a")] {
+            std::os::unix::fs::symlink(target, sb.root().join(".git/hooks").join(link)).unwrap();
+        }
+        assert_eq!(why("[core]\n hooksPath = .git/hooks/a\n"), None);
     }
 
     /// Whoever manages dotfiles has a link there. What it includes is looked up beside the link.

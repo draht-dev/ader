@@ -304,6 +304,83 @@ fn a_directory_that_is_open_again_is_searched() {
     });
 }
 
+/// Each of them can hide a repository. The file system decides which one the search meets first.
+#[test]
+fn one_directory_that_is_open_again_is_enough_for_a_new_search() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let f = Fixture::new();
+    let names = ["one", "two"];
+    for name in names {
+        fs::create_dir_all(f.root().join(name).join("repo/.git")).unwrap();
+        fs::create_dir_all(f.root().join("tools").join(name)).unwrap();
+        let settings = format!("[core]\n hooksPath = ../../tools/{name}\n");
+        fs::write(f.root().join(name).join("repo/.git/config"), settings).unwrap();
+    }
+    let mode = |name: &str, mode: u32| set_mode(&f.root().join(name), mode);
+    for open in names {
+        let h = host(f.root(), SandboxBackend::Bwrap, |_| {});
+        for name in names {
+            mode(name, 0o000);
+        }
+        let first = call_tool(&h, "fs.write", json!({"path":"src/a.txt","content":"free"}));
+        mode(open, 0o755);
+        let hook = format!("tools/{open}/pre-commit");
+        let planted = call_tool(&h, "fs.write", json!({"path":hook,"content":"bad"}));
+        for name in names {
+            mode(name, 0o755);
+        }
+        first.unwrap();
+        assert!(planted.is_err() && !f.root().join(&hook).exists(), "{open}: {planted:?}");
+    }
+}
+
+/// Another directory can have been closed since the first search.
+#[test]
+fn a_new_search_forgets_no_repository() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let f = Fixture::new();
+    for dir in ["libs/theirs/.git", "tools/theirs", "shut"] {
+        fs::create_dir_all(f.root().join(dir)).unwrap();
+    }
+    let settings = "[core]\n hooksPath = ../../tools/theirs\n";
+    fs::write(f.root().join("libs/theirs/.git/config"), settings).unwrap();
+    let (libs, shut) = (f.root().join("libs"), f.root().join("shut"));
+    let h = host(f.root(), SandboxBackend::Bwrap, |_| {});
+    set_mode(&shut, 0o000);
+    let first = call_tool(&h, "fs.write", json!({"path":"src/a.txt","content":"free"}));
+    set_mode(&shut, 0o755);
+    set_mode(&libs, 0o000);
+    let planted = call_tool(&h, "fs.write", json!({"path":"tools/theirs/pre-commit","content":"bad"}));
+    set_mode(&libs, 0o755);
+    first.unwrap();
+    assert!(format!("{planted:?}").contains("libs is closed to its owner"), "{planted:?}");
+}
+
+/// The link leads in a circle now. After the move it would lead into a directory that a program can open.
+#[test]
+fn a_repository_cannot_move_to_where_its_hook_leads_into_a_closed_directory() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let f = Fixture::new();
+    for dir in ["a/repo/.git/hooks", "a/tools", "b/tools"] {
+        fs::create_dir_all(f.root().join(dir)).unwrap();
+    }
+    symlink("../../../tools/check", f.root().join("a/repo/.git/hooks/pre-commit")).unwrap();
+    symlink("check", f.root().join("a/tools/check")).unwrap();
+    let h = host(f.root(), SandboxBackend::Bwrap, |_| {});
+    let tools = f.root().join("b/tools");
+    set_mode(&tools, 0o600);
+    let moved = call_tool(&h, "fs.rename", json!({"from":"a/repo","to":"b/repo"}));
+    set_mode(&tools, 0o755);
+    assert!(format!("{moved:?}").contains("b/tools is closed to its owner"), "{moved:?}");
+    call_tool(&h, "fs.rename", json!({"from":"a/repo","to":"a/moved"})).unwrap();
+}
+
 /// Landlock does not keep a program from changing the mode of what belongs to the user. It could close what
 /// ader has to read, plant a hook in the next call and open it again.
 #[test]
