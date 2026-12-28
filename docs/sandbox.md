@@ -805,7 +805,7 @@ covers it minus the protected ones (`crates/tools/src/sandbox.rs`).
   below Landlock ABI 6. Use bubblewrap where that matters.
 * **A program cannot hide what it planted.** It can take away the permissions of the directory that
   holds a protected name, or of one above it, also above the project. It can nest directories
-  deeper than a path can be long, or plant names by the hundred thousand. The search
+  deeper than a path can be long, plant names by the hundred thousand, or fill the disk. The search
   (`crates/tools/src/leftovers.rs`) goes from one open directory to the next and follows no
   symlink. It gives the owner back the permissions it needs (only on directories of the running
   user), and sets each directory back to the mode the program left. It reads no file and keeps no
@@ -829,8 +829,8 @@ ader: warning: protected names appeared in the project while a program ran: `pac
 
 The directory is closed (mode 000). Git runs commands from the settings of a repository, for example
 `core.fsmonitor`, and many shell prompts run Git in every directory you enter. So do not go into it
-before you know what is there. The warning also says if ader could not close it, or could not save
-the whole list.
+before you know what is there. The warning also says if closing it does not help, because you are root
+for example, or if ader could not save the whole list.
 
 * **If one of them is yours, check it before you move it back.** The program could write in it and
   beside it. Read its `config` and `hooks` above all, and the hooks that `core.hooksPath` names. In
@@ -848,9 +848,15 @@ the whole list.
   alone and does not mention it. One case it cannot see: if you, or a script of a second ader in the
   same project, move a directory there while the program is running, then what the program planted in
   it goes along and stays.
-* What cannot be moved there, from another file system for example, gets another name where it is
-  (`ader-removed-git-<number>`), and so do the protected names in it. The list does not have those, and
-  the warning names only the first ten. `find . -name 'ader-removed-*'` finds them all.
+* What cannot be moved there, from another file system for example or because the disk is full, gets
+  another name where it is (`ader-removed-git-<number>`), and so do the protected names in it. The list
+  does not have those, and the warning names only the first ten. `find . -name 'ader-removed-*'` finds
+  them all. What is nested too deep in there to be searched is closed (mode 000).
+* On a full disk there can be too little room for another name as well. Then ader closes the protected
+  name where it is. A symlink cannot be closed, so it is deleted, and the warning says where it led.
+  Check what is closed before you open it with `chmod u+rwX`, or delete it. As long as it is there,
+  ader can refuse to change files or to start programs under Landlock. If closing does not help, the
+  warning says that the name could not be removed. Then do not run Git there before you have deleted it.
 * The case of the letters does not matter. A build that writes a file `out/head` gets the warning every
   time, and each time the file ends up in `.ader/removed`.
 * ader never empties `.ader/removed`. When you need nothing from it any more, delete it:

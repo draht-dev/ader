@@ -1097,26 +1097,27 @@ impl Job {
 /// What to say of protected names that were new after a program: to the user, and to the script. The script is told that
 /// its program made them. Only the user can know if it was somebody else.
 fn report(sb: &Sandbox, planted: Planted) -> Option<(String, HostError)> {
-    let Planted { kept, removed, count, list: file, doubts, incomplete } = planted;
+    let Planted { kept, removed, count, list: file, in_place, doubts, incomplete } = planted;
     if count == 0 && incomplete.is_none() {
         return None;
     }
-    let taken = !removed.is_empty();
     let found: Vec<_> = kept.into_iter().chain(removed).collect();
     let list = stage::list_first(sb, &found, count);
     let mut notice = Vec::new();
     if count > 0 {
         notice.push(format!("protected names appeared in the project while a program ran: {list}."));
     }
-    if let Some(file) = file {
+    if let Some(file) = &file {
         notice.push(format!(
             "`{}` says where to find what was moved, and how to get it back if it is yours.",
-            sb.display(&file)
+            sb.display(file)
         ));
-    } else if taken {
-        notice.push(
-            "If one of them is yours, check it and give it its name back (docs/sandbox.md).".to_owned(),
-        );
+    }
+    if in_place {
+        let them = if file.is_some() { "the others" } else { "them" };
+        notice.push(format!(
+            "If one of {them} is yours, check it before you rename it back or open it (docs/sandbox.md)."
+        ));
     }
     notice.extend(doubts);
     if let Some(why) = &incomplete {
@@ -1168,6 +1169,8 @@ pub struct Planted {
     pub count: usize,
     /// The file that says where to find those that were moved.
     pub list: Option<PathBuf>,
+    /// Whether some of them could not be moved.
+    pub in_place: bool,
     /// What the user has to know about the place where they are now.
     pub doubts: Vec<String>,
     /// Why there can be more of them.
@@ -1978,8 +1981,12 @@ mod tests {
             };
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().canonicalize().unwrap();
-            // As before every program.
-            fs::create_dir(root.join(".ader")).unwrap();
+            // As before every program. With a file there, nothing can be moved away, only renamed.
+            let shelf = seed % 3 != 0;
+            match shelf {
+                true => fs::create_dir(root.join(".ader")).unwrap(),
+                false => fs::write(root.join(".ader"), "").unwrap(),
+            }
             let mut dirs = vec![root.clone(), root.join("a"), root.join("b")];
             dirs.iter().skip(1).for_each(|d| fs::create_dir(d).unwrap());
             for _ in 0..40 {
@@ -2022,12 +2029,14 @@ mod tests {
 
             // What a program can create, and what only somebody else can.
             let mut new = [BTreeSet::new(), BTreeSet::new()];
-            for (dirs, new) in [writable, other].into_iter().zip(&mut new) {
+            let mut inside = 0;
+            for (i, (dirs, new)) in [writable, other].into_iter().zip(&mut new).enumerate() {
                 for _ in 0..if dirs.is_empty() { 0 } else { 5 } {
                     let path = dirs[below(dirs.len())].join([".git", "HEAD", "ader.toml"][below(3)]);
                     if fs::symlink_metadata(&path).is_err() && new.insert(path.clone()) {
                         if below(2) == 0 {
                             fs::create_dir_all(path.join("sub/HEAD")).unwrap();
+                            inside += usize::from(i == 0);
                         } else {
                             fs::write(&path, "x").unwrap();
                         }
@@ -2038,8 +2047,23 @@ mod tests {
             planted_somewhere += new.len();
             left_somewhere += theirs.len();
             let planted = remove_planted(&sb, &given);
-            assert_eq!((planted.count, &planted.incomplete), (new.len(), &None), "{seed}: {planted:?}");
+            // What keeps its place is searched, too.
+            let count = new.len() + if shelf { 0 } else { inside };
+            assert_eq!((planted.count, &planted.incomplete), (count, &None), "{seed}: {planted:?}");
             assert!(new.iter().all(|path| fs::symlink_metadata(path).is_err()), "{seed}: {planted:?}");
+            assert_eq!(planted.list.is_some(), shelf && count > 0, "{seed}: {planted:?}");
+            if !shelf {
+                assert_eq!(remove_planted(&sb, &given).count, 0, "{seed}: what is left hinders nobody");
+                let mut left = Vec::new();
+                everything(&root, &mut left);
+                let renamed =
+                    |path: &Path| path.file_name().unwrap().to_str().unwrap().starts_with("ader-removed-");
+                left.retain(|(path, _)| renamed(path));
+                assert_eq!(left.len(), count, "{seed}: {left:?}");
+                // The inner ones go with the outer ones.
+                left.iter()
+                    .for_each(|(path, _)| drop(fs::remove_file(path).or_else(|_| fs::remove_dir_all(path))));
+            }
             if let Some(list) = &planted.list {
                 let list = fs::read_to_string(list).unwrap();
                 assert_eq!(
@@ -2077,13 +2101,15 @@ mod tests {
         let (kept, removed) = (names("a", "could NOT be removed: busy"), names("b", "moved away"));
         let list = Some(root.join(".ader/removed/now.txt"));
         let doubts = vec!["It is open.".to_owned()];
-        let (notice, error) = say(Planted { kept, removed, count: 25, list, doubts, incomplete: None });
+        let planted = Planted { kept, removed, count: 25, list, in_place: false, doubts, incomplete: None };
+        let (notice, error) = say(planted);
         assert!(notice.ends_with(" It is open.") && !error.contains("open"), "{notice}");
         for text in [&notice, &error] {
             assert!(text.contains(": `a/0/.git` (could NOT be removed: busy), "), "{text}");
             assert!(text.contains("`a/9/.git` (could NOT be removed: busy), and 15 more"), "{text}");
         }
         assert!(notice.contains("`.ader/removed/now.txt` says where to find what was moved"), "{notice}");
+        assert!(!notice.contains("rename it back"), "{notice}");
         let (notice, _) = say(Planted { kept: names("a", "busy"), count: 10, ..Planted::default() });
         assert!(!notice.contains("yours") && !notice.contains(".txt"), "{notice}");
 
@@ -2095,12 +2121,25 @@ mod tests {
             "{error}"
         );
         let removed = names("b", "renamed to `ader-removed-git-1`");
-        let (notice, error) = say(Planted { removed, count: 10, incomplete, ..Planted::default() });
+        let planted = |list, incomplete| {
+            let removed = removed.clone();
+            Planted { removed, count: 10, list, in_place: true, incomplete, ..Planted::default() }
+        };
+        let (notice, error) = say(planted(None, incomplete));
         for text in [&notice, &error] {
             assert!(text.contains("`b/9/.git` (renamed to `ader-removed-git-1`)"), "{text}");
             assert!(text.contains("cannot search /root"), "{text}");
         }
-        assert!(!notice.contains(".txt") && notice.contains("If one of them is yours"), "{notice}");
+        assert!(
+            !notice.contains(".txt") && notice.contains(" If one of them is yours, check it"),
+            "{notice}"
+        );
+        // Some could be moved, and then the disk was full.
+        let (notice, _) = say(planted(Some(root.join(".ader/removed/now.txt")), None));
+        assert!(
+            notice.contains("now.txt`") && notice.contains(" If one of the others is yours, check it"),
+            "{notice}"
+        );
     }
 
     /// Until then whatever is new is somebody else's.

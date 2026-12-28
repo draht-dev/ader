@@ -10,8 +10,8 @@ use super::*;
 type Step = Box<dyn FnMut(&OsStr)>;
 
 thread_local! {
-    /// What somebody else does with the directory of that name: when the search has seen it and is about to open it, and when
-    /// the removal has emptied it.
+    /// What somebody else does with the directory of that name: when the search has seen it and is about to open it or to
+    /// take it away, and when the removal has emptied it.
     static MEANWHILE: RefCell<Option<Step>> = const { RefCell::new(None) };
 }
 
@@ -509,21 +509,20 @@ fn the_user_is_told_what_is_wrong_with_the_shelf() {
         shelf.made = Some(Ok(made));
         shelf.leave()
     };
-    assert!(doubts(&|_| {}).is_empty());
+    // For root a closed directory is open.
+    assert_eq!(doubts(&|_| {}).len(), usize::from(geteuid().is_root()));
     // Nobody can change the mode of this one, not even root.
     let [open] = &doubts(&|made| made.dir = opened(Path::new("/proc/self/fd")))[..] else { panic!() };
     assert!(open.contains("could not be closed: do not go into it"), "{open}");
     for lines in [None, Some("/dev/null")] {
-        let [list] = &doubts(&|made| made.lines = lines.map(|file| File::open(file).unwrap()))[..] else {
-            panic!()
-        };
-        assert!(list.contains(".txt` may lack something"), "{list}");
+        let doubts = doubts(&|made| made.lines = lines.map(|file| File::open(file).unwrap()));
+        assert!(doubts.last().unwrap().contains(".txt` may lack something"), "{doubts:?}");
     }
 }
 
 /// Somebody has to delete it by hand then: no program under Landlock starts before.
 #[test]
-fn a_directory_that_no_search_reaches_is_not_searched_without_a_shelf_either() {
+fn a_directory_that_no_search_reaches_is_closed_without_a_shelf() {
     let (_dir, root) = project();
     fs::remove_dir(root.join(".ader")).unwrap();
     drop(nest(&root, "d", 300));
@@ -531,7 +530,99 @@ fn a_directory_that_no_search_reaches_is_not_searched_without_a_shelf_either() {
     let [(path, how)] = &planted.removed[..] else { panic!("{planted:?}") };
     assert_eq!(path.strip_prefix(&root).unwrap().components().count(), 257);
     assert!(how.starts_with("nested too deep, renamed to `ader-removed-d-"), "{how}");
-    assert_eq!((planted.count, planted.incomplete), (1, None));
+    let above = path.parent().unwrap();
+    assert_eq!(mode(&above.join(&names(above)[0])), 0);
+    assert_eq!(planted.count, 1);
+    // For root a closed directory is open. Then nobody knows what is in there, and ader says so.
+    let open =
+        planted.incomplete.is_some_and(|why| why.ends_with("` is nested too deep, and could not be closed"));
+    assert_eq!((open, how.ends_with("` and closed")), (geteuid().is_root(), !geteuid().is_root()), "{how}");
+}
+
+/// A program can fill the disk, and then there is no shelf. This must not become a way to stop the search.
+#[test]
+fn protected_names_in_each_other_end_no_search_without_a_shelf_either() {
+    let (_dir, root) = project();
+    fs::remove_dir(root.join(".ader")).unwrap();
+    for name in ["a", "b/.git", "c/.git"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+    }
+    drop(nest(&root.join("b/.git"), ".git", 3000));
+    // Half of what a call has.
+    let small = std::thread::Builder::new().stack_size(1 << 20);
+    let at = root.clone();
+    let planted = small.spawn(move || clean(&at)).unwrap().join().unwrap();
+    // As root it says that the last one is still open.
+    assert_eq!((planted.incomplete.is_some(), planted.kept.len()), (geteuid().is_root(), 0), "{planted:?}");
+    // They have other names, down to the one that nobody searches. That one is closed.
+    let mut at = root.join("b");
+    let mut levels = 0;
+    while levels == 0 || mode(&at) != 0 {
+        let [name] = &names(&at)[..] else { panic!("{levels}: {:?}", names(&at)) };
+        assert!(name.starts_with("ader-removed-git-"), "{levels}: {name}");
+        at.push(name);
+        levels += 1;
+    }
+    assert!(too_deep(&root, &at) && !too_deep(&root, at.parent().unwrap()), "{levels}");
+    assert!(names(&root.join("c"))[0].starts_with("ader-removed-git-"));
+    assert_eq!(planted.count, levels + 1);
+}
+
+/// On a full disk a directory can have no room for another name. Here somebody has taken the permission away.
+#[test]
+fn what_cannot_even_be_renamed_is_closed() {
+    if geteuid().is_root() {
+        return;
+    }
+    let (_dir, root) = project();
+    for dir in ["a/.git/sub/.git", "b", "c/sub"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(root.join("b/.git"), "gitdir: ../elsewhere").unwrap();
+    fs::write(root.join("c/sub/HEAD"), "ref: refs/heads/main").unwrap();
+    let at = root.clone();
+    let step = move |name: &OsStr| {
+        if protected_name(name) {
+            ["a", "b", "c/sub"].iter().for_each(|dir| set(&at.join(dir), 0o500));
+        }
+    };
+    let mut planted = meanwhile(step, || clean(&root));
+    planted.kept.sort();
+    let closed = ["a/.git", "b/.git", "c/sub/HEAD"].map(|name| root.join(name));
+    assert_eq!(
+        planted.kept.iter().map(|(path, _)| path).collect::<Vec<_>>(),
+        closed.iter().collect::<Vec<_>>()
+    );
+    for (path, how) in &planted.kept {
+        assert!(how.starts_with("closed, because it cannot be moved: Permission denied"), "{how}");
+        assert_eq!(mode(path), 0);
+    }
+    assert_eq!((planted.count, planted.removed.len(), planted.list, planted.incomplete), (3, 0, None, None));
+    // Whoever opens it again has everything back.
+    set(&closed[0], 0o700);
+    assert!(closed[0].join("sub/.git").exists());
+}
+
+/// A link can lead to a repository that came with the project, and nobody can close it.
+#[test]
+fn a_link_that_cannot_be_moved_is_deleted() {
+    let (_dir, root) = project();
+    fs::create_dir(root.join("data")).unwrap();
+    symlink("data", root.join(".git")).unwrap();
+    let sb = sandbox(&root, ".");
+    let disarmed = |dir: &Path, name: &str| disarm(&sb, opened(dir).as_fd(), OsStr::new(name), Errno::NOSPC);
+    let (gone, how) = disarmed(&root, ".git");
+    assert!(
+        gone && how.starts_with("a link to `data`, deleted, because it cannot be moved: No space"),
+        "{how}"
+    );
+    assert_eq!((names(&root), mode(&root.join("data")) & 0o700), (vec!["data".to_owned()], 0o700));
+    // Here nobody can delete the link or close the directory, not even root.
+    let own = Path::new("/proc").join(std::process::id().to_string());
+    for name in ["cwd", "fd"] {
+        let (gone, how) = disarmed(&own, name);
+        assert!(!gone && how.starts_with("could NOT be removed: No space"), "{name}: {how}");
+    }
 }
 
 // ---- deleting ader's own directory of a call ----
