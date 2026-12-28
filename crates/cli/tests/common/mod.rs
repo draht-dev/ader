@@ -154,15 +154,18 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        open_removed(self.root());
+        delete_removed(self.root());
     }
 }
 
-/// Opens what ader took away and closed. Otherwise the project cannot be deleted.
-pub fn open_removed(root: &Path) {
+/// Deletes what ader took away and closed. A temporary directory cannot do that itself: it needs a permission for each
+/// directory, and an open file for each level.
+pub fn delete_removed(root: &Path) {
     let removed = root.join(".ader/removed");
     if removed.exists() {
-        let _ = std::process::Command::new("chmod").args(["-R", "u+rwX"]).arg(removed).status();
+        for (program, how) in [("chmod", ["-R", "u+rwX"]), ("rm", ["-r", "-f"])] {
+            let _ = std::process::Command::new(program).args(how).arg(&removed).status();
+        }
     }
 }
 

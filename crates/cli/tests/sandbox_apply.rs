@@ -451,7 +451,7 @@ fn a_closed_directory_above_the_project_does_not_keep_a_planted_name() {
         let result = run(&h, "mkdir -p src/sub/.git && chmod 000 ..");
         let mode = fs::metadata(&above).unwrap().permissions().mode() & 0o777;
         fs::set_permissions(&above, fs::Permissions::from_mode(0o700)).unwrap();
-        open_removed(&root);
+        delete_removed(&root);
         let e = violation(result, "protected");
         assert!(root.join("src/sub").exists() && !root.join("src/sub/.git").exists(), "{e:?}");
         assert_eq!(mode, 0, "the mode the program chose stays");
