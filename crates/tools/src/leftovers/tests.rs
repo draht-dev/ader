@@ -388,16 +388,17 @@ fn renamed(dir: &Path) -> Vec<PathBuf> {
 /// Nothing is deleted then either, and what is left hinders no later program.
 #[test]
 fn what_cannot_be_moved_to_the_shelf_gets_another_name_in_its_place() {
-    let shared = TempDir::new_in("/dev/shm").ok();
+    let shared = TempDir::new_in("/dev/shm").ok().map(Gone);
     for what in ["no directory of ader", "a file in its place", "another file system"] {
         let (_dir, root) = project();
         let (state, mut area) = (root.join(".ader"), root.join("area"));
         if what == "another file system" {
             let device = |path: &Path| fs::metadata(path).unwrap().dev();
-            let Some(other) = shared.as_ref().filter(|other| device(other.path()) != device(&root)) else {
+            let Some(other) = shared.as_ref().filter(|Gone(other)| device(other.path()) != device(&root))
+            else {
                 continue;
             };
-            area = other.path().canonicalize().unwrap();
+            area = other.0.path().canonicalize().unwrap();
         } else {
             fs::remove_dir(&state).unwrap();
         }
