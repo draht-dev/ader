@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use ader_config::SandboxBackend;
 use ader_engine::{CallContext, Host, HostError};
+use ader_sandbox::{Backend, Net, Os, Spec};
 use ader_tools::ToolHost;
 use common::*;
 use serde_json::{json, Value};
@@ -45,12 +46,25 @@ fn run(h: &ToolHost, text: &str) -> Result<Value, HostError> {
     call(h, json!({"cmd": "sh", "args": ["-c", text], "timeout_s": 60}))
 }
 
+/// Has `wrapper` start `command`: it takes a program with its arguments.
+fn through(mut wrapper: Command, command: &mut Command) {
+    wrapper.arg(command.get_program()).args(command.get_args()).env_clear();
+    wrapper.envs(command.get_envs().filter_map(|(name, value)| Some((name, value?))));
+    wrapper.current_dir(command.get_current_dir().unwrap());
+    *command = wrapper;
+}
+
 /// Calls `exec` and sets the cancel flag after `after`.
 fn run_cancelled(h: &ToolHost, text: &str, after: Duration) -> Result<Value, HostError> {
+    run_until(h, text, || std::thread::sleep(after))
+}
+
+/// Calls `exec` and sets the cancel flag when `wait` returns.
+fn run_until(h: &ToolHost, text: &str, wait: impl FnOnce() + Send) -> Result<Value, HostError> {
     let cancel = AtomicBool::new(false);
     std::thread::scope(|s| {
         s.spawn(|| {
-            std::thread::sleep(after);
+            wait();
             cancel.store(true, Ordering::SeqCst);
         });
         let ctx = CallContext::new(Instant::now() + Duration::from_secs(60), &cancel);
@@ -366,6 +380,484 @@ fn closed_directories_are_cleaned_when_the_call_ends_by_timeout_or_cancel() {
     });
 }
 
+// ---- directories nested very deep, and closed ones above the project ----
+
+/// `levels` directories in each other. About 2,000 are the most a path can name.
+fn nested(levels: usize) -> String {
+    vec!["d"; levels].join("/")
+}
+
+/// More directories than are searched, and among them one that holds a protected name.
+#[test]
+fn planted_names_are_removed_however_deep_a_program_nests_directories() {
+    landlock_only(|| {
+        let long = vec!["n".repeat(250); 20].join("/");
+        for (what, deep) in [
+            ("in it", format!("src/sub/.git/{}", nested(5000))),
+            ("beside it", format!("src/sub/{}", nested(1900))),
+            ("beside it, longer than a path", format!("src/sub/{}", nested(5000))),
+            ("beside it, with long names", format!("src/sub/{long}")),
+            ("above another one", format!("src/{}/.git", nested(300))),
+        ] {
+            let f = Fixture::new();
+            let h = host(f.root(), SandboxBackend::Landlock, |_| {});
+            let script = format!("mkdir -p src/sub/.git && echo x > src/sub/.git/config && mkdir -p {deep}");
+            let e = violation(run(&h, &script), "protected");
+            assert!(!f.root().join("src/sub/.git").exists(), "{what}: {e:?}");
+            assert!(!e.message.contains("NOT be removed"), "{what}: {}", e.message);
+            if !what.starts_with("in it") {
+                assert!(e.message.contains("(nested too deep, moved away)"), "{what}: {}", e.message);
+            }
+            assert!(e.message.len() < 1000, "{what}: {} characters", e.message.len());
+            // What is left can be searched, so the next program starts.
+            assert_eq!(run(&h, "echo ok").unwrap()["stdout"], "ok\n", "{what}");
+        }
+    });
+}
+
+#[test]
+fn a_project_with_directories_too_deep_to_be_searched_needs_bubblewrap() {
+    each_backend(|backend| {
+        let f = Fixture::new();
+        // `src` is the first level.
+        fs::create_dir_all(f.root().join("src").join(nested(255))).unwrap();
+        let h = host(f.root(), backend, |_| {});
+        run(&h, "echo one > src/new").unwrap();
+        fs::create_dir(f.root().join("src").join(nested(256))).unwrap();
+        let result = run(&h, "echo two > src/new");
+        if backend == SandboxBackend::Landlock {
+            let e = violation(result, "sandbox");
+            assert!(e.message.contains("nested too deep to be searched: `src/d/d/d/"), "{}", e.message);
+            assert_eq!(f.read("src/new"), "one\n");
+            assert!(f.root().join("src").join(nested(256)).exists(), "what was there before stays");
+        } else {
+            result.unwrap();
+            assert_eq!(f.read("src/new"), "two\n");
+        }
+    });
+}
+
+/// Landlock does not forbid `chmod`, so no program may start there. With bubblewrap it works on a copy.
+#[test]
+fn no_program_opens_a_protected_name_that_ader_closed() {
+    each_backend(|backend| {
+        let f = Fixture::new();
+        let git = f.root().join("src/sub/.git");
+        fs::create_dir_all(&git).unwrap();
+        fs::set_permissions(&git, fs::Permissions::from_mode(0o000)).unwrap();
+        let h = host(f.root(), backend, |_| {});
+        let result = run(&h, "chmod 755 src/sub/.git; echo ran > src/ran");
+        let mode = fs::metadata(&git).unwrap().permissions().mode() & 0o777;
+        fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(mode, 0, "{backend:?}: {result:?}");
+        if backend == SandboxBackend::Landlock {
+            let e = violation(result, "sandbox");
+            assert!(e.message.contains("src/sub/.git") && e.message.contains(" is closed "), "{}", e.message);
+            assert!(!f.root().join("src/ran").exists());
+            run(&h, "echo ran > src/ran").unwrap();
+        }
+    });
+}
+
+#[test]
+fn a_closed_directory_above_the_project_does_not_keep_a_planted_name() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    landlock_only(|| {
+        let dir = TempDir::new().unwrap();
+        let above = dir.path().join("above");
+        let root = above.join("project");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let h = host(&root, SandboxBackend::Landlock, |_| {});
+        let result = run(&h, "mkdir -p src/sub/.git && chmod 000 ..");
+        let mode = fs::metadata(&above).unwrap().permissions().mode() & 0o777;
+        fs::set_permissions(&above, fs::Permissions::from_mode(0o700)).unwrap();
+        delete_removed(&root);
+        let e = violation(result, "protected");
+        assert!(root.join("src/sub").exists() && !root.join("src/sub/.git").exists(), "{e:?}");
+        assert_eq!(mode, 0, "the mode the program chose stays");
+    });
+}
+
+#[test]
+fn a_program_can_nest_directories_in_its_scratch_directory_as_deep_as_it_likes() {
+    each_backend(|backend| {
+        let f = Fixture::new();
+        let stage = f.outside().join("stage");
+        let h = host(f.root(), backend, |_| {}).with_stage_root(stage.clone());
+        let r = run(&h, &format!("cd \"$TMPDIR\" && mkdir -p {} && echo ok", nested(5000))).unwrap();
+        assert_eq!(r["stdout"], "ok\n", "{backend:?}: {r}");
+        let left: Vec<_> = fs::read_dir(&stage).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(
+            left.iter().all(|name| !name.to_string_lossy().starts_with("call-")),
+            "{backend:?}: {left:?}"
+        );
+    });
+}
+
+/// A process may usually have 1,024 files open.
+#[test]
+fn the_depth_of_directories_costs_ader_no_open_files() {
+    landlock_only(|| {
+        let f = Fixture::new();
+        fs::write(
+            f.outside().join("ader.toml"),
+            "[allow]\nexec = [\"sh\"]\n[sandbox]\nbackend = \"landlock\"\n",
+        )
+        .unwrap();
+        let text = format!("mkdir -p src/sub/.git/{} && echo planted", nested(1100));
+        let script = format!(
+            "try {{ await tools.exec({}) }} catch (e) {{ await tools.fs.write({{path: 'src/said', content: e.message}}) }}",
+            json!({"cmd": "sh", "args": ["-c", text]})
+        );
+        let out = task::run(f.root(), f.outside(), &[&script], |command| {
+            let mut limited = Command::new("sh");
+            limited.args(["-c", "ulimit -Sn 1024 && exec \"$0\" \"$@\""]);
+            through(limited, command);
+        });
+        assert!(!f.root().join("src/sub/.git").exists(), "{out:?}");
+        assert!(f.read("src/said").contains("`src/sub/.git` (moved away)"), "{}", f.read("src/said"));
+    });
+}
+
+// ---- what a program is given ----
+
+/// Between ader's look and the start of a program somebody can put something else in the place of what it is to get.
+#[test]
+fn a_program_gets_only_what_ader_looked_at() {
+    landlock_only(|| {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for name in ["job/scratch", "outside", "project/open", "project/other", "project/shut/in"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+        }
+        for name in ["outside/file", "project/file"] {
+            fs::write(root.join(name), "before").unwrap();
+        }
+        for (target, link) in [("outside", "link"), ("outside/file", "to-file"), ("project", "up")] {
+            std::os::unix::fs::symlink(root.join(target), root.join("project").join(link)).unwrap();
+        }
+        // Lets a program that was given `grant` write to `file`. `seen` is the directory ader looked at.
+        let write = |grant: &str, seen: &str, file: &str| {
+            let seen = fs::metadata(root.join(seen)).unwrap();
+            let spec = Spec {
+                backend: Backend::Landlock,
+                bwrap: None,
+                program: Os::new("/bin/sh"),
+                argv0: "sh".into(),
+                args: vec!["-c".into(), "echo after > \"$0\"".into(), root.join(file).display().to_string()],
+                cwd: Os::new("/"),
+                env: Vec::new(),
+                read: Vec::new(),
+                links: Vec::new(),
+                write: vec![Os::new(root.join("project").join(grant))],
+                write_dirs: [(seen.dev(), seen.ino())].into(),
+                overlays: Vec::new(),
+                views: Vec::new(),
+                read_only: Vec::new(),
+                scratch: Os::new(root.join("job/scratch")),
+                net: Net::None,
+                landlock_abi_cap: None,
+            };
+            let job = root.join("job/job.json");
+            fs::write(&job, serde_json::to_vec(&spec).unwrap()).unwrap();
+            let out =
+                Command::new(HELPER).arg(ader_sandbox::SUPERVISE).arg(&job).env_clear().output().unwrap();
+            let written = fs::read_to_string(root.join(file)).is_ok_and(|text| text == "after\n");
+            (out.status.code().unwrap(), written, String::from_utf8(out.stderr).unwrap())
+        };
+        assert_eq!(write("open", "project/open", "project/open/new"), (0, true, String::new()));
+        assert_eq!(write("file", "project/open", "project/file"), (0, true, String::new()));
+        for (grant, seen, file) in [
+            ("open", "project/other", "project/open/another"),
+            ("link", "outside", "outside/new"),
+            ("to-file", "outside", "outside/file"),
+            ("up/other", "project/other", "project/other/new"),
+        ] {
+            let (code, written, stderr) = write(grant, seen, file);
+            assert_eq!((code, written), (125, false), "{grant}: {stderr}");
+            let what = format!("`{}` was replaced while", root.join("project").join(grant).display());
+            assert!(stderr.contains(&what), "{grant}: {stderr}");
+        }
+        // What is gone is no reason not to start.
+        for grant in ["gone", "file/gone"] {
+            let (code, written, stderr) = write(grant, "outside", "outside/new");
+            assert!(code != 125 && !written, "{grant}: {code} {stderr}");
+        }
+        // Anything else is: nobody would know why the program may not write there.
+        let shut = root.join("project/shut");
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+        let closed = fs::metadata(shut.join("in")).is_err();
+        let (code, written, stderr) = write("shut/in", "outside", "outside/new");
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o700)).unwrap();
+        if closed {
+            let what = format!("cannot open {}: Permission denied", shut.join("in").display());
+            assert!(code == 125 && !written && stderr.contains(&what), "{code} {stderr}");
+        }
+    });
+}
+
+/// A right of Landlock belongs to the directory, not to the place where the program finds it. bubblewrap makes the mounts
+/// here, as somebody else does for a container.
+#[test]
+fn a_directory_that_is_mounted_twice_is_not_given_if_it_holds_a_repository_in_one_of_the_places() {
+    bwrap_only(|| {
+        landlock_only(|| {
+            let f = Fixture::new();
+            let (shared, repo) = (f.outside().join("shared"), f.outside().join("repo"));
+            for dir in
+                [f.root().join("one"), f.root().join("two"), shared.join("sub"), repo.join(".git/hooks")]
+            {
+                fs::create_dir_all(dir).unwrap();
+            }
+            let settings = "[allow]\nexec = [\"sh\"]\n[sandbox]\nbackend = \"landlock\"\n";
+            fs::write(f.outside().join("ader.toml"), settings).unwrap();
+            let run = |mounts: &[(&Path, &str)]| {
+                let _ = fs::remove_file(f.root().join("src/said"));
+                let script = "let said = 'nothing'; \
+                    try { await tools.exec({cmd: 'sh', args: ['-c', 'echo x > one/file; echo x > two/sub/.git/hooks/pre-commit']}) } \
+                    catch (e) { said = e.message } \
+                    await tools.fs.write({path: 'src/said', content: said})";
+                task::run(f.root(), f.outside(), &[script], |command| {
+                    let mut mounted = Command::new(bwrap_path().unwrap());
+                    mounted.args(["--dev-bind", "/", "/"]);
+                    for (from, to) in mounts {
+                        mounted.arg("--bind").arg(from).arg(f.root().join(to));
+                    }
+                    mounted.arg("--");
+                    through(mounted, command);
+                });
+                f.read("src/said")
+            };
+            let said = run(&[(&shared, "one"), (&shared, "two"), (&repo, "two/sub")]);
+            assert!(said.contains("`one` is mounted in another place as well"), "{said}");
+            assert!(!shared.join("file").exists(), "{said}");
+            assert_eq!(fs::read_dir(repo.join(".git/hooks")).unwrap().count(), 0, "{said}");
+            // Twice the same, or a repository in it wherever it is, is no danger.
+            assert_eq!(run(&[(&shared, "one"), (&shared, "two")]), "nothing");
+            assert!(shared.join("file").exists());
+            fs::create_dir(shared.join(".git")).unwrap();
+            assert_eq!(run(&[(&shared, "one"), (&shared, "two"), (&repo, "two/sub")]), "nothing");
+            assert_eq!(fs::read_dir(repo.join(".git/hooks")).unwrap().count(), 0);
+            // It can also be a part of a repository in one of them.
+            let hooks = f.outside().join("hooks");
+            for dir in [f.root().join("bare/hooks"), hooks.clone()] {
+                fs::create_dir_all(dir).unwrap();
+            }
+            fs::write(f.root().join("bare/HEAD"), "ref: refs/heads/main\n").unwrap();
+            let said = run(&[(&hooks, "one"), (&hooks, "bare/hooks")]);
+            assert!(said.contains("`one` is mounted in another place as well"), "{said}");
+            assert_eq!(fs::read_dir(&hooks).unwrap().count(), 0, "{said}");
+        });
+    });
+}
+
+// ---- what somebody else makes while a program runs ----
+
+/// Runs `script` in the project. It has to make `src/started` and to end once `src/go` is there; `edit` comes between.
+fn meanwhile(h: &ToolHost, f: &Fixture, script: &str, edit: impl FnOnce()) -> Result<Value, HostError> {
+    let wait = ": > src/started; until [ -e src/go ]; do sleep 0.01; done";
+    std::thread::scope(|s| {
+        let program = s.spawn(|| run(h, &script.replace("WAIT", wait)));
+        while !f.root().join("src/started").exists() {
+            assert!(!program.is_finished(), "{:?}", program.join());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        edit();
+        fs::write(f.root().join("src/go"), "").unwrap();
+        program.join().unwrap()
+    })
+}
+
+/// What ader took out of the project: where it was, and what is in it if it is a file.
+fn taken(root: &Path) -> Vec<(String, Option<String>)> {
+    let Ok(calls) = fs::read_dir(root.join(".ader/removed")) else { return Vec::new() };
+    let lists =
+        calls.map(|call| call.unwrap().path()).filter(|path| path.extension() == Some("txt".as_ref()));
+    let mut all = Vec::new();
+    for list in lists {
+        let dir = list.with_extension("");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        for line in fs::read_to_string(&list).unwrap().lines().filter(|line| line.contains('\t')) {
+            let (number, path) = line.split_once('\t').unwrap();
+            assert!(fs::symlink_metadata(dir.join(number)).is_ok(), "{line}");
+            all.push((path.to_owned(), fs::read_to_string(dir.join(number)).ok()));
+        }
+    }
+    all.sort();
+    all
+}
+
+/// What ader has to tell the user.
+fn told(h: &ToolHost) -> String {
+    h.take_notices().join("\n")
+}
+
+/// Runs each of `scripts` in one task of the binary, and returns what that told its user.
+fn warnings(f: &Fixture, scripts: &[&str]) -> Vec<String> {
+    let settings = "[allow]\nexec = [\"sh\"]\n[sandbox]\nbackend = \"landlock\"\n";
+    fs::write(f.outside().join("ader.toml"), settings).unwrap();
+    let script = |text: &&str| {
+        format!("try {{ await tools.exec({}) }} catch {{}}", json!({"cmd": "sh", "args": ["-c", text]}))
+    };
+    let scripts: Vec<String> = scripts.iter().map(script).collect();
+    let scripts: Vec<&str> = scripts.iter().map(String::as_str).collect();
+    let out = task::run(f.root(), f.outside(), &scripts, |_| {});
+    let warnings = task::events(&out, "warning");
+    warnings.iter().map(|warning| warning["message"].as_str().unwrap().to_owned()).collect()
+}
+
+/// Waits for what another thread or a program does.
+fn until(done: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while !done() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn what_somebody_else_makes_or_moves_while_a_program_runs_is_not_lost() {
+    landlock_only(|| {
+        let f = Fixture::new();
+        let root = f.root();
+        for dir in ["vendor/lib/.git", "packages"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("vendor/lib/.git/history"), "all of it").unwrap();
+        let h = host(root, SandboxBackend::Landlock, |_| {});
+        // Where the program cannot create anything: beside a protected name, and in what was made there since. Also not in
+        // what came in the place of a directory and a file that it was given.
+        let elsewhere = [
+            "new/.git",
+            "new/HEAD",
+            "new/sub/ader.toml",
+            "vendor/other/.git",
+            "target/.git",
+            "notes.txt/.git",
+        ];
+        // Where it could have made the same.
+        let here = ["packages/clone/.git", "packages/clone/ader.toml", "packages/HEAD"];
+        let result = meanwhile(&h, &f, "WAIT", || {
+            fs::rename(root.join("target"), root.join("old")).unwrap();
+            fs::remove_file(root.join("notes.txt")).unwrap();
+            for path in elsewhere.iter().chain(&here) {
+                fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+                fs::write(root.join(path), path).unwrap();
+            }
+            fs::rename(root.join("vendor/lib"), root.join("packages/lib")).unwrap();
+        });
+        let e = violation(result, "protected");
+        for path in elsewhere {
+            assert_eq!(f.read(path), path);
+            assert!(!e.message.contains(path), "{path}: {}", e.message);
+        }
+        let mut expected: Vec<_> = here.iter().map(|p| ((*p).to_owned(), Some((*p).to_owned()))).collect();
+        expected.push(("packages/lib/.git".into(), None));
+        expected.sort();
+        assert_eq!(taken(root), expected);
+        let calls = fs::read_dir(root.join(".ader/removed")).unwrap().map(|entry| entry.unwrap().path());
+        let calls: Vec<_> = calls.filter(|path| path.is_dir()).collect();
+        let [call] = &calls[..] else { panic!("{calls:?}") };
+        let moved = (1..=4).map(|n| call.join(n.to_string()).join("history")).find(|p| p.exists());
+        assert_eq!(fs::read_to_string(moved.unwrap()).unwrap(), "all of it");
+        // The user has to know, because the model cannot.
+        let said = told(&h);
+        assert!(said.contains("`packages/lib/.git` (moved away)"), "{said}");
+        assert!(
+            said.contains(&format!(".ader/removed/{}.txt`", call.file_name().unwrap().display())),
+            "{said}"
+        );
+        assert_eq!(told(&h), "", "once is enough");
+    });
+}
+
+#[test]
+fn a_program_is_not_blamed_for_what_it_could_not_have_made() {
+    landlock_only(|| {
+        let f = Fixture::new();
+        fs::create_dir_all(f.root().join("trees/one/.git")).unwrap();
+        let h = host(f.root(), SandboxBackend::Landlock, |_| {});
+        let r = meanwhile(&h, &f, "WAIT; echo ok", || {
+            fs::create_dir(f.root().join("trees/two")).unwrap();
+            fs::write(f.root().join("trees/two/.git"), "gitdir: elsewhere").unwrap();
+        });
+        assert_eq!(r.unwrap()["stdout"], "ok\n");
+        assert_eq!(f.read("trees/two/.git"), "gitdir: elsewhere");
+        assert_eq!((taken(f.root()), told(&h)), (vec![], String::new()));
+    });
+}
+
+/// Landlock gives rights to a directory, not to a path.
+#[test]
+fn a_program_can_still_write_in_a_directory_that_somebody_moves() {
+    landlock_only(|| {
+        let f = Fixture::new();
+        fs::create_dir_all(f.root().join("area/sub")).unwrap();
+        let h = host(f.root(), SandboxBackend::Landlock, |_| {});
+        let script = "top=$PWD; cd area/sub; : > \"$top/src/started\"; \
+                      until [ -e \"$top/src/go\" ]; do sleep 0.01; done; mkdir .git && echo made";
+        let result = meanwhile(&h, &f, script, || {
+            fs::rename(f.root().join("area"), f.root().join("other")).unwrap();
+        });
+        let e = violation(result, "protected");
+        assert!(!f.root().join("other/sub/.git").exists(), "{e:?}");
+        assert_eq!(taken(f.root()), [("other/sub/.git".to_owned(), None)]);
+    });
+}
+
+/// What was there before the program of one ader can be the work of the other one's.
+#[test]
+fn programs_of_two_aders_cannot_plant_a_name_together() {
+    landlock_only(|| {
+        let f = Fixture::new();
+        let root = f.root();
+        for dir in ["src/repo", "src/other"] {
+            fs::create_dir(root.join(dir)).unwrap();
+        }
+        let wait = |file: &str| format!("for i in $(seq 1000); do [ -e {file} ] && break; sleep 0.01; done");
+        // It plants a repository and waits until the second one is there. That one may write in `src/other`, and goes on
+        // doing so when the directory gets the place where its ader saw the repository.
+        let plant = "mkdir src/repo/.git; : > src/planted";
+        let one = format!("{plant}; {}; mv src/repo src/old; mv src/other src/repo", wait("src/other/runs"));
+        let two = format!("cd src/other; : > runs; {}; mkdir .git", wait("go"));
+        let said = std::thread::scope(|s| {
+            let one = s.spawn(|| warnings(&f, &[&one]));
+            until(|| root.join("src/planted").exists());
+            let two = s.spawn(|| warnings(&f, &[&two]));
+            let one = one.join().unwrap();
+            fs::write(root.join("src/repo/go"), "").unwrap();
+            [one, two.join().unwrap()].map(|said| said.join("\n"))
+        });
+        assert!(said[0].contains("`src/old/.git` (moved away)"), "{said:?}");
+        assert!(said[1].contains("`src/repo/.git` (moved away)"), "{said:?}");
+        assert!(!root.join("src/repo/.git").exists());
+    });
+}
+
+#[test]
+fn the_user_is_told_also_when_the_call_was_cancelled() {
+    landlock_only(|| {
+        let f = Fixture::new();
+        let h = host(f.root(), SandboxBackend::Landlock, |_| {});
+        let planted = f.root().join("src/sub/.git");
+        let e = run_until(&h, "mkdir -p src/sub/.git; sleep 30", || until(|| planted.exists())).unwrap_err();
+        assert!(e.message.contains("cancelled"), "{e:?}");
+        let said = told(&h);
+        assert!(said.contains("`src/sub/.git` (moved away)"), "{said:?}");
+        assert_eq!(taken(f.root()), [("src/sub/.git".to_owned(), None)]);
+    });
+}
+
+#[test]
+fn the_warning_reaches_whoever_started_ader() {
+    landlock_only(|| {
+        let warnings = warnings(&Fixture::new(), &["true", "mkdir -p src/sub/.git", "true"]);
+        let [text] = &warnings[..] else { panic!("{warnings:?}") };
+        assert!(text.contains("`src/sub/.git` (moved away)") && text.contains(".ader/removed/"), "{text}");
+    });
+}
+
 // ---- the supervisor's status channel ----
 
 #[test]
@@ -405,6 +897,42 @@ fn staging_directories_of_dead_calls_are_reclaimed_and_live_ones_are_kept() {
 }
 
 // ---- packaging ----
+
+/// What is mounted in there is not ader's. As above, bubblewrap makes the mount.
+#[test]
+fn what_is_mounted_in_the_directory_of_a_dead_call_is_not_deleted_with_it() {
+    bwrap_only(|| {
+        landlock_only(|| {
+            let f = Fixture::new();
+            let (dead, volume) =
+                (f.outside().join("cache/ader/stage/call-1-0-0"), f.outside().join("volume"));
+            for dir in [dead.join("scratch/old"), dead.join("scratch/volume"), volume.join("sub")] {
+                fs::create_dir_all(dir).unwrap();
+            }
+            fs::set_permissions(dead.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(dead.join("lock"), "").unwrap();
+            fs::write(volume.join("sub/file"), "keep").unwrap();
+            let settings = "[allow]\nexec = [\"sh\"]\n[sandbox]\nbackend = \"landlock\"\n";
+            fs::write(f.outside().join("ader.toml"), settings).unwrap();
+            let script = "await tools.exec({cmd: 'sh', args: ['-c', 'echo ran > src/ran']})";
+            let out = task::run(f.root(), f.outside(), &[script], |command| {
+                command.env("XDG_CACHE_HOME", f.outside().join("cache"));
+                let mut mounted = Command::new(bwrap_path().unwrap());
+                mounted
+                    .args(["--dev-bind", "/", "/", "--bind"])
+                    .arg(&volume)
+                    .arg(dead.join("scratch/volume"));
+                mounted.arg("--");
+                through(mounted, command);
+            });
+            assert_eq!(f.read("src/ran"), "ran\n", "{out:?}");
+            assert_eq!(fs::read_to_string(volume.join("sub/file")).unwrap(), "keep");
+            assert!(!dead.join("scratch/old").exists(), "the rest goes");
+            // The mount kept it there. Once that is gone, the next ader can remove it.
+            assert!(dead.join("lock").exists());
+        });
+    });
+}
 
 #[test]
 fn auto_finds_the_compiled_in_bubblewrap_and_stages_without_any_path_help() {

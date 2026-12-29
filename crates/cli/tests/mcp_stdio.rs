@@ -241,6 +241,9 @@ fn a_server_works_on_the_project_by_the_rules_of_exec() {
             assert_eq!(rule(&tried.unwrap_err()), "protected");
             assert!(!f.root().join("src/part.txt").exists());
         }
+        // What has to be said of it does not wait for the end of the task.
+        let moved = h.take_notices().iter().any(|notice| notice.contains("`src/HEAD` (moved away)"));
+        assert_eq!(moved, backend == SandboxBackend::Landlock);
         assert_eq!(text(&h).as_deref(), Ok("changed"), "{backend:?}");
     });
 }

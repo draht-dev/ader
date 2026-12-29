@@ -148,7 +148,8 @@ pub(crate) fn closed_to_owner(e: &io::Error, path: &Path) -> Option<PathBuf> {
 }
 
 pub(crate) fn how_to_open(sb: &Sandbox, path: &Path) -> String {
-    format!("{} is closed to its owner, try `chmod u+rwX`", sb.display(path))
+    let path = sb.display(path);
+    format!("{path} is closed to its owner: check it before Git runs there, `chmod u+rwX` opens it")
 }
 
 /// Whether its owner still cannot look at what is in `dir` or list it.
@@ -806,7 +807,9 @@ mod tests {
             fs::set_permissions(&at, fs::Permissions::from_mode(mode)).unwrap();
             let why = why();
             fs::set_permissions(&at, before).unwrap();
-            let expected = format!("{path} is closed to its owner, try `chmod u+rwX`");
+            let expected = format!(
+                "{path} is closed to its owner: check it before Git runs there, `chmod u+rwX` opens it"
+            );
             assert_eq!(why, Some(expected), "{path} {mode:o}");
         }
     }

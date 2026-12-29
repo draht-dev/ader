@@ -223,6 +223,7 @@ impl<'a> Git<'a> {
             read: read.iter().map(Os::new).collect(),
             links: self.runner.links.iter().map(|(link, to)| (Os::new(link), Os::new(to))).collect(),
             write,
+            write_dirs: Default::default(),
             overlays: Vec::new(),
             views,
             read_only,

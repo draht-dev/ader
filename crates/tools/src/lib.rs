@@ -20,6 +20,11 @@ mod git;
 mod gitconfig;
 mod gitindex;
 mod late;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod leftovers;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[path = "leftovers_unsupported.rs"]
+mod leftovers;
 mod lock;
 mod names;
 mod net;
@@ -34,11 +39,6 @@ mod prefix;
 mod ranking;
 mod refusal;
 mod render;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-mod reopen;
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-#[path = "reopen_unsupported.rs"]
-mod reopen;
 mod sandbox;
 mod schema;
 mod seen;
@@ -500,6 +500,12 @@ impl ToolHost {
     /// The repository search may reach its limit during a script. Report that once per task.
     pub fn take_git_warning(&self) -> Option<String> {
         self.sandbox.git.take_warning().map(|w| self.pipeline.redactor().redact_str(&w).into_owned())
+    }
+
+    /// What the user has to know about the programs that ran since the last call.
+    pub fn take_notices(&self) -> Vec<String> {
+        let mask = |text: String| self.pipeline.redactor().redact_str(&text).into_owned();
+        self.confinement.take_notices().into_iter().map(mask).collect()
     }
 
     /// The host calls finished since the last call, and how many more were not kept.

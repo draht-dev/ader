@@ -291,6 +291,25 @@ fn namespaces_cannot_be_created_from_inside() {
     });
 }
 
+/// With this a program could keep ader from cleaning up after it. The process it tries here is one of its own.
+#[test]
+fn the_limits_of_another_process_cannot_be_changed() {
+    if !on_path("prlimit") {
+        eprintln!("SKIPPED: `prlimit` is not on PATH");
+        return;
+    }
+    each_backend(|backend| {
+        let f = Fixture::new();
+        let h = host(f.root(), backend, |_| {});
+        let script = "sleep 20 & prlimit --pid $! --nofile=9:9 2> /dev/null && echo changed
+            prlimit --pid $! --nofile --noheadings --output HARD; ulimit -n 16 && ulimit -n; kill $!";
+        let r = sh(&h, script);
+        let out: Vec<_> = r["stdout"].as_str().unwrap().split_whitespace().collect();
+        let [hard, own] = out[..] else { panic!("{backend:?}: {r}") };
+        assert!(hard != "9" && own == "16", "{backend:?}: {r}");
+    });
+}
+
 #[test]
 fn each_backend_is_the_one_that_was_asked_for() {
     // Inside bubblewrap's PID namespace process 1 is bwrap itself and its /proc shows it;

@@ -8,9 +8,9 @@
 //! * **bwrap, staged:** every write root is an overlay; the program's changes land outside the
 //!   project and ader checks them all before applying those without concurrent edits.
 //! * **landlock, split:** the program writes in place, but only where the write roots minus
-//!   the protected paths are granted; protected names created anyway are removed afterwards.
+//!   the protected paths are granted; protected names created anyway are moved away afterwards.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -20,7 +20,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Once, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ader_config::{GitAccess, SandboxBackend};
@@ -33,14 +33,14 @@ use crate::bwrap_advice::BwrapAdvice;
 use crate::exec;
 use crate::git::{self, Halt};
 use crate::gitconfig::{self, covers, first_below, GitPaths};
+use crate::leftovers::{remove_planted, remove_tree};
 use crate::net::Net as NetHosts;
 use crate::offline::no_retries;
 use crate::ownership;
 use crate::paths::Sandbox;
 use crate::refusal;
-use crate::reopen;
 use crate::seen::SeenFiles;
-use crate::stage::{self, remove_tree, CollectError, Home, Policy, Stop};
+use crate::stage::{self, CollectError, Home, Policy, Stop};
 use crate::toolchain::Toolchains;
 
 /// Environment variables of ader that the program may inherit. Nothing else is: not `PATH`
@@ -97,6 +97,8 @@ pub struct SandboxRuntime {
     /// What `git version` says, once somebody had to know.
     git_version: OnceLock<String>,
     seen: Arc<SeenFiles>,
+    /// What the user has to know about programs that ran, until somebody tells them.
+    notices: Arc<Mutex<Vec<String>>>,
     reclaimed: Once,
 }
 
@@ -229,6 +231,7 @@ impl SandboxRuntime {
             misses_commits: OnceLock::new(),
             git_version: OnceLock::new(),
             seen: Arc::default(),
+            notices: Arc::default(),
             reclaimed: Once::new(),
         }
     }
@@ -304,6 +307,10 @@ impl SandboxRuntime {
     /// What the conversation knows, which can have several of these one after the other.
     pub fn set_seen(&mut self, seen: Arc<SeenFiles>) {
         self.seen = seen;
+    }
+
+    pub fn take_notices(&self) -> Vec<String> {
+        std::mem::take(&mut *self.notices.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     pub fn set_landlock_abi_cap(&mut self, abi: u8) {
@@ -576,17 +583,18 @@ impl SandboxRuntime {
             dir,
             lock,
             command: None,
-            plan: Plan::Native { before: BTreeSet::new(), roots: Vec::new() },
+            plan: Plan::Native(Native::default()),
             handoff: None,
-            finished: false,
+            running: false,
             applied: false,
             sb: sb.clone(),
             commits: Commits::Off,
+            notices: self.notices.clone(),
         };
         let fail = |what: &str, e: &dyn std::fmt::Display| {
             HostError::new(format!("exec: cannot prepare the sandbox ({what}: {e})"))
         };
-        let scratch = job.dir.join("scratch");
+        let scratch = job.scratch();
         DirBuilder::new().mode(0o700).create(&scratch).map_err(|e| fail("scratch directory", &e))?;
 
         let mut spec = Spec {
@@ -600,6 +608,7 @@ impl SandboxRuntime {
             read: self.toolchains.read(sb).iter().map(Os::new).collect(),
             links: self.toolchains.links().iter().map(|(link, to)| (Os::new(link), Os::new(to))).collect(),
             write: Vec::new(),
+            write_dirs: HashSet::new(),
             overlays: Vec::new(),
             views: Vec::new(),
             read_only: Vec::new(),
@@ -634,7 +643,8 @@ impl SandboxRuntime {
                     .into());
                 }
                 spec.write = found.grants.iter().map(Os::new).collect();
-                job.plan = Plan::Native { before: found.names, roots };
+                spec.write_dirs = found.dirs.into_keys().collect();
+                job.plan = Plan::Native(Native { roots, dirs: spec.write_dirs.clone() });
             }
             Backend::Bwrap => {
                 for root in &roots {
@@ -912,7 +922,18 @@ enum Commits {
 
 enum Plan {
     Staged(Box<Staged>),
-    Native { before: BTreeSet<PathBuf>, roots: Vec<PathBuf> },
+    Native(Native),
+}
+
+/// What a program that works directly in the write roots can write to.
+#[derive(Debug, Default)]
+// Only the search afterwards reads it, and other systems have none.
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+pub struct Native {
+    pub roots: Vec<PathBuf>,
+    /// Device and inode of the directories it was given, each with everything in it. No protected name was in there. Their
+    /// paths say nothing: a right goes with a directory that somebody moves, and what comes in its place has none.
+    pub dirs: HashSet<(u64, u64)>,
 }
 
 /// What came of a call's changes.
@@ -958,11 +979,13 @@ pub struct Job {
     plan: Plan,
     /// The program's network: where the sandbox passes the proxy's listener out.
     handoff: Option<Handoff>,
-    finished: bool,
+    /// Whether a program may have been started that was not cleaned up after.
+    running: bool,
     /// Whether staged changes were applied, or applying them failed.
     applied: bool,
     sb: Sandbox,
     commits: Commits,
+    notices: Arc<Mutex<Vec<String>>>,
 }
 
 impl Job {
@@ -978,6 +1001,7 @@ impl Job {
     }
 
     pub fn command(&mut self) -> Command {
+        self.running = true;
         self.command.take().unwrap_or_else(|| Command::new("false"))
     }
 
@@ -1016,7 +1040,7 @@ impl Job {
     /// Whether the call may have changed the project so far. Staged: not before [`Job::finish`] applies something.
     /// Native: always, as the program works in place.
     pub fn changed_project(&self) -> bool {
-        self.applied || matches!(self.plan, Plan::Native { .. })
+        self.applied || matches!(self.plan, Plan::Native(_))
     }
 
     /// What to say of a refusal the program reported before it ended with `code`.
@@ -1026,7 +1050,7 @@ impl Job {
             Commits::On => refusal::Git::Commit,
             Commits::Impossible(why) => refusal::Git::NoCommit(why),
         };
-        refusal::hint(matches!(self.plan, Plan::Native { .. }), git, code, stderr)
+        refusal::hint(matches!(self.plan, Plan::Native(_)), git, code, stderr)
     }
 
     /// Why the program could not commit although the user allows it.
@@ -1039,7 +1063,7 @@ impl Job {
 
     /// After the program is gone, whichever way the call ended. Staged: checks every change
     /// against the protected-path policy and applies all or none (`apply` false: none, counted
-    /// as discarded). Native: removes protected names that the program managed to create.
+    /// as discarded). Native: moves protected names away that the program managed to create.
     /// `code` and `stderr` are for the hint; `alive` says when to give up.
     pub fn finish(
         &mut self,
@@ -1048,7 +1072,7 @@ impl Job {
         stderr: &[u8],
         alive: &(dyn Fn() -> Result<(), Stop> + Sync),
     ) -> Result<Outcome, HostError> {
-        self.finished = true;
+        self.running = false;
         let hint = self.refusal_hint(code, stderr);
         match &self.plan {
             Plan::Staged(plan) => {
@@ -1056,84 +1080,108 @@ impl Job {
                 outcome.hint = [outcome.hint, hint].into_iter().flatten().reduce(|a, b| a + " " + &b);
                 Ok(outcome)
             }
-            Plan::Native { before, roots } => {
-                let removed = remove_planted(&self.sb, roots, before).map_err(|why| {
-                    HostError::from(violation(
-                        format!("the project cannot be searched for protected paths the program may have created ({why})"),
-                        "Check the project by hand.",
-                    ))
-                })?;
-                if removed.is_empty() {
-                    return Ok(Outcome { hint, ..Outcome::default() });
-                }
-                Err(protected_violation(
-                    format!(
-                        "the program created protected paths, which are not allowed: {}",
-                        stage::list(&self.sb, &removed)
-                    ),
-                    "`.git`, `.ader`, `ader.toml`, `commondir`, `gitdir` and entries named `HEAD` cannot be created by \
-                     a program. Under the native sandbox this is detected after the call and the paths are removed.",
-                ))
+            Plan::Native(given) => {
+                self.clean_up(given)?;
+                Ok(Outcome { hint, ..Outcome::default() })
             }
         }
     }
+
+    /// The program's own directory: its `HOME` and `TMPDIR`.
+    fn scratch(&self) -> PathBuf {
+        self.dir.join("scratch")
+    }
+
+    /// Moves protected names away that are new.
+    fn clean_up(&self, given: &Native) -> Result<(), HostError> {
+        let planted = remove_planted(&self.sb, given, &self.scratch());
+        let Some((notice, error)) = report(&self.sb, planted) else { return Ok(()) };
+        self.notices.lock().unwrap_or_else(PoisonError::into_inner).push(notice);
+        Err(error)
+    }
+}
+
+/// What to say of protected names that were new after a program: to the user, and to the script. The script is told that
+/// its program made them. Only the user can know if it was somebody else.
+fn report(sb: &Sandbox, planted: Planted) -> Option<(String, HostError)> {
+    let Planted { kept, removed, count, list: file, in_place, doubts, incomplete } = planted;
+    if count == 0 && incomplete.is_none() {
+        return None;
+    }
+    let found: Vec<_> = kept.into_iter().chain(removed).collect();
+    let list = stage::list_first(sb, &found, count);
+    let mut notice = Vec::new();
+    if count > 0 {
+        notice.push(format!("protected names appeared in the project while a program ran: {list}."));
+    }
+    if let Some(file) = &file {
+        notice.push(format!(
+            "`{}` says where to find what was moved, and how to get it back if it is yours.",
+            sb.display(file)
+        ));
+    }
+    if in_place {
+        let them = if file.is_some() { "the others" } else { "them" };
+        notice.push(format!(
+            "If one of {them} is yours, check it before you rename it back or open it (docs/sandbox.md)."
+        ));
+    }
+    notice.extend(doubts);
+    if let Some(why) = &incomplete {
+        notice.push(format!(
+            "ader cannot search the whole project for what a program may have planted ({why}). Check it by hand."
+        ));
+    }
+    let error = match incomplete {
+        Some(mut why) => {
+            if count > 0 {
+                why += &format!("; protected paths that were found nevertheless: {list}");
+            }
+            let what = "the project cannot be searched for protected paths the program may have created";
+            violation(format!("{what} ({why})"), "Check the project by hand.").into()
+        }
+        None => protected_violation(
+            format!("the program created protected paths, which are not allowed: {list}"),
+            &format!(
+                "`.git`, `.ader`, `ader.toml`, `commondir`, `gitdir` and entries named `HEAD` cannot be created by a \
+                 program, whatever the case of their letters. Under the native sandbox this is detected after the call, and \
+                 ader moves them out of the way if it can. The same goes for directories that are nested too deep to be \
+                 searched (more than {MAX_DEPTH} levels, or a path of more than {MAX_PATH} bytes)."
+            ),
+        ),
+    };
+    Some((notice.join(" "), error))
 }
 
 impl Drop for Job {
     fn drop(&mut self) {
         // A call that ended without `finish` (cancelled, an error on the way) must not leave
         // what the program planted either.
-        if !self.finished {
-            if let Plan::Native { before, roots } = &self.plan {
-                let _ = remove_planted(&self.sb, roots, before);
+        if self.running {
+            if let Plan::Native(given) = &self.plan {
+                let _ = self.clean_up(given);
             }
         }
         let _ = remove_tree(&self.dir);
     }
 }
 
-/// Removes the protected names that exist now and did not before. All of them: the inspection
-/// is exhaustive and does not depend on the grants. The removed paths, or why the search could
-/// not be completed. Directories the program closed with `chmod` are opened for the search and
-/// left as the program set them.
-fn remove_planted(
-    sb: &Sandbox,
-    roots: &[PathBuf],
-    before: &BTreeSet<PathBuf>,
-) -> Result<Vec<(PathBuf, String)>, String> {
-    // No entry budget here: the budget of the preflight protects against a project too big to
-    // grant, but the program may have grown the tree since, and the cleanup has to finish.
-    let closed = reopen::open_up(roots, usize::MAX);
-    let result = remove_names(sb, roots, before);
-    reopen::close_again(closed);
-    result
-}
-
-fn remove_names(
-    sb: &Sandbox,
-    roots: &[PathBuf],
-    before: &BTreeSet<PathBuf>,
-) -> Result<Vec<(PathBuf, String)>, String> {
-    let after = scan(sb, roots, usize::MAX, false);
-    let mut removed = Vec::new();
-    for path in after.names.difference(before) {
-        let gone = match fs::symlink_metadata(path) {
-            Ok(m) if m.is_dir() => remove_tree(path),
-            Ok(_) => fs::remove_file(path),
-            Err(_) => Ok(()),
-        };
-        removed
-            .push((path.clone(), if gone.is_ok() { "removed" } else { "could NOT be removed" }.to_owned()));
-    }
-    // What was found is removed first; an incomplete search is reported as well, with it.
-    if let Some(why) = after.incomplete {
-        return Err(if removed.is_empty() {
-            why
-        } else {
-            format!("{why}; protected paths found and handled before that: {}", stage::list(sb, &removed))
-        });
-    }
-    Ok(removed)
+/// The protected names that were new after a program.
+#[derive(Debug, Default)]
+pub struct Planted {
+    /// The first ones that are still there, with the reason.
+    pub kept: Vec<(PathBuf, String)>,
+    /// The first ones that are not, with what became of them.
+    pub removed: Vec<(PathBuf, String)>,
+    pub count: usize,
+    /// The file that says where to find those that were moved.
+    pub list: Option<PathBuf>,
+    /// Whether some of them could not be moved.
+    pub in_place: bool,
+    /// What the user has to know about the place where they are now.
+    pub doubts: Vec<String>,
+    /// Why there can be more of them.
+    pub incomplete: Option<String>,
 }
 
 fn protected_violation(message: String, hint: &str) -> HostError {
@@ -1335,6 +1383,8 @@ fn retained_hint(retained: &[(PathBuf, String)]) -> Option<String> {
 pub struct Scan {
     /// Paths that together cover the write roots minus the protected ones.
     pub grants: Vec<PathBuf>,
+    /// The directories among them, by device and inode.
+    pub dirs: HashMap<(u64, u64), PathBuf>,
     /// Existing protected paths: names, directories that hold a `HEAD`, what git config names.
     pub protected: Vec<PathBuf>,
     /// What is protected on its own account (names, git, the global config file), not only because the
@@ -1350,8 +1400,19 @@ pub struct Scan {
     pub listed: stage::Listed,
 }
 
-fn protected_name(name: &OsStr) -> bool {
+pub fn protected_name(name: &OsStr) -> bool {
     [".git", ".ader", "ader.toml", "commondir", "gitdir", "HEAD"].iter().any(|p| name.eq_ignore_ascii_case(p))
+}
+
+/// How many levels below a write root are searched for protected names, and how long the path of a directory may be. The
+/// system takes 4,095 bytes, and something is added to look into the directory. No real project comes near these limits.
+/// Without them a program could nest directories until a search has no stack or no open files left.
+const MAX_DEPTH: usize = 256;
+const MAX_PATH: usize = 4000;
+
+/// Whether the directory `dir` in the write root `root` is beyond what is searched, before a program and after it.
+pub fn too_deep(root: &Path, dir: &Path) -> bool {
+    dir.components().count() > root.components().count() + MAX_DEPTH || dir.as_os_str().len() > MAX_PATH
 }
 
 /// Landlock and mount grants are additive: a writable directory makes everything below it
@@ -1360,13 +1421,10 @@ fn protected_name(name: &OsStr) -> bool {
 /// of paths that covers the write roots minus the protected paths. The project root is always
 /// split, so a program cannot create `ader.toml` or `.git` there.
 ///
-/// The search has no depth limit. If it cannot finish (more than `budget` entries, a directory
-/// that cannot be listed) `incomplete` says why and nothing unexamined is granted.
-pub fn scan(sb: &Sandbox, roots: &[PathBuf], budget: usize, check_links: bool) -> Scan {
-    scan_after(sb, roots, budget, check_links, GitPaths::default(), None)
-}
-
-/// [`scan`], continuing from `before`, the result of a scan over more roots: what it found (git paths,
+/// If the search cannot finish (more than `budget` entries, a directory that cannot be listed or
+/// is [`too_deep`]) `incomplete` says why and nothing unexamined is granted.
+///
+/// It continues from `before`, the result of a scan over more roots: what that found (git paths,
 /// protected names, protections, a failure to complete) stays found when a root is left out now, and the
 /// grants are computed against all of it. A protection is only ever added, never forgotten.
 fn scan_after(
@@ -1393,17 +1451,28 @@ fn scan_after(
     // repeated with everything the first one learned. The second finds nothing new: it looks
     // at the same directories.
     let pass = |git: GitPaths| {
-        let mut walk =
-            Walk { sb, git, budget, out: Scan::default(), links: check_links.then(HashMap::new), denied: 0 };
+        let mut walk = Walk {
+            sb,
+            root: sb.root(),
+            git,
+            budget,
+            out: Scan::default(),
+            links: check_links.then(HashMap::new),
+            denied: 0,
+            withheld: HashSet::new(),
+        };
         for root in roots {
+            walk.root = root;
             let covers_project = sb.root().starts_with(root);
-            let parts = walk.split(root, covers_project);
-            walk.out.grants.extend(parts);
+            for Part { path, dir } in walk.split(root, covers_project) {
+                walk.out.dirs.extend(dir.map(|id| (id, path.clone())));
+                walk.out.grants.push(path);
+            }
         }
         walk
     };
     let first = pass(initial.clone());
-    let Walk { git, mut out, links, .. } = if first.git != initial {
+    let Walk { git, mut out, links, withheld, .. } = if first.git != initial {
         let seen = first.out.names;
         let mut second = pass(first.git);
         // What the first walk found stays found, wherever the second one no longer looks.
@@ -1422,6 +1491,28 @@ fn scan_after(
                 sb.display(&path)
             ));
         }
+    }
+    // ader closes what it can neither move nor rename (see `leftovers`). A program could open it again, because Landlock
+    // does not forbid that. It cannot open what belongs to somebody else, unless it runs as root.
+    let me = rustix::process::geteuid();
+    let ours = |uid: u32| me.is_root() || uid == me.as_raw();
+    let closed = |path: &&PathBuf| {
+        fs::symlink_metadata(path).is_ok_and(|meta| meta.mode() & 0o777 == 0 && ours(meta.uid()))
+    };
+    if let Some(path) = out.names.iter().find(closed) {
+        out.incomplete.get_or_insert(format!(
+            "`{}` is closed (mode 000), and a program could open it: check it, and then open or delete it yourself",
+            sb.display(path)
+        ));
+    }
+    // A right of Landlock belongs to the directory, not to the place. So it holds wherever the directory is mounted, also
+    // for a repository that is mounted below it in only one of those places.
+    let mounted = out.dirs.iter().filter(|(id, _)| withheld.contains(id));
+    if let Some(path) = mounted.map(|(_, path)| path).min() {
+        out.incomplete.get_or_insert(format!(
+            "`{}` is mounted in another place as well, and is protected there or holds something that is",
+            sb.display(path)
+        ));
     }
     let inside = |p: &&PathBuf| p.starts_with(sb.root()) && p.exists();
     out.protected.extend(git.dirs.iter().chain(&git.files).filter(inside).cloned());
@@ -1459,6 +1550,8 @@ type LinkCount = (PathBuf, u64, u64);
 
 struct Walk<'a> {
     sb: &'a Sandbox,
+    /// The write root that is searched.
+    root: &'a Path,
     git: GitPaths,
     budget: usize,
     out: Scan,
@@ -1467,10 +1560,18 @@ struct Walk<'a> {
     /// Above zero while inside a directory that holds a `HEAD`: nothing there is granted, so a
     /// name there does not satisfy the link count of a file that is.
     denied: usize,
+    /// Device and inode of the directories that are not granted as a whole.
+    withheld: HashSet<(u64, u64)>,
+}
+
+/// Something to grant. A directory comes with its device and inode.
+struct Part {
+    path: PathBuf,
+    dir: Option<(u64, u64)>,
 }
 
 impl Walk<'_> {
-    fn incomplete(&mut self, why: String) -> Vec<PathBuf> {
+    fn incomplete(&mut self, why: String) -> Vec<Part> {
         self.out.incomplete.get_or_insert(why);
         Vec::new()
     }
@@ -1486,8 +1587,12 @@ impl Walk<'_> {
         }
     }
 
-    /// The paths to grant for `dir`: `[dir]` when nothing in it is protected.
-    fn split(&mut self, dir: &Path, must_split: bool) -> Vec<PathBuf> {
+    /// What to grant for `dir`: only `dir` when nothing in it is protected.
+    fn split(&mut self, dir: &Path, must_split: bool) -> Vec<Part> {
+        if too_deep(self.root, dir) {
+            let dir = stage::short(self.sb, dir);
+            return self.incomplete(format!("a directory is nested too deep to be searched: `{dir}`"));
+        }
         let meta = match fs::symlink_metadata(dir) {
             Ok(meta) => meta,
             // A write root that does not exist grants nothing.
@@ -1514,8 +1619,9 @@ impl Walk<'_> {
             if meta.is_file() {
                 self.count_link(dir, &meta);
             }
-            return vec![dir.to_owned()];
+            return vec![Part { path: dir.to_owned(), dir: None }];
         }
+        let id = (meta.dev(), meta.ino());
         // One more than allowed, to see that there are more.
         let all = fs::read_dir(dir)
             .and_then(|e| e.take(self.budget.saturating_add(1)).collect::<Result<Vec<_>, _>>());
@@ -1550,7 +1656,9 @@ impl Walk<'_> {
             }
             return Vec::new();
         }
-        let mut whole = !must_split;
+        // Below a protected name nothing is given, so nobody asks for the parts.
+        let given = self.denied == 0;
+        let mut whole = given && !must_split;
         let mut parts = Vec::new();
         for entry in entries {
             let path = entry.path();
@@ -1578,8 +1686,8 @@ impl Walk<'_> {
                 }
             } else if kind.is_dir() {
                 let sub = self.split(&path, false);
-                if sub.len() == 1 && sub[0] == path {
-                    parts.push(path);
+                if sub.len() == 1 && sub[0].path == path {
+                    parts.extend(sub);
                 } else {
                     whole = false;
                     parts.extend(sub);
@@ -1594,7 +1702,9 @@ impl Walk<'_> {
                         }
                     }
                 }
-                parts.push(path);
+                if given {
+                    parts.push(Part { path, dir: None });
+                }
             }
             // A symlink is not granted: what it points to is decided by its own target's rules.
         }
@@ -1603,8 +1713,9 @@ impl Walk<'_> {
             whole = false;
         }
         if whole {
-            vec![dir.to_owned()]
+            vec![Part { path: dir.to_owned(), dir: Some(id) }]
         } else {
+            self.withheld.insert(id);
             parts
         }
     }
@@ -1642,6 +1753,10 @@ mod tests {
         }
     }
 
+    fn scan(sb: &Sandbox, roots: &[PathBuf], budget: usize, check_links: bool) -> Scan {
+        scan_after(sb, roots, budget, check_links, GitPaths::default(), None)
+    }
+
     #[test]
     fn a_command_timeout_before_the_commit_is_a_result_and_the_other_stops_are_errors() {
         let dir = tempfile::tempdir().unwrap();
@@ -1664,25 +1779,6 @@ mod tests {
             assert!(e.message.contains("NOT applied"), "{e:?}");
         }
         assert!(!applied && !root.join("new").exists());
-    }
-
-    #[test]
-    fn cleanup_removes_what_it_found_before_it_reports_an_incomplete_search() {
-        if rustix::process::geteuid().is_root() {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        fs::create_dir_all(root.join("a/.git")).unwrap();
-        fs::create_dir_all(root.join("b")).unwrap();
-        fs::set_permissions(root.join("b"), fs::Permissions::from_mode(0o000)).unwrap();
-        let sb = Sandbox::new(&root, &allow(&["a", "b"])).unwrap();
-        let roots = vec![root.join("a"), root.join("b")];
-        let result = remove_names(&sb, &roots, &BTreeSet::new());
-        fs::set_permissions(root.join("b"), fs::Permissions::from_mode(0o755)).unwrap();
-        let why = result.unwrap_err();
-        assert!(!root.join("a/.git").exists(), "found, but left behind");
-        assert!(why.contains("handled before that"), "{why}");
     }
 
     #[test]
@@ -1828,6 +1924,307 @@ mod tests {
             found.grants,
             [root.join("deep/a/b/c/d/e/f/x"), root.join("vendor/lib/a.c"), root.join("vendor/other")]
         );
+    }
+
+    #[test]
+    fn a_directory_beyond_the_limits_of_the_search_makes_it_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let sb = Sandbox::new(&root, &allow(&["."])).unwrap();
+        let search = |sb: &Sandbox| scan(sb, sb.write_roots(), 1000, false);
+        let mut deepest = root.clone();
+        deepest.extend(std::iter::repeat_n("d", MAX_DEPTH));
+        fs::create_dir_all(&deepest).unwrap();
+        assert_eq!((search(&sb).incomplete, search(&sb).grants), (None, vec![root.join("d")]));
+        fs::create_dir(deepest.join("d")).unwrap();
+        let why = search(&sb).incomplete.unwrap();
+        assert!(why.starts_with("a directory is nested too deep to be searched: `d/d/d/"), "{why}");
+        assert!(why.len() < 350, "{why}");
+        // The levels count from the write root.
+        assert_eq!(search(&Sandbox::new(&root, &allow(&["d/d"])).unwrap()).incomplete, None);
+        fs::remove_dir_all(root.join("d")).unwrap();
+
+        let mut longest = root.clone();
+        while longest.as_os_str().len() <= MAX_PATH {
+            longest.push("n".repeat(50));
+        }
+        fs::create_dir_all(&longest).unwrap();
+        assert!(search(&sb).incomplete.unwrap().contains("nested too deep"));
+        fs::remove_dir(&longest).unwrap();
+        assert_eq!(search(&sb).incomplete, None);
+    }
+
+    /// ader closes what it can neither move nor rename. A later program could open that again.
+    #[test]
+    fn a_closed_protected_name_makes_the_search_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("a/b/.git")).unwrap();
+        fs::create_dir_all(root.join("c")).unwrap();
+        fs::write(root.join("c/HEAD"), "").unwrap();
+        std::os::unix::fs::symlink("nowhere", root.join("a/HEAD")).unwrap();
+        let sb = Sandbox::new(&root, &allow(&["."])).unwrap();
+        let why = || scan(&sb, sb.write_roots(), 1000, false).incomplete;
+        assert_eq!(why(), None);
+        for name in ["a/b/.git", "c/HEAD"] {
+            let set = |mode| fs::set_permissions(root.join(name), fs::Permissions::from_mode(mode)).unwrap();
+            set(0);
+            let closed = why().unwrap();
+            set(0o700);
+            assert!(closed.contains(name) && closed.contains(" is closed "), "{closed}");
+            assert_eq!(why(), None, "{name}");
+        }
+    }
+
+    /// Everything in `dir`, without following links.
+    fn everything(dir: &Path, all: &mut Vec<(PathBuf, u32)>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            all.push((entry.path(), entry.metadata().unwrap().mode()));
+            if entry.file_type().unwrap().is_dir() {
+                everything(&entry.path(), all);
+            }
+        }
+        all.sort();
+    }
+
+    /// The search after a program has to agree with the one before it, or it takes what is not the program's.
+    #[test]
+    fn only_what_is_new_where_the_program_could_write_is_taken_away() {
+        const NAMES: [&str; 12] =
+            ["a", "b", "c", "d", "cfg", ".git", ".GIT", "HEAD", ".ader", "ader.toml", "commondir", "gitdir"];
+        let (mut planted_somewhere, mut left_somewhere) = (0, 0);
+        for seed in 1..=150_u64 {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut below = |n: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % n as u64) as usize
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            // As before every program. With a file there, nothing can be moved away, only renamed.
+            let shelf = seed % 3 != 0;
+            match shelf {
+                true => fs::create_dir(root.join(".ader")).unwrap(),
+                false => fs::write(root.join(".ader"), "").unwrap(),
+            }
+            let mut dirs = vec![root.clone(), root.join("a"), root.join("b")];
+            dirs.iter().skip(1).for_each(|d| fs::create_dir(d).unwrap());
+            for _ in 0..40 {
+                let path = dirs[below(dirs.len())].join(NAMES[below(NAMES.len())]);
+                // It may be there already.
+                match below(10) {
+                    0..=5 if fs::create_dir(&path).is_ok() => dirs.push(path),
+                    6 => drop(std::os::unix::fs::symlink(&dirs[below(dirs.len())], &path)),
+                    _ => drop(fs::OpenOptions::new().write(true).create_new(true).open(&path)),
+                }
+            }
+            // One of the directories holds the user's settings, one is named as a place for hooks.
+            let hooks = dirs[below(dirs.len())].clone();
+            let settings = format!("[core]\n\thooksPath = {}\n", hooks.display());
+            let _ = fs::create_dir(root.join(".git"));
+            let _ = fs::write(root.join(".git/config"), settings);
+            let config = dirs[below(dirs.len())].join("ader.toml");
+            let write = [&["."] as &[&str], &["a", "b"], &["a", "."]][below(3)];
+            let mut sb = Sandbox::new(&root, &allow(write)).unwrap();
+            if config != root.join("ader.toml") && config.is_file() {
+                sb.protect_global_config(&config).unwrap();
+            }
+            let mut roots = write_roots(&sb);
+            let found = settled_scan(&sb, &mut roots, 10_000, true, GitPaths::default());
+            assert_eq!(found.incomplete, None, "{seed}");
+            let mut before = Vec::new();
+            everything(&root, &mut before);
+            let unchanged = |what: &str, planted: &Planted| {
+                let mut after = Vec::new();
+                everything(&root, &mut after);
+                assert_eq!(before, after, "{seed}, {what}: {planted:?}");
+            };
+            let can_write = |d: &Path| found.grants.iter().any(|g| d.starts_with(g));
+            let (writable, other): (Vec<_>, Vec<_>) = dirs.iter().partition(|d| can_write(d));
+            let given = Native { roots, dirs: found.dirs.into_keys().collect() };
+            // What was there before stays, although nobody wrote down what that was.
+            let clean = || remove_planted(&sb, &given, &root.join("nothing"));
+            let planted = clean();
+            assert_eq!((planted.count, &planted.incomplete), (0, &None), "{seed}: {planted:?}");
+            unchanged("nothing new", &planted);
+
+            // What a program can create, and what only somebody else can.
+            let mut new = [BTreeSet::new(), BTreeSet::new()];
+            let mut inside = 0;
+            for (i, (dirs, new)) in [writable, other].into_iter().zip(&mut new).enumerate() {
+                for _ in 0..if dirs.is_empty() { 0 } else { 5 } {
+                    let path = dirs[below(dirs.len())].join([".git", "HEAD", "ader.toml"][below(3)]);
+                    if fs::symlink_metadata(&path).is_err() && new.insert(path.clone()) {
+                        if below(2) == 0 {
+                            fs::create_dir_all(path.join("sub/HEAD")).unwrap();
+                            inside += usize::from(i == 0);
+                        } else {
+                            fs::write(&path, "x").unwrap();
+                        }
+                    }
+                }
+            }
+            let [new, theirs] = new;
+            planted_somewhere += new.len();
+            left_somewhere += theirs.len();
+            let planted = clean();
+            // What keeps its place is searched, too.
+            let count = new.len() + if shelf { 0 } else { inside };
+            assert_eq!((planted.count, &planted.incomplete), (count, &None), "{seed}: {planted:?}");
+            assert!(new.iter().all(|path| fs::symlink_metadata(path).is_err()), "{seed}: {planted:?}");
+            assert_eq!(planted.list.is_some(), shelf && count > 0, "{seed}: {planted:?}");
+            if !shelf {
+                assert_eq!(clean().count, 0, "{seed}: what is left hinders nobody");
+                let mut left = Vec::new();
+                everything(&root, &mut left);
+                let renamed =
+                    |path: &Path| path.file_name().unwrap().to_str().unwrap().starts_with("ader-removed-");
+                left.retain(|(path, _)| renamed(path));
+                assert_eq!(left.len(), count, "{seed}: {left:?}");
+                // The inner ones go with the outer ones.
+                left.iter()
+                    .for_each(|(path, _)| drop(fs::remove_file(path).or_else(|_| fs::remove_dir_all(path))));
+            }
+            if let Some(list) = &planted.list {
+                let list = fs::read_to_string(list).unwrap();
+                assert_eq!(
+                    list.lines().filter(|line| line.contains('\t')).count(),
+                    new.len(),
+                    "{seed}: {list}"
+                );
+                remove_tree(&root.join(".ader/removed")).unwrap();
+            }
+            for path in theirs {
+                assert!(path.exists(), "{seed}, {}: {planted:?}", path.display());
+                let _ = fs::remove_file(&path).or_else(|_| fs::remove_dir_all(&path));
+            }
+            unchanged("something new", &planted);
+        }
+        assert!(planted_somewhere > 100 && left_somewhere > 100, "{planted_somewhere}, {left_somewhere}");
+    }
+
+    #[test]
+    fn the_user_and_the_script_hear_of_what_was_planted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let sb = Sandbox::new(&root, &allow(&["."])).unwrap();
+        let names = |dir: &str, how: &str| -> Vec<_> {
+            (0..10).map(|i| (root.join(format!("{dir}/{i}/.git")), how.to_owned())).collect()
+        };
+        let say = |planted: Planted| {
+            let (notice, error) = report(&sb, planted).unwrap();
+            assert!(error.message.len() < 1500 && notice.len() < 1500, "{notice}\n{}", error.message);
+            (notice, error.message)
+        };
+        assert!(report(&sb, Planted::default()).is_none());
+
+        // What is still there comes first.
+        let (kept, removed) = (names("a", "could NOT be removed: busy"), names("b", "moved away"));
+        let list = Some(root.join(".ader/removed/now.txt"));
+        let doubts = vec!["It is open.".to_owned()];
+        let planted = Planted { kept, removed, count: 25, list, in_place: false, doubts, incomplete: None };
+        let (notice, error) = say(planted);
+        assert!(notice.ends_with(" It is open.") && !error.contains("open"), "{notice}");
+        for text in [&notice, &error] {
+            assert!(text.contains(": `a/0/.git` (could NOT be removed: busy), "), "{text}");
+            assert!(text.contains("`a/9/.git` (could NOT be removed: busy), and 15 more"), "{text}");
+        }
+        assert!(notice.contains("`.ader/removed/now.txt` says where to find what was moved"), "{notice}");
+        assert!(!notice.contains("rename it back"), "{notice}");
+        let (notice, _) = say(Planted { kept: names("a", "busy"), count: 10, ..Planted::default() });
+        assert!(!notice.contains("yours") && !notice.contains(".txt"), "{notice}");
+
+        let incomplete = Some("cannot search /root".to_owned());
+        let (notice, error) = say(Planted { incomplete: incomplete.clone(), ..Planted::default() });
+        assert!(notice.starts_with("ader cannot search the whole project"), "{notice}");
+        assert!(
+            notice.contains("(cannot search /root)") && error.contains("(cannot search /root)"),
+            "{error}"
+        );
+        let removed = names("b", "renamed to `ader-removed-git-1`");
+        let planted = |list, incomplete| {
+            let removed = removed.clone();
+            Planted { removed, count: 10, list, in_place: true, incomplete, ..Planted::default() }
+        };
+        let (notice, error) = say(planted(None, incomplete));
+        for text in [&notice, &error] {
+            assert!(text.contains("`b/9/.git` (renamed to `ader-removed-git-1`)"), "{text}");
+            assert!(text.contains("cannot search /root"), "{text}");
+        }
+        assert!(
+            !notice.contains(".txt") && notice.contains(" If one of them is yours, check it"),
+            "{notice}"
+        );
+        // Some could be moved, and then the disk was full.
+        let (notice, _) = say(planted(Some(root.join(".ader/removed/now.txt")), None));
+        assert!(
+            notice.contains("now.txt`") && notice.contains(" If one of the others is yours, check it"),
+            "{notice}"
+        );
+    }
+
+    /// A call whose program can write in `dir`.
+    fn native(root: &Path, dir: &fs::Metadata) -> Job {
+        let job_dir = root.join("job");
+        fs::create_dir(&job_dir).unwrap();
+        Job {
+            lock: File::create(job_dir.join("lock")).unwrap(),
+            dir: job_dir,
+            command: None,
+            plan: Plan::Native(Native {
+                roots: vec![root.to_owned()],
+                dirs: [(dir.dev(), dir.ino())].into(),
+            }),
+            handoff: None,
+            running: false,
+            applied: false,
+            sb: Sandbox::new(root, &allow(&["."])).unwrap(),
+            commits: Commits::Off,
+            notices: Arc::default(),
+        }
+    }
+
+    /// It goes at the end of the call at the latest.
+    #[test]
+    fn what_the_program_keeps_for_itself_goes_first_if_a_name_cannot_be_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        let mut job = native(&root, &fs::metadata(root.join("src")).unwrap());
+        let mut clean = |shelf: bool| {
+            fs::create_dir_all(root.join("src/.git")).unwrap();
+            fs::create_dir_all(job.scratch().join("cache")).unwrap();
+            if shelf {
+                fs::create_dir(root.join(".ader")).unwrap();
+            }
+            assert!(job.finish(true, Some(0), b"", &|| Ok(())).is_err());
+            assert!(!root.join("src/.git").exists());
+            job.scratch().exists()
+        };
+        assert_eq!([false, true].map(&mut clean), [false, true]);
+    }
+
+    /// Until then whatever is new is somebody else's.
+    #[test]
+    fn nothing_is_cleaned_up_after_a_program_that_was_never_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("src/.git")).unwrap();
+        let src = fs::metadata(root.join("src")).unwrap();
+        for started in [false, true] {
+            let mut job = native(&root, &src);
+            let notices = job.notices.clone();
+            if started {
+                job.command();
+            }
+            drop(job);
+            assert_eq!(root.join("src/.git").exists(), !started);
+            assert_eq!(notices.lock().unwrap().len(), usize::from(started));
+            assert!(!root.join("job").exists());
+        }
     }
 
     #[test]

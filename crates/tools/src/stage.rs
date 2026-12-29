@@ -39,6 +39,7 @@ use rustix::fs::{
 use rustix::io::Errno;
 
 use crate::gitconfig::{self, covers, first_below, GitPaths};
+use crate::leftovers::remove_tree;
 use crate::paths::Sandbox;
 use commit::Commit;
 use conflict::{which, Check, Dir, Place, Theirs};
@@ -1048,30 +1049,34 @@ fn apply_with(
     }
 }
 
-/// `remove_dir_all` that also takes directories whose mode forbids it.
-pub fn remove_tree(path: &Path) -> io::Result<()> {
-    fn open_up(path: &Path) {
-        if let Ok(meta) = fs::symlink_metadata(path) {
-            if meta.is_dir() {
-                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
-                if let Ok(entries) = fs::read_dir(path) {
-                    entries.flatten().for_each(|e| open_up(&e.path()));
-                }
-            }
-        }
-    }
-    open_up(path);
-    fs::remove_dir_all(path)
-}
-
 /// Short list of paths for a message, relative to the project.
 pub fn list(sb: &Sandbox, items: &[(PathBuf, String)]) -> String {
-    let mut text: Vec<String> =
-        items.iter().take(10).map(|(p, why)| format!("`{}` ({why})", sb.display(p).escape_debug())).collect();
-    if items.len() > 10 {
-        text.push(format!("and {} more", items.len() - 10));
+    list_first(sb, items, items.len())
+}
+
+/// The same for the first of `count` paths.
+pub fn list_first(sb: &Sandbox, items: &[(PathBuf, String)], count: usize) -> String {
+    let shown = |(path, why): &(PathBuf, String)| format!("`{}` ({why})", short(sb, path));
+    let mut text: Vec<String> = items.iter().take(10).map(shown).collect();
+    if count > text.len() {
+        text.push(format!("and {} more", count - text.len()));
     }
     text.join(", ")
+}
+
+/// `path` for a message, relative to the project and on one line.
+pub fn short(sb: &Sandbox, path: &Path) -> String {
+    without_middle(&sb.display(path).escape_debug().to_string())
+}
+
+/// A program can make a path of any length. For a message the beginning and the end of a long one are enough.
+pub fn without_middle(path: &str) -> String {
+    let count = path.chars().count();
+    if count <= 300 {
+        return path.to_owned();
+    }
+    let first: String = path.chars().take(200).collect();
+    first + "…" + &path.chars().skip(count - 50).collect::<String>()
 }
 
 #[cfg(test)]

@@ -7,6 +7,9 @@ use landlock::{
     Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, Scope, ABI,
 };
 
+use rustix::fs::{fstat, openat2, FileType, Mode, OFlags, ResolveFlags, CWD};
+use rustix::io::Errno;
+
 use crate::seccomp::UnixSockets;
 use crate::spec::Spec;
 use crate::{DEVICE_FILES, PROC_FILES, SYSTEM_READ};
@@ -70,12 +73,10 @@ pub fn restrict(spec: &Spec) -> Result<ABI, String> {
         .chain([own_proc])
         .collect();
     let scratch = spec.scratch.to_path();
-    let writes: Vec<PathBuf> = spec.write.iter().map(|p| p.to_path()).collect();
     let devices: Vec<&Path> = DEVICE_FILES.iter().map(Path::new).collect();
     let rules = reads
         .iter()
         .map(|p| (p.as_path(), read))
-        .chain(writes.iter().map(|p| (p.as_path(), write_only())))
         .chain([(scratch.as_path(), all)])
         .chain(devices.into_iter().map(|p| (p, file)));
     for (path, access) in rules {
@@ -86,6 +87,34 @@ pub fn restrict(spec: &Spec) -> Result<ABI, String> {
         if access.is_empty() {
             continue;
         }
+        ruleset = ruleset
+            .add_rule(PathBeneath::new(fd, access))
+            .map_err(|e| format!("Landlock rule for {}: {e}", path.display()))?;
+    }
+    for path in &spec.write {
+        let path = path.to_path();
+        // ader looked at it a moment ago. Meanwhile somebody, like a program of another ader, can have put a link there that
+        // leads out of the project, or a directory that holds a repository.
+        let replaced = || {
+            format!("`{}` was replaced while the program was being started. Run it again.", path.display())
+        };
+        let flags = OFlags::PATH | OFlags::CLOEXEC;
+        let fd = match openat2(CWD, &path, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS) {
+            Ok(fd) => fd,
+            Err(Errno::LOOP) => return Err(replaced()),
+            // It is gone.
+            Err(Errno::NOENT | Errno::NOTDIR) => continue,
+            // Without the right the program would fail for no reason that anybody could see.
+            Err(e) => return Err(format!("cannot open {}: {e}", path.display())),
+        };
+        let stat = fstat(&fd).map_err(|e| format!("cannot examine {}: {e}", path.display()))?;
+        #[allow(clippy::unnecessary_cast)]
+        let id = (stat.st_dev as u64, stat.st_ino as u64);
+        let access = match FileType::from_raw_mode(stat.st_mode) {
+            FileType::Directory if !spec.write_dirs.contains(&id) => return Err(replaced()),
+            FileType::Directory => write_only(),
+            _ => write_only() & file,
+        };
         ruleset = ruleset
             .add_rule(PathBeneath::new(fd, access))
             .map_err(|e| format!("Landlock rule for {}: {e}", path.display()))?;

@@ -192,6 +192,12 @@ fn filter_rules(own_network: bool, unix: UnixSockets) -> Result<Rules, String> {
         by_flag.push(rule(vec![condition(0, SeccompCmpArgLen::Qword, SeccompCmpOp::MaskedEq(flag), flag)?])?);
     }
     eperm.insert(libc::SYS_clone, by_flag);
+    // Every process may change the limits of all others of the same user, also of ader: with no more open files it could
+    // not search for what a program planted, and with no more time or bytes to write it would end before. Landlock does
+    // not forbid that. The first argument is the process (0: the caller itself), the third the new limit (null: only read).
+    let another = condition(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, 0)?;
+    let change = condition(2, SeccompCmpArgLen::Qword, SeccompCmpOp::Ne, 0)?;
+    eperm.insert(libc::SYS_prlimit64, vec![rule(vec![another, change])?]);
     Ok(eperm)
 }
 
@@ -301,6 +307,25 @@ mod tests {
         }
         // Calls the policy does not mention are not touched.
         assert_eq!(verdict(UnixSockets::Denied, libc::SYS_getpid, 0), ALLOW);
+    }
+
+    /// Otherwise a program could take ader the means to clean up after it, or end it.
+    #[test]
+    fn a_program_changes_only_its_own_limits() {
+        let eperm = 0x0005_0000 | u32::try_from(libc::EPERM).unwrap();
+        let bpf = program(filter_rules(false, UnixSockets::Allowed).unwrap(), libc::EPERM, true).unwrap();
+        let prlimit = |pid: u64, new: u64| {
+            let args = [pid, 7, new, 0x7fff_0000_1000, 0, 0];
+            run_with_args(&bpf, u32::try_from(libc::SYS_prlimit64).unwrap(), ARCH, args)
+        };
+        // Both halves of the pointer count.
+        for new in [0x1000, 0x7fff_0000_0000] {
+            assert_eq!(prlimit(0, new), ALLOW, "its own");
+            assert_eq!(prlimit(4711, new), eperm, "those of another process");
+            // The kernel looks only at the lower half of the number.
+            assert_eq!(prlimit(1 << 32, new), ALLOW);
+        }
+        assert_eq!(prlimit(4711, 0), ALLOW, "reading them");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! The job description the supervisor and the helper read from a file. A file, not argv: the
 //! grant lists can be long and argv has a size limit.
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -111,6 +112,9 @@ pub struct Spec {
     /// readable unless also listed in `read`. Protected paths are simply not listed.
     /// Bubblewrap backend: written to in place, but for what is in `read_only`. Only for ader's own programs.
     pub write: Vec<Os>,
+    /// Native backend: device and inode of the directories in `write`. No other one is given to the program.
+    #[serde(default)]
+    pub write_dirs: HashSet<(u64, u64)>,
     /// Bubblewrap backend: directories whose changes are staged.
     pub overlays: Vec<Overlay>,
     /// Bubblewrap backend: directories shown as a program left them.

@@ -152,6 +152,23 @@ impl Fixture {
     }
 }
 
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        delete_removed(self.root());
+    }
+}
+
+/// Deletes what ader took away and closed. A temporary directory cannot do that itself: it needs a permission for each
+/// directory, and an open file for each level.
+pub fn delete_removed(root: &Path) {
+    let removed = root.join(".ader/removed");
+    if removed.exists() {
+        for (program, how) in [("chmod", ["-R", "u+rwX"]), ("rm", ["-r", "-f"])] {
+            let _ = std::process::Command::new(program).args(how).arg(&removed).status();
+        }
+    }
+}
+
 pub fn host(dir: &Path, backend: SandboxBackend, tweak: impl FnOnce(&mut Config)) -> ToolHost {
     let mut config = Config::default();
     config.sandbox.backend = backend;
