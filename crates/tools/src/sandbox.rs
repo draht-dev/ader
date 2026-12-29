@@ -32,7 +32,7 @@ use rustix::fs::{flock, FlockOperation};
 use crate::bwrap_advice::BwrapAdvice;
 use crate::exec;
 use crate::git::{self, Halt};
-use crate::gitconfig::{self, GitPaths};
+use crate::gitconfig::{self, covers, first_below, GitPaths};
 use crate::leftovers::{remove_planted, remove_tree};
 use crate::net::Net as NetHosts;
 use crate::offline::no_retries;
@@ -632,7 +632,8 @@ impl SandboxRuntime {
                 // directory that cannot be had (a link, a file) is left to the scan, which protects it.
                 let _ = ader_hooks::state_dir(sb.root());
                 let found = settled_scan(sb, &mut roots, self.scan_entries, true, indexed);
-                if let Some(why) = found.incomplete {
+                let closed = || Some(gitconfig::how_to_open(sb, &sb.git.closed()?));
+                if let Some(why) = found.incomplete.or_else(closed) {
                     return Err(violation(
                         format!("exec is refused: the native sandbox cannot be used for this project ({why})"),
                         "The native sandbox grants write access per directory: it must find every protected path first, \
@@ -655,7 +656,7 @@ impl SandboxRuntime {
                 // This walk only adds read-only mounts. The batch is checked at apply even
                 // when the walk could not list every directory or ran out of entries.
                 let mut found = settled_scan(sb, &mut roots, 100_000, false, GitPaths::default());
-                if let Some(why) = found.git.incomplete {
+                if let Some(why) = &found.git.incomplete {
                     return Err(gitconfig::refused(why).into());
                 }
                 // Check these targets at apply, including ones that don't exist to bind yet.
@@ -837,8 +838,7 @@ fn protected_itself(sb: &Sandbox, path: &Path) -> bool {
     if sb.protected_inside(path) {
         return true;
     }
-    let git = gitconfig::collect_for(sb, path, &|name| env::var_os(name));
-    git.dirs.iter().any(|d| path.starts_with(d)) || git.files.iter().any(|f| path == f)
+    gitconfig::collect_for(sb, path, &|name| env::var_os(name)).hold(path)
 }
 
 /// The write roots a backend works with: those that are not protected themselves, without
@@ -880,8 +880,7 @@ fn settled_scan(
     let found = scan_after(sb, roots, budget, check_links, outside, None);
     let all = roots.clone();
     let overridden = |r: &PathBuf| {
-        all.iter().any(|outer| outer != r && r.starts_with(outer))
-            && found.independent.iter().any(|p| r.starts_with(p))
+        all.iter().any(|outer| outer != r && r.starts_with(outer)) && covers(&found.independent, r)
     };
     if !roots.iter().any(overridden) {
         return found;
@@ -906,8 +905,8 @@ pub struct Run<'a> {
 
 struct Staged {
     overlays: Vec<(PathBuf, PathBuf)>,
-    protected: Vec<PathBuf>,
-    crossed: Vec<PathBuf>,
+    protected: BTreeSet<PathBuf>,
+    crossed: BTreeSet<PathBuf>,
     before: stage::Before,
     git: Option<git::Staged>,
 }
@@ -1247,7 +1246,7 @@ fn finish_staged(
             // could redirect a sibling repository's hooks to files from the same batch.
             Ok(None)
                 if matches!(change.kind, stage::Kind::Symlink(_))
-                    && protected.iter().any(|p| p.starts_with(&change.path)) =>
+                    && first_below(protected, &change.path).is_some() =>
             {
                 refused.push((change.path.clone(), "would redirect a protected path".into()));
             }
@@ -1390,7 +1389,7 @@ pub struct Scan {
     pub protected: Vec<PathBuf>,
     /// What is protected on its own account (names, git, the global config file), not only because the
     /// global lookup walks through it. The git paths are all of them, also those outside the roots.
-    pub independent: Vec<PathBuf>,
+    pub independent: BTreeSet<PathBuf>,
     /// Entries that carry a protected name (not the directories around a `HEAD`).
     /// Everything git configuration names, also outside the roots; a rescan starts from it.
     pub git: GitPaths,
@@ -1440,30 +1439,12 @@ fn scan_after(
     let mut initial = gitconfig::collect_for(sb, &sb.root().join(".ader-scan"), &env);
     initial.extend(outside);
     if let Some(before) = before {
-        initial.dirs.extend(before.git.dirs.iter().cloned());
-        initial.files.extend(before.git.files.iter().cloned());
-        initial.crossed.extend(before.git.crossed.iter().cloned());
+        initial.extend(GitPaths { incomplete: None, ..before.git.clone() });
     }
     // What git says about a write root includes the repositories above it, between the project
     // root and the root itself (their hooks directories, included configs).
     for root in roots {
-        let above = gitconfig::collect_for(sb, &root.join(".ader-scan"), &env);
-        initial.incomplete = initial.incomplete.or(above.incomplete);
-        for d in above.dirs {
-            if !initial.dirs.contains(&d) {
-                initial.dirs.push(d);
-            }
-        }
-        for f in above.files {
-            if !initial.files.contains(&f) {
-                initial.files.push(f);
-            }
-        }
-        for d in above.crossed {
-            if !initial.crossed.contains(&d) {
-                initial.crossed.push(d);
-            }
-        }
+        initial.extend(gitconfig::collect_for(sb, &root.join(".ader-scan"), &env));
     }
     // A nested repository is only found when the walk reaches its `.git`; what was granted
     // before that (a sibling that its config names as hooks directory) is stale. So the walk is
@@ -1491,10 +1472,7 @@ fn scan_after(
         walk
     };
     let first = pass(initial.clone());
-    let grew = first.git.dirs.iter().any(|d| !initial.dirs.contains(d))
-        || first.git.files.iter().any(|f| !initial.files.contains(f))
-        || first.git.crossed.iter().any(|d| !initial.crossed.contains(d));
-    let Walk { git, mut out, links, withheld, .. } = if grew {
+    let Walk { git, mut out, links, withheld, .. } = if first.git != initial {
         let seen = first.out.names;
         let mut second = pass(first.git);
         // What the first walk found stays found, wherever the second one no longer looks.
@@ -1503,9 +1481,7 @@ fn scan_after(
     } else {
         first
     };
-    if let Some(why) = git.incomplete {
-        out.incomplete.get_or_insert_with(|| why.to_owned());
-    }
+    out.incomplete = out.incomplete.take().or_else(|| git.incomplete.clone());
     // A file with links that lie outside what was searched can be changed through them, and
     // Landlock cannot tell. Fail closed.
     for (path, nlink, seen) in links.into_iter().flat_map(HashMap::into_values) {
@@ -1550,8 +1526,6 @@ fn scan_after(
     if let Some(before) = before {
         out.independent.extend(before.independent.iter().cloned());
     }
-    out.independent.sort();
-    out.independent.dedup();
     if let Some(before) = before {
         out.names.extend(before.names.iter().cloned());
         out.protected.extend(before.protected.iter().cloned());
@@ -1613,17 +1587,6 @@ impl Walk<'_> {
         }
     }
 
-    fn inside_git(&self, path: &Path) -> bool {
-        self.git.dirs.iter().any(|d| path.starts_with(d)) || self.git.files.iter().any(|f| path == f)
-    }
-
-    fn holds_git(&self, dir: &Path) -> bool {
-        let below = |p: &PathBuf| p.starts_with(dir) && p != dir;
-        self.git.dirs.iter().any(below)
-            || self.git.files.iter().any(below)
-            || self.git.crossed.iter().any(below)
-    }
-
     /// What to grant for `dir`: only `dir` when nothing in it is protected.
     fn split(&mut self, dir: &Path, must_split: bool) -> Vec<Part> {
         if too_deep(self.root, dir) {
@@ -1638,7 +1601,7 @@ impl Walk<'_> {
         };
         // A write root that is itself a protected path (an empty hooks directory that another
         // root's repository names) is not granted. Below a root this is checked per entry.
-        if self.denied == 0 && self.inside_git(dir) {
+        if self.denied == 0 && self.git.hold(dir) {
             // Not granted, but searched for planted protected names like any protected path.
             self.denied += 1;
             let _ = self.split(dir, false);
@@ -1712,7 +1675,7 @@ impl Walk<'_> {
                 // The global config (its directory, or a link on the way to it): never granted, and
                 // not entered, so that nothing in it counts as a name of a hard-linked file.
                 whole = false;
-            } else if self.inside_git(&path) {
+            } else if self.git.hold(&path) {
                 whole = false;
                 // Not granted, but a program may plant a protected name in there too: the names
                 // are recorded (nothing of it is granted or counted).
@@ -1746,7 +1709,7 @@ impl Walk<'_> {
             // A symlink is not granted: what it points to is decided by its own target's rules.
         }
         // A grant of the directory would let a program remove or replace what the config needs below it.
-        if self.holds_git(dir) || self.sb.holds_config(dir) {
+        if self.git.any_below(dir) || self.sb.holds_config(dir) {
             whole = false;
         }
         if whole {
@@ -1806,7 +1769,8 @@ mod tests {
         let overlays = vec![(root.clone(), upper)];
         let mut applied = false;
         let before = stage::Before::now(&root, &job, &[], stage::Listed::default()).unwrap();
-        let plan = Staged { overlays, protected: vec![], crossed: vec![], before, git: None };
+        let plan =
+            Staged { overlays, protected: BTreeSet::new(), crossed: BTreeSet::new(), before, git: None };
         let mut finish = |stop| finish_staged(&sb, &plan, &job, true, &|| Err(stop), &mut applied);
         let outcome = finish(Stop::CommandTimeout).unwrap();
         assert!(outcome.timed_out && outcome.applied == 0, "{outcome:?}");
@@ -1930,6 +1894,18 @@ mod tests {
         let found = scan(&sb, sb.write_roots(), 1000, false);
         assert_eq!(found.grants, [root.join("README.md"), root.join("src"), root.join("target")]);
         assert!(found.incomplete.is_none());
+    }
+
+    #[test]
+    fn a_write_root_that_the_settings_protect_is_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for d in [".git", "tools/hooks/more", "tools/free"] {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        fs::write(root.join(".git/config"), "[core]\nhooksPath = tools/hooks\n").unwrap();
+        let sb = Sandbox::new(&root, &allow(&["tools/hooks", "tools/hooks/more", "tools/free"])).unwrap();
+        assert_eq!(write_roots(&sb), [root.join("tools/free")]);
     }
 
     #[test]

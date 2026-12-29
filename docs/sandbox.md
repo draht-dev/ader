@@ -565,7 +565,8 @@ configuration names (`gitconfig.rs`).
 ### Git configuration
 
 The first `fs.write`, `fs.remove`, `fs.rename` or sandboxed `exec` with write access searches
-for repositories once per task. The host searches the project and the resolved `allow.write`
+for repositories once per task, and again after a directory it could not look into has been
+opened. The host searches the project and the resolved `allow.write`
 roots breadth-first, then the remaining `allow.read` roots. It visits ignored directories
 and skips directory symlinks. Startup, reads and listings do no search. Cancellation or the
 script deadline stops an unfinished search. The next change starts it again.
@@ -585,21 +586,50 @@ The host also reads `commondir`, the common configuration and `config.worktree`.
 Each symbolic link on the way to a hooks directory or included file is itself protected.
 Other files in the link's target keep their normal permissions.
 
-A path can lead into a directory and out of it again, like `core.hooksPath = tools/sub/../hooks`.
-Such a directory keeps its place. It cannot be removed, moved or replaced, because a link in its
-place would send Git to other hooks. What is in it keeps its normal permissions. Under Landlock a
-program cannot create or remove entries beside it either.
+If `.git`, its `hooks` directory, a file in it or a configuration file is a symbolic link, what it leads to is
+protected. With `.git/hooks -> ../tools/hooks`, for example, nothing in `tools/hooks` can be changed, even while
+`core.hooksPath` names another directory. The global configuration is read through a link, too.
+
+Some directories only keep their place. They cannot be removed, moved or replaced, but what is in them keeps its
+normal permissions. Under Landlock a program cannot create or remove entries beside them either. There are two kinds:
+
+- A path can lead into a directory and out of it again, like `core.hooksPath = tools/sub/../hooks`. A link in the
+  place of `tools/sub` would send Git to other hooks.
+- A link in a hooks directory can lead to a directory. Git does not run that one, but it would run a file in its place.
+  What is in it is free, like everything else that a hook uses.
+
+A regular file can be in the way of hooks or settings, like `tools/file` with `core.hooksPath = tools/file/hooks`. Git
+finds nothing there until a directory takes the place of the file. So the file is protected, too.
 
 A rename can move a repository with its hooks and includes. If moving it would change which
-external paths its settings name, or if such a path leads through the old place, `fs.rename`
-refuses the move. A successful move updates the index.
+external paths its settings name or its hooks link to, or if such a path leads through the old place,
+`fs.rename` refuses the move. A successful move updates the index.
 
 The search stops after 1,000,000 entries. The host keeps the repositories found so far and
 reports the incomplete search once per task, naming the root where it stopped. A directory
-that cannot be listed is still checked for `.git` by name. Entries that disappear and
-configuration files that this user cannot open for lack of permission are skipped. A readable
+that cannot be listed is still checked for `.git` by name. Entries that disappear are skipped. A
 Git configuration file larger than 16 MiB, including an included file, causes a `Violation`
-(rule `sandbox`) before a write or the start of a program.
+(rule `sandbox`) before a write or the start of a program. So do a hooks directory that this user
+can enter but not list, and an unexpected error, for example of a network drive.
+
+Under Landlock a program can take the permissions of the user's own files away and give them back in its next
+call. So ader does not treat what it cannot open as missing:
+
+- **Closed to its owner, and part of a repository ader knows:** the `.git`, a configuration file, an included file, a
+  hooks directory or a directory on the way to one of them. Every write and every start of a program is refused (rule
+  `sandbox`). The message names what is closed. `chmod u+rwX` usually opens it. ader closes a `.git` itself if a
+  program made it and it cannot be moved ("Names that ader moved away"), so check it before Git runs there.
+- **Any other directory in the project or a write root that is closed to its owner:** there can be a repository in it.
+  ader names one of them after the search. `tools.fs` and bubblewrap go on, but hooks and includes elsewhere that such
+  a repository names are not protected. The native backend starts no program until they are all open. What has been
+  opened is searched before the next write or start of a program.
+- **A closed directory in a read root outside these:** skipped without a notice, because home directories are full of
+  them.
+- **Closed by somebody else:** skipped, because no program of this user can open it. If the path to hooks or settings
+  leads into such a directory, it keeps its place.
+
+With bubblewrap a program cannot hide a repository this way: changes that would close a directory with something
+protected in it to its owner are refused.
 
 Each sandboxed program also has its own write-root walk. Landlock omits protected paths
 from its grants and refuses an incomplete walk (limit 1,000,000 entries). Bubblewrap uses
@@ -635,8 +665,9 @@ Links themselves are checked at apply. Mounting a link read-only would also cove
    name anywhere in the path (also inside a replaced subtree), no touch of git-config-named
    paths, no symlinked parent. A symlink cannot take the place of a missing parent of a
    protected target either. Anything an existing directory loses by a removal, a replacement
-   by a file or link, or an opaque replacement is searched for protected entries first; a
-   directory that cannot be read counts as protected. Cancel and deadline are checked throughout.
+   by a file or link, or an opaque replacement is searched for protected entries first, and so is
+   a directory that a new mode would close to its owner; a directory that cannot be read counts as
+   protected. Cancel and deadline are checked throughout.
 4. **Two-phase apply** (`crates/tools/src/stage.rs`). *Prepare*: all new content is built in a
    private directory `.ader/tmp/apply-<id>/` of the project (or `<root>/.ader-apply-<id>` for a
    root outside it; roots that share a directory share one, created once), so on the project's
@@ -788,7 +819,8 @@ covers it minus the protected ones (`crates/tools/src/sandbox.rs`).
 * **Metadata operations are not mediated.** Landlock has no right for `chmod`, `chown` or
   `utime`: a program can change the mode or times of any file of the user that it can reach by
   path, including protected ones outside the write list. The native backend cannot protect
-  against that. A policy that needs it must use bubblewrap (`backend = "bwrap"`); there is no
+  against that. ader only makes sure that a program cannot hide [Git's settings](#git-configuration)
+  this way. A policy that needs more must use bubblewrap (`backend = "bwrap"`); there is no
   config switch that makes native refuse, because every project has such files.
 * **A program cannot create entries directly in a directory that holds a protected entry**,
   above all the project root: `touch new-file` in the root fails. When a program fails with a

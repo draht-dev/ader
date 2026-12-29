@@ -20,7 +20,7 @@ mod conflict;
 pub use conflict::{untouched, Before, Listed};
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, DirBuilder, File, FileTimes, FileType, OpenOptions};
@@ -38,7 +38,7 @@ use rustix::fs::{
 };
 use rustix::io::Errno;
 
-use crate::gitconfig::{self, GitPaths};
+use crate::gitconfig::{self, covers, first_below, GitPaths};
 use crate::leftovers::remove_tree;
 use crate::paths::Sandbox;
 use commit::Commit;
@@ -347,9 +347,9 @@ pub struct Policy<'a> {
     write_roots: &'a [PathBuf],
     /// What the scan before the call found protected, wherever it is: a hooks directory that a
     /// repository beside the change names is not among the git configs of the change's own ancestors.
-    protected: &'a [PathBuf],
-    /// The same for the directories that a Git path only leads through, see [`GitPaths::crossed`].
-    crossed: &'a [PathBuf],
+    protected: &'a BTreeSet<PathBuf>,
+    /// The same for the directories that only keep their place, see [`GitPaths::crossed`].
+    crossed: &'a BTreeSet<PathBuf>,
     git: RefCell<HashMap<PathBuf, Rc<GitPaths>>>,
     alive: &'a dyn Fn() -> Result<(), Stop>,
     steps: Cell<usize>,
@@ -359,21 +359,33 @@ impl<'a> Policy<'a> {
     pub fn new(
         sb: &'a Sandbox,
         write_roots: &'a [PathBuf],
-        protected: &'a [PathBuf],
-        crossed: &'a [PathBuf],
+        protected: &'a BTreeSet<PathBuf>,
+        crossed: &'a BTreeSet<PathBuf>,
         alive: &'a dyn Fn() -> Result<(), Stop>,
     ) -> Self {
         let git = RefCell::new(HashMap::new());
         Self { sb, write_roots, protected, crossed, git, alive, steps: Cell::new(0) }
     }
 
+    /// What the settings of the project's repository, and of each one between it and `path`, protect.
     fn git_paths(&self, path: &Path) -> Rc<GitPaths> {
-        let key = path.parent().unwrap_or(path).to_owned();
-        self.git
-            .borrow_mut()
-            .entry(key)
-            .or_insert_with(|| Rc::new(gitconfig::collect_for(self.sb, path, &|name| std::env::var_os(name))))
-            .clone()
+        let root = self.sb.root();
+        // A write root can lie elsewhere.
+        let dir = path.parent().filter(|dir| dir.starts_with(root)).unwrap_or(root);
+        if let Some(known) = self.git.borrow().get(dir) {
+            return known.clone();
+        }
+        let found = if dir == root {
+            Rc::new(gitconfig::collect_for(self.sb, path, &|name| std::env::var_os(name)))
+        } else {
+            let (mut found, own) = (self.git_paths(dir), gitconfig::repository(self.sb, dir));
+            if own != GitPaths::default() {
+                Rc::make_mut(&mut found).extend(own);
+            }
+            found
+        };
+        self.git.borrow_mut().insert(dir.to_owned(), found.clone());
+        found
     }
 
     fn tick(&self) -> Result<(), Stop> {
@@ -393,29 +405,35 @@ impl<'a> Policy<'a> {
             return Ok(Some("outside allow.write".into()));
         }
         if self.sb.protected_by_name(path)
-            || self.protected.iter().any(|p| path.starts_with(p))
-            || self.crossed.iter().any(|p| p.starts_with(path))
-            || self.git_paths(path).touches(path)
+            || covers(self.protected, path)
+            || self.crossed.contains(path)
+            || first_below(self.crossed, path).is_some()
         {
             return Ok(Some("protected".into()));
+        }
+        let git = self.git_paths(path);
+        if git.touches(path) {
+            return Ok(Some(git.incomplete.clone().unwrap_or_else(|| "protected".into())));
         }
         if change.inside {
             return Ok(None);
         }
         // Whatever the change removes of an existing directory goes with it: removal, a new
-        // opaque directory, a file or link in its place. Everything in it must be unprotected.
-        let live_dir = fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
-        let destroys = match change.kind {
-            Kind::Whiteout | Kind::File | Kind::Symlink(_) => true,
-            Kind::Dir => change.replaces,
-            Kind::Mode(_) => false,
-        };
-        if destroys && live_dir {
-            if let Some(inner) = self.protected.iter().find(|p| p.starts_with(path) && *p != path) {
-                return Ok(Some(format!("it would remove the protected {}", self.sb.display(inner))));
-            }
-            if let Some(inner) = self.protected_inside(path)? {
-                return Ok(Some(format!("it would remove the protected {}", self.sb.display(&inner))));
+        // opaque directory, a file or link in its place. And the next search would not find what
+        // is in one that its owner may no longer list or enter. Everything in it must be unprotected.
+        let live = fs::symlink_metadata(path).ok().filter(fs::Metadata::is_dir);
+        let verb = live.and_then(|live| match change.kind {
+            Kind::Whiteout | Kind::File | Kind::Symlink(_) => Some("remove"),
+            Kind::Dir => change.replaces.then_some("remove"),
+            Kind::Mode(mode) => (live.mode() & !mode & 0o500 != 0).then_some("hide"),
+        });
+        if let Some(verb) = verb {
+            let inner = match first_below(self.protected, path) {
+                Some(inner) => Some(inner.to_owned()),
+                None => self.protected_inside(path)?,
+            };
+            if let Some(inner) = inner {
+                return Ok(Some(format!("it would {verb} the protected {}", self.sb.display(&inner))));
             }
         }
         // The parents must be the project's own directories, not links that lead elsewhere.
@@ -1469,7 +1487,8 @@ mod tests {
         )
         .unwrap();
         let roots = vec![sb.root().to_owned()];
-        let policy = Policy::new(&sb, &roots, &[], &[], &alive);
+        let none = BTreeSet::new();
+        let policy = Policy::new(&sb, &roots, &none, &none, &alive);
         let found = collect(sb.root(), &p.upper, &alive).unwrap();
         // The collection sees a file where a directory is.
         let change = &found.changes[0];
@@ -1491,10 +1510,95 @@ mod tests {
         let roots = vec![sb.root().to_owned()];
         let found = collect(sb.root(), &p.upper, &alive).unwrap();
         let change = found.changes.iter().find(|c| c.path.ends_with("review.txt")).unwrap();
-        assert_eq!(Policy::new(&sb, &roots, &[], &[], &alive).refuse(change).unwrap(), None);
-        let protected = [sb.root().join("area/out")];
-        let why = Policy::new(&sb, &roots, &protected, &[], &alive).refuse(change).unwrap();
-        assert_eq!(why.as_deref(), Some("protected"));
+        let none = BTreeSet::new();
+        assert_eq!(Policy::new(&sb, &roots, &none, &none, &alive).refuse(change).unwrap(), None);
+        let protected = [sb.root().join("area/out")].into();
+        let policy = Policy::new(&sb, &roots, &protected, &none, &alive);
+        assert_eq!(policy.refuse(change).unwrap().as_deref(), Some("protected"));
+        let why = policy.refuse(&removal(sb.root().join("area"))).unwrap();
+        assert_eq!(why.as_deref(), Some("it would remove the protected area/out"));
+    }
+
+    /// The scan before the call finds them, too, but it can have stopped early, and somebody can have
+    /// made a repository since.
+    #[test]
+    fn the_settings_of_each_repository_above_a_change_are_read_again() {
+        let p = project();
+        let elsewhere = p.root.parent().unwrap().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        symlink(&elsewhere, p.root.join("out")).unwrap();
+        let include = elsewhere.join("settings").display().to_string();
+        let settings = format!("[core]\nhooksPath = area/hooks\n[include]\npath = {include}\n");
+        put(&p.root.join(".git/config"), &settings);
+        put(&p.root.join("area/sub/.git/config"), "[core]\nhooksPath = tools/hooks\n");
+        let write = vec![".".into(), "out".into()];
+        let allow = Allow { read: vec![".".into()], write, exec: vec![], net: vec![] };
+        let sb = Sandbox::new(&p.root, &allow).unwrap();
+        let none = BTreeSet::new();
+        let policy = Policy::new(&sb, sb.write_roots(), &none, &none, &alive);
+        for (path, protected) in [
+            (p.root.join("area/hooks/pre-commit"), true),
+            (p.root.join("area/free"), false),
+            (p.root.join("area/sub/tools/hooks/pre-commit"), true),
+            (p.root.join("area/sub/tools/free"), false),
+            (elsewhere.join("settings"), true),
+            (elsewhere.join("free"), false),
+        ] {
+            let why = policy.refuse(&removal(path.clone())).unwrap();
+            assert_eq!(why.as_deref(), protected.then_some("protected"), "{}", path.display());
+        }
+    }
+
+    /// Before the next call nobody would find it.
+    #[test]
+    fn a_directory_with_something_protected_in_it_stays_open_to_its_owner() {
+        let p = project();
+        put(&p.root.join("libs/theirs/.git"), "gitdir: ../../.git/modules/theirs\n");
+        for dir in ["build", "other"] {
+            fs::create_dir(p.root.join(dir)).unwrap();
+        }
+        // Nobody gets into this one as it is.
+        let shut = p.root.join("shut");
+        put(&shut.join("x"), "");
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o400)).unwrap();
+        let allow = Allow { read: vec![".".into()], write: vec![".".into()], exec: vec![], net: vec![] };
+        let sb = Sandbox::new(&p.root, &allow).unwrap();
+        // The walk before the call can have stopped too early to know the submodule. The hooks are not there yet.
+        let (protected, none) = ([p.root.join("build/hooks")].into(), BTreeSet::new());
+        let policy = Policy::new(&sb, sb.write_roots(), &protected, &none, &alive);
+        for (path, mode, hidden) in [
+            ("libs", 0o000, Some("libs/theirs/.git")),
+            ("libs", 0o600, Some("libs/theirs/.git")),
+            ("libs", 0o300, Some("libs/theirs/.git")),
+            ("libs", 0o500, None),
+            ("libs", 0o2775, None),
+            ("build", 0o600, Some("build/hooks")),
+            ("other", 0o600, None),
+            ("shut", 0o600, None),
+        ] {
+            let change = Change { kind: Kind::Mode(mode), ..removal(p.root.join(path)) };
+            let expected = hidden.map(|inner| format!("it would hide the protected {inner}"));
+            assert_eq!(policy.refuse(&change).unwrap(), expected, "{path} {mode:o}");
+        }
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// Nobody sees whether there is a repository in it. The program can have opened it in its own view.
+    #[test]
+    fn a_change_in_a_directory_that_is_closed_to_its_owner_is_refused_with_the_reason() {
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let p = project();
+        put(&p.root.join("closed/x"), "");
+        let allow = Allow { read: vec![".".into()], write: vec![".".into()], exec: vec![], net: vec![] };
+        let sb = Sandbox::new(&p.root, &allow).unwrap();
+        let none = BTreeSet::new();
+        let policy = Policy::new(&sb, sb.write_roots(), &none, &none, &alive);
+        fs::set_permissions(p.root.join("closed"), fs::Permissions::from_mode(0o600)).unwrap();
+        let why = policy.refuse(&removal(p.root.join("closed/x"))).unwrap();
+        fs::set_permissions(p.root.join("closed"), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(why.as_ref().is_some_and(|why| why.starts_with("closed is closed to its owner")), "{why:?}");
     }
 
     #[test]
@@ -1541,7 +1645,8 @@ mod tests {
         .unwrap();
         sb.protect_global_config(&p.root.join("settings/ader/ader.toml")).unwrap();
         let roots = vec![sb.root().join("settings")];
-        let policy = Policy::new(&sb, &roots, &[], &[], &alive);
+        let none = BTreeSet::new();
+        let policy = Policy::new(&sb, &roots, &none, &none, &alive);
         let found = collect(&roots[0], &p.upper.join("settings"), &alive).unwrap();
         let verdict = |name: &str| {
             let change = found.changes.iter().find(|c| c.path.ends_with(name)).expect(name);

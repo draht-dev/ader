@@ -9,6 +9,8 @@
 //! `commondir` of that git directory with the config files there; the user's global config
 //! (`$GIT_CONFIG_GLOBAL`, else `$XDG_CONFIG_HOME/git/config` or `~/.config/git/config`, and
 //! `~/.gitconfig`); `include.path` entries, one level deep, relative to the including file.
+//! Git follows a link in the place of any of these, of the `hooks` directory or of a hook in it,
+//! so what it leads to counts, too.
 //!
 //! Known limits, not covered: `includeIf` sections; the system config (`/etc/gitconfig`,
 //! `$GIT_CONFIG_SYSTEM`); includes inside an included file; `GIT_CONFIG_COUNT` and the other
@@ -16,9 +18,12 @@
 //! `core.hooksPath` values that use `~user`; multi-line values (a backslash at the end of a
 //! line).
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
+use std::ops::Bound;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use ader_hooks::{open_regular, Violation, ViolationKind};
@@ -32,18 +37,19 @@ pub(crate) const MAX_CONFIG_BYTES: u64 = 16 << 20;
 pub const SCAN_ENTRIES: usize = 1_000_000;
 
 /// What scripts must not change.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct GitPaths {
     /// Hooks directories and the directories that matter next to them: protected with
     /// everything below them.
-    pub dirs: Vec<PathBuf>,
+    pub dirs: BTreeSet<PathBuf>,
     /// Included files and each symbolic link on a lookup path (the link itself).
-    pub files: Vec<PathBuf>,
-    /// Directories that a lookup path enters and leaves again through `..`. What is in them is free, but
-    /// with something else in the place of one, the same path would lead elsewhere.
-    pub crossed: Vec<PathBuf>,
+    pub files: BTreeSet<PathBuf>,
+    /// Directories that keep their place, while what is in them is free. A lookup path enters such a
+    /// one and leaves it again through `..`, so with something else there it would lead elsewhere. Or a
+    /// link leads to it from where Git takes a file.
+    pub crossed: BTreeSet<PathBuf>,
     /// What stopped parsing. Partial results must never authorize a change.
-    pub incomplete: Option<&'static str>,
+    pub incomplete: Option<String>,
 }
 
 impl GitPaths {
@@ -51,23 +57,44 @@ impl GitPaths {
         self.dirs.extend(other.dirs);
         self.files.extend(other.files);
         self.crossed.extend(other.crossed);
-        self.incomplete = self.incomplete.or(other.incomplete);
+        self.incomplete = self.incomplete.take().or(other.incomplete);
     }
 
     /// Whether a write, removal or rename at `path` touches one of them: the path itself, what
     /// is below a directory, or a directory above (moving it away would free the name).
     pub fn touches(&self, path: &Path) -> bool {
-        let related = |p: &PathBuf| path.starts_with(p) || p.starts_with(path);
         self.incomplete.is_some()
-            || self.dirs.iter().any(related)
-            || self.files.iter().any(related)
-            || self.crossed.iter().any(|p| p.starts_with(path))
+            || covers(&self.dirs, path)
+            || covers(&self.files, path)
+            || self.crossed.contains(path)
+            || self.any_below(path)
+    }
+
+    /// Whether `path` is one of them, or in one of the directories.
+    pub fn hold(&self, path: &Path) -> bool {
+        covers(&self.dirs, path) || self.files.contains(path)
+    }
+
+    /// Whether one of them is below `dir`.
+    pub fn any_below(&self, dir: &Path) -> bool {
+        [&self.dirs, &self.files, &self.crossed].into_iter().any(|paths| first_below(paths, dir).is_some())
     }
 
     /// Whether nothing was found.
     pub fn is_empty(&self) -> bool {
         self.dirs.is_empty() && self.files.is_empty() && self.crossed.is_empty()
     }
+}
+
+/// Whether `path` is one of `paths` or below one.
+pub(crate) fn covers(paths: &BTreeSet<PathBuf>, path: &Path) -> bool {
+    path.ancestors().any(|above| paths.contains(above))
+}
+
+/// One of `paths` that is below `dir`. They are in the order of their components, so nothing comes between `dir` and those.
+pub(crate) fn first_below<'a>(paths: &'a BTreeSet<PathBuf>, dir: &Path) -> Option<&'a PathBuf> {
+    let mut after = paths.range::<Path, _>((Bound::Excluded(dir), Bound::Unbounded));
+    after.next().filter(|path| path.starts_with(dir))
 }
 
 /// Keep the owner of each set of paths for fs.rename. An ancestor of a repository can move
@@ -98,6 +125,56 @@ pub(crate) fn refused(why: &str) -> Violation {
         message: format!("cannot finish searching for Git repositories ({why})"),
         hint: "Check directory permissions and the size of the project and allowed roots.".into(),
     }
+}
+
+/// What a program can have closed, if `e` says that this user may not use `path`: Landlock does not keep it from
+/// changing the mode of what belongs to them. Git cannot use it now, but the program can open it again.
+pub(crate) fn closed_to_owner(e: &io::Error, path: &Path) -> Option<PathBuf> {
+    // The error for a mode. macOS has another one (`EPERM`) for what its privacy settings keep from ader.
+    let denied = |e: &io::Error| e.raw_os_error() == Some(rustix::io::Errno::ACCESS.raw_os_error());
+    if !denied(e) {
+        return None;
+    }
+    for at in path.ancestors() {
+        match fs::symlink_metadata(at) {
+            Ok(meta) => return (meta.uid() == rustix::process::geteuid().as_raw()).then(|| at.to_owned()),
+            // Nothing can be looked at below a closed directory.
+            Err(e) if denied(&e) => {}
+            // Somebody has removed it in the meantime.
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+pub(crate) fn how_to_open(sb: &Sandbox, path: &Path) -> String {
+    let path = sb.display(path);
+    format!("{path} is closed to its owner: check it before Git runs there, `chmod u+rwX` opens it")
+}
+
+/// Whether its owner still cannot look at what is in `dir` or list it.
+pub(crate) fn is_closed(dir: &Path) -> bool {
+    let closed = |looked: io::Result<()>| looked.is_err_and(|e| closed_to_owner(&e, dir).is_some());
+    closed(fs::symlink_metadata(dir.join(".git")).map(drop))
+        || closed(fs::read_dir(dir).and_then(|mut entries| entries.try_for_each(|entry| entry.map(drop))))
+}
+
+/// Why nobody knows what Git finds at `path`, where ader got `e`. Nothing if Git finds nothing there either: the file
+/// is missing, another one is in its way, somebody else has closed it, or links lead in a circle.
+fn doubt(sb: &Sandbox, e: &io::Error, path: &Path) -> Option<String> {
+    // `Other` comes from the lookup of links. The standard library does not use it.
+    use io::ErrorKind::{NotADirectory, NotFound, Other, PermissionDenied};
+    if let Some(closed) = closed_to_owner(e, path) {
+        return Some(how_to_open(sb, &closed));
+    }
+    let nothing = matches!(e.kind(), NotFound | NotADirectory | PermissionDenied | Other);
+    (!nothing).then(|| format!("cannot examine {}", sb.display(path)))
+}
+
+/// Whether there is a `.git` in `dir`, or nobody knows.
+fn has_git(sb: &Sandbox, dir: &Path) -> bool {
+    let dot_git = dir.join(".git");
+    fs::symlink_metadata(&dot_git).map_or_else(|e| doubt(sb, &e, &dot_git).is_some(), |_| true)
 }
 
 /// Read the known repositories and also check the ancestors of the actual targets. A user
@@ -141,7 +218,7 @@ pub fn indexed(
                     .into(),
             });
         }
-        if let Some(why) = paths.incomplete {
+        if let Some(why) = &paths.incomplete {
             return Err(refused(why));
         }
         if !paths.is_empty() {
@@ -159,11 +236,13 @@ fn global_settings(sb: &Sandbox, env: &dyn Fn(&str) -> Option<OsString>) -> Sett
     global
 }
 
-/// One repository found during the sandbox's own walk, possibly outside the project root.
-pub fn repository(sb: &Sandbox, repo: &Path) -> GitPaths {
+/// The repository in one directory, if there is one, possibly outside the project root.
+pub fn repository(sb: &Sandbox, dir: &Path) -> GitPaths {
     let env = |name: &str| std::env::var_os(name);
     let mut found = GitPaths::default();
-    repo_paths(sb, repo, &global_settings(sb, &env), &env, &mut found, None);
+    if has_git(sb, dir) {
+        repo_paths(sb, dir, &global_settings(sb, &env), &env, &mut found, None);
+    }
     found
 }
 
@@ -191,9 +270,9 @@ struct Settings<'a> {
     moved: Option<Relocation<'a>>,
     changed_external: bool,
     hooks: Vec<String>,
-    files: Vec<PathBuf>,
-    crossed: Vec<PathBuf>,
-    incomplete: Option<&'static str>,
+    files: BTreeSet<PathBuf>,
+    crossed: BTreeSet<PathBuf>,
+    incomplete: Option<String>,
 }
 
 /// A symlink in an allowlist can resolve to a write root outside the project. Its hooks may
@@ -216,19 +295,18 @@ fn repo_paths(
     let dot_git = repo.join(".git");
     let mut local = Settings { moved, ..Settings::default() };
     let git_dir = match fs::metadata(&dot_git) {
-        Ok(meta) if meta.is_dir() => Some(dot_git),
-        Ok(meta) if meta.is_file() => local
-            .read_text(&dot_git)
+        Ok(meta) if meta.is_dir() => local.lookup(sb, repo, Path::new(".git")),
+        Err(_) if repo != sb.root() && !has_git(sb, repo) => return false,
+        // Also a link that leads nowhere yet.
+        _ => local
+            .read_text(sb, &dot_git)
             .as_deref()
             .and_then(gitdir_line)
             .and_then(|line| local.resolve(sb, repo, &line, env)),
-        Ok(_) => None,
-        Err(_) if repo == sb.root() => None,
-        Err(_) => return false,
     };
     if let Some(dir) = git_dir {
         let common = local
-            .read_text(&dir.join("commondir"))
+            .read_text(sb, &dir.join("commondir"))
             .and_then(|text| text.lines().next().map(|l| l.trim().to_owned()))
             .filter(|line| !line.is_empty())
             .and_then(|line| local.resolve(sb, &dir, &line, env))
@@ -239,24 +317,34 @@ fn repo_paths(
         for config in [dir.join("config"), dir.join("config.worktree")] {
             scan_config(sb, &config, env, &mut local);
         }
+        if let Some(hooks) = local.lookup(sb, &common, Path::new("hooks")) {
+            local.follow_hooks(sb, &hooks);
+            // Without a link it is protected with the directory it is in.
+            if !hooks.starts_with(&common) && relevant(sb, &hooks) {
+                found.dirs.insert(hooks);
+            }
+        }
         if common != dir && relevant(sb, &common) {
-            found.dirs.push(common);
+            found.dirs.insert(common);
         }
         if relevant(sb, &dir) {
-            found.dirs.push(dir);
+            found.dirs.insert(dir);
         }
     }
-    found.incomplete = found.incomplete.or(global.incomplete).or(local.incomplete);
     let hooks = std::mem::take(&mut local.hooks);
     for value in hooks.iter().chain(&global.hooks) {
         let Some(dir) = local.resolve(sb, repo, value, env) else { continue };
         // husky keeps the hooks in `_` as stubs that run the scripts one level up.
         let parent = dir.parent().filter(|p| dir.file_name().is_some_and(|n| n == "_") && *p != repo);
+        for dir in std::iter::once(dir.as_path()).chain(parent) {
+            local.follow_hooks(sb, dir);
+        }
         found.dirs.extend(parent.filter(|p| relevant(sb, p)).map(Path::to_path_buf));
         if relevant(sb, &dir) {
-            found.dirs.push(dir);
+            found.dirs.insert(dir);
         }
     }
+    found.incomplete = found.incomplete.take().or_else(|| global.incomplete.clone()).or(local.incomplete);
     found.files.extend(local.files);
     // Nothing can take the place of one that holds the repository, because of the `.git` in it, or of one
     // that is in a `.git` itself.
@@ -268,17 +356,15 @@ fn repo_paths(
 /// Reads one config file: its hooks path, and the files it includes (one level deep: their own
 /// includes are not followed) with their hooks paths.
 fn scan_config(sb: &Sandbox, config: &Path, env: &dyn Fn(&str) -> Option<OsString>, out: &mut Settings) {
-    let Some(text) = out.read_text(config) else { return };
+    let Some(text) = out.read_text(sb, config) else { return };
     out.hooks.extend(hooks_path_setting(&text));
     let base = config.parent().unwrap_or(sb.root());
     for include in include_paths(&text) {
         let Some(target) = out.resolve(sb, base, &include, env) else { continue };
-        if let Some(text) = out.read_text(&target) {
+        if let Some(text) = out.read_text(sb, &target) {
             out.hooks.extend(hooks_path_setting(&text));
         }
-        if relevant(sb, &target) {
-            out.files.push(target);
-        }
+        out.keep(sb, target);
     }
 }
 
@@ -294,8 +380,7 @@ pub(crate) fn global_configs(env: &dyn Fn(&str) -> Option<OsString>) -> Vec<Path
 }
 
 impl Settings<'_> {
-    /// Compare the same setting at both locations before filtering to writable paths. Relative
-    /// links within a moved tree travel too. A target that travels inside the tree is safe.
+    /// Where the value of a setting leads.
     fn resolve(
         &mut self,
         sb: &Sandbox,
@@ -307,14 +392,22 @@ impl Settings<'_> {
             Some(rest) => PathBuf::from(env("HOME").filter(|h| !h.is_empty())?).join(rest),
             None => PathBuf::from(value),
         };
-        let mut links = Vec::new();
-        let path = sb.root().join(base).join(&expanded);
-        let target = git_lookup(&path, None, &mut links, &mut self.crossed).ok();
+        self.lookup(sb, base, &expanded)
+    }
+
+    /// Where `path`, seen from `base`, leads. The links on the way are protected.
+    /// Compare the same path at both locations before filtering to writable paths. Relative
+    /// links within a moved tree travel too. A target that travels inside the tree is safe.
+    fn lookup(&mut self, sb: &Sandbox, base: &Path, path: &Path) -> Option<PathBuf> {
+        let (mut links, mut crossed) = (Vec::new(), Vec::new());
+        let before = sb.root().join(base).join(path);
+        let target = self.end(sb, git_lookup(&before, None, &mut links, &mut crossed));
+        self.crossed.extend(crossed);
         self.files.extend(links.into_iter().filter(|p| relevant(sb, p)));
         if let Some(m) = self.moved {
-            let after = m.destination(base).join(&expanded);
+            let after = m.destination(base).join(path);
             let mut crossed = Vec::new();
-            let after = git_lookup(&after, Some(m), &mut Vec::new(), &mut crossed).ok();
+            let after = self.end(sb, git_lookup(&after, Some(m), &mut Vec::new(), &mut crossed));
             // Even an unchanged absolute name can become external if it stays behind.
             let old_external = target.as_ref().filter(|p| !p.starts_with(m.from));
             let new_external = after.as_ref().filter(|p| !p.starts_with(m.to));
@@ -325,9 +418,61 @@ impl Settings<'_> {
         target
     }
 
-    /// Missing and non-regular files (including FIFOs and final symlinks) are skipped as before.
+    /// Where a lookup ends. With a file in the way, or a directory that somebody else has closed, Git gets no further.
+    /// But a program could remove the file or move the directory away, and put a directory of its own there.
+    fn end(&mut self, sb: &Sandbox, lookup: Result<PathBuf, (PathBuf, io::Error)>) -> Option<PathBuf> {
+        let stopped = |(entry, e): (PathBuf, io::Error)| {
+            self.failed(sb, &e, &entry);
+            // Links in a circle lead nowhere, and each of them is protected.
+            (e.kind() != io::ErrorKind::Other).then_some(entry)
+        };
+        lookup.map_or_else(stopped, Some)
+    }
+
+    /// Protects what the links in a hooks directory lead to, whatever their names are: the `pre-commit`
+    /// tool, for one, runs a `pre-commit.legacy`.
+    fn follow_hooks(&mut self, sb: &Sandbox, dir: &Path) {
+        let entries = fs::read_dir(dir).and_then(|entries| entries.collect::<io::Result<Vec<_>>>());
+        if let Err(e) = &entries {
+            // Git finds a hook by its name. For that it only has to get into the directory.
+            if fs::metadata(dir.join(".")).is_ok() {
+                self.incomplete = Some(format!("cannot list the Git hooks directory {}", sb.display(dir)));
+            }
+            self.failed(sb, e, dir);
+        }
+        for entry in entries.into_iter().flatten() {
+            if !entry.file_type().is_ok_and(|kind| !kind.is_symlink()) {
+                if let Some(target) = self.lookup(sb, dir, Path::new(&entry.file_name())) {
+                    self.keep(sb, target);
+                }
+            }
+        }
+    }
+
+    fn failed(&mut self, sb: &Sandbox, e: &io::Error, path: &Path) {
+        if let Some(why) = doubt(sb, e, path) {
+            self.incomplete = Some(why);
+        }
+    }
+
+    /// Protects what a link or a setting leads to where Git takes a file. A directory does nothing there,
+    /// so what is in it stays free. It only keeps its place, because Git would take a file that is there.
+    fn keep(&mut self, sb: &Sandbox, target: PathBuf) {
+        if relevant(sb, &target) {
+            let paths = if target.is_dir() { &mut self.crossed } else { &mut self.files };
+            paths.insert(target);
+        }
+    }
+
+    /// The text of the file that Git finds at `path`, which is protected if a link leads there.
+    /// Missing and non-regular files (including FIFOs) are skipped.
     /// Refuse a partial read instead of treating it as the entire configuration.
-    fn read_text(&mut self, path: &Path) -> Option<String> {
+    fn read_text(&mut self, sb: &Sandbox, path: &Path) -> Option<String> {
+        let target = self.lookup(sb, path.parent()?, Path::new(path.file_name()?))?;
+        if target != path {
+            self.keep(sb, target.clone());
+        }
+        let path = &target;
         let file = match open_regular(OpenOptions::new().read(true), path) {
             Ok(file) => file,
             Err(e)
@@ -336,21 +481,23 @@ impl Settings<'_> {
                     io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::PermissionDenied
                 ) =>
             {
-                return None
+                self.failed(sb, &e, path);
+                return None;
             }
             Err(_) if fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) => return None,
             Err(_) => {
-                self.incomplete = Some("cannot open a Git configuration file");
+                self.incomplete =
+                    Some(format!("cannot open the Git configuration file {}", sb.display(path)));
                 return None;
             }
         };
         let mut bytes = Vec::new();
         if file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes).is_err() {
-            self.incomplete = Some("cannot read a Git configuration file");
+            self.incomplete = Some(format!("cannot read the Git configuration file {}", sb.display(path)));
             return None;
         }
         if bytes.len() as u64 > MAX_CONFIG_BYTES {
-            self.incomplete = Some("Git configuration file exceeds 16 MiB");
+            self.incomplete = Some(format!("the Git configuration file {} exceeds 16 MiB", sb.display(path)));
             return None;
         }
         Some(String::from_utf8_lossy(&bytes).into_owned())
@@ -504,6 +651,246 @@ mod tests {
                 );
                 assert!(!found.touches(&root.join(path).join("file")), "{setting}, in {path}: {found:?}");
             }
+        }
+    }
+
+    /// Git follows links wherever it reads or runs something.
+    #[test]
+    fn what_a_link_in_the_folder_of_a_repository_leads_to_is_protected() {
+        use std::os::unix::fs::symlink;
+        let check = |links: &[(&str, &str)], kept: &[&str]| {
+            let dir = tempfile::tempdir().unwrap();
+            let sb = sandbox(dir.path());
+            let root = sb.root();
+            for folder in
+                [".git/hooks", ".husky/_", "tools/hooks", "tools/named", "tools/data", "real", "src"]
+            {
+                fs::create_dir_all(root.join(folder)).unwrap();
+            }
+            fs::write(root.join("tools/check"), "").unwrap();
+            fs::write(root.join("tools/settings"), "[core]\n hooksPath = tools/named\n").unwrap();
+            fs::write(root.join("tools/husky"), "[core]\n hooksPath = .husky/_\n").unwrap();
+            fs::write(root.join("tools/include"), "[include]\n path = ../tools/data\n").unwrap();
+            for (at, to) in links {
+                let _ = fs::remove_dir_all(root.join(at));
+                symlink(to, root.join(at)).unwrap();
+            }
+            let found = collect_for(&sb, &root.join("src/file"), &no_env);
+            let all = [
+                "tools/hooks/pre-commit",
+                "tools/check",
+                "tools/missing",
+                "tools/settings",
+                "tools/named/pre-commit",
+                "tools/data",
+                "tools/data/x",
+                "tools/way",
+                "real/config",
+                "real/refs/heads/main",
+                "src/file",
+            ];
+            let touched: Vec<&str> = all.into_iter().filter(|path| found.touches(&root.join(path))).collect();
+            assert_eq!(touched, kept, "{links:?}");
+        };
+        check(&[], &[]);
+        check(&[(".git", "real")], &["real/config", "real/refs/heads/main"]);
+        check(&[(".git", "tools/missing")], &["tools/missing"]);
+        check(&[("src/.git", "../tools/missing")], &["tools/missing"]);
+        check(&[(".git/config", "../tools/settings")], &["tools/settings", "tools/named/pre-commit"]);
+        check(
+            &[(".git/config", "../tools/settings"), ("tools/named/pre-commit", "../check")],
+            &["tools/check", "tools/settings", "tools/named/pre-commit"],
+        );
+        check(&[(".git/hooks", "../tools/hooks")], &["tools/hooks/pre-commit"]);
+        check(
+            &[(".git/hooks", "../tools/way"), ("tools/way", "hooks")],
+            &["tools/hooks/pre-commit", "tools/way"],
+        );
+        check(&[(".git/hooks/pre-commit", "../../tools/check")], &["tools/check"]);
+        check(&[(".git/hooks/pre-push", "../../tools/missing")], &["tools/missing"]);
+        // The `pre-commit` tool keeps the hook that was there before under this name and runs it.
+        check(&[(".git/hooks/pre-commit.legacy", "../../tools/check")], &["tools/check"]);
+        // Git would take a file in the place of a directory. What is in it is free.
+        check(&[(".git/hooks/data", "../../tools/data")], &["tools/data"]);
+        check(&[(".git/config", "../tools/data")], &["tools/data"]);
+        check(&[(".git/config", "../tools/include")], &["tools/data"]);
+        // husky's own scripts are one level up.
+        check(
+            &[(".git/config", "../tools/husky"), (".husky/pre-commit", "../tools/check")],
+            &["tools/check"],
+        );
+    }
+
+    /// Git finds nothing behind a file. But a program can remove the file and make a directory in its place.
+    #[test]
+    fn what_a_file_is_in_the_way_of_is_protected() {
+        let check = |at: &str, put: &dyn Fn(&Path)| {
+            let dir = tempfile::tempdir().unwrap();
+            let sb = sandbox(dir.path());
+            let root = sb.root();
+            for folder in [".git/hooks", "tools"] {
+                fs::create_dir_all(root.join(folder)).unwrap();
+            }
+            fs::write(root.join("tools/file"), "").unwrap();
+            let _ = fs::remove_dir_all(root.join(at));
+            put(&root.join(at));
+            let found = collect_for(&sb, &root.join("src/file"), &no_env);
+            assert_eq!(found.incomplete, None, "{at}");
+            for (path, protected) in [("tools/file/a", true), ("tools/file", true), ("tools/free", false)] {
+                assert_eq!(found.touches(&root.join(path)), protected, "{at}, {path}: {found:?}");
+            }
+        };
+        for (at, to) in [
+            (".git", "tools/file/a/b"),
+            (".git/config", "../tools/file/a/b"),
+            (".git/hooks", "../tools/file/a/b"),
+            (".git/hooks/pre-commit", "../../tools/file/a/b"),
+        ] {
+            check(at, &|at| std::os::unix::fs::symlink(to, at).unwrap());
+        }
+        for (at, text) in [
+            (".git", "gitdir: tools/file/a/b\n"),
+            (".git/commondir", "../tools/file/a/b\n"),
+            (".git/config", "[core]\n hooksPath = tools/file/a/b\n"),
+            (".git/config", "[include]\n path = ../tools/file/a/b\n"),
+        ] {
+            check(at, &|at| fs::write(at, text).unwrap());
+        }
+    }
+
+    /// Git cannot use it either. But Landlock does not keep a program from closing it, planting a hook in the
+    /// next call and opening it again.
+    #[test]
+    fn what_is_closed_to_its_owner_stops_the_search() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let sb = sandbox(dir.path());
+        let root = sb.root();
+        for folder in [".git/hooks", "tools/hooks", "closed", "src/.git", "home"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        let settings = "[core]\n hooksPath = tools/hooks\n[include]\n path = ../more\n";
+        for (file, text) in
+            [(".git/config", settings), ("more", ""), ("src/.git/config", ""), ("home/.gitconfig", "")]
+        {
+            fs::write(root.join(file), text).unwrap();
+        }
+        let env = |name: &str| (name == "HOME").then(|| root.join("home").into());
+        symlink("../../closed/check", root.join(".git/hooks/pre-commit")).unwrap();
+        let why = || collect_for(&sb, &root.join("src/file"), &env).incomplete;
+        assert_eq!(why(), None);
+        for (path, mode) in [
+            (".git", 0o000),
+            // Its names can be read, but nobody gets into it.
+            (".git", 0o600),
+            (".git/config", 0o200),
+            ("more", 0o000),
+            (".git/hooks", 0o000),
+            // Git finds a hook by its name, so it need not list them.
+            (".git/hooks", 0o300),
+            (".git/hooks", 0o600),
+            ("tools", 0o000),
+            ("tools/hooks", 0o000),
+            ("tools/hooks", 0o300),
+            ("closed", 0o600),
+            ("src", 0o600),
+            ("src/.git", 0o000),
+            ("src/.git/config", 0o000),
+            ("home", 0o600),
+            ("home/.gitconfig", 0o000),
+        ] {
+            let at = root.join(path);
+            let before = fs::metadata(&at).unwrap().permissions();
+            fs::set_permissions(&at, fs::Permissions::from_mode(mode)).unwrap();
+            let why = why();
+            fs::set_permissions(&at, before).unwrap();
+            let expected = format!(
+                "{path} is closed to its owner: check it before Git runs there, `chmod u+rwX` opens it"
+            );
+            assert_eq!(why, Some(expected), "{path} {mode:o}");
+        }
+    }
+
+    #[test]
+    fn only_what_is_there_and_lacks_a_mode_is_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path();
+        let (denied, elsewhere) = (rustix::io::Errno::ACCESS.into(), rustix::io::Errno::PERM.into());
+        assert_eq!(closed_to_owner(&denied, here), Some(here.to_owned()));
+        // Somebody has cleaned up in the meantime. The directory it was in is open.
+        assert_eq!(closed_to_owner(&denied, &here.join("gone")), None);
+        // The privacy settings of macOS, for one. No program can bring it about.
+        assert_eq!(closed_to_owner(&elsewhere, here), None);
+    }
+
+    /// No program can open it, because it belongs to root. But one can move it away if it is in a write root.
+    #[test]
+    fn what_somebody_else_has_closed_is_passed_over_and_keeps_its_place() {
+        let denied = |e: io::Error| e.kind() == io::ErrorKind::PermissionDenied;
+        if !fs::File::open("/etc/shadow").is_err_and(denied) || !fs::metadata("/root/x").is_err_and(denied) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/root", dir.path().join("out")).unwrap();
+        let mut allow = Config::default().allow;
+        allow.write.push("out".into());
+        let sb = Sandbox::new(dir.path(), &allow).unwrap();
+        fs::create_dir_all(sb.root().join(".git/hooks")).unwrap();
+        let settings = "[core]\n hooksPath = /root/hooks\n[include]\n path = /etc/shadow\n";
+        fs::write(sb.root().join(".git/config"), settings).unwrap();
+        std::os::unix::fs::symlink("/root/check", sb.root().join(".git/hooks/pre-commit")).unwrap();
+        let found = collect_for(&sb, &sb.root().join("src/file"), &no_env);
+        assert_eq!(found.incomplete, None);
+        assert!(found.touches(Path::new("/root/hooks/x")) && found.touches(Path::new("/root/check")));
+        assert!(!found.touches(Path::new("/root/free")));
+        // A repository that nobody can use has no hooks, not even those that the global configuration names.
+        assert!(!has_git(&sb, Path::new("/root")));
+    }
+
+    /// A disk or a network drive can fail. Here a name is too long, which is easier to get.
+    #[test]
+    fn after_an_unexpected_error_nobody_knows_where_the_hooks_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let sb = sandbox(dir.path());
+        let long = "x".repeat(300);
+        fs::create_dir_all(sb.root().join(".git/hooks")).unwrap();
+        let why = |settings: &str| {
+            fs::write(sb.root().join(".git/config"), settings).unwrap();
+            collect_for(&sb, &sb.root().join("src/file"), &no_env).incomplete
+        };
+        for (settings, reason) in [
+            (format!("[core]\n hooksPath = {long}\n"), "cannot examine"),
+            (format!("[include]\n path = ../{long}\n"), "cannot open the Git configuration file"),
+        ] {
+            assert_eq!(why(&settings), Some(format!("{reason} {long}")), "{settings}");
+        }
+        assert!(repository(&sb, &sb.root().join(&long)).incomplete.is_some());
+        // Links in a circle lead nowhere, and each of them is protected.
+        for (link, target) in [("a", "b"), ("b", "a")] {
+            std::os::unix::fs::symlink(target, sb.root().join(".git/hooks").join(link)).unwrap();
+        }
+        assert_eq!(why("[core]\n hooksPath = .git/hooks/a\n"), None);
+    }
+
+    /// Whoever manages dotfiles has a link there. What it includes is looked up beside the link.
+    #[test]
+    fn a_global_config_that_is_a_link_is_read() {
+        let outer = tempfile::tempdir().unwrap();
+        let (root, home) = (outer.path().join("proj"), outer.path().join("home"));
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let text = "[core]\n hooksPath = tools/hooks\n[include]\n path = more\n";
+        fs::write(outer.path().join("dotfile"), text).unwrap();
+        fs::write(home.join("more"), "[core]\n hooksPath = other\n").unwrap();
+        std::os::unix::fs::symlink("../dotfile", home.join(".gitconfig")).unwrap();
+        let sb = sandbox(&root);
+        let env = |name: &str| (name == "HOME").then(|| home.clone().into_os_string());
+        let found = collect_for(&sb, sb.root(), &env);
+        for hook in ["tools/hooks/pre-commit", "other/pre-commit"] {
+            assert!(found.touches(&sb.root().join(hook)), "{hook}: {found:?}");
         }
     }
 
