@@ -1,1 +1,11 @@
-{"private":true,"dependencies":{"@draht/coding-agent":"^2026.12.8-1"}}
+{
+  "private": true,
+  "dependencies": {
+    "@draht/coding-agent": "2026.12.8-1",
+    "extract-zip": "file:./no-zip"
+  },
+  "overrides": {
+    "extract-zip": "$extract-zip",
+    "basic-ftp": "^6.2.4"
+  }
+}

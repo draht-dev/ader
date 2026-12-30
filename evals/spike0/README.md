@@ -23,6 +23,8 @@ began. [The original study](https://github.com/draht-dev/ops/issues/198) supplie
 - `lib/summarize.mjs` aggregates `results.tsv` files to Markdown.
 - `gate.sh` the [eval suite](#run-the-eval-suite) in one command. `lib/gate-table.mjs` renders its table.
 - `tools/` pinned draht (`npm ci` here installs it).
+  The Linux benchmark uses a local replacement that refuses ZIP extraction. Install rg and fd on PATH.
+  This keeps the original draht version without its unpatched ZIP dependency.
 
 ## Modes
 
