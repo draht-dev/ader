@@ -32,7 +32,7 @@ pub use git::GitAccess;
 pub use layer::global_config_file;
 pub use mcp::{Mcp, McpHost, McpServer, McpTransport, McpUrl, Part, Template};
 pub use net::{parse_port, NetHost, NetRule, DEFAULT_PORTS};
-pub use roles::{load_role, ModelChoice, RoleChain, ROUTER_FILE};
+pub use roles::{load_role, role_names, ModelChoice, RoleChain, ROUTER_FILE};
 pub use toolchain::ReadGrant;
 
 /// Name of the config file inside the project root.

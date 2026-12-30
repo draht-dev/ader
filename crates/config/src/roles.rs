@@ -62,22 +62,44 @@ pub struct RoleChain {
 /// of `role` has to be valid. An unreadable file, an unknown role and an empty or malformed chain are errors that name
 /// the file and the field.
 pub fn load_role(project_root: &Path, role: &str) -> Result<Option<RoleChain>, ConfigError> {
+    router_text(project_root)?.map(|text| parse_role(&text, role)).transpose()
+}
+
+/// Candidate names for the terminal picker. Validate the selected chain with load_role before use.
+pub fn role_names(project_root: &Path) -> Result<Vec<String>, ConfigError> {
+    let Some(text) = router_text(project_root)? else { return Ok(Vec::new()) };
+    let roles = parse_router(&text)?;
+    Ok(roles
+        .into_iter()
+        .filter_map(|(name, entry)| {
+            (entry.is_object() && matches!(ModelChoice::parse(&name), Some(ModelChoice::Role(_))))
+                .then_some(name)
+        })
+        .collect())
+}
+
+fn router_text(project_root: &Path) -> Result<Option<String>, ConfigError> {
     let label = Path::new(ROUTER_FILE);
     // `.draht` too: a link in a cloned project could lead to a file elsewhere on the machine.
     if fs::symlink_metadata(project_root.join(".draht")).is_ok_and(|m| m.is_symlink()) {
         return Err(error(None, ".draht is a symbolic link; refusing to follow it"));
     }
-    read_file(&project_root.join(label), label)?.map(|text| parse_role(&text, role)).transpose()
+    read_file(&project_root.join(label), label)
 }
 
-fn parse_role(text: &str, role: &str) -> Result<RoleChain, ConfigError> {
+fn parse_router(text: &str) -> Result<Map<String, Value>, ConfigError> {
     let value: Value = serde_json::from_str(text).map_err(|e| ConfigError {
         line: Some(e.line()).filter(|line| *line > 0),
         ..error(None, format!("not valid JSON: {e}"))
     })?;
-    let Value::Object(roles) = &value else {
+    let Value::Object(roles) = value else {
         return Err(error(None, format!("expected an object of roles, got {}", kind(&value))));
     };
+    Ok(roles)
+}
+
+fn parse_role(text: &str, role: &str) -> Result<RoleChain, ConfigError> {
+    let roles = parse_router(text)?;
     let Some(entry) = roles.get(role) else {
         let known: Vec<&String> = roles.iter().filter(|(_, v)| v.is_object()).map(|(name, _)| name).collect();
         return Err(error(
@@ -117,7 +139,7 @@ fn parse_role(text: &str, role: &str) -> Result<RoleChain, ConfigError> {
         }
         models.push(model);
     }
-    Ok(RoleChain { role: role.to_owned(), models, warnings: ignored(roles).into_iter().collect() })
+    Ok(RoleChain { role: role.to_owned(), models, warnings: ignored(&roles).into_iter().collect() })
 }
 
 /// `{"provider": "...", "model": "..."}` as `provider/model`.

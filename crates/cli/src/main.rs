@@ -208,25 +208,23 @@ fn run(options: Options) -> ExitCode {
         Err(e) => return die(mode, 1, &e, &e),
     };
     sink::install(Redactor::with_credentials(env_secrets(), env_credentials()).plus(servers.secrets()));
-    let agent = match route::agent(mode, &mut config, &root) {
-        Ok(agent) => agent.with_mcp(servers),
+    let make_agent = |config: &mut Config| {
+        route::agent(config, &root)?
+            .with_mcp(servers.clone())
+            .with_code_graph(&root, config)
+            .map_err(|e| format!("cannot register the code graph: {e}"))
+    };
+    if mode == Mode::Repl {
+        return repl::start(config, &root, options.session, options.pick_model, make_agent);
+    }
+    let agent = match make_agent(&mut config) {
+        Ok(agent) => agent,
+        Err(error) => return fail(mode, error),
+    };
+    let project = match load_project(mode, &root, &config) {
+        Ok(project) => project,
         Err(code) => return code,
     };
-    let agent = match agent.with_code_graph(&root, &config) {
-        Ok(agent) => agent,
-        Err(e) => return fail(mode, format!("cannot register the code graph: {e}")),
-    };
-
-    let (project, notices) = match ProjectContext::load(&root, &config) {
-        Ok(loaded) => loaded,
-        Err(message) => return fail(mode, message),
-    };
-    for notice in notices {
-        say(format_args!("ader: {notice}"));
-    }
-    if mode == Mode::Repl {
-        return repl::start(agent, &config, &root, options.session, project);
-    }
 
     // The first signal asks the run to stop (children killed, temp files removed, summary
     // written); a second SIGINT or SIGTERM ends the process at once. A second SIGHUP does not: a
@@ -268,6 +266,14 @@ fn run(options: Options) -> ExitCode {
         agent.run(&task, &cancel, &mut |event| progress(&event))
     };
     finish(&report, mode == Mode::Text)
+}
+
+fn load_project(mode: Mode, root: &Path, config: &Config) -> Result<ProjectContext, ExitCode> {
+    let (project, notices) = ProjectContext::load(root, config).map_err(|message| fail(mode, message))?;
+    for notice in notices {
+        say(format_args!("ader: {notice}"));
+    }
+    Ok(project)
 }
 
 /// One line on stderr, through the sink.

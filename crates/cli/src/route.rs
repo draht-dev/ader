@@ -1,7 +1,6 @@
 //! The agent for the model or role that was chosen, and how the models of a run are shown.
 
 use std::path::Path;
-use std::process::ExitCode;
 
 use ader_config::{load_role, Config, ModelChoice, ROUTER_FILE};
 use ader_core::{Agent, Fallback, ModelTurns, Report};
@@ -9,32 +8,27 @@ use ader_engine::QuickJs;
 use ader_llm::{configured_providers, provider_from_env, Chain, LlmError};
 use serde_json::{json, Value};
 
-use crate::args::Mode;
 use crate::sanitize::one_line;
-use crate::{die, fail};
 
 /// Longest provider error on a stderr line.
 const MAX_ERROR_CHARS: usize = 300;
 
 /// The agent for `model.use`: one model, or the chain of a role of `.draht/router.json`. For a role `model.use`
-/// becomes the first model of the chain. An error has been reported when it is returned.
-pub fn agent(mode: Mode, config: &mut Config, root: &Path) -> Result<Agent, ExitCode> {
+/// becomes the first model of the chain.
+pub fn agent(config: &mut Config, root: &Path) -> Result<Agent, String> {
     let engine = Box::new(QuickJs);
     let Some(ModelChoice::Role(role)) = ModelChoice::parse(&config.model.use_) else {
-        let client = provider_from_env(&config.model.use_)
-            .map_err(|e| fail(mode, setup_error(&config.model.use_, &e)))?;
+        let client =
+            provider_from_env(&config.model.use_).map_err(|e| setup_error(&config.model.use_, &e))?;
         return Ok(Agent::new(client, engine));
     };
-    let Some(chain) = load_role(root, role).map_err(|e| die(mode, 1, &e, &e))? else {
-        return Err(fail(
-            mode,
-            format!(
+    let Some(chain) = load_role(root, role).map_err(|e| e.to_string())? else {
+        return Err(format!(
                 "the model `{role}` has no provider: a model is written provider/id, for example \
                  anthropic/claude-haiku-5-5 (a name without `/` is a role of {ROUTER_FILE}, and there is no such file)"
-            ),
-        ));
+            ));
     };
-    let clients = Chain::from_env(&chain.role, &chain.models).map_err(|e| fail(mode, e))?;
+    let clients = Chain::from_env(&chain.role, &chain.models).map_err(|e| e.to_string())?;
     if let Some(first) = chain.models.into_iter().next() {
         config.model.use_ = first;
     }

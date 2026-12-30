@@ -22,6 +22,7 @@ Options:
                          openrouter/<vendor>/<model>, openai-compat/<model>); keys and base URLs
                          come from the environment (README: Providers). A name without a slash is a
                          role of .draht/router.json: a chain of models with fallback (docs/router.md)
+      --pick-model       Open the model picker before the first terminal prompt
       --effort <level>   Effort: low, medium, high, xhigh or max
       --no-session       Do not write a session log or a cost log to .ader/
   -V, --version          Print the version
@@ -55,6 +56,7 @@ pub struct Options {
     pub task: Option<String>,
     pub root: Option<PathBuf>,
     pub model: Option<String>,
+    pub pick_model: bool,
     pub effort: Option<String>,
     pub session: bool,
 }
@@ -67,6 +69,7 @@ pub fn parse(args: impl IntoIterator<Item = std::ffi::OsString>, terminal: bool)
     let mut mode = Mode::Text;
     let mut root = None;
     let mut model = None;
+    let mut pick_model = false;
     let mut effort = None;
     let mut session = true;
     let err = |e: lexopt::Error| e.to_string();
@@ -89,6 +92,7 @@ pub fn parse(args: impl IntoIterator<Item = std::ffi::OsString>, terminal: bool)
                 };
             }
             Short('C') => root = Some(PathBuf::from(parser.value().map_err(err)?)),
+            Long("pick-model") => pick_model = true,
             Long("model") => model = Some(parser.value().map_err(err)?.string().map_err(err)?),
             Long("effort") => {
                 let level = parser.value().map_err(err)?.string().map_err(err)?;
@@ -119,7 +123,10 @@ pub fn parse(args: impl IntoIterator<Item = std::ffi::OsString>, terminal: bool)
             return Err(format!("--model expects provider/model or a role name, got `{m}`"));
         }
     }
-    Ok(Command::Run(Options { mode, task, root, model, effort, session }))
+    if pick_model && (mode != Mode::Repl || model.is_some()) {
+        return Err("--pick-model requires a terminal session without --model".into());
+    }
+    Ok(Command::Run(Options { mode, task, root, model, pick_model, effort, session }))
 }
 
 #[cfg(test)]
@@ -138,6 +145,10 @@ mod tests {
             _ => None,
         };
         assert_eq!(mode(&["--model", "a/b"], true), Some((Mode::Repl, None)));
+        assert_eq!(mode(&["--pick-model"], true), Some((Mode::Repl, None)));
+        assert_eq!(mode(&["--pick-model", "-p", "hi"], true), None);
+        assert_eq!(mode(&["--pick-model", "--mode", "rpc"], true), None);
+        assert_eq!(mode(&["--pick-model", "--model", "a/b"], true), None);
         assert_eq!(mode(&["--model", "a/b"], false), None);
         assert_eq!(mode(&["--mode", "json"], true), None);
         assert_eq!(mode(&["-p", "-"], true), Some((Mode::Text, None)));

@@ -67,6 +67,9 @@ See [local verification](docs/release.md#local-verification) for a static Linux 
 
 ## Providers
 
+Run `ader --pick-model` to choose a model on startup, or type `/model` during a
+[terminal session](docs/repl.md#choosing-a-model). Switching starts a fresh conversation.
+
 Select a model with `--model provider/id` or `model.use`. The default is
 `anthropic/claude-haiku-5-5`, the cheapest of the [Claude models](docs/providers.md#claude-models).
 Set credentials and endpoints outside the project, in the environment. Every

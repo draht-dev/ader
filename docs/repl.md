@@ -8,7 +8,7 @@
 $ ader
 ader 0.0.1, anthropic/claude-haiku-5-5, /home/u/project
 AGENTS.md is part of the prompt (812 bytes)
-/help lists the commands, Ctrl+D ends ader
+/help lists the commands, /model chooses a model, Ctrl+D ends ader
 > why does the parser test fail?
 ```
 
@@ -23,11 +23,29 @@ after each prompt a line with turns, tokens and cost) goes to stderr, so `ader >
 answers only. A terminal gets no control sequences from the model, and credentials are masked, as in
 the other modes.
 
+### Choosing a model
+
+Run `ader --pick-model` to choose before startup, even if the default provider has no key.
+During a session, type `/model`. The menu marks the current choice with ● and lists example
+models and [project roles](router.md). “Configured” means the provider has local settings
+that pass validation. Browsing never contacts a provider or checks account access.
+
+Enter a number, a role, or any full model ID such as `openai-compat/my-model`.
+Type `?sonnet` to filter and `?` to clear the filter. Enter on a blank line or Ctrl+C
+cancels the picker (and exits if you opened it at startup).
+
+Switching starts a fresh conversation so prior prompts and script state stay out of the
+new model's requests. Canceling, selecting the current choice or failing local setup
+keeps the existing conversation. The choice lasts for this session. To set a default,
+edit `model.use` in your configuration.
+
 ### Input
 
 | Input | Effect |
 |---|---|
 | a line | is sent as a prompt |
+| `/model` | opens the model picker |
+| `/model provider/id`, `/model role` | switches directly to a model or project role |
 | `/new` | starts a fresh conversation |
 | `/help` | lists these commands |
 | `/exit`, `/quit`, Ctrl+D | ends ader with exit code 0 |

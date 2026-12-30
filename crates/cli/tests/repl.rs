@@ -942,3 +942,73 @@ fn the_banner_names_the_mcp_servers() {
         assert_eq!(t.exit_code(), Some(0));
     }
 }
+
+#[test]
+fn picker_filters_locally_and_only_a_switch_resets_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut t = Terminal::start(dir.path(), vec![answer("a"), answer("b"), answer("c")]);
+    t.enter("first");
+    t.enter("/model");
+    t.press("\n");
+    t.enter("/model openai/gpt-5");
+    t.enter("/model anthropic/claude-haiku-5-5");
+    t.enter("second");
+    t.enter("/model");
+    t.press("?sonnet\n1\n");
+    t.enter("third");
+    t.enter("/exit");
+    assert_eq!(t.exit_code(), Some(0));
+    let bodies = t.requests();
+    assert_eq!(bodies.iter().map(|b| messages(b).len()).collect::<Vec<_>>(), [1, 3, 1]);
+    assert_eq!(bodies[1]["model"], "claude-haiku-5-5");
+    assert_eq!(bodies[2]["model"], "claude-sonnet-5-6");
+    assert_eq!(last_text(&bodies[2]), "third");
+    assert!(t.stderr().contains("Still using anthropic/claude-haiku-5-5"));
+    assert!(!t.stdout().contains("Choose a model"));
+}
+
+#[test]
+fn startup_picker_can_replace_an_unconfigured_default_with_a_project_role() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = "[model]\nuse = \"openai/gpt-5\"\n";
+    fs::write(dir.path().join("ader.toml"), config).unwrap();
+    fs::create_dir(dir.path().join(".draht")).unwrap();
+    fs::write(
+        dir.path().join(".draht/router.json"),
+        r#"{"review":{"primary":{"provider":"anthropic","model":"custom-id"}}}"#,
+    )
+    .unwrap();
+    let (url, bodies) = mock(vec![answer("ok")]);
+    let mut cmd = ader(dir.path(), &url);
+    cmd.arg("--pick-model");
+    let mut t = Terminal::attach(&cmd, bodies, Shows::Nothing, true);
+    t.until("picker", || t.stderr().contains("model › "));
+    assert!(t.stderr().contains("review"));
+    assert!(t.requests().is_empty());
+    t.press("?review\n1\n");
+    t.enter("question");
+    t.enter("/exit");
+    assert_eq!(t.exit_code(), Some(0));
+    assert_eq!(t.requests()[0]["model"], "custom-id");
+    assert_eq!(fs::read_to_string(dir.path().join("ader.toml")).unwrap(), config);
+}
+
+#[test]
+fn picker_handles_invalid_numbers_interrupts_and_direct_model_ids_locally() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut t = Terminal::start(dir.path(), vec![answer("ok")]);
+    t.enter("/model");
+    t.press("?nothing-matches-this\n99\n");
+    t.until("invalid selection", || t.stderr().contains("Choose a visible number"));
+    t.ctrl_c();
+    t.enter("/model anthropic/");
+    t.enter("/model anthropic/local-custom");
+    t.enter("hello");
+    t.enter("/quit");
+    assert_eq!(t.exit_code(), Some(0));
+    let bodies = t.requests();
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["model"], "local-custom");
+    assert_eq!(last_text(&bodies[0]), "hello");
+    assert!(!t.stderr().contains(KEY));
+}

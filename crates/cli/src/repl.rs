@@ -5,13 +5,15 @@
 //! SIGINT. SIGINT only ever ends the running task (or discards the typed line), however often
 //! it comes: a second one must not end ader while it is still killing the task's programs.
 
+mod picker;
+
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use ader_config::{Config, McpServer, McpTransport, SandboxBackend};
-use ader_core::{Agent, Conversation, Event, Exit, ProjectContext, Task};
+use ader_core::{Agent, Conversation, Event, Exit, Task};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::io::{read, Errno};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
@@ -33,6 +35,7 @@ const POLL: Timespec = Timespec { tv_sec: 0, tv_nsec: 100_000_000 };
 
 const HELP: &str = "\
 Type a prompt and press Enter. All prompts share one conversation; budgets count per prompt.
+  /model      choose a model, or use /model provider/id or /model role
   /new        start a fresh conversation
   /help       show this help
   /exit       end ader (or /quit, or Ctrl+D)
@@ -84,9 +87,42 @@ impl Signals {
 
 /// Runs the session to its end. The exit code is 0 however the last task ended, unless a signal
 /// ended ader.
-pub fn start(agent: Agent, config: &Config, root: &Path, session: bool, project: ProjectContext) -> ExitCode {
+pub fn start(
+    mut config: Config,
+    root: &Path,
+    session: bool,
+    pick: bool,
+    make_agent: impl Fn(&mut Config) -> Result<Agent, String>,
+) -> ExitCode {
     let Ok(signals) = Signals::install() else {
         return fail(Mode::Repl, "cannot install the signal handler");
+    };
+    let mut input = Input { signals: &signals, pending: Vec::new() };
+    let (agent, mut active) = loop {
+        let mut next = config.clone();
+        if pick {
+            match input.pick(root, &config.model.use_, true) {
+                Entered::Model(choice) => next.model.use_ = choice,
+                Entered::Refused(why) => {
+                    say(format_args!("ader: {why}"));
+                    continue;
+                }
+                _ => return signals.leaving().unwrap_or(ExitCode::SUCCESS),
+            }
+        }
+        let choice = next.model.use_.clone();
+        match make_agent(&mut next) {
+            Ok(agent) => {
+                config = next;
+                break (agent, choice);
+            }
+            Err(error) if pick => say(format_args!("ader: {error}")),
+            Err(error) => return fail(Mode::Repl, error),
+        }
+    };
+    let project = match crate::load_project(Mode::Repl, root, &config) {
+        Ok(project) => project,
+        Err(code) => return code,
     };
     let role = agent.role().map(|role| format!(" (role {role})")).unwrap_or_default();
     let model = &config.model.use_;
@@ -98,19 +134,47 @@ pub fn start(agent: Agent, config: &Config, root: &Path, session: bool, project:
         let names: Vec<&str> = project.skills().iter().map(|s| s.name.as_str()).collect();
         say(format_args!("skills: {}", names.join(", ")));
     }
-    let servers: Vec<String> = config.mcp.enabled().map(|server| shown(server, config)).collect();
+    let servers: Vec<String> = config.mcp.enabled().map(|server| shown(server, &config)).collect();
     if !servers.is_empty() {
         say(format_args!("MCP servers: {}", servers.join(", ")));
     }
-    say("/help lists the commands, Ctrl+D ends ader");
+    say("/help lists the commands, /model chooses a model, Ctrl+D ends ader");
 
-    let agent = agent.with_project(project).with_own_sessions().with_hangup(signals.hangup.clone());
+    let attach = |agent: Agent| {
+        agent.with_project(project.clone()).with_own_sessions().with_hangup(signals.hangup.clone())
+    };
+    let mut agent = attach(agent);
     let mut conversation = Conversation::new();
-    let mut input = Input { signals: &signals, pending: Vec::new() };
     let mut answer = AnswerStream::new(&signals.cancel);
     let mut log_named = false;
     loop {
-        let prompt = match input.next() {
+        let entered = match input.next() {
+            Entered::Model(choice) if choice.is_empty() => input.pick(root, &active, false),
+            other => other,
+        };
+        let prompt = match entered {
+            Entered::Model(choice) => {
+                if choice == active {
+                    say(format_args!("Already using {active}"));
+                    continue;
+                }
+                let mut next = config.clone();
+                next.model.use_ = choice.clone();
+                match make_agent(&mut next) {
+                    Ok(replacement) => {
+                        agent = attach(replacement);
+                        config = next;
+                        active = choice;
+                        conversation = Conversation::new();
+                        say(format_args!("Using {active} · started a fresh conversation"));
+                    }
+                    Err(error) => {
+                        say(format_args!("ader: {error}"));
+                        say(format_args!("Still using {active}"));
+                    }
+                }
+                continue;
+            }
             Entered::Prompt(text) => text,
             Entered::New => {
                 conversation = Conversation::new();
@@ -124,7 +188,7 @@ pub fn start(agent: Agent, config: &Config, root: &Path, session: bool, project:
             Entered::Nothing => continue,
             Entered::End => return signals.leaving().unwrap_or(ExitCode::SUCCESS),
         };
-        let task = Task { prompt: &prompt, project_root: root, config, session };
+        let task = Task { prompt: &prompt, project_root: root, config: &config, session };
         run(&agent, &mut conversation, &mut answer, &task, &signals, &mut log_named);
         // A Ctrl+C that ended the task, or came just after it, is not meant for the next line.
         signals.take_interrupt();
@@ -192,6 +256,7 @@ fn run(
 
 enum Entered {
     Prompt(String),
+    Model(String),
     New,
     /// Not sent, for this reason.
     Refused(String),
@@ -241,6 +306,8 @@ impl Input<'_> {
                 say(HELP);
                 Entered::Nothing
             }
+            "/model" => Entered::Model(String::new()),
+            _ if line.split_whitespace().next() == Some("/model") => picker::choice(line[6..].trim()),
             "/new" => Entered::New,
             "/exit" | "/quit" => Entered::End,
             _ => Entered::Refused(format!(
