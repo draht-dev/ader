@@ -202,6 +202,11 @@ fn a_repository_that_git_cannot_see_is_named_with_the_lines_that_open_it() {
             assert_eq!(code(&r), 0, "{backend:?}: {project}: {r}");
             assert!(r["stdout"].as_str().unwrap().contains("the first one"), "{r}");
         }
+        // Git versions differ in how they report a worktree whose common directory is inaccessible.
+        let wt = with_global(&m.at("wt"), &m.at("config"), backend, "");
+        let message = "fatal: gitfile does not point to a valid repository: .git";
+        let r = sh(&wt, &format!("echo '{message}' >&2; exit 128"));
+        assert!(hint(&r).contains(&m.at("repo/.git").display().to_string()), "{r}");
         // There is no repository.
         assert_eq!(hint(&m.log("elsewhere/app", backend, "")), "", "{backend:?}");
         // `git diff` says it in other words. What only speaks of it is no reason to name the folder above.

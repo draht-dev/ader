@@ -14,8 +14,12 @@ use crate::toolchain::Toolchains;
 
 const ACROSS: &str = "GIT_DISCOVERY_ACROSS_FILESYSTEM";
 /// How the lines begin in which git says that it found no repository or cannot read it. The second is of `git diff`.
-const SIGNS: [&str; 3] =
-    ["fatal: not a git repository", "warning: Not a git repository", "fatal: error opening '"];
+const SIGNS: [&str; 4] = [
+    "fatal: not a git repository",
+    "warning: Not a git repository",
+    "fatal: error opening '",
+    "fatal: gitfile does not point to a valid repository:",
+];
 /// More than the longest path.
 const MAX_LINE_BYTES: u64 = 8192;
 
