@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ader — A coding agent for your terminal</title>
+<meta name="description" content="Give ader a task in your repository. Choose the model, set file and command permissions, and review the diff. An open-source CLI written in Rust.">
+<meta name="theme-color" content="#f8f7f2">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23ff562b'/%3E%3Cpath d='M6 9l8 7-8 7M16 23h10' stroke='black' stroke-width='3' fill='none'/%3E%3C/svg%3E">
+<style>
+*{box-sizing:border-box}
+:root{--ink:#1a1b19;--muted:#575956;--paper:#f8f7f2;--line:#cbc9bf;--accent:#fa5529;--mono:'SFMono-Regular',Consolas,'Liberation Mono',monospace}
+body{margin:0;color:var(--ink);background:var(--paper);font:17px/1.55 Helvetica,Arial,sans-serif}
+main,header,footer{width:min(1180px,90%);margin:auto}
+header,nav,footer,.brand,.command,.row{display:flex;align-items:center}
+header,footer,.row{justify-content:space-between}
+header{height:88px;border-bottom:1px solid var(--line)}
+nav{gap:30px;font-size:15px}
+a{color:inherit;text-underline-offset:4px}
+nav a,.brand{text-decoration:none}
+a:hover{color:#ae330f;text-decoration:underline}
+.brand{font:bold 33px/1 Arial;letter-spacing:-2px;gap:10px}
+.brand svg{width:37px}
+.hero{display:grid;grid-template-columns:55% 45%;align-items:center;padding:clamp(54px,7vw,106px) 0}
+.label,.caption,footer,button,code,pre{font:14px/1.55 var(--mono)}
+.label{font-size:12px;letter-spacing:1.3px;text-transform:uppercase;display:flex;align-items:center;gap:10px}
+.dot{width:9px;height:9px;background:var(--accent);border-radius:50%}
+h1,h2,h3,p,pre,figure{margin:0}
+h1{font-size:clamp(52px,6.45vw,85px);letter-spacing:-.071em;line-height:1.01;margin:26px 0;font-weight:550}
+h1 em{font-family:Georgia,serif;font-weight:400;letter-spacing:-.065em}
+p{color:var(--muted)}
+.intro{max-width:510px;font-size:clamp(18px,1.58vw,21px);line-height:1.5;letter-spacing:-.02em}
+.command{margin:32px 0 14px;padding:8px 8px 8px 19px;gap:12px;background:var(--ink);color:white;width:max-content;max-width:100%;border-radius:9px}
+.command code{font-size:clamp(13px,1.12vw,15px);overflow-wrap:anywhere}
+.prompt{color:#ff8966;font-family:var(--mono)}
+button{cursor:pointer;background:var(--accent);color:#141513;border:0;border-radius:5px;padding:10px 15px;font-weight:bold;display:flex;align-items:center;gap:8px}
+button:hover{background:#ff7955}
+button:focus-visible,a:focus-visible{outline:3px solid #3373c7;outline-offset:3px}
+.caption,footer{font-size:12px;color:var(--muted)}
+figure{background:radial-gradient(#cbc8be 0.8px,transparent 1px) center / 15px 15px;position:relative}
+figure svg{display:block;width:100%;overflow:visible}
+.guide{border-top:1px solid var(--line);padding:56px 0 66px;display:grid;grid-template-columns:40% 1fr;gap:6%}
+h2{font-size:clamp(34px,3.6vw,48px);font-weight:500;line-height:1.1;letter-spacing:-.055em;margin:15px 0 20px}
+h3{font-size:22px;letter-spacing:-.04em;margin-bottom:8px;font-weight:550}
+.guide p{max-width:450px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.95}
+.shell{background:#eeede6;border:1px solid var(--line);border-radius:9px;overflow:hidden;align-self:start}
+.row{padding:10px 18px;border-bottom:1px solid var(--line)}
+pre{padding:20px}
+.comment{color:#686961}
+.features{border-top:1px solid var(--line);display:grid;grid-template-columns:repeat(3,1fr);gap:6%;padding:50px 0}
+.features p{font-size:16px}
+.features a{display:inline-block;margin-top:18px;font-size:15px}
+footer{padding:26px 0 34px;border-top:1px solid var(--line);flex-wrap:wrap;gap:18px}
+@media(max-width:940px){.hero{grid-template-columns:59% 41%}.command{gap:9px;padding-left:12px}.command code{font-size:12px}button{padding:9px 10px}.guide{gap:4%}}
+@media(max-width:780px){header{height:70px}nav{gap:18px;font-size:14px}.hero,.guide,.features{display:flex;flex-direction:column;align-items:stretch;gap:34px;padding:42px 0}figure{width:min(100%,410px);margin:auto}h1{font-size:clamp(34px,10.6vw,72px)}.intro{max-width:540px}.command{margin-top:24px;width:100%;max-width:490px}.command button{margin-left:auto}.command code{font-size:13px}.features a{margin-top:8px}.guide p{max-width:100%}.caption{font-size:11px}.brand{font-size:27px}.brand svg{width:32px}pre{font-size:13px;padding:15px}nav a:first-child{display:none}}
+@media(max-width:480px){.command code{font-size:11px}.command button svg,.prompt{display:none}.command{padding-left:12px}.label{font-size:11px}}
+</style>
+</head>
+<body>
+<header>
+<a href="/" class="brand"><svg aria-hidden="true" viewBox="0 0 36 36"><rect width="36" height="36" rx="8" fill="#fa5529"/><path d="M7 10L16 18 7 26M18 26H29" stroke="currentColor" stroke-width="3.5" fill="none"/></svg>ader</a>
+<nav><a href="#start">Quickstart</a><a href="https://github.com/draht-dev/ader#permissions-and-configuration">Docs</a><a href="https://github.com/draht-dev/ader">GitHub ↗</a></nav>
+</header>
+<main>
+<section class="hero">
+<div>
+<div class="label"><span class="dot"></span><a href="https://github.com/draht-dev/ader/releases/tag/v0.1.0-alpha.2">v0.1.0-alpha.2</a> / Open source</div>
+<h1>A coding agent<br>for your <em>terminal.</em></h1>
+<p class="intro">Give ader a task in your repo. It reads code, edits files and runs the commands you allow. You choose the model and review the diff.</p>
+<div class="command"><span class="prompt" aria-hidden="true">$</span><code id="cmd">curl -fsSL https://ader.draht.dev/install.sh <span style="white-space:nowrap">| sh</span></code><button type="button" id="copy"><svg width="16" height="16" viewBox="0 0 16 16" stroke="currentColor" fill="none" stroke-width="1.5" aria-hidden="true"><rect x="5" y="5" width="9" height="9" rx="1"/><path d="M10 3V2H2V10H3"/></svg><span aria-live="polite">Copy</span></button></div>
+<div class="caption">Linux x64 / ARM64 · Apple silicon · <a href="/install.sh">Read installer</a></div>
+</div>
+<figure aria-hidden="true">
+<svg viewBox="0 0 510 430" xmlns="http://www.w3.org/2000/svg" stroke="#1b1b19" stroke-width="2.1" stroke-linejoin="round" fill="none">
+<defs>
+<pattern id="hatch" width="5" height="5" patternUnits="userSpaceOnUse"><path d="M0 5L5 0" stroke-width="1"/></pattern>
+<pattern id="vents" width="10" height="30" patternUnits="userSpaceOnUse"><path d="M2 3V25" stroke-width="4" stroke-linecap="round"/></pattern>
+<g id="unit">
+<path d="M83 171L249 82 433 146 267 239Z" fill="#fffef7"/>
+<path d="M83 171L267 239V291L83 222Z" fill="#ebe9df"/>
+<path d="M267 239L433 146V198L267 291Z" fill="#b9b8ad"/>
+<path d="M267 239L433 146V198L267 291Z" fill="url(#hatch)"/>
+<path d="M100 202L169 227" stroke-width="6" stroke-linecap="round"/>
+<circle cx="238" cy="254" r="5" fill="#ff5221"/>
+<circle cx="220" cy="247" r="5" fill="#fffef7"/>
+</g></defs>
+<path d="M56 324L236 390 443 274 265 217Z" fill="url(#hatch)" stroke="none"/>
+<g stroke-width="1.2"><path d="M10 64h12m-6-6v12M482 64h12m-6-6v12M10 361h12m-6-6v12M482 361h12m-6-6v12"/></g>
+<use href="#unit" y="87"/><use href="#unit" y="25"/>
+<path d="M83 128L249 39 433 103 267 196Z" fill="#ff7648"/>
+<path d="M83 128L267 196V253L83 185Z" fill="#ff5425"/>
+<path d="M267 196L433 103V160L267 253Z" fill="#de3b14"/>
+<path d="M267 196L433 103V160L267 253Z" fill="url(#hatch)"/>
+<g transform="matrix(1 .37 0 1 101 148)"><rect width="80" height="30" fill="url(#vents)" stroke="none"/><text x="100" y="24" font-family="monospace" font-size="24" font-weight="bold" fill="#161714" stroke="none">ader</text></g>
+<g transform="matrix(1 .36 -1 .55 247 68)">
+<rect width="123" height="104" rx="12" fill="#1b1b19"/>
+<path d="M26 26L56 52 26 78M64 77H99" stroke="#fff9eb" stroke-width="11" stroke-linejoin="miter"/>
+</g>
+<g fill="#191a18" stroke="none"><ellipse cx="112" cy="127" rx="4" ry="2.3"/><ellipse cx="250" cy="51" rx="4" ry="2.3"/><ellipse cx="404" cy="105" rx="4" ry="2.3"/><ellipse cx="266" cy="181" rx="4" ry="2.3"/></g>
+<path d="M96 276L32 310Q14 321 37 330L145 370Q163 377 141 389L90 418M390 211L462 171Q480 161 464 154L444 147" stroke-width="11"/>
+<path d="M96 276L32 310Q14 321 37 330L145 370Q163 377 141 389L90 418M390 211L462 171Q480 161 464 154L444 147" stroke="#ff5926" stroke-width="6"/>
+<path d="M79 410L99 418 80 428 61 421Z" fill="#181917"/>
+</svg>
+</figure>
+</section>
+<section class="guide" id="start">
+<div><div class="label">Quickstart</div><h2>Try a first task.</h2><p>Set <code>ANTHROPIC_API_KEY</code> in your shell or <a href="https://github.com/draht-dev/ader#providers">choose another provider</a>. Run this example in a temporary project. Model requests can include code and may incur charges.</p></div>
+<div class="shell"><div class="row caption">Terminal <span>sh</span></div>
+<pre>export PATH="$HOME/.local/bin:$PATH"
+ader --version
+
+demo=$(mktemp -d)
+printf 'We release on Fridays.\n' &gt; "$demo/notes.txt"
+ader -C "$demo" -p "Read notes.txt. When do we release?"</pre></div>
+</section>
+<section class="features">
+<div><h3>Choose your model</h3><p>Use Anthropic, OpenAI or OpenRouter. Connect a local model through an OpenAI-compatible endpoint.</p><a href="https://github.com/draht-dev/ader/blob/main/docs/providers.md">Provider guide ↗</a></div>
+<div><h3>Set permissions</h3><p>By default, ader can edit project files. Commands start disabled. Set global limits before opening an unfamiliar repo, since projects can change defaults.</p><a href="https://github.com/draht-dev/ader/blob/main/docs/security.md">Security guide ↗</a></div>
+<div><h3>Script a workflow</h3><p>Run a single prompt, keep a conversation open, or pipe JSON Lines events into your own tools. Linux supports sandboxed commands. On macOS, use file tools.</p><a href="https://github.com/draht-dev/ader/blob/main/docs/events.md">Events and RPC ↗</a></div>
+</section>
+</main>
+<footer><span>ader · Built by <a href="https://draht.dev">draht</a></span><a href="https://github.com/draht-dev/ader/blob/main/LICENSE">MIT License</a><a href="https://github.com/draht-dev/ader/releases">All releases ↗</a></footer>
+<script>
+const button=document.getElementById('copy'), label=button.querySelector('span'), command=document.getElementById('cmd')
+button.onclick=async()=>{
+  try{await navigator.clipboard.writeText(command.textContent);label.textContent='Copied'}
+  catch{const range=document.createRange();range.selectNodeContents(command);const selection=getSelection();selection.removeAllRanges();selection.addRange(range);label.textContent='Selected'}
+  setTimeout(()=>label.textContent='Copy',2000)
+}
+</script>
+</body>
+</html>
