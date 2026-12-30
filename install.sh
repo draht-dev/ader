@@ -2,7 +2,7 @@
 # Install ader from a GitHub release.
 #
 #   curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
-#     https://github.com/draht-dev/ader/releases/latest/download/install.sh | sh
+#     https://ader.draht.dev/install.sh | sh
 #   sh install.sh [VERSION]          # e.g. 0.1.0 or v0.1.0; default: latest release
 #
 # Environment:

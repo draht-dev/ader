@@ -5,6 +5,22 @@ writes JavaScript to read files, make edits and run commands under your rules.
 
 ## Install
 
+Install [ader](https://ader.draht.dev) **v0.1.0-alpha.2** on Linux (x86-64 or ARM64)
+or macOS (Apple silicon). The [installer](https://ader.draht.dev/install.sh)
+checks the archive's SHA-256 checksum and installs the executable in
+`~/.local/bin` without sudo.
+
+```sh
+curl -fsSL https://ader.draht.dev/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+ader --version
+```
+
+To pin this version, add `-s -- v0.1.0-alpha.2` after `sh`.
+For a manual installation, follow the steps below.
+
+### Install from downloaded files
+
 Download your [release](https://github.com/draht-dev/ader/releases) archive,
 `SHA256SUMS` and `install.sh` into a directory with no spaces in its path.
 Run these commands there to verify and install the binary.
