@@ -1,4 +1,0 @@
-self-hosted-runner:
-  # Org runners on plesk-freye (see ci.yml).
-  labels:
-    - plesk-freye

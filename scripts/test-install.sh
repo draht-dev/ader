@@ -432,14 +432,14 @@ plan() {
     printf '{"packages":[{"name":"ader","version":"%s"}]}\n' "$1" |
         GITHUB_REF_TYPE="${3:-tag}" GITHUB_REF_NAME="$2" python3 "$root/scripts/release-plan.py"
 }
-alpha=0.1.0-alpha.1
+alpha=0.1.0-alpha.2
 plan "$alpha" "v$alpha" > "$work/plan"
 version=$(sed -n 's/^version=//p' "$work/plan")
 if [ "$version" = "$alpha" ] && grep -qx 'prerelease=true' "$work/plan"; then
-    pass "matching prerelease tag selects the self-hosted build"
+    pass "matching prerelease tag selects the single-job build"
 else bad "wrong prerelease plan"; fi
 make_release "$work/alpha" "$version" '#!/bin/sh
-echo "ader 0.1.0-alpha.1"
+echo "ader 0.1.0-alpha.2"
 '
 if out=$(PATH="$fake:$PATH" ADER_INSTALL_DIR="$work/alpha-bin" ADER_RELEASE_BASE_URL="file://$work/alpha" \
     sh "$root/install.sh" "v$alpha" 2>&1) && [ "$("$work/alpha-bin/ader" --version)" = "ader $alpha" ]; then

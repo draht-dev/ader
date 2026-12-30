@@ -7,15 +7,15 @@ package in locked Cargo metadata selects the build path. A tag must match
 
 | Target | Prerelease (version contains `-`) | Stable |
 | --- | --- | --- |
-| `x86_64-unknown-linux-musl` | Build and run on self-hosted Linux | Same |
+| `x86_64-unknown-linux-musl` | Build and run on GitHub-hosted Linux | Same |
 | `aarch64-unknown-linux-musl` | Cross-build and inspect on Linux. Run `--version` under `qemu-aarch64` only if already installed | Cross-build on Linux, run the packaged binary on `ubuntu-24.04-arm` |
 | `aarch64-apple-darwin` | Cross-build and inspect on Linux, no execution | Build and run on `macos-15` |
 
-**Prereleases** use a single self-hosted x86_64 Linux job. It builds all three
+**Prereleases** use a single GitHub-hosted x86_64 Linux job. It builds all three
 targets with Zig, checks the binaries, packs the archives and verifies their
 checksums. A manual run prints the checks and `SHA256SUMS` in the job summary.
 On a tag push the job attaches the files directly to a GitHub prerelease and
-keeps it out of Latest. Neither path uses hosted runners or Actions artifacts.
+keeps it out of Latest. Neither path uses Actions artifacts.
 
 **Stable releases** require all three native checks. The build jobs upload
 the archives to Actions, then a checksums job combines them into `release-files`.
@@ -33,7 +33,7 @@ A missing target, extra archive or failed check blocks publication.
 
 ## Checks and prerequisites
 
-The `plesk-freye` runner needs Rust via rustup, Python 3 with pip, `file`,
+The Ubuntu runner needs Rust via rustup, Python 3 with pip, `file`,
 `ldd`, GNU tar and checksum tools, and the GitHub CLI for publishing.
 
 CI and releases use the Rust version of the dev shell. It is written in `ci.yml`
@@ -65,7 +65,7 @@ syscall constant, [fixed before the third](https://github.com/draht-dev/ader/com
 
 ## Rehearse and publish a prerelease
 
-1. On a release branch from updated main, set `version = "0.1.0-alpha.1"`
+1. On a release branch from updated main, set `version = "0.1.0-alpha.2"`
    under `[workspace.package]` in the root `Cargo.toml`. Update the lockfile,
    review the diff and merge both files through normal review with green CI.
 
@@ -75,7 +75,7 @@ syscall constant, [fixed before the third](https://github.com/draht-dev/ader/com
    scripts/test-install.sh
    git diff -- Cargo.toml Cargo.lock
    git add Cargo.toml Cargo.lock
-   git commit -m "Set the workspace version to 0.1.0-alpha.1"
+   git commit -m "Set the workspace version to 0.1.0-alpha.2"
    ```
 
 2. Rehearse the merged version. Replace `RUN_ID` with the manual run's ID.
@@ -88,21 +88,21 @@ syscall constant, [fixed before the third](https://github.com/draht-dev/ader/com
    ```
 
    Require success and check that the job summary lists all three binaries
-   and their checksums for `0.1.0-alpha.1`. Record the run's `headSha`.
+   and their checksums for `0.1.0-alpha.2`. Record the run's `headSha`.
 
 3. Tag exactly the reviewed commit. Replace `VERIFIED_SHA` with that SHA.
 
    ```sh
    git fetch origin main
-   git tag -a v0.1.0-alpha.1 VERIFIED_SHA -m "ader 0.1.0-alpha.1"
-   git push origin refs/tags/v0.1.0-alpha.1
+   git tag -a v0.1.0-alpha.2 VERIFIED_SHA -m "ader 0.1.0-alpha.2"
+   git push origin refs/tags/v0.1.0-alpha.2
    ```
 
 4. Once the tag run succeeds, check the prerelease flag, notes and assets.
    Test the published installer in an empty directory on Linux.
 
    ```sh
-   tag=v0.1.0-alpha.1
+   tag=v0.1.0-alpha.2
    gh release view "$tag" --json isPrerelease,body,assets -R draht-dev/ader
    download=$(mktemp -d)
    gh release download "$tag" -R draht-dev/ader -D "$download"
@@ -124,7 +124,7 @@ scripts/test-install.sh
 ```
 
 The installer suite uses local fixtures including the prerelease plan, archive,
-checksum and a binary stub that reports `ader 0.1.0-alpha.1`. No tag is needed.
+checksum and a binary stub that reports `ader 0.1.0-alpha.2`. No tag is needed.
 
 [CI](https://github.com/draht-dev/ader/blob/main/.github/workflows/ci.yml) also type-checks the workspace, including tests,
 for both arm64 targets from x86_64 Linux. QuickJS and ring include C code, so
@@ -166,7 +166,7 @@ with `--version` before an atomic replacement. It needs curl, tar, gzip and
 `sha256sum` or `shasum`. Checksums detect corruption. Only use a release source
 you trust, since that source also supplies the manifest.
 
-- Use `0.1.0-alpha.1` or `v0.1.0-alpha.1` to pin a prerelease. The positional
+- Use `0.1.0-alpha.2` or `v0.1.0-alpha.2` to pin a prerelease. The positional
   version takes precedence over `ADER_VERSION`. Omitting both selects Latest,
   which requires a published stable release.
 - `ADER_INSTALL_DIR` defaults to `$HOME/.local/bin`. No sudo is used.

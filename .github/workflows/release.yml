@@ -10,7 +10,7 @@ permissions:
 jobs:
   plan:
     name: Plan release and build prereleases
-    runs-on: [self-hosted, linux, plesk-freye]
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     outputs:
@@ -29,7 +29,7 @@ jobs:
         shell: bash
         run: cargo metadata --locked --format-version 1 | python3 scripts/release-plan.py | tee -a "$GITHUB_OUTPUT"
 
-      # Keep prereleases on this runner, with no transfer through Actions storage.
+      # Build prereleases in one job, with no transfer through Actions storage.
       - name: Install cross toolchain
         if: steps.plan.outputs.prerelease == 'true'
         env:
@@ -61,7 +61,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.prerelease == 'false'
     name: build ${{ matrix.target }}
-    runs-on: ${{ matrix.target == 'aarch64-apple-darwin' && 'macos-15' || fromJSON('["self-hosted", "linux", "plesk-freye"]') }}
+    runs-on: ${{ matrix.target == 'aarch64-apple-darwin' && 'macos-15' || 'ubuntu-24.04' }}
     strategy:
       fail-fast: false
       matrix:
@@ -129,7 +129,7 @@ jobs:
 
   checksums:
     needs: [plan, build, verify-arm64]
-    runs-on: [self-hosted, linux, plesk-freye]
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -159,7 +159,7 @@ jobs:
   release:
     if: needs.plan.outputs.prerelease == 'false' && github.event_name == 'push' && github.ref_type == 'tag'
     needs: [plan, checksums]
-    runs-on: [self-hosted, linux, plesk-freye]
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
