@@ -14,7 +14,7 @@ AGENTS.md is part of the prompt (812 bytes)
 
 With [MCP servers](mcp.md) a line such as `MCP servers: docs, files (no sandbox)` names them.
 
-`-C`, `--model`, `--effort` and `--no-session` work as with `-p`. Whether it starts depends on stdin
+`-C`, `--model`, `--effort`, `--cache-ttl` and `--no-session` work as with `-p`. Whether it starts depends on stdin
 alone: if that is no terminal, `ader` without `-p` is a usage error (exit 2), as before. There is no
 full-screen interface in v0.1.
 
@@ -34,8 +34,11 @@ Enter a number, a role, or any full model ID such as `openai-compat/my-model`.
 Type `?sonnet` to filter and `?` to clear the filter. Enter on a blank line or Ctrl+C
 cancels the picker (and exits if you opened it at startup).
 
-Switching starts a fresh conversation so prior prompts and script state stay out of the
-new model's requests. Canceling, selecting the current choice or failing local setup
+Each model has a conversation of its own, so prior prompts and script state stay out of the
+other models' requests. Switching to a model for the first time starts a fresh one; switching back
+goes on where you left it, which also lets the provider read it from its [cache](cache.md). The menu
+marks such models as “conversation kept”. If you used another model in between, the next prompt tells
+the model that files may have changed. Canceling, selecting the current choice or failing local setup
 keeps the existing conversation. The choice lasts for this session. To set a default,
 edit `model.use` in your configuration.
 
@@ -46,7 +49,7 @@ edit `model.use` in your configuration.
 | a line | is sent as a prompt |
 | `/model` | opens the model picker |
 | `/model provider/id`, `/model role` | switches directly to a model or project role |
-| `/new` | starts a fresh conversation |
+| `/new` | starts a fresh conversation with the current model; those of other models stay |
 | `/help` | lists these commands |
 | `/exit`, `/quit`, Ctrl+D | ends ader with exit code 0 |
 | `<<END` | starts a prompt of several lines; a line with only `END` sends it |
@@ -97,7 +100,7 @@ through `GPG_TTY`, can still ask there. An answer typed after its timeout is tak
 
 ### One conversation
 
-The prompts of a session share one conversation. Each request holds the same prefix and all earlier
+The prompts of a session to one model share one conversation. Each request holds the same prefix and all earlier
 messages unchanged, so the provider's prompt cache keeps working from prompt to prompt. Values that
 scripts keep with `store()` stay until `/new`.
 

@@ -41,7 +41,7 @@ const FILE_NAME: &str = "ader.toml";
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
 const SECTIONS: &[&str] = &["model", "allow", "budget", "hooks", "code", "sandbox"];
-const MODEL_KEYS: &[&str] = &["use", "effort", "max_tokens"];
+const MODEL_KEYS: &[&str] = &["use", "effort", "max_tokens", "cache_ttl"];
 const ALLOW_KEYS: &[&str] = &["read", "write", "exec", "net"];
 const BUDGET_KEYS: &[&str] = &[
     "max_file_kb",
@@ -60,6 +60,8 @@ const SANDBOX_KEYS: &[&str] = &["backend", "bwrap_path", "read", "env", "git"];
 pub const SANDBOX_BACKENDS: [&str; 4] = ["auto", "landlock", "bwrap", "off"];
 /// Valid values of `model.effort`.
 pub const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+/// Valid values of `model.cache_ttl`.
+pub const CACHE_TTLS: [&str; 2] = ["5m", "1h"];
 
 const MAX_FILE_KB_LIMIT: u64 = 1_048_576;
 const SCRIPT_S_LIMIT: u64 = 3600;
@@ -144,6 +146,8 @@ pub struct Model {
     pub effort: Option<String>,
     /// Output cap per model response.
     pub max_tokens: u32,
+    /// How long Anthropic keeps the cached prompt after its last use: `5m` or `1h`.
+    pub cache_ttl: String,
 }
 
 /// Hard limits. Paths are relative to the project root; `"."` is the whole project.
@@ -229,7 +233,12 @@ pub enum SandboxBackend {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            model: Model { use_: "anthropic/claude-haiku-5-5".into(), effort: None, max_tokens: 32_000 },
+            model: Model {
+                use_: "anthropic/claude-haiku-5-5".into(),
+                effort: None,
+                max_tokens: 32_000,
+                cache_ttl: CACHE_TTLS[0].into(),
+            },
             allow: Allow {
                 read: vec![".".into()],
                 write: vec![".".into()],
@@ -567,6 +576,17 @@ impl Source<'_> {
             let value = self.positive(item, "model.max_tokens")?;
             out.max_tokens =
                 u32::try_from(value).map_err(|_| self.positive_error(item, "model.max_tokens"))?;
+        }
+        if let Some(item) = table.get("cache_ttl") {
+            let value = self.string(item, "model.cache_ttl")?;
+            if !CACHE_TTLS.contains(&value.as_str()) {
+                return Err(self.error(
+                    item.span(),
+                    Some("model.cache_ttl"),
+                    format!("expected one of {}, got {}", CACHE_TTLS.join(", "), describe(item)),
+                ));
+            }
+            out.cache_ttl = value;
         }
         Ok(())
     }

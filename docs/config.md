@@ -63,6 +63,7 @@ be opened by a project at all (see the table).
 | `sandbox.env` | global only | not set it at all, as `sandbox.bwrap_path` (a cloned project could make programs load what it names). In the global file: names and fixed values; `~/` at the start of a value is the home directory, everything else stays as written (`$HOME` too). An error: a name that looks like a credential or belongs to a provider or a proxy, and `PATH`, `HOME`, `TMPDIR`, `TERM` |
 | `model.use` | free | any model as `provider/model`, or a role: a name without a slash, whose chain of models is read from the project's `.draht/router.json` ([router.md](router.md)). Not a security setting; ader's provider check still applies, and keys and base URLs come from the environment |
 | `model.effort` | free | any level |
+| `model.cache_ttl` | free | either |
 | `hooks.hint` | free | either (it only changes the prompt text) |
 | `code.graph` | free | name another graph file; the project value wins over the global one. It names a file, not a permission: reading it is checked against the layered `allow.read` |
 | `mcp.<name>` of the global file | fixed | not change it; may write `enabled = false` to switch the server off ([mcp.md](mcp.md)) |
@@ -76,7 +77,7 @@ subset of the global one.
 
 The name comparison above cannot see symbolic links. A project entry `src/link` under the global `src` passes it even when `link` points outside. So the resolved paths are compared too, the way the tool host resolves every path (symlinks followed, also through parts that do not exist yet): every resolved project `allow.read` and `allow.write` root must lie inside a resolved global root, otherwise ader exits 2 at start, naming the field, the entry, where it resolves to and the global file. The same check runs again each time a task builds its tool host, so in rpc mode a directory swapped for a symlink between two prompts makes the next task fail with an error instead of widening access.
 
-Command-line flags (`--model`, `--effort`) apply after layering and are not constrained.
+Command-line flags (`--model`, `--effort`, `--cache-ttl`) apply after layering and are not constrained.
 
 What the budgets count and how `hooks.deny` patterns are written is in [budgets.md](budgets.md).
 

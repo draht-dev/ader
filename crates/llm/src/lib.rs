@@ -16,6 +16,7 @@ mod sse;
 mod strict;
 
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -27,7 +28,42 @@ pub use provider::{configured as configured_providers, from_env as provider_from
 pub use route::{check_replay, Attempt, Chain, ChainModel, NotReplayable};
 pub use sse::SseParser;
 
-/// A system prompt block; `cache` puts a 5-minute ephemeral cache breakpoint on it.
+/// How long a provider keeps what a cache breakpoint marks, counted from the start of the last request that
+/// wrote or read it. Only Anthropic takes one: it charges 1.25 times the input price for a five-minute write
+/// and twice the input price for a one-hour write.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CacheTtl {
+    #[default]
+    FiveMinutes,
+    OneHour,
+}
+
+impl CacheTtl {
+    /// `5m` or `1h`, as in the configuration and in Anthropic's `cache_control.ttl`.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "5m" => Some(Self::FiveMinutes),
+            "1h" => Some(Self::OneHour),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::FiveMinutes => "5m",
+            Self::OneHour => "1h",
+        }
+    }
+
+    pub fn duration(self) -> Duration {
+        match self {
+            Self::FiveMinutes => Duration::from_secs(5 * 60),
+            Self::OneHour => Duration::from_secs(60 * 60),
+        }
+    }
+}
+
+/// A system prompt block; `cache` puts an ephemeral cache breakpoint on it, see [`Request::cache_ttl`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SystemBlock {
     pub text: String,
@@ -72,6 +108,9 @@ pub struct Request {
     pub max_tokens: u32,
     /// Sent as `output_config.effort` when set; otherwise the model default applies.
     pub effort: Option<String>,
+    /// The lifetime of every cache breakpoint of the request. One for all: Anthropic refuses a longer one behind
+    /// a shorter one. Providers that cache by themselves ignore it.
+    pub cache_ttl: CacheTtl,
     /// Tokens the caller can still afford. Retried attempts that were billed count against it; once they
     /// reach it the provider stops retrying and returns the error. `None`: no limit.
     pub token_allowance: Option<u64>,

@@ -19,7 +19,7 @@ use ader_engine::HostError;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
-pub use audit::{now_rfc3339, AuditEntry, AuditLog, Outcome};
+pub use audit::{now_rfc3339, parse_rfc3339, AuditEntry, AuditLog, Outcome};
 pub use budgets::{BudgetUse, Exhausted, Meter, Reservation, TaskBudgets, HINT_PERCENT};
 pub use pipeline::{
     truncate_field, truncate_field_until, Call, HostCall, Pipeline, Prepared, TruncateField, Until,

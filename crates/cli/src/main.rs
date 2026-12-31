@@ -1,6 +1,7 @@
 //! ader: minimal coding-agent harness with exactly one tool, `codemode`.
 
 mod args;
+mod cache;
 mod events;
 mod repl;
 mod route;
@@ -60,11 +61,13 @@ fn main() -> ExitCode {
             return code;
         }
     }
-    // Informational commands print static text without waiting for the launcher's pipe.
+    // Informational commands need no credential and do not wait for the launcher's pipe. The redactor does not know
+    // what is in it, so they must not quote what was typed.
     let parsed = args::parse(std::env::args_os().skip(1), io::stdin().is_terminal());
-    if matches!(parsed, Ok(Command::Version | Command::Help)) {
+    if matches!(parsed, Ok(Command::Version | Command::Help | Command::CacheReport { .. })) {
         sink::install(Redactor::with_credentials(env_secrets(), env_credentials()));
         sink::print_static(&match parsed {
+            Ok(Command::CacheReport { root, json }) => return cache::report(root, json),
             Ok(Command::Version) => format!("ader {}", env!("CARGO_PKG_VERSION")),
             _ => USAGE.to_owned(),
         });
@@ -76,7 +79,7 @@ fn main() -> ExitCode {
     let options = match parsed {
         Ok(Command::Run(options)) => options,
         // Answered above, before the handover.
-        Ok(Command::Version | Command::Help) => return ExitCode::SUCCESS,
+        Ok(Command::Version | Command::Help | Command::CacheReport { .. }) => return ExitCode::SUCCESS,
         Err(message) => {
             // A refused handover leaves the credentials it carried out of the redactor, and the message
             // quotes what was typed (a value, a flag): with a refused handover nothing typed is shown.
@@ -129,14 +132,18 @@ fn usage_error(message: &str) -> ExitCode {
 
 /// Why `root` cannot be the project folder, if it cannot.
 fn root_problem(root: &Path) -> Option<String> {
-    let why = match std::fs::metadata(root) {
+    root_fault(root).map(|why| format!("the project folder `{}` {why}", root.display()))
+}
+
+/// The same without the path.
+fn root_fault(root: &Path) -> Option<String> {
+    Some(match std::fs::metadata(root) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => "does not exist".to_owned(),
         Err(e) => format!("cannot be opened: {e}"),
         Ok(meta) if !meta.is_dir() => "is not a directory".to_owned(),
         // Looks something up in it. ader needs no more: a folder may be one that cannot be listed.
         Ok(_) => format!("cannot be opened: {}", std::fs::metadata(root.join(".")).err()?),
-    };
-    Some(format!("the project folder `{}` {why}", root.display()))
+    })
 }
 
 /// Ends the process before a task ran: the human line on stderr and, outside text mode, an
@@ -201,6 +208,9 @@ fn run(options: Options) -> ExitCode {
     }
     if options.effort.is_some() {
         config.model.effort = options.effort;
+    }
+    if let Some(ttl) = options.cache_ttl {
+        config.model.cache_ttl = ttl;
     }
     // Before anything runs or is sent: from here on the secrets of the MCP servers are masked too.
     let servers = match Servers::resolve(&config.mcp, &ader_credentials::var) {
@@ -305,6 +315,12 @@ fn progress(event: &Event) {
             "ader: {model}: {}; waiting {:.0} s for attempt {attempt} of {attempts}",
             reason.replace('_', " "),
             wait.as_secs_f64()
+        )),
+        Event::Turn { turn, cache_miss: Some(miss), .. } if miss.is_regression() => say(format_args!(
+            "ader: warning: turn {turn} sent {} tokens again that were in the prompt cache, because {} changed \
+             (docs/cache.md)",
+            miss.expected - miss.read,
+            cache::what_changed(miss.reason)
         )),
         Event::TaskStarted { .. }
         | Event::TextDelta(_)

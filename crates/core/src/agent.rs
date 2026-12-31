@@ -20,15 +20,16 @@ use ader_hooks::{
     StreamMasker, TokenBudget,
 };
 use ader_llm::{
-    Attempt, Billing, Chain, LlmError, Message, Provider, Request, Response, StopReason, StreamEvent,
-    SystemBlock, Tool, ToolUse, Usage, UsageKnown,
+    Attempt, Billing, CacheTtl, Chain, LlmError, Message, Provider, Request, Response, StopReason,
+    StreamEvent, SystemBlock, Tool, ToolUse, Usage, UsageKnown,
 };
 use ader_mcp::Servers;
 use ader_tools::{SanitizedCatalog, Source, ToolCatalog, ToolHost, ToolProvider};
 use serde_json::{json, Value};
 
+use crate::cache::{CacheMiss, Sending};
 use crate::conversation::Conversation;
-use crate::cost_log::{CostLog, Requests};
+use crate::cost_log::{CostLog, Prompt, Requests};
 use crate::project::ProjectContext;
 use crate::prompt::{Prefix, TOOL_NAME};
 use crate::route::{Fallback, ModelTurns, Route};
@@ -109,6 +110,8 @@ pub enum Event {
         /// Which fields of `usage` the provider reported; the others are 0 there but unknown.
         usage_known: UsageKnown,
         cache_hit_rate: Option<f64>,
+        /// The request read less from the cache than the one before it had left there.
+        cache_miss: Option<CacheMiss>,
         cost_usd: Option<f64>,
     },
     /// A model gave no answer and the next one of the role takes over the turn.
@@ -574,17 +577,25 @@ impl Agent {
                     script_s,
                 }
             }
-            Event::Turn { turn, provider, model, usage, usage_known, cache_hit_rate, cost_usd } => {
-                Event::Turn {
-                    turn,
-                    provider: mask(provider),
-                    model: mask(model),
-                    usage,
-                    usage_known,
-                    cache_hit_rate,
-                    cost_usd,
-                }
-            }
+            Event::Turn {
+                turn,
+                provider,
+                model,
+                usage,
+                usage_known,
+                cache_hit_rate,
+                cache_miss,
+                cost_usd,
+            } => Event::Turn {
+                turn,
+                provider: mask(provider),
+                model: mask(model),
+                usage,
+                usage_known,
+                cache_hit_rate,
+                cache_miss,
+                cost_usd,
+            },
             Event::ModelFallback(fallback) => Event::ModelFallback(fallback.masked(&mask)),
             Event::Retry { turn, model, reason, wait, attempt, attempts } => {
                 Event::Retry { turn, model: mask(model), reason, wait, attempt, attempts }
@@ -744,6 +755,7 @@ impl Agent {
                 "prefix_hash": prefix.hash,
                 "config": {
                     "max_tokens": task.config.model.max_tokens,
+                    "cache_ttl": task.config.model.cache_ttl,
                     "max_file_kb": task.config.budget.max_file_kb,
                     "script_s": task.config.budget.script_s,
                     "tokens": task.config.budget.tokens,
@@ -903,14 +915,15 @@ impl Agent {
             max_reply_bytes: DEFAULT_MAX_REPLY_BYTES,
             max_pending_reply_bytes: DEFAULT_MAX_PENDING_REPLY_BYTES,
         };
+        let cache_ttl = CacheTtl::parse(&config.model.cache_ttl).unwrap_or_default();
         let budget = TokenBudget::new(config.budget.tokens);
         let mut pauses = 0u32;
 
         // The history keeps what happened; what leaves is masked at the sinks (the request below, the
         // session log, the events), so that one value is masked the same way wherever it is written.
-        conversation.begin(task.prompt);
-        let Conversation { history, previous_last, store, .. } = conversation;
-        log(session, on_event, json!({"type": "user", "time": now_rfc3339(), "text": task.prompt}));
+        let prompt = conversation.begin(task.prompt);
+        let Conversation { history, previous_last, cached, store, .. } = conversation;
+        log(session, on_event, json!({"type": "user", "time": now_rfc3339(), "text": prompt}));
         let mut hints = Hints::default();
         let mut last_text = String::new();
 
@@ -928,6 +941,7 @@ impl Agent {
                 messages: with_cache_flags(history, *previous_last),
                 max_tokens: config.model.max_tokens,
                 effort: config.model.effort.clone(),
+                cache_ttl,
                 // What the budget still allows, so the provider stops retrying billed attempts at it.
                 token_allowance: Some(budget.limit().saturating_sub(budget.used())),
             };
@@ -948,6 +962,7 @@ impl Agent {
                 Err(why) => return Finish::error(String::new(), why),
             }
             let before = previous_last.replace(history.len() - 1);
+            let mut sending = Sending::new(&outbound.messages, cached.as_ref());
             let mut streamed = String::new();
             let mut requests = Requests::default();
             // The text and the retries of one call both go to `on_event`, one at a time.
@@ -965,6 +980,7 @@ impl Agent {
             let mut on_attempt = |a: Attempt| {
                 requests.note(a);
                 if let Attempt::Failed { outcome: reason, wait, next: attempt, of: attempts, .. } = a {
+                    sending.again_after(wait);
                     if wait > SILENT_WAIT {
                         let model = model.to_owned();
                         (events.borrow_mut())(Event::Retry { turn, model, reason, wait, attempt, attempts });
@@ -984,7 +1000,12 @@ impl Agent {
                 }
             };
             let answer_began = requests.answer_began;
-            if let Err(problem) = costs.record(route, turn, &prefix.hash, requests.finish(&sent)) {
+            let cache_miss = sent
+                .as_ref()
+                .ok()
+                .and_then(|r| sending.answered(cached, route.name(), &prefix.hash, cache_ttl, r));
+            let prompt = Prompt { prefix_hash: &prefix.hash, ttl: cache_ttl, miss: cache_miss };
+            if let Err(problem) = costs.record(route, turn, &prompt, requests.finish(&sent)) {
                 on_event(Event::SessionError(problem));
             }
             let tail = masker.finish();
@@ -1097,6 +1118,7 @@ impl Agent {
                 usage: response.usage,
                 usage_known: response.known,
                 cache_hit_rate: hit_rate,
+                cache_miss,
                 cost_usd: cost,
             });
             history.push(Message::Assistant { blocks: response.blocks.clone() });
@@ -1116,6 +1138,7 @@ impl Agent {
                     "cost_usd": cost,
                     "prefix_hash": prefix.hash,
                     "cache_hit_rate": hit_rate,
+                    "cache_miss": cache_miss.map(|miss| miss.fields()),
                 }),
             );
 

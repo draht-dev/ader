@@ -17,8 +17,8 @@ use crate::http::{parse_retry_after, MAX_RETRY_AFTER_SECS};
 use crate::sse::SseParser;
 use crate::strict;
 use crate::{
-    Attempt, Billing, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse, Usage,
-    UsageKnown,
+    Attempt, Billing, CacheTtl, Message, Provider, Request, Response, StopReason, StreamEvent, ToolUse,
+    Usage, UsageKnown,
 };
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
@@ -1018,15 +1018,12 @@ const NESTED_COUNTS: [&str; 3] = [
 const COUNT_FIELDS: [&str; 4] =
     ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"];
 
-fn cache_control() -> Value {
-    json!({"type": "ephemeral"})
-}
-
-fn with_cache(mut block: Value, cache: bool) -> Value {
-    if cache {
-        block["cache_control"] = cache_control();
+/// Five minutes is what the API takes without a `ttl`, so such a request looks as it always did.
+fn cache_control(ttl: CacheTtl) -> Value {
+    match ttl {
+        CacheTtl::FiveMinutes => json!({"type": "ephemeral"}),
+        CacheTtl::OneHour => json!({"type": "ephemeral", "ttl": ttl.name()}),
     }
-    block
 }
 
 fn is_blank_text(block: &Value) -> bool {
@@ -1037,6 +1034,12 @@ fn is_blank_text(block: &Value) -> bool {
 /// Request JSON. Deliberately absent: `temperature`/`top_p`/`top_k` (rejected by these
 /// models), `thinking` (adaptive by default) and `tool_choice` (auto by default).
 pub(crate) fn build_body(req: &Request, eager: bool) -> Value {
+    let with_cache = |mut block: Value, cache: bool| {
+        if cache {
+            block["cache_control"] = cache_control(req.cache_ttl);
+        }
+        block
+    };
     let mut tool = json!({
         "name": req.tool.name,
         "description": req.tool.description,
@@ -1161,6 +1164,7 @@ mod tests {
             messages: vec![],
             max_tokens: 10,
             effort: None,
+            cache_ttl: CacheTtl::default(),
             token_allowance: None,
         };
         assert_eq!(build_body(&req, true)["tools"][0]["eager_input_streaming"], true);

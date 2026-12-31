@@ -31,7 +31,7 @@
 // (or with a single turn) is NA. A hash mismatch is a FAIL even then.
 import { existsSync, readFileSync } from "node:fs";
 const MINIMUMS = [ // tokens, by model id without date suffix
-  [512, /^claude-(opus-5(-5)?|fable-5(-[12])?|mythos-5(-[12])?|sonnet-5-5|haiku-5-5)$/],
+  [512, /^claude-(opus-5(-[56])?|fable-5(-[12])?|mythos-5(-[12])?|sonnet-5-[56]|haiku-5-5)$/],
   [1024, /^claude-(opus-4-8|sonnet-5|sonnet-4-6|sonnet-4-5|opus-4-1|opus-4|sonnet-4)$/],
   [2048, /^claude-(opus-4-7|mythos-preview|haiku-3-5)$/],
   [4096, /^claude-(opus-4-6|opus-4-5|haiku-4-5)$/],

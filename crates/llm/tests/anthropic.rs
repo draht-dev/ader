@@ -9,8 +9,8 @@ use std::thread;
 use std::time::Duration;
 
 use ader_llm::{
-    cost_usd, Anthropic, Auth, LlmError, Message, Provider, Request, StopReason, StreamEvent, SystemBlock,
-    Tool, Usage,
+    cost_usd, Anthropic, Auth, CacheTtl, LlmError, Message, Provider, Request, StopReason, StreamEvent,
+    SystemBlock, Tool, Usage,
 };
 use serde_json::{json, Value};
 
@@ -238,6 +238,7 @@ fn request() -> Request {
         messages: vec![Message::User { text: "hi".into(), cache: false }],
         max_tokens: 1024,
         effort: None,
+        cache_ttl: CacheTtl::default(),
         token_allowance: None,
     }
 }
@@ -313,6 +314,25 @@ fn request_body_shape() {
     assert_eq!(results[1]["is_error"], true);
     assert_eq!(results[1]["cache_control"], json!({"type": "ephemeral"}));
     assert_eq!(body.to_string().matches("cache_control").count(), 2);
+}
+
+#[test]
+fn an_hour_of_cache_is_asked_for_on_every_breakpoint() {
+    let mut req = request();
+    req.system = vec![SystemBlock { text: "stable".into(), cache: true }];
+    req.messages = vec![Message::User { text: "go".into(), cache: true }];
+    let mut sent = Vec::new();
+    for ttl in [CacheTtl::FiveMinutes, CacheTtl::OneHour] {
+        req.cache_ttl = ttl;
+        let mock = Mock::start(vec![Reply::sse(vec![sse(&text_stream(&["x"]))])]);
+        run(&mock.client(api_key()), &req).0.unwrap();
+        let body = mock.first().1;
+        let marks =
+            [&body["system"][0], &body["messages"][0]["content"][0]].map(|b| b["cache_control"].clone());
+        assert_eq!(marks[0], marks[1]);
+        sent.push(marks[0].clone());
+    }
+    assert_eq!(sent, [json!({"type": "ephemeral"}), json!({"type": "ephemeral", "ttl": "1h"})]);
 }
 
 #[test]

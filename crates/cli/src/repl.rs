@@ -7,6 +7,7 @@
 
 mod picker;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,9 +35,9 @@ const MAX_PROMPT_BYTES: usize = 1 << 20;
 const POLL: Timespec = Timespec { tv_sec: 0, tv_nsec: 100_000_000 };
 
 const HELP: &str = "\
-Type a prompt and press Enter. All prompts share one conversation; budgets count per prompt.
+Type a prompt and press Enter. All prompts to a model share one conversation; budgets count per prompt.
   /model      choose a model, or use /model provider/id or /model role
-  /new        start a fresh conversation
+  /new        start a fresh conversation with the current model
   /help       show this help
   /exit       end ader (or /quit, or Ctrl+D)
   <<END       start a prompt of several lines; a line with only END sends it (any word will do)
@@ -101,7 +102,7 @@ pub fn start(
     let (agent, mut active) = loop {
         let mut next = config.clone();
         if pick {
-            match input.pick(root, &config.model.use_, true) {
+            match input.pick(root, &config.model.use_, &[], true) {
                 Entered::Model(choice) => next.model.use_ = choice,
                 Entered::Refused(why) => {
                     say(format_args!("ader: {why}"));
@@ -145,11 +146,18 @@ pub fn start(
     };
     let mut agent = attach(agent);
     let mut conversation = Conversation::new();
+    // The conversations of the models that were switched away from. A provider's cache belongs to one model and
+    // to an unchanged history, so going on with the old one is what lets it be read again.
+    let mut kept: BTreeMap<String, Kept> = BTreeMap::new();
+    let mut prompts = 0u64;
     let mut answer = AnswerStream::new(&signals.cancel);
     let mut log_named = false;
     loop {
         let entered = match input.next() {
-            Entered::Model(choice) if choice.is_empty() => input.pick(root, &active, false),
+            Entered::Model(choice) if choice.is_empty() => {
+                let names: Vec<&str> = kept.keys().map(String::as_str).collect();
+                input.pick(root, &active, &names, false)
+            }
             other => other,
         };
         let prompt = match entered {
@@ -164,9 +172,24 @@ pub fn start(
                     Ok(replacement) => {
                         agent = attach(replacement);
                         config = next;
+                        let left = std::mem::take(&mut conversation);
+                        if left.messages() > 0 {
+                            kept.insert(active, Kept { conversation: left, prompts });
+                        }
                         active = choice;
-                        conversation = Conversation::new();
-                        say(format_args!("Using {active} · started a fresh conversation"));
+                        match kept.remove(&active) {
+                            Some(mut back) => {
+                                if back.prompts < prompts {
+                                    back.conversation.was_away();
+                                }
+                                conversation = back.conversation;
+                                say(format_args!(
+                                    "Using {active} · back in its conversation ({} messages)",
+                                    conversation.messages()
+                                ));
+                            }
+                            None => say(format_args!("Using {active} · started a fresh conversation")),
+                        }
                     }
                     Err(error) => {
                         say(format_args!("ader: {error}"));
@@ -189,6 +212,7 @@ pub fn start(
             Entered::End => return signals.leaving().unwrap_or(ExitCode::SUCCESS),
         };
         let task = Task { prompt: &prompt, project_root: root, config: &config, session };
+        prompts += 1;
         run(&agent, &mut conversation, &mut answer, &task, &signals, &mut log_named);
         // A Ctrl+C that ended the task, or came just after it, is not meant for the next line.
         signals.take_interrupt();
@@ -196,6 +220,13 @@ pub fn start(
             return code;
         }
     }
+}
+
+/// The conversation of a model that is not in use.
+struct Kept {
+    conversation: Conversation,
+    /// How many prompts the session had when it was left.
+    prompts: u64,
 }
 
 /// The name of a server, with a mark if it is a program that no sandbox holds.

@@ -9,7 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use ader_llm::{
-    LlmError, Message, OpenAi, OpenAiFlavor, Provider, Request, Response, StopReason, StreamEvent,
+    CacheTtl, LlmError, Message, OpenAi, OpenAiFlavor, Provider, Request, Response, StopReason, StreamEvent,
     SystemBlock, Tool, Usage, UsageKnown,
 };
 use serde_json::{json, Value};
@@ -218,6 +218,7 @@ fn request() -> Request {
         messages: vec![Message::User { text: "hi".into(), cache: false }],
         max_tokens: 1024,
         effort: None,
+        cache_ttl: CacheTtl::default(),
         token_allowance: None,
     }
 }

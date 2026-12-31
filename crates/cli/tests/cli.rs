@@ -2288,8 +2288,8 @@ fn a_named_fifo_is_refused_and_does_not_hang() {
 /// thirty seconds) they still answer at once.
 #[cfg(target_os = "linux")]
 #[test]
-fn help_and_version_do_not_wait_for_the_handover() {
-    for flag in ["--version", "--help"] {
+fn informational_commands_do_not_wait_for_the_handover() {
+    for flag in ["--version", "--help", "--cache-report"] {
         let mut child = Command::new("bash")
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -2319,6 +2319,17 @@ fn help_and_version_do_not_wait_for_the_handover() {
         };
         assert_eq!(status.expect(flag).code(), Some(0), "{flag}");
     }
+}
+
+/// The cache report does not read the handover, so it cannot mask what is in it and must not quote the folder.
+#[test]
+fn the_cache_report_does_not_quote_the_folder_it_was_given() {
+    let typed = "sk-ant-typed-as-a-folder";
+    let out =
+        Command::new(env!("CARGO_BIN_EXE_ader")).args(["--cache-report", "-C", typed]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(stderr(&out), "ader: the project folder does not exist\n");
+    assert!(out.stdout.is_empty());
 }
 
 /// A handover that is refused leaves the redactor without the credential it carried, so an argument

@@ -248,6 +248,84 @@ fn a_new_prompt_keeps_a_cache_breakpoint_where_the_last_request_ended() {
     assert_eq!(flags, [true, false, true]);
 }
 
+fn cached(mut reply: Reply, read: u64, write: u64) -> Reply {
+    if let Ok(response) = &mut reply {
+        response.usage = Usage { input: 0, output: 1, cache_read: read, cache_write: write };
+    }
+    reply
+}
+
+/// The `cache_miss` of every line of the cost log.
+fn logged_misses(s: &Session) -> Vec<Value> {
+    let log = fs::read_to_string(s.path().join(".ader/costs.jsonl")).unwrap();
+    log.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()["cache_miss"].clone()).collect()
+}
+
+#[test]
+fn a_cache_that_lost_what_was_sent_is_noticed_across_prompts() {
+    let s = Session::new();
+    s.run(
+        &["first", "second", "third"],
+        vec![
+            cached(scripts(&[("a", "return 1")]), 0, 1000),
+            cached(done("one"), 1000, 50),
+            cached(done("two"), 1050, 50),
+            cached(done("three"), 400, 750),
+        ],
+    );
+    let lost = json!({"reason": "unexplained", "expected": 1100, "read": 400});
+    assert_eq!(logged_misses(&s), [Value::Null, Value::Null, Value::Null, lost]);
+}
+
+#[test]
+fn nothing_ader_does_to_a_conversation_looks_like_a_changed_history() {
+    // Every way a prompt can end, each followed by a request that reads nothing: were a sent message changed, the
+    // reason would say so.
+    let s = Session::new();
+    s.run(
+        &["first", "second", "third", "fourth"],
+        vec![
+            cached(Ok(response(vec![thinking(), text("cut")], StopReason::MaxTokens)), 0, 1000),
+            cached(scripts(&[("a", "return 1")]), 0, 1000),
+            Err(LlmError::InvalidRequest("no".into())),
+            cached(done("three"), 0, 1000),
+            Err(LlmError::InvalidRequest("no".into())),
+        ],
+    );
+    let reasons: Vec<Value> = logged_misses(&s).iter().map(|miss| miss["reason"].clone()).collect();
+    assert_eq!(reasons, [json!(null), json!("unexplained"), json!(null), json!("unexplained"), json!(null)]);
+}
+
+#[test]
+fn a_model_that_was_away_is_told_once_and_after_what_is_cached() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let replies = vec![done("one"), Err(LlmError::InvalidRequest("no".into())), done("two"), done("three")];
+    let provider = Fake { replies: Mutex::new(replies.into()), seen: seen.clone(), cancel_at: None };
+    let agent = Agent::new(Box::new(provider), Box::new(QuickJs));
+    let s = Session::new();
+    let mut conversation = Conversation::new();
+    // Nobody can come back to a conversation that has not begun.
+    conversation.was_away();
+    for (prompt, away) in [("first", false), ("lost", true), ("second", false), ("third", false)] {
+        if away {
+            conversation.was_away();
+        }
+        let task = Task { prompt, project_root: s.path(), config: &s.config, session: false };
+        agent.run_in(&mut conversation, &task, &AtomicBool::new(false), &mut |_| {});
+    }
+    let requests = seen.lock().unwrap().clone();
+    let last = |request: &Request| match request.messages.last() {
+        Some(Message::User { text, .. }) => text.clone(),
+        other => panic!("{other:?}"),
+    };
+    let texts: Vec<String> = requests.iter().map(last).collect();
+    assert_eq!((texts[0].as_str(), texts[3].as_str()), ("first", "third"));
+    // The prompt that failed was taken out again, and the note with it.
+    assert!(texts[1].contains("another model") && texts[1].ends_with("\n\nlost"), "{texts:?}");
+    assert!(texts[2].contains("another model") && texts[2].ends_with("\n\nsecond"), "{texts:?}");
+    assert_eq!(plain(&requests[2].messages)[..2], plain(&requests[3].messages)[..2]);
+}
+
 #[test]
 fn budgets_and_reports_are_per_prompt() {
     let mut s = Session::new();
