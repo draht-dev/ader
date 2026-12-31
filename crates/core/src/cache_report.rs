@@ -1,6 +1,6 @@
 //! What the prompt cache was worth, from the cost log of a project (docs/cache.md).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufReader};
 use std::os::unix::fs::OpenOptionsExt;
@@ -20,7 +20,8 @@ const FIRST_REQUEST: &str = "first_request";
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CacheTotals {
     pub requests: u64,
-    /// Requests whose provider did not say how much it read from the cache. They are in no other count.
+    /// Requests whose provider did not say how much it read from the cache, or, where it tells that apart from other
+    /// input, how much it wrote. They are in no other count.
     pub unreported: u64,
     pub read: u64,
     pub write: u64,
@@ -246,8 +247,11 @@ impl Call {
         let text = |key: &str| line[key].as_str().map(str::to_owned);
         let count = |key: &str| line["usage"][key].as_u64();
         let miss = &line["cache_miss"];
+        let provider = text("provider")?;
+        // Anthropic does not count writes as uncached input, so without them the sum is unknown. The others have none.
+        let whole = provider != "anthropic" || count("cache_write").is_some();
         Some(Self {
-            provider: text("provider")?,
+            provider,
             model: text("model")?,
             role: text("role"),
             run: text("run")?,
@@ -257,7 +261,7 @@ impl Call {
             // Versions that did not write it had five minutes.
             ttl: line["cache_ttl"].as_str().and_then(CacheTtl::parse).unwrap_or_default(),
             // Without the uncached input there is no rate either.
-            read: count("input").and(count("cache_read")),
+            read: count("input").and(count("cache_read")).filter(|_| whole),
             write: count("cache_write").unwrap_or(0),
             uncached: count("input").unwrap_or(0),
             output: count("output").unwrap_or(0),
@@ -289,6 +293,9 @@ impl Call {
 struct Warm {
     /// By model: each prefix hash and until when it lives.
     models: HashMap<String, HashMap<String, u64>>,
+    /// Model and run of the tasks that began. A second request of the first turn, after a failed one, finds what
+    /// its own task left.
+    began: HashSet<(String, String)>,
 }
 
 impl Warm {
@@ -305,7 +312,8 @@ impl Warm {
         let same = prefixes.get(&call.prefix_hash).is_some_and(lives);
         let other = prefixes.values().any(lives);
         prefixes.insert(call.prefix_hash.clone(), call.time + call.ttl.duration().as_secs());
-        if call.turn != 1 || call.write == 0 {
+        let first = call.turn == 1 && self.began.insert((call.name(), call.run.clone()));
+        if !first || call.write == 0 {
             return None;
         }
         let reason = match (same, other) {
@@ -396,6 +404,29 @@ mod tests {
                 ("prefix_changed", true, 1, 600)
             ]
         );
+    }
+
+    #[test]
+    fn a_retry_is_not_compared_with_the_attempt_before_it() {
+        let mut failed = call("r2", 1, 1, "h", 1000, 7);
+        failed["outcome"] = json!("stream_error");
+        let mut retry = call("r2", 1, 1, "h", 0, 1007);
+        retry["attempt"] = json!(2);
+        let report = report(&[call("r1", 1, 0, "h", 0, 1000), failed, retry]);
+        assert_eq!(misses(&report), [("first_request", true, 1, 1000)]);
+        assert_eq!(report.total.requests, 3);
+    }
+
+    #[test]
+    fn an_unknown_write_makes_the_rate_of_an_anthropic_request_unknown() {
+        let mut unknown = call("r1", 2, 0, "h", 100, 0);
+        unknown["usage"] = json!({"input": 100, "output": 1, "cache_read": 100, "cache_write": null});
+        let mut openai = unknown.clone();
+        openai["provider"] = json!("openai");
+        let report = report(&[unknown, openai]);
+        let anthropic = &report.providers["anthropic"];
+        assert_eq!((anthropic.unreported, anthropic.hit_rate(), anthropic.later_hit_rate()), (1, None, None));
+        assert_eq!(report.providers["openai"].hit_rate(), Some(0.5));
     }
 
     #[test]

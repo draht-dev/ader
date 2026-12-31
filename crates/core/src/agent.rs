@@ -962,7 +962,7 @@ impl Agent {
                 Err(why) => return Finish::error(String::new(), why),
             }
             let before = previous_last.replace(history.len() - 1);
-            let sending = Sending::new(&outbound.messages, cached.as_ref());
+            let mut sending = Sending::new(&outbound.messages, cached.as_ref());
             let mut streamed = String::new();
             let mut requests = Requests::default();
             // The text and the retries of one call both go to `on_event`, one at a time.
@@ -980,6 +980,7 @@ impl Agent {
             let mut on_attempt = |a: Attempt| {
                 requests.note(a);
                 if let Attempt::Failed { outcome: reason, wait, next: attempt, of: attempts, .. } = a {
+                    sending.again_after(wait);
                     if wait > SILENT_WAIT {
                         let model = model.to_owned();
                         (events.borrow_mut())(Event::Retry { turn, model, reason, wait, attempt, attempts });

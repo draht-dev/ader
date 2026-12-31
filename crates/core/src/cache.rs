@@ -54,6 +54,8 @@ pub(crate) struct Left {
     fingerprint: Fingerprint,
     tokens: u64,
     sent: Instant,
+    /// How long it stays there after `sent`, whatever the next request asks for.
+    ttl: CacheTtl,
 }
 
 /// A request that is about to be sent.
@@ -62,6 +64,7 @@ pub(crate) struct Sending {
     fingerprint: Fingerprint,
     /// The same messages as in the request before, as far as that one went.
     same_history: bool,
+    /// When the attempt that is answered began.
     at: Instant,
 }
 
@@ -77,6 +80,11 @@ impl Sending {
         }
         let fingerprint = hasher.finalize().into();
         Self { messages: messages.len(), fingerprint, same_history, at: Instant::now() }
+    }
+
+    /// The attempt failed, and the next one begins after `wait`.
+    pub(crate) fn again_after(&mut self, wait: Duration) {
+        self.at = Instant::now() + wait;
     }
 
     /// Compares the answer of `model` (`provider/model-id`) with what `left` promised, and leaves there what
@@ -102,24 +110,24 @@ impl Sending {
             fingerprint: self.fingerprint,
             tokens,
             sent: self.at,
+            ttl,
         };
         let before = left.replace(now)?;
         if !known.cache_read || usage.cache_read >= before.tokens {
             return None;
         }
-        let idle = self.at.saturating_duration_since(before.sent);
-        let reason = self.reason(&before, model, prefix_hash, idle, ttl);
+        let reason = self.reason(&before, model, prefix_hash);
         Some(CacheMiss { reason, expected: before.tokens, read: usage.cache_read })
     }
 
-    fn reason(&self, before: &Left, model: &str, hash: &str, idle: Duration, ttl: CacheTtl) -> &'static str {
+    fn reason(&self, before: &Left, model: &str, hash: &str) -> &'static str {
         if before.model != model {
             MODEL_CHANGED
         } else if before.prefix_hash != hash {
             PREFIX_CHANGED
         } else if !self.same_history {
             HISTORY_CHANGED
-        } else if idle >= ttl.duration() {
+        } else if self.at.saturating_duration_since(before.sent) >= before.ttl.duration() {
             EXPIRED
         } else {
             UNEXPLAINED
@@ -217,14 +225,30 @@ mod tests {
 
     #[test]
     fn a_pause_expires_a_cache_by_its_own_lifetime() {
-        let before = left(MODEL).unwrap();
-        let sending = Sending::new(&[user("a", false), user("b", true)], Some(&before));
-        let reason =
-            |minutes: u64, ttl| sending.reason(&before, MODEL, "h", Duration::from_secs(minutes * 60), ttl);
+        // The lifetime is that of the request before; the one that comes now always asks for the other.
+        let reason = |minutes: u64, ttl| {
+            let mut left = left(MODEL);
+            left.as_mut().unwrap().ttl = ttl;
+            let mut sending = Sending::new(&[user("a", false), user("b", true)], left.as_ref());
+            sending.at = left.as_ref().unwrap().sent + Duration::from_secs(minutes * 60);
+            let other = if ttl == CacheTtl::OneHour { CacheTtl::FiveMinutes } else { CacheTtl::OneHour };
+            let miss = sending.answered(&mut left, MODEL, "h", other, &answer(0, 10)).unwrap();
+            assert_eq!(left.unwrap().ttl, other);
+            miss.reason
+        };
         assert_eq!(reason(4, CacheTtl::FiveMinutes), UNEXPLAINED);
         assert_eq!(reason(5, CacheTtl::FiveMinutes), EXPIRED);
         assert_eq!(reason(59, CacheTtl::OneHour), UNEXPLAINED);
         assert_eq!(reason(60, CacheTtl::OneHour), EXPIRED);
+    }
+
+    #[test]
+    fn the_wait_before_a_retry_counts_as_a_pause() {
+        let mut left = left(MODEL);
+        let mut sending = Sending::new(&[user("a", false), user("b", true)], left.as_ref());
+        sending.again_after(CacheTtl::FiveMinutes.duration());
+        let miss = sending.answered(&mut left, MODEL, "h", CacheTtl::FiveMinutes, &answer(0, 10));
+        assert_eq!(miss.unwrap().reason, EXPIRED);
     }
 
     #[test]

@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use ader_core::{CacheReport, CacheTotals, Misses};
 
 use crate::sanitize::one_line;
-use crate::{events, root_problem, say, sink, USAGE_ERROR};
+use crate::{events, root_fault, say, sink, USAGE_ERROR};
 
 /// The text report shows this many of the last tasks; the JSON one has all.
 const TASKS: usize = 10;
@@ -14,8 +14,9 @@ const MAX_NAME_CHARS: usize = 60;
 
 pub fn report(root: Option<PathBuf>, json: bool) -> ExitCode {
     let root = root.unwrap_or_else(|| PathBuf::from("."));
-    if let Some(message) = root_problem(&root) {
-        say(format_args!("ader: {message}"));
+    if let Some(why) = root_fault(&root) {
+        // Not the path: a credential of the handover, which was not read, would not be masked in it.
+        say(format_args!("ader: the project folder {why}"));
         return ExitCode::from(USAGE_ERROR);
     }
     let report = match CacheReport::load(&root) {

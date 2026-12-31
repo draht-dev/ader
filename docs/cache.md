@@ -25,7 +25,7 @@ report shows the last ten, the JSON all.
 A hit rate measures the task as well as the cache: a turn that brings a large new file has a low rate even if everything sent
 before was read back. Whether the cache works is what the list of misses below the table says.
 
-A request whose provider reports no cache count is in no rate. "Saved" needs a price table, which ader has for
+A request whose provider reports no cache count is in no rate; for Anthropic that includes a missing count of written tokens. "Saved" needs a price table, which ader has for
 Anthropic and OpenAI models.
 
 ### Misses
@@ -41,7 +41,8 @@ Anthropic and OpenAI models.
 
 Within a conversation ader compares each request with the one before. Anthropic has to read back all that
 the request before left in the cache; the others cache by themselves and in steps, so there it is a miss only if a
-request reads less than the one before. Between tasks only providers that report cache writes are compared.
+request reads less than the one before. Between tasks only providers that report cache writes are compared, and only the first request
+of each task: a retry is not.
 
 `turn.cache_miss` in the [event stream](events.md) and `cache_miss` in the session log and the
 [cost log](router.md#cost-log) say the same for a single request.
