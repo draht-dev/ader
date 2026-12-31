@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use ader_config::{ModelChoice, EFFORT_LEVELS};
+use ader_config::{ModelChoice, CACHE_TTLS, EFFORT_LEVELS};
 use lexopt::prelude::*;
 
 pub const USAGE: &str = "\
@@ -24,6 +24,9 @@ Options:
                          role of .draht/router.json: a chain of models with fallback (docs/router.md)
       --pick-model       Open the model picker before the first terminal prompt
       --effort <level>   Effort: low, medium, high, xhigh or max
+      --cache-ttl <t>    How long Anthropic keeps the cached prompt: 5m (default) or 1h (docs/cache.md)
+      --cache-report     Show what the prompt cache read, missed and saved in this project, and exit;
+                         with --mode json as one line of JSON
       --no-session       Do not write a session log or a cost log to .ader/
   -V, --version          Print the version
   -h, --help             Print this help
@@ -46,6 +49,7 @@ pub enum Mode {
 pub enum Command {
     Help,
     Version,
+    CacheReport { root: Option<PathBuf>, json: bool },
     Run(Options),
 }
 
@@ -58,6 +62,7 @@ pub struct Options {
     pub model: Option<String>,
     pub pick_model: bool,
     pub effort: Option<String>,
+    pub cache_ttl: Option<String>,
     pub session: bool,
 }
 
@@ -71,6 +76,8 @@ pub fn parse(args: impl IntoIterator<Item = std::ffi::OsString>, terminal: bool)
     let mut model = None;
     let mut pick_model = false;
     let mut effort = None;
+    let mut cache_ttl = None;
+    let mut cache_report = false;
     let mut session = true;
     let err = |e: lexopt::Error| e.to_string();
     while let Some(arg) = parser.next().map_err(err)? {
@@ -104,9 +111,24 @@ pub fn parse(args: impl IntoIterator<Item = std::ffi::OsString>, terminal: bool)
                 }
                 effort = Some(level);
             }
+            Long("cache-ttl") => {
+                let ttl = parser.value().map_err(err)?.string().map_err(err)?;
+                if !CACHE_TTLS.contains(&ttl.as_str()) {
+                    return Err(format!("--cache-ttl expects {}, got `{ttl}`", CACHE_TTLS.join(" or ")));
+                }
+                cache_ttl = Some(ttl);
+            }
+            Long("cache-report") => cache_report = true,
             Long("no-session") => session = false,
             other => return Err(other.unexpected().to_string()),
         }
+    }
+    if cache_report {
+        return match (mode, task) {
+            (Mode::Rpc, _) => Err("--cache-report has no rpc mode".into()),
+            (_, Some(_)) => Err("--cache-report runs no task, so it takes no -p".into()),
+            (mode, None) => Ok(Command::CacheReport { root, json: mode == Mode::Json }),
+        };
     }
     let task = match (mode, task) {
         (Mode::Rpc, Some(_)) => return Err("--mode rpc takes its tasks as prompt commands, not -p".into()),
@@ -126,7 +148,7 @@ pub fn parse(args: impl IntoIterator<Item = std::ffi::OsString>, terminal: bool)
     if pick_model && (mode != Mode::Repl || model.is_some()) {
         return Err("--pick-model requires a terminal session without --model".into());
     }
-    Ok(Command::Run(Options { mode, task, root, model, pick_model, effort, session }))
+    Ok(Command::Run(Options { mode, task, root, model, pick_model, effort, cache_ttl, session }))
 }
 
 #[cfg(test)]
@@ -195,6 +217,27 @@ mod tests {
             [&["--mode", "rpc", "-p", "t"][..], &["--mode", "json"][..], &["--mode", "tui", "-p", "t"][..]]
         {
             assert!(parse_str(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn the_cache_options() {
+        let Ok(Command::Run(o)) = parse_str(&["-p", "t", "--cache-ttl", "1h"]) else {
+            panic!("expected a run")
+        };
+        assert_eq!(o.cache_ttl.as_deref(), Some("1h"));
+        let report = |args: &[&str]| parse_str(args);
+        assert_eq!(report(&["--cache-report"]), Ok(Command::CacheReport { root: None, json: false }));
+        assert_eq!(
+            report(&["-C", "/p", "--mode", "json", "--cache-report"]),
+            Ok(Command::CacheReport { root: Some("/p".into()), json: true })
+        );
+        for args in [
+            &["-p", "t", "--cache-ttl", "2h"][..],
+            &["--cache-report", "-p", "t"][..],
+            &["--cache-report", "--mode", "rpc"][..],
+        ] {
+            assert!(report(args).is_err(), "{args:?}");
         }
     }
 

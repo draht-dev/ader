@@ -6,13 +6,14 @@ use std::io;
 use std::path::Path;
 
 use ader_hooks::{now_rfc3339, Redactor, StateLog};
-use ader_llm::{Attempt, Billing, LlmError, Response, Usage};
+use ader_llm::{Attempt, Billing, CacheTtl, LlmError, Response, Usage};
 use serde_json::{json, Value};
 
 use crate::agent::{cache_hit_rate, usage_json};
+use crate::cache::CacheMiss;
 use crate::route::Route;
 
-const FILE_NAME: &str = "costs.jsonl";
+pub(crate) const FILE_NAME: &str = "costs.jsonl";
 /// Schema version, in every line as `"v"`.
 const VERSION: u32 = 1;
 /// At most this many bytes are appended per run.
@@ -66,6 +67,14 @@ impl Requests {
     }
 }
 
+/// What is the same for all requests of one model call.
+pub(crate) struct Prompt<'a> {
+    pub(crate) prefix_hash: &'a str,
+    pub(crate) ttl: CacheTtl,
+    /// Of the request that was answered.
+    pub(crate) miss: Option<CacheMiss>,
+}
+
 pub(crate) struct CostLog {
     /// `None` when off: no session, or a failure that was reported.
     log: Option<StateLog>,
@@ -103,7 +112,7 @@ impl CostLog {
         &mut self,
         route: &Route,
         turn: u32,
-        prefix_hash: &str,
+        prompt: &Prompt,
         requests: Vec<Ended>,
     ) -> Result<(), String> {
         for request in requests {
@@ -128,8 +137,10 @@ impl CostLog {
                 "usage": usage_json(&billing.usage, billing.known),
                 "billed_tokens": billing.budget_tokens(),
                 "cost_usd": cost,
-                "prefix_hash": prefix_hash,
+                "prefix_hash": prompt.prefix_hash,
                 "cache_hit_rate": cache_hit_rate(&billing.usage, billing.known),
+                "cache_ttl": prompt.ttl.name(),
+                "cache_miss": prompt.miss.filter(|_| request.outcome == "ok").map(|miss| miss.fields()),
             }))?;
         }
         if let Some(warning) = self.log.as_ref().and_then(StateLog::take_permissions_warning) {
@@ -197,6 +208,8 @@ mod tests {
         }
     }
 
+    const PROMPT: Prompt = Prompt { prefix_hash: "hash", ttl: CacheTtl::FiveMinutes, miss: None };
+
     fn call() -> Vec<Ended> {
         let mut requests = Requests::default();
         requests.note(Attempt::Sent { answer_began: false });
@@ -210,7 +223,7 @@ mod tests {
         log.limit = 2000;
         let route = Route::single("anthropic/m", &Silent);
         let problems: Vec<String> =
-            (1..20).filter_map(|turn| log.record(&route, turn, "hash", call()).err()).collect();
+            (1..20).filter_map(|turn| log.record(&route, turn, &PROMPT, call()).err()).collect();
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(problems[0].contains("2000 bytes"), "{problems:?}");
         let text = fs::read_to_string(dir.path().join(".ader/costs.jsonl")).unwrap();
@@ -221,7 +234,7 @@ mod tests {
         assert_eq!(types.last().unwrap(), "log_full");
         // The bound is per run: another run appends behind it.
         let mut next = CostLog::create(dir.path(), "r2".into(), Redactor::default()).unwrap();
-        assert_eq!(next.record(&route, 1, "hash", call()), Ok(()));
+        assert_eq!(next.record(&route, 1, &PROMPT, call()), Ok(()));
         let text = fs::read_to_string(dir.path().join(".ader/costs.jsonl")).unwrap();
         assert!(text.lines().last().unwrap().contains("\"run\":\"r2\""), "{text}");
     }

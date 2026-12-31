@@ -72,17 +72,20 @@ fn of_event(event: &Event) -> Value {
             }),
         ),
         Event::TextDelta(text) => line("text_delta", json!({"text": text})),
-        Event::Turn { turn, provider, model, usage, usage_known, cache_hit_rate, cost_usd } => line(
-            "turn",
-            json!({
-                "turn": turn,
-                "provider": provider,
-                "model": model,
-                "usage": usage_json(usage, *usage_known),
-                "cache_hit_rate": cache_hit_rate,
-                "cost_usd": cost_usd,
-            }),
-        ),
+        Event::Turn { turn, provider, model, usage, usage_known, cache_hit_rate, cache_miss, cost_usd } => {
+            line(
+                "turn",
+                json!({
+                    "turn": turn,
+                    "provider": provider,
+                    "model": model,
+                    "usage": usage_json(usage, *usage_known),
+                    "cache_hit_rate": cache_hit_rate,
+                    "cache_miss": cache_miss.map(|miss| miss.fields()),
+                    "cost_usd": cost_usd,
+                }),
+            )
+        }
         Event::ScriptStarted { index } => line("script_start", json!({"index": index})),
         Event::HostCall { index, call } => line(
             "host_call",

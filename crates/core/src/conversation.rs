@@ -15,9 +15,16 @@ use ader_tools::SeenFiles;
 use serde_json::{json, Value};
 
 use crate::agent::Exit;
+use crate::cache::Left;
 
 /// Tells the model that what it was doing was stopped on purpose, so that it does not go on with it.
 const CANCELLED_NOTE: &str = "[The user cancelled this task before it was finished.]";
+
+/// Tells the model that its picture of the project may be old. It comes with the next prompt, at the end, so
+/// what the provider has cached of the conversation stays valid.
+const AWAY_NOTE: &str =
+    "[Since your last answer the user worked on this project with another model. Files may have \
+    changed: read them again before you rely on what you remember.]";
 
 /// The conversation of one session, for [`crate::Agent::run_in`]. A new one is empty.
 #[derive(Debug, Default)]
@@ -25,6 +32,10 @@ pub struct Conversation {
     pub(crate) history: Vec<Message>,
     /// Index of the last message of the previous request, which keeps its cache breakpoint.
     pub(crate) previous_last: Option<usize>,
+    /// What the last answered request left in the provider's cache.
+    pub(crate) cached: Option<Left>,
+    /// The next prompt says that another model was at work.
+    away: bool,
     /// What scripts kept with `store()`.
     pub(crate) store: Store,
     /// The versions that scripts have read or written in this conversation.
@@ -60,9 +71,18 @@ impl Conversation {
         )
     }
 
-    pub(crate) fn begin(&mut self, prompt: &str) {
+    /// Another model has worked in the project since the last prompt of this conversation. The next prompt tells
+    /// the model so.
+    pub fn was_away(&mut self) {
+        self.away = !self.history.is_empty();
+    }
+
+    /// Returns the text the model gets.
+    pub(crate) fn begin(&mut self, prompt: &str) -> String {
         self.open = Some(Mark { len: self.history.len(), previous_last: self.previous_last });
-        self.history.push(Message::User { text: prompt.to_owned(), cache: false });
+        let text = if self.away { format!("{AWAY_NOTE}\n\n{prompt}") } else { prompt.to_owned() };
+        self.history.push(Message::User { text: text.clone(), cache: false });
+        text
     }
 
     /// Closes the running prompt, whatever ended it:
@@ -80,12 +100,15 @@ impl Conversation {
         match exit {
             Exit::Cancelled | Exit::HungUp => {
                 self.history.push(Message::User { text: CANCELLED_NOTE.to_owned(), cache: false });
+                self.away = false;
             }
             Exit::Error | Exit::BudgetExceeded if self.history.len() == mark.len + 1 => {
                 self.history.truncate(mark.len);
                 self.previous_last = mark.previous_last;
+                // An answered request that had the prompt promises nothing about one without it.
+                self.cached.take_if(|left| left.messages > mark.len);
             }
-            _ => {}
+            _ => self.away = false,
         }
     }
 

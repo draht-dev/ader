@@ -96,7 +96,8 @@ is appended at the end.
 Messages places ephemeral cache breakpoints on both system blocks and on
 the last user-side blocks at or before the current and previous request
 boundaries. A pause can move a breakpoint back to the same block as another,
-so there are at most four distinct breakpoints.
+so there are at most four distinct breakpoints. `model.cache_ttl` sets the
+lifetime of all of them: five minutes, or an hour (see [the prompt cache](cache.md#lifetime)).
 
 Chat Completions sends no breakpoints or padding. It serializes `messages`
 last so growing the array preserves the earlier bytes up to its closing

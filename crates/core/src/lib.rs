@@ -3,6 +3,8 @@
 //! network.
 
 mod agent;
+mod cache;
+mod cache_report;
 mod conversation;
 mod cost_log;
 mod frontmatter;
@@ -14,6 +16,8 @@ mod skills;
 mod task_budget;
 
 pub use agent::{Agent, Event, Exit, Report, Task};
+pub use cache::CacheMiss;
+pub use cache_report::{CacheReport, CacheTotals, Misses};
 pub use conversation::Conversation;
 pub use project::{ProjectContext, MAX_INSTRUCTIONS_BYTES};
 pub use prompt::{tool_description, Prefix, CODEMODE, CODE_GRAPH, HINT, SYSTEM, TOOL_NAME};

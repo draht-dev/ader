@@ -1650,6 +1650,7 @@ mod tests {
             tool: crate::Tool { name: "codemode".into(), description: "d".into(), input_schema: json!({}) },
             messages: vec![],
             max_tokens,
+            cache_ttl: crate::CacheTtl::default(),
             effort: effort.map(Into::into),
             token_allowance: None,
         }

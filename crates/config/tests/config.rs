@@ -162,6 +162,15 @@ fn model_use_needs_provider_and_model() {
 }
 
 #[test]
+fn the_cache_lifetime_is_five_minutes_unless_it_says_an_hour() {
+    assert_eq!(Config::default().model.cache_ttl, "5m");
+    let config = Config::parse("[model]\ncache_ttl = \"1h\"\n", Path::new("ader.toml")).unwrap();
+    assert_eq!(config.model.cache_ttl, "1h");
+    let message = assert_at("[model]\ncache_ttl = \"2h\"\n", Some(2), Some("model.cache_ttl"));
+    assert!(message.contains("5m, 1h"), "{message}");
+}
+
+#[test]
 fn unknown_effort_lists_the_valid_levels() {
     let msg = assert_at("[model]\neffort = \"extreme\"\n", Some(2), Some("model.effort"));
     assert!(msg.contains("low, medium, high, xhigh, max"), "{msg}");

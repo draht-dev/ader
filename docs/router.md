@@ -153,7 +153,7 @@ its end. If the connection breaks right after that point, the line stays, with a
 not have the whole request.
 
 ```json
-{"v":1,"type":"call","time":"2026-12-26T10:00:00.000Z","run":"20261226T095958Z-1da764c4","role":"implement","provider":"anthropic","model":"claude-haiku-5-5","turn":2,"attempt":1,"outcome":"ok","usage":{"input":100,"output":20,"cache_read":300,"cache_write":0},"billed_tokens":420,"cost_usd":0.000023,"prefix_hash":"899b…","cache_hit_rate":0.75}
+{"v":1,"type":"call","time":"2026-12-26T10:00:00.000Z","run":"20261226T095958Z-1da764c4","role":"implement","provider":"anthropic","model":"claude-haiku-5-5","turn":2,"attempt":1,"outcome":"ok","usage":{"input":100,"output":20,"cache_read":300,"cache_write":0},"billed_tokens":420,"cost_usd":0.000023,"prefix_hash":"899b…","cache_hit_rate":0.75,"cache_ttl":"5m","cache_miss":null}
 ```
 
 | Field | Meaning |
@@ -168,7 +168,10 @@ not have the whole request.
 | `cost_usd` | `null` if unknown, 0 without a bill. |
 | `prefix_hash` | The prompt prefix, as in the session log. Requests to one model with the same hash can share a cache. |
 | `cache_hit_rate` | The share of the input that was read from the cache; `null` if unknown or without input. |
+| `cache_ttl` | The [cache lifetime](cache.md#lifetime) that was asked for. Only Anthropic uses it. |
+| `cache_miss` | `null`, or `{reason, expected, read}` if the request read less from the cache than the one before had left there ([reasons](cache.md#misses)). |
 
+`ader --cache-report` [adds the file up](cache.md).
 It never holds text of the task, a file, an answer or an error, and credentials are masked as everywhere.
 
 The file is kept across runs and ader never shortens it. One run writes at most 1 MiB, ending with a

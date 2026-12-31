@@ -333,6 +333,22 @@ pub fn now_rfc3339() -> String {
     format_rfc3339(since_epoch.as_secs(), since_epoch.subsec_millis())
 }
 
+/// Seconds since 1970 of a time as [`now_rfc3339`] writes it. The milliseconds are dropped.
+pub fn parse_rfc3339(time: &str) -> Option<u64> {
+    let number = |range: std::ops::Range<usize>| time.get(range)?.parse::<u64>().ok();
+    let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
+    let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
+    if !time.ends_with('Z') || year < 1970 || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Days-from-civil, the inverse of `format_rfc3339`.
+    let year = year - u64::from(month <= 2);
+    let (era, yoe) = (year / 400, year % 400);
+    let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let days = (era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy).checked_sub(719_468)?;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
 fn format_rfc3339(secs: u64, millis: u32) -> String {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
@@ -373,6 +389,15 @@ mod tests {
     fn formats_known_instants() {
         assert_eq!(format_rfc3339(0, 0), "1970-01-01T00:00:00.000Z");
         assert_eq!(format_rfc3339(1_709_210_096, 42), "2024-02-29T12:34:56.042Z");
+        for secs in [0, 951_782_399, 951_782_400, 1_709_210_096, 1_798_761_599, 1_798_761_600, 4_107_542_400]
+        {
+            assert_eq!(parse_rfc3339(&format_rfc3339(secs, 7)), Some(secs));
+        }
+        for bad in
+            ["", "now", "2026-13-01T00:00:00.000Z", "2026-12-01T00:00:00.000+01:00", "2026-12-é1T00:00:00Z"]
+        {
+            assert_eq!(parse_rfc3339(bad), None, "{bad}");
+        }
     }
 
     #[test]

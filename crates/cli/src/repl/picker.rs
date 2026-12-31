@@ -27,17 +27,22 @@ pub(super) fn choice(id: &str) -> Entered {
 }
 
 impl Input<'_> {
-    pub(super) fn pick(&mut self, root: &Path, active: &str, startup: bool) -> Entered {
+    /// `kept`: the choices that have a conversation to go back to.
+    pub(super) fn pick(&mut self, root: &Path, active: &str, kept: &[&str], startup: bool) -> Entered {
         let providers = configured_providers();
         let roles = role_names(root).unwrap_or_else(|e| {
             say(format_args!("Cannot list roles · {e}"));
             Vec::new()
         });
         let mut items = vec![active];
-        items.extend(
-            EXAMPLES.iter().copied().chain(roles.iter().map(String::as_str)).filter(|id| *id != active),
-        );
+        let choices = EXAMPLES.iter().copied().chain(roles.iter().map(String::as_str));
+        for id in kept.iter().copied().chain(choices) {
+            if !items.contains(&id) {
+                items.push(id);
+            }
+        }
         let status = |id: &str| match id.split_once('/') {
+            _ if kept.contains(&id) => "conversation kept",
             None => "project role",
             Some((p, _)) if providers.contains(&p) => "configured",
             Some(_) => "needs setup",
@@ -62,7 +67,7 @@ impl Input<'_> {
                 say("│   Custom endpoint configured · enter openai-compat/<model>");
             }
             if !startup {
-                say("│   Switching starts a fresh conversation.");
+                say("│   Each model has a conversation of its own; switching back goes on with it.");
             }
             say("╰─ Number or provider/id or role  ·  ?text filters  ·  Enter cancels");
             let line = match self.line("model › ") {

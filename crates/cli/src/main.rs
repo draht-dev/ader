@@ -1,6 +1,7 @@
 //! ader: minimal coding-agent harness with exactly one tool, `codemode`.
 
 mod args;
+mod cache;
 mod events;
 mod repl;
 mod route;
@@ -75,6 +76,8 @@ fn main() -> ExitCode {
     sink::install(Redactor::with_credentials(env_secrets(), env_credentials()));
     let options = match parsed {
         Ok(Command::Run(options)) => options,
+        // Reads a file of the project and needs no credential.
+        Ok(Command::CacheReport { root, json }) => return cache::report(root, json),
         // Answered above, before the handover.
         Ok(Command::Version | Command::Help) => return ExitCode::SUCCESS,
         Err(message) => {
@@ -202,6 +205,9 @@ fn run(options: Options) -> ExitCode {
     if options.effort.is_some() {
         config.model.effort = options.effort;
     }
+    if let Some(ttl) = options.cache_ttl {
+        config.model.cache_ttl = ttl;
+    }
     // Before anything runs or is sent: from here on the secrets of the MCP servers are masked too.
     let servers = match Servers::resolve(&config.mcp, &ader_credentials::var) {
         Ok(servers) => servers,
@@ -305,6 +311,12 @@ fn progress(event: &Event) {
             "ader: {model}: {}; waiting {:.0} s for attempt {attempt} of {attempts}",
             reason.replace('_', " "),
             wait.as_secs_f64()
+        )),
+        Event::Turn { turn, cache_miss: Some(miss), .. } if miss.is_regression() => say(format_args!(
+            "ader: warning: turn {turn} sent {} tokens again that were in the prompt cache, because {} changed \
+             (docs/cache.md)",
+            miss.expected - miss.read,
+            cache::what_changed(miss.reason)
         )),
         Event::TaskStarted { .. }
         | Event::TextDelta(_)

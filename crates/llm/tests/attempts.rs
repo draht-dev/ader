@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use ader_llm::{Anthropic, Attempt, Auth, LlmError, Message, OpenAi, OpenAiFlavor, Provider, Request, Tool};
+use ader_llm::{
+    Anthropic, Attempt, Auth, CacheTtl, LlmError, Message, OpenAi, OpenAiFlavor, Provider, Request, Tool,
+};
 use serde_json::json;
 
 const KEY: &str = "sk-test-key-123456";
@@ -84,6 +86,7 @@ fn request(text: &str) -> Request {
         messages: vec![Message::User { text: text.into(), cache: false }],
         max_tokens: 10,
         effort: None,
+        cache_ttl: CacheTtl::default(),
         token_allowance: None,
     }
 }

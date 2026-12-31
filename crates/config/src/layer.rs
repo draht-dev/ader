@@ -118,6 +118,9 @@ pub(crate) fn narrow(
     if let Some(v) = m.pick("model.effort", |c| &c.model.effort, |_, _| None)? {
         out.model.effort = v;
     }
+    if let Some(v) = m.pick("model.cache_ttl", |c| &c.model.cache_ttl, |_, _| None)? {
+        out.model.cache_ttl = v;
+    }
     if let Some(v) = m.pick("model.max_tokens", |c| &c.model.max_tokens, at_most)? {
         out.model.max_tokens = v;
     }

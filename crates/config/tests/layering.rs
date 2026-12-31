@@ -209,6 +209,7 @@ const CASES: &[Case] = &[
 const FREE: &[(&str, &str, &str)] = &[
     ("model.use", "[model]\nuse = \"anthropic/a\"\n", "[model]\nuse = \"anthropic/b\"\n"),
     ("model.effort", "[model]\neffort = \"low\"\n", "[model]\neffort = \"max\"\n"),
+    ("model.cache_ttl", "[model]\ncache_ttl = \"5m\"\n", "[model]\ncache_ttl = \"1h\"\n"),
     ("hooks.hint", "[hooks]\nhint = true\n", "[hooks]\nhint = false\n"),
     ("code.graph", "[code]\ngraph = \"global.json\"\n", "[code]\ngraph = \"project.json\"\n"),
 ];

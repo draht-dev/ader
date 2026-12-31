@@ -944,7 +944,7 @@ fn the_banner_names_the_mcp_servers() {
 }
 
 #[test]
-fn picker_filters_locally_and_only_a_switch_resets_history() {
+fn picker_filters_locally_and_only_a_switch_changes_the_conversation() {
     let dir = tempfile::tempdir().unwrap();
     let mut t = Terminal::start(dir.path(), vec![answer("a"), answer("b"), answer("c")]);
     t.enter("first");
@@ -965,6 +965,69 @@ fn picker_filters_locally_and_only_a_switch_resets_history() {
     assert_eq!(last_text(&bodies[2]), "third");
     assert!(t.stderr().contains("Still using anthropic/claude-haiku-5-5"));
     assert!(!t.stdout().contains("Choose a model"));
+}
+
+#[test]
+fn every_model_keeps_its_own_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut t = Terminal::start(dir.path(), ["a", "b", "c", "d", "e"].map(answer).into());
+    let (haiku, sonnet) = ("/model anthropic/claude-haiku-5-5", "/model anthropic/claude-sonnet-5-6");
+    t.enter("one");
+    t.enter(sonnet);
+    t.enter("two");
+    t.enter(haiku);
+    t.enter("three");
+    // Nothing happened in between, so there is nothing to tell.
+    t.enter(sonnet);
+    t.enter(haiku);
+    t.enter("four");
+    // Only the conversation of the current model.
+    t.enter("/new");
+    t.enter(sonnet);
+    t.enter("five");
+    t.enter("/exit");
+    assert_eq!(t.exit_code(), Some(0));
+    let bodies = t.requests();
+    assert_eq!(bodies.iter().map(|b| messages(b).len()).collect::<Vec<_>>(), [1, 1, 3, 5, 3]);
+    // What the model has seen comes back unchanged but for the moving breakpoint, so its cache holds.
+    let text = |body: &Value, i: usize| messages(body)[i]["content"][0]["text"].clone();
+    for i in 0..2 {
+        assert_eq!(text(&bodies[2], i), text(&bodies[3], i));
+    }
+    assert_eq!(text(&bodies[2], 0), "one");
+    assert!(last_text(&bodies[2]).contains("another model") && last_text(&bodies[2]).ends_with("three"));
+    assert_eq!(last_text(&bodies[3]), "four");
+    assert_eq!(text(&bodies[4], 0), "two");
+    assert!(last_text(&bodies[4]).ends_with("five"));
+    let shown = t.stderr();
+    assert!(
+        shown.contains("Using anthropic/claude-haiku-5-5 · back in its conversation (2 messages)"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn the_cache_report_adds_up_what_the_session_logged() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut t = Terminal::start(dir.path(), vec![answer("a"), answer("b")]);
+    t.enter("one");
+    t.enter("two");
+    t.enter("/exit");
+    assert_eq!(t.exit_code(), Some(0));
+    // No provider, no key and no valid configuration are needed to look at the log.
+    fs::write(dir.path().join("ader.toml"), "broken").unwrap();
+    let report = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ader"));
+        let out = cmd.env_clear().arg("-C").arg(dir.path()).args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let shown = report(&["--cache-report"]);
+    assert!(shown.contains("anthropic/claude-haiku-5-5"), "{shown}");
+    let json: Value = serde_json::from_str(&report(&["--cache-report", "--mode", "json"])).unwrap();
+    assert_eq!(json["type"], "cache_report");
+    assert_eq!((&json["total"]["requests"], &json["total"]["uncached"]), (&json!(2), &json!(200)));
+    assert_eq!(json["tasks"].as_array().unwrap().len(), 2);
 }
 
 #[test]
