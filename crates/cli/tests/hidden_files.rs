@@ -164,10 +164,10 @@ fn the_user_can_open_env_files_and_patterns_still_count_then() {
 fn a_program_that_fails_over_a_denied_file_is_told_and_another_one_is_not() {
     each_backend(|backend| {
         let f = Fixture::new();
-        for path in [".env", "src/.env", "src/my key.pem", "src/.env.end.", "key.pem"] {
+        for path in [".env", "src/.env", "src/my key.pem", "src/.env.end.", "key.pem", "src/kept/a b"] {
             put(f.root(), path, KEY);
         }
-        let h = host(f.root(), backend, deny(&["**/*.pem"]));
+        let h = host(f.root(), backend, deny(&["**/*.pem", "src/kept/"]));
         let hint = |script: &str| sh(&h, script)["sandbox_hint"].as_str().unwrap_or_default().to_owned();
         for (script, path) in [
             ("cat src/.env", "src/.env"),
@@ -180,6 +180,8 @@ fn a_program_that_fails_over_a_denied_file_is_told_and_another_one_is_not() {
             ("cat 'src/my key.pem'", "src/my key.pem"),
             ("cat \"$PWD/src/my key.pem\"", "src/my key.pem"),
             ("cd src; cat 'my key.pem'", "src/my key.pem"),
+            ("cat './src/./my key.pem'", "src/my key.pem"),
+            ("cat 'src/kept/a b'", "src/kept"),
             ("cat src/.env.end.", "src/.env.end."),
             ("echo 'Cannot open src/.env.' >&2; exit 1", "src/.env"),
         ] {
@@ -335,44 +337,105 @@ fn a_switch_that_git_could_not_finish_is_not_taken_over() {
     assert_eq!(repo.git(&["show", "third:src/a.txt"]), "third");
 }
 
-/// Git replaces ignored files. Where one of them is denied it stops, and leaves those that it replaced before.
+/// Git replaces ignored files, whatever is in the way, and would leave half of its work where it cannot.
 #[test]
-fn what_git_wrote_before_it_stopped_at_a_denied_file_is_discarded() {
+fn what_git_does_to_a_denied_file_is_refused_with_the_rest() {
+    if cannot_run() {
+        return;
+    }
+    // What the other branch has where something denied is here.
+    for (here, there, patterns) in [
+        ("m/.env.local", "m/.env.local", &[][..]),
+        ("my app/.env.local", "my app/.env.local", &[]),
+        ("z/.env", "z/.env/tool", &[]),
+        ("vault/mine", "vault/sub/key", &["vault/"]),
+        ("vault/mine", "vault/link", &["vault/"]),
+    ] {
+        let repo = Repo::new(&[]);
+        repo.write("a.txt", "main\n");
+        repo.write("my app/b.txt", "main\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-q", "-m", "first"]);
+        repo.git(&["checkout", "-q", "-b", "other"]);
+        for file in ["a.txt", "local.txt", "zz/b.txt"] {
+            repo.write(file, "theirs\n");
+        }
+        if there.ends_with("link") {
+            fs::create_dir(repo.root.join("vault")).unwrap();
+            symlink("../a.txt", repo.root.join(there)).unwrap();
+        } else {
+            repo.write(there, "theirs\n");
+        }
+        repo.git(&["add", "-f", "."]);
+        repo.git(&["commit", "-q", "-m", "second"]);
+        repo.git(&["checkout", "-q", "main"]);
+        repo.write(".git/info/exclude", ".env*\nlocal.txt\nvault\n");
+        repo.write(here, KEY);
+        repo.write("local.txt", "mine only\n");
+        let h = common::repo::host(&repo.root, deny(patterns));
+        let before = (repo.status(), repo.log(), repo.listing());
+        for script in [
+            "git merge -q other",
+            "git merge -q other 2>/dev/null || true",
+            "git merge -q --no-ff -m both other",
+            "git reset -q --hard other",
+            "git checkout -q other",
+            "cd 'my app' && git merge -q other",
+        ] {
+            let result = sh(&h, script);
+            assert_eq!(code(&result), -2, "{there}: {script}: {result}");
+            assert!(said(&result).contains("denied by the user's settings"), "{there}: {script}: {result}");
+            assert!(before == (repo.status(), repo.log(), repo.listing()), "{there}: {script}: {result}");
+        }
+        // An error of Git over another file is none of it.
+        let script =
+            "chmod 555 'my app' && ! git restore --source other -- 'my app/none' && echo x > report.txt";
+        let result = sh(&h, script);
+        assert_eq!((code(&result), repo.read("report.txt").as_str()), (0, "x\n"), "{there}: {result}");
+    }
+}
+
+#[test]
+fn a_stand_in_that_a_program_may_replace_hides_as_much() {
     if cannot_run() {
         return;
     }
     let repo = Repo::new(&[]);
-    repo.write("a.txt", "main\n");
-    repo.git(&["add", "."]);
-    repo.git(&["commit", "-q", "-m", "first"]);
-    repo.git(&["checkout", "-q", "-b", "other"]);
-    for file in ["a.txt", ".env.local", "local.txt", "sub/b.txt"] {
-        repo.write(file, "theirs\n");
+    for file in ["src/.env", "src/secrets/key", "src/secrets/deep/key", "closed/.env"] {
+        repo.write(file, KEY);
     }
+    repo.write("src/b.txt", "b\n");
     repo.git(&["add", "-f", "."]);
-    repo.git(&["commit", "-q", "-m", "second"]);
-    repo.git(&["checkout", "-q", "main"]);
-    repo.write(".git/info/exclude", ".env.local\nlocal.txt\n");
-    repo.write(".env.local", KEY);
-    repo.write("local.txt", "mine only\n");
-    let h = common::repo::host(&repo.root, |_| {});
-    let before = (repo.status(), repo.log());
+    repo.git(&["commit", "-q", "-m", "all of it"]);
+    fs::set_permissions(repo.root.join("closed"), fs::Permissions::from_mode(0o555)).unwrap();
+    let h = common::repo::host(&repo.root, deny(&["**/secrets/"]));
+    let before = (repo.status(), repo.log(), repo.listing());
     for script in [
-        "git merge -q other",
-        "git merge -q other || true",
-        "git merge -q --no-ff -m both other",
-        "git reset -q --hard other",
-        "git checkout -q other",
-        "mkdir -p src && cd src && git merge -q other",
+        "cat src/.env src/secrets/key src/secrets/deep/key closed/.env",
+        "chmod -R u+rwx . ; cat src/.env src/secrets/key; find . -name key",
+        "chmod 700 src/secrets; cat src/secrets/key src/secrets/deep/key; ls -R src",
+        "chmod 700 src/secrets && git add -A && git commit -q -m gone",
+        "rm -rf src/secrets src/.env; mkdir -p src/secrets/deep; cat src/secrets/deep/key; ls -R src",
+        "mv src/.env src/moved; cat src/moved",
+        "mv src/secrets src/open; cat src/open/key",
+        "ln src/.env src/other; cat src/other",
+        "cp -r src copy; cat copy/.env copy/secrets/key; rm -rf copy",
+        "rm -rf src; git checkout -q -- src/b.txt",
+        "echo x > src/secrets/new",
+        "touch src/.env",
     ] {
         let result = sh(&h, script);
-        assert_eq!(code(&result), -2, "{script}: {result}");
-        assert_eq!((repo.status(), repo.log()), before, "{script}: {result}");
-        for (file, text) in [(".env.local", KEY), ("local.txt", "mine only\n"), ("a.txt", "main\n")] {
-            assert_eq!(repo.read(file), text, "{script}: {file}");
-        }
-        assert!(!repo.root.join("sub").exists(), "{script}");
+        assert!(!said(&result).contains("canary"), "{script}: {result}");
+        assert!(before == (repo.status(), repo.log(), repo.listing()), "{script}: {result}");
     }
+    // The folders around them are as they were, and everything else can be done.
+    let result = sh(&h, "stat -c %a%Y closed src; stat -c %a%Y closed src | tr -d '\\n' > src/new; echo c > src/b.txt; git add src/new src/b.txt && git commit -q -m new");
+    assert_eq!(code(&result), 0, "{result}");
+    assert!(repo.status().is_empty() && repo.read("src/.env") == KEY, "{}", repo.status());
+    let (closed, _) = (fs::metadata(repo.root.join("closed")).unwrap(), ());
+    let real = format!("555{}", std::os::unix::fs::MetadataExt::mtime(&closed));
+    assert!(repo.read("src/new").starts_with(&real), "{real}: {}", repo.read("src/new"));
+    fs::set_permissions(repo.root.join("closed"), fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 #[test]

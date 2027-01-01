@@ -117,7 +117,12 @@ pub fn detect_bwrap(helper: &Path, bwrap_path: &Path, stage_root: &Path) -> Resu
             links: Vec::new(),
             write: Vec::new(),
             write_dirs: Default::default(),
-            overlays: vec![Overlay { dest: Os::new(&lower), upper: Os::new(&upper), work: Os::new(&work) }],
+            overlays: vec![Overlay {
+                dest: Os::new(&lower),
+                cover: None,
+                upper: Os::new(&upper),
+                work: Os::new(&work),
+            }],
             views: Vec::new(),
             read_only: Vec::new(),
             hidden: Vec::new(),

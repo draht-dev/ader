@@ -148,9 +148,10 @@ bubblewrap it cannot.
 - **Programs that need the file can fail.** A tool that loads a `.env` file may stop because it cannot read it.
 - **Moving a folder.** A program cannot move a folder that holds something denied. With bubblewrap `mv` fails and can leave
   copies of the other files at the new place. `tools.fs.rename` moves a folder with a `.env` file in it.
-- **Git.** If programs [may commit](sandbox.md#commits-by-programs), ader refuses a switch, merge or reset that changes a
-  denied file, because Git cannot write that file. This is for you to do. ader can tell this by the index, and otherwise by
-  Git's English error messages. If a script hides those, files that Git replaced before it stopped can stay changed.
+- **Git.** If programs [may commit](sandbox.md#commits-by-programs), they can replace or remove what stands in for a denied
+  file, because Git would otherwise stop half-way. ader then refuses the whole call and changes nothing. So a switch, merge
+  or reset that changes a denied file is for you to do. In one case Git still stops half-way and ader keeps what it wrote:
+  when the other commit has a file with the name of a denied folder.
 - **New files.** A program can create a file with a denied name, for example with `cp .env.example .env`. The next program
   no longer sees what is in it.
 - **With Landlock**, a program cannot create entries directly in a folder that holds something denied, as in the

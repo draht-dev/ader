@@ -126,53 +126,43 @@ pub fn denied_file<'a>(
     named(hidden, cwd, &String::from_utf8_lossy(stderr))
 }
 
-/// The one of the `hidden` files that Git wanted to replace and could not. By then it has written other files, and it does
-/// not put them back.
-pub fn half_done<'a>(hidden: &'a BTreeSet<PathBuf>, cwd: &Path, stderr: &[u8]) -> Option<&'a Path> {
-    const WORDS: [&str; 2] = ["error: unable to unlink old '", "error: unable to create file "];
-    if hidden.is_empty() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(stderr);
-    let mut lines = text.lines().filter(|line| WORDS.iter().any(|words| line.starts_with(words)));
-    lines.find_map(|line| named(hidden, cwd, line))
-}
-
 fn named<'a>(hidden: &'a BTreeSet<PathBuf>, cwd: &Path, text: &str) -> Option<&'a Path> {
     let mut by_name: HashMap<&OsStr, Vec<&Path>> = HashMap::new();
     for path in hidden {
         by_name.entry(path.file_name().unwrap_or_default()).or_default().push(path);
     }
-    // Something in a denied folder is named with the folder.
+    let (quoted, rest) = quoted(text);
     // A full stop can end the name or the sentence.
-    let single = without_quoted(text);
-    let words = single.split(ends_word).flat_map(|word| {
+    let words = rest.split(ends_word).flat_map(|word| {
         let trimmed = word.trim_end_matches('.');
         [Some(word), Some(trimmed).filter(|trimmed| *trimmed != word)].into_iter().flatten()
     });
-    let named = words.flat_map(|word| {
+    // Something in a denied folder is named with the folder.
+    let named = quoted.into_iter().chain(words).flat_map(|word| {
         let ends = word.match_indices('/').map(|(at, _)| at).chain([word.len()]);
         ends.filter_map(|end| {
-            Some((Path::new(&word[..end]), by_name.get(Path::new(&word[..end]).file_name()?)?))
+            let name = Path::new(&word[..end]);
+            Some((name, by_name.get(name.file_name()?)?))
         })
     });
     let named: Vec<(&Path, &Vec<&Path>)> = named.collect();
-    let exact = named.iter().find_map(|(name, paths)| {
-        let path = plain(&cwd.join(name));
-        paths.iter().find(|hidden| **hidden == path)
-    });
+    let exact = || {
+        named.iter().find_map(|(name, paths)| {
+            let path = plain(&cwd.join(name));
+            paths.iter().find(|hidden| **hidden == path).copied()
+        })
+    };
     // It can have gone to another folder, and then only the end of the path is known.
     let end = || {
         named.iter().filter(|(name, _)| name.is_relative()).find_map(|(name, paths)| {
             let name = plain(name);
-            paths.iter().find(|hidden| hidden.ends_with(&name))
+            paths.iter().find(|hidden| hidden.ends_with(&name)).copied()
         })
     };
-    spaced(hidden, cwd, text).or_else(|| exact.or_else(end).copied())
+    spaced(hidden, cwd, &rest).or_else(exact).or_else(end)
 }
 
-/// One with a name that is more than one word. It has to stand there as a whole, from the folder the program started in
-/// or, if it went to another one, from there.
+/// One with a name of more than one word, which stands in `text` without quotes.
 fn spaced<'a>(hidden: &'a BTreeSet<PathBuf>, cwd: &Path, text: &str) -> Option<&'a Path> {
     let whole = |name: &str| {
         name.contains(ends_word)
@@ -182,33 +172,29 @@ fn spaced<'a>(hidden: &'a BTreeSet<PathBuf>, cwd: &Path, text: &str) -> Option<&
                     && after.is_none_or(|c| c == '/' || ends_word(c))
             })
     };
-    // The most of a path counts.
-    let missing = |path: &PathBuf| {
-        let inside = path.strip_prefix(cwd).unwrap_or(path);
-        let ends =
-            (0..inside.components().count()).map(|skip| inside.components().skip(skip).collect::<PathBuf>());
-        [path.clone()].into_iter().chain(ends).position(|name| name.to_str().is_some_and(whole))
-    };
-    let many = hidden.iter().filter(|path| path.to_str().is_some_and(|path| path.contains(ends_word)));
-    many.filter_map(|path| Some((missing(path)?, path))).min().map(|(_, path)| path.as_path())
+    let names = |path: &'a PathBuf| [Some(path.as_path()), path.strip_prefix(cwd).ok()];
+    let found =
+        hidden.iter().find(|path| names(path).into_iter().flatten().filter_map(Path::to_str).any(whole));
+    found.map(PathBuf::as_path)
 }
 
-/// `text` without the quoted names of more than one word. A part of one is another name.
-fn without_quoted(text: &str) -> String {
-    let mut rest = String::new();
+/// The names of more than one word that stand in quotes, and the text without them: a part of one is another name.
+fn quoted(text: &str) -> (Vec<&str>, String) {
+    let (mut names, mut rest) = (Vec::new(), String::new());
     for line in text.lines() {
-        // Every other part was between quotes, unless one was an apostrophe.
+        // Every other part is between quotes, unless one of them is an apostrophe.
         let parts: Vec<&str> = line.split('\'').collect();
-        let quoted = parts.len() % 2 == 1;
         for (n, part) in parts.iter().enumerate() {
-            if !(quoted && n % 2 == 1 && part.contains(char::is_whitespace)) {
+            if parts.len() % 2 == 1 && n % 2 == 1 && part.contains(char::is_whitespace) {
+                names.push(*part);
+            } else {
                 rest += part;
             }
             rest.push(' ');
         }
         rest.push('\n');
     }
-    rest
+    (names, rest)
 }
 
 /// Without `.` and `..`, as far as the path itself says where they lead.

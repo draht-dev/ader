@@ -121,6 +121,9 @@ fn mount_overlay(a: &mut Vec<OsString>, overlay: &Overlay) {
     let dest = overlay.dest.to_path();
     a.push("--overlay-src".into());
     a.push(dest.clone().into());
+    if let Some(cover) = &overlay.cover {
+        a.extend(["--overlay-src".into(), cover.to_os_string()]);
+    }
     a.push("--overlay".into());
     a.push(overlay.upper.to_path().into());
     a.push(overlay.work.to_path().into());
@@ -154,6 +157,7 @@ mod tests {
             write_dirs: Default::default(),
             overlays: vec![Overlay {
                 dest: Os::new("/work/project"),
+                cover: None,
                 upper: Os::new("/cache/up"),
                 work: Os::new("/cache/work"),
             }],
@@ -195,6 +199,7 @@ mod tests {
             overlays: ["/p/area", "/p/area/transit/out"]
                 .map(|d| Overlay {
                     dest: root(d),
+                    cover: None,
                     upper: root(&format!("/c/up{d}")),
                     work: root(&format!("/c/work{d}")),
                 })

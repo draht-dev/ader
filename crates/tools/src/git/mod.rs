@@ -20,7 +20,7 @@ use std::sync::Arc;
 pub use process::Runner;
 pub use repo::Repositories;
 pub use settings::{environment, write, UserSettings};
-pub use take::{Moved, Take, DENIED};
+pub use take::{Moved, Take};
 pub use unseen::unseen;
 
 use crate::seen::SeenFiles;

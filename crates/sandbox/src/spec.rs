@@ -81,6 +81,9 @@ impl From<&Path> for Os {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Overlay {
     pub dest: Os,
+    /// A directory whose entries the program sees instead of those in `dest`.
+    #[serde(default)]
+    pub cover: Option<Os>,
     pub upper: Os,
     pub work: Os,
 }

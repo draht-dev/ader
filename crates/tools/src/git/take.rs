@@ -19,7 +19,8 @@ use super::look::{merged, Head, Plan, RefChange, References, ROOTS, STATE};
 use super::process::{Alive, Ask, Git, Input, Sees, Transaction};
 use super::repo::Repository;
 use super::{Halt, Refusal, Staged};
-use crate::gitconfig::{covers, first_below};
+use crate::gitconfig::covers;
+use crate::sandbox::{DENIED, INSTEAD};
 use crate::stage::{self, untouched, Before, Change, Kind};
 
 /// How long another process may still hold a lock: `git status` has the one of the index for a moment.
@@ -37,12 +38,7 @@ const FAILURES: [&str; 6] = [
     "couldn't write '",
     "couldn't close '",
 ];
-/// The mode of a submodule in an index.
-const SUBMODULE: &str = "160000";
 const INDEX: &str = "Stage the files again by their names in the project, with `git add`.";
-/// For a denied file that Git wanted to replace.
-pub const DENIED: &str =
-    "Git could not write a file that is denied, so this switch, merge or reset is for the user. Say so in your answer.";
 const MISSING: &str = "Make the commit with Git's own commands and without changing its files by hand.";
 
 /// A reference that moved: its name, and what it named before and names now.
@@ -183,24 +179,20 @@ impl Staged {
 
 impl Take<'_> {
     /// Stores the objects and takes every lock. After an error nothing changed but for objects that nothing refers to.
-    /// `changes`: what the call does in the project. `hidden`: what the program could not see or change there.
-    pub fn lock(&mut self, changes: &[Change], hidden: &BTreeSet<PathBuf>) -> Result<(), Halt> {
+    /// `changes`: what the call does in the project. `empty`: the folders that looked empty to the program.
+    pub fn lock(&mut self, changes: &[Change], empty: &BTreeSet<PathBuf>) -> Result<(), Halt> {
         let repos = &self.staged.repos;
-        let mut kept = Vec::new();
+        let mut gone = Vec::new();
         for part in &mut self.parts {
             let Some((snapshot, after)) = part.plan.index.take() else { continue };
             let place = repos.files(&repos.all[part.plan.repo]);
-            // Git goes on when it cannot write a file. The index and the file would then tell different stories.
-            for (path, entry) in place.iter().filter(|_| !hidden.is_empty()).flat_map(|_| &after) {
-                if snapshot.entries.get(path) == Some(entry) {
-                    continue;
-                }
+            // Git takes the files in them for removed ones.
+            let entries = snapshot.entries.keys().chain(after.keys()).filter(|_| !empty.is_empty());
+            for path in entries.filter(|path| snapshot.entries.get(*path) != after.get(*path)) {
                 let path = place.iter().map(|place| place.join(OsStr::from_bytes(path)));
-                // A submodule is a folder whose files this entry does not change.
-                let file = entry.iter().any(|(mode, ..)| mode != SUBMODULE);
-                let denied =
-                    path.filter(|path| covers(hidden, path) || (file && first_below(hidden, path).is_some()));
-                kept.extend(denied.map(|path| Refusal::new(&path, "denied by the user's settings", DENIED)));
+                gone.extend(
+                    path.filter(|path| covers(empty, path)).map(|path| Refusal::new(&path, DENIED, INSTEAD)),
+                );
             }
             let written =
                 changes.iter().filter(|change| matches!(change.kind, Kind::File | Kind::Symlink(_)));
@@ -209,8 +201,8 @@ impl Take<'_> {
             let files = below.filter(|path| after.contains_key(*path)).map(<[u8]>::to_vec).collect();
             part.index = Index::new(snapshot, after, files);
         }
-        if !kept.is_empty() {
-            return Err(Halt::Refused(kept));
+        if !gone.is_empty() {
+            return Err(Halt::Refused(gone));
         }
         for part in &self.parts {
             // The next steps wait for the slowest of these only.
