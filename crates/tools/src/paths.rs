@@ -129,6 +129,11 @@ impl Sandbox {
         &self.write
     }
 
+    /// The roots as `allow` spells them.
+    pub fn root_names(&self) -> impl Iterator<Item = &String> {
+        self.read_names.iter().chain(&self.write_names)
+    }
+
     /// Checks that every resolved `allow` root of this sandbox lies inside a resolved root of the
     /// global file's rules, resolving both the way every call does (symlinks followed, also
     /// through a suffix that does not exist yet). The merge of the config files can only compare

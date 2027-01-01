@@ -182,6 +182,13 @@ impl Deny {
                 todo.push((root, root.clone()));
             }
         }
+        // A root can be a link with a denied name, and above it only what that leads to was looked at.
+        for name in sb.root_names() {
+            let Ok(real) = sb.resolve(name, true) else { continue };
+            if view.check(name, &names(sb, name, &real)).is_err() {
+                found.add_target(&real);
+            }
+        }
         while let Some((root, dir)) = todo.pop() {
             alive()?;
             if too_deep(root, &dir) {
@@ -218,14 +225,8 @@ impl Deny {
                     todo.push((root, path));
                 } else if kind.is_symlink() {
                     // A link that leads nowhere shows nothing.
-                    if let Some((real, meta)) =
-                        path.canonicalize().ok().and_then(|p| Some((p.clone(), fs::metadata(p).ok()?)))
-                    {
-                        // `.env` can lead to `/dev/null`, which every program needs and which holds nothing.
-                        let kind = meta.file_type();
-                        if !kind.is_char_device() && !kind.is_block_device() {
-                            found.add(&real, meta.is_dir());
-                        }
+                    if let Ok(real) = path.canonicalize() {
+                        found.add_target(&real);
                     }
                     found.links.insert(path);
                 } else {
@@ -263,6 +264,16 @@ impl Deny {
 impl Hidden {
     fn add(&mut self, path: &Path, dir: bool) {
         if dir { &mut self.dirs } else { &mut self.files }.insert(path.to_owned());
+    }
+
+    /// What a link with a denied name leads to.
+    fn add_target(&mut self, real: &Path) {
+        let Ok(meta) = fs::metadata(real) else { return };
+        // `.env` can lead to `/dev/null`, which every program needs and which holds nothing.
+        let kind = meta.file_type();
+        if !kind.is_char_device() && !kind.is_block_device() {
+            self.add(real, meta.is_dir());
+        }
     }
 }
 

@@ -164,7 +164,7 @@ fn the_user_can_open_env_files_and_patterns_still_count_then() {
 fn a_program_that_fails_over_a_denied_file_is_told_and_another_one_is_not() {
     each_backend(|backend| {
         let f = Fixture::new();
-        for path in [".env", "src/.env", "src/my key.pem"] {
+        for path in [".env", "src/.env", "src/my key.pem", "src/.env.end."] {
             put(f.root(), path, KEY);
         }
         let h = host(f.root(), backend, deny(&["**/*.pem"]));
@@ -178,6 +178,8 @@ fn a_program_that_fails_over_a_denied_file_is_told_and_another_one_is_not() {
             ("cat src/../.env", ".env"),
             ("cd src; cat ../.env", ".env"),
             ("cat 'src/my key.pem'", "src/my key.pem"),
+            ("cat src/.env.end.", "src/.env.end."),
+            ("echo 'Cannot open src/.env.' >&2; exit 1", "src/.env"),
         ] {
             assert!(
                 hint(script).contains(&format!("`{path}` is denied")),
@@ -332,6 +334,27 @@ fn a_switch_that_git_could_not_finish_is_not_taken_over() {
     let result = sh(&h, "git checkout -q -b third && echo third > src/a.txt && git commit -q -a -m third");
     assert_eq!(code(&result), 0, "{result}");
     assert_eq!(repo.git(&["show", "third:src/a.txt"]), "third");
+}
+
+#[test]
+fn a_denied_link_that_the_settings_name_does_not_open_what_it_leads_to() {
+    each_backend(|backend| {
+        let f = Fixture::new();
+        put(f.root(), "vault/real", KEY);
+        fs::create_dir(f.root().join("conf")).unwrap();
+        symlink("../vault/real", f.root().join("conf/.env")).unwrap();
+        symlink("../vault", f.root().join("conf/private")).unwrap();
+        for (root, patterns) in [("conf/.env", &[][..]), ("conf/private", &["conf/private"])] {
+            let h = host(f.root(), backend, |config| {
+                config.allow.read = vec!["src".into(), root.into()];
+                config.allow.write = vec!["src".into()];
+                deny(patterns)(config);
+            });
+            let result = sh(&h, "cat vault/real conf/.env conf/private/real src/a.txt");
+            assert!(!said(&result).contains("canary"), "{backend:?}: {root}: {result}");
+            assert!(said(&result).contains("source"), "{backend:?}: {root}: {result}");
+        }
+    });
 }
 
 #[test]

@@ -129,7 +129,11 @@ pub fn denied_file<'a>(
         by_name.entry(path.file_name().unwrap_or_default()).or_default().push(path);
     }
     // Something in a denied folder is named with the folder.
-    let words = text.split(ends_word).map(|word| word.trim_end_matches('.')).filter(|word| !word.is_empty());
+    // A full stop can end the name or the sentence.
+    let words = text.split(ends_word).flat_map(|word| {
+        let trimmed = word.trim_end_matches('.');
+        [Some(word), Some(trimmed).filter(|trimmed| *trimmed != word)].into_iter().flatten()
+    });
     let named = words.flat_map(|word| {
         let ends = word.match_indices('/').map(|(at, _)| at).chain([word.len()]);
         ends.filter_map(|end| {

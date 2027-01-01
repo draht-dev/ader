@@ -67,7 +67,7 @@ that refused the call. Earlier writes can persist even if a later call fails.
   the project must fit the global roots by name and after resolution. Removing or
   renaming a symlink acts on the link.
 - `hooks.deny` refuses paths and commands by pattern even where these lists allow them.
-  Denied paths are also hidden from programs in the sandbox. `.env` files are denied by default.
+  Programs in the sandbox cannot read or change them either. `.env` files are denied by default.
   See [deny patterns](budgets.md#deny-patterns) for what this does not cover.
 - `allow.net` lists the hosts that `net.fetch` and, through ader's proxy, programs may
   reach. Without an entry there is no `net.fetch`. A listed host is trusted with
