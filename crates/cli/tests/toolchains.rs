@@ -460,13 +460,12 @@ fn a_package_manager_that_cannot_get_a_dependency_gets_a_hint() {
             m.script(&format!("bin/{tool}"), "#!/bin/sh\nprintf '%s\\n' \"$3\" >&\"$2\"\nexit \"$1\"\n");
         }
         fs::create_dir_all(m.at("home/go/pkg/mod")).unwrap();
-        fs::write(m.at("project/ader.toml"), "[allow]\nexec = [\"cargo\", \"go\", \"mvn\", \"npm\"]\n")
-            .unwrap();
+        let exec = "[allow]\nexec = [\"cargo\", \"go\", \"mvn\", \"npm\"]\n";
         // The hint for each call, which prints one line and ends with `exit`.
         let hints = |keys: &str, exit: u8, calls: &[(&str, u8, &str)]| -> Vec<Value> {
             let bwrap = common::bwrap_path().map_or(String::new(), |p| format!("bwrap_path = {p:?}\n"));
             let backend = format!("{backend:?}").to_lowercase();
-            let global = format!("[sandbox]\nbackend = \"{backend}\"\n{bwrap}{keys}\n");
+            let global = format!("{exec}[sandbox]\nbackend = \"{backend}\"\n{bwrap}{keys}\n");
             fs::write(m.at("config/ader.toml"), global).unwrap();
             let script = format!(
                 "const out = []; \

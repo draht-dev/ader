@@ -15,10 +15,8 @@ fn project() -> TempDir {
 fn a_programs_edit_counts_even_in_the_same_script() {
     let dir = project();
     let home = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("ader.toml"), "[allow]\nexec = ['sh']\n").unwrap();
-    if common::working_backends().is_empty() {
-        fs::write(home.path().join("ader.toml"), "[sandbox]\nbackend = 'off'\n").unwrap();
-    }
+    let sandbox = if common::working_backends().is_empty() { "[sandbox]\nbackend = 'off'\n" } else { "" };
+    fs::write(home.path().join("ader.toml"), format!("[allow]\nexec = ['sh']\n{sandbox}")).unwrap();
     let script = format!("await tools.fs.read({{path:'out/file'}}); {EDIT} {WRITE}");
     let out = common::task::run(dir.path(), home.path(), &[&script], |c| {
         c.env("HOME", home.path());

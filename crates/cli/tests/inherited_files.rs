@@ -38,10 +38,10 @@ fn program(backend: &str, handover: bool) {
     }
     let project = tempfile::tempdir().unwrap();
     let global = tempfile::tempdir().unwrap();
-    fs::write(project.path().join("ader.toml"), "[allow]\nexec = ['bash']\n").unwrap();
     let bwrap = common::bwrap_path().map_or(String::new(), |p| format!("bwrap_path = {p:?}\n"));
     let config = global.path().join("ader.toml");
-    fs::write(&config, format!("[sandbox]\nbackend = '{backend}'\n{bwrap}")).unwrap();
+    fs::write(&config, format!("[allow]\nexec = ['bash']\n[sandbox]\nbackend = '{backend}'\n{bwrap}"))
+        .unwrap();
     let file = inherit(File::open(config).unwrap());
     let dir = inherit(File::open(global.path()).unwrap());
     let (reader, writer) = pipe_with(PipeFlags::CLOEXEC).unwrap();

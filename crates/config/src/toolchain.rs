@@ -73,7 +73,7 @@ impl Places {
     }
 
     /// `~/x` below the home directory; every other text as it is.
-    fn expand(&self, text: &str) -> Result<PathBuf, String> {
+    pub(crate) fn expand(&self, text: &str) -> Result<PathBuf, String> {
         match (text.strip_prefix("~/"), &self.home) {
             (None, _) => Ok(PathBuf::from(text)),
             (Some(rest), Some(home)) => Ok(home.join(rest.trim_start_matches('/'))),

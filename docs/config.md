@@ -32,9 +32,59 @@ ader.toml:3: budget.tokens: loosens the global rule: 5000 is above the global li
 ```
 
 Only fields the global file sets are constrained. A field it leaves out is free in the project
-file, and one that neither file sets keeps its default. Defaults are not rules. Six fields are
-stricter: `allow.net`, `allow.env_files`, `sandbox.git`, `sandbox.bwrap_path`, `sandbox.read` and `sandbox.env` cannot
-be opened by a project at all (see the table).
+file, and one that neither file sets keeps its default. Defaults are not rules. Some fields are stricter, because a cloned
+repository or another branch could use them against you. A project cannot open these by itself:
+
+- `allow.exec`, `allow.net`, `allow.env_files`, `sandbox.git` and `sandbox.backend = "off"` need your permission, for
+  [this project](#settings-for-one-project) or for all.
+- `sandbox.bwrap_path`, `sandbox.read`, `sandbox.env` and `[project]` are for the global file only.
+
+## Settings for one project
+
+A project that needs programs lists them in its `ader.toml`. You allow that once:
+
+```console
+$ ader trust
+The ader.toml of this project asks for more than you allow:
+  - start programs: "cargo", "git"
+
+This would allow it in /home/u/.config/ader/ader.toml, for every branch and worktree of the project:
+
+[project."/home/u/app"]
+allow.exec = ["cargo", "git"]
+
+Allow this? [y/N]
+```
+
+Until then ader exits with code 2 before any model call and names the command. From then on every branch can ask for
+the same or less. A branch that asks for more is refused until you run `ader trust` again.
+
+`ader trust` covers `allow.read`, `allow.write`, `allow.exec`, `allow.net`, `allow.env_files`, `sandbox.git` and
+`sandbox.backend`. It adds to lists and removes nothing. Change limits such as `budget.tokens` by hand. `-C <dir>` names
+another project. Where nobody can answer, as in CI, `ader trust --yes` allows everything the project asks for: use it
+only for a checkout you trust.
+
+You can also write a section yourself, also for a project without an `ader.toml`:
+
+```toml
+[budget]
+tokens = 200000
+
+[project."~/work/app"]
+allow.exec = ["cargo", "git"]
+allow.env_files = true
+budget.tokens = 500000
+```
+
+- A section can hold every key except those of `[mcp]`. A value replaces the one from the rest of the global file, in both
+  directions. Only `hooks.deny` adds to it. The project's own file can then only narrow the result.
+- The name is the folder you start ader in: an absolute path, or one that starts with `~/`. Folders below it need a section of
+  their own.
+- A section holds for all branches and all Git worktrees of the repository, wherever they are. For a worktree write the path of
+  the main checkout, or of any worktree. ader takes a folder for a worktree only if the repository lists it, so a
+  downloaded folder cannot claim to be one.
+- A path that does not exist on this machine is skipped. Two sections for the same project are an error.
+- If you put another project in the same place, the section holds for that one.
 
 ## Field by field
 
@@ -44,7 +94,7 @@ be opened by a project at all (see the table).
 |---|---|---|
 | `allow.read` | allowlist | list only paths inside one of the global entries (`.` covers all; `src` covers `src` and `src/a`, not `src2`); `[]` is always allowed. In both files an entry is a path, not a pattern: a `*` in it is an error |
 | `allow.write` | allowlist | same as `allow.read` |
-| `allow.exec` | allowlist | list only programs the global list has; `[]` is always allowed |
+| `allow.exec` | allowlist | list only programs the global list has; without a global list only `[]`; `[]` is always allowed |
 | `allow.net` | allowlist ([network.md](network.md)) | list only hosts and ports inside one of the global entries (`*.example.com` covers `a.example.com` and `*.a.example.com`, not `example.com`; an entry without a port is one for 443 and 80); without a global list only `[]`: a project cannot open the network by itself |
 | `allow.env_files` | safeguard ([budgets.md](budgets.md#env-files)) | set `false`; `true` only when the global file has it, too: a project or a branch cannot open `.env` files by itself |
 | `budget.max_file_kb` | limit | set a value at most the global one (the minimum wins) |
@@ -57,7 +107,7 @@ be opened by a project at all (see the table).
 | `hooks.truncate_kb` | limit | at most the global value |
 | `hooks.deny` | deny list | add patterns, never remove one: both lists apply, so `deny = []` changes nothing. No value is an error for loosening |
 | `hooks.log` | safeguard (audit log) | not turn it off when the global file turns it on; may turn it on |
-| `sandbox.backend` | safeguard (OS sandbox for `exec`) | not use `off` when the global value is `auto`, `landlock` or `bwrap`, or when the global file has none and defines an MCP server that runs in the sandbox; may narrow a global `auto` to `landlock` or `bwrap`; may not switch a global `landlock` or `bwrap` to another value |
+| `sandbox.backend` | safeguard (OS sandbox for `exec`) | use `off` only when the global file has it, too; may narrow a global `auto` to `landlock` or `bwrap`; may not switch a global `landlock` or `bwrap` to another value |
 | `sandbox.git` | safeguard (the project's `.git`, [sandbox.md](sandbox.md#commits-by-programs)) | set `read`; `commit` only when the global file has it, too: a project cannot let programs commit by itself |
 | `sandbox.bwrap_path` | global only | not set it at all, whether or not the global file does (a bwrap binary named by a project would run unconfined and defeat the sandbox); the error is exit 2 and names the project file and line |
 | `sandbox.read` | global only | not set it at all, as `sandbox.bwrap_path` (a cloned project could show programs any directory of the user). In the global file: absolute paths or `~/…`, for programs only ([sandbox.md](sandbox.md#toolchains-and-package-caches-in-the-home-directory)). An entry that does not exist is skipped, because a global file is often shared between machines. A relative path is an error, and so is one that leads (`..` and links followed) to the home directory or above it, to ader's configuration or cache directory or a directory that holds one, to the temporary directory, or into `/proc` or `/dev` |

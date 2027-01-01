@@ -8,6 +8,7 @@ mod route;
 mod rpc;
 mod sanitize;
 mod sink;
+mod trust;
 
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -78,6 +79,12 @@ fn main() -> ExitCode {
     sink::install(Redactor::with_credentials(env_secrets(), env_credentials()));
     let options = match parsed {
         Ok(Command::Run(options)) => options,
+        Ok(Command::Trust { root, yes }) => {
+            return match handover {
+                Ok(()) => trust::run(root, yes),
+                Err(message) => fail(Mode::Text, message),
+            }
+        }
         // Answered above, before the handover.
         Ok(Command::Version | Command::Help | Command::CacheReport { .. }) => return ExitCode::SUCCESS,
         Err(message) => {

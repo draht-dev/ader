@@ -26,6 +26,7 @@ use std::ops::Bound;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use ader_config::gitdir_line;
 use ader_hooks::{open_regular, Violation, ViolationKind};
 
 use crate::paths::{git_lookup, Relocation, Sandbox};
@@ -504,11 +505,6 @@ impl Settings<'_> {
     }
 }
 
-pub(crate) fn gitdir_line(text: &str) -> Option<String> {
-    let line = text.lines().find_map(|l| l.trim().strip_prefix("gitdir:"))?.trim();
-    (!line.is_empty()).then(|| line.to_owned())
-}
-
 /// `(section, key, value)` of every assignment. Parsed textually: `#` and `;` start comments, quotes around a value are
 /// dropped.
 fn entries(config: &str) -> Vec<(String, String, String)> {
@@ -610,12 +606,6 @@ mod tests {
     fn include_paths_come_from_include_sections_only() {
         let text = "[include]\n\tpath = a.cfg\n[includeIf \"gitdir:/x/\"]\n\tpath = b.cfg\n[Include] path = \"c d.cfg\"\n[other]\npath = e\n";
         assert_eq!(include_paths(text), ["a.cfg", "c d.cfg"]);
-    }
-
-    #[test]
-    fn gitdir_file_is_parsed() {
-        assert_eq!(gitdir_line("gitdir: ../x/y\n").as_deref(), Some("../x/y"));
-        assert_eq!(gitdir_line("nothing here"), None);
     }
 
     fn sandbox(root: &Path) -> Sandbox {

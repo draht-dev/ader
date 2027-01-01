@@ -128,9 +128,16 @@ fn ader(dir: &Path, url: &str) -> Command {
     cmd.current_dir(dir)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("ADER_CONFIG_HOME", dir.join("config"))
         .env("ANTHROPIC_BASE_URL", url)
         .env("ANTHROPIC_API_KEY", KEY);
     cmd
+}
+
+/// The user's own `ader.toml` for the project in `dir`.
+fn global(dir: &Path, text: &str) {
+    fs::create_dir_all(dir.join("config")).unwrap();
+    fs::write(dir.join("config/ader.toml"), text).unwrap();
 }
 
 // ---- the terminal ----
@@ -379,11 +386,7 @@ fn outlives(mark: &str, backend: &str) -> bool {
 /// A project whose scripts may start `sh` and `sleep`, and a mark for the command line of its programs.
 fn with_programs(sandbox: &str) -> (TempDir, String) {
     let dir = tempfile::tempdir().unwrap();
-    fs::write(
-        dir.path().join("ader.toml"),
-        format!("[allow]\nexec = [\"sh\", \"sleep\"]\n[sandbox]\nbackend = \"{sandbox}\"\n"),
-    )
-    .unwrap();
+    global(dir.path(), &format!("[allow]\nexec = [\"sh\", \"sleep\"]\n[sandbox]\nbackend = \"{sandbox}\"\n"));
     static NEXT: Mutex<u32> = Mutex::new(0);
     let mut next = NEXT.lock().unwrap();
     *next += 1;
@@ -579,10 +582,7 @@ fn ctrl_c_on_an_idle_prompt_discards_the_line_and_ctrl_d_ends_with_0() {
 #[test]
 fn a_session_names_its_log_and_an_unwanted_sandbox_once() {
     let dir = tempfile::tempdir().unwrap();
-    fs::create_dir_all(dir.path().join("home/.config/ader")).unwrap();
-    let global = "[sandbox]\nbwrap_path = \"/nonexistent/bwrap\"\n";
-    fs::write(dir.path().join("home/.config/ader/ader.toml"), global).unwrap();
-    fs::write(dir.path().join("ader.toml"), "[allow]\nexec = [\"true\"]\n").unwrap();
+    global(dir.path(), "[allow]\nexec = [\"true\"]\n[sandbox]\nbwrap_path = \"/nonexistent/bwrap\"\n");
     let exec = || scripts(&["return (await tools.exec({cmd: 'true'})).code"]);
     let (url, bodies) = mock(vec![exec(), answer("one"), exec(), answer("two")]);
     let mut cmd = ader(dir.path(), &url);
@@ -741,8 +741,7 @@ fn a_program_that_wants_a_password_fails_at_once_and_what_is_typed_does_not_go_t
         return eprintln!("SKIPPED: `git` is not on PATH");
     }
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("ader.toml"), "[allow]\nexec = [\"git\"]\n[sandbox]\nbackend = \"off\"\n")
-        .unwrap();
+    global(dir.path(), "[allow]\nexec = [\"git\"]\n[sandbox]\nbackend = \"off\"\n");
     // What `git` over HTTPS does when it needs a login, without a network.
     let script = "return await tools.exec({ cmd: 'git', args: ['-c', 'credential.helper=', 'credential', \
                   'fill'], stdin: 'protocol=https\\nhost=example.invalid\\n\\n', timeout_s: 6 })";

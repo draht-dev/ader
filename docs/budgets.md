@@ -171,12 +171,15 @@ Files called `.env` or `.env.<something>` are denied by default, in every folder
 `.example`, `.sample`, `.template`, `.dist`, `.defaults` or `.schema`, and folders called `.env`. `.envrc` is not denied: add
 `**/.envrc` to `deny` if yours holds secrets.
 
-Some tests need the real file. Only your [global file](config.md) can open these files, and it does so for all projects:
+Some tests need the real file. Only your [global file](config.md) can open these files. Do it for the one project that needs
+it:
 
 ```toml
-[allow]
-env_files = true
+[project."~/work/app"]
+allow.env_files = true
 ```
+
+`env_files = true` under `[allow]` opens them in all projects.
 
 ### What deny patterns are not
 

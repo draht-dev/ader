@@ -231,7 +231,6 @@ fn a_wrong_bwrap_path_is_to_be_corrected_in_the_file_that_sets_it() {
     let root = dir.path().canonicalize().unwrap();
     let (default, other) = (root.join("home/.config/ader"), root.join("other"));
     fs::create_dir_all(root.join("p")).unwrap();
-    fs::write(root.join("p/ader.toml"), "[allow]\nexec = [\"true\"]\n").unwrap();
     // One that is on `PATH`, and a program that is no bubblewrap. Neither has to work for the message.
     let (on_path, wrong) = (root.join("bin/bwrap"), root.join("bin/other"));
     fs::create_dir_all(root.join("bin")).unwrap();
@@ -246,7 +245,9 @@ fn a_wrong_bwrap_path_is_to_be_corrected_in_the_file_that_sets_it() {
     // What the refused script saw, or the warning.
     let run = |place: &Path, backend: &str, bwrap: &Path| {
         fs::create_dir_all(place).unwrap();
-        let global = format!("[sandbox]\nbackend = \"{backend}\"\nbwrap_path = {}\n", json!(bwrap));
+        let bwrap = json!(bwrap);
+        let global =
+            format!("[allow]\nexec = [\"true\"]\n[sandbox]\nbackend = \"{backend}\"\nbwrap_path = {bwrap}\n");
         fs::write(place.join("ader.toml"), global).unwrap();
         let script = "try { await tools.exec({ cmd: 'true' }) } \
                       catch (e) { await tools.fs.write({ path: 'said', content: e.message + '\\n' + e.hint }) }";

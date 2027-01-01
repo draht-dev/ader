@@ -3,7 +3,8 @@
 All settings are optional. A file must be regular UTF-8 text up to 1 MiB. Symlinks,
 unknown keys and invalid values are rejected. To limit every project, use the global
 file. To set preferences for just one project, use `ader.toml` in its root (the current
-directory or `-C`).
+directory or `-C`). What you allow just one project goes into a
+[`[project."<path>"]` section](config.md#settings-for-one-project) of the global file, which takes the keys below except `mcp`.
 
 ader looks for the global file in the first applicable location.
 
@@ -58,7 +59,7 @@ the setting, `xhigh` and `max` map to `high`. OpenRouter maps `max` to `xhigh`.
 | --- | --- | --- | --- | --- |
 | `allow.read` | array of strings | `["."]` | `["src", "README.md"]` | Files and directory trees that tools may read or list. |
 | `allow.write` | array of strings | `["."]` | `["src", "tests"]` | Files and directory trees tools may create, change, move or remove. Protected paths remain off limits. |
-| `allow.exec` | array of strings | `[]` | `["git", "rg"]` | Bare program names that `tools.exec` may start, without arguments. An empty list disables it. In the sandbox all of `.git/` is read-only by default. Git can show history and differences [when it can find the repository](sandbox.md#git-in-subfolders-and-linked-worktrees), but cannot stage, commit or merge. You commit the edits from the working tree, or let programs do it with `sandbox.git`. |
+| `allow.exec` | array of strings | `[]` | `["git", "rg"]` | Bare program names that `tools.exec` may start, without arguments. An empty list disables it. A project cannot allow programs by itself, see [`ader trust`](config.md#settings-for-one-project). In the sandbox all of `.git/` is read-only by default. Git can show history and differences [when it can find the repository](sandbox.md#git-in-subfolders-and-linked-worktrees), but cannot stage, commit or merge. You commit the edits from the working tree, or let programs do it with `sandbox.git`. |
 | `allow.net` | array of strings | `[]` | `["docs.rs", "*.crates.io"]` | Hosts that `tools.net.fetch` and, through ader's proxy, programs may reach, on ports 443 and 80 or on the one named (`docs.rs:8443`). A project cannot open the network without the global file. See [network access](network.md). |
 | `allow.env_files` | boolean | `false` | `true` | Whether `.env` files are like other files. By default scripts and sandboxed programs cannot read or change them. Only the global file can set `true`. See [`.env` files](budgets.md#env-files). |
 
@@ -126,7 +127,7 @@ secrets and for servers that a project defines.
 
 | Key | Type | Default | Example | Meaning |
 | --- | --- | --- | --- | --- |
-| `sandbox.backend` | string | `"auto"` | `"bwrap"` | How to confine programs. `auto` tries bubblewrap then Landlock, and says why when it takes Landlock. `bwrap` or `landlock` requires that backend. `off` runs programs unconfined. |
+| `sandbox.backend` | string | `"auto"` | `"bwrap"` | How to confine programs. `auto` tries bubblewrap then Landlock, and says why when it takes Landlock. `bwrap` or `landlock` requires that backend. `off` runs programs unconfined. A project cannot choose `off` by itself. |
 | `sandbox.git` | string | `"read"` | `"commit"` | What programs may do with the project's Git repository. `read` lets them look at it. `commit` lets them also commit and create or switch branches, with bubblewrap. A project can only go back to `read`. See [commits by programs](sandbox.md#commits-by-programs). |
 | `sandbox.bwrap_path` | string | unset | `"/usr/bin/bwrap"` | Global file only. Absolute path of the only bubblewrap executable to consider. By default ader checks fixed system locations and an optional build-time path. |
 | `sandbox.read` | array of paths | `[]` | `["~/.cargo/registry"]` | Global file only. Absolute or `~/` paths of directories and files that programs may also read and execute. An entry that does not exist is skipped. File tools do not see them. See [toolchains and package caches](sandbox.md#toolchains-and-package-caches-in-the-home-directory). |
