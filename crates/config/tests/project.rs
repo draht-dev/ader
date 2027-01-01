@@ -263,3 +263,84 @@ fn trust_does_not_solve_other_errors() {
     }
     assert!(answer(&m, Path::new("home").to_str().unwrap()).is_ok_and(|trust| trust.asks.is_empty()));
 }
+
+#[test]
+fn trust_keeps_the_form_of_the_file() {
+    let m = Machine::new();
+    m.put("app/ader.toml", "[allow]\nexec = [\"git\", \"cargo\", \"make\"]\nread = [\"src\", \"docs\"]\n");
+    let cases = [
+        (
+            "# programs\nexec = [\n  # always\n  \"git\", # commits\n] # end\n",
+            "# programs\nexec = [\n  # always\n  \"git\", # commits\n  \"cargo\",\n  \"make\",\n] # end\n",
+        ),
+        (
+            "exec = [\n  \"git\" # commits\n]\n",
+            "exec = [\n  \"git\", # commits\n  \"cargo\",\n  \"make\"\n]\n",
+        ),
+        (
+            "exec = [\n    # none\n]\n",
+            "exec = [\n    # none\n    \"git\",\n    \"cargo\",\n    \"make\"\n]\n",
+        ),
+        ("exec = [\"git\"] # end\n", "exec = [\"git\", \"cargo\", \"make\"] # end\n"),
+        ("exec = []\n", "exec = [\"git\", \"cargo\", \"make\"]\n"),
+    ];
+    for (before, after) in cases {
+        let text =
+            |list: &str| format!("[project.\"{{app}}\".allow]\n{list}# next\nread = [\"src\", \"docs\"]\n");
+        for windows in [false, true] {
+            let ends =
+                |text: String| if windows { format!("\u{feff}{}", text.replace('\n', "\r\n")) } else { text };
+            m.global(&ends(text(before)));
+            answer(&m, "app").unwrap().save().unwrap();
+            let app = m.at("app");
+            let expected = ends(text(after)).replace("{app}", app.to_str().unwrap());
+            assert_eq!(fs::read_to_string(m.at("home/ader.toml")).unwrap(), expected);
+            m.load("app").unwrap();
+        }
+    }
+    m.global("[project.\"{app}\"]\n# the sandbox\nsandbox.git = \"read\" # for now\n");
+    m.put("app/ader.toml", "[sandbox]\ngit = \"commit\"\n");
+    answer(&m, "app").unwrap().save().unwrap();
+    let text = fs::read_to_string(m.at("home/ader.toml")).unwrap();
+    assert!(text.ends_with("# the sandbox\nsandbox.git = \"commit\" # for now\n"), "{text}");
+}
+
+#[test]
+fn trust_asks_only_for_what_is_not_covered() {
+    let m = Machine::new();
+    m.global("[allow]\nread = [\"src\"]\nnet = [\"*.example.com\"]\n");
+    m.put(
+        "app/ader.toml",
+        "[allow]\nread = [\"src/math\", \"docs\"]\nnet = [\"a.example.com\", \"docs.rs\"]\n",
+    );
+    let trust = answer(&m, "app").unwrap();
+    let values: Vec<String> = trust.asks.iter().map(|ask| ask.values.join(" ")).collect();
+    assert_eq!(values, ["docs", "docs.rs"]);
+    trust.save().unwrap();
+    m.load("app").unwrap();
+}
+
+#[test]
+fn trust_writes_nothing_that_ader_could_not_use() {
+    let m = Machine::new();
+    m.put("app/ader.toml", EXEC);
+    let full = format!("#{}\n", "x".repeat(1024 * 1024 - 10));
+    m.global(&full);
+    let e = answer(&m, "app").unwrap_err();
+    assert!(!e.loosens && e.to_string().contains("larger than 1 MiB"), "{e}");
+    // Another name would keep the old text.
+    m.global("# mine\n");
+    fs::hard_link(m.at("home/ader.toml"), m.at("home/other")).unwrap();
+    let e = answer(&m, "app").unwrap().save().unwrap_err();
+    assert!(e.to_string().contains("hard link"), "{e}");
+    assert_eq!(fs::read_to_string(m.at("home/ader.toml")).unwrap(), "# mine\n");
+}
+
+#[test]
+fn an_error_after_a_wish_names_the_line_in_the_file_as_it_is() {
+    let m = Machine::new();
+    m.global("[project.\"{app}\"]\nallow.read = [\"src\"]\n[budget]\ntokens = 100\n");
+    m.put("app/ader.toml", "[allow]\nexec = [\"git\"]\n[budget]\ntokens = 200\n");
+    let e = answer(&m, "app").unwrap_err();
+    assert!(e.field.as_deref() == Some("budget.tokens") && e.message.contains("ader.toml:4)"), "{e}");
+}

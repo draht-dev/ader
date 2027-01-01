@@ -61,7 +61,7 @@ the same or less. A branch that asks for more is refused until you run `ader tru
 
 `ader trust` covers `allow.read`, `allow.write`, `allow.exec`, `allow.net`, `allow.env_files`, `sandbox.git` and
 `sandbox.backend`. It adds to lists and removes nothing. Change limits such as `budget.tokens` by hand. `-C <dir>` names
-another project. Where nobody can answer, as in CI, `ader trust --yes` allows everything the project asks for: use it
+another project. It does not write a global file that has a second name (a hard link). Where nobody can answer, as in CI, `ader trust --yes` allows everything the project asks for: use it
 only for a checkout you trust.
 
 You can also write a section yourself, also for a project without an `ader.toml`:
@@ -83,7 +83,9 @@ budget.tokens = 500000
 - A section holds for all branches and all Git worktrees of the repository, wherever they are. For a worktree write the path of
   the main checkout, or of any worktree. ader takes a folder for a worktree only if the repository lists it, so a
   downloaded folder cannot claim to be one.
-- A path that does not exist on this machine is skipped. Two sections for the same project are an error.
+- A main checkout whose repository lies somewhere else (`git init --separate-git-dir`) needs a section of its own, apart from
+  its worktrees.
+- A section for a path that does not exist on this machine has no effect, but its values have to be valid. Two sections for the same project are an error.
 - If you put another project in the same place, the section holds for that one.
 
 ## Field by field

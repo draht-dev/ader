@@ -1,12 +1,12 @@
 //! `ader trust`: shows what a project asks for beyond the user's own settings and allows it after a yes.
 
 use std::io::{self, IsTerminal};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ader_config::{Ask, Trust};
 
-use crate::{root_problem, sink, USAGE_ERROR};
+use crate::{config_fault, root_problem, sink, USAGE_ERROR};
 
 pub fn run(root: Option<PathBuf>, yes: bool) -> ExitCode {
     let root = root.unwrap_or_else(|| PathBuf::from("."));
@@ -25,7 +25,10 @@ pub fn run(root: Option<PathBuf>, yes: bool) -> ExitCode {
     };
     let trust = match ader_config::ask(&file, &root) {
         Ok(trust) => trust,
-        Err(e) => return refused(&e),
+        Err(e) => {
+            sink::say(format_args!("ader: {e}"));
+            return ExitCode::from(config_fault(&e));
+        }
     };
     if trust.asks.is_empty() {
         sink::answer(&format!("{} asks for nothing that you do not allow already.", trust.project.display()));
@@ -52,6 +55,15 @@ pub fn run(root: Option<PathBuf>, yes: bool) -> ExitCode {
     }
     sink::answer(&format!("Written to {}.", trust.file().display()));
     ExitCode::SUCCESS
+}
+
+/// `message` with the folder that was `given` with `-C` in the command it recommends.
+pub fn named(message: String, given: Option<&Path>) -> String {
+    let Some(dir) = given.and_then(Path::to_str) else { return message };
+    let plain = dir.chars().all(|c| c.is_ascii_alphanumeric() || "/._-~+".contains(c))
+        && !dir.starts_with(['~', '-']);
+    let dir = if plain { dir.to_owned() } else { format!("'{}'", dir.replace('\'', r"'\''")) };
+    message.replace("`ader trust`", &format!("`ader trust -C {dir}`"))
 }
 
 fn summary(trust: &Trust) -> String {

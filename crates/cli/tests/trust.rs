@@ -115,3 +115,41 @@ fn it_takes_a_folder_and_no_other_arguments() {
         assert_eq!(m.ader(args).output().unwrap().status.code(), Some(2), "{args:?}");
     }
 }
+
+#[test]
+fn errors_name_the_folder_and_keep_their_exit_code() {
+    let m = Machine::new(EXEC);
+    fs::rename(m.at("app"), m.at("my app")).unwrap();
+    fs::create_dir(m.at("app")).unwrap();
+    let out = m.ader(&["-C", "../my app", "-p", "x"]).output().unwrap();
+    assert!(said(&out).contains("`ader trust -C '../my app'`"), "{}", said(&out));
+    fs::write(m.at("app/ader.toml"), "[allow]\nexec = 7\n").unwrap();
+    for args in [&["trust"][..], &["-p", "x"]] {
+        assert_eq!(m.ader(args).output().unwrap().status.code(), Some(1), "{args:?}");
+    }
+}
+
+/// Each process that says it wrote the file has its section in there.
+#[test]
+fn answers_at_the_same_time_do_not_overwrite_each_other() {
+    let m = Machine::new(EXEC);
+    let projects: Vec<PathBuf> = (0..8).map(|n| m.at(&format!("p{n}"))).collect();
+    for project in &projects {
+        fs::create_dir(project).unwrap();
+        fs::write(project.join("ader.toml"), EXEC).unwrap();
+    }
+    for round in 0..15 {
+        let _ = fs::remove_file(m.at("home/.config/ader/ader.toml"));
+        let start = |project: &PathBuf| {
+            let mut command = m.ader(&["trust", "--yes"]);
+            command.current_dir(project).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap()
+        };
+        let running: Vec<_> = projects.iter().map(start).collect();
+        let done: Vec<bool> = running.into_iter().map(|mut p| p.wait().unwrap().success()).collect();
+        let text = m.settings().unwrap();
+        for (project, done) in projects.iter().zip(&done) {
+            assert_eq!(text.contains(project.to_str().unwrap()), *done, "{round}: {done:?}: {text}");
+        }
+        assert!(done.contains(&true), "{round}");
+    }
+}

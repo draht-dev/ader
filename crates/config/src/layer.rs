@@ -292,7 +292,7 @@ fn stays_on(global: &bool, project: &bool) -> Option<String> {
 }
 
 /// Every project path must lie inside one of the global paths (`.` covers everything).
-fn paths_within(global: &[String], project: &[String]) -> Option<String> {
+pub(crate) fn paths_within(global: &[String], project: &[String]) -> Option<String> {
     let covered = |p: &str| {
         global.iter().any(|g| {
             g == "." || p == g || p.strip_prefix(g.as_str()).is_some_and(|rest| rest.starts_with('/'))
