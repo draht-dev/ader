@@ -900,7 +900,7 @@ impl Rpc {
 #[test]
 fn rpc_runs_a_prompt_streams_tagged_events_and_answers_get_state() {
     let dir = tempfile::tempdir().unwrap();
-    let api = mock(vec![text_reply("first", 10), text_reply("second", 10)]);
+    let api = mock(vec![text_reply("first", 10), text_reply("second", 10), text_reply("third", 10)]);
     let mut rpc = Rpc::start(dir.path(), &api);
 
     rpc.send(r#"{"id":"s0","type":"get_state"}"#);
@@ -922,13 +922,26 @@ fn rpc_runs_a_prompt_streams_tagged_events_and_answers_get_state() {
     assert_eq!(events[0]["type"], "task_start");
     assert!(events.iter().any(|e| e["type"] == "final_answer" && e["text"] == "first"));
 
-    // A second task runs after the first one ended.
+    // A second task runs after the first one ended, in the same conversation.
     rpc.send(r#"{"id":"p2","type":"prompt","message":"two"}"#);
     let second = rpc.until("the second final answer", |v| v["type"] == "final_answer");
     assert_eq!((second["id"].as_str(), second["text"].as_str()), (Some("p2"), Some("second")));
     rpc.until("the second task_end", |v| v["type"] == "task_end" && v["id"] == "p2");
     rpc.send(r#"{"id":"s1","type":"get_state"}"#);
     assert_eq!(rpc.response("s1")["data"]["tasksRun"], 2);
+
+    // `new_session` starts a fresh conversation.
+    rpc.send(r#"{"id":"n","type":"new_session"}"#);
+    let fresh = rpc.response("n");
+    assert_eq!((fresh["success"].as_bool(), fresh["data"]["cancelled"].as_bool()), (Some(true), Some(false)));
+    rpc.send(r#"{"id":"p3","type":"prompt","message":"three"}"#);
+    rpc.until("the third task_end", |v| v["type"] == "task_end" && v["id"] == "p3");
+    {
+        let bodies = api.bodies.lock().unwrap();
+        let sent = |i: usize| bodies[i]["messages"].to_string();
+        assert!(sent(1).contains("\"one\"") && sent(1).contains("first"), "{}", sent(1));
+        assert!(!sent(2).contains("\"one\"") && !sent(2).contains("first"), "{}", sent(2));
+    }
 
     rpc.send(r#"{"id":"bye","type":"shutdown"}"#);
     assert_eq!(rpc.response("bye")["success"], true);

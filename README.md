@@ -109,7 +109,7 @@ See [roles, fallback and the cost log](docs/router.md). `ader --cache-report` sh
 | --- | --- |
 | `ader -p "Explain this project"` | One task in `--mode text` (the default). Prints the final answer on stdout. Use `-p -` to read the task from stdin. |
 | `ader --mode json -p "Explain this project"` | One task. Streams JSON Lines events on stdout, including the final answer. |
-| `ader --mode rpc` | Reads JSON Lines commands on stdin and returns responses and events on stdout. Runs one independent task at a time. |
+| `ader --mode rpc` | Reads JSON Lines commands on stdin and returns responses and events on stdout. Runs one task at a time; the prompts share one conversation. |
 | `ader` | On a terminal: a line mode. The prompts share one conversation, and Ctrl+C stops only the running task. See [line mode](docs/repl.md). |
 
 Progress and diagnostics go to stderr. Use `-C <dir>` to choose a project,

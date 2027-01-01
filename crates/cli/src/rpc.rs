@@ -11,7 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use ader_config::Config;
-use ader_core::{Agent, Task};
+use ader_core::{Agent, Conversation, Task};
 use ader_llm::{Usage, UsageKnown};
 use rustix::event::{poll, PollFd, PollFlags};
 use rustix::io::{ioctl_fionread, read, Errno};
@@ -61,6 +61,17 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
     state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// After a task thread panicked while it held the conversation, what the conversation holds is
+/// not known: the next prompt starts a fresh one.
+fn lock_conversation(conversation: &Mutex<Conversation>) -> MutexGuard<'_, Conversation> {
+    conversation.lock().unwrap_or_else(|poisoned| {
+        conversation.clear_poison();
+        let mut held = poisoned.into_inner();
+        *held = Conversation::new();
+        held
+    })
+}
+
 /// What the process must do once the running task has ended.
 #[derive(Default)]
 struct Stopping {
@@ -91,6 +102,8 @@ pub fn serve(settings: &Settings<'_>) -> ExitCode {
     let mut drain_until: Option<u64> = None;
 
     let state = Mutex::new(State::default());
+    // The conversation every prompt goes on with. The task thread holds it while it runs.
+    let conversation = Mutex::new(Conversation::new());
     let mut stopping = Stopping::default();
     let mut signalled = false;
 
@@ -176,8 +189,9 @@ pub fn serve(settings: &Settings<'_>) -> ExitCode {
                     st.running = Some(Running { id: command.id.clone(), cancel: cancel.clone() });
                 }
                 write_line(&ok(id, "prompt", json!({"disposition": "started"})));
-                let (prompt, id, state) = (message.to_owned(), command.id.clone(), &state);
-                scope.spawn(move || run_task(settings, state, &prompt, id, &cancel));
+                let (prompt, id, state, conversation) =
+                    (message.to_owned(), command.id.clone(), &state, &conversation);
+                scope.spawn(move || run_task(settings, state, conversation, &prompt, id, &cancel));
             }
             "abort" => {
                 let mut st = lock(&state);
@@ -211,6 +225,16 @@ pub fn serve(settings: &Settings<'_>) -> ExitCode {
                     }),
                 ));
             }
+            "new_session" => {
+                if lock(&state).running.is_some() {
+                    let error = "a task is running; abort it or wait for its task_end";
+                    write_line(&failure(id, "new_session", "busy", error));
+                    continue;
+                }
+                // A task that has just published its `task_end` may hold the conversation a moment longer.
+                *lock_conversation(&conversation) = Conversation::new();
+                write_line(&ok(id, "new_session", json!({"cancelled": false})));
+            }
             "shutdown" => {
                 if let Some(task) = &lock(&state).running {
                     task.cancel.store(true, Ordering::Relaxed);
@@ -219,7 +243,7 @@ pub fn serve(settings: &Settings<'_>) -> ExitCode {
             }
             other => {
                 let error =
-                    format!("unsupported command `{other}`; supported: prompt, abort, get_state, shutdown");
+                    format!("unsupported command `{other}`; supported: prompt, abort, new_session, get_state, shutdown");
                 write_line(&failure(id, other, "unsupported", &error));
             }
         }
@@ -249,6 +273,7 @@ fn recv(rx: &Receiver<Msg>) -> Option<Msg> {
 fn run_task(
     settings: &Settings<'_>,
     state: &Mutex<State>,
+    conversation: &Mutex<Conversation>,
     prompt: &str,
     id: Option<Value>,
     cancel: &AtomicBool,
@@ -262,7 +287,8 @@ fn run_task(
         }
     };
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        events::run(settings.agent, &task, cancel, &mut |_| {}, &mut |mut record| {
+        let mut conversation = lock_conversation(conversation);
+        events::run(settings.agent, &mut conversation, &task, cancel, &mut |_| {}, &mut |mut record| {
             tag(&mut record);
             if record["type"] == "task_end" {
                 ended = true;
