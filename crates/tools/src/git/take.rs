@@ -179,20 +179,21 @@ impl Staged {
 
 impl Take<'_> {
     /// Stores the objects and takes every lock. After an error nothing changed but for objects that nothing refers to.
-    /// `changes`: what the call does in the project. `empty`: the folders that looked empty to the program.
-    pub fn lock(&mut self, changes: &[Change], empty: &BTreeSet<PathBuf>) -> Result<(), Halt> {
+    /// `changes`: what the call does in the project. `hidden`: what it could not see.
+    pub fn lock(&mut self, changes: &[Change], hidden: &BTreeSet<PathBuf>) -> Result<(), Halt> {
         let repos = &self.staged.repos;
-        let mut gone = Vec::new();
+        let mut kept = Vec::new();
         for part in &mut self.parts {
             let Some((snapshot, after)) = part.plan.index.take() else { continue };
             let place = repos.files(&repos.all[part.plan.repo]);
-            // Git takes the files in them for removed ones.
-            let entries = snapshot.entries.keys().chain(after.keys()).filter(|_| !empty.is_empty());
-            for path in entries.filter(|path| snapshot.entries.get(*path) != after.get(*path)) {
+            // Where Git cannot write a file it goes on with the next one, and the index says that it did.
+            for (path, entry) in after.iter().filter(|_| !hidden.is_empty()) {
+                if snapshot.entries.get(path) == Some(entry) {
+                    continue;
+                }
                 let path = place.iter().map(|place| place.join(OsStr::from_bytes(path)));
-                gone.extend(
-                    path.filter(|path| covers(empty, path)).map(|path| Refusal::new(&path, DENIED, INSTEAD)),
-                );
+                let denied = path.filter(|path| covers(hidden, path));
+                kept.extend(denied.map(|path| Refusal::new(&path, DENIED, INSTEAD)));
             }
             let written =
                 changes.iter().filter(|change| matches!(change.kind, Kind::File | Kind::Symlink(_)));
@@ -201,8 +202,8 @@ impl Take<'_> {
             let files = below.filter(|path| after.contains_key(*path)).map(<[u8]>::to_vec).collect();
             part.index = Index::new(snapshot, after, files);
         }
-        if !gone.is_empty() {
-            return Err(Halt::Refused(gone));
+        if !kept.is_empty() {
+            return Err(Halt::Refused(kept));
         }
         for part in &self.parts {
             // The next steps wait for the slowest of these only.

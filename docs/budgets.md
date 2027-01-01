@@ -150,8 +150,9 @@ bubblewrap it cannot.
   copies of the other files at the new place. `tools.fs.rename` moves a folder with a `.env` file in it.
 - **Git.** If programs [may commit](sandbox.md#commits-by-programs), they can replace or remove what stands in for a denied
   file, because Git would otherwise stop half-way. ader then refuses the whole call and changes nothing. So a switch, merge
-  or reset that changes a denied file is for you to do. In one case Git still stops half-way and ader keeps what it wrote:
-  when the other commit has a file with the name of a denied folder.
+  or reset that changes a denied file is for you to do. Git still stops half-way, and ader keeps what it wrote until then,
+  where it may not write for another reason: `git reset --hard` with changes in a denied folder, a file with the name of a
+  denied folder, and a file in a folder that is read-only or [protected](sandbox.md#git-configuration).
 - **New files.** A program can create a file with a denied name, for example with `cp .env.example .env`. The next program
   no longer sees what is in it.
 - **With Landlock**, a program cannot create entries directly in a folder that holds something denied, as in the

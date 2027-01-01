@@ -348,8 +348,9 @@ fn what_git_does_to_a_denied_file_is_refused_with_the_rest() {
         ("m/.env.local", "m/.env.local", &[][..]),
         ("my app/.env.local", "my app/.env.local", &[]),
         ("z/.env", "z/.env/tool", &[]),
-        ("vault/mine", "vault/sub/key", &["vault/"]),
-        ("vault/mine", "vault/link", &["vault/"]),
+        ("z/.env", "z", &[]),
+        ("z/sub/.env", "z", &[]),
+        ("z/mine.pem", "z/mine.pem", &["**/*.pem"]),
     ] {
         let repo = Repo::new(&[]);
         repo.write("a.txt", "main\n");
@@ -360,18 +361,19 @@ fn what_git_does_to_a_denied_file_is_refused_with_the_rest() {
         for file in ["a.txt", "local.txt", "zz/b.txt"] {
             repo.write(file, "theirs\n");
         }
-        if there.ends_with("link") {
-            fs::create_dir(repo.root.join("vault")).unwrap();
-            symlink("../a.txt", repo.root.join(there)).unwrap();
-        } else {
-            repo.write(there, "theirs\n");
-        }
+        repo.write(there, "theirs\n");
         repo.git(&["add", "-f", "."]);
         repo.git(&["commit", "-q", "-m", "second"]);
         repo.git(&["checkout", "-q", "main"]);
-        repo.write(".git/info/exclude", ".env*\nlocal.txt\nvault\n");
+        repo.write(".git/info/exclude", ".env*\nlocal.txt\n*.pem\n");
         repo.write(here, KEY);
         repo.write("local.txt", "mine only\n");
+        // A folder of another group of the user has one that looks like it.
+        let groups = rustix::process::getgroups().unwrap();
+        for group in groups.iter().filter(|group| **group != rustix::process::getegid()).take(1) {
+            let above = repo.root.join(here).parent().unwrap().to_owned();
+            let _ = std::os::unix::fs::chown(above, None, Some(group.as_raw()));
+        }
         let h = common::repo::host(&repo.root, deny(patterns));
         let before = (repo.status(), repo.log(), repo.listing());
         for script in [
@@ -411,10 +413,10 @@ fn a_stand_in_that_a_program_may_replace_hides_as_much() {
     let h = common::repo::host(&repo.root, deny(&["**/secrets/"]));
     let before = (repo.status(), repo.log(), repo.listing());
     for script in [
-        "cat src/.env src/secrets/key src/secrets/deep/key closed/.env",
+        "cat src/.env; cat src/secrets/key; cat src/secrets/deep/key; cat closed/.env",
         "chmod -R u+rwx . ; cat src/.env src/secrets/key; find . -name key",
         "chmod 700 src/secrets; cat src/secrets/key src/secrets/deep/key; ls -R src",
-        "chmod 700 src/secrets && git add -A && git commit -q -m gone",
+        "chmod 777 src/.env && git add -A && git commit -q -m emptied",
         "rm -rf src/secrets src/.env; mkdir -p src/secrets/deep; cat src/secrets/deep/key; ls -R src",
         "mv src/.env src/moved; cat src/moved",
         "mv src/secrets src/open; cat src/open/key",
@@ -424,18 +426,67 @@ fn a_stand_in_that_a_program_may_replace_hides_as_much() {
         "echo x > src/secrets/new",
         "touch src/.env",
     ] {
-        let result = sh(&h, script);
-        assert!(!said(&result).contains("canary"), "{script}: {result}");
-        assert!(before == (repo.status(), repo.log(), repo.listing()), "{script}: {result}");
+        // A refused call does not show what the program wrote, but that it took too long.
+        let script = format!("case $({{ {script}; }} 2>&1) in *canary*) sleep 60;; esac");
+        let result = call(&h, json!({"cmd": "sh", "args": ["-c", &script], "timeout_s": 5}));
+        assert!(!result.as_ref().is_ok_and(|result| result["timed_out"] == true), "{script}: {result:?}");
+        assert!(before == (repo.status(), repo.log(), repo.listing()), "{script}: {result:?}");
     }
     // The folders around them are as they were, and everything else can be done.
     let result = sh(&h, "stat -c %a%Y closed src; stat -c %a%Y closed src | tr -d '\\n' > src/new; echo c > src/b.txt; git add src/new src/b.txt && git commit -q -m new");
     assert_eq!(code(&result), 0, "{result}");
     assert!(repo.status().is_empty() && repo.read("src/.env") == KEY, "{}", repo.status());
-    let (closed, _) = (fs::metadata(repo.root.join("closed")).unwrap(), ());
+    let closed = fs::metadata(repo.root.join("closed")).unwrap();
     let real = format!("555{}", std::os::unix::fs::MetadataExt::mtime(&closed));
     assert!(repo.read("src/new").starts_with(&real), "{real}: {}", repo.read("src/new"));
     fs::set_permissions(repo.root.join("closed"), fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn what_is_tracked_in_a_denied_folder_stays_in_the_commits() {
+    if cannot_run() {
+        return;
+    }
+    let repo = Repo::new(&[]);
+    repo.write("vault/key", KEY);
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-q", "-m", "with a secret"]);
+    repo.git(&["checkout", "-q", "-b", "other"]);
+    repo.write("vault/key", "theirs\n");
+    repo.write("vault/sub/new", "theirs\n");
+    repo.write("local.txt", "theirs\n");
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-q", "-m", "theirs"]);
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write(".git/info/exclude", "local.txt\n");
+    repo.write("local.txt", "mine only\n");
+    let h = common::repo::host(&repo.root, deny(&["vault/"]));
+    for (n, script) in
+        ["git add -A && git commit -q -m x", "git add -u && git commit -q -m x", "git commit -q -a -m x"]
+            .into_iter()
+            .enumerate()
+    {
+        let result = sh(&h, &format!("echo {n} > a.txt && {script}"));
+        assert_eq!(code(&result), 0, "{script}: {result}");
+        assert_eq!(
+            (repo.git(&["show", "HEAD:vault/key"]).as_str(), repo.status().as_str()),
+            (KEY, ""),
+            "{script}"
+        );
+    }
+    for script in ["git merge -q other", "git checkout -q other"] {
+        let before = (repo.status(), repo.log());
+        let result = sh(&h, script);
+        assert_ne!(code(&result), 0, "{script}: {result}");
+        assert_eq!((repo.status(), repo.log()), before, "{script}: {result}");
+        assert_eq!(
+            (repo.read("vault/key").as_str(), repo.read("local.txt").as_str()),
+            (KEY, "mine only\n"),
+            "{script}"
+        );
+    }
+    assert_eq!(code(&sh(&h, "git rm -q --cached vault/key")), 0);
+    assert_eq!(repo.read("vault/key"), KEY);
 }
 
 #[test]

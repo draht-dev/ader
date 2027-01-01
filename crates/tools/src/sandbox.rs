@@ -719,13 +719,14 @@ impl SandboxRuntime {
                     covers.extend((0..roots.len()).map(|i| Cover::new(job.dir.join(format!("cover-{i}")))));
                 }
                 for (path, dir) in files.iter().map(|p| (p, false)).chain(dirs.iter().map(|p| (p, true))) {
-                    // What is mounted read-only lies over the overlay.
-                    let open = !spec.read_only.iter().any(|fixed| path.starts_with(fixed.to_path()));
+                    // What is mounted read-only lies over the overlay. A directory stays closed: if Git could look into
+                    // it, it would take the files in it for removed ones.
+                    let open = !dir && !spec.read_only.iter().any(|fixed| path.starts_with(fixed.to_path()));
                     let around = |(root, _): &(&PathBuf, &mut Cover)| path.starts_with(root) && path != *root;
                     let inner = roots.iter().zip(&mut covers).filter(|_| open).filter(around);
                     if let Some((root, cover)) = inner.max_by_key(|(root, _)| root.components().count()) {
                         let inside = path.strip_prefix(root).unwrap_or(path);
-                        if cover.add(root, inside, dir).map_err(|e| fail("denied files", &e))? {
+                        if cover.add(root, inside).map_err(|e| fail("denied files", &e))? {
                             covered.push(path.clone());
                             continue;
                         }
@@ -777,13 +778,11 @@ impl SandboxRuntime {
                 let (protected, crossed) = (found.independent, found.git.crossed);
                 let overlays = staged;
                 let hidden = run.hidden.all().cloned().collect();
-                let hidden_dirs = run.hidden.dirs.clone();
                 job.plan = Plan::Staged(Box::new(Staged {
                     overlays,
                     protected,
                     crossed,
                     hidden,
-                    hidden_dirs,
                     covered,
                     before,
                     git,
@@ -1014,46 +1013,27 @@ impl Cover {
         self.dir.exists()
     }
 
-    /// Covers `inside` of `root`. `false` if that is not possible: the directories on the way have to look as they do in
-    /// the project, and a directory needs a mark that the file system may not have.
-    fn add(&mut self, root: &Path, inside: &Path, dir: bool) -> std::io::Result<bool> {
-        let own = (rustix::process::geteuid().as_raw(), rustix::process::getegid().as_raw());
+    /// Covers the file `inside` of `root`. `false` if that is not possible: the directories on the way have to look as they
+    /// do in the project. Their group does not count, and with another one than the user's the overlay could not change them.
+    fn add(&mut self, root: &Path, inside: &Path) -> std::io::Result<bool> {
         let mut missing = Vec::new();
         for above in inside.ancestors().skip(1).filter(|above| !above.as_os_str().is_empty()) {
             if self.dir.join(above).exists() {
                 break;
             }
             let meta = fs::symlink_metadata(root.join(above))?;
-            if (meta.uid(), meta.gid()) != own {
+            if meta.uid() != rustix::process::geteuid().as_raw() {
                 return Ok(false);
             }
             missing.push((self.dir.join(above), meta));
         }
-        let new = || {
-            let mut builder = DirBuilder::new();
-            builder.mode(0o700);
-            builder
-        };
-        new().recursive(true).create(&self.dir)?;
+        let mut new = DirBuilder::new();
+        new.recursive(true).mode(0o700).create(&self.dir)?;
         for (path, meta) in missing.into_iter().rev() {
-            new().create(&path)?;
+            new.create(&path)?;
             self.on_the_way.push((path, meta));
         }
-        let path = self.dir.join(inside);
-        if dir {
-            new().create(&path)?;
-            // Without it the real content would show through as soon as a program opened the directory.
-            let mark =
-                rustix::fs::setxattr(&path, "user.overlay.opaque", b"y", rustix::fs::XattrFlags::empty());
-            if mark.is_err() {
-                fs::remove_dir(&path)?;
-                return Ok(false);
-            }
-        } else {
-            OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
-        }
-        // Git stops at a directory where it cannot look for a name. It finds none in this one, and nobody can list it.
-        fs::set_permissions(&path, fs::Permissions::from_mode(if dir { 0o300 } else { 0o000 }))?;
+        OpenOptions::new().write(true).create_new(true).mode(0o000).open(self.dir.join(inside))?;
         Ok(true)
     }
 
@@ -1085,7 +1065,6 @@ fn denied(message: String) -> HostError {
 struct Staged {
     /// What was denied when the program started.
     hidden: BTreeSet<PathBuf>,
-    hidden_dirs: BTreeSet<PathBuf>,
     /// Those of it that a [`Cover`] stood in for.
     covered: Vec<PathBuf>,
     overlays: Vec<(PathBuf, PathBuf)>,
@@ -1395,7 +1374,7 @@ fn finish_staged(
     alive: &(dyn Fn() -> Result<(), Stop> + Sync),
     touched: &mut bool,
 ) -> Result<Outcome, HostError> {
-    let Staged { overlays, protected, crossed, hidden, hidden_dirs, covered, before, git } = plan;
+    let Staged { overlays, protected, crossed, hidden, covered, before, git } = plan;
     let not_applied = |why: &str| {
         HostError::new(format!(
             "exec: the program's changes were NOT applied ({why}); nothing was changed in the project"
@@ -1414,15 +1393,8 @@ fn finish_staged(
         let root = overlays.iter().filter(|(dest, _)| path.starts_with(dest));
         let root = root.max_by_key(|(dest, _)| dest.components().count());
         let left = root.and_then(|(dest, upper)| Some(upper.join(path.strip_prefix(dest).ok()?)));
-        let Some((left, meta)) = left.and_then(|left| Some((left.clone(), fs::symlink_metadata(left).ok()?)))
-        else {
-            continue;
-        };
-        refused.push((path.clone(), DENIED.into()));
-        if meta.is_dir() {
-            // It is still closed as the stand-in was, and what is in it has to be read.
-            fs::set_permissions(&left, fs::Permissions::from_mode(0o700))
-                .map_err(|e| HostError::new(format!("exec: cannot read the staged changes: {e}")))?;
+        if left.is_some_and(|left| fs::symlink_metadata(left).is_ok()) {
+            refused.push((path.clone(), DENIED.into()));
         }
     }
     // A call that is discarded anyway has no use for the clock.
@@ -1447,8 +1419,9 @@ fn finish_staged(
     let roots: Vec<PathBuf> = overlays.iter().map(|(d, _)| d.clone()).collect();
     let policy = Policy::new(sb, &roots, protected, crossed, alive);
     for change in &changes {
-        // A link with a denied name cannot be covered, and neither can one be kept in a directory that is removed.
-        let removes = matches!(change.kind, stage::Kind::Whiteout) || change.replaces;
+        // A link with a denied name has no stand-in, and a directory can go with what is denied in it. Something else can
+        // be in its place.
+        let removes = change.replaces || !matches!(change.kind, stage::Kind::Dir | stage::Kind::Mode(_));
         if covers(hidden, &change.path) || (removes && first_below(hidden, &change.path).is_some()) {
             refused.push((change.path.clone(), DENIED.into()));
             continue;
@@ -1493,7 +1466,7 @@ fn finish_staged(
     let looked = git.as_ref().map_or(Ok(None), |git| git.take(before, alive)).and_then(|found| {
         take = found;
         // Nothing gets into the repository of a call that is refused anyway.
-        take.as_mut().filter(|_| refused.is_empty()).map_or(Ok(()), |take| take.lock(&changes, hidden_dirs))
+        take.as_mut().filter(|_| refused.is_empty()).map_or(Ok(()), |take| take.lock(&changes, hidden))
     });
     match looked {
         Ok(()) => {}
@@ -1989,7 +1962,6 @@ mod tests {
         let before = stage::Before::now(&root, &job, &[], stage::Listed::default()).unwrap();
         let plan = Staged {
             hidden: BTreeSet::new(),
-            hidden_dirs: BTreeSet::new(),
             covered: Vec::new(),
             overlays,
             protected: BTreeSet::new(),
