@@ -685,27 +685,27 @@ fn audit_log_does_not_write_through_a_symlink() {
 fn split_reads_cannot_reassemble_a_secret() {
     let dir = TempDir::new().unwrap();
     let secret = "s3cr3t-value-for-test-1234";
-    fs::write(dir.path().join(".env"), format!("TOKEN={secret}\nnext\n")).unwrap();
+    fs::write(dir.path().join("settings"), format!("TOKEN={secret}\nnext\n")).unwrap();
     let h = host_redacting(dir.path(), secret);
     // The secret occupies bytes 6..32.
-    let a = h.invoke("fs.read", json!({"path": ".env", "offset": 0, "length": 20})).unwrap();
+    let a = h.invoke("fs.read", json!({"path": "settings", "offset": 0, "length": 20})).unwrap();
     assert_eq!(
         a,
         json!({"text": "TOKEN=[redacted]", "offset": 0, "bytes": 20, "total_bytes": 38, "eof": false, "redacted": true})
     );
-    let b = h.invoke("fs.read", json!({"path": ".env", "offset": 20, "length": 100})).unwrap();
+    let b = h.invoke("fs.read", json!({"path": "settings", "offset": 20, "length": 100})).unwrap();
     assert_eq!(
         b,
         json!({"text": "[redacted]\nnext\n", "offset": 20, "bytes": 18, "total_bytes": 38, "eof": true, "redacted": true})
     );
     // Even the single last byte of the secret is hidden.
-    let last = h.invoke("fs.read", json!({"path": ".env", "offset": 31, "length": 4})).unwrap();
+    let last = h.invoke("fs.read", json!({"path": "settings", "offset": 31, "length": 4})).unwrap();
     assert_eq!(last["text"], "[redacted]\nne");
     assert_eq!(last["redacted"], true);
     // Parts that touch no secret byte are byte-exact and unmarked.
-    let before = h.invoke("fs.read", json!({"path": ".env", "offset": 0, "length": 6})).unwrap();
+    let before = h.invoke("fs.read", json!({"path": "settings", "offset": 0, "length": 6})).unwrap();
     assert_eq!(before, json!({"text": "TOKEN=", "offset": 0, "bytes": 6, "total_bytes": 38, "eof": false}));
-    let after = h.invoke("fs.read", json!({"path": ".env", "offset": 32, "length": 100})).unwrap();
+    let after = h.invoke("fs.read", json!({"path": "settings", "offset": 32, "length": 100})).unwrap();
     assert_eq!(after["text"], "\nnext\n");
     assert!(after.get("redacted").is_none());
 }

@@ -1483,7 +1483,13 @@ mod tests {
         put(&p.upper.join("vendor"), "now a file");
         let sb = Sandbox::new(
             &p.root,
-            &Allow { read: vec![".".into()], write: vec![".".into()], exec: vec![], net: vec![] },
+            &Allow {
+                read: vec![".".into()],
+                write: vec![".".into()],
+                exec: vec![],
+                net: vec![],
+                env_files: false,
+            },
         )
         .unwrap();
         let roots = vec![sb.root().to_owned()];
@@ -1504,7 +1510,13 @@ mod tests {
         put(&p.upper.join("area/out/review.txt"), "changed");
         let sb = Sandbox::new(
             &p.root,
-            &Allow { read: vec![".".into()], write: vec![".".into()], exec: vec![], net: vec![] },
+            &Allow {
+                read: vec![".".into()],
+                write: vec![".".into()],
+                exec: vec![],
+                net: vec![],
+                env_files: false,
+            },
         )
         .unwrap();
         let roots = vec![sb.root().to_owned()];
@@ -1532,7 +1544,7 @@ mod tests {
         put(&p.root.join(".git/config"), &settings);
         put(&p.root.join("area/sub/.git/config"), "[core]\nhooksPath = tools/hooks\n");
         let write = vec![".".into(), "out".into()];
-        let allow = Allow { read: vec![".".into()], write, exec: vec![], net: vec![] };
+        let allow = Allow { read: vec![".".into()], write, exec: vec![], net: vec![], env_files: false };
         let sb = Sandbox::new(&p.root, &allow).unwrap();
         let none = BTreeSet::new();
         let policy = Policy::new(&sb, sb.write_roots(), &none, &none, &alive);
@@ -1561,7 +1573,13 @@ mod tests {
         let shut = p.root.join("shut");
         put(&shut.join("x"), "");
         fs::set_permissions(&shut, fs::Permissions::from_mode(0o400)).unwrap();
-        let allow = Allow { read: vec![".".into()], write: vec![".".into()], exec: vec![], net: vec![] };
+        let allow = Allow {
+            read: vec![".".into()],
+            write: vec![".".into()],
+            exec: vec![],
+            net: vec![],
+            env_files: false,
+        };
         let sb = Sandbox::new(&p.root, &allow).unwrap();
         // The walk before the call can have stopped too early to know the submodule. The hooks are not there yet.
         let (protected, none) = ([p.root.join("build/hooks")].into(), BTreeSet::new());
@@ -1591,7 +1609,13 @@ mod tests {
         }
         let p = project();
         put(&p.root.join("closed/x"), "");
-        let allow = Allow { read: vec![".".into()], write: vec![".".into()], exec: vec![], net: vec![] };
+        let allow = Allow {
+            read: vec![".".into()],
+            write: vec![".".into()],
+            exec: vec![],
+            net: vec![],
+            env_files: false,
+        };
         let sb = Sandbox::new(&p.root, &allow).unwrap();
         let none = BTreeSet::new();
         let policy = Policy::new(&sb, sb.write_roots(), &none, &none, &alive);
@@ -1640,7 +1664,13 @@ mod tests {
         put(&p.upper.join("settings/ader/ader.toml"), "x");
         let mut sb = Sandbox::new(
             &p.root,
-            &Allow { read: vec![".".into()], write: vec!["settings".into()], exec: vec![], net: vec![] },
+            &Allow {
+                read: vec![".".into()],
+                write: vec!["settings".into()],
+                exec: vec![],
+                net: vec![],
+                env_files: false,
+            },
         )
         .unwrap();
         sb.protect_global_config(&p.root.join("settings/ader/ader.toml")).unwrap();

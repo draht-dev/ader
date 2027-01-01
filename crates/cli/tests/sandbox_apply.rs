@@ -556,6 +556,7 @@ fn a_program_gets_only_what_ader_looked_at() {
                 overlays: Vec::new(),
                 views: Vec::new(),
                 read_only: Vec::new(),
+                hidden: Vec::new(),
                 scratch: Os::new(root.join("job/scratch")),
                 net: Net::None,
                 landlock_abi_cap: None,

@@ -45,9 +45,33 @@ enum Segment {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandPattern(String);
 
+/// Ends of names that say that a `.env` file is there to be shared.
+const SHARED: [&str; 6] = ["example", "sample", "template", "dist", "defaults", "schema"];
+
+/// Whether a file of this name usually holds secrets: `.env`, and `.env.local` and the like, but not `.env.example`.
+/// A directory of that name is none: some Python projects keep their environment in `.env/`.
+pub fn is_env_file(name: &[u8]) -> bool {
+    let name = name.to_ascii_lowercase();
+    match name.strip_prefix(b".env") {
+        Some([]) => true,
+        Some([b'.', rest @ ..]) => {
+            let last = rest.rsplit(|b| *b == b'.').next().unwrap_or_default();
+            !SHARED.iter().any(|shared| last == shared.as_bytes())
+        }
+        _ => false,
+    }
+}
+
 impl DenyRule {
     pub fn pattern(&self) -> &DenyPattern {
         &self.pattern
+    }
+
+    pub fn path(&self) -> Option<&PathPattern> {
+        match &self.pattern {
+            DenyPattern::Path(path) => Some(path),
+            DenyPattern::Command(_) => None,
+        }
     }
 }
 
@@ -143,6 +167,11 @@ impl PathPattern {
     /// Whether the pattern starts with `**`, so that it does not depend on where the path starts.
     pub fn floats(&self) -> bool {
         self.0.first() == Some(&Segment::Any)
+    }
+
+    /// Whether the pattern is `**/name`, so that only the last name of a path decides.
+    pub fn name_only(&self) -> bool {
+        matches!(&self.0[..], [Segment::Any, Segment::Name(_)])
     }
 
     /// Whether the pattern without its first `skip` segments matches `components` or a directory

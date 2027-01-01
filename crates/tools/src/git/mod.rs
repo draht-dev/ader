@@ -5,6 +5,7 @@
 //! ader refuses what is not a commit, a branch, a new tag, the index or an open merge, and lets Git take over the rest.
 
 mod filters;
+mod ignored;
 mod index;
 mod look;
 mod process;
@@ -17,6 +18,7 @@ pub mod version;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub use ignored::ignored;
 pub use process::Runner;
 pub use repo::Repositories;
 pub use settings::{environment, write, UserSettings};

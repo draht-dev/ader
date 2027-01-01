@@ -177,9 +177,9 @@ impl<'a> Git<'a> {
             ("GIT_NO_LAZY_FETCH", "1".into()),
             ("GIT_NO_REPLACE_OBJECTS", "1".into()),
             ("GIT_TERMINAL_PROMPT", "0".into()),
-            ("GIT_LITERAL_PATHSPECS", "1".into()),
         ];
-        let mut env = self.runner.env.clone();
+        let mut env = vec![("GIT_LITERAL_PATHSPECS".into(), "1".into())];
+        env.extend(self.runner.env.iter().cloned());
         env.extend(fixed.into_iter().map(|(name, value)| (name.into(), value)));
         let hooks: Vec<String> =
             self.runner.hooks.iter().map(|name| format!("hook.{name}.enabled")).collect();
@@ -227,6 +227,7 @@ impl<'a> Git<'a> {
             overlays: Vec::new(),
             views,
             read_only,
+            hidden: Vec::new(),
             scratch: Os::new(&scratch),
             net: Net::None,
             landlock_abi_cap: None,

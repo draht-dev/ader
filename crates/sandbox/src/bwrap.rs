@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::net::HANDOFF_INSIDE;
-use crate::spec::{Net, Overlay, Spec};
+use crate::spec::{Net, Os, Overlay, Spec};
 use crate::SYSTEM_READ;
 
 /// Arguments for bwrap up to and including `--`; `inner` follows. Paths are mounted at their
@@ -81,6 +81,16 @@ pub fn args(spec: &Spec, helper: &Path, spec_file: Option<&Path>) -> Vec<OsStrin
             a.extend(["--symlink".into(), target.to_os_string(), link.to_os_string()]);
         }
     }
+    // Over everything else. Where nothing is mounted there is nothing to hide, and a new name would appear.
+    let dests =
+        spec.overlays.iter().map(|o| &o.dest).chain(spec.views.iter().map(|v| &v.dest)).chain(&spec.write);
+    let shown: Vec<PathBuf> = reads.iter().cloned().chain(dests.map(Os::to_path)).collect();
+    for (path, mask) in &spec.hidden {
+        let path = path.to_path();
+        if shown.iter().any(|dir| path.starts_with(dir)) {
+            a.extend(["--ro-bind".into(), mask.to_os_string(), path.into()]);
+        }
+    }
     // Last: what is not listed is read-only instead of a scratch file system that is lost at exit.
     a.extend(["--remount-ro", "/"].map(OsString::from));
     a.push("--chdir".into());
@@ -122,7 +132,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::spec::{Backend, Os, View};
+    use crate::spec::{Backend, View};
 
     fn position(args: &[OsString], flag: &str, path: &str) -> Option<usize> {
         args.windows(2).position(|w| w[0] == flag && w[1] == path)
@@ -149,6 +159,7 @@ mod tests {
             }],
             views: Vec::new(),
             read_only: vec![Os::new("/work/project/.git")],
+            hidden: Vec::new(),
             scratch: Os::new("/cache/scratch"),
             net: Net::None,
             landlock_abi_cap: None,
@@ -190,6 +201,7 @@ mod tests {
                 .into(),
             views: Vec::new(),
             read_only: vec![root("/p/area/transit")],
+            hidden: Vec::new(),
             scratch: root("/c/scratch"),
             net: Net::None,
             landlock_abi_cap: None,
@@ -219,6 +231,7 @@ mod tests {
             overlays: Vec::new(),
             views: vec![View { dest: Os::new("/q/.git"), upper: Os::new("/c/up") }],
             read_only: vec![Os::new("/p/.git/config")],
+            hidden: Vec::new(),
             scratch: Os::new("/c/scratch"),
             net: Net::None,
             landlock_abi_cap: None,
@@ -254,6 +267,7 @@ mod tests {
             overlays: Vec::new(),
             views: Vec::new(),
             read_only: Vec::new(),
+            hidden: Vec::new(),
             scratch: Os::new("/c/scratch"),
             net: Net::None,
             landlock_abi_cap: None,

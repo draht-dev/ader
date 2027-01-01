@@ -124,7 +124,7 @@ See the [event and RPC reference](docs/events.md) for schemas and exit codes.
 ## Permissions and configuration
 
 With no configuration, tools can read and write the project, except for protected
-writes. Commands are disabled. **A project can change defaults**, including the
+writes and [`.env` files](docs/budgets.md#env-files). Commands are disabled. **A project can change defaults**, including the
 command list and sandbox backend. Before running in an unfamiliar checkout, review
 its `ader.toml` and set your own limits in the global file (usually
 `~/.config/ader/ader.toml`). A project cannot relax explicit global restrictions.

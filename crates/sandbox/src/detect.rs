@@ -120,6 +120,7 @@ pub fn detect_bwrap(helper: &Path, bwrap_path: &Path, stage_root: &Path) -> Resu
             overlays: vec![Overlay { dest: Os::new(&lower), upper: Os::new(&upper), work: Os::new(&work) }],
             views: Vec::new(),
             read_only: Vec::new(),
+            hidden: Vec::new(),
             scratch: Os::new(&scratch),
             net: Net::None,
             landlock_abi_cap: None,

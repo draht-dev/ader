@@ -23,6 +23,8 @@ use rustix::process::{kill_process, kill_process_group, waitid, Pid, Signal, Wai
 use serde_json::{json, Map, Value};
 
 use crate::args::{Args, Spec};
+use crate::deny::{Deny, Hidden};
+use crate::fs::check_alive;
 use crate::net::{Net, Record};
 use crate::net_proxy::ExecNet;
 use crate::offline;
@@ -195,6 +197,8 @@ pub fn budget<'m>(task: &'m Meter, req: &ExecReq) -> Result<Reservation<'m>, Hos
 ///
 /// `proxy`: the caller takes the job's handoff and runs the proxy to the hosts of `allow.net`. Without it
 /// a sandboxed program has no network, whatever is listed there. `git`: it may commit, if the user allows that.
+/// `hidden`: what a sandboxed program must not see.
+#[allow(clippy::too_many_arguments)]
 pub fn command_for(
     req: &ExecReq,
     sb: &Sandbox,
@@ -202,6 +206,7 @@ pub fn command_for(
     extra: &[(String, String)],
     proxy: bool,
     git: bool,
+    hidden: &Hidden,
 ) -> Result<(Command, Option<Job>), HostError> {
     let Some(available) = &req.confinement else {
         let mut command = match sandbox.starter() {
@@ -231,6 +236,7 @@ pub fn command_for(
         env: extra,
         proxy,
         git,
+        hidden,
     };
     let mut job = sandbox.prepare(sb, available, &run)?;
     Ok((job.command(), Some(job)))
@@ -245,6 +251,7 @@ pub struct ExecEnv<'a> {
     pub spill: &'a SpillBudget,
     pub sb: &'a Sandbox,
     pub sandbox: &'a SandboxRuntime,
+    pub deny: &'a Deny,
     pub net: &'a Net,
     /// Takes every connection the program makes.
     pub record: &'a dyn Fn(Record),
@@ -273,7 +280,11 @@ pub fn body(
     if start >= deadline {
         return Err(HostError::new("exec: the script's time limit is already over"));
     }
-    let (mut command, mut job) = command_for(&req, env.sb, env.sandbox, &[], true, true)?;
+    let hidden = match req.confinement {
+        Some(_) => env.deny.hidden(env.sb, &|| check_alive("exec", ctx))?,
+        None => Hidden::default(),
+    };
+    let (mut command, mut job) = command_for(&req, env.sb, env.sandbox, &[], true, true, &hidden)?;
     // Ends with the call, however that ends.
     let mut network =
         job.as_mut().and_then(|job| job.take_handoff()).map(|h| ExecNet::new(h, env.net, env.record));

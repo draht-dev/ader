@@ -122,6 +122,10 @@ pub struct Spec {
     pub views: Vec<View>,
     /// Bubblewrap backend: paths that stay read-only inside an overlay.
     pub read_only: Vec<Os>,
+    /// Files and directories that the program must not see although they are in one of the others, each with what
+    /// bubblewrap shows in its place. Landlock leaves them out of what it grants. None of them is a link or in another.
+    #[serde(default)]
+    pub hidden: Vec<(Os, Os)>,
     /// Readable and writable private directory of this call, outside the project.
     pub scratch: Os,
     pub net: Net,

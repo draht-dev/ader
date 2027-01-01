@@ -104,6 +104,25 @@ fn denied(line: &str) -> bool {
     DENIAL_WORDS.iter().any(|word| line.contains(word)) && !line.starts_with("fatal: error opening '")
 }
 
+/// For a program that failed and named one of the `hidden` files and folders, as the user calls them.
+pub fn denied_files(hidden: &[String], code: Option<i32>, stderr: &[u8]) -> Option<String> {
+    if code == Some(0) || hidden.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(stderr);
+    let name = |path: &String| path.rsplit('/').next().unwrap_or_default().to_owned();
+    // A name can be the start of another one.
+    let ends = |rest: &str| !rest.starts_with(|c: char| c.is_alphanumeric() || "._-".contains(c));
+    let named = |name: &str| {
+        text.match_indices(name).any(|(at, found)| ends(text[at + found.len()..].trim_start_matches('.')))
+    };
+    let path = hidden.iter().find(|path| named(&name(path)))?;
+    Some(format!(
+        "`{path}` is denied by the user's settings: for programs it is empty or cannot be read, and they cannot change it. \
+         Do not look for another way to it. If the task needs it, say so in your answer."
+    ))
+}
+
 /// `native`: the program wrote in place, under Landlock.
 pub fn hint(native: bool, git: Git<'_>, code: Option<i32>, stderr: &[u8]) -> Option<String> {
     if code == Some(0) {
