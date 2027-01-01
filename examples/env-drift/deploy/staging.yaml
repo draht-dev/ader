@@ -1,0 +1,26 @@
+services:
+  billing:
+    image: registry.example/billing:1.4
+    env:
+      DATABASE_URL: { secret: billing-database-url }
+      STRIPE_KEY: { secret: billing-stripe-key }
+      INVOICE_BUCKET: "…"
+      LOG_LEVEL: "info"
+  mailer:
+    image: registry.example/mailer:1.4
+    env:
+      SMTP_HOST: "…"
+      SMTP_USER: "…"
+      SMTP_PASSWORD: { secret: mailer-smtp-password }
+      MAIL_FROM: "…"
+  search:
+    image: registry.example/search:1.4
+    env:
+      INDEX_PATH: "…"
+      INDEX_SHARD: "…"
+  web:
+    image: registry.example/web:1.4
+    env:
+      API_URL: "…"
+      SESSION_SECRET: { secret: web-session-secret }
+      FEATURE_GIFT_CARDS: "…"

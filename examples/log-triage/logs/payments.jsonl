@@ -1,0 +1,445 @@
+{"ts":"2026-11-17T09:00:06.679Z","level":"info","msg":"charged","request_id":"r-4a025","ms":69}
+{"ts":"2026-11-17T09:00:08.624Z","level":"info","msg":"charged","request_id":"r-4a04a","ms":44}
+{"ts":"2026-11-17T09:00:17.903Z","level":"info","msg":"charged","request_id":"r-4a094","ms":49}
+{"ts":"2026-11-17T09:00:26.540Z","level":"info","msg":"charged","request_id":"r-4a0de","ms":87}
+{"ts":"2026-11-17T09:00:34.744Z","level":"info","msg":"charged","request_id":"r-4a128","ms":120}
+{"ts":"2026-11-17T09:00:45.626Z","level":"info","msg":"charged","request_id":"r-4a197","ms":51}
+{"ts":"2026-11-17T09:01:02.374Z","level":"info","msg":"charged","request_id":"r-4a22b","ms":75}
+{"ts":"2026-11-17T09:01:04.925Z","level":"info","msg":"charged","request_id":"r-4a250","ms":48}
+{"ts":"2026-11-17T09:01:12.704Z","level":"info","msg":"charged","request_id":"r-4a29a","ms":40}
+{"ts":"2026-11-17T09:01:34.307Z","level":"info","msg":"charged","request_id":"r-4a353","ms":74}
+{"ts":"2026-11-17T09:01:53.939Z","level":"info","msg":"charged","request_id":"r-4a40c","ms":103}
+{"ts":"2026-11-17T09:02:02.408Z","level":"info","msg":"charged","request_id":"r-4a456","ms":107}
+{"ts":"2026-11-17T09:02:05.467Z","level":"info","msg":"charged","request_id":"r-4a47b","ms":166}
+{"ts":"2026-11-17T09:02:20.429Z","level":"info","msg":"charged","request_id":"r-4a50f","ms":59}
+{"ts":"2026-11-17T09:02:38.281Z","level":"info","msg":"charged","request_id":"r-4a5a3","ms":151}
+{"ts":"2026-11-17T09:02:42.397Z","level":"info","msg":"charged","request_id":"r-4a5c8","ms":144}
+{"ts":"2026-11-17T09:02:49.782Z","level":"info","msg":"charged","request_id":"r-4a612","ms":111}
+{"ts":"2026-11-17T09:03:02.749Z","level":"info","msg":"charged","request_id":"r-4a681","ms":117}
+{"ts":"2026-11-17T09:03:08.137Z","level":"info","msg":"charged","request_id":"r-4a6cb","ms":101}
+{"ts":"2026-11-17T09:03:12.384Z","level":"info","msg":"charged","request_id":"r-4a6f0","ms":69}
+{"ts":"2026-11-17T09:03:21.740Z","level":"info","msg":"charged","request_id":"r-4a73a","ms":114}
+{"ts":"2026-11-17T09:03:29.762Z","level":"info","msg":"charged","request_id":"r-4a784","ms":168}
+{"ts":"2026-11-17T09:03:34.848Z","level":"info","msg":"charged","request_id":"r-4a7a9","ms":52}
+{"ts":"2026-11-17T09:03:36.497Z","level":"info","msg":"charged","request_id":"r-4a7ce","ms":42}
+{"ts":"2026-11-17T09:04:02.181Z","level":"info","msg":"charged","request_id":"r-4a8ac","ms":136}
+{"ts":"2026-11-17T09:04:05.897Z","level":"info","msg":"charged","request_id":"r-4a8d1","ms":151}
+{"ts":"2026-11-17T09:04:16.743Z","level":"info","msg":"charged","request_id":"r-4a940","ms":146}
+{"ts":"2026-11-17T09:04:33.600Z","level":"info","msg":"charged","request_id":"r-4a9d4","ms":67}
+{"ts":"2026-11-17T09:04:40.392Z","level":"info","msg":"charged","request_id":"r-4aa1e","ms":132}
+{"ts":"2026-11-17T09:04:56.391Z","level":"info","msg":"charged","request_id":"r-4aab2","ms":61}
+{"ts":"2026-11-17T09:05:26.794Z","level":"info","msg":"charged","request_id":"r-4abb5","ms":79}
+{"ts":"2026-11-17T09:05:30.422Z","level":"info","msg":"charged","request_id":"r-4abda","ms":150}
+{"ts":"2026-11-17T09:05:32.825Z","level":"info","msg":"charged","request_id":"r-4abff","ms":40}
+{"ts":"2026-11-17T09:05:36.915Z","level":"info","msg":"charged","request_id":"r-4ac24","ms":173}
+{"ts":"2026-11-17T09:05:49.976Z","level":"info","msg":"charged","request_id":"r-4ac93","ms":92}
+{"ts":"2026-11-17T09:06:06.266Z","level":"info","msg":"charged","request_id":"r-4ad27","ms":94}
+{"ts":"2026-11-17T09:06:12.184Z","level":"info","msg":"charged","request_id":"r-4ad71","ms":96}
+{"ts":"2026-11-17T09:06:20.855Z","level":"info","msg":"charged","request_id":"r-4adbb","ms":62}
+{"ts":"2026-11-17T09:06:41.083Z","level":"info","msg":"charged","request_id":"r-4ae74","ms":147}
+{"ts":"2026-11-17T09:06:54.852Z","level":"info","msg":"charged","request_id":"r-4aee3","ms":91}
+{"ts":"2026-11-17T09:06:57.915Z","level":"info","msg":"charged","request_id":"r-4af08","ms":44}
+{"ts":"2026-11-17T09:07:13.013Z","level":"info","msg":"charged","request_id":"r-4af9c","ms":54}
+{"ts":"2026-11-17T09:07:22.242Z","level":"info","msg":"charged","request_id":"r-4afe6","ms":175}
+{"ts":"2026-11-17T09:07:41.516Z","level":"info","msg":"charged","request_id":"r-4b09f","ms":74}
+{"ts":"2026-11-17T09:07:52.708Z","level":"info","msg":"charged","request_id":"r-4b10e","ms":139}
+{"ts":"2026-11-17T09:08:00.840Z","level":"info","msg":"charged","request_id":"r-4b158","ms":91}
+{"ts":"2026-11-17T09:08:14.795Z","level":"info","msg":"charged","request_id":"r-4b1c7","ms":51}
+{"ts":"2026-11-17T09:08:17.471Z","level":"info","msg":"charged","request_id":"r-4b1ec","ms":170}
+{"ts":"2026-11-17T09:08:22.934Z","level":"info","msg":"charged","request_id":"r-4b211","ms":173}
+{"ts":"2026-11-17T09:08:24.536Z","level":"info","msg":"charged","request_id":"r-4b236","ms":160}
+{"ts":"2026-11-17T09:08:49.897Z","level":"info","msg":"charged","request_id":"r-4b314","ms":60}
+{"ts":"2026-11-17T09:09:00.321Z","level":"info","msg":"charged","request_id":"r-4b383","ms":68}
+{"ts":"2026-11-17T09:09:04.795Z","level":"info","msg":"charged","request_id":"r-4b3a8","ms":160}
+{"ts":"2026-11-17T09:09:46.977Z","level":"info","msg":"charged","request_id":"r-4b51a","ms":104}
+{"ts":"2026-11-17T09:09:49.933Z","level":"info","msg":"charged","request_id":"r-4b53f","ms":66}
+{"ts":"2026-11-17T09:09:54.223Z","level":"info","msg":"charged","request_id":"r-4b564","ms":75}
+{"ts":"2026-11-17T09:09:56.221Z","level":"info","msg":"charged","request_id":"r-4b589","ms":57}
+{"ts":"2026-11-17T09:10:05.558Z","level":"info","msg":"charged","request_id":"r-4b5d3","ms":88}
+{"ts":"2026-11-17T09:10:10.364Z","level":"info","msg":"charged","request_id":"r-4b5f8","ms":114}
+{"ts":"2026-11-17T09:10:13.769Z","level":"info","msg":"charged","request_id":"r-4b61d","ms":179}
+{"ts":"2026-11-17T09:10:21.508Z","level":"info","msg":"charged","request_id":"r-4b667","ms":174}
+{"ts":"2026-11-17T09:10:33.336Z","level":"info","msg":"charged","request_id":"r-4b6d6","ms":161}
+{"ts":"2026-11-17T09:10:37.432Z","level":"info","msg":"charged","request_id":"r-4b6fb","ms":149}
+{"ts":"2026-11-17T09:10:50.702Z","level":"info","msg":"charged","request_id":"r-4b76a","ms":62}
+{"ts":"2026-11-17T09:10:52.398Z","level":"info","msg":"charged","request_id":"r-4b78f","ms":80}
+{"ts":"2026-11-17T09:11:00.000Z","level":"info","msg":"database pool ready","pool_size":40,"version":"2.13.2"}
+{"ts":"2026-11-17T09:11:15.083Z","level":"info","msg":"charged","request_id":"r-4b848","ms":114}
+{"ts":"2026-11-17T09:11:18.441Z","level":"info","msg":"charged","request_id":"r-4b86d","ms":139}
+{"ts":"2026-11-17T09:11:22.700Z","level":"info","msg":"charged","request_id":"r-4b892","ms":147}
+{"ts":"2026-11-17T09:11:29.963Z","level":"info","msg":"charged","request_id":"r-4b8dc","ms":54}
+{"ts":"2026-11-17T09:11:51.030Z","level":"info","msg":"charged","request_id":"r-4b995","ms":72}
+{"ts":"2026-11-17T09:11:52.257Z","level":"info","msg":"charged","request_id":"r-4b9ba","ms":153}
+{"ts":"2026-11-17T09:12:10.080Z","level":"info","msg":"charged","request_id":"r-4ba4e","ms":88}
+{"ts":"2026-11-17T09:12:12.086Z","level":"info","msg":"charged","request_id":"r-4ba73","ms":86}
+{"ts":"2026-11-17T09:12:16.308Z","level":"info","msg":"charged","request_id":"r-4ba98","ms":166}
+{"ts":"2026-11-17T09:12:36.886Z","level":"info","msg":"charged","request_id":"r-4bb51","ms":145}
+{"ts":"2026-11-17T09:12:49.128Z","level":"info","msg":"charged","request_id":"r-4bbc0","ms":180}
+{"ts":"2026-11-17T09:12:56.747Z","level":"info","msg":"charged","request_id":"r-4bc0a","ms":69}
+{"ts":"2026-11-17T09:13:09.064Z","level":"info","msg":"charged","request_id":"r-4bc79","ms":110}
+{"ts":"2026-11-17T09:13:16.387Z","level":"info","msg":"charged","request_id":"r-4bcc3","ms":86}
+{"ts":"2026-11-17T09:13:24.412Z","level":"info","msg":"charged","request_id":"r-4bd0d","ms":99}
+{"ts":"2026-11-17T09:13:52.824Z","level":"info","msg":"charged","request_id":"r-4be10","ms":177}
+{"ts":"2026-11-17T09:13:56.091Z","level":"info","msg":"charged","request_id":"r-4be35","ms":74}
+{"ts":"2026-11-17T09:14:02.419Z","level":"info","msg":"charged","request_id":"r-4be5a","ms":152}
+{"ts":"2026-11-17T09:14:10.789Z","level":"info","msg":"charged","request_id":"r-4bea4","ms":154}
+{"ts":"2026-11-17T09:14:34.789Z","level":"info","msg":"charged","request_id":"r-4bf82","ms":40}
+{"ts":"2026-11-17T09:14:37.524Z","level":"info","msg":"charged","request_id":"r-4bfa7","ms":175}
+{"ts":"2026-11-17T09:15:02.235Z","level":"info","msg":"charged","request_id":"r-4c085","ms":142}
+{"ts":"2026-11-17T09:15:09.902Z","level":"info","msg":"charged","request_id":"r-4c0cf","ms":51}
+{"ts":"2026-11-17T09:15:29.812Z","level":"info","msg":"charged","request_id":"r-4c188","ms":143}
+{"ts":"2026-11-17T09:15:42.659Z","level":"info","msg":"charged","request_id":"r-4c1f7","ms":132}
+{"ts":"2026-11-17T09:15:58.414Z","level":"info","msg":"charged","request_id":"r-4c28b","ms":87}
+{"ts":"2026-11-17T09:16:01.093Z","level":"info","msg":"charged","request_id":"r-4c2b0","ms":158}
+{"ts":"2026-11-17T09:16:22.883Z","level":"info","msg":"charged","request_id":"r-4c369","ms":82}
+{"ts":"2026-11-17T09:16:36.737Z","level":"info","msg":"charged","request_id":"r-4c3fd","ms":83}
+{"ts":"2026-11-17T09:16:41.570Z","level":"info","msg":"charged","request_id":"r-4c422","ms":109}
+{"ts":"2026-11-17T09:16:56.605Z","level":"info","msg":"charged","request_id":"r-4c4b6","ms":121}
+{"ts":"2026-11-17T09:17:09.179Z","level":"info","msg":"charged","request_id":"r-4c525","ms":169}
+{"ts":"2026-11-17T09:17:20.766Z","level":"info","msg":"charged","request_id":"r-4c594","ms":73}
+{"ts":"2026-11-17T09:17:36.793Z","level":"info","msg":"charged","request_id":"r-4c628","ms":176}
+{"ts":"2026-11-17T09:17:42.449Z","level":"info","msg":"charged","request_id":"r-4c64d","ms":40}
+{"ts":"2026-11-17T09:17:44.167Z","level":"info","msg":"charged","request_id":"r-4c672","ms":108}
+{"ts":"2026-11-17T09:17:58.987Z","level":"info","msg":"charged","request_id":"r-4c6e1","ms":95}
+{"ts":"2026-11-17T09:18:06.868Z","level":"info","msg":"charged","request_id":"r-4c72b","ms":149}
+{"ts":"2026-11-17T09:18:22.435Z","level":"info","msg":"charged","request_id":"r-4c7bf","ms":66}
+{"ts":"2026-11-17T09:18:25.971Z","level":"info","msg":"charged","request_id":"r-4c7e4","ms":102}
+{"ts":"2026-11-17T09:18:37.433Z","level":"info","msg":"charged","request_id":"r-4c853","ms":115}
+{"ts":"2026-11-17T09:18:41.363Z","level":"info","msg":"charged","request_id":"r-4c878","ms":104}
+{"ts":"2026-11-17T09:18:46.002Z","level":"info","msg":"charged","request_id":"r-4c89d","ms":99}
+{"ts":"2026-11-17T09:18:53.385Z","level":"info","msg":"charged","request_id":"r-4c8e7","ms":174}
+{"ts":"2026-11-17T09:19:28.363Z","level":"info","msg":"charged","request_id":"r-4ca34","ms":76}
+{"ts":"2026-11-17T09:19:44.656Z","level":"info","msg":"charged","request_id":"r-4cac8","ms":108}
+{"ts":"2026-11-17T09:19:53.634Z","level":"info","msg":"charged","request_id":"r-4cb12","ms":129}
+{"ts":"2026-11-17T09:20:06.671Z","level":"info","msg":"charged","request_id":"r-4cb81","ms":129}
+{"ts":"2026-11-17T09:20:13.411Z","level":"info","msg":"charged","request_id":"r-4cbcb","ms":180}
+{"ts":"2026-11-17T09:20:17.107Z","level":"info","msg":"charged","request_id":"r-4cbf0","ms":130}
+{"ts":"2026-11-17T09:20:30.690Z","level":"info","msg":"charged","request_id":"r-4cc5f","ms":73}
+{"ts":"2026-11-17T09:20:35.052Z","level":"info","msg":"charged","request_id":"r-4cc84","ms":91}
+{"ts":"2026-11-17T09:20:45.330Z","level":"info","msg":"charged","request_id":"r-4ccf3","ms":163}
+{"ts":"2026-11-17T09:21:04.467Z","level":"info","msg":"charged","request_id":"r-4cdac","ms":75}
+{"ts":"2026-11-17T09:21:09.864Z","level":"info","msg":"charged","request_id":"r-4cdd1","ms":145}
+{"ts":"2026-11-17T09:21:14.308Z","level":"info","msg":"charged","request_id":"r-4cdf6","ms":56}
+{"ts":"2026-11-17T09:21:22.351Z","level":"info","msg":"charged","request_id":"r-4ce40","ms":140}
+{"ts":"2026-11-17T09:21:30.411Z","level":"info","msg":"charged","request_id":"r-4ce8a","ms":90}
+{"ts":"2026-11-17T09:21:38.432Z","level":"info","msg":"charged","request_id":"r-4ced4","ms":103}
+{"ts":"2026-11-17T09:21:41.532Z","level":"info","msg":"charged","request_id":"r-4cef9","ms":40}
+{"ts":"2026-11-17T09:21:44.855Z","level":"info","msg":"charged","request_id":"r-4cf1e","ms":159}
+{"ts":"2026-11-17T09:21:52.705Z","level":"info","msg":"charged","request_id":"r-4cf68","ms":97}
+{"ts":"2026-11-17T09:22:21.649Z","level":"info","msg":"charged","request_id":"r-4d06b","ms":120}
+{"ts":"2026-11-17T09:22:38.858Z","level":"info","msg":"charged","request_id":"r-4d0ff","ms":69}
+{"ts":"2026-11-17T09:22:52.348Z","level":"info","msg":"charged","request_id":"r-4d193","ms":86}
+{"ts":"2026-11-17T09:22:58.589Z","level":"info","msg":"charged","request_id":"r-4d1b8","ms":161}
+{"ts":"2026-11-17T09:23:04.463Z","level":"info","msg":"charged","request_id":"r-4d202","ms":150}
+{"ts":"2026-11-17T09:23:22.212Z","level":"info","msg":"charged","request_id":"r-4d296","ms":52}
+{"ts":"2026-11-17T09:23:26.760Z","level":"info","msg":"charged","request_id":"r-4d2bb","ms":130}
+{"ts":"2026-11-17T09:23:30.812Z","level":"info","msg":"charged","request_id":"r-4d2e0","ms":96}
+{"ts":"2026-11-17T09:23:57.821Z","level":"info","msg":"charged","request_id":"r-4d3e3","ms":106}
+{"ts":"2026-11-17T09:24:06.674Z","level":"info","msg":"charged","request_id":"r-4d42d","ms":128}
+{"ts":"2026-11-17T09:24:08.947Z","level":"info","msg":"charged","request_id":"r-4d452","ms":143}
+{"ts":"2026-11-17T09:24:13.031Z","level":"info","msg":"charged","request_id":"r-4d477","ms":70}
+{"ts":"2026-11-17T09:24:29.811Z","level":"info","msg":"charged","request_id":"r-4d50b","ms":64}
+{"ts":"2026-11-17T09:24:49.223Z","level":"info","msg":"charged","request_id":"r-4d5c4","ms":128}
+{"ts":"2026-11-17T09:24:56.171Z","level":"info","msg":"charged","request_id":"r-4d60e","ms":85}
+{"ts":"2026-11-17T09:25:00.398Z","level":"info","msg":"charged","request_id":"r-4d633","ms":73}
+{"ts":"2026-11-17T09:25:13.142Z","level":"info","msg":"charged","request_id":"r-4d6a2","ms":45}
+{"ts":"2026-11-17T09:25:18.348Z","level":"info","msg":"charged","request_id":"r-4d6c7","ms":85}
+{"ts":"2026-11-17T09:25:22.113Z","level":"info","msg":"charged","request_id":"r-4d6ec","ms":107}
+{"ts":"2026-11-17T09:25:26.889Z","level":"info","msg":"charged","request_id":"r-4d711","ms":56}
+{"ts":"2026-11-17T09:25:29.724Z","level":"info","msg":"charged","request_id":"r-4d736","ms":132}
+{"ts":"2026-11-17T09:25:53.653Z","level":"info","msg":"charged","request_id":"r-4d814","ms":57}
+{"ts":"2026-11-17T09:26:00.771Z","level":"info","msg":"charged","request_id":"r-4d85e","ms":162}
+{"ts":"2026-11-17T09:26:09.904Z","level":"info","msg":"charged","request_id":"r-4d8a8","ms":53}
+{"ts":"2026-11-17T09:26:14.071Z","level":"info","msg":"charged","request_id":"r-4d8cd","ms":100}
+{"ts":"2026-11-17T09:26:16.360Z","level":"info","msg":"charged","request_id":"r-4d8f2","ms":134}
+{"ts":"2026-11-17T09:26:21.500Z","level":"info","msg":"charged","request_id":"r-4d917","ms":173}
+{"ts":"2026-11-17T09:26:30.328Z","level":"info","msg":"charged","request_id":"r-4d961","ms":73}
+{"ts":"2026-11-17T09:26:32.521Z","level":"info","msg":"charged","request_id":"r-4d986","ms":67}
+{"ts":"2026-11-17T09:26:41.706Z","level":"info","msg":"charged","request_id":"r-4d9d0","ms":41}
+{"ts":"2026-11-17T09:26:46.702Z","level":"info","msg":"charged","request_id":"r-4d9f5","ms":67}
+{"ts":"2026-11-17T09:27:05.546Z","level":"info","msg":"charged","request_id":"r-4daae","ms":173}
+{"ts":"2026-11-17T09:27:13.177Z","level":"info","msg":"charged","request_id":"r-4daf8","ms":86}
+{"ts":"2026-11-17T09:27:21.350Z","level":"info","msg":"charged","request_id":"r-4db42","ms":98}
+{"ts":"2026-11-17T09:27:58.120Z","level":"info","msg":"charged","request_id":"r-4dc8f","ms":110}
+{"ts":"2026-11-17T09:28:21.355Z","level":"info","msg":"charged","request_id":"r-4dd6d","ms":163}
+{"ts":"2026-11-17T09:28:36.755Z","level":"info","msg":"charged","request_id":"r-4de01","ms":150}
+{"ts":"2026-11-17T09:28:41.269Z","level":"info","msg":"charged","request_id":"r-4de26","ms":76}
+{"ts":"2026-11-17T09:28:44.996Z","level":"info","msg":"charged","request_id":"r-4de4b","ms":143}
+{"ts":"2026-11-17T09:28:50.142Z","level":"info","msg":"charged","request_id":"r-4de70","ms":111}
+{"ts":"2026-11-17T09:28:57.675Z","level":"info","msg":"charged","request_id":"r-4deba","ms":49}
+{"ts":"2026-11-17T09:29:01.932Z","level":"info","msg":"charged","request_id":"r-4dedf","ms":141}
+{"ts":"2026-11-17T09:29:08.906Z","level":"info","msg":"charged","request_id":"r-4df29","ms":169}
+{"ts":"2026-11-17T09:29:14.218Z","level":"info","msg":"charged","request_id":"r-4df4e","ms":44}
+{"ts":"2026-11-17T09:29:24.945Z","level":"info","msg":"charged","request_id":"r-4dfbd","ms":49}
+{"ts":"2026-11-17T09:29:28.845Z","level":"info","msg":"charged","request_id":"r-4dfe2","ms":171}
+{"ts":"2026-11-17T09:29:52.326Z","level":"info","msg":"charged","request_id":"r-4e0c0","ms":57}
+{"ts":"2026-11-17T09:30:14.597Z","level":"info","msg":"charged","request_id":"r-4e179","ms":162}
+{"ts":"2026-11-17T09:30:25.662Z","level":"info","msg":"charged","request_id":"r-4e1e8","ms":96}
+{"ts":"2026-11-17T09:30:28.143Z","level":"info","msg":"charged","request_id":"r-4e20d","ms":51}
+{"ts":"2026-11-17T09:30:40.157Z","level":"info","msg":"charged","request_id":"r-4e27c","ms":51}
+{"ts":"2026-11-17T09:30:57.288Z","level":"info","msg":"charged","request_id":"r-4e310","ms":162}
+{"ts":"2026-11-17T09:31:10.626Z","level":"info","msg":"charged","request_id":"r-4e37f","ms":86}
+{"ts":"2026-11-17T09:31:35.021Z","level":"info","msg":"charged","request_id":"r-4e45d","ms":118}
+{"ts":"2026-11-17T09:31:50.355Z","level":"info","msg":"charged","request_id":"r-4e4f1","ms":171}
+{"ts":"2026-11-17T09:31:58.499Z","level":"info","msg":"charged","request_id":"r-4e53b","ms":90}
+{"ts":"2026-11-17T09:32:00.255Z","level":"info","msg":"charged","request_id":"r-4e560","ms":45}
+{"ts":"2026-11-17T09:32:14.463Z","level":"info","msg":"charged","request_id":"r-4e5cf","ms":161}
+{"ts":"2026-11-17T09:32:21.418Z","level":"info","msg":"charged","request_id":"r-4e619","ms":59}
+{"ts":"2026-11-17T09:32:42.665Z","level":"info","msg":"charged","request_id":"r-4e6d2","ms":91}
+{"ts":"2026-11-17T09:32:50.300Z","level":"info","msg":"charged","request_id":"r-4e71c","ms":105}
+{"ts":"2026-11-17T09:32:52.624Z","level":"info","msg":"charged","request_id":"r-4e741","ms":58}
+{"ts":"2026-11-17T09:33:01.946Z","level":"info","msg":"charged","request_id":"r-4e78b","ms":107}
+{"ts":"2026-11-17T09:33:04.429Z","level":"info","msg":"charged","request_id":"r-4e7b0","ms":88}
+{"ts":"2026-11-17T09:33:08.639Z","level":"info","msg":"charged","request_id":"r-4e7d5","ms":109}
+{"ts":"2026-11-17T09:33:16.391Z","level":"info","msg":"charged","request_id":"r-4e81f","ms":92}
+{"ts":"2026-11-17T09:33:37.904Z","level":"info","msg":"charged","request_id":"r-4e8d8","ms":175}
+{"ts":"2026-11-17T09:33:45.391Z","level":"info","msg":"charged","request_id":"r-4e922","ms":180}
+{"ts":"2026-11-17T09:33:54.188Z","level":"info","msg":"charged","request_id":"r-4e96c","ms":145}
+{"ts":"2026-11-17T09:34:00.143Z","level":"info","msg":"charged","request_id":"r-4e9b6","ms":73}
+{"ts":"2026-11-17T09:34:04.363Z","level":"info","msg":"charged","request_id":"r-4e9db","ms":59}
+{"ts":"2026-11-17T09:34:18.445Z","level":"info","msg":"charged","request_id":"r-4ea4a","ms":120}
+{"ts":"2026-11-17T09:34:21.885Z","level":"info","msg":"charged","request_id":"r-4ea6f","ms":120}
+{"ts":"2026-11-17T09:34:34.185Z","level":"info","msg":"charged","request_id":"r-4eade","ms":49}
+{"ts":"2026-11-17T09:34:36.147Z","level":"info","msg":"charged","request_id":"r-4eb03","ms":59}
+{"ts":"2026-11-17T09:34:44.281Z","level":"info","msg":"charged","request_id":"r-4eb4d","ms":42}
+{"ts":"2026-11-17T09:34:54.644Z","level":"info","msg":"charged","request_id":"r-4eb97","ms":50}
+{"ts":"2026-11-17T09:34:56.753Z","level":"info","msg":"charged","request_id":"r-4ebbc","ms":131}
+{"ts":"2026-11-17T09:35:02.569Z","level":"info","msg":"charged","request_id":"r-4ebe1","ms":176}
+{"ts":"2026-11-17T09:35:16.438Z","level":"info","msg":"charged","request_id":"r-4ec75","ms":75}
+{"ts":"2026-11-17T09:35:21.291Z","level":"info","msg":"charged","request_id":"r-4ec9a","ms":74}
+{"ts":"2026-11-17T09:35:57.584Z","level":"info","msg":"charged","request_id":"r-4ede7","ms":145}
+{"ts":"2026-11-17T09:36:01.388Z","level":"info","msg":"charged","request_id":"r-4ee0c","ms":99}
+{"ts":"2026-11-17T09:36:22.370Z","level":"info","msg":"charged","request_id":"r-4eec5","ms":120}
+{"ts":"2026-11-17T09:36:28.308Z","level":"info","msg":"charged","request_id":"r-4ef0f","ms":96}
+{"ts":"2026-11-17T09:36:34.922Z","level":"info","msg":"charged","request_id":"r-4ef34","ms":116}
+{"ts":"2026-11-17T09:36:38.642Z","level":"info","msg":"charged","request_id":"r-4ef59","ms":57}
+{"ts":"2026-11-17T09:36:57.517Z","level":"info","msg":"charged","request_id":"r-4f012","ms":88}
+{"ts":"2026-11-17T09:37:04.936Z","level":"info","msg":"charged","request_id":"r-4f05c","ms":154}
+{"ts":"2026-11-17T09:37:18.784Z","level":"info","msg":"charged","request_id":"r-4f0cb","ms":141}
+{"ts":"2026-11-17T09:37:21.170Z","level":"info","msg":"charged","request_id":"r-4f0f0","ms":85}
+{"ts":"2026-11-17T09:37:37.824Z","level":"info","msg":"charged","request_id":"r-4f184","ms":168}
+{"ts":"2026-11-17T09:37:57.765Z","level":"info","msg":"charged","request_id":"r-4f23d","ms":131}
+{"ts":"2026-11-17T09:38:18.541Z","level":"info","msg":"charged","request_id":"r-4f2f6","ms":96}
+{"ts":"2026-11-17T09:38:44.496Z","level":"info","msg":"charged","request_id":"r-4f3f9","ms":40}
+{"ts":"2026-11-17T09:39:12.514Z","level":"info","msg":"charged","request_id":"r-4f4fc","ms":102}
+{"ts":"2026-11-17T09:39:18.830Z","level":"info","msg":"charged","request_id":"r-4f521","ms":166}
+{"ts":"2026-11-17T09:39:22.006Z","level":"info","msg":"charged","request_id":"r-4f546","ms":89}
+{"ts":"2026-11-17T09:39:25.389Z","level":"info","msg":"charged","request_id":"r-4f56b","ms":113}
+{"ts":"2026-11-17T09:39:42.071Z","level":"info","msg":"charged","request_id":"r-4f5ff","ms":128}
+{"ts":"2026-11-17T09:39:44.944Z","level":"info","msg":"charged","request_id":"r-4f624","ms":103}
+{"ts":"2026-11-17T09:39:54.584Z","level":"info","msg":"charged","request_id":"r-4f66e","ms":143}
+{"ts":"2026-11-17T09:39:58.537Z","level":"info","msg":"charged","request_id":"r-4f693","ms":120}
+{"ts":"2026-11-17T09:40:05.063Z","level":"info","msg":"charged","request_id":"r-4f6dd","ms":46}
+{"ts":"2026-11-17T09:40:17.717Z","level":"info","msg":"charged","request_id":"r-4f74c","ms":68}
+{"ts":"2026-11-17T09:40:38.555Z","level":"info","msg":"charged","request_id":"r-4f805","ms":42}
+{"ts":"2026-11-17T09:40:42.492Z","level":"info","msg":"charged","request_id":"r-4f82a","ms":55}
+{"ts":"2026-11-17T09:40:48.902Z","level":"info","msg":"charged","request_id":"r-4f874","ms":68}
+{"ts":"2026-11-17T09:40:57.722Z","level":"info","msg":"charged","request_id":"r-4f8be","ms":65}
+{"ts":"2026-11-17T09:41:00.000Z","level":"info","msg":"starting","version":"2.14.0","previous":"2.13.2"}
+{"ts":"2026-11-17T09:41:00.040Z","level":"info","msg":"database pool ready","pool_size":4}
+{"ts":"2026-11-17T09:41:03.027Z","level":"info","msg":"charged","request_id":"r-4f8e3","ms":93}
+{"ts":"2026-11-17T09:41:22.014Z","level":"info","msg":"charged","request_id":"r-4f99c","ms":50}
+{"ts":"2026-11-17T09:41:22.857Z","level":"error","msg":"no free connection in pool","request_id":"r-4f977","pool_size":4,"waiting":31,"ms":5000}
+{"ts":"2026-11-17T09:41:27.887Z","level":"error","msg":"no free connection in pool","request_id":"r-4f977","pool_size":4,"waiting":60,"ms":5000}
+{"ts":"2026-11-17T09:41:42.341Z","level":"error","msg":"no free connection in pool","request_id":"r-4fa30","pool_size":4,"waiting":22,"ms":5000}
+{"ts":"2026-11-17T09:41:46.414Z","level":"error","msg":"no free connection in pool","request_id":"r-4fa55","pool_size":4,"waiting":10,"ms":5000}
+{"ts":"2026-11-17T09:41:47.371Z","level":"error","msg":"no free connection in pool","request_id":"r-4fa30","pool_size":4,"waiting":25,"ms":5000}
+{"ts":"2026-11-17T09:41:51.077Z","level":"error","msg":"no free connection in pool","request_id":"r-4fa7a","pool_size":4,"waiting":37,"ms":5000}
+{"ts":"2026-11-17T09:41:51.444Z","level":"error","msg":"no free connection in pool","request_id":"r-4fa55","pool_size":4,"waiting":24,"ms":5000}
+{"ts":"2026-11-17T09:41:56.107Z","level":"error","msg":"no free connection in pool","request_id":"r-4fa7a","pool_size":4,"waiting":33,"ms":5000}
+{"ts":"2026-11-17T09:42:01.091Z","level":"error","msg":"no free connection in pool","request_id":"r-4fae9","pool_size":4,"waiting":36,"ms":5000}
+{"ts":"2026-11-17T09:42:06.121Z","level":"error","msg":"no free connection in pool","request_id":"r-4fae9","pool_size":4,"waiting":12,"ms":5000}
+{"ts":"2026-11-17T09:42:12.991Z","level":"info","msg":"charged","request_id":"r-4fb7d","ms":55}
+{"ts":"2026-11-17T09:42:26.506Z","level":"error","msg":"no free connection in pool","request_id":"r-4fbc7","pool_size":4,"waiting":42,"ms":5000}
+{"ts":"2026-11-17T09:42:30.030Z","level":"error","msg":"no free connection in pool","request_id":"r-4fbec","pool_size":4,"waiting":26,"ms":5000}
+{"ts":"2026-11-17T09:42:31.536Z","level":"error","msg":"no free connection in pool","request_id":"r-4fbc7","pool_size":4,"waiting":12,"ms":5000}
+{"ts":"2026-11-17T09:42:35.060Z","level":"error","msg":"no free connection in pool","request_id":"r-4fbec","pool_size":4,"waiting":13,"ms":5000}
+{"ts":"2026-11-17T09:42:37.761Z","level":"error","msg":"no free connection in pool","request_id":"r-4fc36","pool_size":4,"waiting":17,"ms":5000}
+{"ts":"2026-11-17T09:42:41.629Z","level":"error","msg":"no free connection in pool","request_id":"r-4fc5b","pool_size":4,"waiting":48,"ms":5000}
+{"ts":"2026-11-17T09:42:42.791Z","level":"error","msg":"no free connection in pool","request_id":"r-4fc36","pool_size":4,"waiting":48,"ms":5000}
+{"ts":"2026-11-17T09:42:46.659Z","level":"error","msg":"no free connection in pool","request_id":"r-4fc5b","pool_size":4,"waiting":45,"ms":5000}
+{"ts":"2026-11-17T09:42:51.245Z","level":"error","msg":"no free connection in pool","request_id":"r-4fca5","pool_size":4,"waiting":24,"ms":5000}
+{"ts":"2026-11-17T09:42:56.275Z","level":"error","msg":"no free connection in pool","request_id":"r-4fca5","pool_size":4,"waiting":33,"ms":5000}
+{"ts":"2026-11-17T09:43:02.244Z","level":"error","msg":"no free connection in pool","request_id":"r-4fd14","pool_size":4,"waiting":50,"ms":5000}
+{"ts":"2026-11-17T09:43:07.274Z","level":"error","msg":"no free connection in pool","request_id":"r-4fd14","pool_size":4,"waiting":31,"ms":5000}
+{"ts":"2026-11-17T09:43:35.136Z","level":"error","msg":"no free connection in pool","request_id":"r-4fe3c","pool_size":4,"waiting":38,"ms":5000}
+{"ts":"2026-11-17T09:43:38.134Z","level":"error","msg":"no free connection in pool","request_id":"r-4fe61","pool_size":4,"waiting":56,"ms":5000}
+{"ts":"2026-11-17T09:43:40.166Z","level":"error","msg":"no free connection in pool","request_id":"r-4fe3c","pool_size":4,"waiting":12,"ms":5000}
+{"ts":"2026-11-17T09:43:43.164Z","level":"error","msg":"no free connection in pool","request_id":"r-4fe61","pool_size":4,"waiting":48,"ms":5000}
+{"ts":"2026-11-17T09:44:02.344Z","level":"error","msg":"no free connection in pool","request_id":"r-4ff3f","pool_size":4,"waiting":44,"ms":5000}
+{"ts":"2026-11-17T09:44:07.374Z","level":"error","msg":"no free connection in pool","request_id":"r-4ff3f","pool_size":4,"waiting":56,"ms":5000}
+{"ts":"2026-11-17T09:44:09.313Z","level":"error","msg":"no free connection in pool","request_id":"r-4ff89","pool_size":4,"waiting":47,"ms":5000}
+{"ts":"2026-11-17T09:44:14.343Z","level":"error","msg":"no free connection in pool","request_id":"r-4ff89","pool_size":4,"waiting":34,"ms":5000}
+{"ts":"2026-11-17T09:44:18.113Z","level":"error","msg":"no free connection in pool","request_id":"r-4ffd3","pool_size":4,"waiting":10,"ms":5000}
+{"ts":"2026-11-17T09:44:18.411Z","level":"info","msg":"charged","request_id":"r-4fff8","ms":147}
+{"ts":"2026-11-17T09:44:23.143Z","level":"error","msg":"no free connection in pool","request_id":"r-4ffd3","pool_size":4,"waiting":13,"ms":5000}
+{"ts":"2026-11-17T09:44:34.909Z","level":"error","msg":"no free connection in pool","request_id":"r-50067","pool_size":4,"waiting":52,"ms":5000}
+{"ts":"2026-11-17T09:44:39.939Z","level":"error","msg":"no free connection in pool","request_id":"r-50067","pool_size":4,"waiting":34,"ms":5000}
+{"ts":"2026-11-17T09:44:44.625Z","level":"info","msg":"charged","request_id":"r-500fb","ms":180}
+{"ts":"2026-11-17T09:44:53.061Z","level":"error","msg":"no free connection in pool","request_id":"r-50120","pool_size":4,"waiting":34,"ms":5000}
+{"ts":"2026-11-17T09:44:57.874Z","level":"info","msg":"charged","request_id":"r-5016a","ms":53}
+{"ts":"2026-11-17T09:44:58.091Z","level":"error","msg":"no free connection in pool","request_id":"r-50120","pool_size":4,"waiting":51,"ms":5000}
+{"ts":"2026-11-17T09:45:10.330Z","level":"error","msg":"no free connection in pool","request_id":"r-501b4","pool_size":4,"waiting":22,"ms":5000}
+{"ts":"2026-11-17T09:45:14.991Z","level":"error","msg":"no free connection in pool","request_id":"r-501d9","pool_size":4,"waiting":27,"ms":5000}
+{"ts":"2026-11-17T09:45:15.360Z","level":"error","msg":"no free connection in pool","request_id":"r-501b4","pool_size":4,"waiting":36,"ms":5000}
+{"ts":"2026-11-17T09:45:17.313Z","level":"error","msg":"no free connection in pool","request_id":"r-501fe","pool_size":4,"waiting":40,"ms":5000}
+{"ts":"2026-11-17T09:45:20.021Z","level":"error","msg":"no free connection in pool","request_id":"r-501d9","pool_size":4,"waiting":43,"ms":5000}
+{"ts":"2026-11-17T09:45:22.343Z","level":"error","msg":"no free connection in pool","request_id":"r-501fe","pool_size":4,"waiting":27,"ms":5000}
+{"ts":"2026-11-17T09:45:29.826Z","level":"error","msg":"no free connection in pool","request_id":"r-5026d","pool_size":4,"waiting":9,"ms":5000}
+{"ts":"2026-11-17T09:45:34.856Z","level":"error","msg":"no free connection in pool","request_id":"r-5026d","pool_size":4,"waiting":54,"ms":5000}
+{"ts":"2026-11-17T09:45:51.206Z","level":"error","msg":"no free connection in pool","request_id":"r-50326","pool_size":4,"waiting":45,"ms":5000}
+{"ts":"2026-11-17T09:45:53.153Z","level":"error","msg":"no free connection in pool","request_id":"r-5034b","pool_size":4,"waiting":47,"ms":5000}
+{"ts":"2026-11-17T09:45:56.236Z","level":"error","msg":"no free connection in pool","request_id":"r-50326","pool_size":4,"waiting":40,"ms":5000}
+{"ts":"2026-11-17T09:45:57.783Z","level":"error","msg":"no free connection in pool","request_id":"r-50370","pool_size":4,"waiting":13,"ms":5000}
+{"ts":"2026-11-17T09:45:58.183Z","level":"error","msg":"no free connection in pool","request_id":"r-5034b","pool_size":4,"waiting":51,"ms":5000}
+{"ts":"2026-11-17T09:46:02.813Z","level":"error","msg":"no free connection in pool","request_id":"r-50370","pool_size":4,"waiting":56,"ms":5000}
+{"ts":"2026-11-17T09:46:04.519Z","level":"info","msg":"charged","request_id":"r-503df","ms":85}
+{"ts":"2026-11-17T09:46:13.286Z","level":"error","msg":"no free connection in pool","request_id":"r-50404","pool_size":4,"waiting":27,"ms":5000}
+{"ts":"2026-11-17T09:46:18.316Z","level":"error","msg":"no free connection in pool","request_id":"r-50404","pool_size":4,"waiting":42,"ms":5000}
+{"ts":"2026-11-17T09:46:18.952Z","level":"error","msg":"no free connection in pool","request_id":"r-50429","pool_size":4,"waiting":10,"ms":5000}
+{"ts":"2026-11-17T09:46:23.982Z","level":"error","msg":"no free connection in pool","request_id":"r-50429","pool_size":4,"waiting":40,"ms":5000}
+{"ts":"2026-11-17T09:46:35.000Z","level":"error","msg":"no free connection in pool","request_id":"r-504bd","pool_size":4,"waiting":15,"ms":5000}
+{"ts":"2026-11-17T09:46:40.030Z","level":"error","msg":"no free connection in pool","request_id":"r-504bd","pool_size":4,"waiting":24,"ms":5000}
+{"ts":"2026-11-17T09:46:50.593Z","level":"error","msg":"no free connection in pool","request_id":"r-50551","pool_size":4,"waiting":34,"ms":5000}
+{"ts":"2026-11-17T09:46:53.569Z","level":"info","msg":"charged","request_id":"r-5059b","ms":129}
+{"ts":"2026-11-17T09:46:54.644Z","level":"error","msg":"no free connection in pool","request_id":"r-50576","pool_size":4,"waiting":44,"ms":5000}
+{"ts":"2026-11-17T09:46:55.623Z","level":"error","msg":"no free connection in pool","request_id":"r-50551","pool_size":4,"waiting":9,"ms":5000}
+{"ts":"2026-11-17T09:46:59.674Z","level":"error","msg":"no free connection in pool","request_id":"r-50576","pool_size":4,"waiting":59,"ms":5000}
+{"ts":"2026-11-17T09:47:03.757Z","level":"error","msg":"no free connection in pool","request_id":"r-505c0","pool_size":4,"waiting":11,"ms":5000}
+{"ts":"2026-11-17T09:47:08.787Z","level":"error","msg":"no free connection in pool","request_id":"r-505c0","pool_size":4,"waiting":53,"ms":5000}
+{"ts":"2026-11-17T09:47:27.097Z","level":"error","msg":"no free connection in pool","request_id":"r-5069e","pool_size":4,"waiting":19,"ms":5000}
+{"ts":"2026-11-17T09:47:32.127Z","level":"error","msg":"no free connection in pool","request_id":"r-5069e","pool_size":4,"waiting":25,"ms":5000}
+{"ts":"2026-11-17T09:47:37.453Z","level":"error","msg":"no free connection in pool","request_id":"r-5070d","pool_size":4,"waiting":21,"ms":5000}
+{"ts":"2026-11-17T09:47:41.103Z","level":"error","msg":"no free connection in pool","request_id":"r-50732","pool_size":4,"waiting":13,"ms":5000}
+{"ts":"2026-11-17T09:47:42.483Z","level":"error","msg":"no free connection in pool","request_id":"r-5070d","pool_size":4,"waiting":46,"ms":5000}
+{"ts":"2026-11-17T09:47:45.198Z","level":"info","msg":"charged","request_id":"r-5077c","ms":164}
+{"ts":"2026-11-17T09:47:46.133Z","level":"error","msg":"no free connection in pool","request_id":"r-50732","pool_size":4,"waiting":38,"ms":5000}
+{"ts":"2026-11-17T09:47:47.525Z","level":"error","msg":"no free connection in pool","request_id":"r-50757","pool_size":4,"waiting":16,"ms":5000}
+{"ts":"2026-11-17T09:47:50.082Z","level":"info","msg":"charged","request_id":"r-507a1","ms":160}
+{"ts":"2026-11-17T09:47:52.555Z","level":"error","msg":"no free connection in pool","request_id":"r-50757","pool_size":4,"waiting":34,"ms":5000}
+{"ts":"2026-11-17T09:48:10.190Z","level":"info","msg":"charged","request_id":"r-5085a","ms":139}
+{"ts":"2026-11-17T09:48:11.368Z","level":"error","msg":"no free connection in pool","request_id":"r-50835","pool_size":4,"waiting":27,"ms":5000}
+{"ts":"2026-11-17T09:48:16.398Z","level":"error","msg":"no free connection in pool","request_id":"r-50835","pool_size":4,"waiting":16,"ms":5000}
+{"ts":"2026-11-17T09:48:18.621Z","level":"error","msg":"no free connection in pool","request_id":"r-5087f","pool_size":4,"waiting":55,"ms":5000}
+{"ts":"2026-11-17T09:48:22.167Z","level":"error","msg":"no free connection in pool","request_id":"r-508a4","pool_size":4,"waiting":42,"ms":5000}
+{"ts":"2026-11-17T09:48:23.651Z","level":"error","msg":"no free connection in pool","request_id":"r-5087f","pool_size":4,"waiting":16,"ms":5000}
+{"ts":"2026-11-17T09:48:27.197Z","level":"error","msg":"no free connection in pool","request_id":"r-508a4","pool_size":4,"waiting":40,"ms":5000}
+{"ts":"2026-11-17T09:48:33.328Z","level":"error","msg":"no free connection in pool","request_id":"r-50913","pool_size":4,"waiting":47,"ms":5000}
+{"ts":"2026-11-17T09:48:38.358Z","level":"error","msg":"no free connection in pool","request_id":"r-50913","pool_size":4,"waiting":32,"ms":5000}
+{"ts":"2026-11-17T09:48:46.726Z","level":"error","msg":"no free connection in pool","request_id":"r-50982","pool_size":4,"waiting":17,"ms":5000}
+{"ts":"2026-11-17T09:48:51.393Z","level":"error","msg":"no free connection in pool","request_id":"r-509a7","pool_size":4,"waiting":25,"ms":5000}
+{"ts":"2026-11-17T09:48:51.756Z","level":"error","msg":"no free connection in pool","request_id":"r-50982","pool_size":4,"waiting":49,"ms":5000}
+{"ts":"2026-11-17T09:48:56.423Z","level":"error","msg":"no free connection in pool","request_id":"r-509a7","pool_size":4,"waiting":37,"ms":5000}
+{"ts":"2026-11-17T09:49:05.162Z","level":"error","msg":"no free connection in pool","request_id":"r-50a3b","pool_size":4,"waiting":52,"ms":5000}
+{"ts":"2026-11-17T09:49:10.192Z","level":"error","msg":"no free connection in pool","request_id":"r-50a3b","pool_size":4,"waiting":10,"ms":5000}
+{"ts":"2026-11-17T09:49:47.417Z","level":"error","msg":"no free connection in pool","request_id":"r-50bad","pool_size":4,"waiting":17,"ms":5000}
+{"ts":"2026-11-17T09:49:51.551Z","level":"error","msg":"no free connection in pool","request_id":"r-50bd2","pool_size":4,"waiting":25,"ms":5000}
+{"ts":"2026-11-17T09:49:52.447Z","level":"error","msg":"no free connection in pool","request_id":"r-50bad","pool_size":4,"waiting":44,"ms":5000}
+{"ts":"2026-11-17T09:49:56.581Z","level":"error","msg":"no free connection in pool","request_id":"r-50bd2","pool_size":4,"waiting":56,"ms":5000}
+{"ts":"2026-11-17T09:49:59.726Z","level":"error","msg":"no free connection in pool","request_id":"r-50c1c","pool_size":4,"waiting":21,"ms":5000}
+{"ts":"2026-11-17T09:50:04.756Z","level":"error","msg":"no free connection in pool","request_id":"r-50c1c","pool_size":4,"waiting":27,"ms":5000}
+{"ts":"2026-11-17T09:50:10.658Z","level":"error","msg":"no free connection in pool","request_id":"r-50c8b","pool_size":4,"waiting":58,"ms":5000}
+{"ts":"2026-11-17T09:50:15.688Z","level":"error","msg":"no free connection in pool","request_id":"r-50c8b","pool_size":4,"waiting":59,"ms":5000}
+{"ts":"2026-11-17T09:50:17.491Z","level":"error","msg":"no free connection in pool","request_id":"r-50cd5","pool_size":4,"waiting":18,"ms":5000}
+{"ts":"2026-11-17T09:50:22.521Z","level":"error","msg":"no free connection in pool","request_id":"r-50cd5","pool_size":4,"waiting":18,"ms":5000}
+{"ts":"2026-11-17T09:50:30.338Z","level":"info","msg":"charged","request_id":"r-50d69","ms":171}
+{"ts":"2026-11-17T09:50:37.793Z","level":"info","msg":"charged","request_id":"r-50db3","ms":56}
+{"ts":"2026-11-17T09:50:53.769Z","level":"info","msg":"charged","request_id":"r-50e47","ms":48}
+{"ts":"2026-11-17T09:51:28.252Z","level":"info","msg":"charged","request_id":"r-50f94","ms":74}
+{"ts":"2026-11-17T09:51:37.629Z","level":"error","msg":"no free connection in pool","request_id":"r-50fb9","pool_size":4,"waiting":58,"ms":5000}
+{"ts":"2026-11-17T09:51:42.659Z","level":"error","msg":"no free connection in pool","request_id":"r-50fb9","pool_size":4,"waiting":34,"ms":5000}
+{"ts":"2026-11-17T09:51:50.824Z","level":"error","msg":"no free connection in pool","request_id":"r-51028","pool_size":4,"waiting":41,"ms":5000}
+{"ts":"2026-11-17T09:51:55.854Z","level":"error","msg":"no free connection in pool","request_id":"r-51028","pool_size":4,"waiting":49,"ms":5000}
+{"ts":"2026-11-17T09:52:06.574Z","level":"error","msg":"no free connection in pool","request_id":"r-510bc","pool_size":4,"waiting":28,"ms":5000}
+{"ts":"2026-11-17T09:52:09.083Z","level":"error","msg":"no free connection in pool","request_id":"r-510e1","pool_size":4,"waiting":51,"ms":5000}
+{"ts":"2026-11-17T09:52:11.604Z","level":"error","msg":"no free connection in pool","request_id":"r-510bc","pool_size":4,"waiting":58,"ms":5000}
+{"ts":"2026-11-17T09:52:14.113Z","level":"error","msg":"no free connection in pool","request_id":"r-510e1","pool_size":4,"waiting":23,"ms":5000}
+{"ts":"2026-11-17T09:52:15.909Z","level":"error","msg":"no free connection in pool","request_id":"r-51106","pool_size":4,"waiting":55,"ms":5000}
+{"ts":"2026-11-17T09:52:18.900Z","level":"error","msg":"no free connection in pool","request_id":"r-5112b","pool_size":4,"waiting":55,"ms":5000}
+{"ts":"2026-11-17T09:52:20.628Z","level":"info","msg":"charged","request_id":"r-51175","ms":111}
+{"ts":"2026-11-17T09:52:20.939Z","level":"error","msg":"no free connection in pool","request_id":"r-51106","pool_size":4,"waiting":12,"ms":5000}
+{"ts":"2026-11-17T09:52:23.930Z","level":"error","msg":"no free connection in pool","request_id":"r-5112b","pool_size":4,"waiting":40,"ms":5000}
+{"ts":"2026-11-17T09:52:31.052Z","level":"info","msg":"charged","request_id":"r-511bf","ms":168}
+{"ts":"2026-11-17T09:52:33.367Z","level":"info","msg":"charged","request_id":"r-511e4","ms":85}
+{"ts":"2026-11-17T09:52:45.989Z","level":"error","msg":"no free connection in pool","request_id":"r-5122e","pool_size":4,"waiting":27,"ms":5000}
+{"ts":"2026-11-17T09:52:49.566Z","level":"info","msg":"charged","request_id":"r-51278","ms":88}
+{"ts":"2026-11-17T09:52:50.467Z","level":"error","msg":"no free connection in pool","request_id":"r-51253","pool_size":4,"waiting":39,"ms":5000}
+{"ts":"2026-11-17T09:52:51.019Z","level":"error","msg":"no free connection in pool","request_id":"r-5122e","pool_size":4,"waiting":30,"ms":5000}
+{"ts":"2026-11-17T09:52:55.497Z","level":"error","msg":"no free connection in pool","request_id":"r-51253","pool_size":4,"waiting":36,"ms":5000}
+{"ts":"2026-11-17T09:53:03.314Z","level":"error","msg":"no free connection in pool","request_id":"r-512c2","pool_size":4,"waiting":40,"ms":5000}
+{"ts":"2026-11-17T09:53:08.344Z","level":"error","msg":"no free connection in pool","request_id":"r-512c2","pool_size":4,"waiting":24,"ms":5000}
+{"ts":"2026-11-17T09:53:11.231Z","level":"error","msg":"no free connection in pool","request_id":"r-5130c","pool_size":4,"waiting":46,"ms":5000}
+{"ts":"2026-11-17T09:53:14.667Z","level":"info","msg":"charged","request_id":"r-51356","ms":63}
+{"ts":"2026-11-17T09:53:16.261Z","level":"error","msg":"no free connection in pool","request_id":"r-5130c","pool_size":4,"waiting":15,"ms":5000}
+{"ts":"2026-11-17T09:53:29.044Z","level":"error","msg":"no free connection in pool","request_id":"r-513c5","pool_size":4,"waiting":11,"ms":5000}
+{"ts":"2026-11-17T09:53:32.490Z","level":"info","msg":"charged","request_id":"r-5140f","ms":66}
+{"ts":"2026-11-17T09:53:34.074Z","level":"error","msg":"no free connection in pool","request_id":"r-513c5","pool_size":4,"waiting":15,"ms":5000}
+{"ts":"2026-11-17T09:53:34.563Z","level":"error","msg":"no free connection in pool","request_id":"r-513ea","pool_size":4,"waiting":15,"ms":5000}
+{"ts":"2026-11-17T09:53:39.593Z","level":"error","msg":"no free connection in pool","request_id":"r-513ea","pool_size":4,"waiting":45,"ms":5000}
+{"ts":"2026-11-17T09:53:47.627Z","level":"error","msg":"no free connection in pool","request_id":"r-51459","pool_size":4,"waiting":12,"ms":5000}
+{"ts":"2026-11-17T09:53:52.657Z","level":"error","msg":"no free connection in pool","request_id":"r-51459","pool_size":4,"waiting":55,"ms":5000}
+{"ts":"2026-11-17T09:53:57.293Z","level":"error","msg":"no free connection in pool","request_id":"r-514c8","pool_size":4,"waiting":34,"ms":5000}
+{"ts":"2026-11-17T09:54:02.323Z","level":"error","msg":"no free connection in pool","request_id":"r-514c8","pool_size":4,"waiting":37,"ms":5000}
+{"ts":"2026-11-17T09:54:06.908Z","level":"info","msg":"charged","request_id":"r-51537","ms":145}
+{"ts":"2026-11-17T09:54:15.169Z","level":"error","msg":"no free connection in pool","request_id":"r-5155c","pool_size":4,"waiting":44,"ms":5000}
+{"ts":"2026-11-17T09:54:20.199Z","level":"error","msg":"no free connection in pool","request_id":"r-5155c","pool_size":4,"waiting":39,"ms":5000}
+{"ts":"2026-11-17T09:54:22.874Z","level":"info","msg":"charged","request_id":"r-515cb","ms":101}
+{"ts":"2026-11-17T09:54:46.102Z","level":"error","msg":"no free connection in pool","request_id":"r-51684","pool_size":4,"waiting":17,"ms":5000}
+{"ts":"2026-11-17T09:54:50.201Z","level":"error","msg":"no free connection in pool","request_id":"r-516a9","pool_size":4,"waiting":24,"ms":5000}
+{"ts":"2026-11-17T09:54:50.928Z","level":"info","msg":"charged","request_id":"r-516ce","ms":129}
+{"ts":"2026-11-17T09:54:51.132Z","level":"error","msg":"no free connection in pool","request_id":"r-51684","pool_size":4,"waiting":28,"ms":5000}
+{"ts":"2026-11-17T09:54:55.231Z","level":"error","msg":"no free connection in pool","request_id":"r-516a9","pool_size":4,"waiting":45,"ms":5000}
+{"ts":"2026-11-17T09:55:03.651Z","level":"error","msg":"no free connection in pool","request_id":"r-51718","pool_size":4,"waiting":37,"ms":5000}
+{"ts":"2026-11-17T09:55:08.681Z","level":"error","msg":"no free connection in pool","request_id":"r-51718","pool_size":4,"waiting":38,"ms":5000}
+{"ts":"2026-11-17T09:55:11.626Z","level":"error","msg":"no free connection in pool","request_id":"r-51762","pool_size":4,"waiting":14,"ms":5000}
+{"ts":"2026-11-17T09:55:13.205Z","level":"error","msg":"no free connection in pool","request_id":"r-51787","pool_size":4,"waiting":23,"ms":5000}
+{"ts":"2026-11-17T09:55:16.656Z","level":"error","msg":"no free connection in pool","request_id":"r-51762","pool_size":4,"waiting":12,"ms":5000}
+{"ts":"2026-11-17T09:55:17.232Z","level":"error","msg":"no free connection in pool","request_id":"r-517ac","pool_size":4,"waiting":47,"ms":5000}
+{"ts":"2026-11-17T09:55:18.235Z","level":"error","msg":"no free connection in pool","request_id":"r-51787","pool_size":4,"waiting":42,"ms":5000}
+{"ts":"2026-11-17T09:55:22.262Z","level":"error","msg":"no free connection in pool","request_id":"r-517ac","pool_size":4,"waiting":30,"ms":5000}
+{"ts":"2026-11-17T09:55:30.419Z","level":"error","msg":"no free connection in pool","request_id":"r-5181b","pool_size":4,"waiting":53,"ms":5000}
+{"ts":"2026-11-17T09:55:33.118Z","level":"info","msg":"charged","request_id":"r-51865","ms":132}
+{"ts":"2026-11-17T09:55:35.449Z","level":"error","msg":"no free connection in pool","request_id":"r-5181b","pool_size":4,"waiting":40,"ms":5000}
+{"ts":"2026-11-17T09:55:39.036Z","level":"info","msg":"charged","request_id":"r-5188a","ms":174}
+{"ts":"2026-11-17T09:56:00.482Z","level":"info","msg":"charged","request_id":"r-51968","ms":115}
+{"ts":"2026-11-17T09:56:09.565Z","level":"info","msg":"charged","request_id":"r-519b2","ms":53}
+{"ts":"2026-11-17T09:56:19.303Z","level":"error","msg":"no free connection in pool","request_id":"r-519d7","pool_size":4,"waiting":12,"ms":5000}
+{"ts":"2026-11-17T09:56:24.333Z","level":"error","msg":"no free connection in pool","request_id":"r-519d7","pool_size":4,"waiting":14,"ms":5000}
+{"ts":"2026-11-17T09:56:31.093Z","level":"error","msg":"no free connection in pool","request_id":"r-51a46","pool_size":4,"waiting":51,"ms":5000}
+{"ts":"2026-11-17T09:56:34.625Z","level":"error","msg":"no free connection in pool","request_id":"r-51a6b","pool_size":4,"waiting":29,"ms":5000}
+{"ts":"2026-11-17T09:56:36.123Z","level":"error","msg":"no free connection in pool","request_id":"r-51a46","pool_size":4,"waiting":40,"ms":5000}
+{"ts":"2026-11-17T09:56:39.655Z","level":"error","msg":"no free connection in pool","request_id":"r-51a6b","pool_size":4,"waiting":11,"ms":5000}
+{"ts":"2026-11-17T09:56:41.972Z","level":"info","msg":"charged","request_id":"r-51ada","ms":51}
+{"ts":"2026-11-17T09:56:53.888Z","level":"error","msg":"no free connection in pool","request_id":"r-51b24","pool_size":4,"waiting":30,"ms":5000}
+{"ts":"2026-11-17T09:56:58.918Z","level":"error","msg":"no free connection in pool","request_id":"r-51b24","pool_size":4,"waiting":13,"ms":5000}
+{"ts":"2026-11-17T09:56:59.983Z","level":"error","msg":"no free connection in pool","request_id":"r-51b49","pool_size":4,"waiting":47,"ms":5000}
+{"ts":"2026-11-17T09:57:03.389Z","level":"error","msg":"no free connection in pool","request_id":"r-51b6e","pool_size":4,"waiting":16,"ms":5000}
+{"ts":"2026-11-17T09:57:05.013Z","level":"error","msg":"no free connection in pool","request_id":"r-51b49","pool_size":4,"waiting":51,"ms":5000}
+{"ts":"2026-11-17T09:57:05.529Z","level":"error","msg":"no free connection in pool","request_id":"r-51b93","pool_size":4,"waiting":16,"ms":5000}
+{"ts":"2026-11-17T09:57:08.419Z","level":"error","msg":"no free connection in pool","request_id":"r-51b6e","pool_size":4,"waiting":59,"ms":5000}
+{"ts":"2026-11-17T09:57:10.559Z","level":"error","msg":"no free connection in pool","request_id":"r-51b93","pool_size":4,"waiting":37,"ms":5000}
+{"ts":"2026-11-17T09:57:46.517Z","level":"error","msg":"no free connection in pool","request_id":"r-51d05","pool_size":4,"waiting":22,"ms":5000}
+{"ts":"2026-11-17T09:57:48.390Z","level":"info","msg":"charged","request_id":"r-51d4f","ms":157}
+{"ts":"2026-11-17T09:57:49.172Z","level":"error","msg":"no free connection in pool","request_id":"r-51d2a","pool_size":4,"waiting":58,"ms":5000}
+{"ts":"2026-11-17T09:57:51.547Z","level":"error","msg":"no free connection in pool","request_id":"r-51d05","pool_size":4,"waiting":50,"ms":5000}
+{"ts":"2026-11-17T09:57:54.202Z","level":"error","msg":"no free connection in pool","request_id":"r-51d2a","pool_size":4,"waiting":15,"ms":5000}
+{"ts":"2026-11-17T09:58:04.565Z","level":"info","msg":"charged","request_id":"r-51de3","ms":138}
+{"ts":"2026-11-17T09:58:19.960Z","level":"error","msg":"no free connection in pool","request_id":"r-51e2d","pool_size":4,"waiting":45,"ms":5000}
+{"ts":"2026-11-17T09:58:24.990Z","level":"error","msg":"no free connection in pool","request_id":"r-51e2d","pool_size":4,"waiting":21,"ms":5000}
+{"ts":"2026-11-17T09:58:26.713Z","level":"error","msg":"no free connection in pool","request_id":"r-51e77","pool_size":4,"waiting":52,"ms":5000}
+{"ts":"2026-11-17T09:58:31.743Z","level":"error","msg":"no free connection in pool","request_id":"r-51e77","pool_size":4,"waiting":11,"ms":5000}
+{"ts":"2026-11-17T09:58:33.186Z","level":"error","msg":"no free connection in pool","request_id":"r-51ec1","pool_size":4,"waiting":22,"ms":5000}
+{"ts":"2026-11-17T09:58:34.530Z","level":"info","msg":"charged","request_id":"r-51ee6","ms":97}
+{"ts":"2026-11-17T09:58:38.216Z","level":"error","msg":"no free connection in pool","request_id":"r-51ec1","pool_size":4,"waiting":18,"ms":5000}
+{"ts":"2026-11-17T09:58:38.707Z","level":"info","msg":"charged","request_id":"r-51f0b","ms":120}
+{"ts":"2026-11-17T09:58:53.087Z","level":"error","msg":"no free connection in pool","request_id":"r-51f7a","pool_size":4,"waiting":47,"ms":5000}
+{"ts":"2026-11-17T09:58:57.483Z","level":"error","msg":"no free connection in pool","request_id":"r-51f9f","pool_size":4,"waiting":56,"ms":5000}
+{"ts":"2026-11-17T09:58:58.117Z","level":"error","msg":"no free connection in pool","request_id":"r-51f7a","pool_size":4,"waiting":38,"ms":5000}
+{"ts":"2026-11-17T09:59:02.513Z","level":"error","msg":"no free connection in pool","request_id":"r-51f9f","pool_size":4,"waiting":16,"ms":5000}
+{"ts":"2026-11-17T09:59:06.642Z","level":"info","msg":"charged","request_id":"r-5200e","ms":152}
+{"ts":"2026-11-17T09:59:34.932Z","level":"error","msg":"no free connection in pool","request_id":"r-520ec","pool_size":4,"waiting":38,"ms":5000}
+{"ts":"2026-11-17T09:59:39.962Z","level":"error","msg":"no free connection in pool","request_id":"r-520ec","pool_size":4,"waiting":39,"ms":5000}
+{"ts":"2026-11-17T09:59:54.966Z","level":"error","msg":"no free connection in pool","request_id":"r-521a5","pool_size":4,"waiting":51,"ms":5000}
+{"ts":"2026-11-17T09:59:59.996Z","level":"error","msg":"no free connection in pool","request_id":"r-521a5","pool_size":4,"waiting":23,"ms":5000}
+{"ts":"2026-11-17T10:00:01.977Z","level":"error","msg":"no free connection in pool","request_id":"r-521ef","pool_size":4,"waiting":50,"ms":5000}
+{"ts":"2026-11-17T10:00:07.007Z","level":"error","msg":"no free connection in pool","request_id":"r-521ef","pool_size":4,"waiting":50,"ms":5000}

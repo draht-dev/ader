@@ -1,0 +1,3 @@
+# Settings are only compared, so nothing but the report can be written. `.env.example` files can be read, `.env` cannot.
+[allow]
+write = ["drift.md"]

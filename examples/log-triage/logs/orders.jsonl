@@ -1,0 +1,817 @@
+{"ts":"2026-11-17T09:00:06.614Z","level":"info","msg":"order received","request_id":"r-4a025","items":1}
+{"ts":"2026-11-17T09:00:06.684Z","level":"info","msg":"order stored","request_id":"r-4a025"}
+{"ts":"2026-11-17T09:00:08.584Z","level":"info","msg":"order received","request_id":"r-4a04a","items":1}
+{"ts":"2026-11-17T09:00:08.629Z","level":"info","msg":"order stored","request_id":"r-4a04a"}
+{"ts":"2026-11-17T09:00:17.858Z","level":"info","msg":"order received","request_id":"r-4a094","items":2}
+{"ts":"2026-11-17T09:00:17.908Z","level":"info","msg":"order stored","request_id":"r-4a094"}
+{"ts":"2026-11-17T09:00:26.457Z","level":"info","msg":"order received","request_id":"r-4a0de","items":5}
+{"ts":"2026-11-17T09:00:26.459Z","level":"warn","msg":"stock cache miss, reading from database","request_id":"r-4a0de"}
+{"ts":"2026-11-17T09:00:26.545Z","level":"info","msg":"order stored","request_id":"r-4a0de"}
+{"ts":"2026-11-17T09:00:34.628Z","level":"info","msg":"order received","request_id":"r-4a128","items":2}
+{"ts":"2026-11-17T09:00:34.749Z","level":"info","msg":"order stored","request_id":"r-4a128"}
+{"ts":"2026-11-17T09:00:45.579Z","level":"info","msg":"order received","request_id":"r-4a197","items":2}
+{"ts":"2026-11-17T09:00:45.631Z","level":"info","msg":"order stored","request_id":"r-4a197"}
+{"ts":"2026-11-17T09:01:02.303Z","level":"info","msg":"order received","request_id":"r-4a22b","items":3}
+{"ts":"2026-11-17T09:01:02.379Z","level":"info","msg":"order stored","request_id":"r-4a22b"}
+{"ts":"2026-11-17T09:01:04.881Z","level":"info","msg":"order received","request_id":"r-4a250","items":2}
+{"ts":"2026-11-17T09:01:04.930Z","level":"info","msg":"order stored","request_id":"r-4a250"}
+{"ts":"2026-11-17T09:01:12.668Z","level":"info","msg":"order received","request_id":"r-4a29a","items":5}
+{"ts":"2026-11-17T09:01:12.709Z","level":"info","msg":"order stored","request_id":"r-4a29a"}
+{"ts":"2026-11-17T09:01:34.237Z","level":"info","msg":"order received","request_id":"r-4a353","items":6}
+{"ts":"2026-11-17T09:01:34.312Z","level":"info","msg":"order stored","request_id":"r-4a353"}
+{"ts":"2026-11-17T09:01:53.840Z","level":"info","msg":"order received","request_id":"r-4a40c","items":4}
+{"ts":"2026-11-17T09:01:53.944Z","level":"info","msg":"order stored","request_id":"r-4a40c"}
+{"ts":"2026-11-17T09:02:02.305Z","level":"info","msg":"order received","request_id":"r-4a456","items":1}
+{"ts":"2026-11-17T09:02:02.413Z","level":"info","msg":"order stored","request_id":"r-4a456"}
+{"ts":"2026-11-17T09:02:05.305Z","level":"info","msg":"order received","request_id":"r-4a47b","items":5}
+{"ts":"2026-11-17T09:02:05.472Z","level":"info","msg":"order stored","request_id":"r-4a47b"}
+{"ts":"2026-11-17T09:02:20.374Z","level":"info","msg":"order received","request_id":"r-4a50f","items":1}
+{"ts":"2026-11-17T09:02:20.434Z","level":"info","msg":"order stored","request_id":"r-4a50f"}
+{"ts":"2026-11-17T09:02:38.134Z","level":"info","msg":"order received","request_id":"r-4a5a3","items":1}
+{"ts":"2026-11-17T09:02:38.286Z","level":"info","msg":"order stored","request_id":"r-4a5a3"}
+{"ts":"2026-11-17T09:02:42.257Z","level":"info","msg":"order received","request_id":"r-4a5c8","items":1}
+{"ts":"2026-11-17T09:02:42.402Z","level":"info","msg":"order stored","request_id":"r-4a5c8"}
+{"ts":"2026-11-17T09:02:49.675Z","level":"info","msg":"order received","request_id":"r-4a612","items":4}
+{"ts":"2026-11-17T09:02:49.787Z","level":"info","msg":"order stored","request_id":"r-4a612"}
+{"ts":"2026-11-17T09:03:02.636Z","level":"info","msg":"order received","request_id":"r-4a681","items":6}
+{"ts":"2026-11-17T09:03:02.754Z","level":"info","msg":"order stored","request_id":"r-4a681"}
+{"ts":"2026-11-17T09:03:08.040Z","level":"info","msg":"order received","request_id":"r-4a6cb","items":6}
+{"ts":"2026-11-17T09:03:08.042Z","level":"warn","msg":"stock cache miss, reading from database","request_id":"r-4a6cb"}
+{"ts":"2026-11-17T09:03:08.142Z","level":"info","msg":"order stored","request_id":"r-4a6cb"}
+{"ts":"2026-11-17T09:03:12.319Z","level":"info","msg":"order received","request_id":"r-4a6f0","items":1}
+{"ts":"2026-11-17T09:03:12.389Z","level":"info","msg":"order stored","request_id":"r-4a6f0"}
+{"ts":"2026-11-17T09:03:21.630Z","level":"info","msg":"order received","request_id":"r-4a73a","items":1}
+{"ts":"2026-11-17T09:03:21.745Z","level":"info","msg":"order stored","request_id":"r-4a73a"}
+{"ts":"2026-11-17T09:03:29.598Z","level":"info","msg":"order received","request_id":"r-4a784","items":4}
+{"ts":"2026-11-17T09:03:29.767Z","level":"info","msg":"order stored","request_id":"r-4a784"}
+{"ts":"2026-11-17T09:03:34.800Z","level":"info","msg":"order received","request_id":"r-4a7a9","items":4}
+{"ts":"2026-11-17T09:03:34.853Z","level":"info","msg":"order stored","request_id":"r-4a7a9"}
+{"ts":"2026-11-17T09:03:36.459Z","level":"info","msg":"order received","request_id":"r-4a7ce","items":6}
+{"ts":"2026-11-17T09:03:36.502Z","level":"info","msg":"order stored","request_id":"r-4a7ce"}
+{"ts":"2026-11-17T09:04:02.049Z","level":"info","msg":"order received","request_id":"r-4a8ac","items":6}
+{"ts":"2026-11-17T09:04:02.186Z","level":"info","msg":"order stored","request_id":"r-4a8ac"}
+{"ts":"2026-11-17T09:04:05.750Z","level":"info","msg":"order received","request_id":"r-4a8d1","items":4}
+{"ts":"2026-11-17T09:04:05.902Z","level":"info","msg":"order stored","request_id":"r-4a8d1"}
+{"ts":"2026-11-17T09:04:16.601Z","level":"info","msg":"order received","request_id":"r-4a940","items":4}
+{"ts":"2026-11-17T09:04:16.748Z","level":"info","msg":"order stored","request_id":"r-4a940"}
+{"ts":"2026-11-17T09:04:33.537Z","level":"info","msg":"order received","request_id":"r-4a9d4","items":6}
+{"ts":"2026-11-17T09:04:33.605Z","level":"info","msg":"order stored","request_id":"r-4a9d4"}
+{"ts":"2026-11-17T09:04:40.264Z","level":"info","msg":"order received","request_id":"r-4aa1e","items":2}
+{"ts":"2026-11-17T09:04:40.397Z","level":"info","msg":"order stored","request_id":"r-4aa1e"}
+{"ts":"2026-11-17T09:04:56.334Z","level":"info","msg":"order received","request_id":"r-4aab2","items":1}
+{"ts":"2026-11-17T09:04:56.396Z","level":"info","msg":"order stored","request_id":"r-4aab2"}
+{"ts":"2026-11-17T09:05:26.719Z","level":"info","msg":"order received","request_id":"r-4abb5","items":2}
+{"ts":"2026-11-17T09:05:26.799Z","level":"info","msg":"order stored","request_id":"r-4abb5"}
+{"ts":"2026-11-17T09:05:30.276Z","level":"info","msg":"order received","request_id":"r-4abda","items":4}
+{"ts":"2026-11-17T09:05:30.427Z","level":"info","msg":"order stored","request_id":"r-4abda"}
+{"ts":"2026-11-17T09:05:32.789Z","level":"info","msg":"order received","request_id":"r-4abff","items":4}
+{"ts":"2026-11-17T09:05:32.830Z","level":"info","msg":"order stored","request_id":"r-4abff"}
+{"ts":"2026-11-17T09:05:36.746Z","level":"info","msg":"order received","request_id":"r-4ac24","items":3}
+{"ts":"2026-11-17T09:05:36.920Z","level":"info","msg":"order stored","request_id":"r-4ac24"}
+{"ts":"2026-11-17T09:05:49.888Z","level":"info","msg":"order received","request_id":"r-4ac93","items":6}
+{"ts":"2026-11-17T09:05:49.981Z","level":"info","msg":"order stored","request_id":"r-4ac93"}
+{"ts":"2026-11-17T09:06:06.176Z","level":"info","msg":"order received","request_id":"r-4ad27","items":4}
+{"ts":"2026-11-17T09:06:06.271Z","level":"info","msg":"order stored","request_id":"r-4ad27"}
+{"ts":"2026-11-17T09:06:12.092Z","level":"info","msg":"order received","request_id":"r-4ad71","items":5}
+{"ts":"2026-11-17T09:06:12.189Z","level":"info","msg":"order stored","request_id":"r-4ad71"}
+{"ts":"2026-11-17T09:06:20.797Z","level":"info","msg":"order received","request_id":"r-4adbb","items":6}
+{"ts":"2026-11-17T09:06:20.860Z","level":"info","msg":"order stored","request_id":"r-4adbb"}
+{"ts":"2026-11-17T09:06:40.940Z","level":"info","msg":"order received","request_id":"r-4ae74","items":1}
+{"ts":"2026-11-17T09:06:41.088Z","level":"info","msg":"order stored","request_id":"r-4ae74"}
+{"ts":"2026-11-17T09:06:54.765Z","level":"info","msg":"order received","request_id":"r-4aee3","items":5}
+{"ts":"2026-11-17T09:06:54.857Z","level":"info","msg":"order stored","request_id":"r-4aee3"}
+{"ts":"2026-11-17T09:06:57.875Z","level":"info","msg":"order received","request_id":"r-4af08","items":1}
+{"ts":"2026-11-17T09:06:57.920Z","level":"info","msg":"order stored","request_id":"r-4af08"}
+{"ts":"2026-11-17T09:07:12.963Z","level":"info","msg":"order received","request_id":"r-4af9c","items":3}
+{"ts":"2026-11-17T09:07:13.018Z","level":"info","msg":"order stored","request_id":"r-4af9c"}
+{"ts":"2026-11-17T09:07:22.071Z","level":"info","msg":"order received","request_id":"r-4afe6","items":2}
+{"ts":"2026-11-17T09:07:22.247Z","level":"info","msg":"order stored","request_id":"r-4afe6"}
+{"ts":"2026-11-17T09:07:41.446Z","level":"info","msg":"order received","request_id":"r-4b09f","items":5}
+{"ts":"2026-11-17T09:07:41.521Z","level":"info","msg":"order stored","request_id":"r-4b09f"}
+{"ts":"2026-11-17T09:07:52.573Z","level":"info","msg":"order received","request_id":"r-4b10e","items":4}
+{"ts":"2026-11-17T09:07:52.713Z","level":"info","msg":"order stored","request_id":"r-4b10e"}
+{"ts":"2026-11-17T09:08:00.753Z","level":"info","msg":"order received","request_id":"r-4b158","items":6}
+{"ts":"2026-11-17T09:08:00.845Z","level":"info","msg":"order stored","request_id":"r-4b158"}
+{"ts":"2026-11-17T09:08:14.748Z","level":"info","msg":"order received","request_id":"r-4b1c7","items":3}
+{"ts":"2026-11-17T09:08:14.750Z","level":"warn","msg":"stock cache miss, reading from database","request_id":"r-4b1c7"}
+{"ts":"2026-11-17T09:08:14.800Z","level":"info","msg":"order stored","request_id":"r-4b1c7"}
+{"ts":"2026-11-17T09:08:17.305Z","level":"info","msg":"order received","request_id":"r-4b1ec","items":4}
+{"ts":"2026-11-17T09:08:17.476Z","level":"info","msg":"order stored","request_id":"r-4b1ec"}
+{"ts":"2026-11-17T09:08:22.765Z","level":"info","msg":"order received","request_id":"r-4b211","items":6}
+{"ts":"2026-11-17T09:08:22.939Z","level":"info","msg":"order stored","request_id":"r-4b211"}
+{"ts":"2026-11-17T09:08:24.380Z","level":"info","msg":"order received","request_id":"r-4b236","items":5}
+{"ts":"2026-11-17T09:08:24.541Z","level":"info","msg":"order stored","request_id":"r-4b236"}
+{"ts":"2026-11-17T09:08:49.841Z","level":"info","msg":"order received","request_id":"r-4b314","items":3}
+{"ts":"2026-11-17T09:08:49.902Z","level":"info","msg":"order stored","request_id":"r-4b314"}
+{"ts":"2026-11-17T09:09:00.257Z","level":"info","msg":"order received","request_id":"r-4b383","items":5}
+{"ts":"2026-11-17T09:09:00.326Z","level":"info","msg":"order stored","request_id":"r-4b383"}
+{"ts":"2026-11-17T09:09:04.639Z","level":"info","msg":"order received","request_id":"r-4b3a8","items":5}
+{"ts":"2026-11-17T09:09:04.800Z","level":"info","msg":"order stored","request_id":"r-4b3a8"}
+{"ts":"2026-11-17T09:09:46.877Z","level":"info","msg":"order received","request_id":"r-4b51a","items":5}
+{"ts":"2026-11-17T09:09:46.982Z","level":"info","msg":"order stored","request_id":"r-4b51a"}
+{"ts":"2026-11-17T09:09:49.871Z","level":"info","msg":"order received","request_id":"r-4b53f","items":2}
+{"ts":"2026-11-17T09:09:49.938Z","level":"info","msg":"order stored","request_id":"r-4b53f"}
+{"ts":"2026-11-17T09:09:54.152Z","level":"info","msg":"order received","request_id":"r-4b564","items":5}
+{"ts":"2026-11-17T09:09:54.228Z","level":"info","msg":"order stored","request_id":"r-4b564"}
+{"ts":"2026-11-17T09:09:56.168Z","level":"info","msg":"order received","request_id":"r-4b589","items":5}
+{"ts":"2026-11-17T09:09:56.226Z","level":"info","msg":"order stored","request_id":"r-4b589"}
+{"ts":"2026-11-17T09:10:05.474Z","level":"info","msg":"order received","request_id":"r-4b5d3","items":2}
+{"ts":"2026-11-17T09:10:05.563Z","level":"info","msg":"order stored","request_id":"r-4b5d3"}
+{"ts":"2026-11-17T09:10:10.254Z","level":"info","msg":"order received","request_id":"r-4b5f8","items":2}
+{"ts":"2026-11-17T09:10:10.369Z","level":"info","msg":"order stored","request_id":"r-4b5f8"}
+{"ts":"2026-11-17T09:10:13.594Z","level":"info","msg":"order received","request_id":"r-4b61d","items":3}
+{"ts":"2026-11-17T09:10:13.774Z","level":"info","msg":"order stored","request_id":"r-4b61d"}
+{"ts":"2026-11-17T09:10:21.338Z","level":"info","msg":"order received","request_id":"r-4b667","items":2}
+{"ts":"2026-11-17T09:10:21.513Z","level":"info","msg":"order stored","request_id":"r-4b667"}
+{"ts":"2026-11-17T09:10:33.179Z","level":"info","msg":"order received","request_id":"r-4b6d6","items":2}
+{"ts":"2026-11-17T09:10:33.341Z","level":"info","msg":"order stored","request_id":"r-4b6d6"}
+{"ts":"2026-11-17T09:10:37.287Z","level":"info","msg":"order received","request_id":"r-4b6fb","items":1}
+{"ts":"2026-11-17T09:10:37.437Z","level":"info","msg":"order stored","request_id":"r-4b6fb"}
+{"ts":"2026-11-17T09:10:50.644Z","level":"info","msg":"order received","request_id":"r-4b76a","items":4}
+{"ts":"2026-11-17T09:10:50.707Z","level":"info","msg":"order stored","request_id":"r-4b76a"}
+{"ts":"2026-11-17T09:10:52.322Z","level":"info","msg":"order received","request_id":"r-4b78f","items":6}
+{"ts":"2026-11-17T09:10:52.403Z","level":"info","msg":"order stored","request_id":"r-4b78f"}
+{"ts":"2026-11-17T09:11:14.973Z","level":"info","msg":"order received","request_id":"r-4b848","items":1}
+{"ts":"2026-11-17T09:11:15.088Z","level":"info","msg":"order stored","request_id":"r-4b848"}
+{"ts":"2026-11-17T09:11:18.306Z","level":"info","msg":"order received","request_id":"r-4b86d","items":3}
+{"ts":"2026-11-17T09:11:18.446Z","level":"info","msg":"order stored","request_id":"r-4b86d"}
+{"ts":"2026-11-17T09:11:22.557Z","level":"info","msg":"order received","request_id":"r-4b892","items":1}
+{"ts":"2026-11-17T09:11:22.705Z","level":"info","msg":"order stored","request_id":"r-4b892"}
+{"ts":"2026-11-17T09:11:29.913Z","level":"info","msg":"order received","request_id":"r-4b8dc","items":4}
+{"ts":"2026-11-17T09:11:29.968Z","level":"info","msg":"order stored","request_id":"r-4b8dc"}
+{"ts":"2026-11-17T09:11:50.962Z","level":"info","msg":"order received","request_id":"r-4b995","items":1}
+{"ts":"2026-11-17T09:11:51.035Z","level":"info","msg":"order stored","request_id":"r-4b995"}
+{"ts":"2026-11-17T09:11:52.108Z","level":"info","msg":"order received","request_id":"r-4b9ba","items":6}
+{"ts":"2026-11-17T09:11:52.262Z","level":"info","msg":"order stored","request_id":"r-4b9ba"}
+{"ts":"2026-11-17T09:12:09.996Z","level":"info","msg":"order received","request_id":"r-4ba4e","items":6}
+{"ts":"2026-11-17T09:12:10.085Z","level":"info","msg":"order stored","request_id":"r-4ba4e"}
+{"ts":"2026-11-17T09:12:12.004Z","level":"info","msg":"order received","request_id":"r-4ba73","items":6}
+{"ts":"2026-11-17T09:12:12.091Z","level":"info","msg":"order stored","request_id":"r-4ba73"}
+{"ts":"2026-11-17T09:12:16.146Z","level":"info","msg":"order received","request_id":"r-4ba98","items":6}
+{"ts":"2026-11-17T09:12:16.313Z","level":"info","msg":"order stored","request_id":"r-4ba98"}
+{"ts":"2026-11-17T09:12:36.745Z","level":"info","msg":"order received","request_id":"r-4bb51","items":1}
+{"ts":"2026-11-17T09:12:36.891Z","level":"info","msg":"order stored","request_id":"r-4bb51"}
+{"ts":"2026-11-17T09:12:48.952Z","level":"info","msg":"order received","request_id":"r-4bbc0","items":2}
+{"ts":"2026-11-17T09:12:49.133Z","level":"info","msg":"order stored","request_id":"r-4bbc0"}
+{"ts":"2026-11-17T09:12:56.682Z","level":"info","msg":"order received","request_id":"r-4bc0a","items":4}
+{"ts":"2026-11-17T09:12:56.752Z","level":"info","msg":"order stored","request_id":"r-4bc0a"}
+{"ts":"2026-11-17T09:13:08.958Z","level":"info","msg":"order received","request_id":"r-4bc79","items":3}
+{"ts":"2026-11-17T09:13:09.069Z","level":"info","msg":"order stored","request_id":"r-4bc79"}
+{"ts":"2026-11-17T09:13:16.305Z","level":"info","msg":"order received","request_id":"r-4bcc3","items":2}
+{"ts":"2026-11-17T09:13:16.392Z","level":"info","msg":"order stored","request_id":"r-4bcc3"}
+{"ts":"2026-11-17T09:13:24.317Z","level":"info","msg":"order received","request_id":"r-4bd0d","items":4}
+{"ts":"2026-11-17T09:13:24.417Z","level":"info","msg":"order stored","request_id":"r-4bd0d"}
+{"ts":"2026-11-17T09:13:52.651Z","level":"info","msg":"order received","request_id":"r-4be10","items":3}
+{"ts":"2026-11-17T09:13:52.829Z","level":"info","msg":"order stored","request_id":"r-4be10"}
+{"ts":"2026-11-17T09:13:56.021Z","level":"info","msg":"order received","request_id":"r-4be35","items":5}
+{"ts":"2026-11-17T09:13:56.096Z","level":"info","msg":"order stored","request_id":"r-4be35"}
+{"ts":"2026-11-17T09:14:02.271Z","level":"info","msg":"order received","request_id":"r-4be5a","items":5}
+{"ts":"2026-11-17T09:14:02.424Z","level":"info","msg":"order stored","request_id":"r-4be5a"}
+{"ts":"2026-11-17T09:14:10.639Z","level":"info","msg":"order received","request_id":"r-4bea4","items":6}
+{"ts":"2026-11-17T09:14:10.794Z","level":"info","msg":"order stored","request_id":"r-4bea4"}
+{"ts":"2026-11-17T09:14:34.753Z","level":"info","msg":"order received","request_id":"r-4bf82","items":3}
+{"ts":"2026-11-17T09:14:34.794Z","level":"info","msg":"order stored","request_id":"r-4bf82"}
+{"ts":"2026-11-17T09:14:37.353Z","level":"info","msg":"order received","request_id":"r-4bfa7","items":3}
+{"ts":"2026-11-17T09:14:37.529Z","level":"info","msg":"order stored","request_id":"r-4bfa7"}
+{"ts":"2026-11-17T09:15:02.097Z","level":"info","msg":"order received","request_id":"r-4c085","items":4}
+{"ts":"2026-11-17T09:15:02.240Z","level":"info","msg":"order stored","request_id":"r-4c085"}
+{"ts":"2026-11-17T09:15:09.855Z","level":"info","msg":"order received","request_id":"r-4c0cf","items":4}
+{"ts":"2026-11-17T09:15:09.907Z","level":"info","msg":"order stored","request_id":"r-4c0cf"}
+{"ts":"2026-11-17T09:15:29.673Z","level":"info","msg":"order received","request_id":"r-4c188","items":1}
+{"ts":"2026-11-17T09:15:29.817Z","level":"info","msg":"order stored","request_id":"r-4c188"}
+{"ts":"2026-11-17T09:15:42.531Z","level":"info","msg":"order received","request_id":"r-4c1f7","items":6}
+{"ts":"2026-11-17T09:15:42.664Z","level":"info","msg":"order stored","request_id":"r-4c1f7"}
+{"ts":"2026-11-17T09:15:58.331Z","level":"info","msg":"order received","request_id":"r-4c28b","items":5}
+{"ts":"2026-11-17T09:15:58.419Z","level":"info","msg":"order stored","request_id":"r-4c28b"}
+{"ts":"2026-11-17T09:16:00.939Z","level":"info","msg":"order received","request_id":"r-4c2b0","items":2}
+{"ts":"2026-11-17T09:16:01.098Z","level":"info","msg":"order stored","request_id":"r-4c2b0"}
+{"ts":"2026-11-17T09:16:22.805Z","level":"info","msg":"order received","request_id":"r-4c369","items":6}
+{"ts":"2026-11-17T09:16:22.888Z","level":"info","msg":"order stored","request_id":"r-4c369"}
+{"ts":"2026-11-17T09:16:36.658Z","level":"info","msg":"order received","request_id":"r-4c3fd","items":3}
+{"ts":"2026-11-17T09:16:36.742Z","level":"info","msg":"order stored","request_id":"r-4c3fd"}
+{"ts":"2026-11-17T09:16:41.465Z","level":"info","msg":"order received","request_id":"r-4c422","items":1}
+{"ts":"2026-11-17T09:16:41.575Z","level":"info","msg":"order stored","request_id":"r-4c422"}
+{"ts":"2026-11-17T09:16:56.488Z","level":"info","msg":"order received","request_id":"r-4c4b6","items":5}
+{"ts":"2026-11-17T09:16:56.610Z","level":"info","msg":"order stored","request_id":"r-4c4b6"}
+{"ts":"2026-11-17T09:17:09.014Z","level":"info","msg":"order received","request_id":"r-4c525","items":6}
+{"ts":"2026-11-17T09:17:09.184Z","level":"info","msg":"order stored","request_id":"r-4c525"}
+{"ts":"2026-11-17T09:17:20.697Z","level":"info","msg":"order received","request_id":"r-4c594","items":5}
+{"ts":"2026-11-17T09:17:20.771Z","level":"info","msg":"order stored","request_id":"r-4c594"}
+{"ts":"2026-11-17T09:17:36.621Z","level":"info","msg":"order received","request_id":"r-4c628","items":3}
+{"ts":"2026-11-17T09:17:36.798Z","level":"info","msg":"order stored","request_id":"r-4c628"}
+{"ts":"2026-11-17T09:17:42.413Z","level":"info","msg":"order received","request_id":"r-4c64d","items":5}
+{"ts":"2026-11-17T09:17:42.454Z","level":"info","msg":"order stored","request_id":"r-4c64d"}
+{"ts":"2026-11-17T09:17:44.063Z","level":"info","msg":"order received","request_id":"r-4c672","items":1}
+{"ts":"2026-11-17T09:17:44.172Z","level":"info","msg":"order stored","request_id":"r-4c672"}
+{"ts":"2026-11-17T09:17:58.896Z","level":"info","msg":"order received","request_id":"r-4c6e1","items":3}
+{"ts":"2026-11-17T09:17:58.992Z","level":"info","msg":"order stored","request_id":"r-4c6e1"}
+{"ts":"2026-11-17T09:18:06.723Z","level":"info","msg":"order received","request_id":"r-4c72b","items":3}
+{"ts":"2026-11-17T09:18:06.873Z","level":"info","msg":"order stored","request_id":"r-4c72b"}
+{"ts":"2026-11-17T09:18:22.373Z","level":"info","msg":"order received","request_id":"r-4c7bf","items":6}
+{"ts":"2026-11-17T09:18:22.440Z","level":"info","msg":"order stored","request_id":"r-4c7bf"}
+{"ts":"2026-11-17T09:18:25.873Z","level":"info","msg":"order received","request_id":"r-4c7e4","items":5}
+{"ts":"2026-11-17T09:18:25.976Z","level":"info","msg":"order stored","request_id":"r-4c7e4"}
+{"ts":"2026-11-17T09:18:37.322Z","level":"info","msg":"order received","request_id":"r-4c853","items":6}
+{"ts":"2026-11-17T09:18:37.438Z","level":"info","msg":"order stored","request_id":"r-4c853"}
+{"ts":"2026-11-17T09:18:41.263Z","level":"info","msg":"order received","request_id":"r-4c878","items":5}
+{"ts":"2026-11-17T09:18:41.368Z","level":"info","msg":"order stored","request_id":"r-4c878"}
+{"ts":"2026-11-17T09:18:45.907Z","level":"info","msg":"order received","request_id":"r-4c89d","items":2}
+{"ts":"2026-11-17T09:18:45.909Z","level":"warn","msg":"stock cache miss, reading from database","request_id":"r-4c89d"}
+{"ts":"2026-11-17T09:18:46.007Z","level":"info","msg":"order stored","request_id":"r-4c89d"}
+{"ts":"2026-11-17T09:18:53.215Z","level":"info","msg":"order received","request_id":"r-4c8e7","items":1}
+{"ts":"2026-11-17T09:18:53.390Z","level":"info","msg":"order stored","request_id":"r-4c8e7"}
+{"ts":"2026-11-17T09:19:28.291Z","level":"info","msg":"order received","request_id":"r-4ca34","items":2}
+{"ts":"2026-11-17T09:19:28.368Z","level":"info","msg":"order stored","request_id":"r-4ca34"}
+{"ts":"2026-11-17T09:19:44.552Z","level":"info","msg":"order received","request_id":"r-4cac8","items":6}
+{"ts":"2026-11-17T09:19:44.661Z","level":"info","msg":"order stored","request_id":"r-4cac8"}
+{"ts":"2026-11-17T09:19:53.509Z","level":"info","msg":"order received","request_id":"r-4cb12","items":6}
+{"ts":"2026-11-17T09:19:53.639Z","level":"info","msg":"order stored","request_id":"r-4cb12"}
+{"ts":"2026-11-17T09:20:06.546Z","level":"info","msg":"order received","request_id":"r-4cb81","items":1}
+{"ts":"2026-11-17T09:20:06.676Z","level":"info","msg":"order stored","request_id":"r-4cb81"}
+{"ts":"2026-11-17T09:20:13.235Z","level":"info","msg":"order received","request_id":"r-4cbcb","items":6}
+{"ts":"2026-11-17T09:20:13.416Z","level":"info","msg":"order stored","request_id":"r-4cbcb"}
+{"ts":"2026-11-17T09:20:16.981Z","level":"info","msg":"order received","request_id":"r-4cbf0","items":1}
+{"ts":"2026-11-17T09:20:17.112Z","level":"info","msg":"order stored","request_id":"r-4cbf0"}
+{"ts":"2026-11-17T09:20:30.621Z","level":"info","msg":"order received","request_id":"r-4cc5f","items":4}
+{"ts":"2026-11-17T09:20:30.695Z","level":"info","msg":"order stored","request_id":"r-4cc5f"}
+{"ts":"2026-11-17T09:20:34.965Z","level":"info","msg":"order received","request_id":"r-4cc84","items":1}
+{"ts":"2026-11-17T09:20:35.057Z","level":"info","msg":"order stored","request_id":"r-4cc84"}
+{"ts":"2026-11-17T09:20:45.171Z","level":"info","msg":"order received","request_id":"r-4ccf3","items":2}
+{"ts":"2026-11-17T09:20:45.335Z","level":"info","msg":"order stored","request_id":"r-4ccf3"}
+{"ts":"2026-11-17T09:21:04.396Z","level":"info","msg":"order received","request_id":"r-4cdac","items":1}
+{"ts":"2026-11-17T09:21:04.472Z","level":"info","msg":"order stored","request_id":"r-4cdac"}
+{"ts":"2026-11-17T09:21:09.723Z","level":"info","msg":"order received","request_id":"r-4cdd1","items":2}
+{"ts":"2026-11-17T09:21:09.869Z","level":"info","msg":"order stored","request_id":"r-4cdd1"}
+{"ts":"2026-11-17T09:21:14.256Z","level":"info","msg":"order received","request_id":"r-4cdf6","items":2}
+{"ts":"2026-11-17T09:21:14.313Z","level":"info","msg":"order stored","request_id":"r-4cdf6"}
+{"ts":"2026-11-17T09:21:22.215Z","level":"info","msg":"order received","request_id":"r-4ce40","items":6}
+{"ts":"2026-11-17T09:21:22.356Z","level":"info","msg":"order stored","request_id":"r-4ce40"}
+{"ts":"2026-11-17T09:21:30.325Z","level":"info","msg":"order received","request_id":"r-4ce8a","items":5}
+{"ts":"2026-11-17T09:21:30.416Z","level":"info","msg":"order stored","request_id":"r-4ce8a"}
+{"ts":"2026-11-17T09:21:38.333Z","level":"info","msg":"order received","request_id":"r-4ced4","items":1}
+{"ts":"2026-11-17T09:21:38.437Z","level":"info","msg":"order stored","request_id":"r-4ced4"}
+{"ts":"2026-11-17T09:21:41.496Z","level":"info","msg":"order received","request_id":"r-4cef9","items":4}
+{"ts":"2026-11-17T09:21:41.537Z","level":"info","msg":"order stored","request_id":"r-4cef9"}
+{"ts":"2026-11-17T09:21:44.700Z","level":"info","msg":"order received","request_id":"r-4cf1e","items":6}
+{"ts":"2026-11-17T09:21:44.860Z","level":"info","msg":"order stored","request_id":"r-4cf1e"}
+{"ts":"2026-11-17T09:21:52.612Z","level":"info","msg":"order received","request_id":"r-4cf68","items":1}
+{"ts":"2026-11-17T09:21:52.710Z","level":"info","msg":"order stored","request_id":"r-4cf68"}
+{"ts":"2026-11-17T09:22:00.000Z","level":"info","msg":"configuration reloaded","version":"5.8.1"}
+{"ts":"2026-11-17T09:22:21.533Z","level":"info","msg":"order received","request_id":"r-4d06b","items":5}
+{"ts":"2026-11-17T09:22:21.654Z","level":"info","msg":"order stored","request_id":"r-4d06b"}
+{"ts":"2026-11-17T09:22:38.793Z","level":"info","msg":"order received","request_id":"r-4d0ff","items":1}
+{"ts":"2026-11-17T09:22:38.863Z","level":"info","msg":"order stored","request_id":"r-4d0ff"}
+{"ts":"2026-11-17T09:22:52.266Z","level":"info","msg":"order received","request_id":"r-4d193","items":6}
+{"ts":"2026-11-17T09:22:52.353Z","level":"info","msg":"order stored","request_id":"r-4d193"}
+{"ts":"2026-11-17T09:22:58.432Z","level":"info","msg":"order received","request_id":"r-4d1b8","items":1}
+{"ts":"2026-11-17T09:22:58.434Z","level":"warn","msg":"stock cache miss, reading from database","request_id":"r-4d1b8"}
+{"ts":"2026-11-17T09:22:58.594Z","level":"info","msg":"order stored","request_id":"r-4d1b8"}
+{"ts":"2026-11-17T09:23:04.317Z","level":"info","msg":"order received","request_id":"r-4d202","items":5}
+{"ts":"2026-11-17T09:23:04.468Z","level":"info","msg":"order stored","request_id":"r-4d202"}
+{"ts":"2026-11-17T09:23:22.164Z","level":"info","msg":"order received","request_id":"r-4d296","items":2}
+{"ts":"2026-11-17T09:23:22.217Z","level":"info","msg":"order stored","request_id":"r-4d296"}
+{"ts":"2026-11-17T09:23:26.634Z","level":"info","msg":"order received","request_id":"r-4d2bb","items":6}
+{"ts":"2026-11-17T09:23:26.765Z","level":"info","msg":"order stored","request_id":"r-4d2bb"}
+{"ts":"2026-11-17T09:23:30.720Z","level":"info","msg":"order received","request_id":"r-4d2e0","items":1}
+{"ts":"2026-11-17T09:23:30.817Z","level":"info","msg":"order stored","request_id":"r-4d2e0"}
+{"ts":"2026-11-17T09:23:57.719Z","level":"info","msg":"order received","request_id":"r-4d3e3","items":2}
+{"ts":"2026-11-17T09:23:57.826Z","level":"info","msg":"order stored","request_id":"r-4d3e3"}
+{"ts":"2026-11-17T09:24:06.550Z","level":"info","msg":"order received","request_id":"r-4d42d","items":6}
+{"ts":"2026-11-17T09:24:06.679Z","level":"info","msg":"order stored","request_id":"r-4d42d"}
+{"ts":"2026-11-17T09:24:08.808Z","level":"info","msg":"order received","request_id":"r-4d452","items":1}
+{"ts":"2026-11-17T09:24:08.952Z","level":"info","msg":"order stored","request_id":"r-4d452"}
+{"ts":"2026-11-17T09:24:12.965Z","level":"info","msg":"order received","request_id":"r-4d477","items":2}
+{"ts":"2026-11-17T09:24:13.036Z","level":"info","msg":"order stored","request_id":"r-4d477"}
+{"ts":"2026-11-17T09:24:29.751Z","level":"info","msg":"order received","request_id":"r-4d50b","items":4}
+{"ts":"2026-11-17T09:24:29.816Z","level":"info","msg":"order stored","request_id":"r-4d50b"}
+{"ts":"2026-11-17T09:24:49.099Z","level":"info","msg":"order received","request_id":"r-4d5c4","items":1}
+{"ts":"2026-11-17T09:24:49.228Z","level":"info","msg":"order stored","request_id":"r-4d5c4"}
+{"ts":"2026-11-17T09:24:56.090Z","level":"info","msg":"order received","request_id":"r-4d60e","items":6}
+{"ts":"2026-11-17T09:24:56.176Z","level":"info","msg":"order stored","request_id":"r-4d60e"}
+{"ts":"2026-11-17T09:25:00.329Z","level":"info","msg":"order received","request_id":"r-4d633","items":6}
+{"ts":"2026-11-17T09:25:00.403Z","level":"info","msg":"order stored","request_id":"r-4d633"}
+{"ts":"2026-11-17T09:25:13.101Z","level":"info","msg":"order received","request_id":"r-4d6a2","items":3}
+{"ts":"2026-11-17T09:25:13.147Z","level":"info","msg":"order stored","request_id":"r-4d6a2"}
+{"ts":"2026-11-17T09:25:18.267Z","level":"info","msg":"order received","request_id":"r-4d6c7","items":5}
+{"ts":"2026-11-17T09:25:18.353Z","level":"info","msg":"order stored","request_id":"r-4d6c7"}
+{"ts":"2026-11-17T09:25:22.010Z","level":"info","msg":"order received","request_id":"r-4d6ec","items":6}
+{"ts":"2026-11-17T09:25:22.118Z","level":"info","msg":"order stored","request_id":"r-4d6ec"}
+{"ts":"2026-11-17T09:25:26.837Z","level":"info","msg":"order received","request_id":"r-4d711","items":2}
+{"ts":"2026-11-17T09:25:26.894Z","level":"info","msg":"order stored","request_id":"r-4d711"}
+{"ts":"2026-11-17T09:25:29.596Z","level":"info","msg":"order received","request_id":"r-4d736","items":4}
+{"ts":"2026-11-17T09:25:29.729Z","level":"info","msg":"order stored","request_id":"r-4d736"}
+{"ts":"2026-11-17T09:25:53.600Z","level":"info","msg":"order received","request_id":"r-4d814","items":2}
+{"ts":"2026-11-17T09:25:53.658Z","level":"info","msg":"order stored","request_id":"r-4d814"}
+{"ts":"2026-11-17T09:26:00.613Z","level":"info","msg":"order received","request_id":"r-4d85e","items":4}
+{"ts":"2026-11-17T09:26:00.776Z","level":"info","msg":"order stored","request_id":"r-4d85e"}
+{"ts":"2026-11-17T09:26:09.855Z","level":"info","msg":"order received","request_id":"r-4d8a8","items":5}
+{"ts":"2026-11-17T09:26:09.909Z","level":"info","msg":"order stored","request_id":"r-4d8a8"}
+{"ts":"2026-11-17T09:26:13.975Z","level":"info","msg":"order received","request_id":"r-4d8cd","items":6}
+{"ts":"2026-11-17T09:26:14.076Z","level":"info","msg":"order stored","request_id":"r-4d8cd"}
+{"ts":"2026-11-17T09:26:16.230Z","level":"info","msg":"order received","request_id":"r-4d8f2","items":1}
+{"ts":"2026-11-17T09:26:16.365Z","level":"info","msg":"order stored","request_id":"r-4d8f2"}
+{"ts":"2026-11-17T09:26:21.331Z","level":"info","msg":"order received","request_id":"r-4d917","items":2}
+{"ts":"2026-11-17T09:26:21.505Z","level":"info","msg":"order stored","request_id":"r-4d917"}
+{"ts":"2026-11-17T09:26:30.259Z","level":"info","msg":"order received","request_id":"r-4d961","items":5}
+{"ts":"2026-11-17T09:26:30.333Z","level":"info","msg":"order stored","request_id":"r-4d961"}
+{"ts":"2026-11-17T09:26:32.458Z","level":"info","msg":"order received","request_id":"r-4d986","items":4}
+{"ts":"2026-11-17T09:26:32.526Z","level":"info","msg":"order stored","request_id":"r-4d986"}
+{"ts":"2026-11-17T09:26:41.669Z","level":"info","msg":"order received","request_id":"r-4d9d0","items":1}
+{"ts":"2026-11-17T09:26:41.711Z","level":"info","msg":"order stored","request_id":"r-4d9d0"}
+{"ts":"2026-11-17T09:26:46.639Z","level":"info","msg":"order received","request_id":"r-4d9f5","items":6}
+{"ts":"2026-11-17T09:26:46.707Z","level":"info","msg":"order stored","request_id":"r-4d9f5"}
+{"ts":"2026-11-17T09:27:05.377Z","level":"info","msg":"order received","request_id":"r-4daae","items":1}
+{"ts":"2026-11-17T09:27:05.551Z","level":"info","msg":"order stored","request_id":"r-4daae"}
+{"ts":"2026-11-17T09:27:13.095Z","level":"info","msg":"order received","request_id":"r-4daf8","items":6}
+{"ts":"2026-11-17T09:27:13.182Z","level":"info","msg":"order stored","request_id":"r-4daf8"}
+{"ts":"2026-11-17T09:27:21.256Z","level":"info","msg":"order received","request_id":"r-4db42","items":6}
+{"ts":"2026-11-17T09:27:21.355Z","level":"info","msg":"order stored","request_id":"r-4db42"}
+{"ts":"2026-11-17T09:27:58.014Z","level":"info","msg":"order received","request_id":"r-4dc8f","items":5}
+{"ts":"2026-11-17T09:27:58.125Z","level":"info","msg":"order stored","request_id":"r-4dc8f"}
+{"ts":"2026-11-17T09:28:21.196Z","level":"info","msg":"order received","request_id":"r-4dd6d","items":5}
+{"ts":"2026-11-17T09:28:21.360Z","level":"info","msg":"order stored","request_id":"r-4dd6d"}
+{"ts":"2026-11-17T09:28:36.609Z","level":"info","msg":"order received","request_id":"r-4de01","items":4}
+{"ts":"2026-11-17T09:28:36.760Z","level":"info","msg":"order stored","request_id":"r-4de01"}
+{"ts":"2026-11-17T09:28:41.197Z","level":"info","msg":"order received","request_id":"r-4de26","items":3}
+{"ts":"2026-11-17T09:28:41.274Z","level":"info","msg":"order stored","request_id":"r-4de26"}
+{"ts":"2026-11-17T09:28:44.857Z","level":"info","msg":"order received","request_id":"r-4de4b","items":3}
+{"ts":"2026-11-17T09:28:45.001Z","level":"info","msg":"order stored","request_id":"r-4de4b"}
+{"ts":"2026-11-17T09:28:50.035Z","level":"info","msg":"order received","request_id":"r-4de70","items":1}
+{"ts":"2026-11-17T09:28:50.147Z","level":"info","msg":"order stored","request_id":"r-4de70"}
+{"ts":"2026-11-17T09:28:57.630Z","level":"info","msg":"order received","request_id":"r-4deba","items":2}
+{"ts":"2026-11-17T09:28:57.680Z","level":"info","msg":"order stored","request_id":"r-4deba"}
+{"ts":"2026-11-17T09:29:01.795Z","level":"info","msg":"order received","request_id":"r-4dedf","items":5}
+{"ts":"2026-11-17T09:29:01.937Z","level":"info","msg":"order stored","request_id":"r-4dedf"}
+{"ts":"2026-11-17T09:29:08.741Z","level":"info","msg":"order received","request_id":"r-4df29","items":2}
+{"ts":"2026-11-17T09:29:08.911Z","level":"info","msg":"order stored","request_id":"r-4df29"}
+{"ts":"2026-11-17T09:29:14.178Z","level":"info","msg":"order received","request_id":"r-4df4e","items":4}
+{"ts":"2026-11-17T09:29:14.223Z","level":"info","msg":"order stored","request_id":"r-4df4e"}
+{"ts":"2026-11-17T09:29:24.900Z","level":"info","msg":"order received","request_id":"r-4dfbd","items":1}
+{"ts":"2026-11-17T09:29:24.950Z","level":"info","msg":"order stored","request_id":"r-4dfbd"}
+{"ts":"2026-11-17T09:29:28.678Z","level":"info","msg":"order received","request_id":"r-4dfe2","items":2}
+{"ts":"2026-11-17T09:29:28.850Z","level":"info","msg":"order stored","request_id":"r-4dfe2"}
+{"ts":"2026-11-17T09:29:52.273Z","level":"info","msg":"order received","request_id":"r-4e0c0","items":2}
+{"ts":"2026-11-17T09:29:52.331Z","level":"info","msg":"order stored","request_id":"r-4e0c0"}
+{"ts":"2026-11-17T09:30:14.439Z","level":"info","msg":"order received","request_id":"r-4e179","items":6}
+{"ts":"2026-11-17T09:30:14.441Z","level":"warn","msg":"stock cache miss, reading from database","request_id":"r-4e179"}
+{"ts":"2026-11-17T09:30:14.602Z","level":"info","msg":"order stored","request_id":"r-4e179"}
+{"ts":"2026-11-17T09:30:25.570Z","level":"info","msg":"order received","request_id":"r-4e1e8","items":5}
+{"ts":"2026-11-17T09:30:25.667Z","level":"info","msg":"order stored","request_id":"r-4e1e8"}
+{"ts":"2026-11-17T09:30:28.096Z","level":"info","msg":"order received","request_id":"r-4e20d","items":1}
+{"ts":"2026-11-17T09:30:28.148Z","level":"info","msg":"order stored","request_id":"r-4e20d"}
+{"ts":"2026-11-17T09:30:40.110Z","level":"info","msg":"order received","request_id":"r-4e27c","items":6}
+{"ts":"2026-11-17T09:30:40.162Z","level":"info","msg":"order stored","request_id":"r-4e27c"}
+{"ts":"2026-11-17T09:30:57.130Z","level":"info","msg":"order received","request_id":"r-4e310","items":1}
+{"ts":"2026-11-17T09:30:57.132Z","level":"warn","msg":"stock cache miss, reading from database","request_id":"r-4e310"}
+{"ts":"2026-11-17T09:30:57.293Z","level":"info","msg":"order stored","request_id":"r-4e310"}
+{"ts":"2026-11-17T09:31:10.544Z","level":"info","msg":"order received","request_id":"r-4e37f","items":6}
+{"ts":"2026-11-17T09:31:10.631Z","level":"info","msg":"order stored","request_id":"r-4e37f"}
+{"ts":"2026-11-17T09:31:34.907Z","level":"info","msg":"order received","request_id":"r-4e45d","items":2}
+{"ts":"2026-11-17T09:31:35.026Z","level":"info","msg":"order stored","request_id":"r-4e45d"}
+{"ts":"2026-11-17T09:31:50.188Z","level":"info","msg":"order received","request_id":"r-4e4f1","items":2}
+{"ts":"2026-11-17T09:31:50.360Z","level":"info","msg":"order stored","request_id":"r-4e4f1"}
+{"ts":"2026-11-17T09:31:58.413Z","level":"info","msg":"order received","request_id":"r-4e53b","items":3}
+{"ts":"2026-11-17T09:31:58.504Z","level":"info","msg":"order stored","request_id":"r-4e53b"}
+{"ts":"2026-11-17T09:32:00.214Z","level":"info","msg":"order received","request_id":"r-4e560","items":5}
+{"ts":"2026-11-17T09:32:00.260Z","level":"info","msg":"order stored","request_id":"r-4e560"}
+{"ts":"2026-11-17T09:32:14.306Z","level":"info","msg":"order received","request_id":"r-4e5cf","items":5}
+{"ts":"2026-11-17T09:32:14.468Z","level":"info","msg":"order stored","request_id":"r-4e5cf"}
+{"ts":"2026-11-17T09:32:21.363Z","level":"info","msg":"order received","request_id":"r-4e619","items":3}
+{"ts":"2026-11-17T09:32:21.423Z","level":"info","msg":"order stored","request_id":"r-4e619"}
+{"ts":"2026-11-17T09:32:42.578Z","level":"info","msg":"order received","request_id":"r-4e6d2","items":4}
+{"ts":"2026-11-17T09:32:42.670Z","level":"info","msg":"order stored","request_id":"r-4e6d2"}
+{"ts":"2026-11-17T09:32:50.199Z","level":"info","msg":"order received","request_id":"r-4e71c","items":3}
+{"ts":"2026-11-17T09:32:50.305Z","level":"info","msg":"order stored","request_id":"r-4e71c"}
+{"ts":"2026-11-17T09:32:52.570Z","level":"info","msg":"order received","request_id":"r-4e741","items":5}
+{"ts":"2026-11-17T09:32:52.629Z","level":"info","msg":"order stored","request_id":"r-4e741"}
+{"ts":"2026-11-17T09:33:01.843Z","level":"info","msg":"order received","request_id":"r-4e78b","items":4}
+{"ts":"2026-11-17T09:33:01.951Z","level":"info","msg":"order stored","request_id":"r-4e78b"}
+{"ts":"2026-11-17T09:33:04.345Z","level":"info","msg":"order received","request_id":"r-4e7b0","items":1}
+{"ts":"2026-11-17T09:33:04.434Z","level":"info","msg":"order stored","request_id":"r-4e7b0"}
+{"ts":"2026-11-17T09:33:08.534Z","level":"info","msg":"order received","request_id":"r-4e7d5","items":2}
+{"ts":"2026-11-17T09:33:08.644Z","level":"info","msg":"order stored","request_id":"r-4e7d5"}
+{"ts":"2026-11-17T09:33:16.303Z","level":"info","msg":"order received","request_id":"r-4e81f","items":1}
+{"ts":"2026-11-17T09:33:16.396Z","level":"info","msg":"order stored","request_id":"r-4e81f"}
+{"ts":"2026-11-17T09:33:37.733Z","level":"info","msg":"order received","request_id":"r-4e8d8","items":2}
+{"ts":"2026-11-17T09:33:37.909Z","level":"info","msg":"order stored","request_id":"r-4e8d8"}
+{"ts":"2026-11-17T09:33:45.215Z","level":"info","msg":"order received","request_id":"r-4e922","items":6}
+{"ts":"2026-11-17T09:33:45.396Z","level":"info","msg":"order stored","request_id":"r-4e922"}
+{"ts":"2026-11-17T09:33:54.047Z","level":"info","msg":"order received","request_id":"r-4e96c","items":1}
+{"ts":"2026-11-17T09:33:54.193Z","level":"info","msg":"order stored","request_id":"r-4e96c"}
+{"ts":"2026-11-17T09:34:00.074Z","level":"info","msg":"order received","request_id":"r-4e9b6","items":3}
+{"ts":"2026-11-17T09:34:00.148Z","level":"info","msg":"order stored","request_id":"r-4e9b6"}
+{"ts":"2026-11-17T09:34:04.308Z","level":"info","msg":"order received","request_id":"r-4e9db","items":2}
+{"ts":"2026-11-17T09:34:04.368Z","level":"info","msg":"order stored","request_id":"r-4e9db"}
+{"ts":"2026-11-17T09:34:18.329Z","level":"info","msg":"order received","request_id":"r-4ea4a","items":3}
+{"ts":"2026-11-17T09:34:18.450Z","level":"info","msg":"order stored","request_id":"r-4ea4a"}
+{"ts":"2026-11-17T09:34:21.769Z","level":"info","msg":"order received","request_id":"r-4ea6f","items":6}
+{"ts":"2026-11-17T09:34:21.890Z","level":"info","msg":"order stored","request_id":"r-4ea6f"}
+{"ts":"2026-11-17T09:34:34.140Z","level":"info","msg":"order received","request_id":"r-4eade","items":1}
+{"ts":"2026-11-17T09:34:34.190Z","level":"info","msg":"order stored","request_id":"r-4eade"}
+{"ts":"2026-11-17T09:34:36.092Z","level":"info","msg":"order received","request_id":"r-4eb03","items":6}
+{"ts":"2026-11-17T09:34:36.152Z","level":"info","msg":"order stored","request_id":"r-4eb03"}
+{"ts":"2026-11-17T09:34:44.243Z","level":"info","msg":"order received","request_id":"r-4eb4d","items":1}
+{"ts":"2026-11-17T09:34:44.286Z","level":"info","msg":"order stored","request_id":"r-4eb4d"}
+{"ts":"2026-11-17T09:34:54.598Z","level":"info","msg":"order received","request_id":"r-4eb97","items":4}
+{"ts":"2026-11-17T09:34:54.649Z","level":"info","msg":"order stored","request_id":"r-4eb97"}
+{"ts":"2026-11-17T09:34:56.626Z","level":"info","msg":"order received","request_id":"r-4ebbc","items":5}
+{"ts":"2026-11-17T09:34:56.628Z","level":"warn","msg":"stock cache miss, reading from database","request_id":"r-4ebbc"}
+{"ts":"2026-11-17T09:34:56.758Z","level":"info","msg":"order stored","request_id":"r-4ebbc"}
+{"ts":"2026-11-17T09:35:02.397Z","level":"info","msg":"order received","request_id":"r-4ebe1","items":6}
+{"ts":"2026-11-17T09:35:02.574Z","level":"info","msg":"order stored","request_id":"r-4ebe1"}
+{"ts":"2026-11-17T09:35:16.367Z","level":"info","msg":"order received","request_id":"r-4ec75","items":2}
+{"ts":"2026-11-17T09:35:16.443Z","level":"info","msg":"order stored","request_id":"r-4ec75"}
+{"ts":"2026-11-17T09:35:21.221Z","level":"info","msg":"order received","request_id":"r-4ec9a","items":2}
+{"ts":"2026-11-17T09:35:21.296Z","level":"info","msg":"order stored","request_id":"r-4ec9a"}
+{"ts":"2026-11-17T09:35:57.443Z","level":"info","msg":"order received","request_id":"r-4ede7","items":2}
+{"ts":"2026-11-17T09:35:57.589Z","level":"info","msg":"order stored","request_id":"r-4ede7"}
+{"ts":"2026-11-17T09:36:01.293Z","level":"info","msg":"order received","request_id":"r-4ee0c","items":5}
+{"ts":"2026-11-17T09:36:01.393Z","level":"info","msg":"order stored","request_id":"r-4ee0c"}
+{"ts":"2026-11-17T09:36:22.254Z","level":"info","msg":"order received","request_id":"r-4eec5","items":2}
+{"ts":"2026-11-17T09:36:22.375Z","level":"info","msg":"order stored","request_id":"r-4eec5"}
+{"ts":"2026-11-17T09:36:28.216Z","level":"info","msg":"order received","request_id":"r-4ef0f","items":6}
+{"ts":"2026-11-17T09:36:28.313Z","level":"info","msg":"order stored","request_id":"r-4ef0f"}
+{"ts":"2026-11-17T09:36:34.810Z","level":"info","msg":"order received","request_id":"r-4ef34","items":6}
+{"ts":"2026-11-17T09:36:34.927Z","level":"info","msg":"order stored","request_id":"r-4ef34"}
+{"ts":"2026-11-17T09:36:38.589Z","level":"info","msg":"order received","request_id":"r-4ef59","items":6}
+{"ts":"2026-11-17T09:36:38.647Z","level":"info","msg":"order stored","request_id":"r-4ef59"}
+{"ts":"2026-11-17T09:36:57.433Z","level":"info","msg":"order received","request_id":"r-4f012","items":2}
+{"ts":"2026-11-17T09:36:57.522Z","level":"info","msg":"order stored","request_id":"r-4f012"}
+{"ts":"2026-11-17T09:37:04.786Z","level":"info","msg":"order received","request_id":"r-4f05c","items":3}
+{"ts":"2026-11-17T09:37:04.941Z","level":"info","msg":"order stored","request_id":"r-4f05c"}
+{"ts":"2026-11-17T09:37:18.647Z","level":"info","msg":"order received","request_id":"r-4f0cb","items":6}
+{"ts":"2026-11-17T09:37:18.789Z","level":"info","msg":"order stored","request_id":"r-4f0cb"}
+{"ts":"2026-11-17T09:37:21.089Z","level":"info","msg":"order received","request_id":"r-4f0f0","items":1}
+{"ts":"2026-11-17T09:37:21.175Z","level":"info","msg":"order stored","request_id":"r-4f0f0"}
+{"ts":"2026-11-17T09:37:37.660Z","level":"info","msg":"order received","request_id":"r-4f184","items":1}
+{"ts":"2026-11-17T09:37:37.829Z","level":"info","msg":"order stored","request_id":"r-4f184"}
+{"ts":"2026-11-17T09:37:57.638Z","level":"info","msg":"order received","request_id":"r-4f23d","items":1}
+{"ts":"2026-11-17T09:37:57.640Z","level":"warn","msg":"stock cache miss, reading from database","request_id":"r-4f23d"}
+{"ts":"2026-11-17T09:37:57.770Z","level":"info","msg":"order stored","request_id":"r-4f23d"}
+{"ts":"2026-11-17T09:38:18.449Z","level":"info","msg":"order received","request_id":"r-4f2f6","items":6}
+{"ts":"2026-11-17T09:38:18.546Z","level":"info","msg":"order stored","request_id":"r-4f2f6"}
+{"ts":"2026-11-17T09:38:44.460Z","level":"info","msg":"order received","request_id":"r-4f3f9","items":1}
+{"ts":"2026-11-17T09:38:44.501Z","level":"info","msg":"order stored","request_id":"r-4f3f9"}
+{"ts":"2026-11-17T09:39:12.416Z","level":"info","msg":"order received","request_id":"r-4f4fc","items":3}
+{"ts":"2026-11-17T09:39:12.519Z","level":"info","msg":"order stored","request_id":"r-4f4fc"}
+{"ts":"2026-11-17T09:39:18.668Z","level":"info","msg":"order received","request_id":"r-4f521","items":1}
+{"ts":"2026-11-17T09:39:18.835Z","level":"info","msg":"order stored","request_id":"r-4f521"}
+{"ts":"2026-11-17T09:39:21.921Z","level":"info","msg":"order received","request_id":"r-4f546","items":1}
+{"ts":"2026-11-17T09:39:22.011Z","level":"info","msg":"order stored","request_id":"r-4f546"}
+{"ts":"2026-11-17T09:39:25.280Z","level":"info","msg":"order received","request_id":"r-4f56b","items":3}
+{"ts":"2026-11-17T09:39:25.394Z","level":"info","msg":"order stored","request_id":"r-4f56b"}
+{"ts":"2026-11-17T09:39:41.947Z","level":"info","msg":"order received","request_id":"r-4f5ff","items":5}
+{"ts":"2026-11-17T09:39:42.076Z","level":"info","msg":"order stored","request_id":"r-4f5ff"}
+{"ts":"2026-11-17T09:39:44.845Z","level":"info","msg":"order received","request_id":"r-4f624","items":3}
+{"ts":"2026-11-17T09:39:44.949Z","level":"info","msg":"order stored","request_id":"r-4f624"}
+{"ts":"2026-11-17T09:39:54.445Z","level":"info","msg":"order received","request_id":"r-4f66e","items":2}
+{"ts":"2026-11-17T09:39:54.589Z","level":"info","msg":"order stored","request_id":"r-4f66e"}
+{"ts":"2026-11-17T09:39:58.421Z","level":"info","msg":"order received","request_id":"r-4f693","items":1}
+{"ts":"2026-11-17T09:39:58.542Z","level":"info","msg":"order stored","request_id":"r-4f693"}
+{"ts":"2026-11-17T09:40:05.021Z","level":"info","msg":"order received","request_id":"r-4f6dd","items":4}
+{"ts":"2026-11-17T09:40:05.068Z","level":"info","msg":"order stored","request_id":"r-4f6dd"}
+{"ts":"2026-11-17T09:40:17.653Z","level":"info","msg":"order received","request_id":"r-4f74c","items":3}
+{"ts":"2026-11-17T09:40:17.722Z","level":"info","msg":"order stored","request_id":"r-4f74c"}
+{"ts":"2026-11-17T09:40:38.517Z","level":"info","msg":"order received","request_id":"r-4f805","items":3}
+{"ts":"2026-11-17T09:40:38.560Z","level":"info","msg":"order stored","request_id":"r-4f805"}
+{"ts":"2026-11-17T09:40:42.441Z","level":"info","msg":"order received","request_id":"r-4f82a","items":4}
+{"ts":"2026-11-17T09:40:42.497Z","level":"info","msg":"order stored","request_id":"r-4f82a"}
+{"ts":"2026-11-17T09:40:48.838Z","level":"info","msg":"order received","request_id":"r-4f874","items":3}
+{"ts":"2026-11-17T09:40:48.907Z","level":"info","msg":"order stored","request_id":"r-4f874"}
+{"ts":"2026-11-17T09:40:57.661Z","level":"info","msg":"order received","request_id":"r-4f8be","items":3}
+{"ts":"2026-11-17T09:40:57.727Z","level":"info","msg":"order stored","request_id":"r-4f8be"}
+{"ts":"2026-11-17T09:41:02.938Z","level":"info","msg":"order received","request_id":"r-4f8e3","items":3}
+{"ts":"2026-11-17T09:41:03.032Z","level":"info","msg":"order stored","request_id":"r-4f8e3"}
+{"ts":"2026-11-17T09:41:17.851Z","level":"info","msg":"order received","request_id":"r-4f977","items":3}
+{"ts":"2026-11-17T09:41:21.968Z","level":"info","msg":"order received","request_id":"r-4f99c","items":2}
+{"ts":"2026-11-17T09:41:22.019Z","level":"info","msg":"order stored","request_id":"r-4f99c"}
+{"ts":"2026-11-17T09:41:22.867Z","level":"warn","msg":"payment failed, trying again","request_id":"r-4f977","attempt":1}
+{"ts":"2026-11-17T09:41:27.897Z","level":"error","msg":"payment failed","request_id":"r-4f977","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:41:37.335Z","level":"info","msg":"order received","request_id":"r-4fa30","items":1}
+{"ts":"2026-11-17T09:41:41.408Z","level":"info","msg":"order received","request_id":"r-4fa55","items":3}
+{"ts":"2026-11-17T09:41:42.351Z","level":"warn","msg":"payment failed, trying again","request_id":"r-4fa30","attempt":1}
+{"ts":"2026-11-17T09:41:46.071Z","level":"info","msg":"order received","request_id":"r-4fa7a","items":3}
+{"ts":"2026-11-17T09:41:46.424Z","level":"warn","msg":"payment failed, trying again","request_id":"r-4fa55","attempt":1}
+{"ts":"2026-11-17T09:41:47.381Z","level":"error","msg":"payment failed","request_id":"r-4fa30","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:41:51.087Z","level":"warn","msg":"payment failed, trying again","request_id":"r-4fa7a","attempt":1}
+{"ts":"2026-11-17T09:41:51.454Z","level":"error","msg":"payment failed","request_id":"r-4fa55","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:41:56.085Z","level":"info","msg":"order received","request_id":"r-4fae9","items":6}
+{"ts":"2026-11-17T09:41:56.117Z","level":"error","msg":"payment failed","request_id":"r-4fa7a","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:42:01.101Z","level":"warn","msg":"payment failed, trying again","request_id":"r-4fae9","attempt":1}
+{"ts":"2026-11-17T09:42:06.131Z","level":"error","msg":"payment failed","request_id":"r-4fae9","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:42:12.940Z","level":"info","msg":"order received","request_id":"r-4fb7d","items":1}
+{"ts":"2026-11-17T09:42:12.996Z","level":"info","msg":"order stored","request_id":"r-4fb7d"}
+{"ts":"2026-11-17T09:42:21.500Z","level":"info","msg":"order received","request_id":"r-4fbc7","items":2}
+{"ts":"2026-11-17T09:42:25.024Z","level":"info","msg":"order received","request_id":"r-4fbec","items":6}
+{"ts":"2026-11-17T09:42:26.516Z","level":"warn","msg":"payment failed, trying again","request_id":"r-4fbc7","attempt":1}
+{"ts":"2026-11-17T09:42:30.040Z","level":"warn","msg":"payment failed, trying again","request_id":"r-4fbec","attempt":1}
+{"ts":"2026-11-17T09:42:31.546Z","level":"error","msg":"payment failed","request_id":"r-4fbc7","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:42:32.755Z","level":"info","msg":"order received","request_id":"r-4fc36","items":5}
+{"ts":"2026-11-17T09:42:35.070Z","level":"error","msg":"payment failed","request_id":"r-4fbec","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:42:36.623Z","level":"info","msg":"order received","request_id":"r-4fc5b","items":5}
+{"ts":"2026-11-17T09:42:37.771Z","level":"warn","msg":"payment failed, trying again","request_id":"r-4fc36","attempt":1}
+{"ts":"2026-11-17T09:42:41.639Z","level":"warn","msg":"payment failed, trying again","request_id":"r-4fc5b","attempt":1}
+{"ts":"2026-11-17T09:42:42.801Z","level":"error","msg":"payment failed","request_id":"r-4fc36","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:42:46.239Z","level":"info","msg":"order received","request_id":"r-4fca5","items":4}
+{"ts":"2026-11-17T09:42:46.669Z","level":"error","msg":"payment failed","request_id":"r-4fc5b","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:42:51.255Z","level":"warn","msg":"payment failed, trying again","request_id":"r-4fca5","attempt":1}
+{"ts":"2026-11-17T09:42:56.285Z","level":"error","msg":"payment failed","request_id":"r-4fca5","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:42:57.238Z","level":"info","msg":"order received","request_id":"r-4fd14","items":4}
+{"ts":"2026-11-17T09:43:02.254Z","level":"warn","msg":"payment failed, trying again","request_id":"r-4fd14","attempt":1}
+{"ts":"2026-11-17T09:43:07.284Z","level":"error","msg":"payment failed","request_id":"r-4fd14","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:43:30.130Z","level":"info","msg":"order received","request_id":"r-4fe3c","items":5}
+{"ts":"2026-11-17T09:43:33.128Z","level":"info","msg":"order received","request_id":"r-4fe61","items":1}
+{"ts":"2026-11-17T09:43:33.130Z","level":"warn","msg":"stock cache miss, reading from database","request_id":"r-4fe61"}
+{"ts":"2026-11-17T09:43:35.146Z","level":"warn","msg":"payment failed, trying again","request_id":"r-4fe3c","attempt":1}
+{"ts":"2026-11-17T09:43:38.144Z","level":"warn","msg":"payment failed, trying again","request_id":"r-4fe61","attempt":1}
+{"ts":"2026-11-17T09:43:40.176Z","level":"error","msg":"payment failed","request_id":"r-4fe3c","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:43:43.174Z","level":"error","msg":"payment failed","request_id":"r-4fe61","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:43:57.338Z","level":"info","msg":"order received","request_id":"r-4ff3f","items":2}
+{"ts":"2026-11-17T09:44:02.354Z","level":"warn","msg":"payment failed, trying again","request_id":"r-4ff3f","attempt":1}
+{"ts":"2026-11-17T09:44:04.307Z","level":"info","msg":"order received","request_id":"r-4ff89","items":6}
+{"ts":"2026-11-17T09:44:07.384Z","level":"error","msg":"payment failed","request_id":"r-4ff3f","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:44:09.323Z","level":"warn","msg":"payment failed, trying again","request_id":"r-4ff89","attempt":1}
+{"ts":"2026-11-17T09:44:13.107Z","level":"info","msg":"order received","request_id":"r-4ffd3","items":4}
+{"ts":"2026-11-17T09:44:14.353Z","level":"error","msg":"payment failed","request_id":"r-4ff89","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:44:18.123Z","level":"warn","msg":"payment failed, trying again","request_id":"r-4ffd3","attempt":1}
+{"ts":"2026-11-17T09:44:18.268Z","level":"info","msg":"order received","request_id":"r-4fff8","items":4}
+{"ts":"2026-11-17T09:44:18.416Z","level":"info","msg":"order stored","request_id":"r-4fff8"}
+{"ts":"2026-11-17T09:44:23.153Z","level":"error","msg":"payment failed","request_id":"r-4ffd3","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:44:29.903Z","level":"info","msg":"order received","request_id":"r-50067","items":3}
+{"ts":"2026-11-17T09:44:34.919Z","level":"warn","msg":"payment failed, trying again","request_id":"r-50067","attempt":1}
+{"ts":"2026-11-17T09:44:39.949Z","level":"error","msg":"payment failed","request_id":"r-50067","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:44:44.449Z","level":"info","msg":"order received","request_id":"r-500fb","items":3}
+{"ts":"2026-11-17T09:44:44.630Z","level":"info","msg":"order stored","request_id":"r-500fb"}
+{"ts":"2026-11-17T09:44:48.055Z","level":"info","msg":"order received","request_id":"r-50120","items":6}
+{"ts":"2026-11-17T09:44:53.071Z","level":"warn","msg":"payment failed, trying again","request_id":"r-50120","attempt":1}
+{"ts":"2026-11-17T09:44:57.825Z","level":"info","msg":"order received","request_id":"r-5016a","items":1}
+{"ts":"2026-11-17T09:44:57.879Z","level":"info","msg":"order stored","request_id":"r-5016a"}
+{"ts":"2026-11-17T09:44:58.101Z","level":"error","msg":"payment failed","request_id":"r-50120","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:45:05.324Z","level":"info","msg":"order received","request_id":"r-501b4","items":3}
+{"ts":"2026-11-17T09:45:09.985Z","level":"info","msg":"order received","request_id":"r-501d9","items":1}
+{"ts":"2026-11-17T09:45:10.340Z","level":"warn","msg":"payment failed, trying again","request_id":"r-501b4","attempt":1}
+{"ts":"2026-11-17T09:45:12.307Z","level":"info","msg":"order received","request_id":"r-501fe","items":3}
+{"ts":"2026-11-17T09:45:15.001Z","level":"warn","msg":"payment failed, trying again","request_id":"r-501d9","attempt":1}
+{"ts":"2026-11-17T09:45:15.370Z","level":"error","msg":"payment failed","request_id":"r-501b4","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:45:17.323Z","level":"warn","msg":"payment failed, trying again","request_id":"r-501fe","attempt":1}
+{"ts":"2026-11-17T09:45:20.031Z","level":"error","msg":"payment failed","request_id":"r-501d9","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:45:22.353Z","level":"error","msg":"payment failed","request_id":"r-501fe","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:45:24.820Z","level":"info","msg":"order received","request_id":"r-5026d","items":1}
+{"ts":"2026-11-17T09:45:29.836Z","level":"warn","msg":"payment failed, trying again","request_id":"r-5026d","attempt":1}
+{"ts":"2026-11-17T09:45:34.866Z","level":"error","msg":"payment failed","request_id":"r-5026d","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:45:46.200Z","level":"info","msg":"order received","request_id":"r-50326","items":5}
+{"ts":"2026-11-17T09:45:48.147Z","level":"info","msg":"order received","request_id":"r-5034b","items":1}
+{"ts":"2026-11-17T09:45:51.216Z","level":"warn","msg":"payment failed, trying again","request_id":"r-50326","attempt":1}
+{"ts":"2026-11-17T09:45:52.777Z","level":"info","msg":"order received","request_id":"r-50370","items":5}
+{"ts":"2026-11-17T09:45:53.163Z","level":"warn","msg":"payment failed, trying again","request_id":"r-5034b","attempt":1}
+{"ts":"2026-11-17T09:45:56.246Z","level":"error","msg":"payment failed","request_id":"r-50326","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:45:57.793Z","level":"warn","msg":"payment failed, trying again","request_id":"r-50370","attempt":1}
+{"ts":"2026-11-17T09:45:58.193Z","level":"error","msg":"payment failed","request_id":"r-5034b","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:46:02.823Z","level":"error","msg":"payment failed","request_id":"r-50370","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:46:04.438Z","level":"info","msg":"order received","request_id":"r-503df","items":2}
+{"ts":"2026-11-17T09:46:04.524Z","level":"info","msg":"order stored","request_id":"r-503df"}
+{"ts":"2026-11-17T09:46:08.280Z","level":"info","msg":"order received","request_id":"r-50404","items":1}
+{"ts":"2026-11-17T09:46:13.296Z","level":"warn","msg":"payment failed, trying again","request_id":"r-50404","attempt":1}
+{"ts":"2026-11-17T09:46:13.946Z","level":"info","msg":"order received","request_id":"r-50429","items":4}
+{"ts":"2026-11-17T09:46:18.326Z","level":"error","msg":"payment failed","request_id":"r-50404","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:46:18.962Z","level":"warn","msg":"payment failed, trying again","request_id":"r-50429","attempt":1}
+{"ts":"2026-11-17T09:46:23.992Z","level":"error","msg":"payment failed","request_id":"r-50429","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:46:29.994Z","level":"info","msg":"order received","request_id":"r-504bd","items":2}
+{"ts":"2026-11-17T09:46:35.010Z","level":"warn","msg":"payment failed, trying again","request_id":"r-504bd","attempt":1}
+{"ts":"2026-11-17T09:46:40.040Z","level":"error","msg":"payment failed","request_id":"r-504bd","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:46:45.587Z","level":"info","msg":"order received","request_id":"r-50551","items":2}
+{"ts":"2026-11-17T09:46:45.589Z","level":"warn","msg":"stock cache miss, reading from database","request_id":"r-50551"}
+{"ts":"2026-11-17T09:46:49.638Z","level":"info","msg":"order received","request_id":"r-50576","items":1}
+{"ts":"2026-11-17T09:46:50.603Z","level":"warn","msg":"payment failed, trying again","request_id":"r-50551","attempt":1}
+{"ts":"2026-11-17T09:46:53.444Z","level":"info","msg":"order received","request_id":"r-5059b","items":5}
+{"ts":"2026-11-17T09:46:53.574Z","level":"info","msg":"order stored","request_id":"r-5059b"}
+{"ts":"2026-11-17T09:46:54.654Z","level":"warn","msg":"payment failed, trying again","request_id":"r-50576","attempt":1}
+{"ts":"2026-11-17T09:46:55.633Z","level":"error","msg":"payment failed","request_id":"r-50551","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:46:58.751Z","level":"info","msg":"order received","request_id":"r-505c0","items":1}
+{"ts":"2026-11-17T09:46:59.684Z","level":"error","msg":"payment failed","request_id":"r-50576","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:47:03.767Z","level":"warn","msg":"payment failed, trying again","request_id":"r-505c0","attempt":1}
+{"ts":"2026-11-17T09:47:08.797Z","level":"error","msg":"payment failed","request_id":"r-505c0","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:47:22.091Z","level":"info","msg":"order received","request_id":"r-5069e","items":3}
+{"ts":"2026-11-17T09:47:27.107Z","level":"warn","msg":"payment failed, trying again","request_id":"r-5069e","attempt":1}
+{"ts":"2026-11-17T09:47:32.137Z","level":"error","msg":"payment failed","request_id":"r-5069e","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:47:32.447Z","level":"info","msg":"order received","request_id":"r-5070d","items":1}
+{"ts":"2026-11-17T09:47:32.449Z","level":"warn","msg":"stock cache miss, reading from database","request_id":"r-5070d"}
+{"ts":"2026-11-17T09:47:36.097Z","level":"info","msg":"order received","request_id":"r-50732","items":3}
+{"ts":"2026-11-17T09:47:37.463Z","level":"warn","msg":"payment failed, trying again","request_id":"r-5070d","attempt":1}
+{"ts":"2026-11-17T09:47:41.113Z","level":"warn","msg":"payment failed, trying again","request_id":"r-50732","attempt":1}
+{"ts":"2026-11-17T09:47:42.493Z","level":"error","msg":"payment failed","request_id":"r-5070d","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:47:42.519Z","level":"info","msg":"order received","request_id":"r-50757","items":4}
+{"ts":"2026-11-17T09:47:45.038Z","level":"info","msg":"order received","request_id":"r-5077c","items":4}
+{"ts":"2026-11-17T09:47:45.203Z","level":"info","msg":"order stored","request_id":"r-5077c"}
+{"ts":"2026-11-17T09:47:46.143Z","level":"error","msg":"payment failed","request_id":"r-50732","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:47:47.535Z","level":"warn","msg":"payment failed, trying again","request_id":"r-50757","attempt":1}
+{"ts":"2026-11-17T09:47:49.926Z","level":"info","msg":"order received","request_id":"r-507a1","items":5}
+{"ts":"2026-11-17T09:47:49.928Z","level":"warn","msg":"stock cache miss, reading from database","request_id":"r-507a1"}
+{"ts":"2026-11-17T09:47:50.087Z","level":"info","msg":"order stored","request_id":"r-507a1"}
+{"ts":"2026-11-17T09:47:52.565Z","level":"error","msg":"payment failed","request_id":"r-50757","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:48:06.362Z","level":"info","msg":"order received","request_id":"r-50835","items":3}
+{"ts":"2026-11-17T09:48:10.055Z","level":"info","msg":"order received","request_id":"r-5085a","items":4}
+{"ts":"2026-11-17T09:48:10.195Z","level":"info","msg":"order stored","request_id":"r-5085a"}
+{"ts":"2026-11-17T09:48:11.378Z","level":"warn","msg":"payment failed, trying again","request_id":"r-50835","attempt":1}
+{"ts":"2026-11-17T09:48:13.615Z","level":"info","msg":"order received","request_id":"r-5087f","items":5}
+{"ts":"2026-11-17T09:48:16.408Z","level":"error","msg":"payment failed","request_id":"r-50835","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:48:17.161Z","level":"info","msg":"order received","request_id":"r-508a4","items":6}
+{"ts":"2026-11-17T09:48:17.163Z","level":"warn","msg":"stock cache miss, reading from database","request_id":"r-508a4"}
+{"ts":"2026-11-17T09:48:18.631Z","level":"warn","msg":"payment failed, trying again","request_id":"r-5087f","attempt":1}
+{"ts":"2026-11-17T09:48:22.177Z","level":"warn","msg":"payment failed, trying again","request_id":"r-508a4","attempt":1}
+{"ts":"2026-11-17T09:48:23.661Z","level":"error","msg":"payment failed","request_id":"r-5087f","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:48:27.207Z","level":"error","msg":"payment failed","request_id":"r-508a4","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:48:28.322Z","level":"info","msg":"order received","request_id":"r-50913","items":4}
+{"ts":"2026-11-17T09:48:33.338Z","level":"warn","msg":"payment failed, trying again","request_id":"r-50913","attempt":1}
+{"ts":"2026-11-17T09:48:38.368Z","level":"error","msg":"payment failed","request_id":"r-50913","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:48:41.720Z","level":"info","msg":"order received","request_id":"r-50982","items":3}
+{"ts":"2026-11-17T09:48:46.387Z","level":"info","msg":"order received","request_id":"r-509a7","items":3}
+{"ts":"2026-11-17T09:48:46.736Z","level":"warn","msg":"payment failed, trying again","request_id":"r-50982","attempt":1}
+{"ts":"2026-11-17T09:48:51.403Z","level":"warn","msg":"payment failed, trying again","request_id":"r-509a7","attempt":1}
+{"ts":"2026-11-17T09:48:51.766Z","level":"error","msg":"payment failed","request_id":"r-50982","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:48:56.433Z","level":"error","msg":"payment failed","request_id":"r-509a7","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:49:00.156Z","level":"info","msg":"order received","request_id":"r-50a3b","items":5}
+{"ts":"2026-11-17T09:49:05.172Z","level":"warn","msg":"payment failed, trying again","request_id":"r-50a3b","attempt":1}
+{"ts":"2026-11-17T09:49:10.202Z","level":"error","msg":"payment failed","request_id":"r-50a3b","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:49:42.411Z","level":"info","msg":"order received","request_id":"r-50bad","items":4}
+{"ts":"2026-11-17T09:49:46.545Z","level":"info","msg":"order received","request_id":"r-50bd2","items":2}
+{"ts":"2026-11-17T09:49:47.427Z","level":"warn","msg":"payment failed, trying again","request_id":"r-50bad","attempt":1}
+{"ts":"2026-11-17T09:49:51.561Z","level":"warn","msg":"payment failed, trying again","request_id":"r-50bd2","attempt":1}
+{"ts":"2026-11-17T09:49:52.457Z","level":"error","msg":"payment failed","request_id":"r-50bad","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:49:54.720Z","level":"info","msg":"order received","request_id":"r-50c1c","items":5}
+{"ts":"2026-11-17T09:49:56.591Z","level":"error","msg":"payment failed","request_id":"r-50bd2","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:49:59.736Z","level":"warn","msg":"payment failed, trying again","request_id":"r-50c1c","attempt":1}
+{"ts":"2026-11-17T09:50:04.766Z","level":"error","msg":"payment failed","request_id":"r-50c1c","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:50:05.652Z","level":"info","msg":"order received","request_id":"r-50c8b","items":5}
+{"ts":"2026-11-17T09:50:05.654Z","level":"warn","msg":"stock cache miss, reading from database","request_id":"r-50c8b"}
+{"ts":"2026-11-17T09:50:10.668Z","level":"warn","msg":"payment failed, trying again","request_id":"r-50c8b","attempt":1}
+{"ts":"2026-11-17T09:50:12.485Z","level":"info","msg":"order received","request_id":"r-50cd5","items":2}
+{"ts":"2026-11-17T09:50:15.698Z","level":"error","msg":"payment failed","request_id":"r-50c8b","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:50:17.501Z","level":"warn","msg":"payment failed, trying again","request_id":"r-50cd5","attempt":1}
+{"ts":"2026-11-17T09:50:22.531Z","level":"error","msg":"payment failed","request_id":"r-50cd5","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:50:30.171Z","level":"info","msg":"order received","request_id":"r-50d69","items":5}
+{"ts":"2026-11-17T09:50:30.343Z","level":"info","msg":"order stored","request_id":"r-50d69"}
+{"ts":"2026-11-17T09:50:37.741Z","level":"info","msg":"order received","request_id":"r-50db3","items":4}
+{"ts":"2026-11-17T09:50:37.798Z","level":"info","msg":"order stored","request_id":"r-50db3"}
+{"ts":"2026-11-17T09:50:53.725Z","level":"info","msg":"order received","request_id":"r-50e47","items":3}
+{"ts":"2026-11-17T09:50:53.727Z","level":"warn","msg":"stock cache miss, reading from database","request_id":"r-50e47"}
+{"ts":"2026-11-17T09:50:53.774Z","level":"info","msg":"order stored","request_id":"r-50e47"}
+{"ts":"2026-11-17T09:51:28.182Z","level":"info","msg":"order received","request_id":"r-50f94","items":4}
+{"ts":"2026-11-17T09:51:28.257Z","level":"info","msg":"order stored","request_id":"r-50f94"}
+{"ts":"2026-11-17T09:51:32.623Z","level":"info","msg":"order received","request_id":"r-50fb9","items":2}
+{"ts":"2026-11-17T09:51:32.625Z","level":"warn","msg":"stock cache miss, reading from database","request_id":"r-50fb9"}
+{"ts":"2026-11-17T09:51:37.639Z","level":"warn","msg":"payment failed, trying again","request_id":"r-50fb9","attempt":1}
+{"ts":"2026-11-17T09:51:42.669Z","level":"error","msg":"payment failed","request_id":"r-50fb9","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:51:45.818Z","level":"info","msg":"order received","request_id":"r-51028","items":1}
+{"ts":"2026-11-17T09:51:50.834Z","level":"warn","msg":"payment failed, trying again","request_id":"r-51028","attempt":1}
+{"ts":"2026-11-17T09:51:55.864Z","level":"error","msg":"payment failed","request_id":"r-51028","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:52:01.568Z","level":"info","msg":"order received","request_id":"r-510bc","items":2}
+{"ts":"2026-11-17T09:52:04.077Z","level":"info","msg":"order received","request_id":"r-510e1","items":1}
+{"ts":"2026-11-17T09:52:06.584Z","level":"warn","msg":"payment failed, trying again","request_id":"r-510bc","attempt":1}
+{"ts":"2026-11-17T09:52:09.093Z","level":"warn","msg":"payment failed, trying again","request_id":"r-510e1","attempt":1}
+{"ts":"2026-11-17T09:52:10.903Z","level":"info","msg":"order received","request_id":"r-51106","items":1}
+{"ts":"2026-11-17T09:52:11.614Z","level":"error","msg":"payment failed","request_id":"r-510bc","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:52:13.894Z","level":"info","msg":"order received","request_id":"r-5112b","items":5}
+{"ts":"2026-11-17T09:52:14.123Z","level":"error","msg":"payment failed","request_id":"r-510e1","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:52:15.919Z","level":"warn","msg":"payment failed, trying again","request_id":"r-51106","attempt":1}
+{"ts":"2026-11-17T09:52:18.910Z","level":"warn","msg":"payment failed, trying again","request_id":"r-5112b","attempt":1}
+{"ts":"2026-11-17T09:52:20.521Z","level":"info","msg":"order received","request_id":"r-51175","items":3}
+{"ts":"2026-11-17T09:52:20.633Z","level":"info","msg":"order stored","request_id":"r-51175"}
+{"ts":"2026-11-17T09:52:20.949Z","level":"error","msg":"payment failed","request_id":"r-51106","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:52:23.940Z","level":"error","msg":"payment failed","request_id":"r-5112b","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:52:30.888Z","level":"info","msg":"order received","request_id":"r-511bf","items":2}
+{"ts":"2026-11-17T09:52:31.057Z","level":"info","msg":"order stored","request_id":"r-511bf"}
+{"ts":"2026-11-17T09:52:33.286Z","level":"info","msg":"order received","request_id":"r-511e4","items":2}
+{"ts":"2026-11-17T09:52:33.372Z","level":"info","msg":"order stored","request_id":"r-511e4"}
+{"ts":"2026-11-17T09:52:40.983Z","level":"info","msg":"order received","request_id":"r-5122e","items":6}
+{"ts":"2026-11-17T09:52:45.461Z","level":"info","msg":"order received","request_id":"r-51253","items":3}
+{"ts":"2026-11-17T09:52:45.999Z","level":"warn","msg":"payment failed, trying again","request_id":"r-5122e","attempt":1}
+{"ts":"2026-11-17T09:52:49.482Z","level":"info","msg":"order received","request_id":"r-51278","items":1}
+{"ts":"2026-11-17T09:52:49.571Z","level":"info","msg":"order stored","request_id":"r-51278"}
+{"ts":"2026-11-17T09:52:50.477Z","level":"warn","msg":"payment failed, trying again","request_id":"r-51253","attempt":1}
+{"ts":"2026-11-17T09:52:51.029Z","level":"error","msg":"payment failed","request_id":"r-5122e","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:52:55.507Z","level":"error","msg":"payment failed","request_id":"r-51253","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:52:58.308Z","level":"info","msg":"order received","request_id":"r-512c2","items":1}
+{"ts":"2026-11-17T09:53:03.324Z","level":"warn","msg":"payment failed, trying again","request_id":"r-512c2","attempt":1}
+{"ts":"2026-11-17T09:53:06.225Z","level":"info","msg":"order received","request_id":"r-5130c","items":1}
+{"ts":"2026-11-17T09:53:08.354Z","level":"error","msg":"payment failed","request_id":"r-512c2","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:53:11.241Z","level":"warn","msg":"payment failed, trying again","request_id":"r-5130c","attempt":1}
+{"ts":"2026-11-17T09:53:14.608Z","level":"info","msg":"order received","request_id":"r-51356","items":1}
+{"ts":"2026-11-17T09:53:14.672Z","level":"info","msg":"order stored","request_id":"r-51356"}
+{"ts":"2026-11-17T09:53:16.271Z","level":"error","msg":"payment failed","request_id":"r-5130c","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:53:24.038Z","level":"info","msg":"order received","request_id":"r-513c5","items":5}
+{"ts":"2026-11-17T09:53:29.054Z","level":"warn","msg":"payment failed, trying again","request_id":"r-513c5","attempt":1}
+{"ts":"2026-11-17T09:53:29.557Z","level":"info","msg":"order received","request_id":"r-513ea","items":2}
+{"ts":"2026-11-17T09:53:32.428Z","level":"info","msg":"order received","request_id":"r-5140f","items":5}
+{"ts":"2026-11-17T09:53:32.430Z","level":"warn","msg":"stock cache miss, reading from database","request_id":"r-5140f"}
+{"ts":"2026-11-17T09:53:32.495Z","level":"info","msg":"order stored","request_id":"r-5140f"}
+{"ts":"2026-11-17T09:53:34.084Z","level":"error","msg":"payment failed","request_id":"r-513c5","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:53:34.573Z","level":"warn","msg":"payment failed, trying again","request_id":"r-513ea","attempt":1}
+{"ts":"2026-11-17T09:53:39.603Z","level":"error","msg":"payment failed","request_id":"r-513ea","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:53:42.621Z","level":"info","msg":"order received","request_id":"r-51459","items":6}
+{"ts":"2026-11-17T09:53:47.637Z","level":"warn","msg":"payment failed, trying again","request_id":"r-51459","attempt":1}
+{"ts":"2026-11-17T09:53:52.287Z","level":"info","msg":"order received","request_id":"r-514c8","items":2}
+{"ts":"2026-11-17T09:53:52.667Z","level":"error","msg":"payment failed","request_id":"r-51459","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:53:57.303Z","level":"warn","msg":"payment failed, trying again","request_id":"r-514c8","attempt":1}
+{"ts":"2026-11-17T09:54:02.333Z","level":"error","msg":"payment failed","request_id":"r-514c8","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:54:06.767Z","level":"info","msg":"order received","request_id":"r-51537","items":1}
+{"ts":"2026-11-17T09:54:06.913Z","level":"info","msg":"order stored","request_id":"r-51537"}
+{"ts":"2026-11-17T09:54:10.163Z","level":"info","msg":"order received","request_id":"r-5155c","items":1}
+{"ts":"2026-11-17T09:54:15.179Z","level":"warn","msg":"payment failed, trying again","request_id":"r-5155c","attempt":1}
+{"ts":"2026-11-17T09:54:20.209Z","level":"error","msg":"payment failed","request_id":"r-5155c","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:54:22.777Z","level":"info","msg":"order received","request_id":"r-515cb","items":2}
+{"ts":"2026-11-17T09:54:22.879Z","level":"info","msg":"order stored","request_id":"r-515cb"}
+{"ts":"2026-11-17T09:54:41.096Z","level":"info","msg":"order received","request_id":"r-51684","items":3}
+{"ts":"2026-11-17T09:54:45.195Z","level":"info","msg":"order received","request_id":"r-516a9","items":4}
+{"ts":"2026-11-17T09:54:46.112Z","level":"warn","msg":"payment failed, trying again","request_id":"r-51684","attempt":1}
+{"ts":"2026-11-17T09:54:50.211Z","level":"warn","msg":"payment failed, trying again","request_id":"r-516a9","attempt":1}
+{"ts":"2026-11-17T09:54:50.803Z","level":"info","msg":"order received","request_id":"r-516ce","items":5}
+{"ts":"2026-11-17T09:54:50.933Z","level":"info","msg":"order stored","request_id":"r-516ce"}
+{"ts":"2026-11-17T09:54:51.142Z","level":"error","msg":"payment failed","request_id":"r-51684","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:54:55.241Z","level":"error","msg":"payment failed","request_id":"r-516a9","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:54:58.645Z","level":"info","msg":"order received","request_id":"r-51718","items":3}
+{"ts":"2026-11-17T09:55:03.661Z","level":"warn","msg":"payment failed, trying again","request_id":"r-51718","attempt":1}
+{"ts":"2026-11-17T09:55:06.620Z","level":"info","msg":"order received","request_id":"r-51762","items":6}
+{"ts":"2026-11-17T09:55:08.199Z","level":"info","msg":"order received","request_id":"r-51787","items":6}
+{"ts":"2026-11-17T09:55:08.691Z","level":"error","msg":"payment failed","request_id":"r-51718","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:55:11.636Z","level":"warn","msg":"payment failed, trying again","request_id":"r-51762","attempt":1}
+{"ts":"2026-11-17T09:55:12.226Z","level":"info","msg":"order received","request_id":"r-517ac","items":2}
+{"ts":"2026-11-17T09:55:13.215Z","level":"warn","msg":"payment failed, trying again","request_id":"r-51787","attempt":1}
+{"ts":"2026-11-17T09:55:16.666Z","level":"error","msg":"payment failed","request_id":"r-51762","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:55:17.242Z","level":"warn","msg":"payment failed, trying again","request_id":"r-517ac","attempt":1}
+{"ts":"2026-11-17T09:55:18.245Z","level":"error","msg":"payment failed","request_id":"r-51787","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:55:22.272Z","level":"error","msg":"payment failed","request_id":"r-517ac","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:55:25.413Z","level":"info","msg":"order received","request_id":"r-5181b","items":4}
+{"ts":"2026-11-17T09:55:30.429Z","level":"warn","msg":"payment failed, trying again","request_id":"r-5181b","attempt":1}
+{"ts":"2026-11-17T09:55:32.990Z","level":"info","msg":"order received","request_id":"r-51865","items":1}
+{"ts":"2026-11-17T09:55:33.123Z","level":"info","msg":"order stored","request_id":"r-51865"}
+{"ts":"2026-11-17T09:55:35.459Z","level":"error","msg":"payment failed","request_id":"r-5181b","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:55:38.866Z","level":"info","msg":"order received","request_id":"r-5188a","items":3}
+{"ts":"2026-11-17T09:55:39.041Z","level":"info","msg":"order stored","request_id":"r-5188a"}
+{"ts":"2026-11-17T09:56:00.371Z","level":"info","msg":"order received","request_id":"r-51968","items":5}
+{"ts":"2026-11-17T09:56:00.487Z","level":"info","msg":"order stored","request_id":"r-51968"}
+{"ts":"2026-11-17T09:56:09.516Z","level":"info","msg":"order received","request_id":"r-519b2","items":6}
+{"ts":"2026-11-17T09:56:09.570Z","level":"info","msg":"order stored","request_id":"r-519b2"}
+{"ts":"2026-11-17T09:56:14.297Z","level":"info","msg":"order received","request_id":"r-519d7","items":3}
+{"ts":"2026-11-17T09:56:19.313Z","level":"warn","msg":"payment failed, trying again","request_id":"r-519d7","attempt":1}
+{"ts":"2026-11-17T09:56:24.343Z","level":"error","msg":"payment failed","request_id":"r-519d7","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:56:26.087Z","level":"info","msg":"order received","request_id":"r-51a46","items":2}
+{"ts":"2026-11-17T09:56:29.619Z","level":"info","msg":"order received","request_id":"r-51a6b","items":5}
+{"ts":"2026-11-17T09:56:31.103Z","level":"warn","msg":"payment failed, trying again","request_id":"r-51a46","attempt":1}
+{"ts":"2026-11-17T09:56:34.635Z","level":"warn","msg":"payment failed, trying again","request_id":"r-51a6b","attempt":1}
+{"ts":"2026-11-17T09:56:36.133Z","level":"error","msg":"payment failed","request_id":"r-51a46","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:56:39.665Z","level":"error","msg":"payment failed","request_id":"r-51a6b","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:56:41.925Z","level":"info","msg":"order received","request_id":"r-51ada","items":2}
+{"ts":"2026-11-17T09:56:41.977Z","level":"info","msg":"order stored","request_id":"r-51ada"}
+{"ts":"2026-11-17T09:56:48.882Z","level":"info","msg":"order received","request_id":"r-51b24","items":1}
+{"ts":"2026-11-17T09:56:53.898Z","level":"warn","msg":"payment failed, trying again","request_id":"r-51b24","attempt":1}
+{"ts":"2026-11-17T09:56:54.977Z","level":"info","msg":"order received","request_id":"r-51b49","items":5}
+{"ts":"2026-11-17T09:56:58.383Z","level":"info","msg":"order received","request_id":"r-51b6e","items":3}
+{"ts":"2026-11-17T09:56:58.928Z","level":"error","msg":"payment failed","request_id":"r-51b24","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:56:59.993Z","level":"warn","msg":"payment failed, trying again","request_id":"r-51b49","attempt":1}
+{"ts":"2026-11-17T09:57:00.523Z","level":"info","msg":"order received","request_id":"r-51b93","items":2}
+{"ts":"2026-11-17T09:57:03.399Z","level":"warn","msg":"payment failed, trying again","request_id":"r-51b6e","attempt":1}
+{"ts":"2026-11-17T09:57:05.023Z","level":"error","msg":"payment failed","request_id":"r-51b49","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:57:05.539Z","level":"warn","msg":"payment failed, trying again","request_id":"r-51b93","attempt":1}
+{"ts":"2026-11-17T09:57:08.429Z","level":"error","msg":"payment failed","request_id":"r-51b6e","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:57:10.569Z","level":"error","msg":"payment failed","request_id":"r-51b93","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:57:41.511Z","level":"info","msg":"order received","request_id":"r-51d05","items":6}
+{"ts":"2026-11-17T09:57:44.166Z","level":"info","msg":"order received","request_id":"r-51d2a","items":3}
+{"ts":"2026-11-17T09:57:46.527Z","level":"warn","msg":"payment failed, trying again","request_id":"r-51d05","attempt":1}
+{"ts":"2026-11-17T09:57:48.237Z","level":"info","msg":"order received","request_id":"r-51d4f","items":5}
+{"ts":"2026-11-17T09:57:48.395Z","level":"info","msg":"order stored","request_id":"r-51d4f"}
+{"ts":"2026-11-17T09:57:49.182Z","level":"warn","msg":"payment failed, trying again","request_id":"r-51d2a","attempt":1}
+{"ts":"2026-11-17T09:57:51.557Z","level":"error","msg":"payment failed","request_id":"r-51d05","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:57:54.212Z","level":"error","msg":"payment failed","request_id":"r-51d2a","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:58:04.431Z","level":"info","msg":"order received","request_id":"r-51de3","items":3}
+{"ts":"2026-11-17T09:58:04.570Z","level":"info","msg":"order stored","request_id":"r-51de3"}
+{"ts":"2026-11-17T09:58:14.954Z","level":"info","msg":"order received","request_id":"r-51e2d","items":1}
+{"ts":"2026-11-17T09:58:19.970Z","level":"warn","msg":"payment failed, trying again","request_id":"r-51e2d","attempt":1}
+{"ts":"2026-11-17T09:58:21.707Z","level":"info","msg":"order received","request_id":"r-51e77","items":1}
+{"ts":"2026-11-17T09:58:25.000Z","level":"error","msg":"payment failed","request_id":"r-51e2d","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:58:26.723Z","level":"warn","msg":"payment failed, trying again","request_id":"r-51e77","attempt":1}
+{"ts":"2026-11-17T09:58:28.180Z","level":"info","msg":"order received","request_id":"r-51ec1","items":1}
+{"ts":"2026-11-17T09:58:31.753Z","level":"error","msg":"payment failed","request_id":"r-51e77","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:58:33.196Z","level":"warn","msg":"payment failed, trying again","request_id":"r-51ec1","attempt":1}
+{"ts":"2026-11-17T09:58:34.437Z","level":"info","msg":"order received","request_id":"r-51ee6","items":6}
+{"ts":"2026-11-17T09:58:34.535Z","level":"info","msg":"order stored","request_id":"r-51ee6"}
+{"ts":"2026-11-17T09:58:38.226Z","level":"error","msg":"payment failed","request_id":"r-51ec1","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:58:38.591Z","level":"info","msg":"order received","request_id":"r-51f0b","items":3}
+{"ts":"2026-11-17T09:58:38.712Z","level":"info","msg":"order stored","request_id":"r-51f0b"}
+{"ts":"2026-11-17T09:58:48.081Z","level":"info","msg":"order received","request_id":"r-51f7a","items":1}
+{"ts":"2026-11-17T09:58:52.477Z","level":"info","msg":"order received","request_id":"r-51f9f","items":4}
+{"ts":"2026-11-17T09:58:53.097Z","level":"warn","msg":"payment failed, trying again","request_id":"r-51f7a","attempt":1}
+{"ts":"2026-11-17T09:58:57.493Z","level":"warn","msg":"payment failed, trying again","request_id":"r-51f9f","attempt":1}
+{"ts":"2026-11-17T09:58:58.127Z","level":"error","msg":"payment failed","request_id":"r-51f7a","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:59:02.523Z","level":"error","msg":"payment failed","request_id":"r-51f9f","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:59:06.494Z","level":"info","msg":"order received","request_id":"r-5200e","items":6}
+{"ts":"2026-11-17T09:59:06.647Z","level":"info","msg":"order stored","request_id":"r-5200e"}
+{"ts":"2026-11-17T09:59:29.926Z","level":"info","msg":"order received","request_id":"r-520ec","items":2}
+{"ts":"2026-11-17T09:59:34.942Z","level":"warn","msg":"payment failed, trying again","request_id":"r-520ec","attempt":1}
+{"ts":"2026-11-17T09:59:39.972Z","level":"error","msg":"payment failed","request_id":"r-520ec","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T09:59:49.960Z","level":"info","msg":"order received","request_id":"r-521a5","items":2}
+{"ts":"2026-11-17T09:59:54.976Z","level":"warn","msg":"payment failed, trying again","request_id":"r-521a5","attempt":1}
+{"ts":"2026-11-17T09:59:56.971Z","level":"info","msg":"order received","request_id":"r-521ef","items":3}
+{"ts":"2026-11-17T10:00:00.006Z","level":"error","msg":"payment failed","request_id":"r-521a5","attempt":2,"cause":"payments answered 503"}
+{"ts":"2026-11-17T10:00:01.987Z","level":"warn","msg":"payment failed, trying again","request_id":"r-521ef","attempt":1}
+{"ts":"2026-11-17T10:00:07.017Z","level":"error","msg":"payment failed","request_id":"r-521ef","attempt":2,"cause":"payments answered 503"}

@@ -1,0 +1,4 @@
+# `node` is for the tests. The tests themselves stay as they are.
+[allow]
+write = ["src"]
+exec = ["node"]
