@@ -130,7 +130,7 @@ shows what the project asks for and [remembers your answer](docs/config.md#setti
 for all its branches and worktrees. Your own limits go into the global file (usually
 `~/.config/ader/ader.toml`). A project cannot relax them.
 
-- [Example workspaces](examples) are small projects with settings and a task to try.
+- [Example workspaces](https://github.com/draht-dev/ader/tree/main/examples) are small projects with settings and a task to try.
 - [Configuration reference](docs/reference.md) covers every key, default and example.
 - [Configuration layering](docs/config.md) explains how the two files combine.
 - [Budgets and deny patterns](docs/budgets.md) limit the bytes read and written, the
