@@ -140,14 +140,17 @@ must match all of it: `git push` denies only the bare command, `git push*` also
 
 Programs in the [sandbox](sandbox.md) cannot read or change what is denied either. ader looks for it before each
 program starts, in everything that `allow.read` and `allow.write` cover. Opening a denied file fails with "Permission
-denied". The same holds for what a link with a denied name leads to, under every name. The names in a denied folder can be
-listed with Landlock, and not with bubblewrap.
+denied". The same holds for what a link with a denied name leads to, under every name. With Landlock a program can still
+list the names in a denied folder and change the
+[permissions of a denied file](sandbox.md#native-split-grants-with-fail-closed-scan-and-detection-afterwards). With
+bubblewrap it cannot.
 
 - **Programs that need the file can fail.** A tool that loads a `.env` file may stop because it cannot read it.
 - **Moving a folder.** A program cannot move a folder that holds something denied. With bubblewrap `mv` fails and can leave
   copies of the other files at the new place. `tools.fs.rename` moves a folder with a `.env` file in it.
 - **Git.** If programs [may commit](sandbox.md#commits-by-programs), ader refuses a switch, merge or reset that changes a
-  denied file, because Git cannot write that file. This is for you to do.
+  denied file, because Git cannot write that file. This is for you to do. ader can tell this by the index, and otherwise by
+  Git's English error messages. If a script hides those, files that Git replaced before it stopped can stay changed.
 - **New files.** A program can create a file with a denied name, for example with `cp .env.example .env`. The next program
   no longer sees what is in it.
 - **With Landlock**, a program cannot create entries directly in a folder that holds something denied, as in the

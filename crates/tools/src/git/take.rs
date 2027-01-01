@@ -37,8 +37,11 @@ const FAILURES: [&str; 6] = [
     "couldn't write '",
     "couldn't close '",
 ];
+/// The mode of a submodule in an index.
+const SUBMODULE: &str = "160000";
 const INDEX: &str = "Stage the files again by their names in the project, with `git add`.";
-const DENIED: &str =
+/// For a denied file that Git wanted to replace.
+pub const DENIED: &str =
     "Git could not write a file that is denied, so this switch, merge or reset is for the user. Say so in your answer.";
 const MISSING: &str = "Make the commit with Git's own commands and without changing its files by hand.";
 
@@ -193,7 +196,10 @@ impl Take<'_> {
                     continue;
                 }
                 let path = place.iter().map(|place| place.join(OsStr::from_bytes(path)));
-                let denied = path.filter(|path| covers(hidden, path) || first_below(hidden, path).is_some());
+                // A submodule is a folder whose files this entry does not change.
+                let file = entry.iter().any(|(mode, ..)| mode != SUBMODULE);
+                let denied =
+                    path.filter(|path| covers(hidden, path) || (file && first_below(hidden, path).is_some()));
                 kept.extend(denied.map(|path| Refusal::new(&path, "denied by the user's settings", DENIED)));
             }
             let written =

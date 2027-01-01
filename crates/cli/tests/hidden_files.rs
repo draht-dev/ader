@@ -164,7 +164,7 @@ fn the_user_can_open_env_files_and_patterns_still_count_then() {
 fn a_program_that_fails_over_a_denied_file_is_told_and_another_one_is_not() {
     each_backend(|backend| {
         let f = Fixture::new();
-        for path in [".env", "src/.env", "src/my key.pem", "src/.env.end."] {
+        for path in [".env", "src/.env", "src/my key.pem", "src/.env.end.", "key.pem"] {
             put(f.root(), path, KEY);
         }
         let h = host(f.root(), backend, deny(&["**/*.pem"]));
@@ -178,6 +178,8 @@ fn a_program_that_fails_over_a_denied_file_is_told_and_another_one_is_not() {
             ("cat src/../.env", ".env"),
             ("cd src; cat ../.env", ".env"),
             ("cat 'src/my key.pem'", "src/my key.pem"),
+            ("cat \"$PWD/src/my key.pem\"", "src/my key.pem"),
+            ("cd src; cat 'my key.pem'", "src/my key.pem"),
             ("cat src/.env.end.", "src/.env.end."),
             ("echo 'Cannot open src/.env.' >&2; exit 1", "src/.env"),
         ] {
@@ -190,6 +192,8 @@ fn a_program_that_fails_over_a_denied_file_is_told_and_another_one_is_not() {
         for other in [
             "cat missing",
             "echo src/.env.example >&2; exit 1",
+            "cat 'src/my key.pem.bak'",
+            "cat 'other/my key.pem'",
             "echo src/.env >&2",
             "echo 'TypeError: process.env is undefined' >&2; exit 1",
             "echo other/.env >&2; exit 1",
@@ -325,15 +329,74 @@ fn a_switch_that_git_could_not_finish_is_not_taken_over() {
             assert_eq!(repo.read(file), text, "{script}: {file}");
         }
     }
-    // Git itself stops in the middle of this one. The branch and the index stay.
-    let result = sh(&h, "git reset -q --hard other");
-    assert_ne!(code(&result), 0, "{result}");
-    assert_eq!((repo.log(), repo.git(&["diff", "--cached", "--name-only"])), (before.1, String::new()));
-    assert_eq!((repo.read(".env.local").as_str(), repo.read("secrets/key").as_str()), (KEY, KEY));
     // What does not touch them works as before.
     let result = sh(&h, "git checkout -q -b third && echo third > src/a.txt && git commit -q -a -m third");
     assert_eq!(code(&result), 0, "{result}");
     assert_eq!(repo.git(&["show", "third:src/a.txt"]), "third");
+}
+
+/// Git replaces ignored files. Where one of them is denied it stops, and leaves those that it replaced before.
+#[test]
+fn what_git_wrote_before_it_stopped_at_a_denied_file_is_discarded() {
+    if cannot_run() {
+        return;
+    }
+    let repo = Repo::new(&[]);
+    repo.write("a.txt", "main\n");
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-q", "-m", "first"]);
+    repo.git(&["checkout", "-q", "-b", "other"]);
+    for file in ["a.txt", ".env.local", "local.txt", "sub/b.txt"] {
+        repo.write(file, "theirs\n");
+    }
+    repo.git(&["add", "-f", "."]);
+    repo.git(&["commit", "-q", "-m", "second"]);
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write(".git/info/exclude", ".env.local\nlocal.txt\n");
+    repo.write(".env.local", KEY);
+    repo.write("local.txt", "mine only\n");
+    let h = common::repo::host(&repo.root, |_| {});
+    let before = (repo.status(), repo.log());
+    for script in [
+        "git merge -q other",
+        "git merge -q other || true",
+        "git merge -q --no-ff -m both other",
+        "git reset -q --hard other",
+        "git checkout -q other",
+        "mkdir -p src && cd src && git merge -q other",
+    ] {
+        let result = sh(&h, script);
+        assert_eq!(code(&result), -2, "{script}: {result}");
+        assert_eq!((repo.status(), repo.log()), before, "{script}: {result}");
+        for (file, text) in [(".env.local", KEY), ("local.txt", "mine only\n"), ("a.txt", "main\n")] {
+            assert_eq!(repo.read(file), text, "{script}: {file}");
+        }
+        assert!(!repo.root.join("sub").exists(), "{script}");
+    }
+}
+
+#[test]
+fn a_submodule_with_a_denied_file_can_be_staged() {
+    if cannot_run() {
+        return;
+    }
+    let (repo, lib) = (Repo::new(&[]), Repo::new(&[]));
+    lib.write("a.txt", "lib\n");
+    lib.git(&["add", "."]);
+    lib.git(&["commit", "-q", "-m", "lib"]);
+    let from = lib.root.to_str().unwrap();
+    repo.git(&["-c", "protocol.file.allow=always", "submodule", "add", "-q", from, "vendor"]);
+    repo.git(&["commit", "-q", "-m", "with a submodule"]);
+    repo.write(".git/modules/vendor/info/exclude", ".env\n");
+    repo.write("vendor/.env", KEY);
+    let h = common::repo::host(&repo.root, |_| {});
+    let result = sh(
+        &h,
+        "cd vendor && echo two > a.txt && git commit -q -a -m two && cd .. && git add vendor && git commit -q -m both",
+    );
+    assert_eq!(code(&result), 0, "{result}");
+    assert_eq!(repo.status(), "");
+    assert_eq!(repo.read("vendor/.env"), KEY);
 }
 
 #[test]

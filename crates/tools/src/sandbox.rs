@@ -1154,6 +1154,19 @@ impl Job {
         let hint = self.refusal_hint(code, stderr);
         match &self.plan {
             Plan::Staged(plan) => {
+                let half = matches!(self.commits, Commits::On)
+                    .then(|| refusal::half_done(&self.hidden, &self.cwd, stderr));
+                if let Some(path) = half.flatten().filter(|_| apply) {
+                    let found =
+                        [(path.to_owned(), "Git could not replace it and stopped half-way".to_owned())];
+                    return Err(protected_violation(
+                        format!(
+                            "the program's changes were NOT applied (nothing was changed in the project): {}",
+                            stage::list(&self.sb, &found)
+                        ),
+                        git::DENIED,
+                    ));
+                }
                 let mut outcome = finish_staged(&self.sb, plan, &self.dir, apply, alive, &mut self.applied)?;
                 outcome.hint = [outcome.hint, hint].into_iter().flatten().reduce(|a, b| a + " " + &b);
                 Ok(outcome)

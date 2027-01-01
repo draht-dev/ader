@@ -104,10 +104,9 @@ impl Deny {
         ctx: &CallContext<'_>,
     ) -> Result<(), HostError> {
         let Some(view) = self.view(sb) else { return Ok(()) };
-        // A directory can be called `.env`, and a new name will be one if this is. A link to one is not: it would take the
-        // place of a file.
         let dir = fs::symlink_metadata(from).is_ok_and(|m| m.is_dir());
-        let new_dir = dir && fs::symlink_metadata(to).is_err();
+        // A directory can be called `.env`, and so can a link to one. A file of that name keeps its place.
+        let new_dir = from.is_dir() && fs::symlink_metadata(to).is_err();
         for (raw, path, dir) in [(raw_from, from, false), (raw_to, to, new_dir)] {
             view.check_as(raw, &names(sb, raw, path), dir)?;
             view.check_link(sb, raw, path)?;

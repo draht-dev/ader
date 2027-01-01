@@ -304,6 +304,10 @@ fn env_files_are_denied_unless_the_user_opens_them() {
     refused(rename(&closed, "plain", ".env"), "a folder");
     refused(rename(&closed, "to_plain", ".env"), "a link");
     assert_eq!(fs::read(root.join(".env")).unwrap(), before);
+    // Where no file is, a link to a folder can have the name.
+    rename(&closed, "to_plain", "site/.env").unwrap();
+    symlink(".", root.join("site/here")).unwrap();
+    rename(&closed, "site/here", "site/plain").unwrap();
 
     let open = host(root, &[], |config| config.allow.env_files = true);
     for path in [".env", "site/.env.local", "site/innocent"] {
