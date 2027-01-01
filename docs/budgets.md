@@ -150,9 +150,13 @@ bubblewrap it cannot.
   copies of the other files at the new place. `tools.fs.rename` moves a folder with a `.env` file in it.
 - **Git.** If programs [may commit](sandbox.md#commits-by-programs), they can replace or remove what stands in for a denied
   file, because Git would otherwise stop half-way. ader then refuses the whole call and changes nothing. So a switch, merge
-  or reset that changes a denied file is for you to do. Git still stops half-way, and ader keeps what it wrote until then,
-  where it may not write for another reason: `git reset --hard` with changes in a denied folder, a file with the name of a
-  denied folder, and a file in a folder that is read-only or [protected](sandbox.md#git-configuration).
+  or reset that changes a denied file is for you to do.
+- **Git and denied folders.** Nothing stands in for a denied folder. If Git has to change or remove a file in one, or to
+  replace the folder or one above it, it stops half-way, and ader keeps what Git wrote until then. Those files then have the
+  content of the other branch while `HEAD` stays where it was. As always with Git, that includes ignored files which the
+  other branch has too. `git checkout -f` only warns if it cannot remove a file there: it switches, and the file stays as an
+  untracked one. Git also stops half-way in folders that are read-only or [protected](sandbox.md#git-configuration). Do these
+  operations yourself.
 - **New files.** A program can create a file with a denied name, for example with `cp .env.example .env`. The next program
   no longer sees what is in it.
 - **With Landlock**, a program cannot create entries directly in a folder that holds something denied, as in the
