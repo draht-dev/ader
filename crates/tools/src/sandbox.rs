@@ -16,6 +16,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Write;
 use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -23,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ader_config::{GitAccess, SandboxBackend};
+use ader_config::{is_env_file, GitAccess, SandboxBackend};
 use ader_engine::HostError;
 use ader_hooks::{Violation, ViolationKind};
 use ader_sandbox::{Backend, Handoff, Net, Os, Overlay, Spec, PROXY_ADDR, STATUS_FILE, SUPERVISE};
@@ -684,14 +685,11 @@ impl SandboxRuntime {
                         "exec is refused: more than {MAX_HIDDEN} denied files and folders would have to be kept from the program"
                     )));
                 }
-                // What Git would add to a commit as it looks here must not look empty: an emptied file would be committed.
-                let mut harmless = files.clone();
                 let (mut repos, mut signs) = (None, false);
                 if may_commit {
                     match self.repositories(sb, chosen, &job.dir) {
                         Ok((found, settings, runner)) => {
                             signs = settings.signs;
-                            harmless = git::ignored(&runner, &found, files).unwrap_or_default();
                             let config = scratch.join(".gitconfig");
                             git::write(&config, &settings, &found).map_err(|e| fail("Git settings", &e))?;
                             let vars = git::environment(&config, self.toolchains.env());
@@ -716,13 +714,11 @@ impl SandboxRuntime {
                     }
                     None => protected.map(Os::new).collect(),
                 };
-                for path in files {
-                    let mask =
-                        masks.get(false, !harmless.contains(path)).map_err(|e| fail("denied files", &e))?;
-                    spec.hidden.push((Os::new(path), Os::new(mask)));
-                }
-                for path in dirs {
-                    let mask = masks.get(true, repos.is_some()).map_err(|e| fail("denied files", &e))?;
+                // A program that can commit must not find them empty: Git would commit that. What Git ignores is no
+                // exception, because the program can change what that is.
+                let closed = repos.is_some();
+                for (path, dir) in files.iter().map(|p| (p, false)).chain(dirs.iter().map(|p| (p, true))) {
+                    let mask = masks.get(dir, closed).map_err(|e| fail("denied files", &e))?;
                     spec.hidden.push((Os::new(path), Os::new(mask)));
                 }
                 let mut stage = |dest: &Path, name: &str| -> Result<PathBuf, HostError> {
@@ -970,6 +966,21 @@ impl Masks<'_> {
         }
         Ok(path)
     }
+}
+
+/// Whether a program copied a mask, as `mv` does with a folder that holds one. Files of their own can be empty, but hardly
+/// one that nobody may write. `names` are those of everything hidden.
+fn is_mask(change: &stage::Change, names: &HashSet<&OsStr>) -> bool {
+    let Some(name) = change.path.file_name().filter(|_| !names.is_empty()) else { return false };
+    let Ok(meta) = fs::symlink_metadata(&change.upper) else { return false };
+    let empty = match change.kind {
+        stage::Kind::File => meta.len() == 0 && (names.contains(name) || is_env_file(name.as_bytes())),
+        stage::Kind::Dir => {
+            names.contains(name) && fs::read_dir(&change.upper).is_ok_and(|mut dir| dir.next().is_none())
+        }
+        _ => false,
+    };
+    empty && meta.mode() & 0o222 == 0
 }
 
 fn denied(message: String) -> HostError {
@@ -1328,7 +1339,14 @@ fn finish_staged(
     }
     let roots: Vec<PathBuf> = overlays.iter().map(|(d, _)| d.clone()).collect();
     let policy = Policy::new(sb, &roots, protected, crossed, alive);
+    let names: HashSet<&OsStr> = hidden.iter().filter_map(|path| path.file_name()).collect();
+    let mut emptied = false;
     for change in &changes {
+        if is_mask(change, &names) {
+            emptied = true;
+            refused.push((change.path.clone(), "an empty copy of something denied".into()));
+            continue;
+        }
         // A link with a denied name cannot be covered, and neither can one be kept in a directory that is removed.
         let removes = matches!(change.kind, stage::Kind::Whiteout) || change.replaces;
         if covers(hidden, &change.path) || (removes && first_below(hidden, &change.path).is_some()) {
@@ -1356,6 +1374,12 @@ fn finish_staged(
             "A program may not change protected paths (`.git`, `.ader`, `ader.toml`, git hooks and included git \
              config with the links and directories on the way to them, `commondir`, `gitdir`, entries named \
              `HEAD`) or anything outside allow.write. Run it again without touching them; change those by hand.",
+        );
+    }
+    if emptied {
+        instead.push(
+            "Denied files look empty to programs, so a program cannot move or copy them, nor a folder that holds one. `tools.fs.rename` \
+             can move a folder with a `.env` file in it.",
         );
     }
     let conflict = |theirs: &[(PathBuf, String)]| Outcome {

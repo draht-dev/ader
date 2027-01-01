@@ -1,6 +1,8 @@
 //! What to tell the model when a program reported that something was refused. Only the program's error output says
 //! what it was, so a hint names a way out for the kind of path and action it reads there, line by line.
 
+use std::collections::HashMap;
+
 /// Words, in lower case, that mean "the sandbox refused a file". "Operation not permitted" is none of them: that is what
 /// the system call filter says, of a socket for example (see `offline`), and never Landlock or a mount.
 const DENIAL_WORDS: [&str; 2] = ["permission denied", "read-only file system"];
@@ -110,13 +112,25 @@ pub fn denied_files(hidden: &[String], code: Option<i32>, stderr: &[u8]) -> Opti
         return None;
     }
     let text = String::from_utf8_lossy(stderr);
-    let name = |path: &String| path.rsplit('/').next().unwrap_or_default().to_owned();
-    // A name can be the start of another one.
-    let ends = |rest: &str| !rest.starts_with(|c: char| c.is_alphanumeric() || "._-".contains(c));
-    let named = |name: &str| {
-        text.match_indices(name).any(|(at, found)| ends(text[at + found.len()..].trim_start_matches('.')))
+    let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
+    for path in hidden {
+        by_name.entry(path.rsplit('/').next().unwrap_or(path)).or_default().push(path);
+    }
+    // Whether one is the end of the other, name by name: programs know a path from another folder, or only its end.
+    let same = |a: &str, b: &str| {
+        let (long, short) = if a.len() < b.len() { (b, a) } else { (a, b) };
+        long.strip_suffix(short).is_some_and(|rest| rest.is_empty() || rest.ends_with('/'))
     };
-    let path = hidden.iter().find(|path| named(&name(path)))?;
+    let words = text.split(|c: char| c.is_whitespace() || "'\"`‘’“”()[]{}<>:;,=|".contains(c));
+    let path = words.map(|word| word.trim_start_matches("./").trim_end_matches('.')).find_map(|word| {
+        // Something in a denied folder is named with the folder.
+        let ends = word.match_indices('/').map(|(at, _)| at).chain([word.len()]);
+        ends.into_iter().find_map(|end| {
+            let named = &word[..end];
+            let paths = by_name.get(named.rsplit('/').next()?)?;
+            paths.iter().find(|path| same(path, named)).copied()
+        })
+    })?;
     Some(format!(
         "`{path}` is denied by the user's settings: for programs it is empty or cannot be read, and they cannot change it. \
          Do not look for another way to it. If the task needs it, say so in your answer."

@@ -281,7 +281,13 @@ pub fn body(
         return Err(HostError::new("exec: the script's time limit is already over"));
     }
     let hidden = match req.confinement {
-        Some(_) => env.deny.hidden(env.sb, &|| check_alive("exec", ctx))?,
+        Some(_) => env.deny.hidden(env.sb, &|| {
+            check_alive("exec", ctx)?;
+            if Instant::now() < command_deadline {
+                return Ok(());
+            }
+            Err(HostError::new("exec: `timeout_s` was over before the search for denied files was"))
+        })?,
         None => Hidden::default(),
     };
     let (mut command, mut job) = command_for(&req, env.sb, env.sandbox, &[], true, true, &hidden)?;

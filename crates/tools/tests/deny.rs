@@ -1,7 +1,7 @@
 //! `hooks.deny` on the real host functions: no spelling, link or move gets past a pattern.
 
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -292,6 +292,12 @@ fn env_files_are_denied_unless_the_user_opens_them() {
     // It keeps its name in a folder that moves.
     rename(&closed, "web", "site").unwrap();
     refused(read(&closed, "site/.env.local"), "after the move");
+    // A folder can have the name, and what nobody can list does not stop a move when there are no patterns.
+    put(root, "plain/closed/a");
+    fs::set_permissions(root.join("plain/closed"), fs::Permissions::from_mode(0o000)).unwrap();
+    rename(&closed, "plain", "site/.env").unwrap();
+    fs::set_permissions(root.join("site/.env/closed"), fs::Permissions::from_mode(0o700)).unwrap();
+    rename(&closed, "site/.env", "plain").unwrap();
 
     let open = host(root, &[], |config| config.allow.env_files = true);
     for path in [".env", "site/.env.local", "site/innocent"] {

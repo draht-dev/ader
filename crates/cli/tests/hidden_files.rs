@@ -167,8 +167,18 @@ fn a_program_that_fails_over_a_denied_file_is_told_and_another_one_is_not() {
         put(f.root(), "src/.env", KEY);
         let h = host(f.root(), backend, |_| {});
         let hint = |script: &str| sh(&h, script)["sandbox_hint"].as_str().unwrap_or_default().to_owned();
-        assert!(hint("echo x > src/.env").contains("`src/.env` is denied"), "{backend:?}");
-        for other in ["cat missing", "echo src/.env.example >&2; exit 1", "echo src/.env >&2"] {
+        for script in
+            ["echo x > src/.env", "cd src; echo x > ./.env", "echo \"$PWD/src/.env: no\" >&2; exit 1"]
+        {
+            assert!(hint(script).contains("`src/.env` is denied"), "{backend:?}: {script}");
+        }
+        for other in [
+            "cat missing",
+            "echo src/.env.example >&2; exit 1",
+            "echo src/.env >&2",
+            "echo 'TypeError: process.env is undefined' >&2; exit 1",
+            "echo other/.env >&2; exit 1",
+        ] {
             assert!(!hint(other).contains("is denied"), "{backend:?}: {other}");
         }
     });
@@ -216,9 +226,11 @@ fn commits_never_take_a_denied_file_for_an_empty_one() {
     repo.write("ignored/.env", KEY);
     repo.write("a.txt", "changed\n");
     let h = common::repo::host(&repo.root, deny(&["secrets/"]));
-    // One that Git ignores looks empty, as it does without commits.
-    let result = sh(&h, "cat .env.local ignored/.env && git commit -q -m change a.txt");
+    let result = sh(&h, "git commit -q -m change a.txt");
     assert_eq!(code(&result), 0, "{result}");
+    // What is ignored can change while the program runs, or be written where Git does not look for it.
+    sh(&h, "rm .gitignore; git add .env.local ignored; git commit -q -m ignored");
+    assert_eq!(repo.git(&["ls-files", ".env.local", "ignored"]), "");
     for script in
         ["cat .env", "cat tracked/.env", "git add -A && git commit -q -m all", "git commit -q -a -m all"]
     {
@@ -231,4 +243,38 @@ fn commits_never_take_a_denied_file_for_an_empty_one() {
     for file in [".env", ".env.local", "tracked/.env", "secrets/key"] {
         assert_eq!(fs::read_to_string(repo.root.join(file)).unwrap(), KEY, "{file}");
     }
+}
+
+#[test]
+fn a_program_cannot_leave_an_empty_copy_of_what_is_denied() {
+    if bwrap_problem().is_some() {
+        return;
+    }
+    let f = Fixture::new();
+    for path in ["src/old/.env", "src/old/secrets/key"] {
+        put(f.root(), path, KEY);
+    }
+    put(f.root(), "src/old/b.txt", "b");
+    let h = host(f.root(), SandboxBackend::Bwrap, deny(&["**/secrets/"]));
+    for script in ["mv src/old src/new", "cp -r src/old/. src/new", "cp src/old/.env src/.env.bak"] {
+        let e = call(&h, json!({"cmd": "sh", "args": ["-c", script]})).unwrap_err();
+        assert!(e.message.contains("an empty copy of something denied"), "{script}: {}", e.message);
+        assert!(!f.root().join("src/new").exists() && !f.root().join("src/.env.bak").exists(), "{script}");
+        assert_eq!(f.read("src/old/b.txt"), "b", "{script}");
+    }
+    // Empty files of its own are no copies.
+    let result =
+        sh(&h, "touch src/.env.local src/old/c.txt; mkdir src/secrets; cp src/old/b.txt src/.env.bak");
+    assert_eq!(code(&result), 0, "{result}");
+}
+
+#[test]
+fn an_env_link_to_a_device_does_not_take_the_device_away() {
+    each_backend(|backend| {
+        let f = Fixture::new();
+        symlink("/dev/null", f.root().join("src/.env")).unwrap();
+        let h = host(f.root(), backend, |_| {});
+        let result = sh(&h, "echo x > /dev/null && cat /dev/null");
+        assert_eq!(code(&result), 0, "{backend:?}: {result}");
+    });
 }

@@ -14,6 +14,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -103,11 +104,14 @@ impl Deny {
         ctx: &CallContext<'_>,
     ) -> Result<(), HostError> {
         let Some(view) = self.view(sb) else { return Ok(()) };
+        // A directory can be called `.env`, and what is at the new name will be one if this is.
+        let dir = from.is_dir();
         for (raw, path) in [(raw_from, from), (raw_to, to)] {
-            view.check(raw, &names(sb, raw, path))?;
+            view.check_as(raw, &names(sb, raw, path), dir)?;
             view.check_link(sb, raw, path)?;
         }
-        if !fs::symlink_metadata(from).is_ok_and(|m| m.is_dir()) {
+        // A `.env` file in it is denied wherever it goes.
+        if view.rules.is_empty() || !fs::symlink_metadata(from).is_ok_and(|m| m.is_dir()) {
             return Ok(());
         }
         let links = view.links(sb);
@@ -160,10 +164,15 @@ impl Deny {
     ) -> Result<Hidden, HostError> {
         let Some(view) = self.view(sb) else { return Ok(Hidden::default()) };
         let mut found = Hidden::default();
-        let roots = sb.read_roots();
-        let outermost = |root: &&PathBuf| !roots.iter().any(|r| r != *root && root.starts_with(r));
-        let (mut left, mut todo) = (SCAN_ENTRIES, Vec::new());
-        for root in roots.iter().filter(outermost) {
+        // Each place once, however many names it has. What is in a directory comes right after it in this order.
+        let roots: BTreeSet<&PathBuf> = sb.read_roots().iter().collect();
+        let (mut left, mut todo, mut last) = (SCAN_ENTRIES, Vec::new(), None::<&PathBuf>);
+        for root in roots {
+            if last.is_some_and(|last| root.starts_with(last)) {
+                continue;
+            }
+            last = Some(root);
+            alive()?;
             let Ok(meta) = fs::symlink_metadata(root) else { continue };
             if view.covering(root).is_some() || (!meta.is_dir() && view.is_env_file(root)) {
                 found.add(root, meta.is_dir());
@@ -210,7 +219,11 @@ impl Deny {
                     if let Some((real, meta)) =
                         path.canonicalize().ok().and_then(|p| Some((p.clone(), fs::metadata(p).ok()?)))
                     {
-                        found.add(&real, meta.is_dir());
+                        // `.env` can lead to `/dev/null`, which every program needs and which holds nothing.
+                        let kind = meta.file_type();
+                        if !kind.is_char_device() && !kind.is_block_device() {
+                            found.add(&real, meta.is_dir());
+                        }
                     }
                     found.links.insert(path);
                 } else {
@@ -302,10 +315,15 @@ impl View {
     }
 
     fn check(&self, raw: &str, names: &BTreeSet<PathBuf>) -> Result<(), HostError> {
+        self.check_as(raw, names, false)
+    }
+
+    /// `dir`: a directory is meant, whatever is there now.
+    fn check_as(&self, raw: &str, names: &BTreeSet<PathBuf>, dir: bool) -> Result<(), HostError> {
         if let Some(rule) = names.iter().find_map(|name| self.covering(name)) {
             return Err(refused(format!("`{raw}` is denied by the pattern `{rule}`")));
         }
-        if names.iter().any(|name| self.is_env_file(name)) {
+        if !dir && names.iter().any(|name| self.is_env_file(name)) {
             return Err(env_file(raw));
         }
         Ok(())

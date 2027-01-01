@@ -147,8 +147,10 @@ program starts, in everything that `allow.read` covers.
 | a denied folder | is empty | its names can be listed, its files cannot be read |
 | a link with a denied name | the same holds for what it leads to, under every name | the same |
 
-- **Commits.** If programs [may commit](sandbox.md#commits-by-programs), a denied file that Git does not ignore, and every
-  denied folder, cannot be read instead of being empty. Otherwise `git add -A` would commit an emptied file.
+- **Commits.** If programs [may commit](sandbox.md#commits-by-programs), denied files and folders cannot be read instead
+  of being empty. Otherwise `git add -A` could commit an emptied file.
+- **Moving a folder.** With bubblewrap a program cannot move a folder that holds something denied. `mv` would leave an empty
+  copy at the new place, so ader takes over nothing of that call. `tools.fs.rename` moves a folder with a `.env` file in it.
 - **New files.** A program can create a file with a denied name, for example with `cp .env.example .env`. The next program
   no longer sees what is in it.
 - **With Landlock**, a program cannot create entries directly in a folder that holds something denied, as in the

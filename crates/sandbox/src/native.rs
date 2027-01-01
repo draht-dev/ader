@@ -1,5 +1,7 @@
 //! Landlock: the file-system and network rules of the native backend.
 
+use std::collections::BTreeSet;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
 use landlock::{
@@ -79,12 +81,12 @@ pub fn restrict(spec: &Spec) -> Result<ABI, String> {
         .map(|p| (p.as_path(), read))
         .chain([(scratch.as_path(), all)])
         .chain(devices.into_iter().map(|p| (p, file)));
-    let hidden: Vec<PathBuf> = spec.hidden.iter().map(|(path, _)| path.to_path()).collect();
+    let hidden: BTreeSet<PathBuf> = spec.hidden.iter().map(|(path, _)| path.to_path()).collect();
     for (path, access) in rules {
-        if hidden.iter().any(|h| path.starts_with(h)) {
+        if path.ancestors().any(|above| hidden.contains(above)) {
             continue;
         }
-        if hidden.iter().any(|h| h.starts_with(path)) {
+        if holds(&hidden, path) {
             ruleset = around(ruleset, path, access, &hidden)?;
             continue;
         }
@@ -137,6 +139,14 @@ pub fn restrict(spec: &Spec) -> Result<ABI, String> {
     Ok(spec.landlock_abi_cap.map_or(abi, |cap| abi.min(ABI::from(i32::from(cap)))))
 }
 
+/// Whether one of `hidden` is `path` or in it. What is in a directory comes right after it in this order.
+fn holds(hidden: &BTreeSet<PathBuf>, path: &Path) -> bool {
+    hidden
+        .range::<Path, _>((Bound::Included(path), Bound::Unbounded))
+        .next()
+        .is_some_and(|next| next.starts_with(path))
+}
+
 /// Grants `access` to all in the directory `top` but what is `hidden`. Grants only add up, so a directory on the way to
 /// something hidden gets none as a whole, and each of its other entries gets one. Names can be listed everywhere below
 /// `top`: without that a program would find nothing in such a directory, and often not say so.
@@ -144,7 +154,7 @@ fn around(
     mut ruleset: RulesetCreated,
     top: &Path,
     access: BitFlags<AccessFs>,
-    hidden: &[PathBuf],
+    hidden: &BTreeSet<PathBuf>,
 ) -> Result<RulesetCreated, String> {
     let failed =
         |path: &Path, e: &dyn std::fmt::Display| format!("Landlock rule for {}: {e}", path.display());
@@ -158,7 +168,7 @@ fn around(
             if hidden.contains(&path) {
                 continue;
             }
-            if hidden.iter().any(|h| h.starts_with(&path)) {
+            if holds(hidden, &path) {
                 todo.push(path);
                 continue;
             }
