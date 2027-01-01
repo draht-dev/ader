@@ -16,7 +16,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use ader_config::Config;
-use ader_core::{Event, ProjectContext, Report, Task};
+use ader_core::{Conversation, Event, ProjectContext, Report, Task};
 use ader_hooks::{env_credentials, env_secrets, Redactor};
 use ader_mcp::Servers;
 use ader_tools::ToolHost;
@@ -269,9 +269,16 @@ fn run(options: Options) -> ExitCode {
     }
     let task = Task { prompt: &prompt, project_root: &root, config: &config, session: options.session };
     let report = if mode == Mode::Json {
-        events::run(&agent, &task, &cancel, &mut |event| progress(event), &mut |record| {
-            events::write_line(&record);
-        })
+        events::run(
+            &agent,
+            &mut Conversation::new(),
+            &task,
+            &cancel,
+            &mut |event| progress(event),
+            &mut |record| {
+                events::write_line(&record);
+            },
+        )
     } else {
         agent.run(&task, &cancel, &mut |event| progress(&event))
     };

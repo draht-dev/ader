@@ -97,8 +97,9 @@ final answer is the `final_answer` event, not a bare text line.
 writes responses and events to stdout. Other flags (`-C`, `--model`, `--effort`, `--no-session`)
 apply. Config (global and project) is read once at start.
 
-One task runs at a time. Each `prompt` is an independent task with a fresh conversation (there
-is no session continuation yet), with its own session log unless `--no-session`.
+One task runs at a time. The prompts of one process share a conversation, as in [line mode](repl.md):
+the model sees the earlier prompts and answers, and budgets count per prompt. `new_session` starts a
+fresh one. Each prompt has its own session log unless `--no-session`.
 
 ### Commands
 
@@ -109,6 +110,7 @@ the `id`. Responses and events can interleave; correlate by `id`.
 |---|---|---|---|
 | `prompt` | `message` (string, non-empty) | `{"disposition": "started"}` | Starts a task. The response means accepted; the task's events follow, tagged with this `id`, ending with `task_end`. |
 | `abort` | none | `{"aborted": true}` when the task ended cancelled, else `{"aborted": false}` (no task running, or the task finished before the abort took effect) | Cancels the running task only, not the process. If a task runs, the response is sent after its `task_end`. |
+| `new_session` | none | `{"cancelled": false}` | Starts a fresh conversation for the next prompt. Fails with `busy` while a task runs. |
 | `get_state` | none | `{"model", "role", "effort", "isStreaming", "promptId", "tasksRun", "projectRoot"}` | `model` is `provider/id`, with a role its first model; `role` is null without one; `isStreaming` is true while a task runs, `promptId` its request id (or null). |
 | `shutdown` | none | `{}` | Cancels a running task, waits for its `task_end`, answers, and exits 0. Every `shutdown` request received before exit is answered. |
 
@@ -127,7 +129,7 @@ A failed response has `success: false`, a human `error` and a stable `code`:
 | `line_too_long` | A line is over 1 MiB (1048576 bytes; CR and LF are not counted). It is discarded through its LF (or EOF) and answered once, with `command: "parse"`. |
 | `unsupported` | Unknown command (including draht commands ader does not have). |
 | `invalid_request` | `prompt` without a string `message`, or an empty one. |
-| `busy` | `prompt` while a task runs. |
+| `busy` | `prompt` or `new_session` while a task runs. |
 | `shutting_down` | `prompt` after `shutdown` or a signal. |
 
 Blank lines (empty or only whitespace) are ignored and get no response. Commands are read at most 16 ahead of the one being handled; beyond that ader stops reading stdin, so a client that does not read stdout is held back instead of growing ader's memory. The same holds for `abort` and `shutdown` requests waiting for an answer: at 64 of them ader stops reading until the task ends and answers them (request ids are limited to 1024 bytes for this reason).
@@ -159,10 +161,10 @@ Framing, `id` correlation, the `response` record (`command`, `success`, `data`, 
 - Failed responses add `code`.
 - `shutdown` is ader's; draht shuts down on stdin EOF only (ader does that too).
 - Not implemented, answered with `unsupported`: `steer`, `follow_up`, `clear_queue`,
-  `new_session`, `get_messages`, model and thinking commands, queue modes, `compact`, retry,
+  `get_messages`, model and thinking commands, queue modes, `compact`, retry,
   `bash` and the extension UI records.
+- `new_session` takes no `parentSession` and never answers `cancelled: true`.
 - `get_state` has its own field set (draht's `model` is an object; ader's is a string).
 - `abort` answers `{"aborted": ...}` data; draht answers without data.
-- A prompt is an independent task; draht continues the session.
 
 If a task thread fails unexpectedly, the client gets an `error` event and a `task_end` with exit `error`, `turns`, `scripts`, `scripts_failed` and every `usage` field null (what the task did and billed before it failed is not known).

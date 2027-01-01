@@ -3,7 +3,7 @@
 
 use std::sync::atomic::AtomicBool;
 
-use ader_core::{Agent, Event, Report, Task};
+use ader_core::{Agent, Conversation, Event, Report, Task};
 use ader_hooks::now_rfc3339;
 use ader_llm::{Usage, UsageKnown};
 use serde_json::{json, Value};
@@ -35,15 +35,17 @@ pub fn write_line(record: &Value) {
 }
 
 /// Runs `task` and hands every event to `emit`, ending with `final_answer`, `error` (when the
-/// task failed) and `task_end`. `observe` sees the agent's events first, for human output.
+/// task failed) and `task_end`. The task goes on with `conversation`. `observe` sees the agent's events
+/// first, for human output.
 pub fn run(
     agent: &Agent,
+    conversation: &mut Conversation,
     task: &Task,
     cancel: &AtomicBool,
     observe: &mut dyn FnMut(&Event),
     emit: &mut dyn FnMut(Value),
 ) -> Report {
-    let report = agent.run(task, cancel, &mut |event| {
+    let report = agent.run_in(conversation, task, cancel, &mut |event| {
         observe(&event);
         emit(of_event(&event));
     });

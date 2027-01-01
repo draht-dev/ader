@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn the_next_rpc_prompt_has_not_seen_the_first_prompts_files() {
+fn after_new_session_the_next_rpc_prompt_has_not_seen_the_first_prompts_files() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("file");
     fs::write(&path, "original").unwrap();
@@ -18,6 +18,8 @@ fn the_next_rpc_prompt_has_not_seen_the_first_prompts_files() {
         assert_eq!(end["scripts_failed"], 0, "{end}");
         if prompt == "first" {
             fs::write(&path, "edited").unwrap();
+            rpc.send(r#"{"id":"n","type":"new_session"}"#);
+            assert_eq!(rpc.response("n")["success"], true);
         }
     }
     assert!(rpc.finish().status.success());
