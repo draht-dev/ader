@@ -1,6 +1,7 @@
 //! `ader.toml`. Every key has a default, so ader runs without a file. See draht-dev/ader#1.
 
 mod deny;
+mod env_files;
 mod git;
 mod layer;
 mod mcp;
@@ -27,7 +28,7 @@ use toml_edit::{Document, Item, TableLike};
 
 use crate::toolchain::Places;
 
-pub use deny::{CommandPattern, DenyPattern, DenyRule, PathPattern};
+pub use deny::{is_env_file, CommandPattern, DenyPattern, DenyRule, PathPattern};
 pub use git::GitAccess;
 pub use layer::global_config_file;
 pub use mcp::{Mcp, McpHost, McpServer, McpTransport, McpUrl, Part, Template};
@@ -42,7 +43,7 @@ const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
 const SECTIONS: &[&str] = &["model", "allow", "budget", "hooks", "code", "sandbox"];
 const MODEL_KEYS: &[&str] = &["use", "effort", "max_tokens", "cache_ttl"];
-const ALLOW_KEYS: &[&str] = &["read", "write", "exec", "net"];
+const ALLOW_KEYS: &[&str] = &["read", "write", "exec", "net", "env_files"];
 const BUDGET_KEYS: &[&str] = &[
     "max_file_kb",
     "script_s",
@@ -160,6 +161,9 @@ pub struct Allow {
     /// Hosts `net.fetch` and the programs of `exec` may reach. Empty: no network. The model provider's
     /// own traffic is not bound by it.
     pub net: Vec<NetRule>,
+    /// Whether `.env` files (see [`is_env_file`]) are like other files. If not, they are denied like a path of
+    /// `hooks.deny`.
+    pub env_files: bool,
 }
 
 /// Budgets of one task (one `ader -p` run).
@@ -244,6 +248,7 @@ impl Default for Config {
                 write: vec![".".into()],
                 exec: Vec::new(),
                 net: Vec::new(),
+                env_files: false,
             },
             budget: Budget {
                 max_file_kb: 1024,
@@ -284,6 +289,7 @@ impl Config {
                 layer::check_project(&layer, label, None)?;
                 layer::check_net(None, None, &layer, label)?;
                 git::check(None, None, &layer, label)?;
+                env_files::check(None, None, &layer, label)?;
                 let mcp = mcp::merge(None, Some(&layer), layer.config.sandbox.backend)?;
                 Ok(Config { mcp, ..layer.config })
             }
@@ -319,6 +325,7 @@ impl Config {
         if let Some(project) = &project {
             layer::check_net(global.as_ref(), global_file, project, project_label)?;
             git::check(global.as_ref(), global_file, project, project_label)?;
+            env_files::check(global.as_ref(), global_file, project, project_label)?;
         }
         let mut config = match (&global, &project) {
             (Some(global), Some(project)) => {
@@ -603,6 +610,9 @@ impl Source<'_> {
         }
         if let Some(item) = table.get("net") {
             out.net = self.hosts(item, "allow.net")?;
+        }
+        if let Some(item) = table.get("env_files") {
+            out.env_files = self.boolean(item, env_files::KEY)?;
         }
         Ok(())
     }

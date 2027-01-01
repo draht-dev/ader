@@ -48,7 +48,13 @@ fn project() -> (Gone, PathBuf) {
 }
 
 fn sandbox(root: &Path, write: &str) -> Sandbox {
-    let allow = Allow { read: vec![".".into()], write: vec![write.into()], exec: vec![], net: vec![] };
+    let allow = Allow {
+        read: vec![".".into()],
+        write: vec![write.into()],
+        exec: vec![],
+        net: vec![],
+        env_files: false,
+    };
     Sandbox::new(root, &allow).unwrap()
 }
 

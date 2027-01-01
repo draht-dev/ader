@@ -227,6 +227,7 @@ impl<'a> Git<'a> {
             overlays: Vec::new(),
             views,
             read_only,
+            hidden: Vec::new(),
             scratch: Os::new(&scratch),
             net: Net::None,
             landlock_abi_cap: None,

@@ -7,8 +7,8 @@ Review changes before running them outside ader.
 
 ## Before opening an unfamiliar project
 
-Without configuration, tools can read and write the project and cannot run programs
-or use the network. A project can change those defaults, including setting
+Without configuration, tools can read and write the project except for
+[`.env` files](budgets.md#env-files), and cannot run programs or use the network. A project can change those defaults, including setting
 `sandbox.backend = "off"`, but only your global file can list hosts for the network. It
 can define [MCP servers](mcp.md#servers-of-a-project-file), but they get no variable and
 no connection that your global file does not permit.
@@ -67,7 +67,8 @@ that refused the call. Earlier writes can persist even if a later call fails.
   the project must fit the global roots by name and after resolution. Removing or
   renaming a symlink acts on the link.
 - `hooks.deny` refuses paths and commands by pattern even where these lists allow them.
-  It stops mistakes. It does not confine programs. See [deny patterns](budgets.md#deny-patterns).
+  Programs in the sandbox cannot read or change them either. `.env` files are denied by default.
+  See [deny patterns](budgets.md#deny-patterns) for what this does not cover.
 - `allow.net` lists the hosts that `net.fetch` and, through ader's proxy, programs may
   reach. Without an entry there is no `net.fetch`. A listed host is trusted with
   whatever a script sends to it. See [network access](network.md).

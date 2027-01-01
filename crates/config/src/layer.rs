@@ -136,6 +136,9 @@ pub(crate) fn narrow(
     if let Some(v) = m.pick("allow.net", |c| &c.allow.net, |g, p| hosts_within(g, p))? {
         out.allow.net = v;
     }
+    if let Some(v) = m.pick(crate::env_files::KEY, |c| &c.allow.env_files, crate::env_files::no_more)? {
+        out.allow.env_files = v;
+    }
     // With the sandbox off, `exec` is refused because of this. When the global file names no hosts, a project's
     // empty list closes the network for scripts, and for programs only where a sandbox confines them.
     out.net_emptied = out.allow.net.is_empty() && !global.config.allow.net.is_empty();

@@ -5,27 +5,59 @@
 //! above it resolved, and fully resolved. A pattern that starts with plain names covers what
 //! these names lead to as well, so that neither a link to a denied file nor the target of a
 //! denied link gets past it.
+//!
+//! `.env` files are denied in the same places unless `allow.env_files` is set. What a path denies is also kept from
+//! the programs in the sandbox, see [`Deny::hidden`].
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs;
+use std::io::{self, ErrorKind};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use ader_config::{CommandPattern, DenyPattern, DenyRule, PathPattern};
+use ader_config::{is_env_file, CommandPattern, DenyPattern, DenyRule, PathPattern};
 use ader_engine::{CallContext, HostError};
 use ader_hooks::{Violation, ViolationKind};
 
+use crate::gitconfig::SCAN_ENTRIES;
 use crate::paths::{lookup_chain, Sandbox};
+use crate::sandbox::too_deep;
 
 pub struct Deny {
     paths: Vec<(DenyRule, PathPattern)>,
     commands: Vec<(DenyRule, CommandPattern)>,
+    /// `.env` files are like other files.
+    env_files: bool,
+}
+
+/// What is denied and there when a program starts.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Hidden {
+    /// Real files and directories, none of them in another one.
+    pub files: BTreeSet<PathBuf>,
+    pub dirs: BTreeSet<PathBuf>,
+    /// Symbolic links with a denied name. What they lead to is among the others.
+    pub links: BTreeSet<PathBuf>,
+}
+
+impl Hidden {
+    /// Every one of them.
+    pub fn all(&self) -> impl Iterator<Item = &PathBuf> {
+        self.files.iter().chain(&self.dirs).chain(&self.links)
+    }
+
+    /// The directory around `path`, or `path` itself, that is hidden.
+    pub fn around(&self, path: &Path) -> Option<&PathBuf> {
+        path.ancestors().find_map(|above| self.dirs.get(above))
+    }
 }
 
 impl Deny {
-    pub fn new(rules: &[DenyRule]) -> Self {
-        let mut deny = Self { paths: Vec::new(), commands: Vec::new() };
+    pub fn new(rules: &[DenyRule], env_files: bool) -> Self {
+        let mut deny = Self { paths: Vec::new(), commands: Vec::new(), env_files };
         for rule in rules {
             match rule.pattern() {
                 DenyPattern::Path(p) => deny.paths.push((rule.clone(), p.clone())),
@@ -72,11 +104,15 @@ impl Deny {
         ctx: &CallContext<'_>,
     ) -> Result<(), HostError> {
         let Some(view) = self.view(sb) else { return Ok(()) };
-        for (raw, path) in [(raw_from, from), (raw_to, to)] {
-            view.check(raw, &names(sb, raw, path))?;
+        let dir = fs::symlink_metadata(from).is_ok_and(|m| m.is_dir());
+        // A directory can be called `.env`, and so can a link to one. A file of that name keeps its place.
+        let new_dir = from.is_dir() && fs::symlink_metadata(to).is_err();
+        for (raw, path, dir) in [(raw_from, from, false), (raw_to, to, new_dir)] {
+            view.check_as(raw, &names(sb, raw, path), dir)?;
             view.check_link(sb, raw, path)?;
         }
-        if !fs::symlink_metadata(from).is_ok_and(|m| m.is_dir()) {
+        // A `.env` file in it is denied wherever it goes.
+        if view.rules.is_empty() || !dir {
             return Ok(());
         }
         let links = view.links(sb);
@@ -120,9 +156,94 @@ impl Deny {
         Some(Listing { view: Arc::new(view), start: path.to_owned(), bases: names(sb, raw, path) })
     }
 
+    /// What a program must not see of the places it may read or write: everything that is denied there now, and every directory
+    /// that cannot be searched, because a program could open it. `alive` is asked again and again.
+    pub fn hidden(
+        &self,
+        sb: &Sandbox,
+        alive: &dyn Fn() -> Result<(), HostError>,
+    ) -> Result<Hidden, HostError> {
+        let Some(view) = self.view(sb) else { return Ok(Hidden::default()) };
+        let mut found = Hidden::default();
+        // Each place once, however many names it has. What is in a directory comes right after it in this order.
+        let roots: BTreeSet<&PathBuf> = sb.read_roots().iter().chain(sb.write_roots()).collect();
+        let (mut left, mut todo, mut last) = (SCAN_ENTRIES, Vec::new(), None::<&PathBuf>);
+        for root in roots {
+            if last.is_some_and(|last| root.starts_with(last)) {
+                continue;
+            }
+            last = Some(root);
+            alive()?;
+            let Ok(meta) = fs::symlink_metadata(root) else { continue };
+            if view.covering(root).is_some() || (!meta.is_dir() && view.is_env_file(root)) {
+                found.add(root, meta.is_dir());
+            } else if meta.is_dir() {
+                todo.push((root, root.clone()));
+            }
+        }
+        // A root can be a link with a denied name, and above it only what that leads to was looked at.
+        for name in sb.root_names() {
+            let Ok(real) = sb.resolve(name, true) else { continue };
+            if view.check(name, &names(sb, name, &real)).is_err() {
+                found.add_target(&real);
+            }
+        }
+        while let Some((root, dir)) = todo.pop() {
+            alive()?;
+            if too_deep(root, &dir) {
+                found.add(&dir, true);
+                continue;
+            }
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                // It is gone.
+                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => continue,
+                Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                    found.add(&dir, true);
+                    continue;
+                }
+                Err(e) => return Err(unsearched(sb, &dir, &e)),
+            };
+            for entry in entries {
+                let entry = entry.map_err(|e| unsearched(sb, &dir, &e))?;
+                left = left.checked_sub(1).ok_or_else(too_many)?;
+                if left % 1024 == 0 {
+                    alive()?;
+                }
+                let kind = match entry.file_type() {
+                    Ok(kind) => kind,
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Err(e) => return Err(unsearched(sb, &entry.path(), &e)),
+                };
+                let denied = view.denies_entry(&dir, &entry.file_name());
+                if !denied && !kind.is_dir() {
+                    continue;
+                }
+                let path = entry.path();
+                if !denied {
+                    todo.push((root, path));
+                } else if kind.is_symlink() {
+                    // A link that leads nowhere shows nothing.
+                    if let Ok(real) = path.canonicalize() {
+                        found.add_target(&real);
+                    }
+                    found.links.insert(path);
+                } else {
+                    found.add(&path, kind.is_dir());
+                }
+            }
+        }
+        // Nothing can be put over what is in a directory that is hidden itself.
+        let inside = |path: &PathBuf| path.ancestors().skip(1).any(|above| found.dirs.contains(above));
+        let files = found.files.iter().filter(|p| !inside(p)).cloned().collect();
+        let dirs = found.dirs.iter().filter(|p| !inside(p)).cloned().collect();
+        let links = found.links.iter().filter(|p| !inside(p)).cloned().collect();
+        Ok(Hidden { files, dirs, links })
+    }
+
     /// The path patterns and where their plain names lead at this moment.
     fn view(&self, sb: &Sandbox) -> Option<View> {
-        if self.paths.is_empty() {
+        if self.paths.is_empty() && self.env_files {
             return None;
         }
         let rules = self.paths.iter().map(|(rule, pattern)| {
@@ -135,7 +256,23 @@ impl Deny {
                 .filter(|real| *real != written);
             Rule { rule: rule.clone(), pattern: pattern.clone(), real }
         });
-        Some(View { root: sb.root().to_owned(), rules: rules.collect() })
+        Some(View { root: sb.root().to_owned(), rules: rules.collect(), env_files: self.env_files })
+    }
+}
+
+impl Hidden {
+    fn add(&mut self, path: &Path, dir: bool) {
+        if dir { &mut self.dirs } else { &mut self.files }.insert(path.to_owned());
+    }
+
+    /// What a link with a denied name leads to.
+    fn add_target(&mut self, real: &Path) {
+        let Ok(meta) = fs::metadata(real) else { return };
+        // `.env` can lead to `/dev/null`, which every program needs and which holds nothing.
+        let kind = meta.file_type();
+        if !kind.is_char_device() && !kind.is_block_device() {
+            self.add(real, meta.is_dir());
+        }
     }
 }
 
@@ -149,9 +286,28 @@ struct Rule {
 struct View {
     root: PathBuf,
     rules: Vec<Rule>,
+    /// [`Deny::env_files`].
+    env_files: bool,
 }
 
 impl View {
+    /// Whether `path` is denied as a `.env` file. A directory of that name is not, and a link to one neither.
+    fn is_env_file(&self, path: &Path) -> bool {
+        !self.env_files && path.file_name().is_some_and(|name| is_env_file(name.as_bytes())) && !path.is_dir()
+    }
+
+    /// Whether the entry `name` of `dir` is denied, when nothing above it is. Most entries of a project are asked about
+    /// before every program, so the common pattern `**/name` does not look at the whole path again.
+    fn denies_entry(&self, dir: &Path, name: &OsStr) -> bool {
+        let by_name = |rule: &&Rule| {
+            rule.pattern.name_only() && rule.pattern.covers(0, std::iter::once(name.as_bytes()))
+        };
+        self.rules.iter().any(|rule| by_name(&rule))
+            || (self.rules.iter().any(|rule| !rule.pattern.name_only())
+                && self.covering(&dir.join(name)).is_some())
+            || (is_env_file(name.as_bytes()) && self.is_env_file(&dir.join(name)))
+    }
+
     /// The first pattern that covers `path`, an absolute path without `.` and `..`.
     fn covering(&self, path: &Path) -> Option<&DenyRule> {
         let covers = |rule: &&Rule| {
@@ -171,10 +327,18 @@ impl View {
     }
 
     fn check(&self, raw: &str, names: &BTreeSet<PathBuf>) -> Result<(), HostError> {
-        match names.iter().find_map(|name| self.covering(name)) {
-            Some(rule) => Err(refused(format!("`{raw}` is denied by the pattern `{rule}`"))),
-            None => Ok(()),
+        self.check_as(raw, names, false)
+    }
+
+    /// `dir`: a directory is meant, whatever is there now.
+    fn check_as(&self, raw: &str, names: &BTreeSet<PathBuf>, dir: bool) -> Result<(), HostError> {
+        if let Some(rule) = names.iter().find_map(|name| self.covering(name)) {
+            return Err(refused(format!("`{raw}` is denied by the pattern `{rule}`")));
         }
+        if !dir && names.iter().any(|name| self.is_env_file(name)) {
+            return Err(env_file(raw));
+        }
+        Ok(())
     }
 
     /// The symlinks the patterns' plain names lead through.
@@ -212,6 +376,7 @@ impl Listing {
     pub fn leaves_out(&self, entry: &Path) -> bool {
         let inside = entry.strip_prefix(&self.start).unwrap_or(entry);
         self.bases.iter().any(|base| self.view.covering(&base.join(inside)).is_some())
+            || self.view.is_env_file(entry)
     }
 }
 
@@ -241,6 +406,42 @@ fn names(sb: &Sandbox, raw: &str, path: &Path) -> BTreeSet<PathBuf> {
         }
     }
     [Some(spelled), sb.resolve(raw, false).ok(), Some(path.to_owned())].into_iter().flatten().collect()
+}
+
+fn unsearched(sb: &Sandbox, path: &Path, e: &io::Error) -> HostError {
+    HostError::new(format!("exec: cannot look for denied files in `{}`: {e}", sb.display(path)))
+}
+
+fn too_many() -> HostError {
+    Violation {
+        kind: ViolationKind::Deny,
+        rule: "hooks.deny".into(),
+        limit: Some(SCAN_ENTRIES as u64),
+        used: None,
+        message: format!(
+            "exec is refused: programs may use more than {SCAN_ENTRIES} files and folders, too many to find the denied \
+             ones among them"
+        ),
+        hint: "Only the user can change this: a shorter `read` list under [allow] in ader.toml leaves out folders that \
+               programs do not need."
+            .into(),
+    }
+    .into()
+}
+
+fn env_file(raw: &str) -> HostError {
+    Violation {
+        kind: ViolationKind::Deny,
+        rule: "allow.env_files".into(),
+        limit: None,
+        used: None,
+        message: format!("`{raw}` is denied: `.env` files usually hold secrets"),
+        hint: "Do not look for another way to it. `.env.example` and the like can be read and written. If the task needs the \
+               file itself, say so in your answer: only the user can set `env_files = true` under [allow] in the global \
+               ader.toml."
+            .into(),
+    }
+    .into()
 }
 
 fn refused(message: String) -> HostError {

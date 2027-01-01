@@ -1,10 +1,12 @@
 //! Landlock: the file-system and network rules of the native backend.
 
+use std::collections::BTreeSet;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
 use landlock::{
     make_bitflags, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, PathBeneath, PathFd,
-    Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, Scope, ABI,
+    Ruleset, RulesetAttr, RulesetCreated, RulesetCreatedAttr, RulesetStatus, Scope, ABI,
 };
 
 use rustix::fs::{fstat, openat2, FileType, Mode, OFlags, ResolveFlags, CWD};
@@ -79,7 +81,15 @@ pub fn restrict(spec: &Spec) -> Result<ABI, String> {
         .map(|p| (p.as_path(), read))
         .chain([(scratch.as_path(), all)])
         .chain(devices.into_iter().map(|p| (p, file)));
+    let hidden: BTreeSet<PathBuf> = spec.hidden.iter().map(|(path, _)| path.to_path()).collect();
     for (path, access) in rules {
+        if path.ancestors().any(|above| hidden.contains(above)) {
+            continue;
+        }
+        if holds(&hidden, path) {
+            ruleset = around(ruleset, path, access, &hidden)?;
+            continue;
+        }
         // A path that does not exist (or cannot be opened) grants nothing: that only narrows the rules.
         let Ok(fd) = PathFd::new(path) else { continue };
         // Directory-only rights are refused for a file.
@@ -127,6 +137,57 @@ pub fn restrict(spec: &Spec) -> Result<ABI, String> {
     }
     let abi = ABI::from(status.landlock);
     Ok(spec.landlock_abi_cap.map_or(abi, |cap| abi.min(ABI::from(i32::from(cap)))))
+}
+
+/// Whether one of `hidden` is `path` or in it. What is in a directory comes right after it in this order.
+fn holds(hidden: &BTreeSet<PathBuf>, path: &Path) -> bool {
+    hidden
+        .range::<Path, _>((Bound::Included(path), Bound::Unbounded))
+        .next()
+        .is_some_and(|next| next.starts_with(path))
+}
+
+/// Grants `access` to all in the directory `top` but what is `hidden`. Grants only add up, so a directory on the way to
+/// something hidden gets none as a whole, and each of its other entries gets one. Names can be listed everywhere below
+/// `top`: without that a program would find nothing in such a directory, and often not say so.
+fn around(
+    mut ruleset: RulesetCreated,
+    top: &Path,
+    access: BitFlags<AccessFs>,
+    hidden: &BTreeSet<PathBuf>,
+) -> Result<RulesetCreated, String> {
+    let failed =
+        |path: &Path, e: &dyn std::fmt::Display| format!("Landlock rule for {}: {e}", path.display());
+    let fd = PathFd::new(top).map_err(|e| failed(top, &e))?;
+    ruleset =
+        ruleset.add_rule(PathBeneath::new(fd, access & AccessFs::ReadDir)).map_err(|e| failed(top, &e))?;
+    let mut todo = vec![top.to_owned()];
+    while let Some(dir) = todo.pop() {
+        for entry in std::fs::read_dir(&dir).map_err(|e| failed(&dir, &e))? {
+            let path = entry.map_err(|e| failed(&dir, &e))?.path();
+            if hidden.contains(&path) {
+                continue;
+            }
+            if holds(hidden, &path) {
+                todo.push(path);
+                continue;
+            }
+            // What a link leads to has its own place among the grants, or none.
+            let flags = OFlags::PATH | OFlags::CLOEXEC;
+            let fd = match openat2(CWD, &path, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS) {
+                Ok(fd) => fd,
+                Err(Errno::LOOP | Errno::NOENT | Errno::NOTDIR) => continue,
+                Err(e) => return Err(format!("cannot open {}: {e}", path.display())),
+            };
+            let stat = fstat(&fd).map_err(|e| format!("cannot examine {}: {e}", path.display()))?;
+            let access = match FileType::from_raw_mode(stat.st_mode) {
+                FileType::Directory => access,
+                _ => access & AccessFs::from_file(MIN_ABI),
+            };
+            ruleset = ruleset.add_rule(PathBeneath::new(fd, access)).map_err(|e| failed(&path, &e))?;
+        }
+    }
+    Ok(ruleset)
 }
 
 /// Whether this kernel can enforce [`MIN_ABI`], decided by creating (not applying) a ruleset.

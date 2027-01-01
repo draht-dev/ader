@@ -196,6 +196,13 @@ const CASES: &[Case] = &[
         check: |c| assert_eq!(c.sandbox.git, GitAccess::Read),
     },
     Case {
+        field: "allow.env_files",
+        global: "[allow]\nenv_files = false\n",
+        loosening: "[allow]\nenv_files = true\n",
+        narrowing: "[allow]\nenv_files = false\n",
+        check: |c| assert!(!c.allow.env_files),
+    },
+    Case {
         field: "hooks.log",
         global: "[hooks]\nlog = true\n",
         loosening: "[hooks]\nlog = false\n",

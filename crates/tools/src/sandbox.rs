@@ -30,6 +30,7 @@ use ader_sandbox::{Backend, Handoff, Net, Os, Overlay, Spec, PROXY_ADDR, STATUS_
 use rustix::fs::{flock, FlockOperation};
 
 use crate::bwrap_advice::BwrapAdvice;
+use crate::deny::Hidden;
 use crate::exec;
 use crate::git::{self, Halt};
 use crate::gitconfig::{self, covers, first_below, GitPaths};
@@ -589,6 +590,8 @@ impl SandboxRuntime {
             applied: false,
             sb: sb.clone(),
             commits: Commits::Off,
+            hidden: run.hidden.all().cloned().collect(),
+            cwd: run.cwd.to_owned(),
             notices: self.notices.clone(),
         };
         let fail = |what: &str, e: &dyn std::fmt::Display| {
@@ -612,13 +615,21 @@ impl SandboxRuntime {
             overlays: Vec::new(),
             views: Vec::new(),
             read_only: Vec::new(),
+            hidden: Vec::new(),
             scratch: Os::new(&scratch),
             net: Net::None,
             landlock_abi_cap: self.landlock_abi_cap,
         };
+        if let Some(dir) = run.hidden.around(run.cwd) {
+            return Err(denied(format!(
+                "exec is refused: the program would start in `{}`, which is denied or cannot be searched for denied files",
+                sb.display(dir)
+            )));
+        }
+        let mut masks = Masks { dir: &job.dir, made: BTreeSet::new() };
         let mut roots = write_roots(sb);
         // A repository outside the write-root walk can name a write root, too.
-        let indexed = gitconfig::indexed(sb, &[], None)?.into_paths();
+        let mut indexed = gitconfig::indexed(sb, &[], None)?.into_paths();
         let may_commit = run.git && self.git == GitAccess::Commit;
         match chosen.backend {
             Backend::Landlock => {
@@ -631,6 +642,11 @@ impl SandboxRuntime {
                 // planted. The first spill of a host whose state was not set up would be that. A state
                 // directory that cannot be had (a link, a file) is left to the scan, which protects it.
                 let _ = ader_hooks::state_dir(sb.root());
+                // Not to be written either, so nothing above them is granted as a whole.
+                indexed.dirs.extend(run.hidden.dirs.iter().cloned());
+                indexed.files.extend(run.hidden.files.iter().chain(&run.hidden.links).cloned());
+                let real = run.hidden.files.iter().chain(&run.hidden.dirs);
+                spec.hidden = real.map(|path| (Os::new(path), Os::new(""))).collect();
                 let found = settled_scan(sb, &mut roots, self.scan_entries, true, indexed);
                 let closed = || Some(gitconfig::how_to_open(sb, &sb.git.closed()?));
                 if let Some(why) = found.incomplete.or_else(closed) {
@@ -663,6 +679,12 @@ impl SandboxRuntime {
                 found.independent.extend(indexed.dirs);
                 found.independent.extend(indexed.files);
                 found.git.crossed.extend(indexed.crossed);
+                let (files, dirs) = (&run.hidden.files, &run.hidden.dirs);
+                if files.len() + dirs.len() > MAX_HIDDEN {
+                    return Err(denied(format!(
+                        "exec is refused: more than {MAX_HIDDEN} denied files and folders would have to be kept from the program"
+                    )));
+                }
                 let (mut repos, mut signs) = (None, false);
                 if may_commit {
                     match self.repositories(sb, chosen, &job.dir) {
@@ -692,7 +714,30 @@ impl SandboxRuntime {
                     }
                     None => protected.map(Os::new).collect(),
                 };
-                let mut stage = |dest: &Path, name: &str| -> Result<PathBuf, HostError> {
+                let (mut covers, mut covered) = (Vec::new(), Vec::new());
+                if repos.is_some() {
+                    covers.extend((0..roots.len()).map(|i| Cover::new(job.dir.join(format!("cover-{i}")))));
+                }
+                for (path, dir) in files.iter().map(|p| (p, false)).chain(dirs.iter().map(|p| (p, true))) {
+                    // What is mounted read-only lies over the overlay. A directory stays closed: if Git could look into
+                    // it, it would take the files in it for removed ones.
+                    let open = !dir && !spec.read_only.iter().any(|fixed| path.starts_with(fixed.to_path()));
+                    let around = |(root, _): &(&PathBuf, &mut Cover)| path.starts_with(root) && path != *root;
+                    let inner = roots.iter().zip(&mut covers).filter(|_| open).filter(around);
+                    if let Some((root, cover)) = inner.max_by_key(|(root, _)| root.components().count()) {
+                        let inside = path.strip_prefix(root).unwrap_or(path);
+                        if cover.add(root, inside).map_err(|e| fail("denied files", &e))? {
+                            covered.push(path.clone());
+                            continue;
+                        }
+                    }
+                    let mask = masks.get(dir).map_err(|e| fail("denied files", &e))?;
+                    spec.hidden.push((Os::new(path), Os::new(mask)));
+                }
+                let mut stage = |dest: &Path,
+                                 name: &str,
+                                 cover: Option<&Cover>|
+                 -> Result<PathBuf, HostError> {
                     let (upper, work) =
                         (job.dir.join(format!("upper-{name}")), job.dir.join(format!("work-{name}")));
                     for d in [&upper, &work] {
@@ -705,6 +750,7 @@ impl SandboxRuntime {
                         .map_err(|e| fail("overlay directory", &e))?;
                     spec.overlays.push(Overlay {
                         dest: Os::new(dest),
+                        cover: cover.filter(|cover| cover.used()).map(|cover| Os::new(&cover.dir)),
                         upper: Os::new(&upper),
                         work: Os::new(&work),
                     });
@@ -712,11 +758,14 @@ impl SandboxRuntime {
                 };
                 let mut staged = Vec::new();
                 for (i, dest) in roots.iter().enumerate() {
-                    staged.push((dest.clone(), stage(dest, &i.to_string())?));
+                    if let Some(cover) = covers.get(i) {
+                        cover.finish().map_err(|e| fail("denied files", &e))?;
+                    }
+                    staged.push((dest.clone(), stage(dest, &i.to_string(), covers.get(i))?));
                 }
                 let git = match repos {
                     Some((mut repos, runner)) => {
-                        let upper = stage(&repos.top, "git")?;
+                        let upper = stage(&repos.top, "git", None)?;
                         repos.keep(&job.dir).map_err(|e| fail("the index of the repository", &e))?;
                         let why = git::log_message(run.argv0, run.args);
                         let (files, seen) = (staged.clone(), self.seen.clone());
@@ -728,7 +777,16 @@ impl SandboxRuntime {
                     .map_err(|e| fail("filesystem clock", &e))?;
                 let (protected, crossed) = (found.independent, found.git.crossed);
                 let overlays = staged;
-                job.plan = Plan::Staged(Box::new(Staged { overlays, protected, crossed, before, git }));
+                let hidden = run.hidden.all().cloned().collect();
+                job.plan = Plan::Staged(Box::new(Staged {
+                    overlays,
+                    protected,
+                    crossed,
+                    hidden,
+                    covered,
+                    before,
+                    git,
+                }));
             }
         }
         if self.proxy && run.proxy {
@@ -901,9 +959,114 @@ pub struct Run<'a> {
     pub proxy: bool,
     /// Whether it may commit, if the user allows that.
     pub git: bool,
+    /// What it must not see.
+    pub hidden: &'a Hidden,
+}
+
+/// How many denied files and folders bubblewrap can cover: each takes three of its at most 9,000 arguments.
+const MAX_HIDDEN: usize = 2000;
+
+/// What a program finds in the place of something denied, made in the directory of the call when it is needed. Nobody can
+/// open it. An empty file would be taken for the real one: `cp`, `rsync --delete` and Git would pass its emptiness on.
+struct Masks<'a> {
+    dir: &'a Path,
+    made: BTreeSet<PathBuf>,
+}
+
+impl Masks<'_> {
+    fn get(&mut self, dir: bool) -> std::io::Result<PathBuf> {
+        let path = self.dir.join(if dir { "denied-dir" } else { "denied-file" });
+        if self.made.insert(path.clone()) {
+            if dir {
+                DirBuilder::new().mode(0o700).create(&path)?;
+            } else {
+                OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+            }
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000))?;
+        }
+        Ok(path)
+    }
+}
+
+/// Why a change to something denied is refused.
+pub(crate) const DENIED: &str = "denied by the user's settings";
+/// What to do then.
+pub(crate) const INSTEAD: &str =
+    "Programs, Git included, may not change, replace or remove what the user denied. A switch, merge or reset that does so is \
+     for the user: say so in your answer.";
+
+/// Stands in for what is denied in one write root, as a layer of its overlay. Unlike a mount it can be replaced and removed:
+/// Git goes on when it cannot do that, or stops with half of its work done. So it does all of it, and the call is refused
+/// afterwards.
+struct Cover {
+    dir: PathBuf,
+    /// The directories on the way, in the order they were made, with what they are like in the project.
+    on_the_way: Vec<(PathBuf, fs::Metadata)>,
+}
+
+impl Cover {
+    fn new(dir: PathBuf) -> Self {
+        Self { dir, on_the_way: Vec::new() }
+    }
+
+    fn used(&self) -> bool {
+        self.dir.exists()
+    }
+
+    /// Covers the file `inside` of `root`. `false` if that is not possible: the directories on the way have to look as they
+    /// do in the project. Their group does not count, and with another one than the user's the overlay could not change them.
+    fn add(&mut self, root: &Path, inside: &Path) -> std::io::Result<bool> {
+        let mut missing = Vec::new();
+        for above in inside.ancestors().skip(1).filter(|above| !above.as_os_str().is_empty()) {
+            if self.dir.join(above).exists() {
+                break;
+            }
+            let meta = fs::symlink_metadata(root.join(above))?;
+            if meta.uid() != rustix::process::geteuid().as_raw() {
+                return Ok(false);
+            }
+            missing.push((self.dir.join(above), meta));
+        }
+        let mut new = DirBuilder::new();
+        new.recursive(true).mode(0o700).create(&self.dir)?;
+        for (path, meta) in missing.into_iter().rev() {
+            new.create(&path)?;
+            self.on_the_way.push((path, meta));
+        }
+        OpenOptions::new().write(true).create_new(true).mode(0o000).open(self.dir.join(inside))?;
+        Ok(true)
+    }
+
+    /// Gives the directories on the way the modes and times they have in the project.
+    fn finish(&self) -> std::io::Result<()> {
+        for (path, meta) in self.on_the_way.iter().rev() {
+            let times = fs::FileTimes::new().set_modified(meta.modified()?).set_accessed(meta.accessed()?);
+            File::open(path)?.set_times(times)?;
+            fs::set_permissions(path, fs::Permissions::from_mode(meta.mode() & 0o7777))?;
+        }
+        Ok(())
+    }
+}
+
+fn denied(message: String) -> HostError {
+    Violation {
+        kind: ViolationKind::Deny,
+        rule: "hooks.deny".into(),
+        limit: None,
+        used: None,
+        message,
+        hint: "Only the user can change this, with `deny` under [hooks], and with `env_files` under [allow] in the global \
+               ader.toml."
+            .into(),
+    }
+    .into()
 }
 
 struct Staged {
+    /// What was denied when the program started.
+    hidden: BTreeSet<PathBuf>,
+    /// Those of it that a [`Cover`] stood in for.
+    covered: Vec<PathBuf>,
     overlays: Vec<(PathBuf, PathBuf)>,
     protected: BTreeSet<PathBuf>,
     crossed: BTreeSet<PathBuf>,
@@ -985,6 +1148,10 @@ pub struct Job {
     applied: bool,
     sb: Sandbox,
     commits: Commits,
+    /// What was kept from the program.
+    hidden: BTreeSet<PathBuf>,
+    /// Where it started.
+    cwd: PathBuf,
     notices: Arc<Mutex<Vec<String>>>,
 }
 
@@ -1050,7 +1217,10 @@ impl Job {
             Commits::On => refusal::Git::Commit,
             Commits::Impossible(why) => refusal::Git::NoCommit(why),
         };
-        refusal::hint(matches!(self.plan, Plan::Native(_)), git, code, stderr)
+        let refused = refusal::hint(matches!(self.plan, Plan::Native(_)), git, code, stderr);
+        let named = refusal::denied_file(&self.hidden, &self.cwd, code, stderr);
+        let hints = [refused, named.map(|path| refusal::is_denied(&self.sb.display(path)))];
+        hints.into_iter().flatten().reduce(|a, b| a + " " + &b)
     }
 
     /// Why the program could not commit although the user allows it.
@@ -1204,7 +1374,7 @@ fn finish_staged(
     alive: &(dyn Fn() -> Result<(), Stop> + Sync),
     touched: &mut bool,
 ) -> Result<Outcome, HostError> {
-    let Staged { overlays, protected, crossed, before, git } = plan;
+    let Staged { overlays, protected, crossed, hidden, covered, before, git } = plan;
     let not_applied = |why: &str| {
         HostError::new(format!(
             "exec: the program's changes were NOT applied ({why}); nothing was changed in the project"
@@ -1218,6 +1388,15 @@ fn finish_staged(
     };
     let mut changes = Vec::new();
     let mut refused: Vec<(PathBuf, String)> = Vec::new();
+    // Whatever a program did to a stand-in counts, also if it looks like the real one now.
+    for path in covered {
+        let root = overlays.iter().filter(|(dest, _)| path.starts_with(dest));
+        let root = root.max_by_key(|(dest, _)| dest.components().count());
+        let left = root.and_then(|(dest, upper)| Some(upper.join(path.strip_prefix(dest).ok()?)));
+        if left.is_some_and(|left| fs::symlink_metadata(left).is_ok()) {
+            refused.push((path.clone(), DENIED.into()));
+        }
+    }
     // A call that is discarded anyway has no use for the clock.
     let never = || Ok(());
     for (dest, upper) in overlays {
@@ -1240,6 +1419,13 @@ fn finish_staged(
     let roots: Vec<PathBuf> = overlays.iter().map(|(d, _)| d.clone()).collect();
     let policy = Policy::new(sb, &roots, protected, crossed, alive);
     for change in &changes {
+        // A link with a denied name has no stand-in, and a directory can go with what is denied in it. Something else can
+        // be in its place.
+        let removes = change.replaces || !matches!(change.kind, stage::Kind::Dir | stage::Kind::Mode(_));
+        if covers(hidden, &change.path) || (removes && first_below(hidden, &change.path).is_some()) {
+            refused.push((change.path.clone(), DENIED.into()));
+            continue;
+        }
         match policy.refuse(change) {
             Ok(Some(why)) => refused.push((change.path.clone(), why)),
             // A missing parent has no live subtree to check for removal. A new symlink there
@@ -1256,7 +1442,10 @@ fn finish_staged(
     }
     // The way out, as far as the rules for the project do not say it.
     let mut instead: Vec<&str> = Vec::new();
-    if !refused.is_empty() {
+    if refused.iter().any(|(_, why)| why == DENIED) {
+        instead.push(INSTEAD);
+    }
+    if refused.iter().any(|(_, why)| why != DENIED) {
         instead.push(
             "A program may not change protected paths (`.git`, `.ader`, `ader.toml`, git hooks and included git \
              config with the links and directories on the way to them, `commondir`, `gitdir`, entries named \
@@ -1277,7 +1466,7 @@ fn finish_staged(
     let looked = git.as_ref().map_or(Ok(None), |git| git.take(before, alive)).and_then(|found| {
         take = found;
         // Nothing gets into the repository of a call that is refused anyway.
-        take.as_mut().filter(|_| refused.is_empty()).map_or(Ok(()), |take| take.lock(&changes))
+        take.as_mut().filter(|_| refused.is_empty()).map_or(Ok(()), |take| take.lock(&changes, hidden))
     });
     match looked {
         Ok(()) => {}
@@ -1296,6 +1485,7 @@ fn finish_staged(
     }
     if !refused.is_empty() {
         refused.sort();
+        refused.dedup();
         return Err(protected_violation(
             format!(
                 "the program's changes were NOT applied (nothing was changed in the project): {}",
@@ -1750,6 +1940,7 @@ mod tests {
             write: write.iter().map(|s| (*s).to_owned()).collect(),
             exec: vec![],
             net: vec![],
+            env_files: false,
         }
     }
 
@@ -1769,8 +1960,15 @@ mod tests {
         let overlays = vec![(root.clone(), upper)];
         let mut applied = false;
         let before = stage::Before::now(&root, &job, &[], stage::Listed::default()).unwrap();
-        let plan =
-            Staged { overlays, protected: BTreeSet::new(), crossed: BTreeSet::new(), before, git: None };
+        let plan = Staged {
+            hidden: BTreeSet::new(),
+            covered: Vec::new(),
+            overlays,
+            protected: BTreeSet::new(),
+            crossed: BTreeSet::new(),
+            before,
+            git: None,
+        };
         let mut finish = |stop| finish_staged(&sb, &plan, &job, true, &|| Err(stop), &mut applied);
         let outcome = finish(Stop::CommandTimeout).unwrap();
         assert!(outcome.timed_out && outcome.applied == 0, "{outcome:?}");
@@ -2183,6 +2381,8 @@ mod tests {
             applied: false,
             sb: Sandbox::new(root, &allow(&["."])).unwrap(),
             commits: Commits::Off,
+            hidden: BTreeSet::new(),
+            cwd: root.to_owned(),
             notices: Arc::default(),
         }
     }

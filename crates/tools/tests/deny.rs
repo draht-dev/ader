@@ -1,7 +1,7 @@
 //! `hooks.deny` on the real host functions: no spelling, link or move gets past a pattern.
 
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -237,7 +237,7 @@ fn a_listing_leaves_denied_entries_out_and_says_so() {
     assert_denied(call(&h, "fs.list", json!({"path": "private"})), "private");
     assert_denied(call(&h, "fs.list", json!({"path": "src/private", "recursive": true})), "src/private");
     // Without anything left out the field is absent.
-    let free = host(root, &["**/nothing-has-this-name"], |_| {});
+    let free = host(root, &["**/nothing-has-this-name"], |config| config.allow.env_files = true);
     let result = call(&free, "fs.list", json!({"path": "src"})).unwrap();
     assert_eq!(result.get("denied"), None);
     assert_eq!(result["entries"].as_array().unwrap().len(), 3);
@@ -256,4 +256,62 @@ fn a_denied_command_line_is_not_started() {
     exec("touch", json!(["ok"])).unwrap();
     exec("true", json!(["x"])).expect("the pattern has no wildcard");
     assert!(dir.path().join("ok").exists());
+}
+
+#[test]
+fn env_files_are_denied_unless_the_user_opens_them() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    for path in [".env", "web/.env.local", ".env.example", ".envrc", "venv/.env/bin/tool"] {
+        put(root, path);
+    }
+    symlink("../.env", root.join("web/innocent")).unwrap();
+    let closed = host(root, &[], |_| {});
+    let refused = |result: Result<Value, HostError>, what: &str| {
+        let e = result.expect_err(what);
+        assert_eq!(
+            (&e.fields["kind"], &e.fields["rule"]),
+            (&json!("deny"), &json!("allow.env_files")),
+            "{what}"
+        );
+    };
+    for path in [".env", "web/../.env", "web/.env.local", "web/.env.new"] {
+        refused(read(&closed, path), path);
+        refused(write(&closed, path), path);
+        refused(remove(&closed, path), path);
+        refused(rename(&closed, path, "moved"), path);
+        refused(rename(&closed, ".envrc", path), path);
+    }
+    refused(read(&closed, "web/innocent"), "a link to one");
+    for path in [".env.example", ".envrc", "venv/.env/bin/tool"] {
+        read(&closed, path).expect(path);
+    }
+    let (paths, left_out) = list(&closed, ".", true);
+    assert!(!paths.iter().any(|p| p == ".env" || p == "web/.env.local"), "{paths:?}");
+    assert!(paths.iter().any(|p| p == "venv/.env/bin/tool") && left_out == 2, "{left_out}: {paths:?}");
+    // It keeps its name in a folder that moves.
+    rename(&closed, "web", "site").unwrap();
+    refused(read(&closed, "site/.env.local"), "after the move");
+    // A folder can have the name, and what nobody can list does not stop a move when there are no patterns.
+    put(root, "plain/closed/a");
+    fs::set_permissions(root.join("plain/closed"), fs::Permissions::from_mode(0o000)).unwrap();
+    rename(&closed, "plain", "site/.env").unwrap();
+    fs::set_permissions(root.join("site/.env/closed"), fs::Permissions::from_mode(0o700)).unwrap();
+    rename(&closed, "site/.env", "plain").unwrap();
+    // Neither a folder nor a link to one takes the place of a file.
+    symlink("plain", root.join("to_plain")).unwrap();
+    let before = fs::read(root.join(".env")).unwrap();
+    refused(rename(&closed, "plain", ".env"), "a folder");
+    refused(rename(&closed, "to_plain", ".env"), "a link");
+    assert_eq!(fs::read(root.join(".env")).unwrap(), before);
+    // Where no file is, a link to a folder can have the name.
+    rename(&closed, "to_plain", "site/.env").unwrap();
+    symlink(".", root.join("site/here")).unwrap();
+    rename(&closed, "site/here", "site/plain").unwrap();
+
+    let open = host(root, &[], |config| config.allow.env_files = true);
+    for path in [".env", "site/.env.local", "site/innocent"] {
+        read(&open, path).expect(path);
+    }
+    assert_eq!(list(&open, ".", true).1, 0);
 }

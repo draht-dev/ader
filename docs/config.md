@@ -32,8 +32,8 @@ ader.toml:3: budget.tokens: loosens the global rule: 5000 is above the global li
 ```
 
 Only fields the global file sets are constrained. A field it leaves out is free in the project
-file, and one that neither file sets keeps its default. Defaults are not rules. Five fields are
-stricter: `allow.net`, `sandbox.git`, `sandbox.bwrap_path`, `sandbox.read` and `sandbox.env` cannot
+file, and one that neither file sets keeps its default. Defaults are not rules. Six fields are
+stricter: `allow.net`, `allow.env_files`, `sandbox.git`, `sandbox.bwrap_path`, `sandbox.read` and `sandbox.env` cannot
 be opened by a project at all (see the table).
 
 ## Field by field
@@ -46,6 +46,7 @@ be opened by a project at all (see the table).
 | `allow.write` | allowlist | same as `allow.read` |
 | `allow.exec` | allowlist | list only programs the global list has; `[]` is always allowed |
 | `allow.net` | allowlist ([network.md](network.md)) | list only hosts and ports inside one of the global entries (`*.example.com` covers `a.example.com` and `*.a.example.com`, not `example.com`; an entry without a port is one for 443 and 80); without a global list only `[]`: a project cannot open the network by itself |
+| `allow.env_files` | safeguard ([budgets.md](budgets.md#env-files)) | set `false`; `true` only when the global file has it, too: a project or a branch cannot open `.env` files by itself |
 | `budget.max_file_kb` | limit | set a value at most the global one (the minimum wins) |
 | `budget.script_s` | limit | at most the global value |
 | `budget.tokens` | limit | at most the global value |

@@ -1,6 +1,10 @@
 //! What to tell the model when a program reported that something was refused. Only the program's error output says
 //! what it was, so a hint names a way out for the kind of path and action it reads there, line by line.
 
+use std::collections::{BTreeSet, HashMap};
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
+
 /// Words, in lower case, that mean "the sandbox refused a file". "Operation not permitted" is none of them: that is what
 /// the system call filter says, of a socket for example (see `offline`), and never Landlock or a mount.
 const DENIAL_WORDS: [&str; 2] = ["permission denied", "read-only file system"];
@@ -102,6 +106,118 @@ pub fn no_commit(why: &str) -> String {
 /// `outer_repository` speaks of that.
 fn denied(line: &str) -> bool {
     DENIAL_WORDS.iter().any(|word| line.contains(word)) && !line.starts_with("fatal: error opening '")
+}
+
+/// What ends a path in the text of a program.
+fn ends_word(c: char) -> bool {
+    c.is_whitespace() || "'\"`‘’“”()[]{}<>:;,=|".contains(c)
+}
+
+/// The one of the `hidden` files and folders that a program named when it failed. It started in `cwd`.
+pub fn denied_file<'a>(
+    hidden: &'a BTreeSet<PathBuf>,
+    cwd: &Path,
+    code: Option<i32>,
+    stderr: &[u8],
+) -> Option<&'a Path> {
+    if code == Some(0) || hidden.is_empty() {
+        return None;
+    }
+    named(hidden, cwd, &String::from_utf8_lossy(stderr))
+}
+
+fn named<'a>(hidden: &'a BTreeSet<PathBuf>, cwd: &Path, text: &str) -> Option<&'a Path> {
+    let mut by_name: HashMap<&OsStr, Vec<&Path>> = HashMap::new();
+    for path in hidden {
+        by_name.entry(path.file_name().unwrap_or_default()).or_default().push(path);
+    }
+    let (quoted, rest) = quoted(text);
+    // A full stop can end the name or the sentence.
+    let words = rest.split(ends_word).flat_map(|word| {
+        let trimmed = word.trim_end_matches('.');
+        [Some(word), Some(trimmed).filter(|trimmed| *trimmed != word)].into_iter().flatten()
+    });
+    // Something in a denied folder is named with the folder.
+    let named = quoted.into_iter().chain(words).flat_map(|word| {
+        let ends = word.match_indices('/').map(|(at, _)| at).chain([word.len()]);
+        ends.filter_map(|end| {
+            let name = Path::new(&word[..end]);
+            Some((name, by_name.get(name.file_name()?)?))
+        })
+    });
+    let named: Vec<(&Path, &Vec<&Path>)> = named.collect();
+    let exact = || {
+        named.iter().find_map(|(name, paths)| {
+            let path = plain(&cwd.join(name));
+            paths.iter().find(|hidden| **hidden == path).copied()
+        })
+    };
+    // It can have gone to another folder, and then only the end of the path is known.
+    let end = || {
+        named.iter().filter(|(name, _)| name.is_relative()).find_map(|(name, paths)| {
+            let name = plain(name);
+            paths.iter().find(|hidden| hidden.ends_with(&name)).copied()
+        })
+    };
+    spaced(hidden, cwd, &rest).or_else(exact).or_else(end)
+}
+
+/// One with a name of more than one word, which stands in `text` without quotes.
+fn spaced<'a>(hidden: &'a BTreeSet<PathBuf>, cwd: &Path, text: &str) -> Option<&'a Path> {
+    let whole = |name: &str| {
+        name.contains(ends_word)
+            && text.match_indices(name).any(|(at, _)| {
+                let after = text[at + name.len()..].trim_start_matches('.').chars().next();
+                text[..at].chars().next_back().is_none_or(ends_word)
+                    && after.is_none_or(|c| c == '/' || ends_word(c))
+            })
+    };
+    let names = |path: &'a PathBuf| [Some(path.as_path()), path.strip_prefix(cwd).ok()];
+    let found =
+        hidden.iter().find(|path| names(path).into_iter().flatten().filter_map(Path::to_str).any(whole));
+    found.map(PathBuf::as_path)
+}
+
+/// The names of more than one word that stand in quotes, and the text without them: a part of one is another name.
+fn quoted(text: &str) -> (Vec<&str>, String) {
+    let (mut names, mut rest) = (Vec::new(), String::new());
+    for line in text.lines() {
+        // Every other part is between quotes, unless one of them is an apostrophe.
+        let parts: Vec<&str> = line.split('\'').collect();
+        for (n, part) in parts.iter().enumerate() {
+            if parts.len() % 2 == 1 && n % 2 == 1 && part.contains(char::is_whitespace) {
+                names.push(*part);
+            } else {
+                rest += part;
+            }
+            rest.push(' ');
+        }
+        rest.push('\n');
+    }
+    (names, rest)
+}
+
+/// Without `.` and `..`, as far as the path itself says where they lead.
+fn plain(path: &Path) -> PathBuf {
+    let mut plain = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                plain.pop();
+            }
+            other => plain.push(other),
+        }
+    }
+    plain
+}
+
+/// What to say of it, `path` being what the user calls it.
+pub fn is_denied(path: &str) -> String {
+    format!(
+        "`{path}` is denied by the user's settings: programs cannot read or change it. Do not look for another way to it. \
+         If the task needs it, say so in your answer."
+    )
 }
 
 /// `native`: the program wrote in place, under Landlock.

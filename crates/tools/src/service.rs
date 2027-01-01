@@ -35,10 +35,11 @@ use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::process::{kill_process_group, Pid, Signal};
 use serde_json::json;
 
-use crate::deny::Deny;
+use crate::deny::{Deny, Hidden};
 use crate::exec::{
     self, command_for, exited, kill_all, nonblocking, reap, resolve_programs, ExecReq, Program,
 };
+use crate::fs::check_alive;
 use crate::paths::Sandbox;
 use crate::refusal::Refusals;
 use crate::sandbox::{self, Job, OwnDir, SandboxRuntime};
@@ -103,7 +104,11 @@ impl Launcher {
         let unseen = self.confinement.toolchains.out_of_reach(&self.sb, backend, &req.program);
         // Read before the mount: a change after it must not be missed.
         let seen = self.changes.load(Ordering::SeqCst);
-        let (mut command, job) = command_for(&req, &self.sb, &self.confinement, env, false, false)?;
+        let hidden = match req.confinement {
+            Some(_) => self.deny.hidden(&self.sb, &|| check_alive(name, ctx))?,
+            None => Hidden::default(),
+        };
+        let (mut command, job) = command_for(&req, &self.sb, &self.confinement, env, false, false, &hidden)?;
         if let Some(own) = &own_dir {
             self.hide_project(&mut command, &own.cwd, env);
         }

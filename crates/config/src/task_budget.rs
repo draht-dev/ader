@@ -66,5 +66,6 @@ pub(crate) fn prompt_lines(config: &Config) -> String {
             deny.join(", ")
         ));
     }
+    text.push_str(crate::env_files::prompt_line(config));
     text
 }

@@ -60,6 +60,7 @@ the setting, `xhigh` and `max` map to `high`. OpenRouter maps `max` to `xhigh`.
 | `allow.write` | array of strings | `["."]` | `["src", "tests"]` | Files and directory trees tools may create, change, move or remove. Protected paths remain off limits. |
 | `allow.exec` | array of strings | `[]` | `["git", "rg"]` | Bare program names that `tools.exec` may start, without arguments. An empty list disables it. In the sandbox all of `.git/` is read-only by default. Git can show history and differences [when it can find the repository](sandbox.md#git-in-subfolders-and-linked-worktrees), but cannot stage, commit or merge. You commit the edits from the working tree, or let programs do it with `sandbox.git`. |
 | `allow.net` | array of strings | `[]` | `["docs.rs", "*.crates.io"]` | Hosts that `tools.net.fetch` and, through ader's proxy, programs may reach, on ports 443 and 80 or on the one named (`docs.rs:8443`). A project cannot open the network without the global file. See [network access](network.md). |
+| `allow.env_files` | boolean | `false` | `true` | Whether `.env` files are like other files. By default scripts and sandboxed programs cannot read or change them. Only the global file can set `true`. See [`.env` files](budgets.md#env-files). |
 
 Paths are relative to the project root. `.` covers the project. Entries name paths,
 without glob expansion. Absolute paths, parent components (`..`), backslashes, NUL
@@ -93,7 +94,7 @@ describes what each budget counts and what happens at its limit.
 | --- | --- | --- | --- | --- |
 | `hooks.log` | boolean | `true` | `false` | Append host calls to `.ader/audit.jsonl`. Session logging is controlled separately by `--no-session`. |
 | `hooks.truncate_kb` | integer | `256` | `64` | Inline limit for eligible result fields such as command stdout and stderr, 1–65,536 KiB. Longer output can spill to `.ader/tmp/` within the task's disk allowance. |
-| `hooks.deny` | array of strings | `[]` | `["**/.env*", "git push*"]` | Path and command patterns that are refused even where `allow` covers them. A project can only add patterns. See [deny patterns](budgets.md#deny-patterns). |
+| `hooks.deny` | array of strings | `[]` | `["**/*.pem", "git push*"]` | Path and command patterns that are refused even where `allow` covers them. Denied paths are also [hidden from programs](budgets.md#what-programs-see) in the sandbox. A project can only add patterns. See [deny patterns](budgets.md#deny-patterns). |
 | `hooks.hint` | boolean | `true` | `false` | Include usage tips for codemode in the tool description. |
 
 ## Code graph

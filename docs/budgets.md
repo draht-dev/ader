@@ -14,7 +14,7 @@ exec_max    = 200     # per task
 task_min    = 30      # per task; no limit when it is not set
 
 [hooks]
-deny = ["**/.env*", "git push*"]
+deny = ["**/*.pem", "git push*"]
 ```
 
 These are the defaults, except that `task_min` and `deny` are not set by default. A task is one
@@ -99,7 +99,7 @@ already sent is changed, so prompt caching is not affected.
 
 `hooks.deny` refuses paths and commands that `allow` would let through. An entry is
 
-- a **path pattern** if it contains `/`: `**/.env*`, `secrets/`, `./id_rsa`
+- a **path pattern** if it contains `/`: `**/*.pem`, `secrets/`, `./id_rsa`
 - a **command pattern** if it contains a space: `git push*`, `npm publish*`
 
 An entry with both or with neither could be either and is an error. Say which one it is with
@@ -136,18 +136,60 @@ must match all of it: `git push` denies only the bare command, `git push*` also
 `git push origin main`. `*` matches spaces and slashes too. Case matters. The `command` of an
 [MCP server](mcp.md) is checked the same way when the server is started.
 
+### What programs see
+
+Programs in the [sandbox](sandbox.md) cannot read or change what is denied either. ader looks for it before each
+program starts, in everything that `allow.read` and `allow.write` cover. Opening a denied file fails with "Permission
+denied". The same holds for what a link with a denied name leads to, under every name. With Landlock a program can still
+list the names in a denied folder and change the
+[permissions of a denied file](sandbox.md#native-split-grants-with-fail-closed-scan-and-detection-afterwards). With
+bubblewrap it cannot.
+
+- **Programs that need the file can fail.** A tool that loads a `.env` file may stop because it cannot read it.
+- **Moving a folder.** A program cannot move a folder that holds something denied. With bubblewrap `mv` fails and can leave
+  copies of the other files at the new place. `tools.fs.rename` moves a folder with a `.env` file in it.
+- **Git.** If programs [may commit](sandbox.md#commits-by-programs), they can replace or remove what stands in for a denied
+  file, because Git would otherwise stop half-way. ader then refuses the whole call and changes nothing. So a switch, merge
+  or reset that changes a denied file is for you to do.
+- **Git and denied folders.** Nothing stands in for a denied folder. If Git has to change or remove a file in one, or to
+  replace the folder or one above it, it stops half-way, and ader keeps what Git wrote until then. Those files then have the
+  content of the other branch while `HEAD` stays where it was. As always with Git, that includes ignored files which the
+  other branch has too. `git checkout -f` only warns if it cannot remove a file there: it switches, and the file stays as an
+  untracked one. Git also stops half-way in folders that are read-only or [protected](sandbox.md#git-configuration). Do these
+  operations yourself.
+- **New files.** A program can create a file with a denied name, for example with `cp .env.example .env`. The next program
+  no longer sees what is in it.
+- **With Landlock**, a program cannot create entries directly in a folder that holds something denied, as in the
+  [project root](sandbox.md#native-split-grants-with-fail-closed-scan-and-detection-afterwards).
+- A folder that ader cannot list is hidden as a whole.
+- `exec` is refused if these folders hold more than a million entries, or with bubblewrap if more than 2,000 of them are
+  denied.
+
+### `.env` files
+
+Files called `.env` or `.env.<something>` are denied by default, in every folder. Not denied are names that end in
+`.example`, `.sample`, `.template`, `.dist`, `.defaults` or `.schema`, and folders called `.env`. `.envrc` is not denied: add
+`**/.envrc` to `deny` if yours holds secrets.
+
+Some tests need the real file. Only your [global file](config.md) can open these files, and it does so for all projects:
+
+```toml
+[allow]
+env_files = true
+```
+
 ### What deny patterns are not
 
-They stop mistakes and scripts that follow the rules. They do not confine programs:
-
-- **A denied file can still be read and changed by an allowed program.** With `cat` or `git` in
-  `allow.exec`, `**/.env*` does not keep the content from the model. Leave the program out of
-  `allow.exec` if that matters.
+- **Without a sandbox they do not hold programs.** With `sandbox.backend = "off"`, and for an MCP server with
+  `sandbox = false`, a program can read and change every denied file.
+- **The Git history stays readable.** `git show HEAD:.env` prints a file that was once committed.
+- **What appears later is not hidden.** A program that is already running, such as an MCP server, can read a denied file that
+  somebody creates meanwhile.
 - **A command pattern sees only the command that `exec` starts**, not what a script, a shell, a
   Makefile or an npm script runs inside.
 - **A command can be written in another way.** `git -C . push` does not match `git push*`;
   `git *push*` matches it, and also `git log push`.
 - **A pattern that starts with a wildcard goes by names.** If `a/secrets` is a link to `vault`, then
   `**/secrets/*` denies `a/secrets/key` but not `vault/key`. Deny the real place too.
-- **A hard link is another file name** for the same content. Scripts cannot make one, programs can.
+- **A hard link is another file name** for the same content. One that is there already is not found.
 - Names are compared byte by byte: the same letter in two Unicode forms is two names.

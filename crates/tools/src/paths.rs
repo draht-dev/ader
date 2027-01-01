@@ -129,6 +129,11 @@ impl Sandbox {
         &self.write
     }
 
+    /// The roots as `allow` spells them.
+    pub fn root_names(&self) -> impl Iterator<Item = &String> {
+        self.read_names.iter().chain(&self.write_names)
+    }
+
     /// Checks that every resolved `allow` root of this sandbox lies inside a resolved root of the
     /// global file's rules, resolving both the way every call does (symlinks followed, also
     /// through a suffix that does not exist yet). The merge of the config files can only compare
@@ -136,8 +141,13 @@ impl Sandbox {
     pub fn check_floor(&self, floor: &Floor) -> Result<(), String> {
         let global_for = |names: &Option<Vec<String>>| -> Result<Option<Vec<PathBuf>>, String> {
             let Some(names) = names else { return Ok(None) };
-            let allow =
-                Allow { read: names.clone(), write: names.clone(), exec: Vec::new(), net: Vec::new() };
+            let allow = Allow {
+                read: names.clone(),
+                write: names.clone(),
+                exec: Vec::new(),
+                net: Vec::new(),
+                env_files: false,
+            };
             let global = Self::new(&self.root, &allow).map_err(|e| {
                 format!("the global file {} names a path that cannot be resolved: {e}", floor.file.display())
             })?;
