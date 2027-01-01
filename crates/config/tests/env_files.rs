@@ -71,7 +71,7 @@ fn a_name_says_whether_a_file_is_there_to_be_shared() {
 #[test]
 fn the_prompt_says_what_is_denied_and_what_programs_see_of_it() {
     let prompt = |text: &str| Config::parse(text, Path::new("ader.toml")).unwrap().prompt_section();
-    let (files, programs) = ("`.env` files are denied", "denied files and folders as empty");
+    let (files, programs) = ("`.env` files are denied", "cannot read or change denied files");
     for (text, denied, seen) in [
         ("", true, false),
         ("[allow]\nexec = [\"sh\"]\n", true, true),

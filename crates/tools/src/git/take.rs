@@ -3,6 +3,7 @@
 //! before the first file changes, and the references move after the last one.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs::{self, File, FileTimes, Metadata, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -18,6 +19,7 @@ use super::look::{merged, Head, Plan, RefChange, References, ROOTS, STATE};
 use super::process::{Alive, Ask, Git, Input, Sees, Transaction};
 use super::repo::Repository;
 use super::{Halt, Refusal, Staged};
+use crate::gitconfig::{covers, first_below};
 use crate::stage::{self, untouched, Before, Change, Kind};
 
 /// How long another process may still hold a lock: `git status` has the one of the index for a moment.
@@ -36,6 +38,8 @@ const FAILURES: [&str; 6] = [
     "couldn't close '",
 ];
 const INDEX: &str = "Stage the files again by their names in the project, with `git add`.";
+const DENIED: &str =
+    "Git could not write a file that is denied, so this switch, merge or reset is for the user. Say so in your answer.";
 const MISSING: &str = "Make the commit with Git's own commands and without changing its files by hand.";
 
 /// A reference that moved: its name, and what it named before and names now.
@@ -176,18 +180,31 @@ impl Staged {
 
 impl Take<'_> {
     /// Stores the objects and takes every lock. After an error nothing changed but for objects that nothing refers to.
-    /// `changes`: what the call does in the project.
-    pub fn lock(&mut self, changes: &[Change]) -> Result<(), Halt> {
+    /// `changes`: what the call does in the project. `hidden`: what the program could not see or change there.
+    pub fn lock(&mut self, changes: &[Change], hidden: &BTreeSet<PathBuf>) -> Result<(), Halt> {
         let repos = &self.staged.repos;
+        let mut kept = Vec::new();
         for part in &mut self.parts {
             let Some((snapshot, after)) = part.plan.index.take() else { continue };
             let place = repos.files(&repos.all[part.plan.repo]);
+            // Git goes on when it cannot write a file. The index and the file would then tell different stories.
+            for (path, entry) in place.iter().filter(|_| !hidden.is_empty()).flat_map(|_| &after) {
+                if snapshot.entries.get(path) == Some(entry) {
+                    continue;
+                }
+                let path = place.iter().map(|place| place.join(OsStr::from_bytes(path)));
+                let denied = path.filter(|path| covers(hidden, path) || first_below(hidden, path).is_some());
+                kept.extend(denied.map(|path| Refusal::new(&path, "denied by the user's settings", DENIED)));
+            }
             let written =
                 changes.iter().filter(|change| matches!(change.kind, Kind::File | Kind::Symlink(_)));
             let below = written.filter_map(|change| change.path.strip_prefix(place.as_ref()?).ok());
             let below = below.map(|path| path.as_os_str().as_bytes());
             let files = below.filter(|path| after.contains_key(*path)).map(<[u8]>::to_vec).collect();
             part.index = Index::new(snapshot, after, files);
+        }
+        if !kept.is_empty() {
+            return Err(Halt::Refused(kept));
         }
         for part in &self.parts {
             // The next steps wait for the slowest of these only.

@@ -104,14 +104,16 @@ impl Deny {
         ctx: &CallContext<'_>,
     ) -> Result<(), HostError> {
         let Some(view) = self.view(sb) else { return Ok(()) };
-        // A directory can be called `.env`, and what is at the new name will be one if this is.
-        let dir = from.is_dir();
-        for (raw, path) in [(raw_from, from), (raw_to, to)] {
+        // A directory can be called `.env`, and a new name will be one if this is. A link to one is not: it would take the
+        // place of a file.
+        let dir = fs::symlink_metadata(from).is_ok_and(|m| m.is_dir());
+        let new_dir = dir && fs::symlink_metadata(to).is_err();
+        for (raw, path, dir) in [(raw_from, from, false), (raw_to, to, new_dir)] {
             view.check_as(raw, &names(sb, raw, path), dir)?;
             view.check_link(sb, raw, path)?;
         }
         // A `.env` file in it is denied wherever it goes.
-        if view.rules.is_empty() || !fs::symlink_metadata(from).is_ok_and(|m| m.is_dir()) {
+        if view.rules.is_empty() || !dir {
             return Ok(());
         }
         let links = view.links(sb);
@@ -155,7 +157,7 @@ impl Deny {
         Some(Listing { view: Arc::new(view), start: path.to_owned(), bases: names(sb, raw, path) })
     }
 
-    /// What a program must not see of the places it may read: everything that is denied there now, and every directory
+    /// What a program must not see of the places it may read or write: everything that is denied there now, and every directory
     /// that cannot be searched, because a program could open it. `alive` is asked again and again.
     pub fn hidden(
         &self,
@@ -165,7 +167,7 @@ impl Deny {
         let Some(view) = self.view(sb) else { return Ok(Hidden::default()) };
         let mut found = Hidden::default();
         // Each place once, however many names it has. What is in a directory comes right after it in this order.
-        let roots: BTreeSet<&PathBuf> = sb.read_roots().iter().collect();
+        let roots: BTreeSet<&PathBuf> = sb.read_roots().iter().chain(sb.write_roots()).collect();
         let (mut left, mut todo, mut last) = (SCAN_ENTRIES, Vec::new(), None::<&PathBuf>);
         for root in roots {
             if last.is_some_and(|last| root.starts_with(last)) {
@@ -407,7 +409,7 @@ fn too_many() -> HostError {
         limit: Some(SCAN_ENTRIES as u64),
         used: None,
         message: format!(
-            "exec is refused: programs may read more than {SCAN_ENTRIES} files and folders, too many to find the denied \
+            "exec is refused: programs may use more than {SCAN_ENTRIES} files and folders, too many to find the denied \
              ones among them"
         ),
         hint: "Only the user can change this: a shorter `read` list under [allow] in ader.toml leaves out folders that \

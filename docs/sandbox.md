@@ -213,8 +213,9 @@ the directories of `PATH`; `/sys/devices/system/cpu`; what `sandbox.read` lists.
 `$HOME`. A directory of this list that a program has replaced with a link since the task began is left out:
 a grant follows links.
 
-What the user denies in these places is left out: `.env` files and the paths of `hooks.deny`
-([what programs see](budgets.md#what-programs-see)).
+What the user denies in the `[allow]` paths is left out: `.env` files and the paths of `hooks.deny`
+([what programs see](budgets.md#what-programs-see)). ader does not look for them in `sandbox.read`, the directories of
+`PATH` and the system directories.
 
 **Write** (read, write, execute): the `[allow] write` paths minus the protected paths, a private
 scratch directory per call (`HOME` and `TMPDIR`; deleted afterwards), and `/dev/null`,

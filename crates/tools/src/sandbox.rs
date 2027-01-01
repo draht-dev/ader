@@ -16,7 +16,6 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Write;
 use std::os::fd::OwnedFd;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -24,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ader_config::{is_env_file, GitAccess, SandboxBackend};
+use ader_config::{GitAccess, SandboxBackend};
 use ader_engine::HostError;
 use ader_hooks::{Violation, ViolationKind};
 use ader_sandbox::{Backend, Handoff, Net, Os, Overlay, Spec, PROXY_ADDR, STATUS_FILE, SUPERVISE};
@@ -591,7 +590,8 @@ impl SandboxRuntime {
             applied: false,
             sb: sb.clone(),
             commits: Commits::Off,
-            hidden: run.hidden.all().map(|path| sb.display(path)).collect(),
+            hidden: run.hidden.all().cloned().collect(),
+            cwd: run.cwd.to_owned(),
             notices: self.notices.clone(),
         };
         let fail = |what: &str, e: &dyn std::fmt::Display| {
@@ -714,11 +714,8 @@ impl SandboxRuntime {
                     }
                     None => protected.map(Os::new).collect(),
                 };
-                // A program that can commit must not find them empty: Git would commit that. What Git ignores is no
-                // exception, because the program can change what that is.
-                let closed = repos.is_some();
                 for (path, dir) in files.iter().map(|p| (p, false)).chain(dirs.iter().map(|p| (p, true))) {
-                    let mask = masks.get(dir, closed).map_err(|e| fail("denied files", &e))?;
+                    let mask = masks.get(dir).map_err(|e| fail("denied files", &e))?;
                     spec.hidden.push((Os::new(path), Os::new(mask)));
                 }
                 let mut stage = |dest: &Path, name: &str| -> Result<PathBuf, HostError> {
@@ -939,48 +936,26 @@ pub struct Run<'a> {
 /// How many denied files and folders bubblewrap can cover: each takes three of its at most 9,000 arguments.
 const MAX_HIDDEN: usize = 2000;
 
-/// What a program finds in the place of something denied, made in the directory of the call when it is needed.
+/// What a program finds in the place of something denied, made in the directory of the call when it is needed. Nobody can
+/// open it. An empty file would be taken for the real one: `cp`, `rsync --delete` and Git would pass its emptiness on.
 struct Masks<'a> {
     dir: &'a Path,
     made: BTreeSet<PathBuf>,
 }
 
 impl Masks<'_> {
-    /// An empty file or directory. A `closed` one cannot even be opened.
-    fn get(&mut self, dir: bool, closed: bool) -> std::io::Result<PathBuf> {
-        let name =
-            format!("{}-{}", if closed { "closed" } else { "empty" }, if dir { "dir" } else { "file" });
-        let path = self.dir.join(name);
+    fn get(&mut self, dir: bool) -> std::io::Result<PathBuf> {
+        let path = self.dir.join(if dir { "denied-dir" } else { "denied-file" });
         if self.made.insert(path.clone()) {
-            let mode = match (dir, closed) {
-                (true, false) => 0o555,
-                (false, false) => 0o444,
-                (_, true) => 0,
-            };
             if dir {
                 DirBuilder::new().mode(0o700).create(&path)?;
             } else {
                 OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
             }
-            fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000))?;
         }
         Ok(path)
     }
-}
-
-/// Whether a program copied a mask, as `mv` does with a folder that holds one. Files of their own can be empty, but hardly
-/// one that nobody may write. `names` are those of everything hidden.
-fn is_mask(change: &stage::Change, names: &HashSet<&OsStr>) -> bool {
-    let Some(name) = change.path.file_name().filter(|_| !names.is_empty()) else { return false };
-    let Ok(meta) = fs::symlink_metadata(&change.upper) else { return false };
-    let empty = match change.kind {
-        stage::Kind::File => meta.len() == 0 && (names.contains(name) || is_env_file(name.as_bytes())),
-        stage::Kind::Dir => {
-            names.contains(name) && fs::read_dir(&change.upper).is_ok_and(|mut dir| dir.next().is_none())
-        }
-        _ => false,
-    };
-    empty && meta.mode() & 0o222 == 0
 }
 
 fn denied(message: String) -> HostError {
@@ -1081,8 +1056,10 @@ pub struct Job {
     applied: bool,
     sb: Sandbox,
     commits: Commits,
-    /// What was kept from the program, as the user calls it.
-    hidden: Vec<String>,
+    /// What was kept from the program.
+    hidden: BTreeSet<PathBuf>,
+    /// Where it started.
+    cwd: PathBuf,
     notices: Arc<Mutex<Vec<String>>>,
 }
 
@@ -1149,7 +1126,8 @@ impl Job {
             Commits::Impossible(why) => refusal::Git::NoCommit(why),
         };
         let refused = refusal::hint(matches!(self.plan, Plan::Native(_)), git, code, stderr);
-        let hints = [refused, refusal::denied_files(&self.hidden, code, stderr)];
+        let named = refusal::denied_file(&self.hidden, &self.cwd, code, stderr);
+        let hints = [refused, named.map(|path| refusal::is_denied(&self.sb.display(path)))];
         hints.into_iter().flatten().reduce(|a, b| a + " " + &b)
     }
 
@@ -1339,14 +1317,7 @@ fn finish_staged(
     }
     let roots: Vec<PathBuf> = overlays.iter().map(|(d, _)| d.clone()).collect();
     let policy = Policy::new(sb, &roots, protected, crossed, alive);
-    let names: HashSet<&OsStr> = hidden.iter().filter_map(|path| path.file_name()).collect();
-    let mut emptied = false;
     for change in &changes {
-        if is_mask(change, &names) {
-            emptied = true;
-            refused.push((change.path.clone(), "an empty copy of something denied".into()));
-            continue;
-        }
         // A link with a denied name cannot be covered, and neither can one be kept in a directory that is removed.
         let removes = matches!(change.kind, stage::Kind::Whiteout) || change.replaces;
         if covers(hidden, &change.path) || (removes && first_below(hidden, &change.path).is_some()) {
@@ -1376,12 +1347,6 @@ fn finish_staged(
              `HEAD`) or anything outside allow.write. Run it again without touching them; change those by hand.",
         );
     }
-    if emptied {
-        instead.push(
-            "Denied files look empty to programs, so a program cannot move or copy them, nor a folder that holds one. `tools.fs.rename` \
-             can move a folder with a `.env` file in it.",
-        );
-    }
     let conflict = |theirs: &[(PathBuf, String)]| Outcome {
         discarded: top,
         conflict: Some(format!(
@@ -1396,7 +1361,7 @@ fn finish_staged(
     let looked = git.as_ref().map_or(Ok(None), |git| git.take(before, alive)).and_then(|found| {
         take = found;
         // Nothing gets into the repository of a call that is refused anyway.
-        take.as_mut().filter(|_| refused.is_empty()).map_or(Ok(()), |take| take.lock(&changes))
+        take.as_mut().filter(|_| refused.is_empty()).map_or(Ok(()), |take| take.lock(&changes, hidden))
     });
     match looked {
         Ok(()) => {}
@@ -2309,7 +2274,8 @@ mod tests {
             applied: false,
             sb: Sandbox::new(root, &allow(&["."])).unwrap(),
             commits: Commits::Off,
-            hidden: Vec::new(),
+            hidden: BTreeSet::new(),
+            cwd: root.to_owned(),
             notices: Arc::default(),
         }
     }

@@ -164,13 +164,26 @@ fn the_user_can_open_env_files_and_patterns_still_count_then() {
 fn a_program_that_fails_over_a_denied_file_is_told_and_another_one_is_not() {
     each_backend(|backend| {
         let f = Fixture::new();
-        put(f.root(), "src/.env", KEY);
-        let h = host(f.root(), backend, |_| {});
+        for path in [".env", "src/.env", "src/my key.pem"] {
+            put(f.root(), path, KEY);
+        }
+        let h = host(f.root(), backend, deny(&["**/*.pem"]));
         let hint = |script: &str| sh(&h, script)["sandbox_hint"].as_str().unwrap_or_default().to_owned();
-        for script in
-            ["echo x > src/.env", "cd src; echo x > ./.env", "echo \"$PWD/src/.env: no\" >&2; exit 1"]
-        {
-            assert!(hint(script).contains("`src/.env` is denied"), "{backend:?}: {script}");
+        for (script, path) in [
+            ("cat src/.env", "src/.env"),
+            ("echo x > src/.env", "src/.env"),
+            ("cat src/./.env", "src/.env"),
+            ("cat \"$PWD/src/.env\"", "src/.env"),
+            ("cat .env", ".env"),
+            ("cat src/../.env", ".env"),
+            ("cd src; cat ../.env", ".env"),
+            ("cat 'src/my key.pem'", "src/my key.pem"),
+        ] {
+            assert!(
+                hint(script).contains(&format!("`{path}` is denied")),
+                "{backend:?}: {script}: {}",
+                hint(script)
+            );
         }
         for other in [
             "cat missing",
@@ -246,26 +259,100 @@ fn commits_never_take_a_denied_file_for_an_empty_one() {
 }
 
 #[test]
-fn a_program_cannot_leave_an_empty_copy_of_what_is_denied() {
-    if bwrap_problem().is_some() {
+fn no_copy_of_a_denied_file_takes_the_place_of_a_real_one() {
+    each_backend(|backend| {
+        for script in [
+            "cp src/a/.env src/keep/.env.example",
+            "cp -r src/a/. src/keep",
+            "cp -a src/a/. src/keep",
+            "tar -C src/a -cf - . | tar -C src/keep -xf -; false",
+            "rsync -a --delete --exclude .env.example src/a/ src/keep/",
+            "mv src/a src/new",
+        ] {
+            if script.starts_with("rsync") && !on_path("rsync") {
+                continue;
+            }
+            let f = Fixture::new();
+            for path in ["src/a/.env", "src/a/secrets/key", "src/keep/.env.example", "src/keep/secrets/key"] {
+                put(f.root(), path, KEY);
+            }
+            put(f.root(), "src/a/b.txt", "b");
+            let h = host(f.root(), backend, |config| {
+                config.allow.exec.push("rsync".into());
+                deny(&["src/a/secrets/"])(config);
+            });
+            let result = sh(&h, script);
+            assert_ne!(code(&result), 0, "{backend:?}: {script}: {result}");
+            fs::set_permissions(f.root().join("src/keep/secrets"), fs::Permissions::from_mode(0o700))
+                .unwrap();
+            for path in ["src/a/.env", "src/a/secrets/key", "src/keep/.env.example", "src/keep/secrets/key"] {
+                assert_eq!(f.read(path), KEY, "{backend:?}: {script}: {path}");
+            }
+            assert!(!f.root().join("src/new/.env").exists(), "{backend:?}: {script}");
+        }
+    });
+}
+
+#[test]
+fn a_switch_that_git_could_not_finish_is_not_taken_over() {
+    if cannot_run() {
+        return;
+    }
+    let repo = Repo::new(&[]);
+    repo.write("src/a.txt", "main\n");
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-q", "-m", "first"]);
+    repo.git(&["checkout", "-q", "-b", "other"]);
+    repo.write("src/a.txt", "other\n");
+    repo.write(".env.local", "API_TOKEN=theirs");
+    repo.write("secrets/key", "theirs");
+    repo.git(&["add", "-f", "."]);
+    repo.git(&["commit", "-q", "-m", "with a secret"]);
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write(".git/info/exclude", ".env.local\nsecrets/\n");
+    repo.write(".env.local", KEY);
+    repo.write("secrets/key", KEY);
+    let h = common::repo::host(&repo.root, deny(&["secrets/"]));
+    let before = (repo.status(), repo.log());
+    for script in ["git checkout -q other", "git checkout other -- src .env.local", "git merge -q other"] {
+        let result = sh(&h, script);
+        assert_ne!(code(&result), 0, "{script}: {result}");
+        assert_eq!((repo.status(), repo.log()), before, "{script}: {result}");
+        assert_eq!(repo.git(&["branch", "--show-current"]), "main", "{script}");
+        for (file, text) in [(".env.local", KEY), ("secrets/key", KEY), ("src/a.txt", "main\n")] {
+            assert_eq!(repo.read(file), text, "{script}: {file}");
+        }
+    }
+    // Git itself stops in the middle of this one. The branch and the index stay.
+    let result = sh(&h, "git reset -q --hard other");
+    assert_ne!(code(&result), 0, "{result}");
+    assert_eq!((repo.log(), repo.git(&["diff", "--cached", "--name-only"])), (before.1, String::new()));
+    assert_eq!((repo.read(".env.local").as_str(), repo.read("secrets/key").as_str()), (KEY, KEY));
+    // What does not touch them works as before.
+    let result = sh(&h, "git checkout -q -b third && echo third > src/a.txt && git commit -q -a -m third");
+    assert_eq!(code(&result), 0, "{result}");
+    assert_eq!(repo.git(&["show", "third:src/a.txt"]), "third");
+}
+
+#[test]
+fn a_file_that_can_be_written_but_not_read_is_kept_as_well() {
+    if landlock_problem().is_some() {
         return;
     }
     let f = Fixture::new();
-    for path in ["src/old/.env", "src/old/secrets/key"] {
-        put(f.root(), path, KEY);
+    put(f.root(), "out/.env", KEY);
+    put(f.root(), "out/a", "a");
+    let h = host(f.root(), SandboxBackend::Landlock, |config| {
+        config.allow.read = vec!["src".into()];
+        config.allow.write = vec!["out".into()];
+    });
+    for script in ["echo x > out/.env", "rm out/.env", "mv out/.env out/b"] {
+        let result = sh(&h, script);
+        assert_ne!(code(&result), 0, "{script}: {result}");
+        assert_eq!(f.read("out/.env"), KEY, "{script}");
     }
-    put(f.root(), "src/old/b.txt", "b");
-    let h = host(f.root(), SandboxBackend::Bwrap, deny(&["**/secrets/"]));
-    for script in ["mv src/old src/new", "cp -r src/old/. src/new", "cp src/old/.env src/.env.bak"] {
-        let e = call(&h, json!({"cmd": "sh", "args": ["-c", script]})).unwrap_err();
-        assert!(e.message.contains("an empty copy of something denied"), "{script}: {}", e.message);
-        assert!(!f.root().join("src/new").exists() && !f.root().join("src/.env.bak").exists(), "{script}");
-        assert_eq!(f.read("src/old/b.txt"), "b", "{script}");
-    }
-    // Empty files of its own are no copies.
-    let result =
-        sh(&h, "touch src/.env.local src/old/c.txt; mkdir src/secrets; cp src/old/b.txt src/.env.bak");
-    assert_eq!(code(&result), 0, "{result}");
+    let result = sh(&h, "echo x > out/a");
+    assert_eq!((code(&result), f.read("out/a").as_str()), (0, "x\n"), "{result}");
 }
 
 #[test]

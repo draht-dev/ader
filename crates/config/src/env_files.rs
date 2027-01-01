@@ -43,13 +43,11 @@ pub(crate) fn prompt_line(config: &Config) -> &'static str {
     let patterns = config.hooks.deny.iter().any(|rule| rule.path().is_some());
     match (config.allow.env_files, held) {
         (false, true) => {
-            "- `.env` files are denied, `.env.example` and the like are not. Programs get denied files and folders as empty \
-             or unreadable, whatever is really in them\n"
+            "- `.env` files are denied, `.env.example` and the like are not. Programs cannot read \
+             or change denied files and folders\n"
         }
         (false, false) => "- `.env` files are denied, `.env.example` and the like are not\n",
-        (true, true) if patterns => {
-            "- programs get denied files and folders as empty or unreadable, whatever is really in them\n"
-        }
+        (true, true) if patterns => "- programs cannot read or change denied files and folders\n",
         _ => "",
     }
 }

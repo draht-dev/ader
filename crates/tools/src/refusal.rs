@@ -1,7 +1,9 @@
 //! What to tell the model when a program reported that something was refused. Only the program's error output says
 //! what it was, so a hint names a way out for the kind of path and action it reads there, line by line.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
 
 /// Words, in lower case, that mean "the sandbox refused a file". "Operation not permitted" is none of them: that is what
 /// the system call filter says, of a socket for example (see `offline`), and never Landlock or a mount.
@@ -106,35 +108,77 @@ fn denied(line: &str) -> bool {
     DENIAL_WORDS.iter().any(|word| line.contains(word)) && !line.starts_with("fatal: error opening '")
 }
 
-/// For a program that failed and named one of the `hidden` files and folders, as the user calls them.
-pub fn denied_files(hidden: &[String], code: Option<i32>, stderr: &[u8]) -> Option<String> {
+/// What ends a path in the text of a program.
+fn ends_word(c: char) -> bool {
+    c.is_whitespace() || "'\"`‘’“”()[]{}<>:;,=|".contains(c)
+}
+
+/// The one of the `hidden` files and folders that a program named when it failed. It started in `cwd`.
+pub fn denied_file<'a>(
+    hidden: &'a BTreeSet<PathBuf>,
+    cwd: &Path,
+    code: Option<i32>,
+    stderr: &[u8],
+) -> Option<&'a Path> {
     if code == Some(0) || hidden.is_empty() {
         return None;
     }
     let text = String::from_utf8_lossy(stderr);
-    let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut by_name: HashMap<&OsStr, Vec<&Path>> = HashMap::new();
     for path in hidden {
-        by_name.entry(path.rsplit('/').next().unwrap_or(path)).or_default().push(path);
+        by_name.entry(path.file_name().unwrap_or_default()).or_default().push(path);
     }
-    // Whether one is the end of the other, name by name: programs know a path from another folder, or only its end.
-    let same = |a: &str, b: &str| {
-        let (long, short) = if a.len() < b.len() { (b, a) } else { (a, b) };
-        long.strip_suffix(short).is_some_and(|rest| rest.is_empty() || rest.ends_with('/'))
-    };
-    let words = text.split(|c: char| c.is_whitespace() || "'\"`‘’“”()[]{}<>:;,=|".contains(c));
-    let path = words.map(|word| word.trim_start_matches("./").trim_end_matches('.')).find_map(|word| {
-        // Something in a denied folder is named with the folder.
+    // Something in a denied folder is named with the folder.
+    let words = text.split(ends_word).map(|word| word.trim_end_matches('.')).filter(|word| !word.is_empty());
+    let named = words.flat_map(|word| {
         let ends = word.match_indices('/').map(|(at, _)| at).chain([word.len()]);
-        ends.into_iter().find_map(|end| {
-            let named = &word[..end];
-            let paths = by_name.get(named.rsplit('/').next()?)?;
-            paths.iter().find(|path| same(path, named)).copied()
+        ends.filter_map(|end| {
+            Some((Path::new(&word[..end]), by_name.get(Path::new(&word[..end]).file_name()?)?))
         })
-    })?;
-    Some(format!(
-        "`{path}` is denied by the user's settings: for programs it is empty or cannot be read, and they cannot change it. \
-         Do not look for another way to it. If the task needs it, say so in your answer."
-    ))
+    });
+    let named: Vec<(&Path, &Vec<&Path>)> = named.collect();
+    let exact = named.iter().find_map(|(name, paths)| {
+        let path = plain(&cwd.join(name));
+        paths.iter().find(|hidden| **hidden == path)
+    });
+    // It can have gone to another folder, and then only the end of the path is known.
+    let end = || {
+        named.iter().filter(|(name, _)| name.is_relative()).find_map(|(name, paths)| {
+            let name = plain(name);
+            paths.iter().find(|hidden| hidden.ends_with(&name))
+        })
+    };
+    // A name with a space in it is more than one word.
+    let spaced = || {
+        hidden.iter().map(PathBuf::as_path).find(|path| {
+            let inside = path.strip_prefix(cwd).unwrap_or(path).to_str();
+            inside.is_some_and(|name| name.contains(ends_word) && text.contains(name))
+        })
+    };
+    exact.or_else(end).copied().or_else(spaced)
+}
+
+/// Without `.` and `..`, as far as the path itself says where they lead.
+fn plain(path: &Path) -> PathBuf {
+    let mut plain = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                plain.pop();
+            }
+            other => plain.push(other),
+        }
+    }
+    plain
+}
+
+/// What to say of it, `path` being what the user calls it.
+pub fn is_denied(path: &str) -> String {
+    format!(
+        "`{path}` is denied by the user's settings: programs cannot read or change it. Do not look for another way to it. \
+         If the task needs it, say so in your answer."
+    )
 }
 
 /// `native`: the program wrote in place, under Landlock.

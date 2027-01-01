@@ -280,15 +280,31 @@ pub fn body(
     if start >= deadline {
         return Err(HostError::new("exec: the script's time limit is already over"));
     }
+    let late = Cell::new(false);
     let hidden = match req.confinement {
         Some(_) => env.deny.hidden(env.sb, &|| {
             check_alive("exec", ctx)?;
-            if Instant::now() < command_deadline {
-                return Ok(());
+            late.set(Instant::now() >= command_deadline);
+            if late.get() {
+                Err(HostError::new("exec: `timeout_s` is over"))
+            } else {
+                Ok(())
             }
-            Err(HostError::new("exec: `timeout_s` was over before the search for denied files was"))
-        })?,
-        None => Hidden::default(),
+        }),
+        None => Ok(Hidden::default()),
+    };
+    let hidden = match hidden {
+        Err(_) if late.get() => {
+            return Ok(json!({
+                "code": null,
+                "stdout": "",
+                "stderr": "",
+                "timed_out": true,
+                "truncated": false,
+                "sandbox_hint": "The program was not started: `timeout_s` was over before ader had looked for denied files.",
+            }))
+        }
+        hidden => hidden?,
     };
     let (mut command, mut job) = command_for(&req, env.sb, env.sandbox, &[], true, true, &hidden)?;
     // Ends with the call, however that ends.
