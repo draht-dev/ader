@@ -1,0 +1,7 @@
+# The server runs in the sandbox, started by ader when a script first calls it.
+[allow]
+write = ["src"]
+exec = ["node"]
+
+[mcp.tickets]
+command = ["node", "server/main.mjs"]

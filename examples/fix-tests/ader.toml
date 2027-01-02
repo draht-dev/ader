@@ -1,0 +1,7 @@
+# ader cannot make a test pass by changing it.
+[allow]
+write = ["src"]
+exec = ["node"]
+
+[budget]
+exec_max = 20

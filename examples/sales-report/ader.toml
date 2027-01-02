@@ -1,0 +1,4 @@
+# The data stays as it is: ader writes to `out` only.
+[allow]
+read = ["data", "out"]
+write = ["out"]

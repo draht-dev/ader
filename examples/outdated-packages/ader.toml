@@ -1,0 +1,5 @@
+# One host, and the report. Installing is left to you.
+[allow]
+read = ["package.json", "outdated.md"]
+write = ["outdated.md"]
+net = ["registry.npmjs.org"]

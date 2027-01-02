@@ -1,0 +1,4 @@
+# ader reads the logs and writes one report. It starts no programs.
+[allow]
+read = ["logs", "report.md"]
+write = ["report.md"]
