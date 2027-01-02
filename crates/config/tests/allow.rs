@@ -43,7 +43,9 @@ fn a_command_line_in_allow_exec_is_an_error_that_names_the_program_to_list() {
     let load = |entry: &str| {
         let text = format!("[allow]\nexec = [\"rg\",\n  \"{entry}\"]\n");
         fs::write(dir.path().join("ader.toml"), text).unwrap();
-        Config::load_layered(None, dir.path())
+        let global = dir.path().join("global.toml");
+        fs::write(&global, "[allow]\nexec = [\"rg\", \"no-such-program\"]\n").unwrap();
+        Config::load_layered(Some(&global), dir.path())
     };
     for entry in ["git status", "git  add -A", " git", "git\\t-C x"] {
         let e = load(entry).expect_err(entry);

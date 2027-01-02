@@ -626,29 +626,6 @@ pub(crate) fn merge(
         }
         out.servers.insert(name.clone(), server.clone());
     }
-    // Such a server needs no entry in `allow.exec`, starts in the project and takes code from there (`npx`), and
-    // the sandbox is what holds it.
-    let own_choice = global.is_some_and(|g| g.set.contains_key("sandbox.backend"));
-    if backend == SandboxBackend::Off && !own_choice {
-        let relies = |(_, s): &(&String, &McpServer)| {
-            s.global && s.enabled && s.sandbox && matches!(s.transport, Some(McpTransport::Stdio { .. }))
-        };
-        if let Some((name, server)) = out.servers.iter().find(relies) {
-            let line = server.line.map_or(String::new(), |line| format!(":{line}"));
-            return Err(ConfigError {
-                path: PathBuf::from(crate::FILE_NAME),
-                line: project.set.get("sandbox.backend").copied().flatten(),
-                field: Some("sandbox.backend".to_owned()),
-                message: format!(
-                    "the MCP server `{name}` of the global file ({}{line}) runs in the sandbox; a project file may \
-                     switch that off only together with the server (`[mcp.{name}]` enabled = false)",
-                    server.file.display()
-                ),
-                global_lookup: false,
-                loosens: true,
-            });
-        }
-    }
     Ok(out)
 }
 

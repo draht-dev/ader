@@ -101,8 +101,8 @@ project_hosts = ["docs.example", "127.0.0.1:8080"]   # hosts their `url` may nam
 - A server of the global file cannot be redefined; `enabled = false` under its name switches it off. Its name in
   scripts is safe too: the global file's servers are named first, and a project's server whose identifier is taken
   gets the first free number from `_2` on.
-- `sandbox.backend = "off"` is refused while a program of the global file relies on the sandbox, unless the global
-  file sets `backend` to `off` itself.
+- `sandbox.backend = "off"` in a project file is refused unless you [allow it](config.md#settings-for-one-project). Your
+  own servers then run without the sandbox in that project, too.
 
 ## In a script
 

@@ -137,7 +137,7 @@ fn a_project_entry_must_lie_inside_the_global_list() {
 fn a_project_file_cannot_open_the_network_by_itself() {
     let dir = tempfile::tempdir().unwrap();
     let global = dir.path().join("global.toml");
-    let project = "[allow]\nexec = [\"git\"]\nnet = [\"example.com\"]\n";
+    let project = "[allow]\nread = [\"src\"]\nnet = [\"example.com\"]\n";
     std::fs::write(dir.path().join("ader.toml"), project).unwrap();
     let refused = |config: Result<Config, ader_config::ConfigError>| {
         let error = config.expect_err("a project opened the network");

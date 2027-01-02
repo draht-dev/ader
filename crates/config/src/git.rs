@@ -5,9 +5,10 @@ use std::path::Path;
 
 use toml_edit::Item;
 
+use crate::trust::HOW;
 use crate::{describe, Config, ConfigError, Layer, SandboxBackend, Source};
 
-const KEY: &str = "sandbox.git";
+pub(crate) const KEY: &str = "sandbox.git";
 const VALUES: [&str; 2] = ["read", "commit"];
 
 /// What programs in the sandbox may do with the project's Git folder.
@@ -50,7 +51,7 @@ pub(crate) fn check(
             field: Some(KEY.to_owned()),
             message: format!(
                 "a project file cannot let programs commit by itself: set `git = \"commit\"` under [sandbox] in the \
-                 global file{} instead",
+                 global file{} instead. {HOW}",
                 global_path.map_or(String::new(), |p| format!(" {}", p.display()))
             ),
             loosens: true,

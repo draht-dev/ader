@@ -66,7 +66,7 @@ fn programs_change_a_project_of_another_group_and_the_user_learns_once_why_and_w
     let f = Fixture::new();
     give(f.root(), g.other_id);
     let config = "[allow]\nexec = [\"sh\"]\n";
-    fs::write(f.root().join("ader.toml"), config).unwrap();
+    fs::write(f.outside().join("ader.toml"), config).unwrap();
     let script = "const r = await tools.exec({ cmd: 'sh', args: ['-c', 'echo more >> src/a.txt'] }); \
                   if (r.code !== 0) throw new Error(r.stderr)";
     let out = task::run(f.root(), f.outside(), &[script, script], |_| {});

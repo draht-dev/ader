@@ -6,11 +6,13 @@ mod git;
 mod layer;
 mod mcp;
 mod net;
+mod project;
 mod roles;
 mod task_budget;
 mod toolchain;
 #[cfg(test)]
 mod toolchain_tests;
+mod trust;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -33,8 +35,10 @@ pub use git::GitAccess;
 pub use layer::global_config_file;
 pub use mcp::{Mcp, McpHost, McpServer, McpTransport, McpUrl, Part, Template};
 pub use net::{parse_port, NetHost, NetRule, DEFAULT_PORTS};
+pub use project::{gitdir_line, worktree};
 pub use roles::{load_role, role_names, ModelChoice, RoleChain, ROUTER_FILE};
 pub use toolchain::ReadGrant;
+pub use trust::{ask, Ask, Trust};
 
 /// Name of the config file inside the project root.
 const FILE_NAME: &str = "ader.toml";
@@ -290,6 +294,7 @@ impl Config {
                 layer::check_net(None, None, &layer, label)?;
                 git::check(None, None, &layer, label)?;
                 env_files::check(None, None, &layer, label)?;
+                trust::check(None, None, &layer, label)?;
                 let mcp = mcp::merge(None, Some(&layer), layer.config.sandbox.backend)?;
                 Ok(Config { mcp, ..layer.config })
             }
@@ -307,37 +312,15 @@ impl Config {
     /// opinion; a path to it with a dangling symlink, a symlink loop or a component that cannot be
     /// examined is an error (`global_lookup`), never "no global file".
     pub fn load_layered(global_file: Option<&Path>, project_root: &Path) -> Result<Config, ConfigError> {
-        let project_label = Path::new(FILE_NAME);
-        let project = read_file(&project_root.join(FILE_NAME), project_label)?
-            .map(|text| Layer::parse(&text, project_label, None))
-            .transpose()?;
-        if let Some(project) = &project {
-            layer::check_project(project, project_label, global_file)?;
-        }
+        let project = read_project(project_root, global_file)?;
         let global = match global_file {
             Some(file) => {
                 layer::check_lookup(file)?;
-                let places = Places::new(&|name| env::var_os(name), global_file);
-                read_file(file, file)?.map(|text| Layer::parse(&text, file, Some(&places))).transpose()?
+                read_file(file, file)?
             }
             None => None,
         };
-        if let Some(project) = &project {
-            layer::check_net(global.as_ref(), global_file, project, project_label)?;
-            git::check(global.as_ref(), global_file, project, project_label)?;
-            env_files::check(global.as_ref(), global_file, project, project_label)?;
-        }
-        let mut config = match (&global, &project) {
-            (Some(global), Some(project)) => {
-                let global_label = global_file.unwrap_or(project_label);
-                layer::narrow(global, global_label, project, project_label)?
-            }
-            (Some(only), None) | (None, Some(only)) => only.config.clone(),
-            (None, None) => Config::default(),
-        };
-        config.mcp = mcp::merge(global.as_ref(), project.as_ref(), config.sandbox.backend)?;
-        config.global_file = global_file.map(Path::to_path_buf);
-        Ok(config)
+        layered(global.as_deref(), global_file, project.as_ref(), project_root)
     }
 
     /// Text for the system prompt describing what scripts may do. It is part of the cached
@@ -383,6 +366,49 @@ impl Config {
             task_budget::prompt_lines(self),
         )
     }
+}
+
+/// The project's own file, if there is one.
+fn read_project(root: &Path, global_file: Option<&Path>) -> Result<Option<Layer>, ConfigError> {
+    let label = Path::new(FILE_NAME);
+    let Some(text) = read_file(&root.join(FILE_NAME), label)? else { return Ok(None) };
+    let project = Layer::parse(&text, label, None)?;
+    layer::check_project(&project, label, global_file)?;
+    Ok(Some(project))
+}
+
+/// The rules of [`Config::load_layered`]. `global` is the text of the global file, `root` the project's folder.
+fn layered(
+    global: Option<&str>,
+    global_file: Option<&Path>,
+    project: Option<&Layer>,
+    root: &Path,
+) -> Result<Config, ConfigError> {
+    let label = Path::new(FILE_NAME);
+    let global_label = global_file.unwrap_or(label);
+    let global = match global {
+        Some(text) => {
+            let places = Places::new(&|name| env::var_os(name), global_file);
+            let layer = Layer::parse(text, global_label, Some(&places))?;
+            Some(project::apply(layer, global_label, root)?)
+        }
+        None => None,
+    };
+    if let Some(project) = project {
+        layer::check_net(global.as_ref(), global_file, project, label)?;
+        git::check(global.as_ref(), global_file, project, label)?;
+        env_files::check(global.as_ref(), global_file, project, label)?;
+        trust::check(global.as_ref(), global_file, project, label)?;
+    }
+    let mut config = match (&global, project) {
+        (Some(global), Some(project)) => layer::narrow(global, global_label, project, label)?,
+        (Some(only), None) => only.config.clone(),
+        (None, Some(only)) => only.config.clone(),
+        (None, None) => Config::default(),
+    };
+    config.mcp = mcp::merge(global.as_ref(), project, config.sandbox.backend)?;
+    config.global_file = global_file.map(Path::to_path_buf);
+    Ok(config)
 }
 
 /// `label` names the file in messages. `None` when it does not exist.
@@ -437,6 +463,8 @@ pub struct Layer {
     pub config: Config,
     /// Dotted key (`budget.tokens`) to the 1-based line it is set on.
     pub set: BTreeMap<String, Option<usize>>,
+    /// What the global file says about single projects.
+    projects: Vec<project::Section>,
 }
 
 impl Layer {
@@ -448,40 +476,34 @@ impl Layer {
             let field = e.span().and_then(|span| src.field_at(span.start));
             src.error(e.span(), field.as_deref(), e.message())
         })?;
-        let mut config = Config::default();
-        let mut set = BTreeMap::new();
+        let mut layer = Layer { config: Config::default(), set: BTreeMap::new(), projects: Vec::new() };
+        let mut projects = None;
 
         for (name, item) in doc.as_table().iter() {
-            let span = section_span(&doc, name, item);
+            let span = section_span(doc.as_table(), name, item);
             if name == "mcp" {
-                config.mcp = src.mcp(item, &mut set)?;
+                layer.config.mcp = src.mcp(item, &mut layer.set)?;
+                continue;
+            }
+            if name == project::SECTION {
+                layer.set.insert(name.to_owned(), src.error(span, None, "").line);
+                projects = Some(item);
                 continue;
             }
             if !SECTIONS.contains(&name) {
                 return Err(src.error(
                     span,
                     Some(name),
-                    format!("unknown section; valid sections: {}, mcp", SECTIONS.join(", ")),
+                    format!("unknown section; valid sections: {}, mcp, project", SECTIONS.join(", ")),
                 ));
             }
-            let Some(table) = item.as_table_like() else {
-                return Err(src.error(span, Some(name), format!("expected a table, got {}", describe(item))));
-            };
-            src.check_keys(table, name, valid_keys(name))?;
-            match name {
-                "model" => src.model(table, &mut config.model)?,
-                "allow" => src.allow(table, &mut config.allow)?,
-                "budget" => src.budget(table, &mut config.budget)?,
-                "code" => src.code(table, &mut config.code)?,
-                "sandbox" => src.sandbox(table, &mut config.sandbox)?,
-                _ => src.hooks(table, &mut config.hooks)?,
-            }
-            for (key, item) in table.iter() {
-                let key_span = table.get_key_value(key).and_then(|(k, _)| k.span()).or_else(|| item.span());
-                set.insert(format!("{name}.{key}"), src.error(key_span, None, "").line);
-            }
+            src.section(name, item, span, &mut layer)?;
         }
-        Ok(Layer { config, set })
+        // Last, because they build on the rest of the file wherever they are in it.
+        if let Some(item) = projects {
+            layer.projects = src.projects(item, &layer)?;
+        }
+        Ok(layer)
     }
 }
 
@@ -530,6 +552,34 @@ impl Source<'_> {
             loosens: false,
             global_lookup: false,
         }
+    }
+
+    /// Puts the values of one of the [`SECTIONS`] into `out`, in place of what it has for these keys.
+    fn section(
+        &self,
+        name: &str,
+        item: &Item,
+        span: Option<Range<usize>>,
+        out: &mut Layer,
+    ) -> Result<(), ConfigError> {
+        let Some(table) = item.as_table_like() else {
+            return Err(self.error(span, Some(name), format!("expected a table, got {}", describe(item))));
+        };
+        self.check_keys(table, name, valid_keys(name))?;
+        let config = &mut out.config;
+        match name {
+            "model" => self.model(table, &mut config.model)?,
+            "allow" => self.allow(table, &mut config.allow)?,
+            "budget" => self.budget(table, &mut config.budget)?,
+            "code" => self.code(table, &mut config.code)?,
+            "sandbox" => self.sandbox(table, &mut config.sandbox)?,
+            _ => self.hooks(table, &mut config.hooks)?,
+        }
+        for (key, item) in table.iter() {
+            let key_span = table.get_key_value(key).and_then(|(k, _)| k.span()).or_else(|| item.span());
+            out.set.insert(format!("{name}.{key}"), self.error(key_span, None, "").line);
+        }
+        Ok(())
     }
 
     /// Rejects planned and unknown keys, in document order.
@@ -887,8 +937,8 @@ fn describe(item: &Item) -> String {
 
 /// Span of a top-level entry. Implicit tables (`[mcp.x]` without `[mcp]`) carry no span of
 /// their own, so fall back to the first child key.
-fn section_span(doc: &Document<&str>, name: &str, item: &Item) -> Option<Range<usize>> {
-    let own = doc.as_table().get_key_value(name).and_then(|(k, _)| k.span()).or_else(|| item.span());
+fn section_span(parent: &dyn TableLike, name: &str, item: &Item) -> Option<Range<usize>> {
+    let own = parent.get_key_value(name).and_then(|(k, _)| k.span()).or_else(|| item.span());
     own.or_else(|| {
         let table = item.as_table_like()?;
         table.iter().find_map(|(k, _)| table.get_key_value(k)?.0.span())

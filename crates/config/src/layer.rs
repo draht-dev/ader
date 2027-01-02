@@ -11,6 +11,7 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use crate::net::hosts_within;
+use crate::trust::{can_allow, HOW};
 use crate::{Config, ConfigError, Floor, Layer, SandboxBackend};
 
 const FILE_NAME: &str = "ader.toml";
@@ -50,7 +51,8 @@ pub(crate) fn check_project(
     project_path: &Path,
     global_path: Option<&Path>,
 ) -> Result<(), ConfigError> {
-    const KEYS: [(&str, &str); 3] = [
+    const KEYS: [(&str, &str); 4] = [
+        (crate::project::SECTION, "a project file could give itself permissions"),
         ("sandbox.bwrap_path", "a bwrap binary named by a project file would defeat the sandbox"),
         ("sandbox.read", "a project file could show programs any directory of the user"),
         ("sandbox.env", "a project file could make programs load what it names"),
@@ -92,7 +94,7 @@ pub(crate) fn check_net(
             field: Some("allow.net".to_owned()),
             message: format!(
                 "a project file cannot open the network by itself: list the hosts under [allow] net in the global \
-                 file{} too",
+                 file{} too. {HOW}",
                 global_path.map_or(String::new(), |p| format!(" {}", p.display()))
             ),
             loosens: true,
@@ -232,12 +234,13 @@ impl Merge<'_> {
                 None => Ok(Some(project.clone())),
                 Some(reason) => {
                     let at = global_line.map_or(String::new(), |l| format!(":{l}"));
+                    let how = if can_allow(field) { format!(". {HOW}") } else { String::new() };
                     Err(ConfigError {
                         path: self.project_path.to_path_buf(),
                         line: *project_line,
                         field: Some(field.to_owned()),
                         message: format!(
-                            "loosens the global rule: {reason} (set in {}{at}); a project file may only narrow the global one",
+                            "loosens the global rule: {reason} (set in {}{at}); a project file may only narrow the global one{how}",
                             self.global_path.display()
                         ),
                         loosens: true,
@@ -254,16 +257,20 @@ fn at_most<T: PartialOrd + std::fmt::Display>(global: &T, project: &T) -> Option
     (project > global).then(|| format!("{project} is above the global limit {global}"))
 }
 
+pub(crate) fn backend_name(backend: SandboxBackend) -> &'static str {
+    match backend {
+        SandboxBackend::Auto => "auto",
+        SandboxBackend::Landlock => "landlock",
+        SandboxBackend::Bwrap => "bwrap",
+        SandboxBackend::Off => "off",
+    }
+}
+
 /// `off` is the weakest backend. A global `auto` may be narrowed to a concrete backend, but a
 /// concrete one (`landlock`, `bwrap`) is pinned: the two differ in what they can enforce.
 fn backend_not_weaker(global: &SandboxBackend, project: &SandboxBackend) -> Option<String> {
     use SandboxBackend::{Auto, Off};
-    let name = |b: &SandboxBackend| match b {
-        Auto => "auto",
-        SandboxBackend::Landlock => "landlock",
-        SandboxBackend::Bwrap => "bwrap",
-        Off => "off",
-    };
+    let name = |b: &SandboxBackend| backend_name(*b);
     let bad = match global {
         Off => false,
         Auto => *project == Off,
@@ -285,7 +292,7 @@ fn stays_on(global: &bool, project: &bool) -> Option<String> {
 }
 
 /// Every project path must lie inside one of the global paths (`.` covers everything).
-fn paths_within(global: &[String], project: &[String]) -> Option<String> {
+pub(crate) fn paths_within(global: &[String], project: &[String]) -> Option<String> {
     let covered = |p: &str| {
         global.iter().any(|g| {
             g == "." || p == g || p.strip_prefix(g.as_str()).is_some_and(|rest| rest.starts_with('/'))
@@ -303,7 +310,7 @@ fn programs_within(global: &[String], project: &[String]) -> Option<String> {
     (!outside.is_empty()).then(|| format!("{} not in the global list [{}]", quote(&outside), quote(global)))
 }
 
-fn quote<S: AsRef<str>>(items: &[S]) -> String {
+pub(crate) fn quote<S: AsRef<str>>(items: &[S]) -> String {
     items.iter().map(|i| format!("{:?}", i.as_ref())).collect::<Vec<_>>().join(", ")
 }
 

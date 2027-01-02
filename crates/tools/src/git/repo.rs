@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use super::look::{ROOTS, STATE};
 use super::settings::{is_true, joined, unquoted, Raw};
 use crate::gitconfig::assignments;
-use crate::outer_repository;
 use crate::paths::Sandbox;
 
 /// What programs never change in the folder of a repository: what Git runs, reads its settings from or takes objects
@@ -104,7 +103,7 @@ impl Repositories {
         let (own, top) = if meta.is_dir() {
             (git.clone(), git)
         } else {
-            let worktree = meta.is_file().then(|| outer_repository::worktree(&git)).flatten();
+            let worktree = meta.is_file().then(|| ader_config::worktree(&git)).flatten();
             let outside = |(own, common): &(PathBuf, PathBuf)| {
                 own.parent() == Some(&common.join("worktrees")) && !common.starts_with(&project)
             };

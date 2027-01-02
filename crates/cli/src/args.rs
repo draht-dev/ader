@@ -9,6 +9,8 @@ pub const USAGE: &str = "\
 Usage: ader -p <task> [options]
        ader --mode rpc [options]
        ader [options]                 (on a terminal: one prompt after the other, see docs/repl.md)
+       ader trust [-C <dir>] [--yes]  Show what the project's ader.toml asks for beyond your own settings,
+                                      and allow it for this project (docs/config.md)
 
 ader runs a coding agent with exactly one tool, `codemode`, in a project directory.
 
@@ -49,7 +51,15 @@ pub enum Mode {
 pub enum Command {
     Help,
     Version,
-    CacheReport { root: Option<PathBuf>, json: bool },
+    CacheReport {
+        root: Option<PathBuf>,
+        json: bool,
+    },
+    /// `yes`: without a question.
+    Trust {
+        root: Option<PathBuf>,
+        yes: bool,
+    },
     Run(Options),
 }
 
@@ -69,6 +79,10 @@ pub struct Options {
 /// Returns a one-line message for a usage error. `terminal` says whether stdin is one: only then a
 /// command line without a task starts the REPL.
 pub fn parse(args: impl IntoIterator<Item = std::ffi::OsString>, terminal: bool) -> Result<Command, String> {
+    let mut args = args.into_iter().peekable();
+    if args.next_if(|arg| arg == "trust").is_some() {
+        return trust(lexopt::Parser::from_args(args));
+    }
     let mut parser = lexopt::Parser::from_args(args);
     let mut task: Option<Option<String>> = None;
     let mut mode = Mode::Text;
@@ -149,6 +163,21 @@ pub fn parse(args: impl IntoIterator<Item = std::ffi::OsString>, terminal: bool)
         return Err("--pick-model requires a terminal session without --model".into());
     }
     Ok(Command::Run(Options { mode, task, root, model, pick_model, effort, cache_ttl, session }))
+}
+
+/// What follows `trust`.
+fn trust(mut parser: lexopt::Parser) -> Result<Command, String> {
+    let err = |e: lexopt::Error| e.to_string();
+    let (mut root, mut yes) = (None, false);
+    while let Some(arg) = parser.next().map_err(err)? {
+        match arg {
+            Short('h') | Long("help") => return Ok(Command::Help),
+            Short('C') => root = Some(PathBuf::from(parser.value().map_err(err)?)),
+            Long("yes") => yes = true,
+            other => return Err(other.unexpected().to_string()),
+        }
+    }
+    Ok(Command::Trust { root, yes })
 }
 
 #[cfg(test)]

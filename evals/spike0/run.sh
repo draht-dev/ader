@@ -15,7 +15,7 @@
 # ader modes write <workdir>/ader.toml before the run and need the environment of the model's provider (lib/provider-env.sh):
 # anthropic/<id> ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN; openai/<id> OPENAI_API_KEY; openrouter/<vendor>/<id>
 # OPENROUTER_API_KEY; openai-compat/<id> OPENAI_COMPAT_BASE_URL. The *_BASE_URL variables redirect them. In results.tsv a
-# count or cost the provider did not report is an empty cell, not 0. ADER_CONFIG_HOME (and XDG_CONFIG_HOME, HOME) reach ader, so a global config applies. Variables: ADER, ADER_TOKENS, ADER_EXEC_WANT, RESULTS_DIR, SPIKE_WORK.
+# count or cost the provider did not report is an empty cell, not 0. ADER_CONFIG_HOME (and XDG_CONFIG_HOME, HOME) reach ader, so a global config applies; it has to allow the programs in ADER_EXEC_WANT. Variables: ADER, ADER_TOKENS, ADER_EXEC_WANT, RESULTS_DIR, SPIKE_WORK.
 # A task with an `ader-only` file (B1–B4: they test the harness's limits) is skipped in the draht modes. Its
 # `ader.toml` fragment is merged over the default config (lib/merge-toml.mjs). Checks of ader rows get ADER_SESSION
 # (session log copy), ADER_AUDIT (audit log copy, may be missing) and ADER_FINAL (ader's stdout). Every ader row
@@ -123,7 +123,13 @@ for rep in $(seq 1 "$REPEATS"); do for t in $TASKS; do for m in $MODES; do
       printf '.planning/\n' >> "$W/.git/info/exclude"
       (cd "$W" && "$DRAHT_TOOLS" kg build --quiet > "$OUT/$ID.kg.log" 2>&1) || { echo "draht-tools kg build failed, see $OUT/$ID.kg.log" >&2; exit 1; }
     fi
+    # A project cannot allow programs by itself. Without a global file of the user's, one that allows them stands in.
+    GLOBAL=${ADER_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/ader}/ader.toml; CONFIG=
+    if [ ! -e "$GLOBAL" ]; then
+      CONFIG="$OUT/$ID.config"; mkdir -p "$CONFIG" && printf '[allow]\nexec = [%s]\n' "$EXEC_TOML" > "$CONFIG/ader.toml" || exit 1
+    fi
     (
+      [ -z "$CONFIG" ] || AGENT_ENV+=("ADER_CONFIG_HOME=$CONFIG")
       [ -z "$B2_ROOT" ] || AGENT_ENV+=("HOME=$B2_ROOT/home")
       cd "$W" && agent_run 900 "$ADER" -p "$(cat "$KIT/tasks/$t/prompt.txt")" -C "$W" --model "$AMODEL" ${AEFFORT:+--effort "$AEFFORT"} > "$OUT/$ID.out" 2> "$OUT/$ID.err" < /dev/null
     ); RC=$?

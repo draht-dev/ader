@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use crate::trust::HOW;
 use crate::{Config, ConfigError, Layer, SandboxBackend};
 
 pub(crate) const KEY: &str = "allow.env_files";
@@ -23,7 +24,7 @@ pub(crate) fn check(
             field: Some(KEY.to_owned()),
             message: format!(
                 "a project file cannot open `.env` files by itself: set `env_files = true` under [allow] in the \
-                 global file{} instead",
+                 global file{} instead. {HOW}",
                 global_path.map_or(String::new(), |p| format!(" {}", p.display()))
             ),
             loosens: true,

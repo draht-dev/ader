@@ -292,8 +292,8 @@ fn every_case_field_is_inherited_from_whichever_file_sets_it() {
             ..load(global, project).unwrap()
         };
         assert_eq!(merged(case.global, ""), global, "global only: {}", case.field);
-        // The network is the one thing a project cannot have without the global file.
-        if case.field != "allow.net" {
+        // A project cannot have the network and programs without the global file.
+        if !["allow.net", "allow.exec"].contains(&case.field) {
             assert_eq!(merged("", case.narrowing), narrowing, "project only: {}", case.field);
         }
     }
@@ -310,9 +310,9 @@ fn a_loosening_is_reported_with_the_line_of_the_offending_key() {
 #[test]
 fn a_field_the_global_file_leaves_out_is_not_constrained() {
     let config =
-        load("[budget]\ntokens = 100\n", "[budget]\nscript_s = 3600\n[allow]\nexec = [\"git\"]\n").unwrap();
+        load("[budget]\ntokens = 100\n", "[budget]\nscript_s = 3600\n[allow]\nread = [\"src\"]\n").unwrap();
     assert_eq!((config.budget.tokens, config.budget.script_s), (100, 3600));
-    assert_eq!(config.allow.exec, ["git"]);
+    assert_eq!(config.allow.read, ["src"]);
 }
 
 #[test]
@@ -373,7 +373,10 @@ fn the_global_file_location_follows_the_environment() {
 }
 
 #[test]
-fn a_project_may_keep_or_pick_any_backend_when_the_global_file_is_silent_or_off() {
+fn a_project_may_pick_a_backend_when_the_global_file_is_silent_and_switch_it_off_only_when_that_does() {
+    let off = "[sandbox]\nbackend = \"off\"\n";
+    let error = load("", off).unwrap_err();
+    assert_eq!((error.loosens, error.field.as_deref(), error.line), (true, Some("sandbox.backend"), Some(2)));
     for global in ["", "[sandbox]\nbackend = \"off\"\n"] {
         for (value, expected) in [
             ("auto", SandboxBackend::Auto),
@@ -381,6 +384,9 @@ fn a_project_may_keep_or_pick_any_backend_when_the_global_file_is_silent_or_off(
             ("bwrap", SandboxBackend::Bwrap),
             ("off", SandboxBackend::Off),
         ] {
+            if (global, value) == ("", "off") {
+                continue;
+            }
             let config = load(global, &format!("[sandbox]\nbackend = \"{value}\"\n")).unwrap();
             assert_eq!(config.sandbox.backend, expected, "global {global:?}, project {value}");
         }

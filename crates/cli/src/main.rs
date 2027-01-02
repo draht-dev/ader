@@ -8,6 +8,7 @@ mod route;
 mod rpc;
 mod sanitize;
 mod sink;
+mod trust;
 
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -78,6 +79,12 @@ fn main() -> ExitCode {
     sink::install(Redactor::with_credentials(env_secrets(), env_credentials()));
     let options = match parsed {
         Ok(Command::Run(options)) => options,
+        Ok(Command::Trust { root, yes }) => {
+            return match handover {
+                Ok(()) => trust::run(root, yes),
+                Err(message) => fail(Mode::Text, message),
+            }
+        }
         // Answered above, before the handover.
         Ok(Command::Version | Command::Help | Command::CacheReport { .. }) => return ExitCode::SUCCESS,
         Err(message) => {
@@ -163,8 +170,19 @@ fn fail(mode: Mode, message: impl std::fmt::Display) -> ExitCode {
     die(mode, 1, format_args!("ader: {message}"), &message)
 }
 
+/// A project file that loosens the global one, or a global file that cannot be looked up, is a usage error; one that
+/// cannot be read or parsed is not.
+fn config_fault(e: &ader_config::ConfigError) -> u8 {
+    if e.loosens || e.global_lookup {
+        USAGE_ERROR
+    } else {
+        1
+    }
+}
+
 fn run(options: Options) -> ExitCode {
     let mode = options.mode;
+    let given = options.root.clone();
     let root = options.root.unwrap_or_else(|| PathBuf::from("."));
     if let Some(message) = root_problem(&root) {
         return die(mode, USAGE_ERROR, format_args!("ader: {message}"), &message);
@@ -195,9 +213,10 @@ fn run(options: Options) -> ExitCode {
     };
     let mut config = match Config::load_layered(global.as_deref(), &root) {
         Ok(config) => config,
-        // A project file that loosens the global one, or a global file that cannot be looked up, is a
-        // usage error; one that cannot be read or parsed keeps exit 1.
-        Err(e) => return die(mode, if e.loosens || e.global_lookup { USAGE_ERROR } else { 1 }, &e, &e),
+        Err(e) => {
+            let message = trust::named(e.to_string(), given.as_deref());
+            return die(mode, config_fault(&e), &message, &message);
+        }
     };
     // The merge compared names; this compares the paths they resolve to (symlinks).
     if let Err(message) = ToolHost::check_floor(&root, &config) {

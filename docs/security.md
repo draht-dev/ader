@@ -8,10 +8,12 @@ Review changes before running them outside ader.
 ## Before opening an unfamiliar project
 
 Without configuration, tools can read and write the project except for
-[`.env` files](budgets.md#env-files), and cannot run programs or use the network. A project can change those defaults, including setting
-`sandbox.backend = "off"`, but only your global file can list hosts for the network. It
+[`.env` files](budgets.md#env-files), and cannot run programs or use the network. A project cannot change that by
+itself: programs, hosts, `.env` files, commits and `sandbox.backend = "off"` need an entry in your global file, which
+[`ader trust`](config.md#settings-for-one-project) writes after showing you what the project asks for. It
 can define [MCP servers](mcp.md#servers-of-a-project-file), but they get no variable and
 no connection that your global file does not permit.
+An entry holds for every branch, and allowed programs run what the branch contains, in the sandbox.
 Read the project's `ader.toml` first. Its `AGENTS.md` and skills become part of the
 prompt: they [cannot change a setting](repl.md#what-project-text-can-do), but they can
 tell the model what to do. Put restrictions you need to keep in your

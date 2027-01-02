@@ -109,7 +109,8 @@ fn landlock_in_place_of_bubblewrap_is_said_once_with_the_reason() {
     let dir = tempfile::tempdir().unwrap();
     let global = dir.path().join("home/.config/ader");
     fs::create_dir_all(&global).unwrap();
-    fs::write(global.join("ader.toml"), "[sandbox]\nbwrap_path = \"/nonexistent/bwrap\"\n").unwrap();
+    let settings = "[allow]\nexec = [\"true\"]\n[sandbox]\nbwrap_path = \"/nonexistent/bwrap\"\n";
+    fs::write(global.join("ader.toml"), settings).unwrap();
     let run = |project: &str, mode: &str| {
         fs::write(dir.path().join("ader.toml"), project).unwrap();
         let exec = "await tools.exec({cmd: 'true'}); await tools.exec({cmd: 'true'})";

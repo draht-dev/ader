@@ -1,14 +1,11 @@
 //! A project in a folder of a larger repository, or in a worktree: `git` cannot see the `.git` folder, because that is
 //! outside the project. The user may open it; nothing here does, as its history may not be meant for the model.
 
-use std::fs::{File, OpenOptions};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use ader_hooks::open_regular;
+use ader_config::worktree;
 use serde_json::json;
 
-use crate::gitconfig::gitdir_line;
 use crate::paths::Sandbox;
 use crate::toolchain::Toolchains;
 
@@ -20,8 +17,6 @@ const SIGNS: [&str; 4] = [
     "fatal: error opening '",
     "fatal: gitfile does not point to a valid repository:",
 ];
-/// More than the longest path.
-const MAX_LINE_BYTES: u64 = 8192;
 
 /// For a program that failed. Looks around the project only when git was the one that found no repository: what
 /// others print about it is no reason to name the folders above the project.
@@ -60,23 +55,4 @@ fn outside(root: &Path) -> Option<(Vec<PathBuf>, bool)> {
     let mut folders = vec![common];
     folders.extend(above.then_some(git));
     Some((folders, above))
-}
-
-/// For the `.git` file of a worktree: the folder with what only the worktree has, and the one of the whole repository.
-/// `None` if only the file says so: the repository has to name it, too.
-pub fn worktree(git: &Path) -> Option<(PathBuf, PathBuf)> {
-    let own = git.parent()?.join(gitdir_line(&line(git)?)?).canonicalize().ok()?;
-    let named = own.join(line(&own.join("gitdir"))?.trim()).canonicalize().ok()?;
-    if named != git {
-        return None;
-    }
-    let common = own.join(line(&own.join("commondir"))?.trim()).canonicalize().ok()?;
-    Some((own, common))
-}
-
-fn line(path: &Path) -> Option<String> {
-    let file: File = open_regular(OpenOptions::new().read(true), path).ok()?;
-    let mut text = String::new();
-    file.take(MAX_LINE_BYTES).read_to_string(&mut text).ok()?;
-    Some(text)
 }

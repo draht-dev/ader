@@ -65,7 +65,9 @@ fn empty_file_gives_defaults() {
 fn full_file_is_read_from_the_project_root() {
     let dir = temp_project("full");
     fs::write(dir.join("ader.toml"), FULL).expect("write");
-    let c = Config::load(&dir).expect("load");
+    let global = dir.join("global.toml");
+    fs::write(&global, "[allow]\nexec = [\"bun\", \"git\", \"rg\"]\n").expect("write");
+    let c = Config::load_layered(Some(&global), &dir).expect("load");
     fs::remove_dir_all(dir).expect("cleanup");
 
     assert_eq!(c.model.use_, "openai/gpt-5");

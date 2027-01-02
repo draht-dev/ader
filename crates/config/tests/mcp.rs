@@ -149,7 +149,7 @@ fn a_project_file_cannot_send_data_or_secrets_without_the_global_files_permissio
         ("[mcp.x]\ncommand = [\"b\"]\n", "[mcp.x]\nenabled = false\nsandbox = false\n", 3, "mcp.x.sandbox"),
         // No sandbox, no program of a cloned repository.
         ("[sandbox]\nbackend = \"off\"\n", "[mcp.x]\ncommand = [\"a\"]\n", 2, "mcp.x.command"),
-        ("", "[sandbox]\nbackend = \"off\"\n[mcp.x]\ncommand = [\"a\"]\n", 4, "mcp.x.command"),
+        ("", "[sandbox]\nbackend = \"off\"\n[mcp.x]\ncommand = [\"a\"]\n", 2, "sandbox.backend"),
         // Nor one of the user in the middle of what the repository holds.
         ("[mcp.x]\ncommand = [\"a\"]\n", "[sandbox]\nbackend = \"off\"\n", 2, "sandbox.backend"),
     ];
@@ -201,18 +201,12 @@ fn the_global_file_may_take_a_program_out_of_the_sandbox_and_nothing_else() {
     }
 }
 
-/// The user can do without the sandbox, and a project that wants to can do without the server.
+/// The user can do without the sandbox, also with a server.
 #[test]
-fn a_project_may_switch_the_sandbox_off_where_no_global_server_relies_on_it() {
+fn a_global_file_may_switch_the_sandbox_off_and_have_servers() {
     let (server, off) = ("[mcp.x]\ncommand = [\"a\"]\n", "[sandbox]\nbackend = \"off\"\n");
-    for (global, project) in [
-        (format!("{off}{server}"), String::new()),
-        (format!("{off}{server}"), off.to_owned()),
-        (format!("{server}sandbox = false\n"), off.to_owned()),
-        ("[mcp.x]\nurl = \"https://x\"\n".to_owned(), off.to_owned()),
-        (server.to_owned(), format!("{off}[mcp.x]\nenabled = false\n")),
-    ] {
-        load(&global, &project).unwrap_or_else(|e| panic!("{global}{project}: {e}"));
+    for project in ["", off] {
+        load(&format!("{off}{server}"), project).unwrap_or_else(|e| panic!("{project}: {e}"));
     }
 }
 

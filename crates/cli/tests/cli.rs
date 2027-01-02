@@ -22,6 +22,13 @@ fn ader(dir: &Path) -> Command {
     cmd
 }
 
+/// A folder for the user's own `ader.toml`, for `ADER_CONFIG_HOME`. A project cannot allow programs by itself.
+fn global(text: &str) -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join("ader.toml"), text).unwrap();
+    home
+}
+
 fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
@@ -282,7 +289,7 @@ fn an_api_error_exits_one() {
 fn a_child_process_cannot_read_the_environment_of_ader() {
     const MARKER: &str = "marker-7c1e5a9d-visible";
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("ader.toml"), "[allow]\nexec = [\"sh\"]\n").unwrap();
+    let home = global("[allow]\nexec = [\"sh\"]\n");
     // Every process environment this user can open, not only the parent's; the outcome (the marker
     // is not readable) does not depend on a backend or on the wording of a diagnostic. A host
     // without a working sandbox refuses the call, which the script reports as UNAVAILABLE.
@@ -290,8 +297,12 @@ fn a_child_process_cannot_read_the_environment_of_ader() {
                 'cat /proc/$PPID/environ /proc/[0-9]*/environ 2>/dev/null; echo end'] }); \
                 return r.stdout; } catch (e) { return 'UNAVAILABLE ' + e.message; }";
     let api = mock(vec![script_reply(code, 50), text_reply("done", 50)]);
-    let out =
-        with_mock(dir.path(), &api).env("ADER_TEST_MARKER", MARKER).args(["-p", "task"]).output().unwrap();
+    let out = with_mock(dir.path(), &api)
+        .env("ADER_CONFIG_HOME", home.path())
+        .env("ADER_TEST_MARKER", MARKER)
+        .args(["-p", "task"])
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
 
     let bodies = api.bodies.lock().unwrap();
@@ -1984,10 +1995,14 @@ fn audit_records(dir: &Path) -> Vec<Value> {
 #[test]
 fn events_come_in_completion_order_and_seq_is_the_invocation_order() {
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("ader.toml"), "[allow]\nexec = [\"sleep\"]\n").unwrap();
+    let home = global("[allow]\nexec = [\"sleep\"]\n");
     let code = "await Promise.all([tools.exec({cmd: 'sleep', args: ['0.18']}), api('fs.read')]); return 'ok'";
     let api = mock(vec![script_reply(code, 120), text_reply("done", 150)]);
-    let out = with_mock(dir.path(), &api).args(["--mode", "json", "-p", "go"]).output().unwrap();
+    let out = with_mock(dir.path(), &api)
+        .env("ADER_CONFIG_HOME", home.path())
+        .args(["--mode", "json", "-p", "go"])
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let all = events(&out);
     let calls: Vec<&Value> = all.iter().filter(|e| e["type"] == "host_call").collect();
@@ -2008,12 +2023,15 @@ fn events_come_in_completion_order_and_seq_is_the_invocation_order() {
 fn seq_follows_the_order_the_script_made_its_calls() {
     let dir = tempfile::tempdir().unwrap();
     // 400 calls take seconds, and minutes on a loaded machine: the budget is not what is tested.
-    fs::write(dir.path().join("ader.toml"), "[allow]\nexec = [\"sleep\"]\n[budget]\nscript_s = 300\n")
-        .unwrap();
+    let home = global("[allow]\nexec = [\"sleep\"]\n[budget]\nscript_s = 300\n");
     let code = "for (let i = 0; i < 200; i++) { \
          await Promise.all([tools.exec({cmd: 'sleep', args: ['0']}), api('fs.read')]); } return 'ok'";
     let api = mock(vec![script_reply(code, 120), text_reply("done", 150)]);
-    let out = with_mock(dir.path(), &api).args(["--mode", "json", "-p", "go"]).output().unwrap();
+    let out = with_mock(dir.path(), &api)
+        .env("ADER_CONFIG_HOME", home.path())
+        .args(["--mode", "json", "-p", "go"])
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let all = events(&out);
     let end = all.iter().find(|e| e["type"] == "script_end").unwrap();
@@ -2222,14 +2240,9 @@ fn a_program_started_by_exec_sees_nothing_of_the_descriptor_handover() {
     let code = "const r = await tools.exec({ cmd: 'sh', args: ['-c', \
         'env; for f in /proc/self/fd/*; do case $f in */0|*/1|*/2) ;; *) dd if=$f iflag=nonblock bs=65536 count=16 2>/dev/null;; esac; done; echo END'] }); \
         return r.stdout + r.stderr";
-    for (backend, global) in [("off", true), ("auto", false)] {
+    for (backend, sandbox) in [("off", "[sandbox]\nbackend = \"off\"\n"), ("auto", "")] {
         let dir = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("ader.toml"), "[allow]\nexec = [\"sh\"]\n").unwrap();
-        if global {
-            fs::write(home.path().join("ader.toml"), format!("[sandbox]\nbackend = \"{backend}\"\n"))
-                .unwrap();
-        }
+        let home = global(&format!("[allow]\nexec = [\"sh\"]\n{sandbox}"));
         let api = mock(vec![script_reply(code, 50), text_reply("done", 50)]);
         let entries = format!("ANTHROPIC_API_KEY={SINK_KEY}\0ANTHROPIC_BASE_URL={}\0", api.url);
         let envs = [("ADER_CONFIG_HOME", home.path().to_str().unwrap())];

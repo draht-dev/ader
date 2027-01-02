@@ -463,13 +463,13 @@ fn a_server_of_the_project_needs_an_entry_in_allow_exec_and_a_global_one_does_no
         fs::write(f.root().join("server.sh"), modern("text up")).unwrap();
         let server = "[mcp.docs]\ncommand = [\"sh\", \"server.sh\"]\n";
         let (cat, sh) = ("allow.exec = [\"cat\"]\n", "allow.exec = [\"sh\"]\n");
-        let h = with_files(&f, backend, server, cat);
+        let h = with_files(&f, backend, &format!("{cat}{server}"), "");
         assert_eq!(text(&h).as_deref(), Ok("up"), "{backend:?}");
         assert_eq!(rule(&call(&h, json!({"cmd": "sh"})).unwrap_err()), "allow.exec", "{backend:?}");
 
         let e = text(&with_files(&f, backend, cat, server)).unwrap_err();
         assert_eq!((e.name.as_str(), rule(&e)), ("Violation", "allow.exec"), "{e:?}");
-        assert_eq!(text(&with_files(&f, backend, "", &format!("{sh}{server}"))).as_deref(), Ok("up"));
+        assert_eq!(text(&with_files(&f, backend, sh, server)).as_deref(), Ok("up"));
 
         let missing = with_files(&f, backend, "[mcp.docs]\ncommand = [\"no-such-server\"]\n", "");
         let e = text(&missing).unwrap_err();

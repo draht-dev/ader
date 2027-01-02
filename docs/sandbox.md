@@ -86,7 +86,7 @@ The helper is the ader binary started again with a hidden first argument
 `bwrap_path = "/absolute/path"` (optional).
 
 Both keys take part in the config layering of [config.md](config.md): a project `ader.toml` may
-not weaken `backend` (no `off` over an enforcing global value, no switch away from a global
+not weaken `backend` (no `off` unless the global file [has it](config.md#settings-for-one-project), no switch away from a global
 `landlock` or `bwrap`), and `bwrap_path` is accepted from the global file only. The same goes for `read` and
 `env` ([below](#toolchains-and-package-caches-in-the-home-directory)).
 
@@ -312,8 +312,8 @@ At the root of a **linked worktree**, `.git` is a file. Use just the `[sandbox]`
 above, pointing to the **main repository's** `.git` directory. With [`git = "commit"`](#commits-by-programs) you need neither.
 
 In either case, `sandbox.read` lets **every sandboxed program** read the whole Git history, including committed
-files outside the project. The permission applies across projects while it is in your global file.
-Remove it when you no longer need it.
+files outside the project. Put it into a [section for this project](config.md#settings-for-one-project): under `[sandbox]` it
+applies to all projects.
 
 ## Commits by programs
 
@@ -330,7 +330,8 @@ git = "commit"
 
 It needs [bubblewrap](#where-bubblewrap-comes-from) and Git 2.33.1 or newer. The model is told to commit only when the
 task or the project's instructions ask for it. A project's `ader.toml` can switch it off with `git = "read"`, but never on.
-The setting holds for every program in `allow.exec`, for example for a release script.
+The setting holds for every program in `allow.exec`, for example for a release script. To allow it in one project only, use
+a [section for that project](config.md#settings-for-one-project).
 
 **What you get.** Programs work on a private view of the project's `.git`. When the program has ended, ader looks at what
 it changed there. It takes over new commits, branches, tags and staged files together with the files of the project: all of
